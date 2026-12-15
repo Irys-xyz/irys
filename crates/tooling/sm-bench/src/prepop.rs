@@ -16,7 +16,7 @@ use irys_database::submodule::tables::{DataRootInfo, TxLeafBinding};
 use irys_database::submodule::{SubmoduleStore as _, SubmoduleWrite};
 use irys_domain::StorageModule;
 use irys_types::{
-    DataCommitment, DataTreeRoot, H256, PartitionChunkOffset, RelativeChunkOffset, hash_sha256,
+    DataCommitment, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset, hash_sha256,
 };
 use serde::{Deserialize, Serialize};
 
@@ -136,7 +136,7 @@ fn write_batch(tx: &mut dyn SubmoduleWrite, from: u64, to: u64) -> eyre::Result<
             &DataRootInfo {
                 start_offset: RelativeChunkOffset(start_i32),
                 data_size: chunk_count.saturating_mul(crate::guard::CHUNK_SIZE),
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             },
         )?;
         let mut chunk = tx_start.max(from);

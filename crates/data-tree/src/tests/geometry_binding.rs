@@ -40,7 +40,7 @@ fn commitment_and_chunk_key_bind_geometry() {
 
     // `chunk_leaf(0, node(leaf("AAAA"), leaf("BBBB")))` and
     // `node(chunk_leaf(0, leaf("AAAA")), chunk_leaf(1, leaf("BBBB")))` (spec §4).
-    assert_ne!(wide_tree.data_tree_root(), narrow_tree.data_tree_root());
+    assert_ne!(wide_tree.data_root(), narrow_tree.data_root());
     assert_ne!(wide_tree.data_commitment(), narrow_tree.data_commitment());
     assert_ne!(
         wide_tree.chunk_key(0).unwrap(),
@@ -143,7 +143,7 @@ fn commitment_and_chunk_key_bind_geometry() {
     );
     let coarse_tree = DataTree::from_bytes(coarse, short).unwrap();
     let wider_tree = DataTree::from_bytes(wider_chunk, short).unwrap();
-    assert_eq!(coarse_tree.data_tree_root(), wider_tree.data_tree_root());
+    assert_eq!(coarse_tree.data_root(), wider_tree.data_root());
     assert_ne!(coarse_tree.data_commitment(), wider_tree.data_commitment());
     // The trees match. The witness does not, so each proof fails as the other.
     assert_ne!(
@@ -162,7 +162,7 @@ fn commitment_and_chunk_key_bind_geometry() {
     verify_size(
         &wide,
         &wide_tree.data_commitment(),
-        &wide_tree.data_tree_root(),
+        &wide_tree.data_root(),
         data_size,
     )
     .unwrap();
@@ -170,7 +170,7 @@ fn commitment_and_chunk_key_bind_geometry() {
         verify_size(
             &narrow,
             &wide_tree.data_commitment(),
-            &wide_tree.data_tree_root(),
+            &wide_tree.data_root(),
             data_size,
         )
         .is_err()

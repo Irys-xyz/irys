@@ -273,16 +273,16 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
         .iter()
         .map(|(_, cached)| {
             (
-                cached.0.proof.data_tree_root,
+                cached.0.proof.data_root,
                 cached.0.proof.chunk_start,
                 cached.0.proof.chunk_end,
             )
         })
         .collect::<Vec<_>>();
     assert_eq!(proof_ranges.len(), 3);
-    assert!(proof_ranges.contains(&(txs[0].header.data_tree_root, 0, 3)));
-    assert!(proof_ranges.contains(&(txs[1].header.data_tree_root, 0, 2)));
-    assert!(proof_ranges.contains(&(txs[2].header.data_tree_root, 0, 3)));
+    assert!(proof_ranges.contains(&(txs[0].header.data_root, 0, 3)));
+    assert!(proof_ranges.contains(&(txs[1].header.data_root, 0, 2)));
+    assert!(proof_ranges.contains(&(txs[2].header.data_root, 0, 3)));
 
     // same chunks as tx1
     let data_chunks = [vec![[10; 32], [20; 32], [30; 32]]];

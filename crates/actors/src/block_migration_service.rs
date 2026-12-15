@@ -1297,7 +1297,7 @@ mod tests {
     };
     use irys_domain::{BlockTree, ChunkType, StorageModuleInfo};
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::partition::PartitionAssignment;
     use irys_types::{
         BlockIndexItem, BlockTransactions, ConsensusConfig, DataTransactionHeader,
@@ -1416,7 +1416,7 @@ mod tests {
                 DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                     tx: DataTransactionHeaderV1 {
                         id: *tx_id,
-                        data_tree_root: DataTreeRoot(*data_root),
+                        data_root: DataRoot(*data_root),
                         ledger_id: DataLedger::Submit as u32,
                         ..Default::default()
                     },
@@ -1437,7 +1437,7 @@ mod tests {
     fn commitment_of(data_root: H256) -> DataCommitment {
         irys_types::data_tree::data_commitment(
             &irys_types::data_tree::Geometry::TESTING,
-            DataTreeRoot(data_root),
+            DataRoot(data_root),
             0,
         )
     }
@@ -1454,7 +1454,7 @@ mod tests {
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
             },
@@ -1643,7 +1643,7 @@ mod tests {
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 ledger_id: ledger as u32,
                 ..Default::default()
             },
@@ -1671,7 +1671,7 @@ mod tests {
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 // Submit-ledger entries already carry Publish-targeting txs.
                 ledger_id: DataLedger::Publish as u32,
                 ..Default::default()
@@ -2794,7 +2794,7 @@ mod tests {
         let body_job_tx = |data_size: u64| {
             irys_types::DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
                 tx: irys_types::DataTransactionHeaderV1 {
-                    data_tree_root: DataTreeRoot(H256::random()),
+                    data_root: DataRoot(H256::random()),
                     data_size,
                     ..Default::default()
                 },
@@ -3090,7 +3090,7 @@ mod tests {
         let orphan_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: orphan_txid,
-                data_tree_root: DataTreeRoot(shared_data_root),
+                data_root: DataRoot(shared_data_root),
                 data_size: 32,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
@@ -3122,7 +3122,7 @@ mod tests {
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(i32::try_from(start)?),
                         data_size: 32,
-                        data_tree_root: DataTreeRoot(shared_data_root),
+                        data_root: DataRoot(shared_data_root),
                     },
                 )
             })?;
@@ -3160,7 +3160,7 @@ mod tests {
             vec![DataRootInfo {
                 start_offset: RelativeChunkOffset(0),
                 data_size: 32,
-                data_tree_root: DataTreeRoot(shared_data_root),
+                data_root: DataRoot(shared_data_root),
             }],
             "canonical placement (start_offset 0, below the orphaned range) survives; \
              orphaned placement (start_offset 3, inside it) is removed"

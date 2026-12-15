@@ -2153,7 +2153,7 @@ impl InnerCacheTask {
                     }
                 };
                 if !cached.txid_set.contains(&tx_id)
-                    || cached.data_tree_root != compact.proof.data_tree_root
+                    || cached.data_root != compact.proof.data_root
                     || cached.data_size != compact.proof.data_size
                 {
                     to_delete.push((tx_id, compact, true));
@@ -2391,7 +2391,7 @@ impl InnerCacheTask {
                         .get::<CachedDataRoots>(data_commitment)?
                         .is_some_and(|cached| {
                             cached.txid_set.contains(&tx_id)
-                                && cached.data_tree_root == compact.proof.data_tree_root
+                                && cached.data_root == compact.proof.data_root
                                 && cached.data_size == compact.proof.data_size
                         })
                     {
@@ -2803,7 +2803,7 @@ mod prune_timing;
 #[cfg(test)]
 mod tests {
     use irys_database::submodule::SubmoduleStore as _;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use reth_db::transaction::DbTxMut as _;
 
     fn store_test_ingress_proof(
@@ -2833,9 +2833,9 @@ mod tests {
         )
     }
 
-    fn test_ingress_proof(data_tree_root: DataTreeRoot, data_size: u64) -> IngressProof {
+    fn test_ingress_proof(data_root: DataRoot, data_size: u64) -> IngressProof {
         let mut proof = IngressProof::default();
-        proof.data_tree_root = data_tree_root;
+        proof.data_root = data_root;
         proof.data_size = data_size;
         proof.chunk_start = 0;
         proof.chunk_end = irys_types::data_tree::Geometry::TESTING
@@ -2940,13 +2940,13 @@ mod tests {
         // tree root is a different value, so a check that mixes the two fails.
         let mut root_bytes = data_commitment.0.0;
         root_bytes[0] ^= 0xff;
-        let data_tree_root = H256(root_bytes);
+        let data_root = H256(root_bytes);
         let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0_u32))?;
         submodule.db.update(|tx| {
             tx.add_tx_leaf_binding(
                 tx_path_hash,
                 &TxLeafBinding {
-                    data_root: data_tree_root,
+                    data_root,
                     prefix_hash: H256::zero(),
                     data_commitment,
                 },
@@ -2961,7 +2961,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset::from(0_i32),
                     data_size,
-                    data_tree_root: DataTreeRoot(data_tree_root),
+                    data_root: DataRoot(data_root),
                 },
             )
         })?;
@@ -3050,7 +3050,7 @@ mod tests {
         })??;
         if with_chunk {
             let chunk = UnpackedChunk {
-                data_tree_root: tx_header.data_tree_root,
+                data_root: tx_header.data_root,
                 data_size: tx_header.data_size,
                 data_path: Base64(vec![]),
                 bytes: Base64(vec![0_u8; 8]),
@@ -3161,7 +3161,7 @@ mod tests {
         let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: H256::random(),
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size: chunk_size,
                 ledger_id: u32::from(ledger),
                 ..Default::default()
@@ -3185,7 +3185,7 @@ mod tests {
                 database::cache_chunk(
                     wtx,
                     &UnpackedChunk {
-                        data_tree_root: header.data_tree_root,
+                        data_root: header.data_root,
                         data_size: header.data_size,
                         data_path: Base64(vec![]),
                         bytes: Base64(vec![3_u8; 8]),
@@ -3428,7 +3428,7 @@ mod tests {
         let old_tx = make_transaction(H256::repeat_byte(1))?;
         let new_tx = make_transaction(H256::repeat_byte(2))?;
         assert_ne!(old_tx.header.id, new_tx.header.id);
-        assert_eq!(old_tx.header.data_tree_root, new_tx.header.data_tree_root);
+        assert_eq!(old_tx.header.data_root, new_tx.header.data_root);
         let chunk = old_tx
             .data_chunks()?
             .pop()
@@ -3647,7 +3647,7 @@ mod tests {
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size: 64,
                 ..Default::default()
             },
@@ -3669,7 +3669,7 @@ mod tests {
             })
         })??;
         let chunk = UnpackedChunk {
-            data_tree_root: tx_header.data_tree_root,
+            data_root: tx_header.data_root,
             data_size: tx_header.data_size,
             data_path: Base64(vec![]),
             bytes: Base64(vec![2_u8; 8]),
@@ -3711,8 +3711,7 @@ mod tests {
             irys_domain::block_index_guard::BlockIndexReadGuard::new(block_index);
         if local_proof {
             db.update_cache(|wtx| {
-                let ingress_proof =
-                    test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
+                let ingress_proof = test_ingress_proof(tx_header.data_root, tx_header.data_size);
                 store_test_ingress_proof(
                     wtx,
                     &ingress_proof,
@@ -3930,7 +3929,7 @@ mod tests {
             announced.push((
                 irys_types::data_tree::data_commitment(
                     &fixture.task.config.data_tree_geometry(),
-                    ann.data_tree_root,
+                    ann.data_root,
                     ann.data_size,
                 ),
                 ann.tx_offset,
@@ -3967,7 +3966,7 @@ mod tests {
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: H256::random(),
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
@@ -3991,10 +3990,10 @@ mod tests {
                 let chunk_count =
                     irys_types::data_tree::Geometry::TESTING.chunk_count(tx_header.data_size)?;
                 for offset in 0..chunk_count {
-                    let mut data_path = tx_header.data_tree_root.0.as_bytes().to_vec();
+                    let mut data_path = tx_header.data_root.0.as_bytes().to_vec();
                     data_path.extend_from_slice(&offset.to_be_bytes());
                     let chunk = UnpackedChunk {
-                        data_tree_root: tx_header.data_tree_root,
+                        data_root: tx_header.data_root,
                         data_size: tx_header.data_size,
                         data_path: Base64(data_path),
                         bytes: Base64(vec![2_u8; 8]),
@@ -4020,7 +4019,7 @@ mod tests {
                 }
                 if let Some(signer) = local_proof_signer {
                     let mut ingress_proof =
-                        test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
+                        test_ingress_proof(tx_header.data_root, tx_header.data_size);
                     ingress_proof.tx_id = tx_header.id;
                     store_test_ingress_proof(
                         cache_tx,
@@ -4359,7 +4358,7 @@ mod tests {
             _candidates: &[CoverageCandidate],
         ) -> BTreeSet<(DataCommitment, TxChunkOffset)> {
             if let Some((protected, range)) = self.protect_tx.lock().unwrap().take() {
-                let mut proof = test_ingress_proof(protected.data_tree_root, protected.data_size);
+                let mut proof = test_ingress_proof(protected.data_root, protected.data_size);
                 proof.tx_id = protected.id;
                 proof.chunk_start = range.start;
                 proof.chunk_end = range.end;
@@ -4903,13 +4902,13 @@ mod tests {
         let data_size = 32_u64.saturating_mul(u64::from(chunk_count.max(1)));
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size,
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let data_root = tx_header.data_tree_root;
+        let data_root = tx_header.data_root;
         let data_key = tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING);
         db.update(|wtx| {
             db.update_cache_eyre(|cache_tx| {
@@ -4928,7 +4927,7 @@ mod tests {
                 }
                 for offset in 0..chunk_count {
                     let chunk = UnpackedChunk {
-                        data_tree_root: data_root,
+                        data_root,
                         data_size,
                         data_path: Base64(vec![offset as u8]),
                         bytes: Base64(vec![2_u8; 8]),
@@ -4963,8 +4962,7 @@ mod tests {
                     IrysAddress::random()
                 };
                 for &(chunk_start, chunk_end) in proof_ranges {
-                    let mut proof =
-                        test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
+                    let mut proof = test_ingress_proof(tx_header.data_root, tx_header.data_size);
                     proof.tx_id = tx_header.id;
                     proof.anchor = H256::random();
                     proof.chunk_start = chunk_start;
@@ -5051,14 +5049,14 @@ mod tests {
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size: chunk_size,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let data_root = tx_header.data_tree_root;
+        let data_root = tx_header.data_root;
         let data_key = tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING);
         db.update(|wtx| {
             db.update_cache_eyre(|cache_tx| {
@@ -5075,7 +5073,7 @@ mod tests {
             })
         })??;
         let chunk = UnpackedChunk {
-            data_tree_root: data_root,
+            data_root,
             data_size: chunk_size,
             data_path: Base64(vec![]),
             bytes: Base64(vec![2_u8; 8]),
@@ -5275,7 +5273,7 @@ mod tests {
         let cached = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: H256::random(),
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size: case.tx_chunks * chunk_size,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
@@ -5290,7 +5288,7 @@ mod tests {
                     let prior = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                         tx: DataTransactionHeaderV1 {
                             id: H256::random(),
-                            data_tree_root: DataTreeRoot(H256::random()),
+                            data_root: DataRoot(H256::random()),
                             data_size: chunks * chunk_size,
                             ledger_id: DataLedger::Submit.into(),
                             ..Default::default()
@@ -5659,14 +5657,14 @@ mod tests {
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size: chunk_size,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let data_root = tx_header.data_tree_root;
+        let data_root = tx_header.data_root;
         let data_key = tx_header.data_commitment(&irys_types::data_tree::Geometry::TESTING);
         let local_address = config.irys_signer().address();
         db.update(|wtx| {
@@ -5684,7 +5682,7 @@ mod tests {
             })
         })??;
         let chunk = UnpackedChunk {
-            data_tree_root: data_root,
+            data_root,
             data_size: chunk_size,
             data_path: Base64(vec![]),
             bytes: Base64(vec![2_u8; 8]),
@@ -5782,7 +5780,7 @@ mod tests {
                     .expect("old tx");
                 let old_tx = signer.sign_transaction(old_tx).expect("sign old tx");
                 eyre::ensure!(
-                    old_tx.header.data_tree_root != data_root,
+                    old_tx.header.data_root != data_root,
                     "fixture old root collided with the cached root"
                 );
                 let (_tx_root, proofs) =
@@ -5800,7 +5798,7 @@ mod tests {
                     .data_root_and_tx_offset_at(partition_zero)?
                     .map(|(_, root, _)| root);
                 eyre::ensure!(
-                    named == Some(old_tx.header.data_tree_root),
+                    named == Some(old_tx.header.data_root),
                     "fixture index does not name the old root at partition offset 0, got {named:?}"
                 );
             }
@@ -5971,13 +5969,13 @@ mod tests {
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 data_size: 32,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
         });
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 32,
             data_path: Base64(vec![1]),
             bytes: Base64(vec![7_u8; 32]),
@@ -6137,7 +6135,7 @@ mod tests {
         let tx_header_old = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 data_size: 64,
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
@@ -6145,7 +6143,7 @@ mod tests {
         let tx_header_new = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 data_size: 64,
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
@@ -6168,7 +6166,7 @@ mod tests {
         })??;
 
         let mk_chunk = |data_root: irys_types::H256, offset: u32, byte: u8| UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: Base64(vec![]),
             bytes: Base64(vec![byte; 8]),
@@ -6177,7 +6175,7 @@ mod tests {
 
         db.update_cache(|wtx| {
             // Manually insert index and chunk entries with controlled timestamps
-            let chunk_old = mk_chunk(tx_header_old.data_tree_root.0, 0, 10);
+            let chunk_old = mk_chunk(tx_header_old.data_root.0, 0, 10);
             let hash_old = irys_types::data_tree::chunk_key(
                 tx_header_old.data_commitment(&irys_types::data_tree::Geometry::TESTING),
                 chunk_old.tx_offset,
@@ -6215,7 +6213,7 @@ mod tests {
                     address,
                 )?,
             )?;
-            let chunk_new = mk_chunk(tx_header_new.data_tree_root.0, 0, 11);
+            let chunk_new = mk_chunk(tx_header_new.data_root.0, 0, 11);
             let hash_new = irys_types::data_tree::chunk_key(
                 tx_header_new.data_commitment(&irys_types::data_tree::Geometry::TESTING),
                 chunk_new.tx_offset,
@@ -6332,7 +6330,7 @@ mod tests {
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 data_size: 64,
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),
@@ -6349,14 +6347,14 @@ mod tests {
                 &irys_types::data_tree::Geometry::TESTING,
             )?;
             let c0 = UnpackedChunk {
-                data_tree_root: tx_header.data_tree_root,
+                data_root: tx_header.data_root,
                 data_size: tx_header.data_size,
                 data_path: Base64(vec![1]),
                 bytes: Base64(vec![7_u8; 8]),
                 tx_offset: TxChunkOffset::from(0_u32),
             };
             let c1 = UnpackedChunk {
-                data_tree_root: tx_header.data_tree_root,
+                data_root: tx_header.data_root,
                 data_size: tx_header.data_size,
                 data_path: Base64(vec![2]),
                 bytes: Base64(vec![8_u8; 8]),
@@ -6541,7 +6539,7 @@ mod tests {
         let local_addr = signer.address();
 
         db.update_cache(|wtx| {
-            let ingress_proof = test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
+            let ingress_proof = test_ingress_proof(tx_header.data_root, tx_header.data_size);
             store_test_ingress_proof(
                 wtx,
                 &ingress_proof,
@@ -6609,10 +6607,10 @@ mod tests {
         // Construct a CDR with empty txid_set directly — the only state
         // reachable by `(horizon=None, all_txs_confirmed=true)` after the
         // pending-tx guard.
-        let data_tree_root = DataTreeRoot::default();
+        let data_root = DataRoot::default();
         let data_commitment = irys_types::data_tree::data_commitment(
             &irys_types::data_tree::Geometry::TESTING,
-            data_tree_root,
+            data_root,
             64,
         );
         let cdr = CachedDataRoot {
@@ -6621,7 +6619,7 @@ mod tests {
             block_set: vec![],
             expiry_height: None,
             cached_at: irys_types::UnixTimestamp::now()?,
-            data_tree_root,
+            data_root,
         };
         db.update_cache(|wtx| -> eyre::Result<()> {
             wtx.put::<CachedDataRoots>(data_commitment, cdr)?;
@@ -6713,7 +6711,7 @@ mod tests {
         let signer = config.irys_signer();
         let local_addr = signer.address();
         db.update_cache(|wtx| {
-            let ingress_proof = test_ingress_proof(tx_header.data_tree_root, tx_header.data_size);
+            let ingress_proof = test_ingress_proof(tx_header.data_root, tx_header.data_size);
             wtx.put::<IngressProofs>(
                 ingress_proof.tx_id,
                 irys_database::tables::CompactCachedIngressProof(
@@ -6802,7 +6800,7 @@ mod tests {
             DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                 tx: DataTransactionHeaderV1 {
                     id,
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                     data_size: 64,
                     ..Default::default()
                 },
@@ -6895,10 +6893,10 @@ mod tests {
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
 
         // A shared data_commitment for all three proofs.
-        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = DataRoot(H256::random());
         let data_commitment = irys_types::data_tree::data_commitment(
             &irys_types::data_tree::Geometry::TESTING,
-            data_tree_root,
+            data_root,
             64,
         );
         // A txid that will live in the CDR's txid_set and remain unpromoted.
@@ -6929,7 +6927,7 @@ mod tests {
                     block_set: vec![],
                     expiry_height: None,
                     cached_at: irys_types::UnixTimestamp::now()?,
-                    data_tree_root,
+                    data_root,
                 };
                 cache_tx.put::<CachedDataRoots>(data_commitment, cdr)?;
 
@@ -6937,7 +6935,7 @@ mod tests {
                 let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                     tx: DataTransactionHeaderV1 {
                         id: txid,
-                        data_tree_root,
+                        data_root,
                         data_size: 64,
                         ..Default::default()
                     },
@@ -6947,7 +6945,7 @@ mod tests {
 
                 // Two valid proofs (known anchor → not expired).
                 let make_proof = |anchor: H256| {
-                    let mut p = test_ingress_proof(data_tree_root, 64);
+                    let mut p = test_ingress_proof(data_root, 64);
                     p.tx_id = txid;
                     p.anchor = anchor;
                     p
@@ -7037,13 +7035,13 @@ mod tests {
 
         let geometry = irys_types::data_tree::Geometry::TESTING;
         let mut roots = [
-            DataTreeRoot(H256::from([0x01; 32])),
-            DataTreeRoot(H256::from([0xFE; 32])),
+            DataRoot(H256::from([0x01; 32])),
+            DataRoot(H256::from([0xFE; 32])),
         ]
-        .map(|data_tree_root| {
+        .map(|data_root| {
             (
-                irys_types::data_tree::data_commitment(&geometry, data_tree_root, 64),
-                data_tree_root,
+                irys_types::data_tree::data_commitment(&geometry, data_root, 64),
+                data_root,
             )
         });
         roots.sort_by_key(|(data_commitment, _)| *data_commitment);
@@ -7053,7 +7051,7 @@ mod tests {
 
         db.update(|wtx| -> eyre::Result<()> {
             db.update_cache_eyre(|cache_tx| {
-                for (data_commitment, data_tree_root) in roots {
+                for (data_commitment, data_root) in roots {
                     let txid = data_commitment.0;
                     cache_tx.put::<CachedDataRoots>(
                         data_commitment,
@@ -7063,7 +7061,7 @@ mod tests {
                             block_set: vec![],
                             expiry_height: None,
                             cached_at: irys_types::UnixTimestamp::now()?,
-                            data_tree_root,
+                            data_root,
                         },
                     )?;
                     database::insert_tx_header(
@@ -7071,14 +7069,14 @@ mod tests {
                         &DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                             tx: DataTransactionHeaderV1 {
                                 id: txid,
-                                data_tree_root,
+                                data_root,
                                 data_size: 64,
                                 ..Default::default()
                             },
                             metadata: DataTransactionMetadata::new(),
                         }),
                     )?;
-                    let mut proof = test_ingress_proof(data_tree_root, 64);
+                    let mut proof = test_ingress_proof(data_root, 64);
                     proof.tx_id = txid;
                     proof.anchor = invalid_anchor;
                     store_test_ingress_proof(
@@ -7220,7 +7218,7 @@ mod tests {
         })?;
         let deletable_tx = H256::repeat_byte(0x61);
         fixture.db.update_cache_eyre(|tx| {
-            let mut proof = test_ingress_proof(DataTreeRoot(H256::random()), 64);
+            let mut proof = test_ingress_proof(DataRoot(H256::random()), 64);
             proof.tx_id = deletable_tx;
             proof.anchor = H256::random();
             let commitment = proof.data_commitment(&fixture.task.config.data_tree_geometry())?;
@@ -7232,7 +7230,7 @@ mod tests {
                     block_set: Vec::new(),
                     expiry_height: None,
                     cached_at: UnixTimestamp::now()?,
-                    data_tree_root: proof.data_tree_root,
+                    data_root: proof.data_root,
                 },
             )?;
             store_test_ingress_proof(
@@ -7565,10 +7563,10 @@ mod tests {
 
         let data_size: u64 = 64;
         let chunk_count = config.data_tree_geometry().chunk_count(data_size)?;
-        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = DataRoot(H256::random());
         let data_commitment = irys_types::data_tree::data_commitment(
             &irys_types::data_tree::Geometry::TESTING,
-            data_tree_root,
+            data_root,
             data_size,
         );
         let txid = H256::zero();
@@ -7635,7 +7633,7 @@ mod tests {
                     block_set: vec![valid_anchor],
                     expiry_height: None,
                     cached_at: irys_types::UnixTimestamp::now()?,
-                    data_tree_root,
+                    data_root,
                 };
                 cache_tx.put::<CachedDataRoots>(data_commitment, cdr)?;
 
@@ -7643,7 +7641,7 @@ mod tests {
                 let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                     tx: DataTransactionHeaderV1 {
                         id: txid,
-                        data_tree_root,
+                        data_root,
                         data_size,
                         ..Default::default()
                     },
@@ -7657,7 +7655,7 @@ mod tests {
                         .map_err(|e| eyre::eyre!("set_data_tx_promoted_height: {e:?}"))?;
                 }
 
-                let mut author_proof = test_ingress_proof(data_tree_root, data_size);
+                let mut author_proof = test_ingress_proof(data_root, data_size);
                 author_proof.anchor = author_anchor;
                 store_test_ingress_proof(
                     cache_tx,
@@ -7666,7 +7664,7 @@ mod tests {
                     &irys_types::data_tree::Geometry::TESTING,
                 )?;
 
-                let mut sibling_proof = test_ingress_proof(data_tree_root, data_size);
+                let mut sibling_proof = test_ingress_proof(data_root, data_size);
                 sibling_proof.anchor = valid_anchor;
                 store_test_ingress_proof(
                     cache_tx,
@@ -7700,7 +7698,7 @@ mod tests {
                     irys_database::cache_chunk(
                         cache_tx,
                         &UnpackedChunk {
-                            data_tree_root,
+                            data_root,
                             data_size,
                             data_path: Base64::default(),
                             bytes: Base64(vec![7_u8; 32]),
@@ -7863,10 +7861,10 @@ mod tests {
         let db = DatabaseProvider::for_testing(_temp_dir.path(), &_temp_dir.path().join("cache"))?;
 
         // Shared data_commitment for all three proofs.
-        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = DataRoot(H256::random());
         let data_commitment = irys_types::data_tree::data_commitment(
             &irys_types::data_tree::Geometry::TESTING,
-            data_tree_root,
+            data_root,
             64,
         );
         // A txid present in the CDR's txid_set; promoted_height = None → any_unpromoted = true.
@@ -7897,7 +7895,7 @@ mod tests {
                     block_set: vec![],
                     expiry_height: None,
                     cached_at: irys_types::UnixTimestamp::now()?,
-                    data_tree_root,
+                    data_root,
                 };
                 cache_tx.put::<CachedDataRoots>(data_commitment, cdr)?;
 
@@ -7905,7 +7903,7 @@ mod tests {
                 let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                     tx: DataTransactionHeaderV1 {
                         id: txid,
-                        data_tree_root,
+                        data_root,
                         data_size: 64,
                         ..Default::default()
                     },
@@ -7914,7 +7912,7 @@ mod tests {
                 database::insert_tx_header(wtx, &tx_header)?;
 
                 let make_proof = |anchor: H256| {
-                    let mut p = test_ingress_proof(data_tree_root, 64);
+                    let mut p = test_ingress_proof(data_root, 64);
                     p.tx_id = txid;
                     p.anchor = anchor;
                     p
@@ -8082,7 +8080,7 @@ mod tests {
                     block_set: vec![],
                     expiry_height: Some(expiry_height),
                     cached_at: irys_types::UnixTimestamp::now()?,
-                    data_tree_root: Default::default(),
+                    data_root: Default::default(),
                 };
                 wtx.put::<CachedDataRoots>(data_commitment, cdr)?;
             }
@@ -8290,7 +8288,7 @@ mod tests {
             block_set: vec![],
             expiry_height: Some(100),
             cached_at: irys_types::UnixTimestamp::now()?,
-            data_tree_root: Default::default(),
+            data_root: Default::default(),
         };
         db.update_cache(|wtx| -> eyre::Result<()> {
             wtx.put::<CachedDataRoots>(data_commitment, cdr)?;
@@ -8309,10 +8307,10 @@ mod tests {
         let temp_dir = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(temp_dir.path(), &temp_dir.path().join("cache"))?;
 
-        let data_tree_root = DataTreeRoot::default();
+        let data_root = DataRoot::default();
         let data_commitment = irys_types::data_tree::data_commitment(
             &irys_types::data_tree::Geometry::TESTING,
-            data_tree_root,
+            data_root,
             64,
         );
         let cdr = CachedDataRoot {
@@ -8321,7 +8319,7 @@ mod tests {
             block_set: vec![],
             expiry_height: Some(1),
             cached_at: irys_types::UnixTimestamp::now()?,
-            data_tree_root,
+            data_root,
         };
         db.update_cache(|wtx| -> eyre::Result<()> {
             wtx.put::<CachedDataRoots>(data_commitment, cdr)?;
@@ -8344,7 +8342,7 @@ mod tests {
 
         // A local proof lands after the scan; the write-phase re-check must veto.
         db.update_cache(|wtx| -> eyre::Result<()> {
-            let proof = test_ingress_proof(data_tree_root, 64);
+            let proof = test_ingress_proof(data_root, 64);
             store_test_ingress_proof(
                 wtx,
                 &proof,
@@ -8392,7 +8390,7 @@ mod tests {
             block_set: vec![H256::random()],
             expiry_height: Some(1),
             cached_at: irys_types::UnixTimestamp::now()?,
-            data_tree_root: Default::default(),
+            data_root: Default::default(),
         };
         db.update_cache(|wtx| -> eyre::Result<()> {
             wtx.put::<CachedDataRoots>(data_commitment, cdr)?;

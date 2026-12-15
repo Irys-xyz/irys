@@ -11,7 +11,7 @@ use irys_domain::{
     get_overlapped_storage_modules,
 };
 use irys_storage::ie;
-use irys_types::DataTreeRoot;
+use irys_types::DataRoot;
 use irys_types::{
     Base64, BlockHash, Config, DataCommitment, DataLedger, DataTransactionHeader,
     DataTransactionLedger, H256, IrysBlockHeader, LedgerChunkOffset, LedgerChunkRange, Proof,
@@ -481,7 +481,7 @@ fn load_chunks_for_migration(
     db: &DatabaseProvider,
     target_ledger: DataLedger,
     data_commitment: DataCommitment,
-    data_tree_root: DataTreeRoot,
+    data_root: DataRoot,
     data_size: u64,
     tx_start: TxChunkOffset,
     count: usize,
@@ -495,11 +495,7 @@ fn load_chunks_for_migration(
         match get_cached_chunk(db, data_commitment, tx_offset) {
             Ok(Some((_metadata, cached))) if cached.chunk.is_some() => {
                 match validate_chunk_for_migration(
-                    cached,
-                    data_tree_root,
-                    data_size,
-                    tx_offset,
-                    &geometry,
+                    cached, data_root, data_size, tx_offset, &geometry,
                 ) {
                     Ok(chunk) => bodies[step] = Some(chunk),
                     Err(error) => {
@@ -530,7 +526,7 @@ fn load_chunks_for_migration(
         match fill_submit_misses(
             storage_modules_guard,
             data_commitment,
-            data_tree_root,
+            data_root,
             data_size,
             tx_start,
             &misses,
@@ -662,7 +658,7 @@ fn wait_after_submit_index_lookup() {
 fn fill_submit_misses(
     storage_modules_guard: &StorageModulesReadGuard,
     data_commitment: DataCommitment,
-    data_tree_root: DataTreeRoot,
+    data_root: DataRoot,
     data_size: u64,
     tx_start: TxChunkOffset,
     misses: &[usize],
@@ -765,7 +761,7 @@ fn fill_submit_misses(
                 match validate_chunk_parts_for_migration(
                     body.data_path,
                     body.bytes,
-                    data_tree_root,
+                    data_root,
                     data_size,
                     tx_offset,
                     geometry,
@@ -921,7 +917,7 @@ fn write_chunk_to_module(
             e => {
                 error!(
                     "Failed to write chunk for data_root {:?} chunk_offset {} data_size {}: {:?}",
-                    chunk.data_tree_root, chunk.tx_offset, chunk.data_size, e
+                    chunk.data_root, chunk.tx_offset, chunk.data_size, e
                 );
                 MigrationError::ChunkDataWrite
             }
@@ -945,7 +941,7 @@ fn write_chunks_to_module(
 
 pub(crate) fn validate_chunk_for_migration(
     cached: CachedChunk,
-    data_tree_root: DataTreeRoot,
+    data_root: DataRoot,
     data_size: u64,
     chunk_offset: TxChunkOffset,
     geometry: &Geometry,
@@ -953,13 +949,13 @@ pub(crate) fn validate_chunk_for_migration(
     let bytes = cached.chunk.ok_or_else(|| {
         MigrationError::Other(format!(
             "cached chunk body missing for {} offset {}",
-            data_tree_root, chunk_offset
+            data_root, chunk_offset
         ))
     })?;
     validate_chunk_parts_for_migration(
         cached.data_path,
         bytes,
-        data_tree_root,
+        data_root,
         data_size,
         chunk_offset,
         geometry,
@@ -969,14 +965,14 @@ pub(crate) fn validate_chunk_for_migration(
 pub(crate) fn validate_chunk_parts_for_migration(
     data_path: Base64,
     bytes: Base64,
-    data_tree_root: DataTreeRoot,
+    data_root: DataRoot,
     data_size: u64,
     chunk_offset: TxChunkOffset,
     geometry: &Geometry,
 ) -> Result<UnpackedChunk, MigrationError> {
     verify_data_chunk(
         geometry,
-        data_commitment(geometry, data_tree_root, data_size),
+        data_commitment(geometry, data_root, data_size),
         data_size,
         chunk_offset,
         &bytes.0,
@@ -985,11 +981,11 @@ pub(crate) fn validate_chunk_parts_for_migration(
     .map_err(|error| {
         MigrationError::Other(format!(
             "chunk failed revalidation for {} offset {}: {error}",
-            data_tree_root, chunk_offset
+            data_root, chunk_offset
         ))
     })?;
     Ok(UnpackedChunk {
-        data_tree_root,
+        data_root,
         data_size,
         data_path,
         bytes,
@@ -1188,9 +1184,9 @@ mod tests {
     use irys_storage::{ie, ii};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{
-        BlockIndexItem, ConsensusConfig, DataCommitment, DataTransaction, DataTransactionHeaderV1,
-        DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, DataTreeRoot, H256List,
-        IrysAddress, LedgerChunkOffset, LedgerChunkRange, LedgerIndexItem, NodeConfig,
+        BlockIndexItem, ConsensusConfig, DataCommitment, DataRoot, DataTransaction,
+        DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionMetadata,
+        H256List, IrysAddress, LedgerChunkOffset, LedgerChunkRange, LedgerIndexItem, NodeConfig,
         PartitionChunkOffset, RelativeChunkOffset, irys::IrysSigner,
         partition::PartitionAssignment, partition_chunk_offset_ie,
     };
@@ -1310,7 +1306,7 @@ mod tests {
 
     fn add_test_placement(
         storage: &StorageModule,
-        data_tree_root: DataTreeRoot,
+        data_root: DataRoot,
         data_commitment: DataCommitment,
         offset: PartitionChunkOffset,
         data_size: u64,
@@ -1321,7 +1317,7 @@ mod tests {
             tx.add_tx_leaf_binding(
                 tx_path_hash,
                 &TxLeafBinding {
-                    data_root: data_tree_root.0,
+                    data_root: data_root.0,
                     prefix_hash: H256::zero(),
                     data_commitment,
                 },
@@ -1332,7 +1328,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(i32::try_from(*offset)?),
                     data_size,
-                    data_tree_root,
+                    data_root,
                 },
             )
         })
@@ -2134,7 +2130,7 @@ mod tests {
         let sibling = PartitionChunkOffset::from(1);
         add_test_placement(
             &f.sm,
-            f.tx.header.data_tree_root,
+            f.tx.header.data_root,
             f.tx.header.data_commitment(&f.config.data_tree_geometry()),
             sibling,
             f.tx.header.data_size,
@@ -2229,7 +2225,7 @@ mod tests {
         let sibling = PartitionChunkOffset::from(sibling_at);
         add_test_placement(
             &f.sm,
-            f.tx.header.data_tree_root,
+            f.tx.header.data_root,
             f.tx.header.data_commitment(&f.config.data_tree_geometry()),
             sibling,
             f.tx.header.data_size,
@@ -2743,7 +2739,7 @@ mod tests {
         let data_root = H256::random();
         let data_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: SPAN * chunk_size,
                 ..Default::default()
             },
@@ -2843,7 +2839,7 @@ mod tests {
         let data_root = H256::random();
         let data_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: SPAN * chunk_size,
                 ..Default::default()
             },
@@ -2905,7 +2901,7 @@ mod tests {
         f.sm.pack_with_zeros();
         f.index()?;
         let chunk = UnpackedChunk {
-            data_tree_root: f.tx.header.data_tree_root,
+            data_root: f.tx.header.data_root,
             data_size: f.tx.header.data_size,
             data_path: f.tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
             bytes: Base64(f.data.clone()),
@@ -3131,7 +3127,7 @@ mod tests {
             &f.db,
             DataLedger::Publish,
             f.tx.header.data_commitment(&f.config.data_tree_geometry()),
-            f.tx.header.data_tree_root,
+            f.tx.header.data_root,
             f.tx.header.data_size,
             TxChunkOffset::from(18),
             3,
@@ -3175,7 +3171,7 @@ mod tests {
         fill_submit_misses(
             &guard,
             f.tx.header.data_commitment(&f.config.data_tree_geometry()),
-            f.tx.header.data_tree_root,
+            f.tx.header.data_root,
             f.tx.header.data_size,
             TxChunkOffset::from(19),
             &[0, 1],
@@ -3207,7 +3203,7 @@ mod tests {
         fill_submit_misses(
             &f.guard,
             f.tx.header.data_commitment(&f.config.data_tree_geometry()),
-            f.tx.header.data_tree_root,
+            f.tx.header.data_root,
             f.tx.header.data_size,
             TxChunkOffset::from(0),
             &[0, 1],
@@ -3232,13 +3228,13 @@ mod tests {
         let f = fixture(1, Some(u64::MAX))?;
         let geometry = f.config.data_tree_geometry();
         let data_commitment = f.tx.header.data_commitment(&geometry);
-        let data_tree_root = f.tx.header.data_tree_root;
+        let data_root = f.tx.header.data_root;
         let data_size = f.tx.header.data_size;
         let mut bodies = vec![None];
         assert!(!fill_submit_misses(
             &f.guard,
             data_commitment,
-            data_tree_root,
+            data_root,
             data_size,
             TxChunkOffset::from(0),
             &[0],
@@ -3262,7 +3258,7 @@ mod tests {
             let unread = fill_submit_misses(
                 &guard,
                 data_commitment,
-                data_tree_root,
+                data_root,
                 data_size,
                 TxChunkOffset::from(0),
                 &[0],
@@ -3311,7 +3307,7 @@ mod tests {
         let guard = f.guard.clone();
         let geometry = f.config.data_tree_geometry();
         let data_commitment = f.tx.header.data_commitment(&geometry);
-        let data_tree_root = f.tx.header.data_tree_root;
+        let data_root = f.tx.header.data_root;
         let data_size = f.tx.header.data_size;
         let worker = std::thread::spawn(move || {
             SUBMIT_INDEX_BODY_PAUSE.with(|slot| *slot.borrow_mut() = Some(gate_worker));
@@ -3319,7 +3315,7 @@ mod tests {
             let unread = fill_submit_misses(
                 &guard,
                 data_commitment,
-                data_tree_root,
+                data_root,
                 data_size,
                 TxChunkOffset::from(0),
                 &[0],

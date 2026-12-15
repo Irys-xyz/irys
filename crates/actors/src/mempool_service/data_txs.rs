@@ -27,7 +27,7 @@ impl Inner {
     // Performs duplicate detection, signature validation, anchor validation, expiry computation,
     // and ledger parsing. Returns the resolved ledger and the computed expiry height.
     #[inline]
-    #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_tree_root))]
+    #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_root))]
     async fn precheck_data_ingress_common(
         &self,
         tx: &DataTransactionHeader,
@@ -133,7 +133,7 @@ impl Inner {
     // Shared post-processing: insert into mempool, cache data_commitment with expiry,
     // process any pending chunks, and gossip the transaction.
     #[inline]
-    #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_tree_root, expiry_height = expiry_height))]
+    #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_root, expiry_height = expiry_height))]
     async fn postprocess_data_ingress(
         &self,
         tx: &DataTransactionHeader,
@@ -162,14 +162,14 @@ impl Inner {
         metrics::record_data_tx_ingested();
         Ok(())
     }
-    #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_tree_root))]
+    #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_root))]
     pub async fn handle_data_tx_ingress_message_gossip(
         &self,
         tx: DataTransactionHeader,
     ) -> Result<(), TxIngressError> {
         debug!(
             tx.id = ?tx.id,
-            tx.data_root = ?tx.data_tree_root,
+            tx.data_root = ?tx.data_root,
             "Received data tx from Gossip"
         );
 
@@ -231,14 +231,14 @@ impl Inner {
             .await
     }
 
-    #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_tree_root))]
+    #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_root))]
     pub async fn handle_data_tx_ingress_message_api(
         &self,
         mut tx: DataTransactionHeader,
     ) -> Result<(), TxIngressError> {
         debug!(
             tx.id = ?tx.id,
-            tx.data_root = ?tx.data_tree_root,
+            tx.data_root = ?tx.data_root,
             "Received data tx from API"
         );
 
@@ -487,7 +487,7 @@ impl Inner {
     }
 
     /// Caches data_commitment with expiry, logging success/failure.
-    #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_tree_root, expiry_height = expiry_height))]
+    #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_root, expiry_height = expiry_height))]
     fn cache_data_root_with_expiry(&self, tx: &DataTransactionHeader, expiry_height: u64) {
         let geometry = self.config.data_tree_geometry();
         match self
@@ -496,7 +496,7 @@ impl Inner {
         {
             Ok(()) => {
                 info!(
-                    data_root = %tx.data_tree_root,
+                    data_root = %tx.data_root,
                     tx.id = %tx.id,
                     source = "tx_ingress",
                     expiry_height,
@@ -512,7 +512,7 @@ impl Inner {
             }
             Err(db_error) => {
                 error!(
-                    data_root = %tx.data_tree_root,
+                    data_root = %tx.data_root,
                     tx.id = %tx.id,
                     source = "tx_ingress",
                     expiry_height,
@@ -626,7 +626,7 @@ fn record_data_root_expiry(
 mod tests {
     use super::*;
     use irys_database::DatabaseProviderTestExt as _;
-    use irys_types::{ConsensusConfig, DataTreeRoot, H256};
+    use irys_types::{ConsensusConfig, DataRoot, H256};
 
     /// A later tx on a shared data commitment with an older anchor must not lower its expiry.
     #[test]
@@ -636,11 +636,11 @@ mod tests {
             irys_database::DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache"))?;
         let consensus = ConsensusConfig::testing();
         let geometry = consensus.data_tree_geometry()?;
-        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = DataRoot(H256::random());
         let make_tx = || {
             let mut tx = DataTransactionHeader::new(&consensus);
             tx.id = H256::random();
-            tx.data_tree_root = data_tree_root;
+            tx.data_root = data_root;
             tx
         };
         let data_commitment = make_tx().data_commitment(&geometry);

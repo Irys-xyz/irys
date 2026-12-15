@@ -188,7 +188,7 @@ impl GossipCache {
 mod tests {
     use super::*;
     use irys_types::{
-        Base64, ConsensusConfig, DataTreeRoot, TxChunkOffset, UnpackedChunk, data_tree::Geometry,
+        Base64, ConsensusConfig, DataRoot, TxChunkOffset, UnpackedChunk, data_tree::Geometry,
         ingress::generate_ingress_proof_from_root, irys::IrysSigner,
     };
 
@@ -198,7 +198,7 @@ mod tests {
     fn seen_cache_tells_two_indices_apart() {
         let geometry = Geometry::TESTING;
         let chunk_at = |index: u32| UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256([0x42; 32])),
+            data_root: DataRoot(H256([0x42; 32])),
             data_size: 16,
             data_path: Base64(vec![1, 2, 3]),
             bytes: Base64(vec![9_u8; 8]),
@@ -226,7 +226,7 @@ mod tests {
         let first = generate_ingress_proof_from_root(
             &signer,
             tx_id,
-            DataTreeRoot(H256::random()),
+            DataRoot(H256::random()),
             config.chunk_size,
             0,
             1,
@@ -238,7 +238,7 @@ mod tests {
         let reanchored = generate_ingress_proof_from_root(
             &signer,
             tx_id,
-            first.data_tree_root,
+            first.data_root,
             first.data_size,
             first.chunk_start,
             first.chunk_end,

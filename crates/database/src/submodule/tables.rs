@@ -1,6 +1,6 @@
 use crate::metadata::MetadataKey;
 use irys_types::{
-    ChunkDataPath, DataCommitment, DataTreeRoot, H256, PartitionChunkOffset, RelativeChunkOffset,
+    ChunkDataPath, DataCommitment, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset,
     TxPath, TxPathHash,
 };
 use paste::paste;
@@ -206,8 +206,8 @@ pub struct PackedOffsetRow {
 /// interval stored for this submodule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
-    pub data_tree_root: DataTreeRoot,
-    /// Key of the placement's data: `data_tree_root` and `data_size` under
+    pub data_root: DataRoot,
+    /// Key of the placement's data: `data_root` and `data_size` under
     /// the consensus geometry.
     pub data_commitment: DataCommitment,
     pub tx_start_offset: RelativeChunkOffset,
@@ -245,7 +245,7 @@ pub struct DataRootInfo {
     pub data_size: u64, // The data_size from the data transaction that paid to store the data_commitment at this start_offset
     /// Root of the data tree. The row key is the commitment of this root and
     /// `data_size`; the root is kept to build chunks for serving.
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
 }
 
 /// The `(data_root, prefix_hash)` a tx_path leaf folds from. Stored per tx_path hash so
@@ -267,7 +267,7 @@ pub struct PendingBodyMigration {
     /// Which data owes bytes at this placement. It keys the chunk cache.
     pub data_commitment: DataCommitment,
     /// Root of that data's tree. The worker checks each body against it.
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
     /// `data_size` of the paying tx; gives the worker its chunk count without a
     /// second lookup.
     pub data_size: u64,
@@ -291,14 +291,14 @@ impl PartialOrd for DataRootInfo {
 }
 
 /// Orders DataRootInfo by start_offset in ascending order, then by data_size,
-/// then by data_tree_root.
+/// then by data_root.
 /// Includes every field so the order agrees with the derived `Eq`.
 impl Ord for DataRootInfo {
     fn cmp(&self, other: &Self) -> Ordering {
         self.start_offset
             .cmp(&other.start_offset)
             .then(self.data_size.cmp(&other.data_size))
-            .then(self.data_tree_root.cmp(&other.data_tree_root))
+            .then(self.data_root.cmp(&other.data_root))
     }
 }
 
@@ -352,7 +352,7 @@ mod tests {
         let info = |start_offset: i32, data_size: u64| DataRootInfo {
             start_offset: RelativeChunkOffset(start_offset),
             data_size,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         };
         let mut infos = vec![info(5, 9), info(5, 3), info(2, 7), info(5, 9)];
         infos.sort_unstable();

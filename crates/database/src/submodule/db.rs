@@ -1043,7 +1043,7 @@ mod tests {
     use irys_types::H256;
     use irys_types::PartitionChunkOffset;
     use irys_types::RelativeChunkOffset;
-    use irys_types::{DataCommitment, DataTreeRoot};
+    use irys_types::{DataCommitment, DataRoot};
     use reth_db::Database as _;
     use reth_db::mdbx::DatabaseArguments;
     use reth_db::transaction::DbTx as _;
@@ -1053,7 +1053,7 @@ mod tests {
         let info = DataRootInfo {
             start_offset: RelativeChunkOffset(0),
             data_size: (i32::MAX as u64) + 1,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         };
         let err = super::placement_overlaps_inclusive_span(
             &info,
@@ -1067,7 +1067,7 @@ mod tests {
         let narrow = DataRootInfo {
             start_offset: RelativeChunkOffset(0),
             data_size: 1,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         };
         let err = super::placement_overlaps_inclusive_span(
             &narrow,
@@ -1084,7 +1084,7 @@ mod tests {
         let info = DataRootInfo {
             start_offset: RelativeChunkOffset(0),
             data_size: 10,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         };
         assert!(super::placement_overlaps_inclusive_span(
             &info,
@@ -1107,7 +1107,7 @@ mod tests {
         let negative = DataRootInfo {
             start_offset: RelativeChunkOffset(-2),
             data_size: 3,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         };
         assert!(super::placement_overlaps_inclusive_span(
             &negative,
@@ -1141,27 +1141,27 @@ mod tests {
             DataRootInfo {
                 start_offset: RelativeChunkOffset(0),
                 data_size: 0,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             },
             DataRootInfo {
                 start_offset: RelativeChunkOffset(-20),
                 data_size: 100,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             },
             DataRootInfo {
                 start_offset: RelativeChunkOffset(10000),
                 data_size: 4000,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             },
             DataRootInfo {
                 start_offset: RelativeChunkOffset(i32::MIN),
                 data_size: u64::MAX,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             },
             DataRootInfo {
                 start_offset: RelativeChunkOffset(i32::MAX),
                 data_size: u64::MAX,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             },
         ];
         let data_root = H256::zero();
@@ -1182,7 +1182,7 @@ mod tests {
         let new_data_root_info = DataRootInfo {
             start_offset: RelativeChunkOffset(1),
             data_size: 100,
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
         };
 
         db.update_eyre(|tx| {
@@ -1220,7 +1220,7 @@ mod tests {
     fn job(data_root: H256, start_offset: i32, block_height: u64) -> PendingBodyMigration {
         PendingBodyMigration {
             data_commitment: DataCommitment(data_root),
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 4_430_000_000,
             start_offset: RelativeChunkOffset(start_offset),
             block_height,
@@ -1237,7 +1237,7 @@ mod tests {
         let a = job(H256::random(), -20, 29_875);
         let b = PendingBodyMigration {
             data_commitment: DataCommitment(H256::random()),
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_root: DataRoot(H256::random()),
             data_size: u64::MAX,
             start_offset: RelativeChunkOffset(i32::MIN),
             block_height: u64::MAX,

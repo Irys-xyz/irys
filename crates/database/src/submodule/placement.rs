@@ -6,7 +6,7 @@
 
 use eyre::eyre;
 use irys_types::{
-    Base64, DataCommitment, DataTransactionLedger, DataTreeRoot, H256, PartitionChunkOffset,
+    Base64, DataCommitment, DataRoot, DataTransactionLedger, H256, PartitionChunkOffset,
     ProofDeserialize as _, RelativeChunkOffset, get_leaf_proof,
 };
 
@@ -145,7 +145,7 @@ fn placements_for_interval<R: SubmoduleRead + ?Sized>(
     query_start: PartitionChunkOffset,
     query_end: PartitionChunkOffset,
 ) -> eyre::Result<Vec<Placement>> {
-    let Some((data_tree_root, data_commitment)) =
+    let Some((data_root, data_commitment)) =
         data_root_for_stored_path(reader, interval.tx_path_hash)?
     else {
         return Ok(Vec::new());
@@ -177,7 +177,7 @@ fn placements_for_interval<R: SubmoduleRead + ?Sized>(
             continue;
         };
         out.push(Placement {
-            data_tree_root,
+            data_root,
             data_commitment,
             tx_start_offset: info.start_offset,
             data_size: info.data_size,
@@ -226,7 +226,7 @@ fn covering_info(
 fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
     reader: &R,
     tx_path_hash: H256,
-) -> eyre::Result<Option<(DataTreeRoot, DataCommitment)>> {
+) -> eyre::Result<Option<(DataRoot, DataCommitment)>> {
     let Some(tx_path) = reader.get_full_tx_path(tx_path_hash)? else {
         return Ok(None);
     };
@@ -245,10 +245,7 @@ fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
         binding.data_root,
         binding.prefix_hash,
     );
-    Ok(Some((
-        DataTreeRoot(binding.data_root),
-        binding.data_commitment,
-    )))
+    Ok(Some((DataRoot(binding.data_root), binding.data_commitment)))
 }
 
 #[cfg(test)]
@@ -260,7 +257,7 @@ mod tests {
         let infos = [DataRootInfo {
             start_offset: RelativeChunkOffset(0),
             data_size: 1,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         }];
         let err = covering_info(&infos, PartitionChunkOffset((i32::MAX as u32) + 1))
             .expect_err("offset above i32::MAX");

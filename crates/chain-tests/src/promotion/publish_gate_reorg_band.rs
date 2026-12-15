@@ -80,7 +80,7 @@ async fn make_publish_candidate(
     )?;
     let data_tx = signer.sign_transaction(data_tx)?;
     let txid = data_tx.header.id;
-    let data_root = data_tx.header.data_tree_root;
+    let data_root = data_tx.header.data_root;
     let data_commitment = data_tx
         .header
         .data_commitment(&node.node_ctx.config.data_tree_geometry());
@@ -94,7 +94,7 @@ async fn make_publish_candidate(
     node.node_ctx.db.update_cache_eyre(|db_tx| {
         let cached = CachedDataRoot {
             data_size: data_tx.header.data_size,
-            data_tree_root: data_root,
+            data_root,
             txid_set: vec![txid],
             block_set: vec![],
             expiry_height: Some(1000),
@@ -108,7 +108,7 @@ async fn make_publish_candidate(
     let ingress_proof = generate_ingress_proof(
         signer,
         data_tx.header.id,
-        data_tx.header.data_tree_root,
+        data_tx.header.data_root,
         data_tx.header.data_size,
         0,
         config

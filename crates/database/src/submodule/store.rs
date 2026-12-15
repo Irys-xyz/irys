@@ -1789,7 +1789,7 @@ mod tests {
     use super::*;
     use crate::IrysDatabaseArgs as _;
     use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::{DataCommitment, DataTreeRoot};
+    use irys_types::{DataCommitment, DataRoot};
     use irys_types::{DbSyncMode, H256, RelativeChunkOffset};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1843,7 +1843,7 @@ mod tests {
             &DataRootInfo {
                 start_offset: RelativeChunkOffset(0),
                 data_size: 1,
-                data_tree_root: DataTreeRoot(hash),
+                data_root: DataRoot(hash),
             },
         )
     }
@@ -1945,7 +1945,7 @@ mod tests {
             &DataRootInfo {
                 start_offset: RelativeChunkOffset(start_offset),
                 data_size,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             },
         )?;
         Ok(())
@@ -1983,7 +1983,7 @@ mod tests {
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(0),
                         data_size: 4 * 32,
-                        data_tree_root: DataTreeRoot(root),
+                        data_root: DataRoot(root),
                     },
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
@@ -1996,7 +1996,7 @@ mod tests {
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(4),
                         data_size: 4 * 32,
-                        data_tree_root: DataTreeRoot(root),
+                        data_root: DataRoot(root),
                     },
                 )?;
                 Ok(())
@@ -2035,7 +2035,7 @@ mod tests {
                 let seen = tx
                     .placement_at(PartitionChunkOffset::from(10))?
                     .expect("uncommitted placement is visible");
-                assert_eq!(seen.data_tree_root.0, root_b);
+                assert_eq!(seen.data_root.0, root_b);
                 assert_eq!(seen.tx_start_offset, RelativeChunkOffset(-5));
                 Ok(())
             })?;
@@ -2046,7 +2046,7 @@ mod tests {
             assert_eq!(
                 at_two,
                 Placement {
-                    data_tree_root: DataTreeRoot(root_a),
+                    data_root: DataRoot(root_a),
                     data_commitment: DataCommitment(root_a),
                     tx_start_offset: RelativeChunkOffset(0),
                     data_size: 5 * 262_144,
@@ -2077,7 +2077,7 @@ mod tests {
             assert_eq!(
                 range
                     .iter()
-                    .map(|placement| placement.data_tree_root.0)
+                    .map(|placement| placement.data_root.0)
                     .collect::<Vec<_>>(),
                 vec![root_a, root_b]
             );
@@ -2123,14 +2123,14 @@ mod tests {
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(30),
                         data_size: 262_144,
-                        data_tree_root: DataTreeRoot(root_a),
+                        data_root: DataRoot(root_a),
                     },
                 )?;
                 let at_30 = tx.placement_at(PartitionChunkOffset::from(30))?;
                 // MDBX-SUBMODULE-INDEX: make this the only path. RocksDB v1 does not store tx paths.
                 if !store.stores_tx_paths() {
                     let at_30 = at_30.expect("RocksDB v1 keeps the placement without a tx path");
-                    assert_eq!(at_30.data_tree_root.0, root_a);
+                    assert_eq!(at_30.data_root.0, root_a);
                     assert_eq!(at_30.tx_start_offset, RelativeChunkOffset(30));
                     return Ok(());
                 }
@@ -2216,12 +2216,12 @@ mod tests {
             let first = DataRootInfo {
                 start_offset: RelativeChunkOffset(0),
                 data_size: 32,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             };
             let second = DataRootInfo {
                 start_offset: RelativeChunkOffset(8),
                 data_size: 64,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             };
             store.update(|tx| {
                 if tx.intervals_own_data_root_rows() {
@@ -2271,12 +2271,9 @@ mod tests {
             let root = H256::zero();
             let foreign = H256::repeat_byte(22);
             let owned =
-                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataTreeRoot(root), 32);
-            let other = irys_types::data_tree::data_commitment(
-                &Geometry::TESTING,
-                DataTreeRoot(foreign),
-                32,
-            );
+                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(root), 32);
+            let other =
+                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(foreign), 32);
             assert_ne!(owned.0, root);
             assert_ne!(owned, other);
             store.update(|tx| place_sized_span(tx, root, root, owned, 1, 3))?;
@@ -2355,9 +2352,9 @@ mod tests {
         each_engine("placement_size_guard", |store| {
             let root = H256::repeat_byte(9);
             let small =
-                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataTreeRoot(root), 32);
+                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(root), 32);
             let large =
-                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataTreeRoot(root), 64);
+                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(root), 64);
             assert_ne!(small.0, root);
             assert_ne!(small, large);
             store.update(|tx| place_sized_span(tx, H256::repeat_byte(1), root, small, 1, 3))?;
@@ -2661,7 +2658,7 @@ mod tests {
             let info = DataRootInfo {
                 start_offset: RelativeChunkOffset(1),
                 data_size: 32,
-                data_tree_root: DataTreeRoot(root),
+                data_root: DataRoot(root),
             };
             // MDBX-SUBMODULE-INDEX: make this the only path. RocksDB v1 does not store tx paths.
             if !store.stores_tx_paths() {
@@ -2804,7 +2801,7 @@ mod tests {
     fn pending_job(data_root: H256) -> PendingBodyMigration {
         PendingBodyMigration {
             data_commitment: DataCommitment(data_root),
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 32,
             start_offset: RelativeChunkOffset(0),
             block_height: 1,
@@ -2988,7 +2985,7 @@ mod tests {
                 .expect("remnant placement");
             assert_eq!(at_zero.end, PartitionChunkOffset::from(7));
             assert_eq!(at_zero.data_size, 10 * 32);
-            assert_eq!(at_zero.data_tree_root.0, root);
+            assert_eq!(at_zero.data_root.0, root);
             assert_eq!(at_zero.tx_start_offset, RelativeChunkOffset(0));
             assert!(
                 store
@@ -3000,7 +2997,7 @@ mod tests {
                 Some(DataRootInfos(vec![DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 10 * 32,
-                    data_tree_root: DataTreeRoot(root),
+                    data_root: DataRoot(root),
                 }]))
             );
             assert!(
@@ -3681,11 +3678,11 @@ mod tests {
             let info = DataRootInfo {
                 start_offset: RelativeChunkOffset(1),
                 data_size: 64,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             };
             let pending = PendingBodyMigration {
                 data_commitment: DataCommitment(data_root),
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 64,
                 start_offset: RelativeChunkOffset(1),
                 block_height: 7,
@@ -3766,7 +3763,7 @@ mod tests {
                 let placement = store
                     .view(|tx| tx.placement_at(PartitionChunkOffset::from(3)))?
                     .expect("the interval stays when only presence is dropped");
-                assert_eq!(placement.data_tree_root.0, data_root);
+                assert_eq!(placement.data_root.0, data_root);
                 assert!(store.view(|tx| tx.get_full_tx_path(tx_hash))?.is_none());
                 assert!(store.view(|tx| tx.get_tx_leaf_binding(tx_hash))?.is_none());
             }

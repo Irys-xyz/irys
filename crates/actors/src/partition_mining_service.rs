@@ -237,7 +237,7 @@ fn check_startup_placement(
         u32::try_from(derived.tx_index).map_err(|_| eyre::eyre!("tx index exceeds u32"))?;
     let derived_commitment = irys_types::data_tree::data_commitment(
         geometry,
-        irys_types::DataTreeRoot(derived.data_root),
+        irys_types::DataRoot(derived.data_root),
         derived.data_size,
     );
     if check.data_commitment != derived_commitment
@@ -833,7 +833,7 @@ impl PartitionMiningServiceInner {
         if chunk_bytes.len() != chunk_size {
             return None;
         }
-        let (data_commitment, _data_tree_root, data_size, chunk_index) =
+        let (data_commitment, _data_root, data_size, chunk_index) =
             match self.storage_module.data_chunk_location(offset) {
                 Ok(location) => location?,
                 Err(error) => {
@@ -2169,7 +2169,7 @@ mod tests {
             .data_chunk_location(offset)
             .expect("location read")
             .expect("the offset is placed");
-        assert_eq!(location.1, header.data_tree_root);
+        assert_eq!(location.1, header.data_root);
         assert_eq!(location.2, header.data_size);
         assert_eq!(location.3, irys_types::TxChunkOffset::from(2_u32));
 

@@ -40,7 +40,7 @@ use proptest::prelude::*;
 
 use crate::geometry::{Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK};
 use crate::shape::depth;
-use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE};
+use crate::types::{DataCommitment, DataRoot, HASH_SIZE};
 
 /// How often to draw `0`, `1`, `2`, `MAX - 1`, or `MAX` against the other arms.
 const EXTREME_VALUE_WEIGHT: u32 = 4;
@@ -224,7 +224,7 @@ pub(super) struct UntrustedVerifierInput {
     /// Not derived from a tree. `Ok` from a verifier would be a preimage.
     pub commitment: DataCommitment,
     /// Root passed to `verify_size`. Independent of `commitment`.
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
     /// `n` in spec §2.
     pub data_size: u64,
     /// `c` in spec §2.
@@ -267,7 +267,7 @@ pub(super) fn untrusted_verifier_input() -> impl Strategy<Value = UntrustedVerif
                                 .prop_map(move |(bytes, proof)| UntrustedVerifierInput {
                                     geometry,
                                     commitment: DataCommitment::from(commitment),
-                                    data_tree_root: DataTreeRoot::from(root),
+                                    data_root: DataRoot::from(root),
                                     data_size,
                                     chunk_index,
                                     segment_index,

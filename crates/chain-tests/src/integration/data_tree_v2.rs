@@ -50,7 +50,7 @@ async fn post_chunk_claiming(
 ) -> reqwest::StatusCode {
     let tx_offset = TxChunkOffset::from(u32::try_from(chunk_index).expect("chunk index fits u32"));
     let chunk = UnpackedChunk {
-        data_tree_root: tx.header.data_tree_root,
+        data_root: tx.header.data_root,
         data_size: claimed_data_size,
         data_path: tx.chunk_proof(tx_offset).expect("chunk proof"),
         bytes: Base64(bytes.to_vec()),
@@ -251,7 +251,7 @@ async fn heavy_identical_chunk_upload_completes() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A second header reuses the first header's `data_tree_root` with another
+/// A second header reuses the first header's `data_root` with another
 /// `data_size`. Both headers are admitted as distinct commitments, while only
 /// the header whose size matches the uploaded data completes and promotes.
 #[rstest::rstest]
@@ -290,7 +290,7 @@ async fn heavy_same_root_two_sizes_do_not_block_each_other(
     other.header.term_fee = price.term_fee.into();
     let other = signer.sign_transaction(other)?;
     assert_ne!(other.header.id, honest.header.id);
-    assert_eq!(other.header.data_tree_root, honest.header.data_tree_root);
+    assert_eq!(other.header.data_root, honest.header.data_root);
     let geometry = node.node_ctx.config.data_tree_geometry();
     let honest_commitment = honest.header.data_commitment(&geometry);
     let other_commitment = other.header.data_commitment(&geometry);
@@ -395,7 +395,7 @@ async fn heavy_wrong_length_chunk_is_rejected_as_a_peer_fault() -> eyre::Result<
     let honest_bytes = chunk_bytes(&data, 0);
     let gossip_chunk = async |bytes: &[u8]| -> eyre::Result<GossipResponse<()>> {
         let chunk = UnpackedChunk {
-            data_tree_root: tx.header.data_tree_root,
+            data_root: tx.header.data_root,
             data_size: tx.header.data_size,
             data_path: data_path.clone(),
             bytes: Base64(bytes.to_vec()),

@@ -24,8 +24,8 @@ use irys_database::submodule::{
 };
 use irys_packing::unpack;
 use irys_types::{
-    Base64, ChunkBytes, ChunkDataPath, ChunkPathHash, Config, DataCommitment, DataLedger,
-    DataTransactionHeader, DataTransactionLedger, DataTreeRoot, DatabaseConfig, H256, IrysAddress,
+    Base64, ChunkBytes, ChunkDataPath, ChunkPathHash, Config, DataCommitment, DataLedger, DataRoot,
+    DataTransactionHeader, DataTransactionLedger, DatabaseConfig, H256, IrysAddress,
     LedgerChunkOffset, LedgerChunkRange, PackedChunk, PartitionChunkOffset, PartitionChunkRange,
     ProofDeserialize as _, RelativeChunkOffset, TxChunkOffset, TxPath, UnpackedChunk,
     get_leaf_proof, ledger_chunk_offset_ie, max_chunk_offset,
@@ -128,7 +128,7 @@ fn intersect_data_runs(ranges: Vec<(u32, u32)>, map: &StorageIntervals) -> Vec<(
 fn data_root_for_tx_path_hash(
     tx: &dyn SubmoduleRead,
     tx_path_hash: irys_types::TxPathHash,
-) -> eyre::Result<Option<(DataTreeRoot, DataCommitment)>> {
+) -> eyre::Result<Option<(DataRoot, DataCommitment)>> {
     index_read_metrics::note("tx_path");
     let Some(tx_path) = tx.get_full_tx_path(tx_path_hash)? else {
         return Ok(None);
@@ -154,10 +154,7 @@ fn data_root_for_tx_path_hash(
         binding.prefix_hash,
     );
 
-    Ok(Some((
-        DataTreeRoot(binding.data_root),
-        binding.data_commitment,
-    )))
+    Ok(Some((DataRoot(binding.data_root), binding.data_commitment)))
 }
 
 /// Placement covering `offset`. Advances `index` past rows that already ended.
@@ -196,7 +193,7 @@ fn metas_in_tx(
             index_read_metrics::note("data_commitment");
         }
     }
-    let mut tx_roots: HashMap<irys_types::TxPathHash, Option<(DataTreeRoot, DataCommitment)>> =
+    let mut tx_roots: HashMap<irys_types::TxPathHash, Option<(DataRoot, DataCommitment)>> =
         HashMap::new();
     let mut infos: HashMap<DataCommitment, DataRootInfos> = HashMap::new();
     let mut data_paths: HashMap<ChunkPathHash, Option<Base64>> = HashMap::new();
@@ -209,7 +206,7 @@ fn metas_in_tx(
         let covered = covering_placement(&placements, &mut placement_index, offset);
         let (data_root, data_size, tx_start_offset) = if let Some(placement) = covered {
             (
-                placement.data_tree_root,
+                placement.data_root,
                 placement.data_size,
                 placement.tx_start_offset,
             )
@@ -282,11 +279,11 @@ fn metas_in_tx(
 
 /// Where a placement puts one chunk: the data commitment, the data tree root,
 /// the tx chunk offset, and the placement's `data_size`.
-pub type PlacedChunk = (DataCommitment, DataTreeRoot, TxChunkOffset, u64);
+pub type PlacedChunk = (DataCommitment, DataRoot, TxChunkOffset, u64);
 
 /// Index metadata of one stored data chunk: the data tree root, `data_size`,
 /// the data path, the tx chunk offset, and the offset checksum.
-type ChunkIndexMeta = (DataTreeRoot, u64, Base64, TxChunkOffset, Option<u32>);
+type ChunkIndexMeta = (DataRoot, u64, Base64, TxChunkOffset, Option<u32>);
 
 /// The `DataRootInfo` of `data_commitment` that covers `partition_offset`.
 fn data_root_info_for_offset(
@@ -8084,7 +8081,7 @@ impl StorageModule {
     ) -> eyre::Result<
         Option<(
             ChunkBytes,
-            DataTreeRoot,
+            DataRoot,
             u64,
             Base64,
             TxChunkOffset,
@@ -9733,7 +9730,7 @@ impl StorageModule {
                 tx.add_tx_leaf_binding(
                     tx_path_hash,
                     &TxLeafBinding {
-                        data_root: data_tx.data_tree_root.0,
+                        data_root: data_tx.data_root.0,
                         prefix_hash: data_tx.prefix_hash,
                         data_commitment,
                     },
@@ -9749,7 +9746,7 @@ impl StorageModule {
                     let info = DataRootInfo {
                         start_offset,
                         data_size: data_tx.data_size,
-                        data_tree_root: data_tx.data_tree_root,
+                        data_root: data_tx.data_root,
                     };
                     tx.add_data_root_info(data_commitment, &info)?;
                     // Same txn as the index, so "indexed" can never be true while
@@ -9761,7 +9758,7 @@ impl StorageModule {
                         range.start(),
                         &PendingBodyMigration {
                             data_commitment,
-                            data_tree_root: data_tx.data_tree_root,
+                            data_root: data_tx.data_root,
                             data_size: data_tx.data_size,
                             start_offset,
                             block_height,
@@ -10374,7 +10371,7 @@ impl StorageModule {
         // could pair these bytes with a different partition.
         let assignment = assignment.ok_or_eyre("storage module has no partition")?;
         let packed = PackedChunk {
-            data_tree_root: data_root,
+            data_root,
             data_size,
             data_path,
             bytes: Base64::from(bytes),
@@ -10649,7 +10646,7 @@ impl StorageModule {
                             out.insert(
                                 offset,
                                 PackedChunk {
-                                    data_tree_root: data_root,
+                                    data_root,
                                     data_size,
                                     data_path,
                                     bytes: Base64::from(bytes),
@@ -10695,7 +10692,7 @@ impl StorageModule {
             out.insert(
                 offset,
                 PackedChunk {
-                    data_tree_root: data_root,
+                    data_root,
                     data_size,
                     data_path,
                     bytes: Base64::from(bytes),
@@ -10731,7 +10728,7 @@ impl StorageModule {
     pub fn data_root_and_tx_offset_at(
         &self,
         partition_offset: PartitionChunkOffset,
-    ) -> eyre::Result<Option<(DataCommitment, DataTreeRoot, TxChunkOffset)>> {
+    ) -> eyre::Result<Option<(DataCommitment, DataRoot, TxChunkOffset)>> {
         let chunk_size = self.config.consensus.chunk_size;
         self.query_submodule_db_by_offset(partition_offset, |tx| {
             Ok(
@@ -10752,13 +10749,13 @@ impl StorageModule {
     pub fn data_chunk_location(
         &self,
         partition_offset: PartitionChunkOffset,
-    ) -> eyre::Result<Option<(DataCommitment, DataTreeRoot, u64, TxChunkOffset)>> {
+    ) -> eyre::Result<Option<(DataCommitment, DataRoot, u64, TxChunkOffset)>> {
         let chunk_size = self.config.consensus.chunk_size;
         self.query_submodule_db_by_offset(partition_offset, |tx| {
             Ok(
                 Self::resolve_placement(tx, partition_offset, chunk_size)?.map(
-                    |(data_commitment, data_tree_root, tx_offset, data_size)| {
-                        (data_commitment, data_tree_root, data_size, tx_offset)
+                    |(data_commitment, data_root, tx_offset, data_size)| {
+                        (data_commitment, data_root, data_size, tx_offset)
                     },
                 ),
             )
@@ -10836,7 +10833,7 @@ impl StorageModule {
         .map(|tx_offset| {
             (
                 placement.data_commitment,
-                placement.data_tree_root,
+                placement.data_root,
                 tx_offset,
                 placement.data_size,
             )
@@ -11995,7 +11992,7 @@ fn subtract_inclusive_ranges(
 mod tests {
     use super::*;
     use irys_testing_utils::{chunk_bytes_gen, utils::TempDirBuilder};
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{
         ConsensusConfig, DataTransactionHeaderV1, DataTransactionLedger, DbSyncMode, H256,
         NodeConfig, SimpleRNG, StorageSyncConfig, TxChunkOffset, irys::IrysSigner,
@@ -12147,7 +12144,7 @@ mod tests {
     fn data_header(data_root: H256, data_size: u64) -> DataTransactionHeader {
         DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size,
                 ..Default::default()
             },
@@ -12157,7 +12154,7 @@ mod tests {
 
     fn five_byte_chunk(data_root: H256) -> UnpackedChunk {
         UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 5,
             data_path: vec![4, 3, 2, 1].into(),
             bytes: vec![0, 1, 2, 3, 4].into(),
@@ -12201,7 +12198,7 @@ mod tests {
 
     fn sample_placement(tx_start: i32, data_size: u64) -> Placement {
         Placement {
-            data_tree_root: DataTreeRoot(H256::repeat_byte(1)),
+            data_root: DataRoot(H256::repeat_byte(1)),
             data_commitment: DataCommitment(H256::repeat_byte(1)),
             tx_start_offset: RelativeChunkOffset(tx_start),
             data_size,
@@ -12244,7 +12241,7 @@ mod tests {
             8,
         )?;
         let (_commitment, root, offset, size) = got.expect("inside the extent");
-        assert_eq!(root, DataTreeRoot(H256::repeat_byte(1)));
+        assert_eq!(root, DataRoot(H256::repeat_byte(1)));
         assert_eq!(offset, TxChunkOffset::from(5_u32));
         assert_eq!(size, 100);
         assert!(
@@ -13033,7 +13030,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 1,
-                    data_tree_root: DataTreeRoot(root),
+                    data_root: DataRoot(root),
                 },
             )?;
             tx.add_full_data_path(offset, vec![3])?;
@@ -13189,7 +13186,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 1,
-                    data_tree_root: DataTreeRoot(root),
+                    data_root: DataRoot(root),
                 },
             )?;
             tx.add_full_data_path(offset, vec![9, 9, 9])?;
@@ -13268,7 +13265,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 32,
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                 },
             )
         })?;
@@ -13346,7 +13343,7 @@ mod tests {
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(0),
                         data_size: 32,
-                        data_tree_root: DataTreeRoot(data_root),
+                        data_root: DataRoot(data_root),
                     },
                 )
             })
@@ -13424,7 +13421,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 32,
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                 },
             )
         })?;
@@ -13616,7 +13613,7 @@ mod tests {
         let placement = |start: i32, data_size: u64| DataRootInfo {
             start_offset: RelativeChunkOffset(start),
             data_size,
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
         };
         // Two placements of one root: offsets 0..=1 (written below) and
         // 4..=5 (never written).
@@ -13726,7 +13723,7 @@ mod tests {
                     &DataRootInfo {
                         start_offset,
                         data_size,
-                        data_tree_root: DataTreeRoot(data_root),
+                        data_root: DataRoot(data_root),
                     },
                 )
             })?;
@@ -13807,7 +13804,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 64,
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                 },
             )
         })?;
@@ -14099,7 +14096,7 @@ mod tests {
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(start as i32),
                         data_size,
-                        data_tree_root: DataTreeRoot(root),
+                        data_root: DataRoot(root),
                     },
                 )
             })?;
@@ -14110,7 +14107,7 @@ mod tests {
     fn presence_commitment(storage: &StorageModule, root: H256, data_size: u64) -> DataCommitment {
         irys_types::data_tree::data_commitment(
             &storage.config.data_tree_geometry(),
-            DataTreeRoot(root),
+            DataRoot(root),
             data_size,
         )
     }
@@ -14184,11 +14181,11 @@ mod tests {
         let info = DataRootInfo {
             start_offset: RelativeChunkOffset(1),
             data_size: 64,
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
         };
         let pending = PendingBodyMigration {
             data_commitment: DataCommitment(data_root),
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             start_offset: RelativeChunkOffset(1),
             block_height: 7,
@@ -18364,7 +18361,7 @@ mod tests {
             storage.config.consensus.num_chunks_in_partition * storage.config.consensus.chunk_size;
         irys_types::data_tree::data_commitment(
             &storage.config.data_tree_geometry(),
-            DataTreeRoot(H256::repeat_byte(4)),
+            DataRoot(H256::repeat_byte(4)),
             data_size,
         )
     }
@@ -18377,7 +18374,7 @@ mod tests {
         let data_size = chunks * chunk_size;
         let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size,
                 prefix_hash,
                 ..Default::default()
@@ -18752,7 +18749,7 @@ mod tests {
                 PendingBodyMigration {
                     data_commitment: data_tx
                         .data_commitment(&storage_module.config.data_tree_geometry()),
-                    data_tree_root: data_tx.data_tree_root,
+                    data_root: data_tx.data_root,
                     data_size,
                     start_offset: RelativeChunkOffset(-5),
                     block_height,
@@ -19208,7 +19205,7 @@ mod tests {
     fn busy_placement_blocks_the_free_one() -> eyre::Result<()> {
         let (_tmp, storage_module, chunk) = packed_submit_fixture("busy_placement_blocks_free")?;
         storage_module.index_transaction_data(
-            &data_header(chunk.data_tree_root.0, chunk.data_size),
+            &data_header(chunk.data_root.0, chunk.data_size),
             &vec![8, 7, 6, 5],
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
@@ -19240,7 +19237,7 @@ mod tests {
     fn entropy_read_failure_releases_all_reserved_offsets() -> eyre::Result<()> {
         let (_tmp, storage_module, chunk) = packed_submit_fixture("entropy_read_releases")?;
         storage_module.index_transaction_data(
-            &data_header(chunk.data_tree_root.0, chunk.data_size),
+            &data_header(chunk.data_root.0, chunk.data_size),
             &vec![8, 7, 6, 5],
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
@@ -19281,7 +19278,7 @@ mod tests {
                 0,
             )?;
             storage_module.deposit_data_chunk(&UnpackedChunk {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 32,
                 data_path: path.into(),
                 bytes: vec![root_byte; 32].into(),
@@ -19362,7 +19359,7 @@ mod tests {
                 0,
             )?;
             chunks.push(UnpackedChunk {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 32,
                 data_path: path.into(),
                 bytes: vec![root_byte; 32].into(),
@@ -19439,7 +19436,7 @@ mod tests {
             0,
         )?;
         storage.deposit_data_chunk(&UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 32,
             data_path: path.into(),
             bytes: vec![byte; 32].into(),
@@ -21030,7 +21027,7 @@ mod tests {
             .create_transaction(data_bytes.clone(), H256::zero())
             .unwrap();
         let tx = irys.sign_transaction(tx).unwrap();
-        let data_root = tx.header.data_tree_root;
+        let data_root = tx.header.data_root;
 
         // Place the tx at partition-relative start 10 → offsets 10, 11, 12.
         let start = 10_u32;
@@ -21124,7 +21121,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset::from(0),
                     data_size: 320,
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                 },
             )
         })?;
@@ -26016,7 +26013,7 @@ mod tests {
         let prefix_hash = H256::zero();
         let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size,
                 prefix_hash,
                 ..Default::default()
@@ -26196,7 +26193,7 @@ mod tests {
                 "{engine:?}: the new root was stored before its body"
             );
             let writable = opened.get_writeable_offsets(&UnpackedChunk {
-                data_tree_root: DataTreeRoot(new_root),
+                data_root: DataRoot(new_root),
                 data_size: opened.config.consensus.num_chunks_in_partition
                     * opened.config.consensus.chunk_size,
                 tx_offset: TxChunkOffset::from(0),
@@ -27116,7 +27113,7 @@ mod tests {
     fn replace_settled_data(
         storage: &StorageModule,
         offset: PartitionChunkOffset,
-    ) -> eyre::Result<DataTreeRoot> {
+    ) -> eyre::Result<DataRoot> {
         clear_replaced_placement(storage, offset)?;
         let chunk_size = storage.config.consensus.chunk_size as usize;
         eyre::ensure!(
@@ -27136,7 +27133,7 @@ mod tests {
         )?;
         storage.write_data_chunk(&replacement[0])?;
         storage.force_sync_pending_chunks()?;
-        Ok(tx.header.data_tree_root)
+        Ok(tx.header.data_root)
     }
 
     /// A serve that already copied the old bytes must return the pair a
@@ -27203,7 +27200,7 @@ mod tests {
                 "served the pre-commit bytes after the new checksum committed"
             );
             eyre::ensure!(
-                served.data_tree_root == new_root,
+                served.data_root == new_root,
                 "served proof is not the committed data root"
             );
             Ok(())
@@ -27381,7 +27378,7 @@ mod tests {
         storage: &StorageModule,
         pattern: &[u8],
         block_height: u64,
-    ) -> eyre::Result<(Vec<UnpackedChunk>, DataTreeRoot)> {
+    ) -> eyre::Result<(Vec<UnpackedChunk>, DataRoot)> {
         let chunk_size = storage.config.consensus.chunk_size as usize;
         let signer = IrysSigner::random_signer(&storage.config.consensus);
         let data = pattern
@@ -27404,7 +27401,7 @@ mod tests {
             LedgerChunkRange(ledger_chunk_offset_ii!(0, last)),
             block_height,
         )?;
-        Ok((unpacked, tx.header.data_tree_root))
+        Ok((unpacked, tx.header.data_root))
     }
 
     fn packed_prefix(
@@ -27503,7 +27500,7 @@ mod tests {
             .generate_full_chunk(offset)?
             .ok_or_else(|| eyre::eyre!("settled serve omitted the offset"))?;
         eyre::ensure!(
-            stable.data_tree_root == root1 && stable.data_path.0 == path1,
+            stable.data_root == root1 && stable.data_path.0 == path1,
             "{engine:?} settled serve is not the committed pair"
         );
         eyre::ensure!(
@@ -27527,7 +27524,7 @@ mod tests {
         if let Some(chunk) = &after_entropy {
             eyre::bail!(
                 "{engine:?} after entropy: root {root1:?} served {:?} b0 {:02x} path_is_old {}",
-                chunk.data_tree_root,
+                chunk.data_root,
                 chunk.bytes.0.first().copied().unwrap_or(0xff),
                 path_after_entropy
                     .as_ref()
@@ -27550,7 +27547,7 @@ mod tests {
         if let Some(chunk) = &after_index {
             eyre::bail!(
                 "{engine:?} after index, before the body: root {:?} b0 {:02x} path_len {}",
-                chunk.data_tree_root,
+                chunk.data_root,
                 chunk.bytes.0.first().copied().unwrap_or(0xff),
                 chunk.data_path.0.len()
             );
@@ -27562,7 +27559,7 @@ mod tests {
         if let Some(chunk) = &during {
             eyre::bail!(
                 "{engine:?} uncommitted body paired with a stored path: root {:?} b0 {:02x} path_is_old {}",
-                chunk.data_tree_root,
+                chunk.data_root,
                 chunk.bytes.0.first().copied().unwrap_or(0xff),
                 chunk.data_path.0 == path1
             );
@@ -27573,8 +27570,7 @@ mod tests {
         let path_now = data_path_at(&storage, 0)?
             .ok_or_else(|| eyre::eyre!("{engine:?} committed path missing"))?;
         eyre::ensure!(
-            committed.data_tree_root == replacement[0].data_tree_root
-                && committed.data_path.0 == path_now,
+            committed.data_root == replacement[0].data_root && committed.data_path.0 == path_now,
             "{engine:?} committed serve is not the new pair"
         );
         eyre::ensure!(
@@ -27607,9 +27603,7 @@ mod tests {
             .generate_full_chunk(offset)?
             .ok_or_else(|| eyre::eyre!("settled serve omitted the offset"))?;
         eyre::ensure!(
-            stable.data_tree_root == root1
-                && stable.data_path.0 == path1
-                && stable.bytes.0 == packed,
+            stable.data_root == root1 && stable.data_path.0 == path1 && stable.bytes.0 == packed,
             "a serve with no later commit did not return the copied pair"
         );
 
@@ -27668,7 +27662,7 @@ mod tests {
                 "served the data path from the previous transaction"
             );
             eyre::ensure!(
-                served.data_tree_root == root2,
+                served.data_root == root2,
                 "served proof is not the committed data root"
             );
             eyre::ensure!(

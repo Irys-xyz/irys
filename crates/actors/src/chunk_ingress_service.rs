@@ -906,12 +906,12 @@ impl ChunkIngressService {
 #[cfg(test)]
 mod overload_helpers_tests {
     use super::*;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{H256, IrysSignature, ingress::IngressProof};
 
     fn dummy_chunk() -> UnpackedChunk {
         UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256::from([0_u8; 32])),
+            data_root: DataRoot(H256::from([0_u8; 32])),
             data_size: 0,
             tx_offset: 0_u32.into(),
             data_path: Default::default(),
@@ -923,7 +923,7 @@ mod overload_helpers_tests {
         IngressProof::V2(irys_types::ingress::IngressProofV2 {
             signature: IrysSignature::default(),
             tx_id: H256::zero(),
-            data_tree_root: DataTreeRoot(H256::zero()),
+            data_root: DataRoot(H256::zero()),
             data_size: 1,
             chunk_start: 0,
             chunk_end: 1,
@@ -1115,7 +1115,7 @@ mod overload_helpers_tests {
         let geometry = irys_types::data_tree::Geometry::TESTING;
         let cache_body = |byte: u8| {
             let chunk = UnpackedChunk {
-                data_tree_root: DataTreeRoot(H256::from([byte; 32])),
+                data_root: DataRoot(H256::from([byte; 32])),
                 data_size: 32,
                 tx_offset: 0_u32.into(),
                 data_path: vec![byte].into(),
@@ -1124,7 +1124,7 @@ mod overload_helpers_tests {
             // `cache_chunk_verified` skips a chunk whose data commitment is not cached.
             let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                 tx: DataTransactionHeaderV1 {
-                    data_tree_root: chunk.data_tree_root,
+                    data_root: chunk.data_root,
                     data_size: chunk.data_size,
                     ..Default::default()
                 },

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use eyre::WrapErr as _;
 use irys_types::{
-    ChunkDataPath, ChunkPathHash, DataCommitment, DataTreeRoot, DatabaseConfig, H256,
+    ChunkDataPath, ChunkPathHash, DataCommitment, DataRoot, DatabaseConfig, H256,
     PartitionChunkOffset, TxPath, TxPathHash,
 };
 use reth_db::table::{Decode, Encode, Table};
@@ -2007,7 +2007,7 @@ impl RocksSubmoduleStore {
             }
             let decoded = records::decode_placement(value.as_ref())?;
             out.push(Placement {
-                data_tree_root: DataTreeRoot(H256(decoded.data_root)),
+                data_root: DataRoot(H256(decoded.data_root)),
                 data_commitment: DataCommitment(H256(decoded.data_commitment)),
                 tx_start_offset: irys_types::RelativeChunkOffset(decoded.tx_start),
                 data_size: decoded.data_size,
@@ -2758,17 +2758,13 @@ impl RocksSubmoduleStore {
                     "interval at {start} for {root} has no data-commitment row"
                 )),
                 Some(point)
-                    if (
-                        point.end,
-                        point.tx_start,
-                        point.data_size,
-                        point.data_tree_root,
-                    ) != (
-                        record.end,
-                        record.tx_start,
-                        record.data_size,
-                        record.data_root,
-                    ) =>
+                    if (point.end, point.tx_start, point.data_size, point.data_root)
+                        != (
+                            record.end,
+                            record.tx_start,
+                            record.data_size,
+                            record.data_root,
+                        ) =>
                 {
                     findings.push(format!(
                         "data-commitment row {root} at {start} does not match its interval"
@@ -2784,7 +2780,7 @@ impl RocksSubmoduleStore {
                         && record.end == point.end
                         && record.tx_start == point.tx_start
                         && record.data_size == point.data_size
-                        && record.data_root == point.data_tree_root => {}
+                        && record.data_root == point.data_root => {}
                 Some(_) => findings.push(format!(
                     "data-commitment placement {root} at {start} does not match its interval"
                 )),
@@ -2826,10 +2822,10 @@ impl RocksSubmoduleStore {
                         job.data_commitment
                     ));
                 }
-                if job.data_tree_root != DataTreeRoot(H256(record.data_root)) {
+                if job.data_root != DataRoot(H256(record.data_root)) {
                     findings.push(format!(
                         "pending job {offset} data tree root {} does not match interval {start}",
-                        job.data_tree_root
+                        job.data_root
                     ));
                 }
                 if record.data_size != 0 && job.data_size != record.data_size {
@@ -4872,7 +4868,7 @@ impl<'a> Batch<'a> {
             end: row.value.end,
             tx_start: row.value.tx_start,
             data_size: row.value.data_size,
-            data_tree_root: row.value.data_root,
+            data_root: row.value.data_root,
         };
         self.put_bytes(
             Cf::DataRoots,
@@ -4898,10 +4894,10 @@ impl<'a> Batch<'a> {
             eyre::bail!("RocksDB v1 data-root info at {start} has no interval");
         };
         let mut value = records::decode_placement(&bytes)?;
-        if value.data_root != info.data_tree_root.0.0 {
+        if value.data_root != info.data_root.0.0 {
             eyre::bail!(
                 "RocksDB v1 data-root info at {start} names data tree root {}, but the interval holds {}",
-                info.data_tree_root,
+                info.data_root,
                 H256(value.data_root)
             );
         }
@@ -4954,7 +4950,7 @@ impl<'a> Batch<'a> {
             let kept = infos.0.iter().any(|info| {
                 info.start_offset.0 == point.tx_start
                     && info.data_size == point.data_size
-                    && info.data_tree_root.0.0 == point.data_tree_root
+                    && info.data_root.0.0 == point.data_root
             });
             if kept {
                 continue;
@@ -4979,7 +4975,7 @@ impl<'a> Batch<'a> {
             let present = existing.iter().any(|(_, point)| {
                 point.tx_start == info.start_offset.0
                     && point.data_size == info.data_size
-                    && point.data_tree_root == info.data_tree_root.0.0
+                    && point.data_root == info.data_root.0.0
             });
             if !present {
                 eyre::bail!("RocksDB v1 will not add a data-root row with no interval");
@@ -5796,7 +5792,7 @@ impl Rows<'_> {
     fn placement_row(&self, start: u32, value: &records::PlacementRecord) -> Placement {
         use super::tables::Placement;
         Placement {
-            data_tree_root: DataTreeRoot(H256(value.data_root)),
+            data_root: DataRoot(H256(value.data_root)),
             data_commitment: DataCommitment(H256(value.data_commitment)),
             tx_start_offset: irys_types::RelativeChunkOffset(value.tx_start),
             data_size: value.data_size,
@@ -5869,7 +5865,7 @@ impl Rows<'_> {
             .map(|(_, point)| DataRootInfo {
                 start_offset: irys_types::RelativeChunkOffset(point.tx_start),
                 data_size: point.data_size,
-                data_tree_root: DataTreeRoot(H256(point.data_tree_root)),
+                data_root: DataRoot(H256(point.data_root)),
             })
             .collect();
         infos.sort_unstable();
@@ -5974,7 +5970,7 @@ impl Rows<'_> {
             grouped.entry(commitment).or_default().push(DataRootInfo {
                 start_offset: irys_types::RelativeChunkOffset(point.tx_start),
                 data_size: point.data_size,
-                data_tree_root: DataTreeRoot(H256(point.data_tree_root)),
+                data_root: DataRoot(H256(point.data_root)),
             });
         }
         Ok(grouped
@@ -6712,7 +6708,7 @@ mod tests {
     use super::*;
     use crate::submodule::SubmoduleIndex;
     use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::{DataCommitment, DataTreeRoot};
+    use irys_types::{DataCommitment, DataRoot};
     use irys_types::{H256, RelativeChunkOffset};
 
     fn temp_dir(prefix: &str) -> irys_testing_utils::utils::tempfile::TempDir {
@@ -6796,7 +6792,7 @@ mod tests {
         store.disable_auto_compaction()?;
         let job = PendingBodyMigration {
             data_commitment: DataCommitment(H256::repeat_byte(1)),
-            data_tree_root: DataTreeRoot(H256::repeat_byte(1)),
+            data_root: DataRoot(H256::repeat_byte(1)),
             data_size: 32,
             start_offset: RelativeChunkOffset(0),
             block_height: 1,
@@ -7856,7 +7852,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(1),
                     data_size: 32,
-                    data_tree_root: DataTreeRoot(root),
+                    data_root: DataRoot(root),
                 },
             )
         })?;
@@ -7914,14 +7910,14 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 64,
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                 },
             )?;
             tx.add_pending_body_migration(
                 PartitionChunkOffset::from(3),
                 &PendingBodyMigration {
                     data_commitment: DataCommitment(data_root),
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                     data_size: 64,
                     start_offset: RelativeChunkOffset(0),
                     block_height: 1,
@@ -8071,7 +8067,7 @@ mod tests {
                 offset,
                 &PendingBodyMigration {
                     data_commitment: DataCommitment(root),
-                    data_tree_root: DataTreeRoot(H256::repeat_byte(5)),
+                    data_root: DataRoot(H256::repeat_byte(5)),
                     data_size: 256,
                     start_offset: RelativeChunkOffset(0),
                     block_height: 1,
@@ -8555,7 +8551,7 @@ mod tests {
     fn test_commitment(data_root: H256, data_size: u64) -> DataCommitment {
         irys_types::data_tree::data_commitment(
             &irys_types::data_tree::Geometry::TESTING,
-            DataTreeRoot(data_root),
+            DataRoot(data_root),
             data_size,
         )
     }
@@ -8589,7 +8585,7 @@ mod tests {
             &DataRootInfo {
                 start_offset: RelativeChunkOffset(i32::try_from(start).expect("test offset")),
                 data_size: 64,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             },
         )?;
         tx.add_full_data_path(PartitionChunkOffset(start), stored_proof(start as u8))
@@ -8617,7 +8613,7 @@ mod tests {
 
         let placements = store.view(|tx| tx.placements_for_data_root(data_commitment))?;
         assert_eq!(placements.len(), 1);
-        assert_eq!(placements[0].data_tree_root, DataTreeRoot(data_root));
+        assert_eq!(placements[0].data_root, DataRoot(data_root));
         assert_eq!(placements[0].data_commitment, data_commitment);
         assert_eq!(placements[0].data_size, 64);
 
@@ -8688,7 +8684,7 @@ mod tests {
         ] {
             let indexed = store.view(|tx| tx.placements_for_data_root(data_commitment))?;
             assert_eq!(indexed.len(), 1);
-            assert_eq!(indexed[0].data_tree_root, DataTreeRoot(data_root));
+            assert_eq!(indexed[0].data_root, DataRoot(data_root));
             assert_eq!(indexed[0].data_size, 64);
             assert_eq!(indexed[0].block_height, Some(8));
         }
@@ -8738,7 +8734,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(i32::try_from(start).expect("start")),
                     data_size,
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                 },
             )?;
             for offset in data_at {
@@ -8752,7 +8748,7 @@ mod tests {
                     PartitionChunkOffset::from(offset),
                     &PendingBodyMigration {
                         data_commitment: DataCommitment(data_root),
-                        data_tree_root: DataTreeRoot(data_root),
+                        data_root: DataRoot(data_root),
                         data_size,
                         start_offset: RelativeChunkOffset(i32::try_from(start).expect("start")),
                         block_height,
@@ -8834,7 +8830,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(30),
                     data_size: 64,
-                    data_tree_root: DataTreeRoot(staged),
+                    data_root: DataRoot(staged),
                 },
             )?;
             let staged_placements = tx.placements_for_data_root(DataCommitment(staged))?;
@@ -8925,7 +8921,7 @@ mod tests {
         let at_zero = store
             .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
             .expect("placement");
-        assert_eq!(at_zero.data_tree_root.0, root_a);
+        assert_eq!(at_zero.data_root.0, root_a);
         assert_eq!(at_zero.ledger, Some(1));
         assert_eq!(at_zero.block_height, Some(42));
         assert_eq!(at_zero.tx_index, Some(3));
@@ -8944,13 +8940,13 @@ mod tests {
         let left = store
             .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
             .expect("left remnant");
-        assert_eq!(left.data_tree_root.0, root_a);
+        assert_eq!(left.data_root.0, root_a);
         assert_eq!(left.end, PartitionChunkOffset::from(7));
         assert_eq!(left.block_height, Some(42));
         let middle = store
             .view(|tx| tx.placement_at(PartitionChunkOffset::from(9)))?
             .expect("overwrite");
-        assert_eq!(middle.data_tree_root.0, root_b);
+        assert_eq!(middle.data_root.0, root_b);
         assert_eq!(middle.ledger, Some(0));
         assert_eq!(middle.tx_index, Some(1));
         assert_eq!(middle.start, PartitionChunkOffset::from(8));
@@ -8958,7 +8954,7 @@ mod tests {
         let right = store
             .view(|tx| tx.placement_at(PartitionChunkOffset::from(15)))?
             .expect("right remnant");
-        assert_eq!(right.data_tree_root.0, root_a);
+        assert_eq!(right.data_root.0, root_a);
         assert_eq!(right.start, PartitionChunkOffset::from(12));
         assert_eq!(right.tx_index, Some(3));
 
@@ -9028,7 +9024,7 @@ mod tests {
         let info = DataRootInfo {
             start_offset: RelativeChunkOffset(0),
             data_size: 32,
-            data_tree_root: DataTreeRoot(root),
+            data_root: DataRoot(root),
         };
         let err = store
             .update(|tx| {
@@ -9061,7 +9057,7 @@ mod tests {
             let zero = DataRootInfo {
                 start_offset: RelativeChunkOffset(0),
                 data_size: 0,
-                data_tree_root: DataTreeRoot(root),
+                data_root: DataRoot(root),
             };
             let err = tx
                 .add_data_root_info(DataCommitment(root), &zero)
@@ -9082,7 +9078,7 @@ mod tests {
                 PartitionChunkOffset::from(0),
                 &PendingBodyMigration {
                     data_commitment: DataCommitment(root),
-                    data_tree_root: DataTreeRoot(root),
+                    data_root: DataRoot(root),
                     data_size: 32,
                     start_offset: RelativeChunkOffset(0),
                     block_height: 1,
@@ -9126,7 +9122,7 @@ mod tests {
                     DataRootInfos(vec![DataRootInfo {
                         start_offset: RelativeChunkOffset(0),
                         data_size: 64,
-                        data_tree_root: DataTreeRoot(H256::repeat_byte(5)),
+                        data_root: DataRoot(H256::repeat_byte(5)),
                     }]),
                 )
             })
@@ -9145,7 +9141,7 @@ mod tests {
                 PartitionChunkOffset::from(3),
                 &PendingBodyMigration {
                     data_commitment: DataCommitment(H256::repeat_byte(1)),
-                    data_tree_root: DataTreeRoot(H256::repeat_byte(1)),
+                    data_root: DataRoot(H256::repeat_byte(1)),
                     data_size: 32,
                     start_offset: RelativeChunkOffset(0),
                     block_height: 1,
@@ -9174,7 +9170,7 @@ mod tests {
                 PartitionChunkOffset::from(3),
                 &PendingBodyMigration {
                     data_commitment: DataCommitment(H256::repeat_byte(1)),
-                    data_tree_root: DataTreeRoot(H256::repeat_byte(1)),
+                    data_root: DataRoot(H256::repeat_byte(1)),
                     data_size: 32,
                     start_offset: RelativeChunkOffset(0),
                     block_height: 1,
@@ -9677,7 +9673,7 @@ mod tests {
         let root = H256::repeat_byte(3);
         let job = PendingBodyMigration {
             data_commitment: DataCommitment(root),
-            data_tree_root: DataTreeRoot(root),
+            data_root: DataRoot(root),
             data_size: 32,
             start_offset: RelativeChunkOffset(0),
             block_height: 1,

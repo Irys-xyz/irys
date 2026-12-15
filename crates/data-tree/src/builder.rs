@@ -20,7 +20,7 @@ use crate::geometry::Geometry;
 use crate::hash::{self, chunk_leaf, node};
 use crate::range::{range_proof_hash_count, validate_segment_range};
 use crate::shape::depth;
-use crate::types::{ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, NodeHash, SizeWitness};
+use crate::types::{ChunkKey, DataCommitment, DataRoot, HASH_SIZE, NodeHash, SizeWitness};
 
 /// Accumulates chunk roots, as chunk leaves, into a data tree.
 #[derive(Debug, Clone)]
@@ -353,8 +353,8 @@ impl DataTree {
     }
 
     /// Root over the data only (spec §4).
-    pub fn data_tree_root(&self) -> DataTreeRoot {
-        DataTreeRoot::from_hash(self.root_hash())
+    pub fn data_root(&self) -> DataRoot {
+        DataRoot::from_hash(self.root_hash())
     }
 
     /// Size and geometry witness for this tree (spec §3).
@@ -362,9 +362,9 @@ impl DataTree {
         hash::size_witness(&self.geometry, self.data_size)
     }
 
-    /// `node(data_tree_root, size_witness(G, n))` (spec §4).
+    /// `node(data_root, size_witness(G, n))` (spec §4).
     pub fn data_commitment(&self) -> DataCommitment {
-        hash::data_commitment(&self.geometry, &self.data_tree_root(), self.data_size)
+        hash::data_commitment(&self.geometry, &self.data_root(), self.data_size)
     }
 
     /// Chunk identity key for index `c` (spec §7).

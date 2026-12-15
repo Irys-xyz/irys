@@ -284,7 +284,7 @@ pub(crate) fn ingress_root(
             ingress_chunk_leaf(chunk_index, &root)
         })
         .collect::<Vec<_>>();
-    let range_root = data_tree_root(&leaves);
+    let range_root = data_root(&leaves);
     let witness = ingress_range_witness(
         geometry,
         commitment,
@@ -367,19 +367,19 @@ fn largest_power_of_two_below(count: usize) -> usize {
 }
 
 /// `T(L[0..C])`: the chunk-level root over the chunk leaves (spec §4).
-pub(crate) fn data_tree_root(chunk_leaves: &[Hash]) -> Hash {
+pub(crate) fn data_root(chunk_leaves: &[Hash]) -> Hash {
     assert!(!chunk_leaves.is_empty());
     if chunk_leaves.len() == 1 {
         return chunk_leaves[0];
     }
     let left_count = largest_power_of_two_below(chunk_leaves.len());
     node(
-        &data_tree_root(&chunk_leaves[..left_count]),
-        &data_tree_root(&chunk_leaves[left_count..]),
+        &data_root(&chunk_leaves[..left_count]),
+        &data_root(&chunk_leaves[left_count..]),
     )
 }
 
-/// `data_commitment = node(data_tree_root, size_witness(G, n))` (spec §4).
+/// `data_commitment = node(data_root, size_witness(G, n))` (spec §4).
 pub(crate) fn data_commitment(geometry: &Geometry, root: &Hash, data_size: u64) -> Hash {
     node(root, &size_witness(geometry, data_size))
 }
@@ -393,11 +393,11 @@ pub(crate) fn path(chunk_index: usize, chunk_leaves: &[Hash]) -> Vec<Hash> {
     let left_count = largest_power_of_two_below(chunk_leaves.len());
     if chunk_index < left_count {
         let mut siblings = path(chunk_index, &chunk_leaves[..left_count]);
-        siblings.push(data_tree_root(&chunk_leaves[left_count..]));
+        siblings.push(data_root(&chunk_leaves[left_count..]));
         siblings
     } else {
         let mut siblings = path(chunk_index - left_count, &chunk_leaves[left_count..]);
-        siblings.push(data_tree_root(&chunk_leaves[..left_count]));
+        siblings.push(data_root(&chunk_leaves[..left_count]));
         siblings
     }
 }

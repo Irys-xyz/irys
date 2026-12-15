@@ -20,7 +20,7 @@ use irys_domain::{
     WriteDataChunkError,
 };
 use irys_types::{
-    DataLedger, DataTreeRoot, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
+    DataLedger, DataRoot, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
     SendTraced as _, TxChunkOffset, UnpackedChunk, hardfork_config::DataLedgerLookup,
 };
 use nodit::interval::ii;
@@ -196,7 +196,7 @@ pub struct ChunkRequest {
     /// Placement captured immediately before this request was dispatched.
     /// A response is checked against this snapshot, while the live placement
     /// is read only to decide whether a reorg moved it.
-    pub(super) expected_placement: Option<(DataTreeRoot, TxChunkOffset, u64)>,
+    pub(super) expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
 }
 
 /// Result of one local-cache attempt for the offset `dispatch_next` popped.
@@ -2146,9 +2146,7 @@ impl ChunkOrchestrator {
                 .data_root_and_tx_offset_span(chunk_offset, chunk_offset)
         }) {
             Ok(placements) => placements.into_iter().next().flatten().map(
-                |(_commitment, data_tree_root, tx_offset, data_size)| {
-                    (data_tree_root, tx_offset, data_size)
-                },
+                |(_commitment, data_root, tx_offset, data_size)| (data_root, tx_offset, data_size),
             ),
             Err(error) if !use_ledger_offset => {
                 warn!(
@@ -2203,12 +2201,9 @@ impl ChunkOrchestrator {
                 return DispatchStart::Skip;
             };
             match expected_placement {
-                Some((data_tree_root, tx_offset, data_size)) => {
-                    let data_commitment = irys_types::data_tree::data_commitment(
-                        &geometry,
-                        data_tree_root,
-                        data_size,
-                    );
+                Some((data_root, tx_offset, data_size)) => {
+                    let data_commitment =
+                        irys_types::data_tree::data_commitment(&geometry, data_root, data_size);
                     let signer_covers_chunk = self
                         .db
                         .view_cache_eyre(|tx| {

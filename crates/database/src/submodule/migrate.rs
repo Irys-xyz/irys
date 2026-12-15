@@ -1261,7 +1261,7 @@ fn parse_hash(text: &str) -> Option<H256> {
 
 #[cfg(test)]
 mod tests {
-    use irys_types::{DataCommitment, DataTreeRoot};
+    use irys_types::{DataCommitment, DataRoot};
     use std::path::Path;
 
     use irys_testing_utils::utils::TempDirBuilder;
@@ -1458,7 +1458,7 @@ mod tests {
                 DataRootInfos(vec![DataRootInfo {
                     start_offset: RelativeChunkOffset(3),
                     data_size: 64,
-                    data_tree_root: DataTreeRoot::default(),
+                    data_root: DataRoot::default(),
                 }]),
             )),
             binding: Some((
@@ -1473,7 +1473,7 @@ mod tests {
                 0,
                 PendingBodyMigration {
                     data_commitment: DataCommitment(h(40)),
-                    data_tree_root: DataTreeRoot(h(40)),
+                    data_root: DataRoot(h(40)),
                     data_size: 64,
                     start_offset: RelativeChunkOffset(3),
                     block_height: 9,
@@ -1565,7 +1565,7 @@ mod tests {
             vec![DataRootInfo {
                 start_offset: RelativeChunkOffset(3),
                 data_size: 64,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             }]
         );
         assert_eq!(
@@ -1769,7 +1769,7 @@ mod tests {
         let infos = DataRootInfos(vec![DataRootInfo {
             start_offset: RelativeChunkOffset(0),
             data_size: 32,
-            data_tree_root: DataTreeRoot(h(3)),
+            data_root: DataRoot(h(3)),
         }]);
         write_data_root_keyed(dir.path(), Some((h(3), infos.clone())))?;
         let err = open_submodule_index(

@@ -30,7 +30,7 @@ const MAX_FINISHED_INGRESS_ROOTS: usize = 1024;
 #[derive(Clone, Copy, Debug)]
 struct FinishedIngressRoot {
     data_commitment: DataCommitment,
-    data_tree_root: irys_types::DataTreeRoot,
+    data_root: irys_types::DataRoot,
     data_size: u64,
     ingress_root: irys_types::IngressRoot,
 }
@@ -68,7 +68,7 @@ impl IngressProofGenerationState {
         &self,
         tx_id: H256,
         data_commitment: DataCommitment,
-        data_tree_root: irys_types::DataTreeRoot,
+        data_root: irys_types::DataRoot,
         data_size: u64,
         chunk_start: u32,
         chunk_end: u32,
@@ -91,7 +91,7 @@ impl IngressProofGenerationState {
             (tx_id, chunk_start, chunk_end),
             FinishedIngressRoot {
                 data_commitment,
-                data_tree_root,
+                data_root,
                 data_size,
                 ingress_root,
             },
@@ -102,7 +102,7 @@ impl IngressProofGenerationState {
         &self,
         tx_id: H256,
         data_commitment: DataCommitment,
-        data_tree_root: irys_types::DataTreeRoot,
+        data_root: irys_types::DataRoot,
         data_size: u64,
         chunk_start: u32,
         chunk_end: u32,
@@ -113,7 +113,7 @@ impl IngressProofGenerationState {
             .expect("proof generation state lock poisoned");
         let finished = inner.finished_roots.get(&(tx_id, chunk_start, chunk_end))?;
         (finished.data_commitment == data_commitment
-            && finished.data_tree_root == data_tree_root
+            && finished.data_root == data_root
             && finished.data_size == data_size)
             .then_some(finished.ingress_root)
     }
@@ -521,7 +521,7 @@ impl IngressProofGenerationError {
 }
 
 impl ChunkIngressServiceInner {
-    #[tracing::instrument(level = "trace", skip_all, fields(data_tree_root = %ingress_proof.data_tree_root, data_size = ingress_proof.data_size))]
+    #[tracing::instrument(level = "trace", skip_all, fields(data_root = %ingress_proof.data_root, data_size = ingress_proof.data_size))]
     pub(crate) fn handle_ingest_ingress_proof(
         &self,
         ingress_proof: IngressProof,
@@ -601,7 +601,7 @@ impl ChunkIngressServiceInner {
             .view_cache_eyre(|tx| cached_data_root_by_commitment(tx, data_commitment))
             .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
         if cached_data_root.as_ref().is_some_and(|cached| {
-            cached.data_tree_root != ingress_proof.data_tree_root
+            cached.data_root != ingress_proof.data_root
                 || cached.data_size != ingress_proof.data_size
         }) {
             return Err(IngressProofError::InvalidSignature);
@@ -612,7 +612,7 @@ impl ChunkIngressServiceInner {
         {
             let tx_id = ingress_proof.tx_id;
             let proof_id = ingress_proof.id();
-            let proof_data_tree_root = ingress_proof.data_tree_root;
+            let proof_data_root = ingress_proof.data_root;
             let proof_data_size = ingress_proof.data_size;
             before_park();
             let queued = self
@@ -636,7 +636,7 @@ impl ChunkIngressServiceInner {
                         cached_data_root_by_commitment(tx, data_commitment)?.is_some_and(
                             |cached| {
                                 cached.txid_set.contains(&tx_id)
-                                    && cached.data_tree_root == proof_data_tree_root
+                                    && cached.data_root == proof_data_root
                                     && cached.data_size == proof_data_size
                             },
                         ),
@@ -662,7 +662,7 @@ impl ChunkIngressServiceInner {
             let anchor = ingress_proof.anchor;
             let proof_id = ingress_proof.id();
             debug!(
-                ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
+                ingress_proof.data_root = ?ingress_proof.data_root,
                 ingress_proof.anchor = ?anchor,
                 ?anchor_height,
                 "parking ingress proof until its anchor becomes canonical"
@@ -959,7 +959,7 @@ impl ChunkIngressServiceInner {
             // Fully valid
             Ok(_) => {
                 debug!(
-                    ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
+                    ingress_proof.data_root = ?ingress_proof.data_root,
                     "Ingress proof anchor is valid"
                 );
                 ProofCheckResult {
@@ -971,7 +971,7 @@ impl ChunkIngressServiceInner {
                     IngressProofError::InvalidAnchor(_block_hash)
                     | IngressProofError::UnknownAnchor(_block_hash) => {
                         warn!(
-                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
+                            ingress_proof.data_root = ?ingress_proof.data_root,
                             ingress_proof.anchor = ?ingress_proof.anchor,
                             "Ingress proof anchor has an invalid anchor",
                         );
@@ -982,7 +982,7 @@ impl ChunkIngressServiceInner {
                     }
                     IngressProofError::InvalidSignature => {
                         warn!(
-                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
+                            ingress_proof.data_root = ?ingress_proof.data_root,
                             ingress_proof.anchor = ?ingress_proof.anchor,
                             "Ingress proof anchor has an invalid signature and is going to be pruned",
                         );
@@ -993,7 +993,7 @@ impl ChunkIngressServiceInner {
                     }
                     IngressProofError::UnstakedAddress => {
                         warn!(
-                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
+                            ingress_proof.data_root = ?ingress_proof.data_root,
                             ingress_proof.anchor = ?ingress_proof.anchor,
                             "Ingress proof has been created by an unstaked address and is going to be pruned",
                         );
@@ -1005,7 +1005,7 @@ impl ChunkIngressServiceInner {
                     IngressProofError::DatabaseError(message) => {
                         // Don't do anything, we don't know the proof status
                         error!(
-                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
+                            ingress_proof.data_root = ?ingress_proof.data_root,
                             "Database error during ingress proof expiration validation: {}", message
                         );
                         ProofCheckResult {
@@ -1014,7 +1014,7 @@ impl ChunkIngressServiceInner {
                     }
                     IngressProofError::Overloaded => {
                         warn!(
-                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
+                            ingress_proof.data_root = ?ingress_proof.data_root,
                             "Ingress proof service overloaded during expiration validation"
                         );
                         ProofCheckResult {
@@ -1023,7 +1023,7 @@ impl ChunkIngressServiceInner {
                     }
                     IngressProofError::Other(reason_message) => {
                         error!(
-                            ingress_proof.data_tree_root = ?ingress_proof.data_tree_root,
+                            ingress_proof.data_root = ?ingress_proof.data_root,
                             "Unexpected error during ingress proof expiration validation: {}", reason_message
                         );
                         ProofCheckResult {
@@ -1415,7 +1415,7 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
         storage_modules,
         proof.tx_id,
         data_commitment,
-        proof.data_tree_root,
+        proof.data_root,
         proof.data_size,
         proof.chunk_start,
         proof.chunk_end,
@@ -1558,12 +1558,12 @@ pub fn gossip_ingress_proof(
             }
             let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
             if let Err(e) = gossip_sender.send_traced(msg) {
-                tracing::error!(proof.data_tree_root = ?ingress_proof.data_tree_root, "Failed to gossip regenerated ingress proof: {e}");
+                tracing::error!(proof.data_root = ?ingress_proof.data_root, "Failed to gossip regenerated ingress proof: {e}");
             }
         }
         Err(e) => {
             // Skip gossip; proof stored for potential later use/regeneration.
-            warn!(proof.data_tree_root = ?ingress_proof.data_tree_root, "Generated ingress proof anchor invalid (not gossiped): {e}");
+            warn!(proof.data_root = ?ingress_proof.data_root, "Generated ingress proof anchor invalid (not gossiped): {e}");
         }
     }
 }
@@ -1805,7 +1805,7 @@ mod unknown_anchor_tests {
     use irys_domain::BlockTree;
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_types::{
-        CommitmentStatus, ConsensusConfig, DataTransactionHeader, DataTreeRoot, IrysBlockHeader,
+        CommitmentStatus, ConsensusConfig, DataRoot, DataTransactionHeader, IrysBlockHeader,
         IrysSignature, NodeConfig, U256, ingress::IngressProofV2, irys::IrysSigner,
     };
     use reth::tasks::TaskExecutor;
@@ -1824,7 +1824,7 @@ mod unknown_anchor_tests {
         IngressProof::V2(IngressProofV2 {
             signature: IrysSignature::default(),
             tx_id: H256::zero(),
-            data_tree_root: irys_types::DataTreeRoot(H256::zero()),
+            data_root: irys_types::DataRoot(H256::zero()),
             data_size: 1,
             chunk_start: 0,
             chunk_end: 1,
@@ -1866,15 +1866,15 @@ mod unknown_anchor_tests {
 
     fn signed_proof(
         signer: &IrysSigner,
-        data_tree_root: DataTreeRoot,
+        data_root: DataRoot,
         data_size: u64,
         anchor: H256,
         chain_id: u64,
     ) -> IngressProof {
         let mut proof = IngressProof::V2(IngressProofV2 {
             signature: IrysSignature::default(),
-            tx_id: data_tree_root.0,
-            data_tree_root,
+            tx_id: data_root.0,
+            data_root,
             data_size,
             chunk_start: 0,
             chunk_end: 1,
@@ -1923,7 +1923,7 @@ mod unknown_anchor_tests {
             for data_root in [foreign_root, same_chain_root] {
                 let mut header = DataTransactionHeader::new(&config.consensus);
                 header.id = data_root;
-                header.data_tree_root = DataTreeRoot(data_root);
+                header.data_root = DataRoot(data_root);
                 header.data_size = 1;
                 cache_data_root(tx, &header, None, &geometry)?;
             }
@@ -1969,7 +1969,7 @@ mod unknown_anchor_tests {
 
         let foreign = signed_proof(
             &signer,
-            DataTreeRoot(foreign_root),
+            DataRoot(foreign_root),
             1,
             genesis.block_hash(),
             config.consensus.chain_id + 1,
@@ -1986,7 +1986,7 @@ mod unknown_anchor_tests {
 
         let same_chain = signed_proof(
             &signer,
-            DataTreeRoot(same_chain_root),
+            DataRoot(same_chain_root),
             1,
             genesis.block_hash(),
             config.consensus.chain_id,
@@ -2189,7 +2189,7 @@ mod ingest_tests {
 
     fn signed_proof(
         signer: &IrysSigner,
-        data_tree_root: irys_types::DataTreeRoot,
+        data_root: irys_types::DataRoot,
         data_size: u64,
         chunk_start: u32,
         chunk_end: u32,
@@ -2199,8 +2199,8 @@ mod ingest_tests {
     ) -> IngressProof {
         generate_ingress_proof_from_root(
             signer,
-            data_tree_root.0,
-            data_tree_root,
+            data_root.0,
+            data_root,
             data_size,
             chunk_start,
             chunk_end,
@@ -2222,7 +2222,7 @@ mod ingest_tests {
                     data_commitment,
                     CachedDataRoot {
                         data_size: proof.data_size,
-                        data_tree_root: proof.data_tree_root,
+                        data_root: proof.data_root,
                         txid_set: vec![proof.tx_id],
                         ..Default::default()
                     },
@@ -2355,7 +2355,7 @@ mod ingest_tests {
             ingest_test_context(temp_dir.path());
         let proof = signed_proof(
             &signer,
-            irys_types::DataTreeRoot(H256::random()),
+            irys_types::DataRoot(H256::random()),
             64,
             0,
             2,
@@ -2396,7 +2396,7 @@ mod ingest_tests {
         for _ in 0..=staked_only_cap {
             let proof = signed_proof(
                 &signer,
-                irys_types::DataTreeRoot(H256::random()),
+                irys_types::DataRoot(H256::random()),
                 32,
                 0,
                 1,
@@ -2425,7 +2425,7 @@ mod ingest_tests {
             ingest_test_context(temp_dir.path());
         let proof = signed_proof(
             &signer,
-            irys_types::DataTreeRoot(H256::random()),
+            irys_types::DataRoot(H256::random()),
             64,
             0,
             2,
@@ -2455,7 +2455,7 @@ mod ingest_tests {
             ingest_test_context(temp_dir.path());
         let proof = signed_proof(
             &signer,
-            irys_types::DataTreeRoot(H256::random()),
+            irys_types::DataRoot(H256::random()),
             64,
             0,
             2,
@@ -2505,7 +2505,7 @@ mod ingest_tests {
         for _ in 0..signer_cap {
             let proof = signed_proof(
                 &signer,
-                irys_types::DataTreeRoot(H256::random()),
+                irys_types::DataRoot(H256::random()),
                 32,
                 0,
                 1,
@@ -2546,7 +2546,7 @@ mod ingest_tests {
 
         let new_proof = signed_proof(
             &signer,
-            irys_types::DataTreeRoot(H256::random()),
+            irys_types::DataRoot(H256::random()),
             32,
             0,
             1,
@@ -2573,7 +2573,7 @@ mod ingest_tests {
             ingest_test_context(temp_dir.path());
         let proof = signed_proof(
             &signer,
-            irys_types::DataTreeRoot(H256::random()),
+            irys_types::DataRoot(H256::random()),
             32,
             0,
             1,
@@ -2612,10 +2612,10 @@ mod ingest_tests {
             .build();
         let (inner, mut receivers, signer, _genesis, side_chain_block, tip) =
             ingest_test_context(temp_dir.path());
-        let data_tree_root = irys_types::DataTreeRoot(H256::random());
+        let data_root = irys_types::DataRoot(H256::random());
         let old_proof = signed_proof(
             &signer,
-            data_tree_root,
+            data_root,
             64,
             0,
             2,
@@ -2635,7 +2635,7 @@ mod ingest_tests {
 
         let reanchored = signed_proof(
             &signer,
-            data_tree_root,
+            data_root,
             64,
             0,
             2,
@@ -2680,7 +2680,7 @@ mod ingest_tests {
             ingest_test_context(temp_dir.path());
         let proof = signed_proof(
             &signer,
-            irys_types::DataTreeRoot(H256::random()),
+            irys_types::DataRoot(H256::random()),
             64,
             0,
             3,
@@ -2705,10 +2705,10 @@ mod ingest_tests {
             .build();
         let (inner, mut receivers, signer, genesis, _side_chain_block, tip) =
             ingest_test_context(temp_dir.path());
-        let data_tree_root = irys_types::DataTreeRoot(H256::random());
+        let data_root = irys_types::DataRoot(H256::random());
         let first = signed_proof(
             &signer,
-            data_tree_root,
+            data_root,
             64,
             0,
             2,
@@ -2727,7 +2727,7 @@ mod ingest_tests {
 
         let reanchored = signed_proof(
             &signer,
-            data_tree_root,
+            data_root,
             64,
             0,
             2,
@@ -2750,10 +2750,10 @@ mod ingest_tests {
             .build();
         let (inner, mut receivers, signer, _genesis, side_chain_block, tip) =
             ingest_test_context(temp_dir.path());
-        let data_tree_root = irys_types::DataTreeRoot(H256::random());
+        let data_root = irys_types::DataRoot(H256::random());
         let side_chain_proof = signed_proof(
             &signer,
-            data_tree_root,
+            data_root,
             64,
             0,
             2,
@@ -2770,7 +2770,7 @@ mod ingest_tests {
 
         let canonical_proof = signed_proof(
             &signer,
-            data_tree_root,
+            data_root,
             64,
             0,
             2,
@@ -2806,10 +2806,10 @@ mod ingest_tests {
             .build();
         let (inner, mut receivers, signer, genesis, _side_chain_block, tip) =
             ingest_test_context(temp_dir.path());
-        let data_tree_root = irys_types::DataTreeRoot(H256::random());
+        let data_root = irys_types::DataRoot(H256::random());
         let narrow = signed_proof(
             &signer,
-            data_tree_root,
+            data_root,
             64,
             0,
             1,
@@ -2828,7 +2828,7 @@ mod ingest_tests {
 
         let wider = signed_proof(
             &signer,
-            data_tree_root,
+            data_root,
             64,
             0,
             2,
@@ -2863,7 +2863,7 @@ mod ingest_tests {
             ingest_test_context(temp_dir.path());
         let mut proof = signed_proof(
             &signer,
-            irys_types::DataTreeRoot(H256::random()),
+            irys_types::DataRoot(H256::random()),
             32,
             0,
             1,
@@ -2897,11 +2897,11 @@ mod ingest_tests {
         let (inner, mut receivers, signer, _genesis, _side_chain_block, tip) =
             ingest_test_context(temp_dir.path());
         let maximum_proofs = irys_types::MAX_STORED_INGRESS_PROOFS_PER_SIGNER;
-        let data_tree_root = irys_types::DataTreeRoot(H256::random());
+        let data_root = irys_types::DataRoot(H256::random());
         let data_size = u64::from(maximum_proofs + 1) * inner.config.consensus.chunk_size;
         let first = signed_proof(
             &signer,
-            data_tree_root,
+            data_root,
             data_size,
             0,
             1,
@@ -2917,7 +2917,7 @@ mod ingest_tests {
             } else {
                 signed_proof(
                     &signer,
-                    data_tree_root,
+                    data_root,
                     data_size,
                     u32::from(chunk_start),
                     u32::from(chunk_start) + 1,
@@ -2937,7 +2937,7 @@ mod ingest_tests {
 
         let over_limit = signed_proof(
             &signer,
-            data_tree_root,
+            data_root,
             data_size,
             u32::from(maximum_proofs),
             u32::from(maximum_proofs) + 1,
@@ -2962,7 +2962,7 @@ mod ingest_tests {
             ingest_test_context(temp_dir.path());
         let mut proof = signed_proof(
             &signer,
-            irys_types::DataTreeRoot(H256::random()),
+            irys_types::DataRoot(H256::random()),
             32,
             0,
             1,

@@ -5,7 +5,7 @@ use crate::mempool_service::{Inner, MempoolError, TxIngressError};
 use eyre::OptionExt as _;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_types::{
-    CommitmentTransaction, DataCommitment, DataLedger, DataTreeRoot, H256, IngressProof,
+    CommitmentTransaction, DataCommitment, DataLedger, DataRoot, H256, IngressProof,
     IrysTransactionCommon, IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger,
 };
 use std::collections::{HashMap, HashSet};
@@ -14,7 +14,7 @@ use tracing::{debug, error, info, instrument, warn};
 
 fn best_effort_reorg_tx_proof_count(
     proofs: &[IngressProof],
-    tx_headers: &[(H256, DataTreeRoot, u64)],
+    tx_headers: &[(H256, DataRoot, u64)],
     txid: H256,
     geometry: &irys_data_tree::Geometry,
     max_ingress_proofs_per_tx: u16,
@@ -130,7 +130,7 @@ impl Inner {
             .transactions()
             .get_ledger_txs(DataLedger::Submit)
         {
-            let data_root = submit_tx.data_tree_root;
+            let data_root = submit_tx.data_root;
             match self.irys_db.update_cache_eyre(|db_tx| {
                 irys_database::cache_data_root(db_tx, submit_tx, Some(block.as_ref()), &geometry)?;
                 Ok(())
@@ -813,13 +813,7 @@ impl Inner {
                     .get_ledger_txs(DataLedger::Publish);
                 let tx_headers = publish_txs
                     .iter()
-                    .map(|publish_tx| {
-                        (
-                            publish_tx.id,
-                            publish_tx.data_tree_root,
-                            publish_tx.data_size,
-                        )
-                    })
+                    .map(|publish_tx| (publish_tx.id, publish_tx.data_root, publish_tx.data_size))
                     .collect::<Vec<_>>();
                 let proofs = publish_ledger
                     .proofs
@@ -869,18 +863,18 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-    use irys_types::{DataTreeRoot, H256, IngressProof, ingress::IngressProofV2};
+    use irys_types::{DataRoot, H256, IngressProof, ingress::IngressProofV2};
 
     use super::best_effort_reorg_tx_proof_count;
 
     #[test]
     fn malformed_groups_fall_back_to_the_flat_proof_count() {
         let txid = H256::repeat_byte(3);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(4));
+        let data_root = DataRoot(H256::repeat_byte(4));
         let proofs = vec![IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
             tx_id: txid,
-            data_tree_root: DataTreeRoot(H256::repeat_byte(7)),
+            data_root: DataRoot(H256::repeat_byte(7)),
             data_size: 10,
             chunk_start: 0,
             chunk_end: 1,
@@ -892,7 +886,7 @@ mod tests {
         assert_eq!(
             best_effort_reorg_tx_proof_count(
                 &proofs,
-                &[(txid, data_tree_root, 10)],
+                &[(txid, data_root, 10)],
                 txid,
                 &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
                 80,
@@ -905,12 +899,12 @@ mod tests {
     fn reorg_proof_count_is_tx_specific() {
         let first_txid = H256::repeat_byte(8);
         let second_txid = H256::repeat_byte(9);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(10));
+        let data_root = DataRoot(H256::repeat_byte(10));
         let proof = |tx_id, chunk_start, chunk_end| {
             IngressProof::V2(IngressProofV2 {
                 signature: Default::default(),
                 tx_id,
-                data_tree_root,
+                data_root,
                 data_size: 10,
                 chunk_start,
                 chunk_end,
@@ -924,10 +918,7 @@ mod tests {
             proof(first_txid, 5, 10),
             proof(second_txid, 0, 10),
         ];
-        let tx_headers = vec![
-            (first_txid, data_tree_root, 10),
-            (second_txid, data_tree_root, 10),
-        ];
+        let tx_headers = vec![(first_txid, data_root, 10), (second_txid, data_root, 10)];
 
         assert_eq!(
             best_effort_reorg_tx_proof_count(

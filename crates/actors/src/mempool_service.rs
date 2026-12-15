@@ -992,7 +992,7 @@ impl AtomicMempoolState {
                     id: tx.id,
                     byte_size,
                     chunks: byte_size.div_ceil(chunk_size),
-                    data_root: tx.data_tree_root.0,
+                    data_root: tx.data_root.0,
                     ledger_id: tx.ledger_id,
                 }
             })
@@ -2970,7 +2970,7 @@ where
 #[cfg(test)]
 mod bounded_mempool_tests {
     use super::*;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{
         CommitmentTransactionV2, CommitmentTypeV2, DataLedger, DataTransactionHeaderV1,
         DataTransactionMetadata, IrysSignature,
@@ -2987,7 +2987,7 @@ mod bounded_mempool_tests {
                 id: H256::random(),
                 anchor: H256::zero(),
                 signer: IrysAddress::random(),
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size: 1024,
                 prefix_size: 0,
                 prefix_hash: H256::zero(),
@@ -3380,7 +3380,7 @@ mod bounded_mempool_tests {
 #[cfg(test)]
 mod test_helpers {
     use super::*;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{
         CommitmentTransactionV2, CommitmentTypeV2, DataLedger, DataTransactionHeaderV1,
         DataTransactionMetadata, IrysSignature,
@@ -3412,7 +3412,7 @@ mod test_helpers {
                 id,
                 anchor: H256::zero(),
                 signer: IrysAddress::random(),
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size: 1024,
                 prefix_size: 0,
                 prefix_hash: H256::zero(),

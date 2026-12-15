@@ -10,9 +10,9 @@ use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_types::irys::IrysSigner;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
-    ChunkKey, ConsensusConfig, DataTransactionHeader, DataTransactionHeaderV1,
-    DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, DataTreeRoot, GossipCacheKey,
-    GossipRequestV2, H256, PeerListItem, SendTraced as _, TxChunkOffset, UnpackedChunk,
+    ChunkKey, ConsensusConfig, DataRoot, DataTransactionHeader, DataTransactionHeaderV1,
+    DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, GossipCacheKey, GossipRequestV2,
+    H256, PeerListItem, SendTraced as _, TxChunkOffset, UnpackedChunk,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -46,7 +46,7 @@ pub(super) fn chunk_size(fixture: &GossipServiceTestFixture) -> u64 {
 pub(super) fn cache_root(fixture: &GossipServiceTestFixture, chunk: &UnpackedChunk) {
     let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
         tx: DataTransactionHeaderV1 {
-            data_tree_root: chunk.data_tree_root,
+            data_root: chunk.data_root,
             data_size: chunk.data_size,
             ..Default::default()
         },
@@ -149,7 +149,7 @@ pub(super) fn serving_fake(chunks: Vec<UnpackedChunk>) -> (FakeGossipServer, Arc
     fake.set_on_chunk_fetch(move |claim: ChunkAnnouncement| {
         counter.fetch_add(1, Ordering::SeqCst);
         let found = chunks.iter().find(|chunk| {
-            chunk.data_tree_root == claim.data_tree_root
+            chunk.data_root == claim.data_root
                 && chunk.data_size == claim.data_size
                 && chunk.tx_offset == claim.tx_offset
         });
@@ -268,7 +268,7 @@ async fn chunk_fetch_serves_the_cached_body_of_the_named_commitment() -> eyre::R
     ));
 
     let mut other_root = ChunkAnnouncement::from(&chunk);
-    other_root.data_tree_root = DataTreeRoot(H256::random());
+    other_root.data_root = DataRoot(H256::random());
     assert!(matches!(
         post_fetch(server.gossip_addr(), &from, other_root).await,
         GossipResponse::Accepted(None)
@@ -1839,7 +1839,7 @@ async fn in_flight_storage_write_accepts_the_second_push_once() -> eyre::Result<
     storage_module.force_sync_pending_chunks()?;
     let data_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
         tx: DataTransactionHeaderV1 {
-            data_tree_root: chunk.data_tree_root,
+            data_root: chunk.data_root,
             data_size: chunk.data_size,
             ..Default::default()
         },
