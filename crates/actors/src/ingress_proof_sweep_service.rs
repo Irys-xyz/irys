@@ -52,6 +52,7 @@ struct SweepStats {
     stored: u64,
     reanchored: u64,
     skipped: u64,
+    anchor_deferred: u64,
     lease_deferred: u64,
     duplicate: u64,
     over_limit: u64,
@@ -72,6 +73,7 @@ impl SweepStats {
                 ("stored", self.stored),
                 ("reanchored", self.reanchored),
                 ("skipped", self.skipped),
+                ("anchor_deferred", self.anchor_deferred),
                 ("lease_deferred", self.lease_deferred),
                 ("duplicate", self.duplicate),
                 ("over_limit", self.over_limit),
@@ -230,6 +232,10 @@ impl IngressProofSweepService {
     }
 
     async fn tick(&mut self) {
+        self.run_tick().await;
+    }
+
+    async fn run_tick(&mut self) -> SweepStats {
         let started = Instant::now();
         let local_address = self.config.irys_signer().address();
         let staked = self
@@ -246,7 +252,7 @@ impl IngressProofSweepService {
                 let active = self.active_build.take().expect("active build exists");
                 let _ = active.handle.await;
             }
-            return;
+            return SweepStats::default();
         }
 
         let mut stats = SweepStats::default();
@@ -294,12 +300,43 @@ impl IngressProofSweepService {
         }
 
         if self.shutdown.load(Ordering::Acquire) {
-            self.finish_tick(stats, 0, started).await;
-            return;
+            self.finish_tick(&stats, 0, started).await;
+            return stats;
         }
         if self.active_build.is_some() {
-            self.finish_tick(stats, 0, started).await;
-            return;
+            self.finish_tick(&stats, 0, started).await;
+            return stats;
+        }
+
+        let block_tree = self.block_tree.clone();
+        let block_index = self.block_index.clone();
+        let config = self.config.clone();
+        match self
+            .runtime
+            .spawn_blocking(move || latest_migrated_anchor(&block_tree, &block_index, &config))
+            .await
+        {
+            Ok(Ok(_anchor)) => {}
+            Ok(Err(IngressProofGenerationError::MigratedAnchorTooOld { .. })) => {
+                stats.anchor_deferred += 1;
+                self.finish_tick(&stats, 0, started).await;
+                return stats;
+            }
+            Ok(Err(error)) => {
+                stats.failed += 1;
+                warn!(
+                    ?error,
+                    "Ingress-proof sweep could not select migrated anchor"
+                );
+                self.finish_tick(&stats, 0, started).await;
+                return stats;
+            }
+            Err(error) => {
+                stats.failed += 1;
+                warn!(?error, "Migrated-anchor worker stopped");
+                self.finish_tick(&stats, 0, started).await;
+                return stats;
+            }
         }
 
         let (latest_hash, latest_height, latest_timestamp, snapshot) = {
@@ -333,13 +370,13 @@ impl IngressProofSweepService {
                 stats.failed += 1;
                 warn!(?error, "Ingress-proof sweep could not read cache size");
                 stats.record(0, self.active_remaining(), self.last_tick.elapsed());
-                return;
+                return stats;
             }
             Err(error) => {
                 stats.failed += 1;
                 warn!(?error, "Cache-size worker stopped");
                 stats.record(0, self.active_remaining(), self.last_tick.elapsed());
-                return;
+                return stats;
             }
         };
 
@@ -364,14 +401,14 @@ impl IngressProofSweepService {
             Ok(Err(error)) => {
                 stats.failed += 1;
                 warn!(?error, "Ingress-proof sweep paging failed");
-                self.finish_tick(stats, cached_commitments, started).await;
-                return;
+                self.finish_tick(&stats, cached_commitments, started).await;
+                return stats;
             }
             Err(error) => {
                 stats.failed += 1;
                 warn!(?error, "Ingress-proof paging worker stopped");
-                self.finish_tick(stats, cached_commitments, started).await;
-                return;
+                self.finish_tick(&stats, cached_commitments, started).await;
+                return stats;
             }
         };
         stats.commitments_paged = page.commitments_paged;
@@ -388,8 +425,8 @@ impl IngressProofSweepService {
             Err(error) => {
                 stats.failed += 1;
                 warn!(?error, "Ingress-proof placement resolution failed");
-                self.finish_tick(stats, cached_commitments, started).await;
-                return;
+                self.finish_tick(&stats, cached_commitments, started).await;
+                return stats;
             }
         };
         for (index, unit) in page.units.iter().enumerate() {
@@ -437,7 +474,8 @@ impl IngressProofSweepService {
         if page.units.is_empty() {
             self.set_cursor(page.after_last);
         }
-        self.finish_tick(stats, cached_commitments, started).await;
+        self.finish_tick(&stats, cached_commitments, started).await;
+        stats
     }
 
     async fn resolve_tick_placements(
@@ -819,7 +857,7 @@ impl IngressProofSweepService {
                     Ok(Ok(None)) => stats.skipped += 1,
                     Ok(Err(IngressProofGenerationError::MigratedAnchorTooOld { .. })) => {
                         // The same index lag applies to every later tx in this tick.
-                        stats.skipped += 1;
+                        stats.anchor_deferred += 1;
                         return ProcessResult {
                             unattempted_runs: true,
                         };
@@ -936,7 +974,7 @@ impl IngressProofSweepService {
                     }
                     BuildDisposition::SkippedAnchorLag => {
                         // The same index lag applies to every later tx in this tick.
-                        stats.skipped += 1;
+                        stats.anchor_deferred += 1;
                         return ProcessResult {
                             unattempted_runs: true,
                         };
@@ -1042,7 +1080,7 @@ impl IngressProofSweepService {
             .map_or(0, |active| active.remaining.load(Ordering::Acquire))
     }
 
-    async fn finish_tick(&mut self, stats: SweepStats, cached: u64, started: Instant) {
+    async fn finish_tick(&mut self, stats: &SweepStats, cached: u64, started: Instant) {
         let elapsed = started.elapsed();
         self.persist_cursor().await;
         stats.record(cached, self.active_remaining(), self.last_tick.elapsed());
@@ -1052,6 +1090,7 @@ impl IngressProofSweepService {
                 sweep.checked = stats.checked,
                 sweep.stored = stats.stored,
                 sweep.reanchored = stats.reanchored,
+                sweep.anchor_deferred = stats.anchor_deferred,
                 sweep.failed = stats.failed,
                 ?elapsed,
                 "Ingress-proof sweep tick complete"
@@ -1059,6 +1098,7 @@ impl IngressProofSweepService {
         } else {
             debug!(
                 sweep.checked = stats.checked,
+                sweep.anchor_deferred = stats.anchor_deferred,
                 ?elapsed,
                 "Ingress-proof sweep tick idle"
             );
@@ -2081,9 +2121,8 @@ fn classify_store_outcome(outcome: StoreOutcome, stats: &mut SweepStats) {
 fn classify_build_disposition(disposition: BuildDisposition, stats: &mut SweepStats) {
     match disposition {
         BuildDisposition::Stored(outcome) => classify_store_outcome(outcome, stats),
-        BuildDisposition::SkippedFresh | BuildDisposition::SkippedAnchorLag => {
-            stats.skipped += 1;
-        }
+        BuildDisposition::SkippedFresh => stats.skipped += 1,
+        BuildDisposition::SkippedAnchorLag => stats.anchor_deferred += 1,
     }
 }
 
@@ -4406,14 +4445,147 @@ mod tests {
         Ok(())
     }
 
-    /// Index lag stops the tick on the first tx. The next tick signs that tx
-    /// after the index catches up.
+    #[test]
+    fn classify_build_disposition_separates_anchor_lag_from_fresh_skips() {
+        let mut stats = SweepStats::default();
+        classify_build_disposition(BuildDisposition::SkippedFresh, &mut stats);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(stats.anchor_deferred, 0);
+
+        classify_build_disposition(BuildDisposition::SkippedAnchorLag, &mut stats);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(stats.anchor_deferred, 1);
+    }
+
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn finish_tick_keeps_anchor_deferred_ticks_at_debug_not_info() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let stats = SweepStats {
+            anchor_deferred: 1,
+            ..Default::default()
+        };
+        let before = crate::metrics::test_sweep_outcome_count("anchor_deferred");
+
+        fixture.service.finish_tick(&stats, 0, Instant::now()).await;
+
+        assert!(
+            !logs_contain("INFO"),
+            "anchor-deferred ticks must not promote to INFO"
+        );
+        assert!(!logs_contain("Ingress-proof sweep tick complete"));
+        assert_eq!(
+            crate::metrics::test_sweep_outcome_count("anchor_deferred"),
+            before + 1
+        );
+        Ok(())
+    }
+
+    /// Lagging block index gates `run_tick` before cache-size read, paging,
+    /// placement resolution, or per-tx scans, with both a small-build root and
+    /// a `live_stale` row present.
+    #[tokio::test]
+    async fn tick_defers_before_paging_or_scanning_when_block_index_lags() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_anchor_window(10, 8, Some(7))?;
+        let (gossip_tx, mut gossip_rx) = tokio::sync::mpsc::unbounded_channel();
+        fixture.service.gossip = gossip_tx;
+
+        let (small_commitment, small_cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let small_tx = small_cached.txid_set[0];
+        let (_stale_commitment, stale_cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let stale_tx = stale_cached.txid_set[0];
+        fixture.store_local_proof(&stale_cached, 0, 2, fixture.anchor)?;
+
+        // Index heights 1..=5, then advance tip to 7 (carrying small_tx at 6 and stale_tx at 7).
+        for height in 1_u64..=5 {
+            let hash = fixture.push_child(None, 0);
+            fixture.index_block(hash, height);
+        }
+        fixture.push_child(Some(small_tx), 2);
+        fixture.push_child(Some(stale_tx), 2);
+
+        // Confirm the second row is genuinely classified as `live_stale` at tip 7, index 5.
+        let address = fixture.service.config.irys_signer().address();
+        let classified = classify_own_proofs(
+            &fixture.service.db,
+            &fixture.service.block_tree,
+            &fixture.service.block_index,
+            stale_tx,
+            address,
+            0,
+            7,
+            4,
+        )?;
+        assert!(classified.fresh.is_empty());
+        assert_eq!(classified.live_stale.len(), 1);
+        assert!(classified.dead.is_empty());
+
+        let initial_cursor = Some((small_commitment, small_tx));
+        fixture.service.cursor = initial_cursor;
+        let batches = Arc::new(AtomicU64::new(0));
+        let batches_observer = Arc::clone(&batches);
+        fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
+            batches_observer.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let deferred_before = crate::metrics::test_sweep_outcome_count("anchor_deferred");
+        let stalled_before = crate::metrics::test_migration_lag_warning_count("stalled");
+
+        let stats = fixture.service.run_tick().await;
+
+        assert_eq!(stats.anchor_deferred, 1);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(stats.checked, 0);
+        assert_eq!(stats.commitments_paged, 0);
+        assert_eq!(batches.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.service.build_range_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.service.cursor, initial_cursor);
+        assert!(!fixture.service.cursor_dirty);
+        assert!(gossip_rx.try_recv().is_err());
+        assert!(fixture.stored_local_anchors(small_tx)?.is_empty());
+        assert_eq!(
+            fixture.stored_local_anchors(stale_tx)?,
+            vec![fixture.anchor]
+        );
+        assert!(crate::metrics::test_sweep_outcome_count("anchor_deferred") > deferred_before);
+        assert!(crate::metrics::test_migration_lag_warning_count("stalled") > stalled_before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tick_records_failed_without_moving_cursor_when_block_index_is_empty()
+    -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let initial_cursor = Some((commitment, cached.txid_set[0]));
+        fixture.service.cursor = initial_cursor;
+
+        let empty_temp = TempDirBuilder::new().prefix("empty-block-index").build();
+        let empty_db =
+            DatabaseProvider::for_testing(empty_temp.path(), &empty_temp.path().join("cache"))?;
+        fixture.service.block_index =
+            BlockIndexReadGuard::new(irys_domain::BlockIndex::new_for_testing(empty_db));
+
+        let stats = fixture.service.run_tick().await;
+
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.anchor_deferred, 0);
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(stats.checked, 0);
+        assert_eq!(fixture.service.cursor, initial_cursor);
+        assert!(!fixture.service.cursor_dirty);
+        Ok(())
+    }
+
+    /// Pre-existing index lag defers the tick before paging or building.
+    /// The next tick signs the first tx once the index catches up.
     #[tokio::test]
     async fn sweep_tick_stops_on_the_first_anchor_lag() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new()?;
         let (commitment_a, cached_a) = fixture.seed_cached_run(2, 0, 2)?;
         let (commitment_b, cached_b) = fixture.seed_cached_run(3, 0, 3)?;
-        let (first_commitment, first_cached, first_chunks, second_cached, second_chunks) =
+        let (_first_commitment, first_cached, first_chunks, second_cached, second_chunks) =
             if commitment_a <= commitment_b {
                 (commitment_a, cached_a, 2_u32, cached_b, 3_u32)
             } else {
@@ -4438,21 +4610,20 @@ mod tests {
             end_observer.store(u64::from(end), Ordering::SeqCst);
         }));
 
-        fixture.service.tick().await;
+        let stats = fixture.service.run_tick().await;
 
+        assert_eq!(stats.anchor_deferred, 1);
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(stats.failed, 0);
         assert_eq!(
-            fixture.service.cursor,
-            Some((first_commitment, first_tx)),
-            "the tick leaves the cursor on the lagged tx"
+            fixture.service.cursor, None,
+            "tick-level lag gate leaves the cursor untouched"
         );
-        assert_eq!(
-            read_cursor(&fixture.service.db)?,
-            Some((first_commitment, first_tx))
-        );
+        assert_eq!(read_cursor(&fixture.service.db)?, None);
         assert_eq!(
             fixture.service.build_range_calls.load(Ordering::SeqCst),
-            1,
-            "the later tx is not visited"
+            0,
+            "tick-level lag gate skips paging and builds"
         );
         assert_eq!(
             builds.load(Ordering::SeqCst),
@@ -4471,6 +4642,74 @@ mod tests {
         fixture.service.tick().await;
 
         assert_eq!(fixture.stored_local_anchors(first_tx)?, vec![lagged_anchor]);
+        Ok(())
+    }
+
+    /// Anchor lag appearing mid-tick stops on the first lagged tx and leaves
+    /// the cursor pinned there without visiting later txs.
+    #[tokio::test]
+    async fn sweep_tick_stops_on_mid_tick_anchor_lag() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment_a, cached_a) = fixture.seed_cached_run(2, 0, 2)?;
+        let (commitment_b, cached_b) = fixture.seed_cached_run(3, 0, 3)?;
+        let (first_commitment, first_cached, first_chunks, second_cached, second_chunks) =
+            if commitment_a <= commitment_b {
+                (commitment_a, cached_a, 2_u32, cached_b, 3_u32)
+            } else {
+                (commitment_b, cached_b, 3_u32, cached_a, 2_u32)
+            };
+        let first_tx = first_cached.txid_set[0];
+        let second_tx = second_cached.txid_set[0];
+        // Tip 2 with genesis indexed satisfies min_signing_anchor_height(2) == 0,
+        // so the tick-level gate passes.
+        fixture.push_child(Some(first_tx), first_chunks);
+        fixture.push_child(Some(second_tx), second_chunks);
+
+        let block_tree = fixture.service.block_tree.clone();
+        let advanced_once = Arc::new(AtomicBool::new(false));
+        let height4_hash = Arc::new(std::sync::Mutex::new(None));
+        let recorded_hash = Arc::clone(&height4_hash);
+        fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
+            if advanced_once.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            // Advance from height 2 to height 6 without indexing (min_signing = 4 > 0).
+            advance_canonical_tip(&block_tree, 2);
+            let h4 = block_tree.read().get_latest_canonical_entry().block_hash();
+            *recorded_hash.lock().expect("recorded height 4") = Some(h4);
+            advance_canonical_tip(&block_tree, 2);
+        }));
+
+        let stats = fixture.service.run_tick().await;
+
+        assert_eq!(stats.anchor_deferred, 1);
+        assert_eq!(stats.skipped, 0);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(
+            fixture.service.cursor,
+            Some((first_commitment, first_tx)),
+            "mid-tick lag leaves the cursor on the lagged tx"
+        );
+        assert_eq!(
+            read_cursor(&fixture.service.db)?,
+            Some((first_commitment, first_tx))
+        );
+        assert_eq!(
+            fixture.service.build_range_calls.load(Ordering::SeqCst),
+            1,
+            "the later tx is not visited"
+        );
+        assert!(fixture.stored_local_anchors(first_tx)?.is_empty());
+        assert!(fixture.stored_local_anchors(second_tx)?.is_empty());
+
+        let anchor_h4 = height4_hash
+            .lock()
+            .expect("recorded height 4")
+            .expect("observer advanced to height 4");
+        fixture.index_block(anchor_h4, 4);
+        fixture.service.tick().await;
+
+        assert_eq!(fixture.stored_local_anchors(first_tx)?, vec![anchor_h4]);
         Ok(())
     }
 
