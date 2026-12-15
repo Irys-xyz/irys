@@ -167,7 +167,7 @@ fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<Unpacked
 pub struct ChunkProvider {
     /// Collection of storage modules for distributing chunk data
     pub storage_modules_guard: StorageModulesReadGuard,
-    /// Main node DB — used for cache-backed data_root fetches when no local SM
+    /// Main node DB — used for cache-backed data_commitment fetches when no local SM
     /// has the body (upload/API / proof-generator nodes often lack a ledger
     /// assignment but still hold `CachedChunks` long enough to serve peers).
     pub db: DatabaseProvider,
@@ -437,7 +437,7 @@ impl ChunkProvider {
                     // A cache fault is this offset only. Single-offset callers
                     // still get the error from `get_chunk_from_cache`.
                     let cached = self.cached_unpacked_at(SERVE_SPAN, &module, partition_offset);
-                    // The lookup resolved the data root through the live
+                    // The lookup resolved the data commitment through the live
                     // index. A change since the check above is the new slot.
                     if !module.assignment_unchanged(&snapshot) {
                         break;
@@ -577,7 +577,7 @@ impl ChunkProvider {
             let data_root_infos = match read_data_root_placements(sm, requested_commitment) {
                 Ok(infos) => infos,
                 Err(error) => {
-                    debug!(error = %error, "data_root index read failed");
+                    debug!(error = %error, "data_commitment index read failed");
                     disk_error = Some(error);
                     continue;
                 }
@@ -609,7 +609,7 @@ impl ChunkProvider {
                                 chunk_data_size = packed.data_size,
                                 placement_data_size = info.data_size,
                                 %partition_offset,
-                                "data_root chunk does not match the requested placement"
+                                "data_commitment chunk does not match the requested placement"
                             );
                             continue;
                         }
@@ -624,7 +624,7 @@ impl ChunkProvider {
                         debug!(
                             error = %error,
                             %partition_offset,
-                            "data_root chunk read failed"
+                            "data_commitment chunk read failed"
                         );
                         disk_error = Some(error);
                     }
@@ -648,7 +648,7 @@ impl ChunkProvider {
 
     /// Unpacked body from `CachedChunks` / `CachedDataRoots`.
     ///
-    /// `Ok(None)` when the data root is missing, the offset is outside
+    /// `Ok(None)` when the data commitment is missing, the offset is outside
     /// `[0, chunk_count(data_size))`, the offset is not indexed, or the body
     /// was pruned. The response `data_root`, `data_size`, and `tx_offset` are
     /// the index key and `CachedDataRoots`, which is what the count check uses.
@@ -713,7 +713,7 @@ impl ChunkProvider {
             let data_root_infos = match read_data_root_placements(sm, data_commitment) {
                 Ok(infos) => infos,
                 Err(error) => {
-                    debug!(error = %error, "data_root index read failed");
+                    debug!(error = %error, "data_commitment index read failed");
                     disk_error = Some(error);
                     continue;
                 }
@@ -817,7 +817,7 @@ mod tests {
         Ok(())
     }
 
-    /// A node with no storage module still serves a cached body by data root.
+    /// A node with no storage module still serves a cached body by data commitment.
     #[test]
     fn get_by_data_root_serves_from_chunk_cache_without_sm() -> eyre::Result<()> {
         let (tmp_dir, config) = opened_config("get_by_data_root_cache_test");
@@ -1133,7 +1133,7 @@ mod tests {
         Ok(())
     }
 
-    /// The same data root stored twice, back to back. An offset past
+    /// The same data commitment stored twice, back to back. An offset past
     /// `chunk_count` names the second placement's first chunk and must not
     /// be returned as if it were that offset.
     #[test]
@@ -1177,7 +1177,7 @@ mod tests {
     }
 
     /// A cached body stored past `chunk_count(data_size)` is not served.
-    /// The cache key is `(data_root, tx_offset)`, so this does not alias into
+    /// The cache key is `(data_commitment, tx_offset)`, so this does not alias into
     /// another tx; the bound is the data size on `CachedDataRoots`.
     #[test]
     fn cache_does_not_serve_offset_past_data_size() -> eyre::Result<()> {
@@ -2078,7 +2078,7 @@ mod tests {
                 moved.entropy_identity() == before.entropy_identity(),
                 "the slot move changed the entropy identity"
             );
-            // The index refuses a second data root on the same partition
+            // The index refuses a second data commitment on the same partition
             // offset. Wipe A's rows, then register B on slot 1. Partition
             // offset 0 of that slot is ledger offset 4.
             reading.reset()?;
@@ -2355,7 +2355,7 @@ mod tests {
         }
     }
 
-    /// The first module's index read fails. The second holds the data root, so
+    /// The first module's index read fails. The second holds the data commitment, so
     /// the chunk is served. With only the failing module, the error is returned.
     #[test]
     fn placement_scan_serves_a_later_module_after_an_index_error() -> eyre::Result<()> {

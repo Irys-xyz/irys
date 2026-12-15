@@ -38,7 +38,7 @@ pub struct ChunkMigrationService {
 /// halves:
 ///
 /// - **Index path** (this service, in block order): for every ledger tx,
-///   writes the `tx_path` / `data_root` mappings into each overlapping
+///   writes the `tx_path` / `data_commitment` mappings into each overlapping
 ///   submodule's index and, in the same transaction, a
 ///   `PendingBodyMigrationsByOffset` row recording that the tx's chunk bodies
 ///   are still owed. MDBX only — never touches chunk data — so one huge tx can
@@ -380,7 +380,7 @@ impl ChunkMigrationServiceInner {
 }
 
 /// Indexes one ledger's transactions for a migrated block. **Index only**: the
-/// `tx_path` / `data_root` mappings commit here, in block order, and the chunk
+/// `tx_path` / `data_commitment` mappings commit here, in block order, and the chunk
 /// bodies they describe are left as `PendingBodyMigrationsByOffset` rows for the
 /// body worker (`body_worker.rs`). Nothing in this path reads or writes chunk
 /// data, so one huge tx can never delay the next block's indexes.

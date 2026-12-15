@@ -749,7 +749,7 @@ impl ChunkIngressServiceInner {
         .map_err(|e| {
             tracing::error!(
                 ingress_proof.data_commitment = ?data_commitment,
-                "Failed to store ingress proof data root: {:?}",
+                "Failed to store ingress proof data commitment: {:?}",
                 e
             );
             IngressProofError::DatabaseError(e.to_string())

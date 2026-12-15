@@ -134,7 +134,7 @@ fn placement_for<R: SubmoduleRead + ?Sized>(
         .next())
 }
 
-/// One placement per data-root info whose start falls inside `interval`.
+/// One placement per data-commitment info whose start falls inside `interval`.
 ///
 /// Adjacent rows merge only when they share a tx-path hash. A start inside
 /// that span is the next placement. A negative start does not split: the tx

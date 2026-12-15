@@ -2355,12 +2355,12 @@ impl MempoolState {
         mut should_prune: impl FnMut(&DataTransactionHeader) -> bool,
     ) -> HashMap<DataCommitment, Vec<H256>> {
         let mut expired: Vec<(H256, H256)> = Vec::new();
-        let mut expired_by_data_root: HashMap<DataCommitment, Vec<H256>> = HashMap::new();
+        let mut expired_by_data_commitment: HashMap<DataCommitment, Vec<H256>> = HashMap::new();
 
         for tx in self.valid_submit_ledger_tx.values() {
             if should_prune(tx) {
                 expired.push((tx.id, tx.anchor));
-                expired_by_data_root
+                expired_by_data_commitment
                     .entry(tx.data_commitment(geometry))
                     .or_default()
                     .push(tx.id);
@@ -2371,7 +2371,7 @@ impl MempoolState {
             self.batch_prune_data_txs(&expired);
         }
 
-        expired_by_data_root
+        expired_by_data_commitment
     }
 
     /// Revalidates commitment txs in-place. Removes those with expired anchors.

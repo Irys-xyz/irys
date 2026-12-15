@@ -46,7 +46,7 @@ use tracing::{Instrument as _, debug, error, warn};
 /// Cap online ingress-proof signers appended to `current_peers` per SM refresh.
 /// Prefer assignees; these are residual-hole recovery hints only.
 const MAX_INGRESS_PROOF_SIGNER_PEERS: usize = 2;
-/// Max residual entropy offsets sampled when collecting data_roots for proof lookup.
+/// Max residual entropy offsets sampled when collecting data_commitments for proof lookup.
 const MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN: usize = 16;
 
 /// Local write outcome after a successful peer fetch or a local-cache hit.
@@ -56,9 +56,9 @@ pub(crate) enum DataSyncWriteOutcome {
     AlreadyDurable,
     /// Offset is buffered as [`ChunkType::Data`] and awaits a completed fsync.
     AwaitingDurability,
-    /// SM has no `DataRootInfos` entry for this data_root — needs index rebuild.
+    /// SM has no `DataRootInfos` entry for this data_commitment — needs index rebuild.
     MissingDataRootIndex,
-    /// data_root is indexed but no Entropy target at the expected offsets.
+    /// data_commitment is indexed but no Entropy target at the expected offsets.
     NoWriteableOffset,
     /// Other write error.
     Other(String),
@@ -776,7 +776,7 @@ pub enum DataSyncServiceMessage {
         chunk_offset: PartitionChunkOffset,
         peer_address: IrysAddress,
         /// Packed from assignee ledger-offset fetch, or Unpacked from cache-backed
-        /// data_root fetch (ingress-proof signers).
+        /// data_commitment fetch (ingress-proof signers).
         chunk: ChunkFormat,
     },
     /// The task carrying a `ChunkCompleted` body finished unpack, validation,
@@ -1907,7 +1907,7 @@ impl DataSyncServiceInner {
 
     /// Ensure a PeerBandwidthManager exists for an online peer that is only a
     /// residual-hole fetch hint (ingress-proof signer), with no new partition
-    /// assignment attached. Such peers are fetched via data_root + tx_offset.
+    /// assignment attached. Such peers are fetched via data_commitment + tx_offset.
     fn ensure_bandwidth_manager_for_peer(&mut self, miner_address: IrysAddress) -> bool {
         let Some(peer) = self.peer_list.peer_by_mining_address(&miner_address) else {
             return false;
@@ -1961,8 +1961,8 @@ impl DataSyncServiceInner {
         &mut self,
         storage_module: &StorageModule,
     ) -> Vec<IrysAddress> {
-        let data_roots = Self::residual_data_roots_for_proof_lookup(storage_module);
-        if data_roots.is_empty() {
+        let data_commitments = Self::residual_data_roots_for_proof_lookup(storage_module);
+        if data_commitments.is_empty() {
             return Vec::new();
         }
 
@@ -1970,9 +1970,9 @@ impl DataSyncServiceInner {
         let mut signers = Vec::new();
         let mut seen = HashSet::new();
 
-        for (data_root, tx_offset) in data_roots {
+        for (data_commitment, tx_offset) in data_commitments {
             let proofs = match self.db.view_cache_eyre(|tx| {
-                let Some(cdr) = irys_database::cached_data_root_by_commitment(tx, data_root)?
+                let Some(cdr) = irys_database::cached_data_root_by_commitment(tx, data_commitment)?
                 else {
                     return Ok(Vec::new());
                 };
@@ -1988,7 +1988,7 @@ impl DataSyncServiceInner {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(
-                        data_root = %data_root,
+                        data_commitment = %data_commitment,
                         error = %e,
                         "failed to load ingress proofs for residual-hole peer expansion"
                     );
@@ -2008,7 +2008,7 @@ impl DataSyncServiceInner {
                     continue;
                 }
                 debug!(
-                    data_root = %data_root,
+                    data_commitment = %data_commitment,
                     peer.address = %address,
                     "data_sync adding ingress-proof signer as residual-hole fetch peer"
                 );
@@ -2211,7 +2211,7 @@ impl DataSyncServiceInner {
         };
 
         // Expand with online ingress-proof signers for residual holes that already
-        // have a data_root indexed. Assignees stay first (preferred path);
+        // have a data_commitment indexed. Assignees stay first (preferred path);
         // orchestrator `find_best_peer` also prefers assignees until excluded.
         //
         // Without this, empty×empty assignee loops never consult the upload/proof
@@ -3214,7 +3214,7 @@ mod write_outcome_tests {
     use nodit::interval::ii;
     use std::sync::Arc;
 
-    /// Unindexed data_root must classify as MissingDataRootIndex (not Other/requeue thrash).
+    /// Unindexed data_commitment must classify as MissingDataRootIndex (not Other/requeue thrash).
     #[tokio::test]
     async fn unindexed_data_root_classifies_as_missing_index() {
         let tmp = TempDirBuilder::new().with_tracing().build();

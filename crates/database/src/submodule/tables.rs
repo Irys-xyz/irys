@@ -154,7 +154,7 @@ tables! {
     }
 
 
-    /// Body-migration work still owed for a data_root placement in this submodule.
+    /// Body-migration work still owed for a data_commitment placement in this submodule.
     ///
     /// Written in the same txn as the index (`StorageModule::index_transaction_data`)
     /// so "indexed" and "bytes still owed" can never disagree; deleted by the body
@@ -235,14 +235,14 @@ pub struct ChunkPathHashes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
-/// relative start offsets and data_size for each instance of a data_root in the submodule
+/// relative start offsets and data_size for each instance of a data_commitment in the submodule
 /// TODO: use a custom Compact as the default for `Vec<T>` sucks (make a custom one using const generics so we can optimize for fixed-size types?)
 pub struct DataRootInfos(pub Vec<DataRootInfo>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
 pub struct DataRootInfo {
     pub start_offset: RelativeChunkOffset,
-    pub data_size: u64, // The data_size from the data transaction that paid to store the data_root at this start_offset
+    pub data_size: u64, // The data_size from the data transaction that paid to store the data_commitment at this start_offset
     /// Root of the data tree. The row key is the commitment of this root and
     /// `data_size`; the root is kept to build chunks for serving.
     pub data_tree_root: DataTreeRoot,
@@ -260,7 +260,7 @@ pub struct TxLeafBinding {
     pub data_commitment: DataCommitment,
 }
 
-/// One outstanding body-migration job: the chunk bodies a data_root placement
+/// One outstanding body-migration job: the chunk bodies a data_commitment placement
 /// still owes this submodule. See [`PendingBodyMigrationsByOffset`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
 pub struct PendingBodyMigration {
@@ -272,7 +272,7 @@ pub struct PendingBodyMigration {
     /// second lookup.
     pub data_size: u64,
     /// Mirrors `DataRootInfo::start_offset` — the *unclipped* partition-relative
-    /// tx start (legitimately negative when the data_root begins before this
+    /// tx start (legitimately negative when the data_commitment begins before this
     /// module's range). Maps partition offset <-> tx_chunk_offset for the cache
     /// lookup without re-reading `DataRootInfosByDataRoot`.
     pub start_offset: RelativeChunkOffset,

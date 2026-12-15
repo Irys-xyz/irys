@@ -42,7 +42,7 @@ pub(super) fn chunk_size(fixture: &GossipServiceTestFixture) -> u64 {
     fixture.config.consensus.chunk_size
 }
 
-/// Cache only the data root, as a node that has the tx header but not the body.
+/// Cache only the data commitment, as a node that has the tx header but not the body.
 pub(super) fn cache_root(fixture: &GossipServiceTestFixture, chunk: &UnpackedChunk) {
     let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
         tx: DataTransactionHeaderV1 {
@@ -727,7 +727,7 @@ fn fast_limits() -> crate::chunk_announce::ChunkAnnounceLimits {
     }
 }
 
-/// A receiver with a cached data root for each chunk, short limits and the
+/// A receiver with a cached data commitment for each chunk, short limits and the
 /// given first-round delay.
 async fn receiver_for(
     chunks: &[UnpackedChunk],

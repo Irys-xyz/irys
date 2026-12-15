@@ -1213,7 +1213,7 @@ mod tests {
     /// `find_canonical_ledger_range` derives canonical truth from
     /// `IrysDataTxMetadata` + `MigratedBlockHashes` + block headers — it
     /// never reads `CachedDataRoots`.  Pin this contract: even if the CDR
-    /// for the query's `data_root` carries garbage in `block_set` and
+    /// for the query's `data_commitment` carries garbage in `block_set` and
     /// `txid_set`, the returned range is identical to the no-CDR case.
     ///
     /// Companion to `corrupt_cdr_does_not_affect_assigned_ingress_proofs`

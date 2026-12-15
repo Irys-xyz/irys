@@ -457,7 +457,7 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
     // println!("\n{:?}", unpacked_chunk);
 
     // Because it takes multiple ingress proofs to promote a tx, we keep ingress
-    // proofs around until their data_roots expire out of the Submit ledger
+    // proofs around until their data_commitments expire out of the Submit ledger
     // (there was code to check if proofs expired here)
 
     node.stop().await;

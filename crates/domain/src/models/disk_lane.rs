@@ -1627,7 +1627,7 @@ impl StorageModule {
             }
             let generation = self.index_write_generation.load(Ordering::SeqCst);
             // Same funding math as `partition_offsets_for_commitment_chunk`,
-            // read again under this lock. It uses data-root rows only, so a
+            // read again under this lock. It uses data-commitment rows only, so a
             // short test path is not parsed. Reset clears those rows before
             // a later entropy write can take `pending`.
             let data_commitment = chunk.data_commitment(&self.config.data_tree_geometry());

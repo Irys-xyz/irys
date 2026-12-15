@@ -759,7 +759,7 @@ impl ChunkIngressServiceInner {
         Ok(false)
     }
 
-    /// Re-ingress chunks popped for one data root.
+    /// Re-ingress chunks popped for one data commitment.
     ///
     /// A pre-commit error puts the chunk back and schedules another drain: the
     /// uploader will not resend a body that was already parked. A validation
@@ -2680,7 +2680,7 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
         .view_cache_eyre(|read_tx| {
             irys_database::cached_data_root_by_commitment(read_tx, data_commitment)
         })?
-        .ok_or_else(|| eyre::eyre!("Data root {data_commitment} is not cached"))?;
+        .ok_or_else(|| eyre::eyre!("Data commitment {data_commitment} is not cached"))?;
     let geometry = signer.data_tree_geometry;
     eyre::ensure!(
         chunk_start < chunk_end && chunk_end <= geometry.chunk_count(cached_data_root.data_size)?,
@@ -2856,7 +2856,7 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
     Ok((proof, store_outcome))
 }
 
-/// Wait before redraining a data root after a pre-commit error or a chunk
+/// Wait before redraining a data commitment after a pre-commit error or a chunk
 /// that arrived while the root was draining. One delay keeps a persistent
 /// miss from spinning the control plane.
 const PENDING_DRAIN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -2903,7 +2903,7 @@ mod tests {
         pub(super) static MODULE_WRITE_OBSERVER: std::cell::RefCell<Option<
             std::sync::Arc<std::sync::atomic::AtomicUsize>
         >> = const { std::cell::RefCell::new(None) };
-        /// Optional counter incremented before each cached-data-root row read.
+        /// Optional counter incremented before each cached-data-commitment row read.
         pub(super) static CACHE_ROW_READ_OBSERVER: std::cell::RefCell<Option<
             std::sync::Arc<std::sync::atomic::AtomicUsize>
         >> = const { std::cell::RefCell::new(None) };

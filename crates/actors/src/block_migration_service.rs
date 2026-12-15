@@ -380,12 +380,12 @@ impl BlockMigrationService {
     ///     the confirming `block_hash` so when chunks arrive *after* block
     ///     confirmation, [`try_generate_ingress_proof_for_root`] finds a
     ///     populated `block_set` and proceeds.  It may fabricate a CDR row
-    ///     for a data_root the node has no chunks for yet; the entry is
+    ///     for a data_commitment the node has no chunks for yet; the entry is
     ///     harmless until either chunks arrive or the prune pass evicts it.
     ///   - `persist_metadata` (this function) runs at confirmation: it
     ///     scrubs orphan block_hashes from any retained `block_set`, and
     ///     `update_data_root_block_set` is update-only — it never
-    ///     fabricates, because by confirmation any data_root the node cares
+    ///     fabricates, because by confirmation any data_commitment the node cares
     ///     about already has a CDR (either chunks have arrived, or the mempool
     ///     BlockConfirmed path put one there).
     ///
@@ -705,12 +705,12 @@ impl BlockMigrationService {
             "recovering from network partition"
         );
 
-        // Phase 1: Collect per-block chunk ranges, tx data_roots, and emissions
+        // Phase 1: Collect per-block chunk ranges, tx data_commitments, and emissions
         // while the block index is still intact.
         struct BlockRollbackInfo {
             height: u64,
             ledger_ranges: Vec<(DataLedger, LedgerChunkRange)>,
-            data_roots: Vec<DataCommitment>,
+            data_commitments: Vec<DataCommitment>,
             emission: U256,
         }
 
@@ -747,16 +747,16 @@ impl BlockMigrationService {
                 }
             }
 
-            // Collect data_roots from orphaned block's transactions. Propagate
+            // Collect data_commitments from orphaned block's transactions. Propagate
             // DB read errors rather than swallowing them — a swallowed error
-            // would silently drop the tx's data_root from the clear set,
+            // would silently drop the tx's data_commitment from the clear set,
             // leaving its orphaned placement in the offset index.
-            let mut data_roots = Vec::new();
+            let mut data_commitments = Vec::new();
             let tx_id_map = header.get_data_ledger_tx_ids()?;
             for tx_ids in tx_id_map.values() {
                 for txid in tx_ids {
                     if let Some(tx_header) = self.db.view_eyre(|tx| tx_header_by_txid(tx, txid))? {
-                        data_roots.push(tx_header.data_commitment(&self.data_tree_geometry));
+                        data_commitments.push(tx_header.data_commitment(&self.data_tree_geometry));
                     }
                 }
             }
@@ -764,7 +764,7 @@ impl BlockMigrationService {
             rollback_infos.push(BlockRollbackInfo {
                 height: h,
                 ledger_ranges,
-                data_roots,
+                data_commitments,
                 emission: block_emission(&self.reward_curve, self.block_time_secs, h)?,
             });
         }
@@ -834,7 +834,7 @@ impl BlockMigrationService {
                         // The storage-module tick resends it while any offset is
                         // still `Uninitialized`.
                         let Some(partition_range) =
-                            module.rollback_ledger_range(*ledger, range, &info.data_roots)?
+                            module.rollback_ledger_range(*ledger, range, &info.data_commitments)?
                         else {
                             continue;
                         };
@@ -3039,7 +3039,7 @@ mod tests {
     }
 
     /// Regression test: the rollback must clear only the orphaned
-    /// `DataRootInfo` placements, not wipe the whole list for a data_root that
+    /// `DataRootInfo` placements, not wipe the whole list for a data_commitment that
     /// is also placed by a still-canonical block.
     #[test]
     fn recover_from_network_partition_scopes_data_root_infos_clear() -> eyre::Result<()> {
@@ -3098,7 +3098,7 @@ mod tests {
             metadata: DataTransactionMetadata::new(),
         });
         let shared_commitment = orphan_tx.data_commitment(&config.data_tree_geometry());
-        // One update per placement. RocksDB fills the data-root row of the
+        // One update per placement. RocksDB fills the data-commitment row of the
         // interval written in that same update, and two unfilled intervals of
         // one commitment in one update are refused.
         let (_, submodule) = module.get_submodule_for_offset(PartitionChunkOffset::from(3))?;

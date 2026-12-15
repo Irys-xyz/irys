@@ -100,11 +100,11 @@ enum FetchMode {
 ///
 /// These are local progress blockers (not peer-delivery failures). Peers may
 /// have delivered the bytes; we still cannot place them until the underlying
-/// issue is repaired (e.g. SM data_root index rebuild).
+/// issue is repaired (e.g. SM data_commitment index rebuild).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkBlockReason {
     /// `write_data_chunk` failed because `DataRootInfosByDataRoot` has no entry
-    /// for the chunk's data_root. Needs index rebuild / backfill.
+    /// for the chunk's data_commitment. Needs index rebuild / backfill.
     MissingDataRootIndex,
 }
 
@@ -2175,7 +2175,7 @@ impl ChunkOrchestrator {
 
         // Dual addressing:
         // - Assignees → ledger-offset (existing)
-        // - Ingress-proof signers (may lack SM) → data_root + tx_offset
+        // - Ingress-proof signers (may lack SM) → data_commitment + tx_offset
         // Resolve mode *before* accounting a started request so we do not
         // penalize proof signers when we cannot map the residual hole.
         let fetch_mode = if use_ledger_offset {

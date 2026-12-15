@@ -78,7 +78,7 @@ pub struct MempoolStatus {
     pub data_tx_count: usize,
     /// Total number of commitment transactions
     pub commitment_tx_count: usize,
-    /// Total number of pending data root entries in the chunk ingress service.
+    /// Total number of pending data commitment entries in the chunk ingress service.
     /// Populated by `AtomicMempoolState::get_status` via the provided `ChunkIngressState`.
     pub pending_chunks_count: usize,
     /// Total number of pending pledges

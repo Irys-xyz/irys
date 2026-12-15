@@ -2,7 +2,7 @@
 //!
 //! Keys are `sha256("irys-sm-bench-prepop-v1" || index)`. One tx path covers 32
 //! chunk rows. Puts are idempotent. The counter in `bench-prepop.json` advances
-//! only after a commit. One data root keeps one data size: a count that ends
+//! only after a commit. One data commitment keeps one data size: a count that ends
 //! inside a tx is final, and a batch that would write a different size for a
 //! stored root is refused. No `PendingBodyMigrationsByOffset` rows are written:
 //! those are a work backlog, not index bulk.
@@ -55,7 +55,7 @@ pub(crate) fn prepopulate(
         .ok_or_else(|| eyre!("storage module has no submodule at offset 0"))?;
     // MDBX appends a DataRootInfo when the data_size differs. A count that
     // already ends inside a tx must not grow: that write would store a second
-    // size for the same data root. The same count replays equal infos.
+    // size for the same data commitment. The same count replays equal infos.
     if done < target && !done.is_multiple_of(TX_CHUNKS) {
         return Err(eyre!(
             "refusing to grow --prepopulate-index from {done} to {target}: {done} ends inside a tx, and a larger count would store a second data size for that data root"
@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn extend_past_a_short_final_tx_keeps_one_data_size() {
         // Breaks if a later count rewrites the short tx with a larger data_size.
-        // MDBX appends that info, so the data root then has two sizes.
+        // MDBX appends that info, so the data commitment then has two sizes.
         let tmp = TempDirBuilder::new().prefix("sm-prepop-extend-").build();
         let root = tmp.path().join("loadtest");
         let chunks = u32::try_from(TX_CHUNKS.saturating_mul(2)).unwrap();

@@ -150,7 +150,7 @@ pub trait SubmoduleRead {
         ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
     ) -> eyre::Result<bool>;
 
-    /// Every data-root row.
+    /// Every data-commitment row.
     ///
     /// The key is a hash. It has no offset order. The value lists placements,
     /// so a span check has to read it. The scan does not fill the block cache.
@@ -200,7 +200,7 @@ pub trait SubmoduleRead {
     /// Placements that overlap the inclusive span.
     ///
     /// A schema v2 interval that merged two identical tx paths yields one
-    /// placement per data-root info inside it. The info is the one that
+    /// placement per data-commitment info inside it. The info is the one that
     /// covers that segment's start. The same miss and corruption rules as
     /// [`Self::placement_at`] apply. An interval with no usable path or info
     /// is omitted.
@@ -367,7 +367,7 @@ pub trait SubmoduleWrite: SubmoduleRead {
     /// Fill the placement that starts at `start`.
     ///
     /// MDBX appends `info` the same way as [`Self::add_data_root_info`].
-    /// RocksDB v1 updates that one interval and its data-root row. The interval
+    /// RocksDB v1 updates that one interval and its data-commitment row. The interval
     /// must already exist and must name `data_commitment`.
     // MDBX-SUBMODULE-INDEX: delete this default. MDBX appends the info. RocksDB v1 updates the one interval.
     fn add_data_root_info_at(
@@ -379,9 +379,9 @@ pub trait SubmoduleWrite: SubmoduleRead {
         self.add_data_root_info(data_commitment, info)
     }
 
-    /// RocksDB v1 stores a data-root row on its interval. A later info trim
+    /// RocksDB v1 stores a data-commitment row on its interval. A later info trim
     /// must not delete those rows while the interval remains.
-    // MDBX-SUBMODULE-INDEX: delete this default. MDBX returns false. RocksDB v1 stores the data-root row on the interval.
+    // MDBX-SUBMODULE-INDEX: delete this default. MDBX returns false. RocksDB v1 stores the data-commitment row on the interval.
     fn intervals_own_data_root_rows(&self) -> bool {
         false
     }
@@ -464,7 +464,7 @@ pub trait SubmoduleWrite: SubmoduleRead {
 /// Rows removed from the two presence families.
 ///
 /// A presence row says the bytes at that offset are durable data. Tx-path
-/// intervals, tx paths, data-root info, tx-leaf bindings, pending body
+/// intervals, tx paths, data-commitment info, tx-leaf bindings, pending body
 /// migrations, and the schema row are not presence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresenceReconcile {
@@ -516,8 +516,8 @@ pub trait SubmoduleStore: Send + Sync {
 
     /// Drop tx intervals and pending jobs that overlap `spans`.
     ///
-    /// A data-root info is removed only when no remaining interval for that
-    /// data root still overlaps the info extent. A split keeps the info and
+    /// A data-commitment info is removed only when no remaining interval for that
+    /// data commitment still overlaps the info extent. A split keeps the info and
     /// its `data_size`. Offset rows (presence, checksums) are not touched.
     /// Open's reconcile passes `Uninitialized` spans only: an `Entropy` span
     /// keeps its tx index there, because those rows name bytes that are not
@@ -1148,7 +1148,7 @@ fn spans_need_coverage_drop(
         return Ok(false);
     }
     // Pending and interval hits return before any `i32` span check. A span
-    // offset that does not fit is only an error on the data-root scan.
+    // offset that does not fit is only an error on the data-commitment scan.
     if tx.has_pending_in_ranges(&spans)? || tx.tx_intervals_overlap_ranges(&spans)? {
         return Ok(true);
     }
@@ -1192,7 +1192,7 @@ fn drop_coverage_rows(
     }
     // The interval row does not own the info. A split leaves a remnant, and
     // that remnant still has to resolve `data_size`. Drop the info only when
-    // no remaining interval for its data root overlaps the info extent.
+    // no remaining interval for its data commitment overlaps the info extent.
     let live = live_intervals_by_data_root(tx, &entries, &spans, chunk_size)?;
     for (root, infos) in entries {
         let intervals = live.get(&root).map(Vec::as_slice).unwrap_or(&[]);
@@ -1394,10 +1394,10 @@ impl SubmoduleIndex {
 
     /// Rows that are not owned by a live placement.
     ///
-    /// RocksDB v1 checks both directions: intervals and data-root rows, pending
+    /// RocksDB v1 checks both directions: intervals and data-commitment rows, pending
     /// values, data paths, and the content-hash index. MDBX and schema v2
     /// return an empty list. A non-empty list is a leak or a half-written
-    /// placement, including an interval that still awaits its data-root info.
+    /// placement, including an interval that still awaits its data-commitment info.
     pub fn audit_index(&self) -> eyre::Result<Vec<String>> {
         match self {
             Self::Mdbx(_) => Ok(Vec::new()),
@@ -2857,10 +2857,10 @@ mod tests {
     }
 
     /// A middle hole splits one placement into two remnants that share a tx
-    /// start. Both engines list both remnants for that data root. No hole is
+    /// start. Both engines list both remnants for that data commitment. No hole is
     /// one segment. Dropping the left remnant still returns the right one.
     /// A different root written into the hole does not hide either remnant.
-    /// Expiring both remnants removes the data root.
+    /// Expiring both remnants removes the data commitment.
     #[test]
     fn middle_hole_lists_both_segments_for_the_data_root() -> eyre::Result<()> {
         each_engine("submodule_middle_hole", |store| {
@@ -2966,7 +2966,7 @@ mod tests {
         })
     }
 
-    /// An uninitialized tail splits the interval. The data-root info stays,
+    /// An uninitialized tail splits the interval. The data-commitment info stays,
     /// with its original `data_size`, so the remnant still resolves. The
     /// pending key is outside the tail. Removing the remnant drops the info.
     #[test]

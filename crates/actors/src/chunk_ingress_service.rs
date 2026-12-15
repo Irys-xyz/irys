@@ -101,7 +101,7 @@ pub enum ChunkIngressMessage {
         IngressProof,
         oneshot::Sender<Result<bool, IngressProofError>>,
     ),
-    /// Process pending chunks for a data root after its TX header was ingested.
+    /// Process pending chunks for a data commitment after its TX header was ingested.
     /// Sent by the mempool when a data TX is successfully validated.
     ProcessPendingChunks(DataCommitment),
     /// Try to generate ingress proofs for transactions whose data is cached.

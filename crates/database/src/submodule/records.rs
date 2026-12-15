@@ -1,7 +1,7 @@
 //! RocksDB v1 records.
 //!
 //! One fixed big-endian layout. No SCALE and no Compact. A row belongs to
-//! one placement: the data-root point key is removed in the same batch as
+//! one placement: the data-commitment point key is removed in the same batch as
 //! its interval.
 
 use std::collections::BTreeMap;
@@ -130,7 +130,7 @@ pub(super) struct PlacementOrigin {
 /// Inclusive placement stored under its start offset.
 ///
 /// `data_root` is the tx's data tree root, from its tx leaf binding.
-/// `data_commitment` keys the placement's data-root row.
+/// `data_commitment` keys the placement's data-commitment row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PlacementRecord {
     pub end: u32,
@@ -189,7 +189,7 @@ pub(super) fn decode_placement(bytes: &[u8]) -> eyre::Result<PlacementRecord> {
     })
 }
 
-/// Data-root row key: the placement's `data_commitment`, then its start.
+/// Data-commitment row key: the placement's `data_commitment`, then its start.
 pub(super) fn data_root_key(
     data_commitment: &DataCommitment,
     start: u32,

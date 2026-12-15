@@ -130,7 +130,7 @@ impl Inner {
         Ok((ledger, expiry_height))
     }
 
-    // Shared post-processing: insert into mempool, cache data_root with expiry,
+    // Shared post-processing: insert into mempool, cache data_commitment with expiry,
     // process any pending chunks, and gossip the transaction.
     #[inline]
     #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_tree_root, expiry_height = expiry_height))]
@@ -144,7 +144,7 @@ impl Inner {
             .insert_tx_and_mark_valid_with_funding(tx, funding_verified)
             .await?;
         self.cache_data_root_with_expiry(tx, expiry_height);
-        // Notify the ChunkIngressService to process any pending chunks for this data root
+        // Notify the ChunkIngressService to process any pending chunks for this data commitment
         // Drain only the chunks parked under this header's own commitment.
         let data_commitment = tx.data_commitment(&self.config.data_tree_geometry());
         if let Err(e) = self
@@ -486,7 +486,7 @@ impl Inner {
             .map_err(|_err| TxIngressError::InvalidLedger(tx.ledger_id))
     }
 
-    /// Caches data_root with expiry, logging success/failure.
+    /// Caches data_commitment with expiry, logging success/failure.
     #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_tree_root, expiry_height = expiry_height))]
     fn cache_data_root_with_expiry(&self, tx: &DataTransactionHeader, expiry_height: u64) {
         let geometry = self.config.data_tree_geometry();

@@ -176,7 +176,7 @@ fn covering_placement<'a>(
 
 /// Index rows for `[start, end]` resolved inside the caller's read transaction.
 ///
-/// A tx path, a data-root placement list, and a data path that several offsets
+/// A tx path, a data-commitment placement list, and a data path that several offsets
 /// share are loaded once. An offset with no tx path, no data path, or no
 /// stored path bytes is omitted.
 fn metas_in_tx(
@@ -1856,7 +1856,7 @@ enum CrcConfirm {
 /// Errors from [`StorageModule::write_data_chunk`].
 #[derive(Debug, thiserror::Error)]
 pub enum WriteDataChunkError {
-    /// No `DataRootInfos` entry for this chunk's data_root (needs index rebuild).
+    /// No `DataRootInfos` entry for this chunk's data_commitment (needs index rebuild).
     #[error("Chunks data_root not found in storage module")]
     DataRootNotFound,
     /// Network-partition recovery is rewriting this module's ranges; the write
@@ -1890,7 +1890,7 @@ pub enum BatchEnqueueItem {
     Queued(Vec<PartitionChunkOffset>),
     /// No entropy target accepted this body.
     NotQueued,
-    /// No index entry for this data root.
+    /// No index entry for this data commitment.
     DataRootNotFound,
 }
 
@@ -4216,7 +4216,7 @@ impl StorageModule {
                     %tx_offset,
                     start_offset = %info.start_offset,
                     data_size = info.data_size,
-                    "Skipping storage-module placement past the data root's declared size"
+                    "Skipping storage-module placement past the data commitment's declared size"
                 );
                 continue;
             }
@@ -5292,7 +5292,7 @@ impl StorageModule {
     ///    load; it is not repeated here, where it would scan every entropy
     ///    row while the assignment and sync locks block new mining work and
     ///    the lane.
-    /// 4. Tx coverage, data-root placements and infos, and body jobs are
+    /// 4. Tx coverage, data-commitment placements and infos, and body jobs are
     ///    dropped over the whole module, `Entropy` included: a row under
     ///    `Entropy` names the old slot's tx, and a data write funded by it
     ///    would pack old-slot bytes over the kept entropy.
@@ -7469,7 +7469,7 @@ impl StorageModule {
         Ok(())
     }
 
-    /// Drop tx intervals, data-root placements, and pending jobs under
+    /// Drop tx intervals, data-commitment placements, and pending jobs under
     /// `Uninitialized` spans. A tx path and its leaf binding are deleted when
     /// no interval in that submodule still names the hash.
     ///
@@ -9215,10 +9215,10 @@ impl StorageModule {
         &self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-        data_roots: &[DataCommitment],
+        data_commitments: &[DataCommitment],
     ) -> eyre::Result<()> {
         let mut state = self.lock_assignment_for_rollback();
-        self.rollback_range_locked(&mut state, start, end, data_roots)
+        self.rollback_range_locked(&mut state, start, end, data_commitments)
     }
 
     /// Network-partition rollback of the orphaned `range` of `ledger` on this
@@ -9516,11 +9516,11 @@ impl StorageModule {
 
     /// Removes the `DataRootInfo` placements whose on-disk extent
     /// `[start_offset, start_offset + ceil(data_size / chunk_size) - 1]`
-    /// intersects the inclusive range `[start, end]`, for each of `data_roots`,
+    /// intersects the inclusive range `[start, end]`, for each of `data_commitments`,
     /// leaving placements that lie entirely outside the range intact.
     ///
     /// Used by network-partition rollback to un-index only the *orphaned*
-    /// placement of a data_root. A data_root shared with a still-canonical
+    /// placement of a data_commitment. A data_commitment shared with a still-canonical
     /// block (a Submit→Publish promotion, or a duplicate upload of identical
     /// data) keeps its canonical placement, whose extent sits outside the
     /// orphaned range. Walks each submodule covering the range once, so it
@@ -9529,7 +9529,7 @@ impl StorageModule {
         &self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-        data_roots: &[DataCommitment],
+        data_commitments: &[DataCommitment],
     ) -> eyre::Result<()> {
         let range_start = *start;
         let range_end = *end;
@@ -9539,15 +9539,16 @@ impl StorageModule {
                 self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
             let submodule_end = *interval.end();
             submodule.db.update(|tx| {
-                // RocksDB v1 data-root rows belong to their intervals. Clearing
+                // RocksDB v1 data-commitment rows belong to their intervals. Clearing
                 // the interval removes the row. Trimming the info list here
                 // would delete rows whose interval fragments remain.
                 if tx.intervals_own_data_root_rows() {
                     return Ok(());
                 }
                 // MDBX-SUBMODULE-INDEX: delete this loop with the MDBX engine. Production opens RocksDB, which returns above.
-                for data_root in data_roots {
-                    let Some(infos) = tx.get_data_root_infos_for_commitment(*data_root)? else {
+                for data_commitment in data_commitments {
+                    let Some(infos) = tx.get_data_root_infos_for_commitment(*data_commitment)?
+                    else {
                         continue;
                     };
                     let mut remaining = Vec::new();
@@ -9569,7 +9570,10 @@ impl StorageModule {
                             remaining.push(di);
                         }
                     }
-                    tx.set_data_root_infos_for_data_root(*data_root, DataRootInfos(remaining))?;
+                    tx.set_data_root_infos_for_data_root(
+                        *data_commitment,
+                        DataRootInfos(remaining),
+                    )?;
                 }
                 Ok(())
             })?;
@@ -9960,7 +9964,7 @@ impl StorageModule {
     /// Delete the job at `key` once every offset it covers is durable (or the
     /// job is being retired). Returns whether a row was removed.
     ///
-    /// Only a row whose `data_root` **and** `block_height` match is removed: a
+    /// Only a row whose `data_commitment` **and** `block_height` match is removed: a
     /// late settle from an orphaned migration must not delete the replacement
     /// at the same offset. Refuses while data writes are paused so a mid-pass
     /// rollback cannot look like a successful drain.
@@ -13231,7 +13235,7 @@ mod tests {
         Ok(())
     }
 
-    /// A visible data-root row is not a durable body. The prune gate stays
+    /// A visible data-commitment row is not a durable body. The prune gate stays
     /// closed until the chunk interval is `Data`, which happens after the
     /// chunk `fdatasync` and the presence commit. A synced index write that
     /// is not that commit does not open the gate, and it does cover the
@@ -13243,7 +13247,7 @@ mod tests {
         submodule.db.set_wal_backstop(Duration::from_secs(60));
         let data_root = H256::repeat_byte(4);
         let syncs_before = submodule.db.wal_sync_count();
-        // RocksDB v1 stores the data-root row on the interval. A row with no
+        // RocksDB v1 stores the data-commitment row on the interval. A row with no
         // interval is refused. The registration stays unsynced.
         submodule.db.update_registration(|tx| {
             tx.add_tx_leaf_binding(
@@ -14265,7 +14269,7 @@ mod tests {
         let height = 11_u64;
         storage_module.index_transaction_data(&header, &vec![1, 2, 3, 4], range, height)?;
         assert_index_consistent(&storage_module)?;
-        // Same tx again: the interval, data-root row, and pending job stay owned.
+        // Same tx again: the interval, data-commitment row, and pending job stay owned.
         storage_module.index_transaction_data(&header, &vec![1, 2, 3, 4], range, height)?;
         assert_index_consistent(&storage_module)?;
 
@@ -14290,7 +14294,7 @@ mod tests {
     }
 
     /// Uninitialized `[3, 5]` drops pending and splits the tx interval.
-    /// Entropy `[6, 7]` keeps the tx remnant. The data-root extent is `[1, 2]`.
+    /// Entropy `[6, 7]` keeps the tx remnant. The data-commitment extent is `[1, 2]`.
     fn assert_entropy_hole_kept(module: &StorageModule, seeded: &SeededIndex) -> eyre::Result<()> {
         let (_, submodule) = module.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         assert!(
@@ -16069,13 +16073,13 @@ mod tests {
     #[test]
     fn rollback_reaches_a_parked_drive_through_its_recorded_slot() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("rollback_parked", 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let held = storage.park_assignment().expect("assigned");
         let ledger = DataLedger::try_from(held.ledger_id.expect("ledger")).expect("ledger id");
         assert_eq!(live_label(&storage, 0), Some(ChunkType::Data));
 
         let orphaned = LedgerChunkRange(ii(LedgerChunkOffset::from(0), LedgerChunkOffset::from(3)));
-        let rolled = storage.rollback_ledger_range(ledger, &orphaned, &[data_root])?;
+        let rolled = storage.rollback_ledger_range(ledger, &orphaned, &[data_commitment])?;
         assert_eq!(
             rolled,
             Some(PartitionChunkRange(partition_chunk_offset_ii!(0, 3)))
@@ -16115,7 +16119,7 @@ mod tests {
     #[test]
     fn failed_rollback_publish_leaves_an_unfenced_overwrite_uninitialized() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("rollback_unfenced", 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let offset = PartitionChunkOffset::from(0);
         assert!(storage.is_data_chunk_durable_at(offset));
         storage
@@ -16136,7 +16140,7 @@ mod tests {
             );
         storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
         let failed = storage
-            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_root])
+            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_commitment])
             .expect_err("the interval replace was injected to fail");
         assert!(
             format!("{failed:#}").contains("BeforeIntervalImageCommit"),
@@ -16162,12 +16166,12 @@ mod tests {
         let engine = "RocksDB";
         let prefix = format!("rollback_image_crash_{engine:?}");
         let (tmp, config, storage) = open_assigned_module(&prefix, 30)?;
-        let (bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let offset = PartitionChunkOffset::from(0);
         let publish_before = storage.publish_generation.load(Ordering::SeqCst);
         storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
         let failed = storage
-            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_root])
+            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_commitment])
             .expect_err("the interval replace was injected to fail");
         assert!(
             format!("{failed:#}").contains("BeforeIntervalImageCommit"),
@@ -16197,7 +16201,12 @@ mod tests {
         assert_eq!(storage.read_chunk_internal(offset)?, bytes);
         assert!(storage.generate_full_chunk(offset)?.is_some());
         assert!(data_path_at(&storage, 0)?.is_some());
-        assert!(!storage.collect_data_root_infos(data_root)?.0.is_empty());
+        assert!(
+            !storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty()
+        );
         assert!(
             storage
                 .pending_body_migrations()?
@@ -16221,11 +16230,11 @@ mod tests {
         let engine = "RocksDB";
         let prefix = format!("rollback_between_clear_{engine:?}");
         let (tmp, config, storage) = open_assigned_module(&prefix, 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let offset = PartitionChunkOffset::from(0);
         storage.fail_next_sync_at(SyncFailurePoint::AfterRollbackIntervalImage);
         let failed = storage
-            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_root])
+            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_commitment])
             .expect_err("rollback must stop after the interval image and before the proof clear");
         assert!(
             format!("{failed:#}").contains("AfterRollbackIntervalImage"),
@@ -16256,7 +16265,10 @@ mod tests {
         assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Uninitialized));
         assert!(!proof, "{engine:?}: open left a proof under Uninitialized");
         assert!(
-            storage.collect_data_root_infos(data_root)?.0.is_empty(),
+            storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty(),
             "{engine:?}: open left the placement"
         );
         assert!(
@@ -16282,7 +16294,7 @@ mod tests {
         let engine = "RocksDB";
         let prefix = format!("rollback_image_ok_{engine:?}");
         let (tmp, _config, storage) = open_assigned_module(&prefix, 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let edits_before = storage.rollback_interval_edits.load(Ordering::SeqCst);
         let image_epoch = storage.interval_image_epoch.load(Ordering::SeqCst);
         let crc_epoch = storage.crc_cut_epoch.load(Ordering::SeqCst);
@@ -16290,14 +16302,19 @@ mod tests {
         storage.rollback_unassigned_range(
             PartitionChunkOffset::from(0),
             PartitionChunkOffset::from(3),
-            &[data_root],
+            &[data_commitment],
         )?;
         let edits = storage.rollback_interval_edits.load(Ordering::SeqCst) - edits_before;
         assert_eq!(edits, 2, "{engine:?}: interval edits {edits}");
         assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
         assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Uninitialized));
         assert!(data_path_at(&storage, 0)?.is_none());
-        assert!(storage.collect_data_root_infos(data_root)?.0.is_empty());
+        assert!(
+            storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty()
+        );
         assert!(
             storage
                 .pending_body_migrations()?
@@ -16352,8 +16369,8 @@ mod tests {
     }
 
     /// Entropy at 1..=3 with its checksum rows, `Data` at 0 with its proof,
-    /// and tx coverage, a data-root placement and a body job over 0..=3.
-    /// Returns the entropy bytes and checksum rows, and the data root.
+    /// and tx coverage, a data-commitment placement and a body job over 0..=3.
+    /// Returns the entropy bytes and checksum rows, and the data commitment.
     fn seed_slot_exit(
         storage: &StorageModule,
     ) -> eyre::Result<(Vec<Vec<u8>>, Vec<Option<OffsetMeta>>, DataCommitment)> {
@@ -16458,7 +16475,7 @@ mod tests {
     #[test]
     fn keep_entropy_slot_exit_uninitializes_only_the_old_data() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("keep_entropy_exit", 30)?;
-        let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
+        let (entropy, metas, data_commitment) = seed_slot_exit(&storage)?;
         // Queued bytes are not durable: they may be over the entropy.
         assert!(storage.write_chunk(
             PartitionChunkOffset::from(2),
@@ -16520,7 +16537,12 @@ mod tests {
         );
         assert!(data_path_at(&storage, 0)?.is_none());
         assert_eq!(tx_rows_in(&storage, 0, 3)?, 0);
-        assert!(storage.collect_data_root_infos(data_root)?.0.is_empty());
+        assert!(
+            storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty()
+        );
         assert!(storage.pending_body_migrations()?.is_empty());
         assert!(!storage.has_pending_writes());
         assert!(!storage.reset_incomplete());
@@ -16557,7 +16579,7 @@ mod tests {
     #[test]
     fn keep_entropy_slot_exit_refuses_another_partition() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("keep_entropy_refuse", 30)?;
-        let (_entropy, _metas, data_root) = seed_slot_exit(&storage)?;
+        let (_entropy, _metas, data_commitment) = seed_slot_exit(&storage)?;
         let held = storage.partition_assignment().expect("assigned");
         let other = PartitionAssignment {
             partition_hash: H256::repeat_byte(0x99),
@@ -16581,7 +16603,12 @@ mod tests {
         assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Data));
         assert!(data_path_at(&storage, 0)?.is_some());
         assert_eq!(tx_rows_in(&storage, 0, 3)?, 1);
-        assert!(!storage.collect_data_root_infos(data_root)?.0.is_empty());
+        assert!(
+            !storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty()
+        );
         assert!(!storage.pending_body_migrations()?.is_empty());
         drop(storage);
         drop(tmp);
@@ -16595,7 +16622,7 @@ mod tests {
     #[test]
     fn keep_entropy_crash_before_the_store_repeats_on_reopen() -> eyre::Result<()> {
         let (tmp, config, storage) = open_assigned_module("keep_entropy_crash", 30)?;
-        let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
+        let (entropy, metas, data_commitment) = seed_slot_exit(&storage)?;
         let next = publish_slot_one(&storage);
         storage.fail_next_sync_at(SyncFailurePoint::AfterKeepEntropyImage);
         let err = leave_slot(&storage, next, 7).expect_err("the injected crash point");
@@ -16621,7 +16648,7 @@ mod tests {
         info.partition_assignment = None;
         let storage = StorageModule::new(&info, &config)?;
         leave_slot(&storage, next, 8)?;
-        assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
+        assert_slot_exited(&storage, &entropy, &metas, data_commitment, next)?;
         assert_eq!(
             storage.get_intervals(ChunkType::Uninitialized),
             vec![partition_chunk_offset_ii!(0, 0)]
@@ -16636,7 +16663,7 @@ mod tests {
     #[test]
     fn expired_to_capacity_keeps_entropy() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("keep_entropy_expiry", 30)?;
-        let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
+        let (entropy, metas, data_commitment) = seed_slot_exit(&storage)?;
         let held = storage.partition_assignment().expect("assigned");
         let capacity = PartitionAssignment {
             ledger_id: None,
@@ -16645,7 +16672,7 @@ mod tests {
         };
         let spans = leave_slot(&storage, capacity, 100)?;
         assert_eq!(spans, vec![partition_chunk_offset_ii!(0, 0)]);
-        assert_slot_exited(&storage, &entropy, &metas, data_root, capacity)?;
+        assert_slot_exited(&storage, &entropy, &metas, data_commitment, capacity)?;
         drop(storage);
         drop(tmp);
         Ok(())
@@ -16694,7 +16721,7 @@ mod tests {
     #[test]
     fn parked_module_slot_exit_uses_the_recorded_partition() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("keep_entropy_parked", 30)?;
-        let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
+        let (entropy, metas, data_commitment) = seed_slot_exit(&storage)?;
         let next = publish_slot_one(&storage);
         assert!(storage.park_assignment().is_some());
         let other = PartitionAssignment {
@@ -16711,7 +16738,7 @@ mod tests {
 
         let spans = leave_slot(&storage, next, 7)?;
         assert_eq!(spans, vec![partition_chunk_offset_ii!(0, 0)]);
-        assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
+        assert_slot_exited(&storage, &entropy, &metas, data_commitment, next)?;
         drop(storage);
         drop(tmp);
         Ok(())
@@ -16737,7 +16764,7 @@ mod tests {
     }
 
     /// Data at 0 and 2, entropy at 1 and 3, and a root indexed over the whole
-    /// slot 0 (coverage, data-root infos and body jobs in both submodules).
+    /// slot 0 (coverage, data-commitment infos and body jobs in both submodules).
     fn seed_two_submodules(storage: &StorageModule, root: H256) -> eyre::Result<DataCommitment> {
         for (raw, kind) in [
             (0_u32, ChunkType::Data),
@@ -16766,7 +16793,7 @@ mod tests {
     #[test]
     fn slot_exit_store_error_after_the_rename_reopens_consistent() -> eyre::Result<()> {
         let (tmp, config, storage) = open_assigned_module("keep_entropy_renamed_slot", 30)?;
-        let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
+        let (entropy, metas, data_commitment) = seed_slot_exit(&storage)?;
         let next = publish_slot_one(&storage);
         storage.fail_next_sync_at(SyncFailurePoint::AssignmentFileWritten);
         let err = leave_slot(&storage, next, 7).expect_err("the store fails after the rename");
@@ -16789,7 +16816,7 @@ mod tests {
             Held::Adopted
         ));
         assert_eq!(storage.partition_assignment(), Some(next));
-        assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
+        assert_slot_exited(&storage, &entropy, &metas, data_commitment, next)?;
         drop(storage);
         drop(tmp);
         Ok(())
@@ -17859,14 +17886,14 @@ mod tests {
     #[test]
     fn failed_publish_generation_is_never_reused() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("rollback_generation_monotonic", 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let publish_before = storage.publish_generation.load(Ordering::SeqCst);
         storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
         let _ = storage
             .rollback_unassigned_range(
                 PartitionChunkOffset::from(0),
                 PartitionChunkOffset::from(3),
-                &[data_root],
+                &[data_commitment],
             )
             .expect_err("the interval replace was injected to fail");
         // A writer that copied the failed image holds this generation.
@@ -17877,7 +17904,7 @@ mod tests {
         storage.rollback_unassigned_range(
             PartitionChunkOffset::from(0),
             PartitionChunkOffset::from(3),
-            &[data_root],
+            &[data_commitment],
         )?;
         assert!(
             !storage.interval_image_acceptable(epoch, crc_epoch, stale_publish),
@@ -18048,7 +18075,7 @@ mod tests {
         let engine = "RocksDB";
         let prefix = format!("rollback_stale_image_{engine:?}");
         let (tmp, _config, storage) = open_assigned_module(&prefix, 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let storage = Arc::new(storage);
         storage.pause_next_interval_image();
         let writer = Arc::clone(&storage);
@@ -18071,7 +18098,7 @@ mod tests {
             storage.rollback_unassigned_range(
                 PartitionChunkOffset::from(0),
                 PartitionChunkOffset::from(3),
-                &[data_root],
+                &[data_commitment],
             )?;
             assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Uninitialized));
             assert!(data_path_at(&storage, 0)?.is_none());
@@ -18662,7 +18689,7 @@ mod tests {
     /// submodules must leave one job row per submodule, keyed on that
     /// submodule's clipped start, all carrying the *unclipped* (negative) tx
     /// start. Resolve removes exactly those rows, only for the matching
-    /// data_root and block_height, and leaves the index itself untouched.
+    /// data_commitment and block_height, and leaves the index itself untouched.
     #[test]
     fn index_writes_one_body_job_per_submodule_and_resolve_clears_them() -> eyre::Result<()> {
         let tmp_dir = TempDirBuilder::new()
@@ -18740,7 +18767,7 @@ mod tests {
         assert_eq!(batches[1].0, partition_chunk_offset_ii!(5, 9));
         assert_eq!(batches[1].1.len(), 1);
 
-        // Wrong data_root: nothing settled, nothing bumped.
+        // Wrong data_commitment: nothing settled, nothing bumped.
         let key = PartitionChunkOffset::from(5);
         assert!(!storage_module.settle_pending_body_migration(
             key,
@@ -18828,7 +18855,7 @@ mod tests {
         )?;
         assert_eq!(storage_module.pending_body_migrations()?.len(), 3);
 
-        // Right data_root and height: each key settles once; index still answers.
+        // Right data_commitment and height: each key settles once; index still answers.
         for key in [0, 5, 10] {
             assert!(storage_module.settle_pending_body_migration(
                 PartitionChunkOffset::from(key),
@@ -20977,7 +21004,7 @@ mod tests {
 
     /// Residual Entropy hole: tx migration wrote `tx_path` + `DataRootInfos` but
     /// no chunk body / `data_path_hash`. `data_root_and_tx_offset_at` must still
-    /// resolve addressing for data_root-based fetch (proof-signer path).
+    /// resolve addressing for data_commitment-based fetch (proof-signer path).
     #[test]
     fn data_root_and_tx_offset_at_works_without_chunk_body() -> eyre::Result<()> {
         let tmp_dir = TempDirBuilder::new()

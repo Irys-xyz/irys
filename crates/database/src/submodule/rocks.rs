@@ -660,7 +660,7 @@ impl Cf {
     }
 
     /// A bloom can reject a miss. `bloom_all_families` forces one elsewhere.
-    /// Data-root and content reads always use a 32-byte prefix bloom.
+    /// Data-commitment and content reads always use a 32-byte prefix bloom.
     fn uses_bloom(self, tuning: &RocksTuning) -> bool {
         matches!(self, Self::DataRoots | Self::Content)
             || tuning.bloom_all_families
@@ -2713,7 +2713,7 @@ impl RocksSubmoduleStore {
 
     /// Both directions of every RocksDB v1 family.
     ///
-    /// An interval that is not awaiting info has a data-root row with the
+    /// An interval that is not awaiting info has a data-commitment row with the
     /// same end, tx start, and data size, and that row names the interval.
     /// A pending value names the commitment, tree root, and size of the
     /// interval that covers its key. A data-path key lies inside an interval.
@@ -2755,7 +2755,7 @@ impl RocksSubmoduleStore {
             let root = DataCommitment(H256(record.data_commitment));
             match points.get(&(root, *start)) {
                 None => findings.push(format!(
-                    "interval at {start} for {root} has no data-root row"
+                    "interval at {start} for {root} has no data-commitment row"
                 )),
                 Some(point)
                     if (
@@ -2771,7 +2771,7 @@ impl RocksSubmoduleStore {
                     ) =>
                 {
                     findings.push(format!(
-                        "data-root row {root} at {start} does not match its interval"
+                        "data-commitment row {root} at {start} does not match its interval"
                     ));
                 }
                 Some(_) => {}
@@ -2786,10 +2786,10 @@ impl RocksSubmoduleStore {
                         && record.data_size == point.data_size
                         && record.data_root == point.data_tree_root => {}
                 Some(_) => findings.push(format!(
-                    "data-root placement {root} at {start} does not match its interval"
+                    "data-commitment placement {root} at {start} does not match its interval"
                 )),
                 None => findings.push(format!(
-                    "data-root placement {root} at {start} has no interval"
+                    "data-commitment placement {root} at {start} has no interval"
                 )),
             }
         }
@@ -3573,7 +3573,7 @@ fn column_options(cache: &rocksdb::Cache, cf: Cf, tuning: &RocksTuning) -> Optio
         opts.set_memtable_whole_key_filtering(false);
     }
     // Keep one prefix memtable bloom per database. Each one reserves memory
-    // up front; the content family is retired, while data-root seeks are live.
+    // up front; the content family is retired, while data-commitment seeks are live.
     if matches!(cf, Cf::DataRoots) {
         opts.set_memtable_prefix_bloom_ratio(0.1);
     }
@@ -4031,7 +4031,7 @@ fn upgrade_data_root_keyed_row(db: &DB, path: &Path) -> eyre::Result<()> {
     Ok(())
 }
 
-/// `true` when any family holds a placement, a data-root row, a pending
+/// `true` when any family holds a placement, a data-commitment row, a pending
 /// body job, a row of the retired content-hash family, or an offset row with
 /// a data proof.
 ///
@@ -4270,7 +4270,7 @@ fn offset_key_ends_span(key: &[u8], end: PartitionChunkOffset) -> eyre::Result<b
 
 /// Exclusive end of every key in `cf`.
 ///
-/// Offset families use a 4-byte big-endian key. Data-root and content keys
+/// Offset families use a 4-byte big-endian key. Data-commitment and content keys
 /// are 36 bytes. The extra `0` sorts after the all-`0xFF` key of that width,
 /// so the half-open range covers the last key. `clear` does not range-delete
 /// `Metadata`.
@@ -4280,7 +4280,7 @@ fn full_cf_end(cf: Cf) -> Vec<u8> {
             exclusive_end_key(PartitionChunkOffset(u32::MAX))
         }
         Cf::DataRoots | Cf::Content | Cf::Metadata => {
-            // Data-root keys and content-hash keys are 36 bytes. A 32-byte
+            // Data-commitment keys and content-hash keys are 36 bytes. A 32-byte
             // end sorts before them.
             let mut key = vec![0xFF; 36];
             key.push(0);
@@ -4433,7 +4433,7 @@ fn note_span_key(hit: &mut SpanKeys, key: &[u8]) {
 /// `true` when `key` is an offset inside one of `ranges`.
 ///
 /// `ranges` is sorted and disjoint (see [`insert_deleted_range`]). A key that
-/// is not a 4-byte offset is not hidden. Data-root keys are 36 bytes.
+/// is not a 4-byte offset is not hidden. Data-commitment keys are 36 bytes.
 fn offset_key_in_ranges(ranges: &[(u32, u32)], key: &[u8]) -> bool {
     let Ok(offset) = PartitionChunkOffset::decode(key) else {
         return false;
@@ -4714,7 +4714,7 @@ struct Batch<'a> {
     layout: IndexLayout,
     /// Leaf bindings seen in this batch. RocksDB v1 does not store them.
     bindings: HashMap<H256, TxLeafBinding>,
-    /// Interval starts in this batch that still need a data-root info.
+    /// Interval starts in this batch that still need a data-commitment info.
     unfilled: Vec<(u32, DataCommitment)>,
     origin: Option<records::PlacementOrigin>,
 }
@@ -4890,7 +4890,7 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    /// Write `info` onto the interval at `start` and its one data-root row.
+    /// Write `info` onto the interval at `start` and its one data-commitment row.
     fn fill_info_at(&mut self, start: u32, info: &DataRootInfo) -> eyre::Result<()> {
         Self::reject_empty_info(info)?;
         let key = encode_key(PartitionChunkOffset(start));
@@ -4946,7 +4946,7 @@ impl<'a> Batch<'a> {
         data_commitment: DataCommitment,
         infos: &DataRootInfos,
     ) -> eyre::Result<()> {
-        // A data-root row's key is the interval start. Deleting it while that
+        // A data-commitment row's key is the interval start. Deleting it while that
         // interval remains leaves a placement with no secondary row. Adding a
         // row at `max(tx_start, 0)` invents a key no interval owns.
         let existing = self.rows().data_root_rows(&data_commitment)?;
@@ -5158,7 +5158,7 @@ impl Rows<'_> {
     ) -> eyre::Result<MergeCursor<'_>> {
         // A scan that can cross prefixes must use total order. A lookup for
         // one extracted prefix uses `prefix_cursor` instead.
-        // The block cache stays on: pending and data-root reads are hot.
+        // The block cache stays on: pending and data-commitment reads are hot.
         let mut opts = ReadOptions::default();
         opts.set_total_order_seek(true);
         self.cursor_with_read_options(cf, start, upper, opts)

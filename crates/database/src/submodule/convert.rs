@@ -1593,7 +1593,7 @@ fn stored_infos_for<S: SubmoduleStore>(
     let infos = src.view(|tx| tx.get_data_root_infos_for_commitment(data_commitment))?;
     infos.map(|DataRootInfos(infos)| infos).ok_or_else(|| {
         eyre::eyre!(
-            "no tx leaf binding and no data-root info for data commitment {data_commitment}"
+            "no tx leaf binding and no data-commitment info for data commitment {data_commitment}"
         )
     })
 }
@@ -5652,7 +5652,7 @@ mod tests {
     }
 
     /// Coverage of one row batch is one source view. One interval reads its tx
-    /// path, leaf binding, and data-root infos in one view. A one-row batch is
+    /// path, leaf binding, and data-commitment infos in one view. A one-row batch is
     /// one coverage view per row, and the rows are still copied.
     #[test]
     fn mdbx_to_rocks_reads_coverage_and_placement_in_batch_views() -> eyre::Result<()> {
@@ -6138,7 +6138,7 @@ mod tests {
     }
 
     /// Schema v1 index. Partition offset 0 carries tx A's path hash, `data`,
-    /// and tx A's data-root row. `bound` also writes tx A's leaf binding, which
+    /// and tx A's data-commitment row. `bound` also writes tx A's leaf binding, which
     /// a schema v2 read of that interval requires.
     fn write_v1_source(
         mdbx: &Path,

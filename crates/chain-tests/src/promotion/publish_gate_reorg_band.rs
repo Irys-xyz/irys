@@ -53,7 +53,7 @@ fn plant_submit_inclusion(
 
 /// Manufacture a publish candidate whose data tx the node never included in a
 /// real block: insert the tx header into the DB (so it resolves), cache its
-/// data_root with the tx pinned in `txid_set`, and store a valid, staked ingress
+/// data_commitment with the tx pinned in `txid_set`, and store a valid, staked ingress
 /// proof for it. This is exactly the state the publish-candidate scan reads
 /// before applying the prior-Submit gate.
 async fn make_publish_candidate(

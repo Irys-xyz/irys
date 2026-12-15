@@ -424,7 +424,7 @@ pub fn add_data_root_info<T: DbTxMut + DbTx>(
     Ok(())
 }
 
-/// Record that `data_root`'s placement whose clipped range starts at `offset`
+/// Record that `data_commitment`'s placement whose clipped range starts at `offset`
 /// still owes this submodule its chunk bodies.
 ///
 /// Must run inside the same txn as the index writes for that tx (see
@@ -575,7 +575,7 @@ pub fn tx_intervals_overlap_ranges<T: DbTx>(
     Ok(false)
 }
 
-/// Every data-root row.
+/// Every data-commitment row.
 ///
 /// The key is a hash. It has no offset order. The value lists placements, so
 /// a span check has to read it.
@@ -1196,9 +1196,9 @@ mod tests {
         assert_eq!(infos3.0.len(), 6);
         assert_eq!(*infos3.0.last().unwrap(), new_data_root_info);
 
-        let random_data_root = H256::random();
+        let random_data_commitment = H256::random();
         let missing_infos = db.view_eyre(|tx| {
-            get_data_root_infos_for_commitment(tx, DataCommitment(random_data_root))
+            get_data_root_infos_for_commitment(tx, DataCommitment(random_data_commitment))
         })?;
 
         assert!(missing_infos.is_none());

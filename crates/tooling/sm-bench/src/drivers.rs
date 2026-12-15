@@ -808,7 +808,7 @@ impl Drop for Prefetch {
 }
 
 /// Drop an indexed tx the generator will not write. The body-migration row is
-/// removed. The data-root and tx-path rows from that commit stay.
+/// removed. The data-commitment and tx-path rows from that commit stay.
 async fn undo_prefetch(io: &BenchIo, task: Prefetch) {
     let prepared = match task.join().await {
         Ok(prepared) => prepared,

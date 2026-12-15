@@ -3122,7 +3122,7 @@ impl IrysNodeTest<IrysNodeCtx> {
                         .chunk_size;
                     let expected_chunks = tx_header.data_size.div_ceil(chunk_size);
                     for i in 0..expected_chunks {
-                        // Read chunk directly from sender's DB cache by data_root + tx-relative offset
+                        // Read chunk directly from sender's DB cache by data_commitment + tx-relative offset
                         let tx_chunk_offset = irys_types::TxChunkOffset::from(i as u32);
                         let cached = self.node_ctx.db.view_cache_eyre(|tx| {
                             irys_database::cached_chunk_by_chunk_offset(
