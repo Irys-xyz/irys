@@ -474,6 +474,46 @@ pub enum IngressProofError {
     Other(String),
 }
 
+/// Result of attempting to gossip a locally generated or re-anchored ingress proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GossipOutcome {
+    /// The proof was enqueued onto the gossip broadcast channel.
+    Broadcast,
+    /// Broadcast was skipped because the next canonical block cannot include this anchor.
+    SkippedUnincludable {
+        anchor_height: u64,
+        min_next_block_anchor_height: u64,
+    },
+}
+
+/// Errors that can occur when attempting to gossip a local ingress proof.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GossipError {
+    /// Anchor validation failed on the fallback (`anchor_height: None`) path or no canonical tip exists.
+    #[error("ingress proof anchor validation failed: {0}")]
+    Validation(#[from] IngressProofError),
+    /// The gossip broadcast channel is closed.
+    #[error("gossip broadcast channel is closed")]
+    ChannelClosed,
+}
+
+/// Combined outcome of persisting a local ingress proof and attempting to gossip it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreAndGossipOutcome {
+    /// Proof was stored (inserted or replaced) and enqueued on the gossip channel.
+    Published,
+    /// Proof was stored (inserted or replaced) but not gossiped because its anchor fell below
+    /// the post-store signing floor or next-block inclusion floor after commit.
+    StoredNotGossiped {
+        anchor_height: u64,
+        min_anchor_height: u64,
+    },
+    /// Store dropped the proof as a duplicate of an existing covering proof; not gossiped.
+    DroppedAsDuplicate,
+    /// Store rejected the proof at the per-signer limit; not gossiped.
+    RejectedOverLimit,
+}
+
 /// Errors that can occur when generating an ingress proof locally.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IngressProofGenerationError {
@@ -495,6 +535,9 @@ pub enum IngressProofGenerationError {
     /// Failed to generate the proof.
     #[error("Proof generation failed: {0}")]
     GenerationFailed(String),
+    /// Failed to gossip a locally stored ingress proof.
+    #[error("Proof publication failed: {0}")]
+    PublicationFailed(String),
     /// The latest migrated block is below the signing floor for the live tip.
     /// Signing now would expire the proof before its transaction can migrate.
     #[error(
@@ -1174,12 +1217,54 @@ impl Drop for PostStoreSigningFloorHookGuard {
     }
 }
 
+#[cfg(test)]
+static POST_STORE_SIGNING_FLOOR_TX_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<H256, Box<dyn FnOnce() + Send>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Installs a one-shot hook for `tx_id` that works across `spawn_blocking` threads.
+#[cfg(test)]
+pub(crate) fn set_post_store_signing_floor_hook_for_tx(
+    tx_id: H256,
+    hook: impl FnOnce() + Send + 'static,
+) -> PostStoreSigningFloorHookForTxGuard {
+    POST_STORE_SIGNING_FLOOR_TX_HOOKS
+        .lock()
+        .expect("post-store tx hook lock poisoned")
+        .insert(tx_id, Box::new(hook));
+    PostStoreSigningFloorHookForTxGuard { tx_id }
+}
+
+/// Drops a leftover per-tx post-store hook at the end of a test.
+#[cfg(test)]
+#[must_use = "the guard clears the per-tx post-store signing-floor hook"]
+pub(crate) struct PostStoreSigningFloorHookForTxGuard {
+    tx_id: H256,
+}
+
+#[cfg(test)]
+impl Drop for PostStoreSigningFloorHookForTxGuard {
+    fn drop(&mut self) {
+        POST_STORE_SIGNING_FLOOR_TX_HOOKS
+            .lock()
+            .expect("post-store tx hook lock poisoned")
+            .remove(&self.tx_id);
+    }
+}
+
 /// Runs once after a local proof store commits, before the signing-floor read.
 #[cfg(test)]
-fn invoke_post_store_signing_floor_hook() {
+fn invoke_post_store_signing_floor_hook(tx_id: H256) {
     let hook = POST_STORE_SIGNING_FLOOR_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
+    }
+    let tx_hook = POST_STORE_SIGNING_FLOOR_TX_HOOKS
+        .lock()
+        .expect("post-store tx hook lock poisoned")
+        .remove(&tx_id);
+    if let Some(tx_hook) = tx_hook {
+        tx_hook();
     }
 }
 
@@ -1231,21 +1316,92 @@ pub(crate) fn invoke_store_tip_sample_hook() {
 /// The proof stays valid for a short time. The sweep re-anchors it after
 /// migration passes the re-anchor margin. The sweep signs a fresh proof when
 /// this proof expires. The sweep gossips the replacement.
-pub(crate) fn reject_if_stored_anchor_misses_live_signing_floor(
+fn reject_if_stored_anchor_misses_live_signing_floor(
     block_tree_guard: &BlockTreeReadGuard,
     config: &Config,
     anchor_height: u64,
     anchor: H256,
+    #[cfg(test)] tx_id: H256,
 ) -> Result<(), IngressProofGenerationError> {
     #[cfg(test)]
-    invoke_post_store_signing_floor_hook();
+    invoke_post_store_signing_floor_hook(tx_id);
     reject_if_anchor_too_old_for_live_tip(block_tree_guard, config, anchor_height, anchor)
+}
+
+/// Checks post-store anchor floors and gossips a newly stored local proof.
+///
+/// Folds both the post-store signing-floor check and `gossip_ingress_proof`'s
+/// next-block inclusion check into [`StoreAndGossipOutcome::StoredNotGossiped`]
+/// with zero DB reads when `anchor_height` is `Some`.
+pub(crate) fn publish_stored_ingress_proof(
+    gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
+    proof: &IngressProof,
+    store_outcome: StoreOutcome,
+    anchor_height: Option<u64>,
+    block_tree_guard: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    config: &Config,
+) -> Result<StoreAndGossipOutcome, IngressProofGenerationError> {
+    match store_outcome {
+        StoreOutcome::DroppedAsDuplicate => return Ok(StoreAndGossipOutcome::DroppedAsDuplicate),
+        StoreOutcome::RejectedOverLimit => return Ok(StoreAndGossipOutcome::RejectedOverLimit),
+        StoreOutcome::Stored | StoreOutcome::Replaced => {}
+    }
+
+    if let Some(height) = anchor_height {
+        match reject_if_stored_anchor_misses_live_signing_floor(
+            block_tree_guard,
+            config,
+            height,
+            proof.anchor,
+            #[cfg(test)]
+            proof.tx_id,
+        ) {
+            Ok(()) => {}
+            Err(IngressProofGenerationError::MigratedAnchorTooOld {
+                anchor_height,
+                min_anchor_height,
+            }) => {
+                debug!(
+                    proof.anchor_height = anchor_height,
+                    proof.min_anchor_height = min_anchor_height,
+                    "Stored ingress proof anchor missed live signing floor after commit (not gossiped)"
+                );
+                return Ok(StoreAndGossipOutcome::StoredNotGossiped {
+                    anchor_height,
+                    min_anchor_height,
+                });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    match gossip_ingress_proof(
+        gossip_sender,
+        proof,
+        anchor_height,
+        block_tree_guard,
+        db,
+        config,
+    ) {
+        Ok(GossipOutcome::Broadcast) => Ok(StoreAndGossipOutcome::Published),
+        Ok(GossipOutcome::SkippedUnincludable {
+            anchor_height,
+            min_next_block_anchor_height,
+        }) => Ok(StoreAndGossipOutcome::StoredNotGossiped {
+            anchor_height,
+            min_anchor_height: min_next_block_anchor_height,
+        }),
+        Err(error) => Err(IngressProofGenerationError::PublicationFailed(
+            error.to_string(),
+        )),
+    }
 }
 
 /// Generates and stores an ingress proof once every leaf in the requested
 /// range is present for the local signer.
 /// Validates the generated proof's anchor against the canonical chain and gossips it if valid.
-/// Returns the generated proof and its durable-store outcome on success.
+/// Returns the generated proof and its combined store-and-gossip outcome on success.
 /// The proof anchors to the latest migrated block.
 pub fn generate_and_store_ingress_proof(
     block_tree_guard: &BlockTreeReadGuard,
@@ -1259,7 +1415,7 @@ pub fn generate_and_store_ingress_proof(
     anchor_hint: Option<H256>,
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_state: &IngressProofGenerationState,
-) -> Result<(IngressProof, StoreOutcome), IngressProofGenerationError> {
+) -> Result<(IngressProof, StoreAndGossipOutcome), IngressProofGenerationError> {
     // Resolve readiness before taking the exclusion lease. A caller holding
     // the lease with an incomplete snapshot could otherwise race the final
     // leaf writer, causing that writer to drop its only generation wake-up.
@@ -1334,7 +1490,7 @@ pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots<S>(
         &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
         &S,
     ) -> eyre::Result<()>,
-) -> Result<(IngressProof, StoreOutcome), IngressProofGenerationError> {
+) -> Result<(IngressProof, StoreAndGossipOutcome), IngressProofGenerationError> {
     let generation_state = generation_lease.generation_state().clone();
     let _generation_lease = generation_lease;
     let signer: IrysSigner = config.irys_signer();
@@ -1349,40 +1505,52 @@ pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots<S>(
 
     let anchor_expiry_depth = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
 
-    let (proof, store_outcome) = super::chunks::generate_ingress_proof_with_store_check(
-        block_tree_guard,
-        block_index_guard,
-        db.clone(),
-        config,
-        &generation_state,
-        tx_id,
-        data_commitment,
-        chunk_roots,
-        copied_root,
-        chunk_start,
-        chunk_end,
-        signer,
-        chain_id,
-        anchor_hint,
-        anchor_expiry_depth,
-        |stored_anchor| {
-            crate::anchor_validation::get_anchor_height(block_tree_guard, db, stored_anchor, true)
-        },
-        after_fold,
-        || signing_snapshot().map_err(eyre::Report::new),
-        store_check,
-    )
-    .map_err(
-        |error| match error.downcast::<IngressProofGenerationError>() {
-            Ok(error) => error,
-            Err(error) => IngressProofGenerationError::GenerationFailed(error.to_string()),
-        },
-    )?;
+    let (proof, new_anchor_height, store_outcome) =
+        super::chunks::generate_ingress_proof_with_store_check(
+            block_tree_guard,
+            block_index_guard,
+            db.clone(),
+            config,
+            &generation_state,
+            tx_id,
+            data_commitment,
+            chunk_roots,
+            copied_root,
+            chunk_start,
+            chunk_end,
+            signer,
+            chain_id,
+            anchor_hint,
+            anchor_expiry_depth,
+            |stored_anchor| {
+                crate::anchor_validation::get_anchor_height(
+                    block_tree_guard,
+                    db,
+                    stored_anchor,
+                    true,
+                )
+            },
+            after_fold,
+            || signing_snapshot().map_err(eyre::Report::new),
+            store_check,
+        )
+        .map_err(
+            |error| match error.downcast::<IngressProofGenerationError>() {
+                Ok(error) => error,
+                Err(error) => IngressProofGenerationError::GenerationFailed(error.to_string()),
+            },
+        )?;
 
-    if matches!(store_outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
-        gossip_ingress_proof(gossip_sender, &proof, block_tree_guard, db, config);
-    }
-    Ok((proof, store_outcome))
+    let outcome = publish_stored_ingress_proof(
+        gossip_sender,
+        &proof,
+        store_outcome,
+        Some(new_anchor_height),
+        block_tree_guard,
+        db,
+        config,
+    )?;
+    Ok((proof, outcome))
 }
 
 pub(crate) fn reanchor_and_store_held_ingress_proof(
@@ -1394,7 +1562,7 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
     proof: &IngressProof,
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_state: &IngressProofGenerationState,
-) -> Result<Option<(IngressProof, StoreOutcome)>, IngressProofGenerationError> {
+) -> Result<Option<(IngressProof, StoreAndGossipOutcome)>, IngressProofGenerationError> {
     let signer = config.irys_signer();
     let geometry = config.data_tree_geometry();
     let data_commitment = proof
@@ -1514,58 +1682,75 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
                 IngressProofGenerationError::GenerationFailed(error.to_string())
             })
     })?;
-    if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
-        reject_if_stored_anchor_misses_live_signing_floor(
-            block_tree_guard,
-            config,
-            anchor_height,
-            refreshed.anchor,
-        )?;
-        gossip_ingress_proof(gossip_sender, &refreshed, block_tree_guard, db, config);
-    }
+    let outcome = publish_stored_ingress_proof(
+        gossip_sender,
+        &refreshed,
+        outcome,
+        Some(anchor_height),
+        block_tree_guard,
+        db,
+        config,
+    )?;
     Ok(Some((refreshed, outcome)))
 }
 
 pub fn gossip_ingress_proof(
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     ingress_proof: &IngressProof,
+    anchor_height: Option<u64>,
     block_tree_guard: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     config: &Config,
-) {
-    // Validate anchor freshness prior to broadcast. The store check accepts an
+) -> Result<GossipOutcome, GossipError> {
+    let anchor_height = match anchor_height {
+        Some(height) => height,
+        None => ChunkIngressServiceInner::validate_ingress_proof_anchor_static(
+            block_tree_guard,
+            db,
+            config,
+            ingress_proof,
+        )?,
+    };
+
+    // Validate next-block inclusion prior to broadcast. The store check accepts an
     // anchor the current tip can see. The next block's minimum is one higher,
     // so a proof at that floor must not leave this node.
-    match ChunkIngressServiceInner::validate_ingress_proof_anchor_static(
-        block_tree_guard,
-        db,
-        config,
-        ingress_proof,
-    ) {
-        Ok(anchor_height) => {
-            let live_tip = block_tree_guard.latest_canonical_block_height();
-            let expiry = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
-            let includable = live_tip.is_some_and(|live_tip| {
-                next_block_can_include_anchor(live_tip, anchor_height, expiry)
-            });
-            if !includable {
-                warn!(
-                    proof.anchor_height = anchor_height,
-                    proof.live_tip = ?live_tip,
-                    "Ingress proof anchor is not includable by the next block (not gossiped)"
-                );
-                return;
-            }
-            let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
-            if let Err(e) = gossip_sender.send_traced(msg) {
-                tracing::error!(proof.data_root = ?ingress_proof.data_root, "Failed to gossip regenerated ingress proof: {e}");
-            }
-        }
-        Err(e) => {
-            // Skip gossip; proof stored for potential later use/regeneration.
-            warn!(proof.data_root = ?ingress_proof.data_root, "Generated ingress proof anchor invalid (not gossiped): {e}");
-        }
+    let live_tip = block_tree_guard
+        .latest_canonical_block_height()
+        .ok_or_else(|| {
+            GossipError::Validation(IngressProofError::Other(
+                "unable to get canonical chain from block tree".to_owned(),
+            ))
+        })?;
+    let expiry = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
+    if !next_block_can_include_anchor(live_tip, anchor_height, expiry) {
+        let min_next_block_anchor_height =
+            crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+                live_tip.saturating_add(1),
+                config,
+            );
+        debug!(
+            proof.anchor_height = anchor_height,
+            proof.live_tip = live_tip,
+            proof.min_next_block_anchor_height = min_next_block_anchor_height,
+            "Ingress proof anchor is not includable by the next block (not gossiped)"
+        );
+        return Ok(GossipOutcome::SkippedUnincludable {
+            anchor_height,
+            min_next_block_anchor_height,
+        });
     }
+
+    // clone: GossipBroadcastMessageV2 requires an owned IngressProof.
+    let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
+    gossip_sender.send_traced(msg).map_err(|e| {
+        tracing::error!(
+            proof.data_root = ?ingress_proof.data_root,
+            "Failed to gossip regenerated ingress proof: {e}"
+        );
+        GossipError::ChannelClosed
+    })?;
+    Ok(GossipOutcome::Broadcast)
 }
 
 /// The block after `live_tip` includes `anchor_height` when
@@ -3007,5 +3192,191 @@ mod migrated_anchor_tests {
             select_migrated_anchor(10, 7, anchor, &config).unwrap(),
             anchor
         );
+    }
+}
+
+#[cfg(test)]
+mod gossip_ingress_proof_tests {
+    use super::*;
+    use irys_database::DatabaseProviderTestExt as _;
+    use irys_domain::{
+        BlockState, BlockTree, ChainState, CommitmentSnapshot, EpochSnapshot, dummy_ema_snapshot,
+    };
+    use irys_testing_utils::{IrysBlockHeaderTestExt as _, new_mock_signed_header};
+    use irys_types::{
+        BlockBody, DataRoot, IngressRoot, IrysBlockHeader, IrysSignature, NodeConfig, SealedBlock,
+        U256, ingress::IngressProofV2,
+    };
+    use rstest::rstest;
+    use std::sync::RwLock as StdRwLock;
+
+    fn build_chain_fixture(
+        expiry_depth: u16,
+        tip_height: u64,
+    ) -> (
+        irys_testing_utils::utils::tempfile::TempDir,
+        DatabaseProvider,
+        BlockTreeReadGuard,
+        Config,
+        Vec<H256>,
+    ) {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("gossip-ingress-proof")
+            .build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp.path().to_path_buf();
+        node_config
+            .consensus
+            .get_mut()
+            .mempool
+            .ingress_proof_anchor_expiry_depth = expiry_depth;
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(&tmp.path().join("db"), &tmp.path().join("cache"))
+            .expect("open test db");
+
+        let mut genesis = new_mock_signed_header();
+        genesis.height = 0;
+        genesis.cumulative_diff = 0_u64.into();
+        genesis.test_sign();
+        let mut hashes = vec![genesis.block_hash];
+        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
+        let mut parent: IrysBlockHeader = genesis;
+        for height in 1..=tip_height {
+            let mut next = new_mock_signed_header();
+            next.height = height;
+            next.previous_block_hash = parent.block_hash;
+            next.cumulative_diff = parent.cumulative_diff + U256::from(1);
+            next.test_sign();
+            let sealed = Arc::new(
+                SealedBlock::new(
+                    next.clone(),
+                    BlockBody {
+                        block_hash: next.block_hash,
+                        ..Default::default()
+                    },
+                )
+                .expect("seal test block"),
+            );
+            tree.add_common(
+                next.block_hash,
+                &sealed,
+                Arc::new(CommitmentSnapshot::default()),
+                Arc::new(EpochSnapshot::default()),
+                dummy_ema_snapshot(),
+                ChainState::Validated(BlockState::ValidBlock),
+            )
+            .expect("add canonical block");
+            tree.mark_tip(&next.block_hash).expect("mark tip");
+            hashes.push(next.block_hash);
+            parent = next;
+        }
+        let block_tree = BlockTreeReadGuard::new(Arc::new(StdRwLock::new(tree)));
+        (tmp, db, block_tree, config, hashes)
+    }
+
+    fn dummy_proof(anchor: H256) -> IngressProof {
+        IngressProof::V2(IngressProofV2 {
+            signature: IrysSignature::default(),
+            tx_id: H256::random(),
+            data_root: DataRoot(H256::random()),
+            data_size: 32,
+            chunk_start: 0,
+            chunk_end: 1,
+            ingress_root: IngressRoot(H256::random()),
+            chain_id: 0,
+            anchor,
+        })
+    }
+
+    #[test]
+    fn gossip_with_known_anchor_height_performs_zero_db_reads_and_broadcasts() {
+        let (_tmp, db, block_tree, config, _hashes) = build_chain_fixture(4, 5);
+        // Anchor is neither in the block tree nor in MDBX: any fallback lookup would return UnknownAnchor.
+        let proof = dummy_proof(H256::random());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let outcome = gossip_ingress_proof(&tx, &proof, Some(2), &block_tree, &db, &config)
+            .expect("known anchor height bypasses DB lookup");
+
+        assert_eq!(outcome, GossipOutcome::Broadcast);
+        rx.try_recv().expect("proof enqueued on gossip channel");
+    }
+
+    #[rstest]
+    #[case::at_expiry_boundary(6, 3)]
+    #[case::one_past_expiry_boundary(7, 4)]
+    fn gossip_with_known_anchor_height_skips_unincludable_without_db_reads(
+        #[case] live_tip: u64,
+        #[case] expected_min_next_block_anchor_height: u64,
+    ) {
+        let (_tmp, db, block_tree, config, _hashes) = build_chain_fixture(4, live_tip);
+        let proof = dummy_proof(H256::random());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let outcome = gossip_ingress_proof(&tx, &proof, Some(2), &block_tree, &db, &config)
+            .expect("known anchor height skips without DB lookup");
+
+        assert_eq!(
+            outcome,
+            GossipOutcome::SkippedUnincludable {
+                anchor_height: 2,
+                min_next_block_anchor_height: expected_min_next_block_anchor_height,
+            }
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn gossip_returns_channel_closed_deterministically() {
+        let (_tmp, db, block_tree, config, _hashes) = build_chain_fixture(4, 5);
+        let proof = dummy_proof(H256::random());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+
+        let err = gossip_ingress_proof(&tx, &proof, Some(2), &block_tree, &db, &config)
+            .expect_err("closed channel must error");
+
+        assert_eq!(err, GossipError::ChannelClosed);
+    }
+
+    #[test]
+    fn gossip_fallback_none_validates_via_static_check() {
+        let (_tmp, db, block_tree, config, hashes) = build_chain_fixture(4, 6);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Unknown anchor -> Validation(UnknownAnchor)
+        let unknown = dummy_proof(H256::random());
+        assert!(matches!(
+            gossip_ingress_proof(&tx, &unknown, None, &block_tree, &db, &config),
+            Err(GossipError::Validation(IngressProofError::UnknownAnchor(_)))
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Expired anchor (height 1 at live_tip 6 with expiry 4: min is 2) -> Validation(InvalidAnchor)
+        let expired = dummy_proof(hashes[1]);
+        assert!(matches!(
+            gossip_ingress_proof(&tx, &expired, None, &block_tree, &db, &config),
+            Err(GossipError::Validation(IngressProofError::InvalidAnchor(_)))
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // At current-tip boundary (height 2 at live_tip 6, expiry 4: next block needs 3) -> SkippedUnincludable
+        let boundary = dummy_proof(hashes[2]);
+        assert_eq!(
+            gossip_ingress_proof(&tx, &boundary, None, &block_tree, &db, &config),
+            Ok(GossipOutcome::SkippedUnincludable {
+                anchor_height: 2,
+                min_next_block_anchor_height: 3,
+            })
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Valid for next block (height 3 at live_tip 6, expiry 4) -> Broadcast
+        let valid = dummy_proof(hashes[3]);
+        assert_eq!(
+            gossip_ingress_proof(&tx, &valid, None, &block_tree, &db, &config),
+            Ok(GossipOutcome::Broadcast)
+        );
+        rx.try_recv().expect("valid fallback proof is broadcast");
     }
 }
