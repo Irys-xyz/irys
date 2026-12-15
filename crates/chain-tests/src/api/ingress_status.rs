@@ -70,7 +70,7 @@ async fn slow_ingress_status_endpoint_reports_proofs_then_promotion() -> eyre::R
         .cloned()
         .expect("canonical tip");
     assert_eq!(awaiting.tx_id, tx_id);
-    assert_eq!(awaiting.data_root, tx.header.data_root);
+    assert_eq!(awaiting.data_tree_root, tx.header.data_tree_root);
     assert_eq!(awaiting.as_of_block_height, tip.height());
     assert_eq!(awaiting.as_of_block_hash, tip.block_hash());
     assert!(
@@ -92,6 +92,13 @@ async fn slow_ingress_status_endpoint_reports_proofs_then_promotion() -> eyre::R
     assert_eq!(remaining.total, 0);
     assert_eq!(remaining.assigned, 0);
     assert_eq!(awaiting.proof_requirements_met, Some(true));
+    let coverage = awaiting
+        .coverage
+        .as_ref()
+        .expect("unpromoted coverage is present");
+    assert!(coverage.lowest_chunk_coverage >= coverage.required);
+    assert_eq!(coverage.assignees_required, 0);
+    assert!(!coverage.assigned_slots.is_empty());
     let miner = ctx.node_ctx.config.node_config.miner_address();
     assert!(
         proofs
@@ -113,6 +120,7 @@ async fn slow_ingress_status_endpoint_reports_proofs_then_promotion() -> eyre::R
     assert!(promoted.requirements.is_none());
     assert!(promoted.remaining.is_none());
     assert!(promoted.proof_requirements_met.is_none());
+    assert!(promoted.coverage.is_none());
 
     let db_before_migration = db_promoted_height(&ctx, tx_id)?;
     assert!(
@@ -147,6 +155,7 @@ async fn slow_ingress_status_endpoint_reports_proofs_then_promotion() -> eyre::R
     assert!(after.requirements.is_none());
     assert!(after.remaining.is_none());
     assert!(after.proof_requirements_met.is_none());
+    assert!(after.coverage.is_none());
     assert_eq!(after.as_of_block_height, new_tip.height());
     assert_eq!(after.as_of_block_hash, new_tip.block_hash());
     assert_ne!(after.as_of_block_height, promotion_block.height);

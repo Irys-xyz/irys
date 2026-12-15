@@ -2,8 +2,7 @@
   "description": "Testing-geometry roots (spec §10): chunk_size 32, segments_per_chunk 4. Bytes are mod251, the pattern of the printed root table. The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_tree_root, size_witness, and data_commitment.",
   "geometry": {
     "chunk_size": 32,
-    "segments_per_chunk": 4,
-    "max_data_tx_chunks": 20971520
+    "segments_per_chunk": 4
   },
   "cases": [
     {

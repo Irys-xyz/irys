@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Puts genesis 10 s in the past and returns an activation timestamp just after
 /// it, so E is the first positive-height epoch block (the path an existing
 /// chain takes) and not genesis.
-fn activation_after_genesis(c: &mut ConsensusConfig) -> UnixTimestamp {
+pub(crate) fn activation_after_genesis(c: &mut ConsensusConfig) -> UnixTimestamp {
     let genesis_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock after UNIX epoch")

@@ -7,7 +7,7 @@ use reth::builder::{BeaconOnNewPayloadError, Block as _};
 use reth::consensus::ConsensusError;
 use reth::consensus_common::validation::validate_body_against_header;
 use reth_ethereum_primitives::Block;
-use reth_primitives_traits::{InMemorySize as _, SealedBlock};
+use reth_primitives_traits::{GotExpected, InMemorySize as _, SealedBlock, SignedTransaction as _};
 #[cfg(feature = "test-utils")]
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -81,15 +81,47 @@ pub enum ExecutionPayloadWaitError {
     },
 }
 
-/// The payload body does not match the commitments in its header
-/// (transactions root, ommers hash, withdrawals root). The cache key is the
-/// header hash, so such a body must not be stored under it.
+/// The payload body does not match the commitments in its header, or a
+/// transaction's cached hash does not match its encoded bytes. The cache key
+/// is the header hash, so such a body must not be stored under it.
 #[derive(Debug, thiserror::Error)]
 #[error("execution payload {evm_block_hash} body does not match its header: {source}")]
 pub struct PayloadBodyMismatchError {
     pub evm_block_hash: B256,
     #[source]
     pub source: ConsensusError,
+}
+
+/// Validates the payload body commitments and each transaction's cached hash.
+pub fn validate_payload_body(
+    sealed_block: &SealedBlock<Block>,
+) -> Result<(), PayloadBodyMismatchError> {
+    let evm_block_hash = sealed_block.hash();
+    validate_body_against_header(sealed_block.body(), sealed_block.header()).map_err(|source| {
+        PayloadBodyMismatchError {
+            evm_block_hash,
+            source,
+        }
+    })?;
+
+    for transaction in &sealed_block.body().transactions {
+        let encoded_hash = transaction.recalculate_hash();
+        let cached_hash = *transaction.tx_hash();
+        if cached_hash != encoded_hash {
+            return Err(PayloadBodyMismatchError {
+                evm_block_hash,
+                source: ConsensusError::BodyTransactionRootDiff(
+                    GotExpected {
+                        got: cached_hash,
+                        expected: encoded_hash,
+                    }
+                    .into(),
+                ),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 impl From<BeaconOnNewPayloadError> for ExecutionPayloadProviderError {
@@ -219,9 +251,9 @@ impl ExecutionPayloadCache {
     ///
     /// The payload is keyed by its header hash, which commits to the body
     /// only through the header's transactions root, ommers hash and
-    /// withdrawals root. A body that does not match these is rejected and
-    /// nothing is stored, so a cached payload is always the exact EVM block
-    /// its hash names and a later correct copy is still accepted.
+    /// withdrawals root. A body that does not match these, or contains a
+    /// transaction whose cached hash does not match its encoded bytes, is
+    /// rejected and nothing is stored. A later correct copy is still accepted.
     ///
     /// A payload whose hash a local waiter or network request names goes to
     /// the requested tier. Any other payload goes to the bounded
@@ -232,12 +264,7 @@ impl ExecutionPayloadCache {
         sealed_block: SealedBlock<Block>,
     ) -> Result<(), PayloadBodyMismatchError> {
         let evm_block_hash = sealed_block.hash();
-        validate_body_against_header(sealed_block.body(), sealed_block.header()).map_err(
-            |source| PayloadBodyMismatchError {
-                evm_block_hash,
-                source,
-            },
-        )?;
+        validate_payload_body(&sealed_block)?;
         let has_waiter = self.payload_senders.read().await.contains(&evm_block_hash);
         {
             debug!("Adding execution payload to cache: {:?}", evm_block_hash);

@@ -408,16 +408,19 @@ impl GossipServiceTestFixture {
                 &genesis,
                 config.consensus.clone(),
             ))));
+            let block_index = irys_domain::BlockIndexReadGuard::new(
+                irys_domain::BlockIndex::new_for_testing(db.clone()),
+            );
             let (handle, _state) =
                 irys_actors::chunk_ingress_service::ChunkIngressService::spawn_service(
                     db.clone(),
                     modules,
                     &block_tree,
-                    BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone())),
+                    &block_index,
                     chunk_ingress_rx,
                     &config,
                     &service_senders,
-                    irys_actors::chunk_ingress_service::IngressProofGenerationState::new(),
+                    irys_actors::chunk_ingress_service::IngressProofGenerationState::default(),
                     tokio::runtime::Handle::current(),
                     task_executor.clone(),
                 );
@@ -428,7 +431,7 @@ impl GossipServiceTestFixture {
                 Some(Arc::clone(&mempool_chunks)),
                 Some(TestIngestStore {
                     db: db.clone(),
-                    chunk_size: config.consensus.chunk_size,
+                    geometry: config.data_tree_geometry(),
                 }),
                 Arc::clone(&ingest_script),
             );
@@ -485,7 +488,10 @@ impl GossipServiceTestFixture {
         );
         if let Some(limits) = self.chunk_announce_limits {
             gossip_service = gossip_service.with_chunk_announce_state(Arc::new(
-                crate::chunk_announce::ChunkAnnounceState::with_limits(limits),
+                crate::chunk_announce::ChunkAnnounceState::with_limits(
+                    limits,
+                    self.config.data_tree_geometry(),
+                ),
             ));
         }
         info!("Starting gossip service on port {}", self.gossip_port);
@@ -900,8 +906,8 @@ async fn handle_get_data_v2(
                     .content_type("application/json")
                     .json(GossipResponse::Accepted(true))
             }
-            GossipDataRequestV2::Chunk(chunk_hash) => {
-                warn!("Chunk request for hash {:?}", chunk_hash);
+            GossipDataRequestV2::Chunk(chunk_key) => {
+                warn!("Chunk request for key {:?}", chunk_key);
                 HttpResponse::Ok()
                     .content_type("application/json")
                     .json(GossipResponse::Accepted(false))
@@ -1118,7 +1124,7 @@ pub(crate) enum ScriptedIngest {
 
 pub(crate) struct TestIngestStore {
     pub db: DatabaseProvider,
-    pub chunk_size: u64,
+    pub geometry: irys_types::data_tree::Geometry,
 }
 
 fn send_test_reply<T>(reply: Option<tokio::sync::oneshot::Sender<T>>, value: T) {
@@ -1148,7 +1154,7 @@ fn spawn_test_chunk_ingress_consumer(
         while let Some(traced) = rx.recv().await {
             let (message, _parent_span) = traced.into_parts();
             match message {
-                ChunkIngressMessage::IngestChunk(chunk, reply, _) => {
+                ChunkIngressMessage::IngestChunk(chunk, reply, ..) => {
                     if let Some(ref chunks) = chunk_store {
                         // clone: the store keeps a copy and the default path still validates
                         chunks
@@ -1179,14 +1185,15 @@ fn spawn_test_chunk_ingress_consumer(
                             if let Some(ref ingest_store) = store
                                 && irys_types::validate_unpacked_chunk(
                                     &chunk,
-                                    ingest_store.chunk_size,
+                                    &ingest_store.geometry,
                                 )
                                 .is_ok()
                             {
-                                // Fails without a cached data root: the chunk is
-                                // then parked, with no row.
+                                // Fails without a cached data commitment: the chunk
+                                // is then parked, with no row.
                                 if let Err(error) = ingest_store.db.update_cache_eyre(|tx| {
-                                    irys_database::cache_chunk(tx, &chunk).map(|_| ())
+                                    irys_database::cache_chunk(tx, &chunk, &ingest_store.geometry)
+                                        .map(|_| ())
                                 }) {
                                     debug!(%error, "test ingress left the chunk uncached");
                                 }
@@ -1196,11 +1203,12 @@ fn spawn_test_chunk_ingress_consumer(
                     }
                 }
                 ChunkIngressMessage::IngestIngressProof(_proof, reply) => {
-                    send_test_reply(Some(reply), Ok(()));
+                    send_test_reply(Some(reply), Ok(true));
                 }
                 ChunkIngressMessage::ProcessPendingChunks(_)
-                | ChunkIngressMessage::TryGenerateProofsForConfirmedRoots(_)
-                | ChunkIngressMessage::ProcessPendingIngressProofs(_) => {}
+                | ChunkIngressMessage::TryGenerateProofsForTxs(_)
+                | ChunkIngressMessage::ProcessPendingIngressProofs(_)
+                | ChunkIngressMessage::ProcessPendingIngressProofsForTx(_) => {}
             }
         }
         drop(stalled);
@@ -1343,7 +1351,9 @@ pub(crate) fn data_handler_stub_with_sync(
         started_at: std::time::Instant::now(),
         consensus_config_hash,
         runtime_handle: tokio::runtime::Handle::current(),
-        chunk_announce: Arc::new(crate::chunk_announce::ChunkAnnounceState::new()),
+        chunk_announce: Arc::new(crate::chunk_announce::ChunkAnnounceState::new(
+            config.data_tree_geometry(),
+        )),
     });
     (handler, sync_rx)
 }
@@ -1417,7 +1427,9 @@ pub(crate) fn data_handler_with_stubbed_pool(
         started_at: std::time::Instant::now(),
         consensus_config_hash,
         runtime_handle: tokio::runtime::Handle::current(),
-        chunk_announce: Arc::new(crate::chunk_announce::ChunkAnnounceState::new()),
+        chunk_announce: Arc::new(crate::chunk_announce::ChunkAnnounceState::new(
+            config.data_tree_geometry(),
+        )),
     })
 }
 

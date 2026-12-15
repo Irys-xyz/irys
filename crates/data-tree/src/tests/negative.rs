@@ -535,7 +535,7 @@ fn a_64_byte_segment_equal_to_two_hashes_is_a_leaf() {
     bytes[..HASH_SIZE].copy_from_slice(left.as_bytes());
     bytes[HASH_SIZE..].copy_from_slice(right.as_bytes());
     assert_ne!(leaf(&bytes), node(&left, &right));
-    let geometry = Geometry::new(u64::try_from(HASH_SIZE * 2).unwrap(), 1, 1).unwrap();
+    let geometry = Geometry::new(u64::try_from(HASH_SIZE * 2).unwrap(), 1).unwrap();
     assert_eq!(geometry.height(), 0);
     assert_eq!(chunk_root(&geometry, &bytes).unwrap(), leaf(&bytes));
 }

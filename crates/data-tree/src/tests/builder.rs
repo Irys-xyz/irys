@@ -18,13 +18,8 @@ fn finish_without_chunks_fails() {
 }
 
 #[test]
-fn push_rejects_empty_long_and_too_many() {
-    let geometry = Geometry::new(
-        Geometry::TESTING.chunk_size(),
-        Geometry::TESTING.segments_per_chunk(),
-        2,
-    )
-    .unwrap();
+fn push_rejects_empty_and_long() {
+    let geometry = Geometry::TESTING;
     let mut builder = DataTreeBuilder::new(geometry);
     assert_eq!(
         builder.push_chunk_root(synthetic(0), 0).unwrap_err(),
@@ -42,20 +37,6 @@ fn push_rejects_empty_long_and_too_many() {
             chunk_length: geometry.chunk_size() + 1,
             chunk_size: geometry.chunk_size()
         })
-    );
-    builder
-        .push_chunk_root(synthetic(0), geometry.chunk_size())
-        .unwrap();
-    builder
-        .push_chunk_root(synthetic(1), geometry.chunk_size())
-        .unwrap();
-    assert_eq!(
-        builder
-            .push_chunk_root(synthetic(2), geometry.chunk_size())
-            .unwrap_err(),
-        BuildError::TooManyChunks {
-            max_data_tx_chunks: 2
-        }
     );
 }
 
@@ -251,7 +232,7 @@ fn with_capacity_enormous_hint_matches_new() {
     // `Vec::with_capacity` aborts the process. A failed `try_reserve_exact`
     // must leave the same tree as `new`.
     //
-    // The hint is `u32::MAX` one-byte chunks (`Geometry::new(1, 1, u32::MAX)`).
+    // The hint is `u32::MAX` one-byte chunks (`Geometry::new(1, 1)`).
     // Layer 0 would hold `u32::MAX` node hashes, about 128 GiB. When that byte
     // size exceeds `isize::MAX`, `try_reserve_exact` fails before the allocator.
     // When the size fits, a successful reservation would map it. If this
@@ -291,7 +272,7 @@ fn assert_enormous_hint_matches_new() {
         reservation_is_refused(u32::MAX),
         "refusing the hint; a successful reservation would map the whole layer"
     );
-    let geometry = Geometry::new(1, 1, u32::MAX).expect("one-byte chunks are a valid geometry");
+    let geometry = Geometry::new(1, 1).expect("one-byte chunks are a valid geometry");
     let hinted_data_size = u64::from(u32::MAX);
     let bytes = [1_u8, 2, 3];
     let mut reserved = DataTreeBuilder::with_capacity(geometry, hinted_data_size)
@@ -510,29 +491,4 @@ fn parallel_batch_errors_leave_the_builder_unchanged() {
         BuildError::AfterShortChunk
     );
     assert_same_tree(&before, &builder.finish().unwrap());
-
-    let limited = Geometry::new(geometry.chunk_size(), geometry.segments_per_chunk(), 2).unwrap();
-    let two_more_chunks = pattern(chunk_size * 2);
-    let mut builder = DataTreeBuilder::new(limited);
-    builder.push_chunk(&one_chunk).unwrap();
-    let before = builder.clone().finish().unwrap();
-    assert_eq!(
-        builder.push_chunks_parallel(&two_more_chunks).unwrap_err(),
-        BuildError::TooManyChunks {
-            max_data_tx_chunks: 2
-        }
-    );
-    assert_same_tree(&before, &builder.clone().finish().unwrap());
-    builder.push_chunk(&one_chunk).unwrap();
-    assert_eq!(builder.finish().unwrap().chunk_count(), 2);
-
-    let three_chunks = pattern(chunk_size * 3);
-    let mut builder = DataTreeBuilder::new(limited);
-    assert_eq!(
-        builder.push_chunks_parallel(&three_chunks).unwrap_err(),
-        BuildError::TooManyChunks {
-            max_data_tx_chunks: 2
-        }
-    );
-    assert_eq!(builder.finish().unwrap_err(), BuildError::Empty);
 }

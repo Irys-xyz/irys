@@ -70,8 +70,35 @@ pub struct FrontierParams {
     /// proofs carried, so the clamp does not change fees.
     pub number_of_ingress_proofs_total: u8,
 
+    /// Maximum number of proofs in one transaction's proof group.
+    #[serde(default = "default_max_ingress_proofs_per_tx")]
+    pub max_ingress_proofs_per_tx: u16,
+
+    /// Maximum number of proofs from one signer in one transaction's proof group.
+    #[serde(default = "default_max_ingress_proofs_per_signer_per_tx")]
+    pub max_ingress_proofs_per_signer_per_tx: u16,
+
+    /// Maximum number of ingress proofs encoded in one block.
+    #[serde(default = "default_max_ingress_proofs_per_block")]
+    pub max_ingress_proofs_per_block: u16,
+
     /// Number of ingress proofs required from assignees
     pub number_of_ingress_proofs_from_assignees: u8,
+}
+
+/// Maximum number of ingress proofs one signer can retain per transaction.
+pub const MAX_STORED_INGRESS_PROOFS_PER_SIGNER: u8 = 8;
+
+fn default_max_ingress_proofs_per_tx() -> u16 {
+    80
+}
+
+fn default_max_ingress_proofs_per_signer_per_tx() -> u16 {
+    u16::from(MAX_STORED_INGRESS_PROOFS_PER_SIGNER)
+}
+
+fn default_max_ingress_proofs_per_block() -> u16 {
+    2_200
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -451,6 +478,24 @@ impl IrysHardforkConfig {
         self.frontier.number_of_ingress_proofs_total
     }
 
+    /// Get the maximum number of ingress proofs per transaction at a specific timestamp.
+    /// Only Frontier sets this value, so the timestamp does not change the result.
+    pub fn max_ingress_proofs_per_tx_at(&self, _timestamp: UnixTimestamp) -> u16 {
+        self.frontier.max_ingress_proofs_per_tx
+    }
+
+    /// Get the maximum number of ingress proofs per signer and transaction at a specific timestamp.
+    /// Only Frontier sets this value, so the timestamp does not change the result.
+    pub fn max_ingress_proofs_per_signer_per_tx_at(&self, _timestamp: UnixTimestamp) -> u16 {
+        self.frontier.max_ingress_proofs_per_signer_per_tx
+    }
+
+    /// Get the maximum number of ingress proofs per block at a specific timestamp.
+    /// Only Frontier sets this value, so the timestamp does not change the result.
+    pub fn max_ingress_proofs_per_block_at(&self, _timestamp: UnixTimestamp) -> u16 {
+        self.frontier.max_ingress_proofs_per_block
+    }
+
     /// Get the number of ingress proofs from assignees required at a specific timestamp (in seconds).
     /// Only Frontier sets this value, so the timestamp does not change the result.
     pub fn number_of_ingress_proofs_from_assignees_at(&self, _timestamp: UnixTimestamp) -> u8 {
@@ -619,6 +664,10 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                max_ingress_proofs_per_block: 2_200,
+                max_ingress_proofs_per_signer_per_tx: default_max_ingress_proofs_per_signer_per_tx(
+                ),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -650,6 +699,10 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                max_ingress_proofs_per_block: 2_200,
+                max_ingress_proofs_per_signer_per_tx: default_max_ingress_proofs_per_signer_per_tx(
+                ),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: Some(Aurora {
@@ -681,6 +734,10 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                max_ingress_proofs_per_block: 2_200,
+                max_ingress_proofs_per_signer_per_tx: default_max_ingress_proofs_per_signer_per_tx(
+                ),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -734,6 +791,10 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                max_ingress_proofs_per_block: 2_200,
+                max_ingress_proofs_per_signer_per_tx: default_max_ingress_proofs_per_signer_per_tx(
+                ),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -783,6 +844,10 @@ mod tests {
         let make = |activation_secs: u64| IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                max_ingress_proofs_per_block: 2_200,
+                max_ingress_proofs_per_signer_per_tx: default_max_ingress_proofs_per_signer_per_tx(
+                ),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -824,6 +889,10 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                max_ingress_proofs_per_block: 2_200,
+                max_ingress_proofs_per_signer_per_tx: default_max_ingress_proofs_per_signer_per_tx(
+                ),
                 number_of_ingress_proofs_from_assignees: 2,
             },
             aurora: None,
@@ -852,6 +921,10 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 5,
+                max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                max_ingress_proofs_per_block: 2_200,
+                max_ingress_proofs_per_signer_per_tx: default_max_ingress_proofs_per_signer_per_tx(
+                ),
                 number_of_ingress_proofs_from_assignees: 0,
             },
             aurora: None,
@@ -935,6 +1008,34 @@ mod tests {
         assert_eq!(delta.ema_price_adjustment_interval, 20);
     }
 
+    #[test]
+    fn ingress_proof_caps_default_when_absent_from_toml() {
+        let config: IrysHardforkConfig = toml::from_str(
+            "
+            [frontier]
+            number_of_ingress_proofs_total = 5
+            number_of_ingress_proofs_from_assignees = 0
+            ",
+        )
+        .unwrap();
+
+        assert_eq!(config.frontier.max_ingress_proofs_per_tx, 80);
+        assert_eq!(
+            config.max_ingress_proofs_per_tx_at(UnixTimestamp::from_secs(0)),
+            80
+        );
+        assert_eq!(config.frontier.max_ingress_proofs_per_signer_per_tx, 8);
+        assert_eq!(
+            config.max_ingress_proofs_per_signer_per_tx_at(UnixTimestamp::from_secs(0)),
+            8
+        );
+        assert_eq!(config.frontier.max_ingress_proofs_per_block, 2_200);
+        assert_eq!(
+            config.max_ingress_proofs_per_block_at(UnixTimestamp::from_secs(0)),
+            2_200
+        );
+    }
+
     /// The table documented in docs/partition-resize-operations.md parses, and
     /// Fission is independent of Delta.
     #[test]
@@ -992,6 +1093,10 @@ mod tests {
         let config = IrysHardforkConfig {
             frontier: FrontierParams {
                 number_of_ingress_proofs_total: 1,
+                max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                max_ingress_proofs_per_block: 2_200,
+                max_ingress_proofs_per_signer_per_tx: default_max_ingress_proofs_per_signer_per_tx(
+                ),
                 number_of_ingress_proofs_from_assignees: 0,
             },
             aurora: None,
@@ -1072,6 +1177,10 @@ mod tests {
             let config = IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                    max_ingress_proofs_per_block: 2_200,
+                    max_ingress_proofs_per_signer_per_tx:
+                        default_max_ingress_proofs_per_signer_per_tx(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1100,6 +1209,10 @@ mod tests {
             let config = IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                    max_ingress_proofs_per_block: 2_200,
+                    max_ingress_proofs_per_signer_per_tx:
+                        default_max_ingress_proofs_per_signer_per_tx(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1124,6 +1237,10 @@ mod tests {
             let config = IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                    max_ingress_proofs_per_block: 2_200,
+                    max_ingress_proofs_per_signer_per_tx:
+                        default_max_ingress_proofs_per_signer_per_tx(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,
@@ -1155,6 +1272,10 @@ mod tests {
             let config = IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                    max_ingress_proofs_per_block: 2_200,
+                    max_ingress_proofs_per_signer_per_tx:
+                        default_max_ingress_proofs_per_signer_per_tx(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1189,6 +1310,10 @@ mod tests {
             IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                    max_ingress_proofs_per_block: 2_200,
+                    max_ingress_proofs_per_signer_per_tx:
+                        default_max_ingress_proofs_per_signer_per_tx(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1207,6 +1332,10 @@ mod tests {
             IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                    max_ingress_proofs_per_block: 2_200,
+                    max_ingress_proofs_per_signer_per_tx:
+                        default_max_ingress_proofs_per_signer_per_tx(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,
@@ -1300,6 +1429,10 @@ mod tests {
             IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_ingress_proofs_per_tx: default_max_ingress_proofs_per_tx(),
+                    max_ingress_proofs_per_block: 2_200,
+                    max_ingress_proofs_per_signer_per_tx:
+                        default_max_ingress_proofs_per_signer_per_tx(),
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: None,

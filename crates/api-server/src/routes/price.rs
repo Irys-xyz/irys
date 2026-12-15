@@ -57,17 +57,22 @@ pub async fn get_price(
     // enforce). This also bounds the multiply below, which overflowed for
     // sizes near u64::MAX and panicked the node.
     let max_chunks = state.config.consensus.mempool.max_data_tx_chunks;
+    let max_bytes = max_chunks
+        .checked_mul(chunk_size)
+        .expect("validated admission cap and chunk size fit u64");
     if chunks > max_chunks {
         return Err((
             format!(
                 "Data size exceeds the maximum transaction size of {} bytes",
-                max_chunks * chunk_size
+                max_bytes
             ),
             StatusCode::BAD_REQUEST,
         )
             .into());
     }
-    let bytes_to_store = chunks * chunk_size;
+    let bytes_to_store = chunks
+        .checked_mul(chunk_size)
+        .expect("accepted chunk count is within the validated admission cap");
 
     match data_ledger {
         DataLedger::Publish => {

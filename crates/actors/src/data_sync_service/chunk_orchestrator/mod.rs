@@ -12,13 +12,15 @@ use crate::{
     services::ServiceSenders,
 };
 use irys_database::DatabaseProvider;
-use irys_database::{cached_chunk_by_chunk_offset, db::DatabaseProviderCacheExt as _};
+use irys_database::{
+    cached_chunk_by_chunk_offset, db::DatabaseProviderCacheExt as _, ingress_proofs_by_tx_signer,
+};
 use irys_domain::{
     BlockTreeReadGuard, ChunkTimeRecord, ChunkType, CircularBuffer, StorageModule,
     WriteDataChunkError,
 };
 use irys_types::{
-    DataLedger, DataRoot, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
+    DataLedger, DataTreeRoot, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
     SendTraced as _, TxChunkOffset, UnpackedChunk, hardfork_config::DataLedgerLookup,
 };
 use nodit::interval::ii;
@@ -84,12 +86,12 @@ enum DispatchStart {
 
 /// How to request a missing body from a selected peer.
 ///
-/// Assignees use ledger-offset; ingress-proof signers (often no SM) use data_root.
+/// Assignees use ledger-offset; ingress-proof signers (often no SM) use the data commitment.
 #[derive(Debug, Clone, Copy)]
 enum FetchMode {
     LedgerOffset(LedgerChunkOffset),
-    DataRoot {
-        data_root: irys_types::DataRoot,
+    DataCommitment {
+        data_commitment: irys_types::DataCommitment,
         tx_offset: irys_types::TxChunkOffset,
     },
 }
@@ -194,7 +196,7 @@ pub struct ChunkRequest {
     /// Placement captured immediately before this request was dispatched.
     /// A response is checked against this snapshot, while the live placement
     /// is read only to decide whether a reorg moved it.
-    pub(super) expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
+    pub(super) expected_placement: Option<(DataTreeRoot, TxChunkOffset, u64)>,
 }
 
 /// Result of one local-cache attempt for the offset `dispatch_next` popped.
@@ -1659,8 +1661,8 @@ impl ChunkOrchestrator {
             let mut rows = Vec::with_capacity(placements.len());
             for placement in &placements {
                 let row = match placement {
-                    Some((data_root, tx_offset, _)) => {
-                        cached_chunk_by_chunk_offset(tx, *data_root, *tx_offset)?
+                    Some((data_commitment, _, tx_offset, _)) => {
+                        cached_chunk_by_chunk_offset(tx, *data_commitment, *tx_offset)?
                             .map(|(_, chunk)| chunk)
                     }
                     None => None,
@@ -1687,8 +1689,8 @@ impl ChunkOrchestrator {
             }
         };
 
-        let Ok(chunk_size) = usize::try_from(self.config.consensus_config().chunk_size) else {
-            warn!(chunk.offset = %start, "configured chunk size does not fit usize");
+        let Ok(geometry) = self.config.consensus_config().data_tree_geometry() else {
+            warn!(chunk.offset = %start, "configured data tree geometry is invalid");
             self.note_local_cache_error(start, &run[1..]);
             return LocalCacheStep::Miss;
         };
@@ -1697,7 +1699,7 @@ impl ChunkOrchestrator {
         let mut tail_misses = Vec::new();
         for (index, offset) in run.iter().copied().enumerate() {
             let miss = match (&placements[index], &looked_up[index]) {
-                (Some((data_root, tx_offset, data_size)), Some(cached))
+                (Some((_, data_root, tx_offset, data_size)), Some(cached))
                     if cached.chunk.is_some() =>
                 {
                     match validate_chunk_for_migration(
@@ -1705,7 +1707,7 @@ impl ChunkOrchestrator {
                         *data_root,
                         *data_size,
                         *tx_offset,
-                        chunk_size,
+                        &geometry,
                     ) {
                         Ok(unpacked) => {
                             hits.push((offset, unpacked));
@@ -2143,7 +2145,11 @@ impl ChunkOrchestrator {
             self.storage_module
                 .data_root_and_tx_offset_span(chunk_offset, chunk_offset)
         }) {
-            Ok(placements) => placements.into_iter().next().flatten(),
+            Ok(placements) => placements.into_iter().next().flatten().map(
+                |(_commitment, data_tree_root, tx_offset, data_size)| {
+                    (data_tree_root, tx_offset, data_size)
+                },
+            ),
             Err(error) if !use_ledger_offset => {
                 warn!(
                     chunk.offset = %chunk_offset,
@@ -2185,11 +2191,68 @@ impl ChunkOrchestrator {
                 LedgerChunkOffset::from(start_ledger_offset + u64::from(chunk_offset));
             FetchMode::LedgerOffset(ledger_chunk_offset)
         } else {
+            // The placement captured at dispatch names the request, so the
+            // peer serves this commitment and not another size of the root.
+            let Ok(geometry) = self.config.consensus_config().data_tree_geometry() else {
+                warn!(
+                    chunk.offset = %chunk_offset,
+                    "configured data tree geometry is invalid"
+                );
+                request.excluded.insert(peer_addr);
+                self.ready_offsets.push_back(chunk_offset);
+                return DispatchStart::Skip;
+            };
             match expected_placement {
-                Some((data_root, tx_offset, _)) => FetchMode::DataRoot {
-                    data_root,
-                    tx_offset,
-                },
+                Some((data_tree_root, tx_offset, data_size)) => {
+                    let data_commitment = irys_types::data_tree::data_commitment(
+                        &geometry,
+                        data_tree_root,
+                        data_size,
+                    );
+                    let signer_covers_chunk = self
+                        .db
+                        .view_cache_eyre(|tx| {
+                            let Some(cdr) =
+                                irys_database::cached_data_root_by_commitment(tx, data_commitment)?
+                            else {
+                                return Ok(false);
+                            };
+                            let mut tx_ids = cdr.txid_set;
+                            tx_ids.sort_unstable();
+                            tx_ids.dedup();
+                            for tx_id in tx_ids {
+                                if ingress_proofs_by_tx_signer(tx, tx_id, peer_addr)?
+                                    .iter()
+                                    .any(|compact| {
+                                        compact.proof.chunk_start <= tx_offset.0
+                                            && tx_offset.0 < compact.proof.chunk_end
+                                    })
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                            Ok(false)
+                        })
+                        .unwrap_or_else(|error| {
+                            warn!(
+                                %data_commitment,
+                                %tx_offset,
+                                peer.address = %peer_addr,
+                                %error,
+                                "failed to check ingress-proof range for data-sync peer"
+                            );
+                            false
+                        });
+                    if !signer_covers_chunk {
+                        request.excluded.insert(peer_addr);
+                        self.ready_offsets.push_back(chunk_offset);
+                        return DispatchStart::Skip;
+                    }
+                    FetchMode::DataCommitment {
+                        data_commitment,
+                        tx_offset,
+                    }
+                }
                 None => {
                     tracing::trace!(
                         "data_sync_probe no_data_root_for_proof_peer offset={} peer={}",
@@ -2248,12 +2311,12 @@ impl ChunkOrchestrator {
                             .fetch_chunk_by_ledger_offset(ledger_chunk_offset, api_addr, timeout)
                             .await
                     }
-                    FetchMode::DataRoot {
-                        data_root,
+                    FetchMode::DataCommitment {
+                        data_commitment,
                         tx_offset,
                     } => {
                         chunk_fetcher
-                            .fetch_chunk_by_data_root(data_root, tx_offset, api_addr, timeout)
+                            .fetch_chunk_by_commitment(data_commitment, tx_offset, api_addr, timeout)
                             .await
                     }
                 };

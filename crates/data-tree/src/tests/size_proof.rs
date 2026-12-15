@@ -64,12 +64,7 @@ fn rightmost_proofs_verify_only_for_the_true_size(
     #[case] chunk_size: u64,
     #[case] segments_per_chunk: u32,
 ) {
-    let geometry = Geometry::new(
-        chunk_size,
-        segments_per_chunk,
-        Geometry::TESTING.max_data_tx_chunks(),
-    )
-    .unwrap();
+    let geometry = Geometry::new(chunk_size, segments_per_chunk).unwrap();
     let tally = sweep(
         &geometry,
         OTHER_GEOMETRY_LAST_CHUNK_COUNT * chunk_size,

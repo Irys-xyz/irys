@@ -139,6 +139,9 @@ max_valid_chunks = 10000
 max_valid_submit_txs = 3000  # Conservative: max_data_txs_per_block * block_migration_depth * 3
 max_valid_commitment_addresses = 300  # Conservative: ~100 miners * 3
 max_commitments_per_address = 20  # Limit per-address resource consumption
+max_pending_ingress_proofs = 4096
+max_pending_ingress_proofs_per_signer = 8
+max_pending_ingress_proofs_per_submit_assigned_signer = 64
 
 [vdf]
 # Threads for parallel VDF verification, per pool. Defaults to available cores
@@ -159,6 +162,7 @@ expected_genesis_hash = "11111111111111111111111111111111"
 annual_cost_per_gb = 0.01                   # $0.01 USD/GB/year
 decay_rate = 0.01                           # 1% annual decay per year
 chunk_size = 262144
+segments_per_chunk = 64
 block_migration_depth = 6
 block_tree_depth = 50
 num_chunks_in_partition = 51872000

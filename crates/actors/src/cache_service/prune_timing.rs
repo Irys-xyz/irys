@@ -14,8 +14,8 @@ use irys_domain::{
 use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
 use irys_types::{
     Base64, BlockTransactions, ConsensusConfig, ConsensusOptions, DataTransactionHeaderV1,
-    DataTransactionHeaderV1WithMetadata, DataTransactionLedger, DataTransactionMetadata, H256List,
-    LedgerChunkRange, NodeConfig, PartitionChunkOffset, SealedBlock, U256, UnpackedChunk,
+    DataTransactionHeaderV1WithMetadata, DataTransactionLedger, DataTransactionMetadata,
+    DataTreeRoot, H256List, LedgerChunkRange, NodeConfig, PartitionChunkOffset, SealedBlock, U256,
     partition::PartitionAssignment, partition_chunk_offset_ii,
 };
 use nodit::interval::ii;
@@ -100,7 +100,7 @@ fn submit_tx(id: H256, data_root: H256, data_size: u64) -> DataTransactionHeader
     DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
         tx: DataTransactionHeaderV1 {
             id,
-            data_root,
+            data_tree_root: DataTreeRoot(data_root),
             data_size,
             ledger_id: DataLedger::Submit.into(),
             ..Default::default()
@@ -121,7 +121,6 @@ fn timing_task(
         block_tree_guard: BlockTreeReadGuard::new(Arc::new(RwLock::new(tree))),
         config,
         gossip_broadcast: tokio::sync::mpsc::unbounded_channel().0,
-        ingress_proof_generation_state: IngressProofGenerationState::new(),
         cache_sender: tokio::sync::mpsc::unbounded_channel().0,
         storage_modules_guard: StorageModulesReadGuard::new(Arc::new(RwLock::new(storage_modules))),
         replica_custody: ReplicaCustody::all_replicated(),
@@ -236,6 +235,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
     };
     node_config.cache.max_cache_size_bytes = root_count * chunk_size / 2;
     let config = Config::new_with_random_peer_id(node_config);
+    let geometry = config.data_tree_geometry();
     let local_address = config.irys_signer().address();
     let db = DatabaseProvider::for_testing(temp.path(), &temp.path().join("cache"))?;
     let storage = Arc::new(StorageModule::new(
@@ -304,7 +304,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
         })?;
         db.update_cache_eyre(|tx| {
             for header in &headers {
-                database::cache_data_root(tx, header, None)?;
+                database::cache_data_root(tx, header, None, &geometry)?;
             }
             Ok(())
         })?;
@@ -365,7 +365,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
         setup_start.elapsed().as_secs_f64()
     );
     let body = vec![42; body_bytes];
-    let ingress_hash = irys_types::generate_ingress_data_hash(&body, local_address);
+    let ingress_hash = irys_types::generate_signer_chunk_root(&geometry, &body, local_address)?;
     // Every fixture tx is resolved. Cached, each block is walked once to its
     // end; uncached, each tx walks its block's prefix up to itself.
     let (expected_prefix_reads, expected_canonical_lookups) = if span_cache {
@@ -385,30 +385,40 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
             db.update_cache_eyre(|tx| {
                 for index in first..(first + 256).min(roots) {
                     let root = fixture_hash(index)?;
-                    let chunk = UnpackedChunk {
-                        data_root: root,
-                        data_size: chunk_size,
-                        data_path: Base64(root.as_bytes().to_vec()),
-                        bytes: Base64(body.clone()),
-                        tx_offset: TxChunkOffset::from(0),
-                    };
-                    let path_hash = chunk.chunk_path_hash();
-                    tx.put::<CachedChunks>(path_hash, CachedChunk::from(&chunk))?;
+                    let data_commitment = irys_types::data_tree::data_commitment(
+                        &geometry,
+                        DataTreeRoot(root),
+                        chunk_size,
+                    );
+                    let tx_offset = TxChunkOffset::from(0);
+                    let chunk_key = irys_types::data_tree::chunk_key(data_commitment, tx_offset);
+                    let data_path = root.as_bytes().to_vec();
+                    let chunk_path_hash = irys_types::UnpackedChunk::hash_data_path(&data_path);
+                    tx.put::<CachedChunks>(
+                        chunk_key,
+                        CachedChunk {
+                            data_commitment,
+                            tx_offset,
+                            chunk: Some(Base64(body.clone())),
+                            data_path: Base64(data_path),
+                        },
+                    )?;
                     tx.put::<CachedChunksIndex>(
-                        root,
+                        data_commitment,
                         CachedChunkIndexEntry {
-                            index: chunk.tx_offset,
+                            index: tx_offset,
                             meta: CachedChunkIndexMetadata {
-                                chunk_path_hash: path_hash,
+                                chunk_key,
+                                chunk_path_hash,
                                 updated_at: UnixTimestamp::from_secs(0),
                             },
                         },
                     )?;
-                    irys_database::store_ingress_data_hash(
+                    irys_database::store_signer_chunk_root(
                         tx,
-                        root,
+                        data_commitment,
                         local_address,
-                        chunk.tx_offset,
+                        tx_offset,
                         ingress_hash,
                     )?;
                 }
@@ -430,6 +440,11 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
             remaining, 0,
             "the measured pass must delete every eligible body"
         );
+        let deleted = before - remaining;
+        assert_eq!(
+            deleted, roots,
+            "the measured capacity-prune pass must actually run"
+        );
         assert_eq!(reads.root_headers, u64::try_from(transactions)?);
         assert_eq!(reads.prefix_headers, expected_prefix_reads);
         assert_eq!(reads.canonical_lookups, expected_canonical_lookups);
@@ -439,7 +454,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
                 "roots": roots, "transactions_per_block": per_block, "copies": copies,
                 "body_bytes": body_bytes, "tree_blocks": tree_blocks,
                 "span_cache": span_cache, "sample": sample,
-                "deleted": before - remaining,
+                "deleted": deleted,
                 "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
                 "reads": reads,
                 "debug_assertions": cfg!(debug_assertions), "cache_state": "warm_after_fixture_or_refill",

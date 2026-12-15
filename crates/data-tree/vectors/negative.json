@@ -1,9 +1,8 @@
 {
-  "description": "Rejected inputs (spec §10). expected_error is the VerifyError or SizeError variant name. A size failure is the SizeError name. source_data_size rebuilds the tree. data_size, chunk_index, segment_index, commitment, and proof are the verifier inputs. The mutation names how those differ from the honest proof. The 64-byte segment is left concatenated with right, checked against the commitment of node(left, right). That segment is a leaf (spec §3). The unanchored case records the re-derived commitment, which verifies, and the anchored commitment, which does not (spec §6). A pinned in-chunk sibling that is not empty(ℓ) is checked against the commitment of that proof. The stand-in hash is 32 bytes of 0xAB. One case is level 0 and one is a higher level (spec §5). Test geometry, n = 20, leaf 3 is that hash: segments 2 and 3 fail. Segments 0 and 1 of that upload verify; they are in the segment-proof file. An honest chunk proof and an honest segment proof whose last hash is size_witness(G, n+1) fail before the climb. data_size = max_data_size + 1 is out of range. That case records a one-chunk maximum. chunk_proof_at_moved_index: the bytes and proof of chunk 2 of n = 96, the last hash size_witness(G, 64), shown as chunk 1 of n' = 64 against the commitment re-derived for 64. The steps match, and the chunk leaf hashes the index, so it fails (spec §6). size_proof_wrong_size_<check>_<n>_as_<n'>: for n in 1, 8, 9, 32, 33, 112, and 157, the honest rightmost chunk or rightmost data segment of the n'-byte upload and its proof, at the indexes computed from n', against node(data_tree_root(n), size_witness(G, n')). n' is n - 1, n + 1, the nearest size with another chunk count, and the nearest segment boundary with the same chunk count (spec §9 size proof). chunk_root_as_leaf: honest one-chunk bytes and proof against node(chunk_root(bytes), size_witness(G, n)); the one-chunk root is chunk_leaf(0, R_0). rightmost_segment_padding_slot: the honest siblings of segment 3 of n = 20, the last hash size_witness(G, 25), and the one byte of segment 3 of the 25-byte upload, shown as the rightmost data segment of n' = 25 against the commitment re-derived for 25.",
+  "description": "Rejected inputs (spec §10). expected_error is the VerifyError or SizeError variant name. A size failure is the SizeError name. source_data_size rebuilds the tree. data_size, chunk_index, segment_index, commitment, and proof are the verifier inputs. The mutation names how those differ from the honest proof. The 64-byte segment is left concatenated with right, checked against the commitment of node(left, right). That segment is a leaf (spec §3). The unanchored case records the re-derived commitment, which verifies, and the anchored commitment, which does not (spec §6). A pinned in-chunk sibling that is not empty(ℓ) is checked against the commitment of that proof. The stand-in hash is 32 bytes of 0xAB. One case is level 0 and one is a higher level (spec §5). Test geometry, n = 20, leaf 3 is that hash: segments 2 and 3 fail. Segments 0 and 1 of that upload verify; they are in the segment-proof file. An honest chunk proof and an honest segment proof whose last hash is size_witness(G, n+1) fail before the climb. chunk_proof_at_moved_index: the bytes and proof of chunk 2 of n = 96, the last hash size_witness(G, 64), shown as chunk 1 of n' = 64 against the commitment re-derived for 64. The steps match, and the chunk leaf hashes the index, so it fails (spec §6). size_proof_wrong_size_<check>_<n>_as_<n'>: for n in 1, 8, 9, 32, 33, 112, and 157, the honest rightmost chunk or rightmost data segment of the n'-byte upload and its proof, at the indexes computed from n', against node(data_tree_root(n), size_witness(G, n')). n' is n - 1, n + 1, the nearest size with another chunk count, and the nearest segment boundary with the same chunk count (spec §9 size proof). chunk_root_as_leaf: honest one-chunk bytes and proof against node(chunk_root(bytes), size_witness(G, n)); the one-chunk root is chunk_leaf(0, R_0). rightmost_segment_padding_slot: the honest siblings of segment 3 of n = 20, the last hash size_witness(G, 25), and the one byte of segment 3 of the 25-byte upload, shown as the rightmost data segment of n' = 25 against the commitment re-derived for 25.",
   "geometry": {
     "chunk_size": 32,
-    "segments_per_chunk": 4,
-    "max_data_tx_chunks": 20971520
+    "segments_per_chunk": 4
   },
   "cases": [
     {
@@ -214,8 +213,7 @@
       "check": "verify_segment",
       "geometry": {
         "chunk_size": 64,
-        "segments_per_chunk": 1,
-        "max_data_tx_chunks": 1
+        "segments_per_chunk": 1
       },
       "source_data_size": 64,
       "data_size": 64,
@@ -308,23 +306,6 @@
       "commitment": "c21dea135c5673eb07cf2d641d7893b22ca83dd0986dc51b09b99b29026fdd6f",
       "proof": "3682213b734464998683960f225fe5985a0feef2f693f0f507168debb9d9d6b889aad7f309adaea2836641a96e1c9f0049d9a7967c30a6efc7e1a05d67f587f5bb0f138c586b530efb0a7f7f6fc9d6cf2aaf335db46f775c532e841d55089a47",
       "expected_error": "SizeWitnessMismatch"
-    },
-    {
-      "name": "data_size_above_max",
-      "check": "verify_chunk",
-      "geometry": {
-        "chunk_size": 32,
-        "segments_per_chunk": 4,
-        "max_data_tx_chunks": 1
-      },
-      "pattern": "mod251",
-      "source_data_size": 33,
-      "data_size": 33,
-      "chunk_index": 0,
-      "mutation": "data_size_above_max",
-      "commitment": "c6ae46330fe254aebad232ff69bd954da161053bf629b8a64f130a4b2a4eb54d",
-      "proof": "ad75c78bbe0e6298b0a30ec80bdf21c7c67ec504882b44f77e44bb9a6c695be2bb0f138c586b530efb0a7f7f6fc9d6cf2aaf335db46f775c532e841d55089a47",
-      "expected_error": "DataSizeOutOfRange"
     },
     {
       "name": "chunk_proof_at_moved_index",

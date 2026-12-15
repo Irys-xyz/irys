@@ -1,7 +1,7 @@
 //! The size witness binds `data_size` and the geometry (spec §3, §9).
 //!
 //! A commitment and a `chunk_key` are specific to one `(data_size, chunk_size,
-//! segments_per_chunk)`. `max_data_tx_chunks` is not in the preimage.
+//! segments_per_chunk)`.
 
 use sha2::{Digest as _, Sha256};
 
@@ -19,9 +19,6 @@ const BE16_LEN: usize = 2;
 /// `0x02 ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)` (spec §3).
 const SIZE_WITNESS_PREIMAGE_LEN: usize = SIZE_WITNESS_TAG_LEN + BE64_LEN + BE64_LEN + BE16_LEN;
 
-/// Chunk count large enough for every grid row below.
-const GRID_MAX_CHUNKS: u32 = 64;
-
 /// Break: `size_witness` omits `chunk_size` or `segments_per_chunk`.
 ///
 /// Then one commitment is valid under two geometries that split the same bytes
@@ -34,8 +31,8 @@ const GRID_MAX_CHUNKS: u32 = 64;
 /// root, and only the witness separates it.
 #[test]
 fn commitment_and_chunk_key_bind_geometry() {
-    let wide = Geometry::new(8, 2, 10).unwrap();
-    let narrow = Geometry::new(4, 1, 10).unwrap();
+    let wide = Geometry::new(8, 2).unwrap();
+    let narrow = Geometry::new(4, 1).unwrap();
     let data = b"AAAABBBB";
     let data_size = u64::try_from(data.len()).unwrap();
     let wide_tree = DataTree::from_bytes(wide, data).unwrap();
@@ -137,8 +134,8 @@ fn commitment_and_chunk_key_bind_geometry() {
 
     // Same height, different segment size. A chunk shorter than both segment
     // sizes shares a chunk root. The commitment still differs.
-    let coarse = Geometry::new(32, 4, 10).unwrap();
-    let wider_chunk = Geometry::new(64, 4, 10).unwrap();
+    let coarse = Geometry::new(32, 4).unwrap();
+    let wider_chunk = Geometry::new(64, 4).unwrap();
     let short = b"xyz";
     assert_eq!(
         chunk_root(&coarse, short).unwrap(),
@@ -360,25 +357,12 @@ fn size_witness_differs_for_each_size_and_geometry() {
             );
         }
     }
-
-    // `max_data_tx_chunks` is not an input. Binding it would change the witness.
-    let few_chunks = Geometry::new(32, 4, 1).unwrap();
-    let many_chunks = Geometry::new(32, 4, GRID_MAX_CHUNKS).unwrap();
-    let data = vec![1_u8; 32];
-    assert_eq!(
-        DataTree::from_bytes(few_chunks, &data)
-            .unwrap()
-            .size_witness(),
-        DataTree::from_bytes(many_chunks, &data)
-            .unwrap()
-            .size_witness()
-    );
 }
 
 /// Break: the preimage drops a field, changes a width, or uses little-endian.
 #[test]
 fn size_witness_preimage_is_nineteen_big_endian_bytes() {
-    let geometry = Geometry::new(256, 256, 1).unwrap();
+    let geometry = Geometry::new(256, 256).unwrap();
     let data_size = 1_u64;
     let tree = DataTree::from_bytes(geometry, &[0x11]).unwrap();
     let preimage = size_witness_preimage(&geometry, data_size);
@@ -396,7 +380,7 @@ fn size_witness_preimage_is_nineteen_big_endian_bytes() {
     );
 
     // Neither integer is a single-byte value, so a swapped endianness fails.
-    let geometry = Geometry::new(0x0100, 1, 4).unwrap();
+    let geometry = Geometry::new(0x0100, 1).unwrap();
     let data_size = 0x0201_u64;
     let data = vec![0_u8; usize::try_from(data_size).unwrap()];
     let tree = DataTree::from_bytes(geometry, &data).unwrap();
@@ -412,7 +396,7 @@ fn size_witness_preimage_is_nineteen_big_endian_bytes() {
 }
 
 fn witness_of(data_size: u64, chunk_size: u64, segments_per_chunk: u32) -> SizeWitness {
-    let geometry = Geometry::new(chunk_size, segments_per_chunk, GRID_MAX_CHUNKS)
+    let geometry = Geometry::new(chunk_size, segments_per_chunk)
         .unwrap_or_else(|err| panic!("({data_size}, {chunk_size}, {segments_per_chunk}): {err}"));
     let data = vec![b'A'; usize::try_from(data_size).unwrap()];
     DataTree::from_bytes(geometry, &data)
