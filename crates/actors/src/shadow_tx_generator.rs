@@ -2867,6 +2867,9 @@ mod tests {
                 miner_address,
                 ledger_id: Some(irys_types::DataLedger::Submit.into()),
                 slot_index: Some(slot_index),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             epoch_snapshot
                 .partition_assignments

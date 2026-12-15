@@ -46,7 +46,8 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
                 partition_hash: H256::random(),
                 miner_address: config.node_config.miner_address(),
                 ledger_id: Some(DataLedger::Submit.into()),
-                slot_index: Some(0), // Submit Ledger Slot 0
+                slot_index: Some(0), // Submit Ledger Slot 0,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![
                 (partition_chunk_offset_ii!(0, 4), "hdd0".into()), // 0 to 4 inclusive
@@ -60,7 +61,8 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
                 partition_hash: H256::random(),
                 miner_address: config.node_config.miner_address(),
                 ledger_id: Some(DataLedger::Submit.into()),
-                slot_index: Some(1), // Submit Ledger Slot 1
+                slot_index: Some(1), // Submit Ledger Slot 1,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![
                 (partition_chunk_offset_ii!(0, 9), "hdd3".into()), // 0 to 9 inclusive
@@ -79,7 +81,8 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
                 partition_hash: H256::random(),
                 miner_address: config.node_config.miner_address(),
                 ledger_id: Some(DataLedger::Submit.into()),
-                slot_index: Some(2), // Submit Ledger Slot 2
+                slot_index: Some(2), // Submit Ledger Slot 2,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![
                 (

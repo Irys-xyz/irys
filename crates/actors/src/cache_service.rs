@@ -2920,6 +2920,9 @@ mod tests {
                 slot_index: Some(0),
                 miner_address: IrysAddress::random(),
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &sm_config.consensus,
+                ),
             }),
             submodules: vec![(
                 partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -3395,6 +3398,9 @@ mod tests {
                         slot_index: Some(slot),
                         miner_address: local_address,
                         partition_hash: H256::repeat_byte(u8::try_from(slot)? + 7),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(
                         partition_chunk_offset_ii!(0, 7),
@@ -5238,6 +5244,9 @@ mod tests {
                 slot_index: Some(slot_index),
                 miner_address: IrysAddress::random(),
                 partition_hash: H256::random(),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &sm_config.consensus,
+                ),
             }),
             submodules: vec![(
                 partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -5750,6 +5759,8 @@ mod tests {
                 recall_chunks: 1,
                 target_ingress_bytes_per_second: 1,
                 minimum_partition_ids: 0,
+                // `assigned_module_with_fission` builds its consensus with this count.
+                entropy_packing_iterations: 1,
                 activation_difficulty: None,
             }
         });
@@ -5866,6 +5877,8 @@ mod tests {
         }
         if let Some(params) = fission {
             // The drive keeps the first 4 chunks; the chain view is back to 10.
+            // Logical widths move first. Truncation refuses any other order.
+            sm.set_partition_chunks(params.partition_chunks)?;
             sm.finalize_partition_resize(&irys_types::partition_resize::PartitionResizeState {
                 params,
                 activation_height: sm.config.consensus.epoch.num_blocks_in_epoch,
@@ -7752,6 +7765,9 @@ mod tests {
                     miner_address: local_addr,
                     ledger_id: Some(DataLedger::Submit.into()),
                     slot_index: Some(usize::try_from(slot_range.slot_index)?),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &irys_types::ConsensusConfig::testing(),
+                    ),
                 };
                 snapshot
                     .partition_assignments

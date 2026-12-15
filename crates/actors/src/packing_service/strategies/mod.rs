@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use irys_domain::StorageModule;
+use irys_types::partition_packing::PartitionPacking;
 use irys_types::{IrysAddress, PartitionChunkRange, partition::PartitionHash};
 
 /// Trait for different packing strategies
@@ -22,5 +23,6 @@ pub(super) trait PackingStrategy: Send + Sync {
         partition_hash: PartitionHash,
         storage_module_id: usize,
         short_writes_before_sync: u32,
+        packing: PartitionPacking,
     ) -> Result<(), String>;
 }

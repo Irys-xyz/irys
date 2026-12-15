@@ -947,6 +947,9 @@ mod tests {
                         miner_address: config.node_config.miner_address(),
                         ledger_id: Some(DataLedger::Submit.into()),
                         slot_index: Some(slot_index),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(
                         partition_chunk_offset_ie!(0, 10),

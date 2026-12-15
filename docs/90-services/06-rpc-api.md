@@ -175,9 +175,9 @@ data_commitment = SHA-256(0x01 ‖ data_tree_root ‖ size_witness)
 `dataRoot`. `chunk_size` and `segments_per_chunk` come from `GET /v1/network/config` (the consensus
 config): `chunkSize` is a JSON string (a `u64`), `segmentsPerChunk` is a JSON number.
 
-A packed response includes `packingIterations`. Receivers do not check this
-value yet. Variable packing difficulty will add this check. Until then,
-receivers unpack with the local consensus value.
+A packed response includes `packingFormat` and `packingIterations`: the packing
+that produced `bytes`. A client unpacks with these values. A node first checks
+that they match the packing of the partition's assignment.
 
 ## Error and probe conventions
 

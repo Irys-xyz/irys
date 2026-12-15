@@ -2612,6 +2612,9 @@ mod tests {
                             miner_address: local_address,
                             ledger_id: Some(irys_types::DataLedger::Submit.into()),
                             slot_index: Some(slot_index),
+                            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                                &self.service.config.consensus,
+                            ),
                         }),
                         submodules: vec![(
                             partition_chunk_offset_ie!(0, u32::try_from(partition_chunks)?),
@@ -3523,6 +3526,9 @@ mod tests {
                     miner_address: local_address,
                     ledger_id: Some(irys_types::DataLedger::Submit.into()),
                     slot_index: Some(0),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &fixture.service.config.consensus,
+                    ),
                 },
             );
         let offsets = [0, 1, 3, 4, 5, 6, 7, 8, 9];

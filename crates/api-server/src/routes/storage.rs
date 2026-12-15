@@ -767,6 +767,7 @@ mod tests {
             miner_address: config.node_config.miner_address(),
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }
     }
 
@@ -1054,6 +1055,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: Some(DataLedger::Submit.into()),
                 slot_index: Some(0),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             },
         );
         module.pack_with_zeros();
@@ -1156,6 +1158,9 @@ mod tests {
                     miner_address: config.node_config.miner_address(),
                     ledger_id: Some(ledger.into()),
                     slot_index: Some(slot_index),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 },
             )
         };

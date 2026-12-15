@@ -86,7 +86,12 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
     let activation_timestamp = crate::block_production::partition_resize::activation_after_genesis(
         genesis_config.consensus.get_mut(),
     );
+    let entropy_packing_iterations = genesis_config
+        .consensus
+        .get_mut()
+        .entropy_packing_iterations;
     genesis_config.consensus.get_mut().hardforks.fission = Some(Fission {
+        entropy_packing_iterations,
         activation_timestamp,
         partition_chunks: 8,
         recall_chunks: 2,
@@ -276,7 +281,9 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
         .get_mut()
         .difficulty_adjustment
         .difficulty_adjustment_interval = 6;
+    let entropy_packing_iterations = config.consensus.get_mut().entropy_packing_iterations;
     config.consensus.get_mut().hardforks.fission = Some(Fission {
+        entropy_packing_iterations,
         activation_timestamp: UnixTimestamp::from_secs(0),
         partition_chunks: 8,
         recall_chunks: 2,

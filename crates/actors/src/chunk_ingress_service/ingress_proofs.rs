@@ -2098,6 +2098,9 @@ mod ingest_tests {
                     miner_address: signer.address(),
                     ledger_id: Some(DataLedger::Submit.into()),
                     slot_index: Some(0),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &irys_types::ConsensusConfig::testing(),
+                    ),
                 },
             );
         }
