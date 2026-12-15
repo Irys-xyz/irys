@@ -106,3 +106,19 @@ found = "2026-12-03"
 found_by = "review"
 fix = "#1887"
 note = "historical recall-range steps read from selected parent ancestry via RecallWindowCache rather than local VDF buffer"
+
+[[instance]]
+class = "any-success-masks-partial-replica-write"
+site = "crates/actors/src/chunk_ingress_service/chunks.rs::write_chunk_to_assigned_modules"
+found = "2026-12-07"
+found_by = "review"
+fix = "#1717"
+note = "a successful module write no longer hides a paused or in-flight local placement"
+
+[[instance]]
+class = "any-success-masks-partial-replica-write"
+site = "crates/actors/src/chunk_ingress_service/chunks.rs::enqueue_chunk_to_assigned_modules"
+found = "2026-12-07"
+found_by = "review"
+fix = "#1717"
+note = "a successful module enqueue no longer hides a skipped or in-flight local placement"

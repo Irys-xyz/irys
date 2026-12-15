@@ -85,6 +85,11 @@ pub struct ConsensusConfig {
     /// Size of each data chunk in bytes
     pub chunk_size: u64,
 
+    /// Segments per chunk in the data tree (spec §2). A power of two, 1 to 256, dividing `chunk_size`.
+    /// Defaults to 4 KiB segments at the standard chunk size (see `default_segments_per_chunk`).
+    #[serde(default = "default_segments_per_chunk")]
+    pub segments_per_chunk: u32,
+
     /// Defines how many blocks must pass before a block is marked as finalized
     pub block_migration_depth: u32,
 
@@ -199,6 +204,24 @@ fn default_max_future_timestamp_drift_millis() -> u128 {
 /// present in the provided TOML. This preserves current behavior.
 fn default_disable_full_ingress_proof_validation() -> bool {
     false
+}
+
+/// Segment size a config gets when it omits `segments_per_chunk`.
+pub const DEFAULT_SEGMENT_SIZE: u64 = 4 * 1024;
+
+/// `segments_per_chunk` for a config that omits it: 4 KiB segments at the standard
+/// 256 KiB chunk, so 64.
+///
+/// Intent: configs written before the data tree geometry existed (custom consensus
+/// blocks in deployed config files) keep loading, with the segment size the presets
+/// use. A serde default cannot read `chunk_size`, so the value is fixed for the
+/// standard chunk. A config with another chunk size that omits the field gets 64 and
+/// fails `Config::validate` if 64 does not divide its chunk, rather than loading with
+/// some other segment size. The default is a plain value, so omitting the field and
+/// writing 64 give the same consensus config hash.
+fn default_segments_per_chunk() -> u32 {
+    u32::try_from(ConsensusConfig::CHUNK_SIZE / DEFAULT_SEGMENT_SIZE)
+        .expect("256 KiB / 4 KiB fits in u32")
 }
 
 /// # Consensus Configuration Source
@@ -583,6 +606,14 @@ fn sort_json_keys(value: serde_json::Value) -> serde_json::Value {
 }
 
 impl ConsensusConfig {
+    /// The data tree geometry (spec §2) from `chunk_size` and `segments_per_chunk`.
+    pub fn data_tree_geometry(&self) -> Result<irys_data_tree::Geometry> {
+        Ok(irys_data_tree::Geometry::new(
+            self.chunk_size,
+            self.segments_per_chunk,
+        )?)
+    }
+
     /// Produce a deterministic Keccak256 hash of this consensus config.
     ///
     /// Uses canonical JSON serialization with alphabetically sorted keys.
@@ -775,6 +806,8 @@ impl ConsensusConfig {
             safe_minimum_number_of_years: 200,
             // Size of each data chunk in bytes
             chunk_size: 256 * 1024, // 256KiB
+            // 256 KiB chunk / 64 segments = 4 KiB segments (spec §2)
+            segments_per_chunk: 64,
             // Defines the number of confirmations before a block is migrated to the index
             block_migration_depth: 6,
             // Number of blocks to retain in the block tree from chain head
@@ -921,6 +954,9 @@ impl ConsensusConfig {
             hardforks: IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 10,
+                    max_ingress_proofs_per_tx: 80,
+                    max_ingress_proofs_per_block: 2_200,
+                    max_ingress_proofs_per_signer_per_tx: 8,
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 // Aurora hardfork - deprecates V1 commitment transactions
@@ -1007,6 +1043,8 @@ impl ConsensusConfig {
             expected_genesis_hash: None,
             token_price_safe_range: Amount::percentage(dec!(1)).expect("valid percentage"),
             chunk_size: CHUNK_SIZE,
+            // 32 B chunk / 4 segments = 8 B segments (spec §2)
+            segments_per_chunk: 4,
             num_chunks_in_partition: TEST_NUM_CHUNKS_IN_PARTITION,
             num_chunks_in_recall_range: TEST_NUM_CHUNKS_IN_RECALL_RANGE,
             num_partitions_per_slot: ReplicaCount::new(1),
@@ -1096,6 +1134,9 @@ impl ConsensusConfig {
             hardforks: IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 1,
+                    max_ingress_proofs_per_tx: 80,
+                    max_ingress_proofs_per_block: 2_200,
+                    max_ingress_proofs_per_signer_per_tx: 8,
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1150,6 +1191,8 @@ impl ConsensusConfig {
             )),
             token_price_safe_range: Amount::percentage(dec!(1)).expect("valid percentage"),
             chunk_size: Self::CHUNK_SIZE,
+            // 256 KiB chunk / 64 segments = 4 KiB segments (spec §2)
+            segments_per_chunk: 64,
             num_chunks_in_partition: Self::CHUNKS_PER_PARTITION_20TB,
             num_chunks_in_recall_range: 400,
             num_partitions_per_slot: ReplicaCount::new(10),
@@ -1231,6 +1274,9 @@ impl ConsensusConfig {
             hardforks: IrysHardforkConfig {
                 frontier: FrontierParams {
                     number_of_ingress_proofs_total: 3,
+                    max_ingress_proofs_per_tx: 80,
+                    max_ingress_proofs_per_block: 2_200,
+                    max_ingress_proofs_per_signer_per_tx: 8,
                     number_of_ingress_proofs_from_assignees: 0,
                 },
                 aurora: Some(Aurora {
@@ -1407,7 +1453,7 @@ mod tests {
         // update this snapshot.
         assert_eq!(
             config.keccak256_hash(),
-            H256::from_base58("3G4DwmFKANqDgSsXpq2C3pA7cyBoModWhnDYViroRmQV"), // spellchecker:disable-line
+            H256::from_base58("3gn5MNqTmcrikafaa6t2ZcVNVZPiEvJRVjDVMumxgvHX"), // spellchecker:disable-line
             "mainnet consensus-config hash snapshot changed"
         );
     }
@@ -1425,7 +1471,7 @@ mod tests {
         );
         assert_eq!(
             config.keccak256_hash(),
-            H256::from_base58("2oHKywD7jtEuD1KYRqRoupXzJzYFMLdFd247srF5Pvv9"), // spellchecker:disable-line
+            H256::from_base58("HXtKFztaTUv9vKrGBMeaBTipp8gZhAde9sGFiaWP1BoX"), // spellchecker:disable-line
             "testnet consensus-config hash snapshot changed"
         );
     }
@@ -1772,7 +1818,7 @@ mod tests {
     #[test]
     fn test_consensus_hash_regression() {
         let config = ConsensusConfig::testing();
-        let expected_hash = H256::from_base58("AzeWwT58RP3GKpcS9eXbZCUFsj87gcaBMDZD6V1exboG");
+        let expected_hash = H256::from_base58("26aUkSi9wZXzwSQwp21jG9ufKnZkzSLZij3cg2yiS6AW");
         assert_eq!(
             config.keccak256_hash(),
             expected_hash,

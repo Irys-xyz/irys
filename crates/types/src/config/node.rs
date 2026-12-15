@@ -1680,6 +1680,18 @@ pub struct MempoolNodeConfig {
     /// Limits the resources that can be consumed by a single address
     pub max_commitments_per_address: usize,
 
+    /// Maximum parked ingress proofs in this node's pool.
+    /// This is node-local and has no consensus effect.
+    pub max_pending_ingress_proofs: usize,
+
+    /// Maximum parked ingress proofs per staked signer.
+    /// This is node-local and has no consensus effect.
+    pub max_pending_ingress_proofs_per_signer: usize,
+
+    /// Maximum parked ingress proofs per Submit-assigned signer.
+    /// This is node-local and has no consensus effect.
+    pub max_pending_ingress_proofs_per_submit_assigned_signer: usize,
+
     /// Maximum number of concurrent handlers for the mempool messages
     pub max_concurrent_mempool_tasks: usize,
 
@@ -1727,6 +1739,9 @@ impl Default for MempoolNodeConfig {
             max_valid_submit_txs: 3_000,
             max_valid_commitment_addresses: 1_000,
             max_commitments_per_address: 5,
+            max_pending_ingress_proofs: 4096,
+            max_pending_ingress_proofs_per_signer: 8,
+            max_pending_ingress_proofs_per_submit_assigned_signer: 64,
             max_concurrent_mempool_tasks: 30,
             max_concurrent_chunk_ingress_tasks: 30,
             // Backward-compat fallback for missing `max_control_plane_concurrent_tasks`
@@ -1794,7 +1809,10 @@ impl NodeConfig {
         IrysSigner {
             signer: self.mining_key.clone(),
             chain_id: self.consensus_config().chain_id,
-            chunk_size: self.consensus_config().chunk_size,
+            data_tree_geometry: self
+                .consensus_config()
+                .data_tree_geometry()
+                .expect("data tree geometry is validated at load"),
         }
     }
 
@@ -1948,6 +1966,9 @@ impl NodeConfig {
                 max_valid_submit_txs: 3000,
                 max_valid_commitment_addresses: 300,
                 max_commitments_per_address: 20,
+                max_pending_ingress_proofs: 4096,
+                max_pending_ingress_proofs_per_signer: 8,
+                max_pending_ingress_proofs_per_submit_assigned_signer: 64,
                 max_concurrent_mempool_tasks: 30,
                 max_concurrent_chunk_ingress_tasks: 30,
                 max_control_plane_concurrent_tasks: 4,
@@ -2026,7 +2047,7 @@ impl NodeConfig {
         let signer = IrysSigner {
             signer: mining_key,
             chain_id: 0,
-            chunk_size: 0,
+            data_tree_geometry: crate::data_tree::Geometry::TESTING,
         };
 
         Self::testing_with_signer(&signer)
@@ -2043,7 +2064,9 @@ impl NodeConfig {
         let signer = IrysSigner {
             signer: mining_key,
             chain_id: consensus.chain_id,
-            chunk_size: consensus.chunk_size,
+            data_tree_geometry: consensus
+                .data_tree_geometry()
+                .expect("the testnet data tree geometry is valid"),
         };
 
         let mining_key = signer.signer.clone();
@@ -2165,6 +2188,9 @@ impl NodeConfig {
                 max_valid_submit_txs: 3000,
                 max_valid_commitment_addresses: 300,
                 max_commitments_per_address: 20,
+                max_pending_ingress_proofs: 4096,
+                max_pending_ingress_proofs_per_signer: 8,
+                max_pending_ingress_proofs_per_submit_assigned_signer: 64,
                 max_concurrent_mempool_tasks: 30,
                 max_concurrent_chunk_ingress_tasks: 30,
                 max_control_plane_concurrent_tasks: 4,

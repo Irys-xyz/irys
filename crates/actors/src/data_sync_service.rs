@@ -7,8 +7,8 @@ pub mod peer_stats;
 use crate::{
     chunk_fetcher::ChunkFetcherFactory,
     chunk_ingress_service::{
-        AdvisoryChunkIngressError, ChunkIngressError, CriticalChunkIngressError,
-        facade::ChunkIngressFacadeImpl,
+        AdvisoryChunkIngressError, ChunkIngressError, ChunkIngressSource,
+        CriticalChunkIngressError, facade::ChunkIngressFacadeImpl,
     },
     metrics,
     services::ServiceSenders,
@@ -18,15 +18,16 @@ use chunk_orchestrator::{ChunkBlockReason, ChunkOrchestrator, ChunkRequestState}
 use futures::FutureExt as _;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
-use irys_database::ingress_proofs_by_data_root;
+use irys_database::ingress_proofs_by_tx;
 use irys_domain::{
     BatchEnqueueItem, BlockTreeReadGuard, ChainSyncState, ChunkType, PeerList, StorageModule,
     check_peer_chunk_packing,
 };
 use irys_packing::unpack;
+use irys_types::DataTreeRoot;
 use irys_types::{
-    ChunkFormat, Config, DataLedger, DataRoot, IrysAddress, PartitionChunkOffset, SendTraced as _,
-    TokioServiceHandle, Traced, TxChunkOffset, UnpackedChunk,
+    ChunkFormat, Config, DataCommitment, DataLedger, IrysAddress, PartitionChunkOffset,
+    SendTraced as _, TokioServiceHandle, Traced, TxChunkOffset, UnpackedChunk, data_tree::Geometry,
 };
 use peer_bandwidth_manager::PeerBandwidthManager;
 use reth::tasks::shutdown::Shutdown;
@@ -86,7 +87,9 @@ async fn attempt_data_sync_write(
                     DataSyncWriteOutcome::AwaitingDurability
                 }
             } else if matches!(
-                sm.collect_data_root_infos(unpacked.data_root),
+                sm.collect_data_root_infos(
+                    unpacked.data_commitment(&sm.config.data_tree_geometry())
+                ),
                 Ok(infos) if infos.0.is_empty()
             ) {
                 // Defensive: empty infos should have been DataRootNotFound Err.
@@ -98,12 +101,11 @@ async fn attempt_data_sync_write(
     }
 }
 
-fn ingress_error_is_invalid_peer_data(error: &ChunkIngressError) -> bool {
+pub(crate) fn ingress_error_is_invalid_peer_data(error: &ChunkIngressError) -> bool {
     matches!(
         error,
         ChunkIngressError::Critical(
             CriticalChunkIngressError::InvalidProof
-                | CriticalChunkIngressError::InvalidDataHash
                 | CriticalChunkIngressError::InvalidChunkSize
                 | CriticalChunkIngressError::InvalidDataSize
                 | CriticalChunkIngressError::InvalidOffset(_)
@@ -152,7 +154,7 @@ pub enum DeliveryError {
     /// only if that placement is still current; a rollback in between means
     /// the peer may have served the new chunk correctly.
     PlacementMismatch {
-        expected: (DataRoot, TxChunkOffset, u64),
+        expected: (DataTreeRoot, TxChunkOffset, u64),
         detail: String,
     },
 }
@@ -187,16 +189,25 @@ impl std::fmt::Display for DeliveryError {
 /// How a delivered body reaches the storage-module write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeliveryRoute {
-    /// Through chunk ingress, which commits the body and its compact leaf
-    /// before the storage module may make the offset durable. Submit data
-    /// needs that leaf: this node may sign an ingress proof to promote it.
-    Ingress,
+    /// Through chunk ingress. When the commitment has a cache row, ingress
+    /// commits the body and its compact leaf before the storage module may
+    /// make the offset durable. Submit data needs that leaf: this node may
+    /// sign an ingress proof to promote it. With no cache row (it was pruned)
+    /// but a storage placement, ingress checks the body against the placement
+    /// and writes it to the modules only. It caches no body and writes no
+    /// leaf: those belong to the cache row.
+    Ingress {
+        /// The placement captured before delivery, when the local index had
+        /// one. Checking it before ingress prevents a valid chunk for another
+        /// placement from being stored and credited for this offset.
+        expected_placement: Option<(DataTreeRoot, TxChunkOffset, u64)>,
+    },
     /// Straight to the storage-module write, skipping the ingress lane, the
     /// chunk cache, gossip, and the ingress-proof attempt. No ingress proof
     /// can be needed: term-ledger data never takes one, and Publish data is
     /// already promoted. The body must match this offset's local placement.
     Direct {
-        data_root: DataRoot,
+        data_root: DataTreeRoot,
         tx_offset: TxChunkOffset,
         data_size: u64,
     },
@@ -208,12 +219,12 @@ enum DeliveryRoute {
 /// root, tx offset, and data size.
 fn check_against_placement(
     unpacked: UnpackedChunk,
-    data_root: DataRoot,
+    data_root: DataTreeRoot,
     tx_offset: TxChunkOffset,
     data_size: u64,
-    chunk_size: u64,
+    geometry: &Geometry,
 ) -> Result<UnpackedChunk, DeliveryError> {
-    if unpacked.data_root != data_root
+    if unpacked.data_tree_root != data_root
         || unpacked.tx_offset != tx_offset
         || unpacked.data_size != data_size
     {
@@ -221,11 +232,11 @@ fn check_against_placement(
             expected: (data_root, tx_offset, data_size),
             detail: format!(
                 "fetched data_root {} tx_offset {} data_size {} does not match the local data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
-                unpacked.data_root, unpacked.tx_offset, unpacked.data_size,
+                unpacked.data_tree_root, unpacked.tx_offset, unpacked.data_size,
             ),
         });
     }
-    irys_types::validate_unpacked_chunk(&unpacked, chunk_size)
+    irys_types::validate_unpacked_chunk(&unpacked, geometry)
         .map_err(|error| DeliveryError::InvalidBody(error.to_string()))?;
     Ok(unpacked)
 }
@@ -240,7 +251,7 @@ struct DeliveryPipeline {
     ingress_permits: Arc<tokio::sync::Semaphore>,
     /// Delivered bodies whose task has not finished.
     held_bodies: Arc<AtomicUsize>,
-    chunk_size: u64,
+    data_tree_geometry: Geometry,
     chain_id: u64,
     /// Read per packed chunk. The canonical snapshot is the chain's assignment,
     /// so a peer cannot choose the unpack cost.
@@ -275,7 +286,7 @@ async fn unpack_off_loop(
     chunk: ChunkFormat,
     pipeline: &DeliveryPipeline,
 ) -> Result<UnpackedChunk, DeliveryError> {
-    let chunk_size = usize::try_from(pipeline.chunk_size)
+    let chunk_size = usize::try_from(pipeline.data_tree_geometry.chunk_size())
         .map_err(|_| DeliveryError::Local("chunk size exceeds usize".to_string()))?;
     // Entropy is `chunk_size` bytes. A longer body is the peer's data, rejected
     // before the XOR indexes that buffer.
@@ -324,9 +335,12 @@ async fn unpack_off_loop(
 /// On the ingress route it is checked against its own data path, then
 /// handed to ingress. Ingress can accept a body it did not hash, so the path
 /// check runs first and an invalid body never reaches the ingress cache.
-/// The ingress acknowledgement is the durable compact-leaf fence: the
-/// storage module may not make this fetch permanently complete until
-/// ingress has committed the cached body and signer-specific ingress hash.
+/// The ingress acknowledgement means ingress stored the body. With a cache
+/// row it is the durable compact-leaf fence: ingress committed the cached
+/// body and the signer-specific ingress hash before the storage module may
+/// make this fetch permanently complete. With no cache row, ingress
+/// acknowledges after the storage-module write from the placement, and
+/// nothing is cached and no leaf is written.
 /// `Overloaded` means the shared lane is full, not that the body is bad, so
 /// the same body is sent again after a short wait.
 async fn process_delivered_body(
@@ -335,22 +349,37 @@ async fn process_delivered_body(
     pipeline: &DeliveryPipeline,
 ) -> Result<UnpackedChunk, DeliveryError> {
     let unpacked = unpack_off_loop(chunk, pipeline).await?;
-    if let DeliveryRoute::Direct {
-        data_root,
-        tx_offset,
-        data_size,
-    } = route
-    {
-        return check_against_placement(
+    let unpacked = match route {
+        DeliveryRoute::Direct {
+            data_root,
+            tx_offset,
+            data_size,
+        } => {
+            return check_against_placement(
+                unpacked,
+                data_root,
+                tx_offset,
+                data_size,
+                &pipeline.data_tree_geometry,
+            );
+        }
+        DeliveryRoute::Ingress {
+            expected_placement: Some((data_root, tx_offset, data_size)),
+        } => check_against_placement(
             unpacked,
             data_root,
             tx_offset,
             data_size,
-            pipeline.chunk_size,
-        );
-    }
-    irys_types::validate_unpacked_chunk(&unpacked, pipeline.chunk_size)
-        .map_err(|error| DeliveryError::InvalidBody(error.to_string()))?;
+            &pipeline.data_tree_geometry,
+        )?,
+        DeliveryRoute::Ingress {
+            expected_placement: None,
+        } => {
+            irys_types::validate_unpacked_chunk(&unpacked, &pipeline.data_tree_geometry)
+                .map_err(|error| DeliveryError::InvalidBody(error.to_string()))?;
+            unpacked
+        }
+    };
     let _permit = Arc::clone(&pipeline.ingress_permits)
         .acquire_owned()
         .await
@@ -403,8 +432,10 @@ async fn forward_chunk_to_ingress(
     service_senders: &ServiceSenders,
     unpacked: UnpackedChunk,
 ) -> Result<(), ChunkIngressError> {
+    // Data sync fetched this chunk for an existing local placement.
+    // Do not park it as a new upload.
     ChunkIngressFacadeImpl::from(service_senders)
-        .handle_chunk_ingress(unpacked)
+        .handle_chunk_ingress(unpacked, ChunkIngressSource::Fetched)
         .await
 }
 
@@ -601,7 +632,7 @@ pub(crate) fn classify_synced_chunk(
     }
     if irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
         matches!(
-            sm.collect_data_root_infos(unpacked.data_root),
+            sm.collect_data_root_infos(unpacked.data_commitment(&sm.config.data_tree_geometry())),
             Ok(infos) if infos.0.is_empty()
         )
     }) {
@@ -804,7 +835,7 @@ impl DataSyncServiceInner {
             )),
             ingress_permits: Arc::new(tokio::sync::Semaphore::new(DATA_SYNC_INGRESS_PERMITS)),
             held_bodies: Arc::new(AtomicUsize::new(0)),
-            chunk_size: config.consensus.chunk_size,
+            data_tree_geometry: config.data_tree_geometry(),
             chain_id: config.consensus.chain_id,
             block_tree: block_tree.clone(),
             chain_sync_state,
@@ -1259,10 +1290,12 @@ impl DataSyncServiceInner {
         let route = if let Some((_, expected_placement)) = tracked_request {
             self.delivery_route(storage_module_id, expected_placement)
         } else {
-            DeliveryRoute::Ingress
+            DeliveryRoute::Ingress {
+                expected_placement: None,
+            }
         };
         metrics::record_data_sync_delivery_route(match route {
-            DeliveryRoute::Ingress => "ingress",
+            DeliveryRoute::Ingress { .. } => "ingress",
             DeliveryRoute::Direct { .. } => "direct",
         });
         let pipeline = self.delivery.clone();
@@ -1305,14 +1338,16 @@ impl DataSyncServiceInner {
     fn delivery_route(
         &self,
         storage_module_id: usize,
-        expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
+        expected_placement: Option<(DataTreeRoot, TxChunkOffset, u64)>,
     ) -> DeliveryRoute {
         let Some(orchestrator) = self.chunk_orchestrators.get(&storage_module_id) else {
-            return DeliveryRoute::Ingress;
+            return DeliveryRoute::Ingress { expected_placement };
         };
         match DataLedger::try_from(orchestrator.ledger_id()) {
             Ok(DataLedger::Publish | DataLedger::OneYear | DataLedger::ThirtyDay) => {}
-            Ok(DataLedger::Submit) | Err(_) => return DeliveryRoute::Ingress,
+            Ok(DataLedger::Submit) | Err(_) => {
+                return DeliveryRoute::Ingress { expected_placement };
+            }
         }
         match expected_placement {
             Some((data_root, tx_offset, data_size)) => DeliveryRoute::Direct {
@@ -1320,7 +1355,9 @@ impl DataSyncServiceInner {
                 tx_offset,
                 data_size,
             },
-            None => DeliveryRoute::Ingress,
+            None => DeliveryRoute::Ingress {
+                expected_placement: None,
+            },
         }
     }
 
@@ -1330,12 +1367,14 @@ impl DataSyncServiceInner {
         &self,
         storage_module_id: usize,
         chunk_offset: PartitionChunkOffset,
-    ) -> Option<(DataRoot, TxChunkOffset, u64)> {
+    ) -> Option<(DataTreeRoot, TxChunkOffset, u64)> {
         let sm = storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id)?;
         let placement = irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
             sm.data_root_and_tx_offset_span(chunk_offset, chunk_offset)
         });
-        placement.ok()?.into_iter().next().flatten()
+        let (_data_commitment, data_root, tx_offset, data_size) =
+            placement.ok()?.into_iter().next().flatten()?;
+        Some((data_root, tx_offset, data_size))
     }
 
     /// Penalize the peer for a body it delivered and retry the offset from
@@ -1444,15 +1483,15 @@ impl DataSyncServiceInner {
             }
         };
 
-        if let Some((data_root, tx_offset, data_size)) = expected_placement
-            && (unpacked_chunk.data_root != data_root
+        if let Some((data_tree_root, tx_offset, data_size)) = expected_placement
+            && (unpacked_chunk.data_tree_root != data_tree_root
                 || unpacked_chunk.tx_offset != tx_offset
                 || unpacked_chunk.data_size != data_size)
         {
             self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
             return Err(eyre::eyre!(
-                "data sync rejected peer chunk at offset {chunk_offset}: fetched data_root {} tx_offset {} data_size {} does not match the requested data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
-                unpacked_chunk.data_root,
+                "data sync rejected peer chunk at offset {chunk_offset}: fetched data_tree_root {} tx_offset {} data_size {} does not match the requested data_tree_root {data_tree_root} tx_offset {tx_offset} data_size {data_size}",
+                unpacked_chunk.data_tree_root,
                 unpacked_chunk.tx_offset,
                 unpacked_chunk.data_size,
             ));
@@ -1460,30 +1499,39 @@ impl DataSyncServiceInner {
 
         // The body matches its own data path. It still has to be the chunk
         // indexed at the offset we asked for. A self-consistent chunk for
-        // another data_root would otherwise be written at that root's
+        // another data commitment (another root, or the same root under
+        // another data_size) would otherwise be written at that commitment's
         // placement, and the requested offset would be blocked or re-queued
         // with the peer still eligible. A missing local index is not a
         // mismatch: the enqueue path still classifies that write.
         let mismatched_placement = if expected_placement.is_some() {
             None
         } else {
-            match storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id) {
-                Some(sm) => irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
-                    sm.data_root_and_tx_offset_at(chunk_offset)
-                })
-                .ok()
-                .flatten()
-                .filter(|(root, tx_offset)| {
-                    *root != unpacked_chunk.data_root || *tx_offset != unpacked_chunk.tx_offset
-                }),
-                None => None,
-            }
+            storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id).and_then(
+                |sm| {
+                    let delivered_commitment =
+                        unpacked_chunk.data_commitment(&sm.config.data_tree_geometry());
+                    irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
+                        sm.data_root_and_tx_offset_at(chunk_offset)
+                    })
+                    .ok()
+                    .flatten()
+                    .filter(|(placed_commitment, _, tx_offset)| {
+                        *placed_commitment != delivered_commitment
+                            || *tx_offset != unpacked_chunk.tx_offset
+                    })
+                    .map(|(placed_commitment, _, tx_offset)| {
+                        (delivered_commitment, placed_commitment, tx_offset)
+                    })
+                },
+            )
         };
-        if let Some((local_root, local_tx_offset)) = mismatched_placement {
+        if let Some((delivered_commitment, placed_commitment, local_tx_offset)) =
+            mismatched_placement
+        {
             self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
             return Err(eyre::eyre!(
-                "data sync rejected peer chunk at offset {chunk_offset}: fetched data_root {} tx_offset {} does not match the local data_root {local_root} tx_offset {local_tx_offset}",
-                unpacked_chunk.data_root,
+                "data sync rejected peer chunk at offset {chunk_offset}: fetched data commitment {delivered_commitment} tx_offset {} does not match the local data commitment {placed_commitment} tx_offset {local_tx_offset}",
                 unpacked_chunk.tx_offset,
             ));
         }
@@ -1589,7 +1637,7 @@ impl DataSyncServiceInner {
                 debug!(
                     storage_module.id = storage_module_id,
                     chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_root,
+                    chunk.data_root = %unpacked_chunk.data_tree_root,
                     ?ledger_id,
                     ?slot_index,
                     ?partition_hash,
@@ -1604,7 +1652,7 @@ impl DataSyncServiceInner {
                 debug!(
                     storage_module.id = storage_module_id,
                     chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_root,
+                    chunk.data_root = %unpacked_chunk.data_tree_root,
                     ?ledger_id,
                     ?slot_index,
                     ?partition_hash,
@@ -1619,7 +1667,7 @@ impl DataSyncServiceInner {
                 warn!(
                     storage_module.id = storage_module_id,
                     chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_root,
+                    chunk.data_root = %unpacked_chunk.data_tree_root,
                     chunk.tx_offset = %unpacked_chunk.tx_offset,
                     ?ledger_id,
                     ?slot_index,
@@ -1639,7 +1687,7 @@ impl DataSyncServiceInner {
                 warn!(
                     storage_module.id = storage_module_id,
                     chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_root,
+                    chunk.data_root = %unpacked_chunk.data_tree_root,
                     chunk.tx_offset = %unpacked_chunk.tx_offset,
                     ?ledger_id,
                     ?slot_index,
@@ -1655,7 +1703,7 @@ impl DataSyncServiceInner {
                 warn!(
                     storage_module.id = storage_module_id,
                     chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_root,
+                    chunk.data_root = %unpacked_chunk.data_tree_root,
                     chunk.tx_offset = %unpacked_chunk.tx_offset,
                     ?ledger_id,
                     ?slot_index,
@@ -1875,14 +1923,16 @@ impl DataSyncServiceInner {
     }
 
     /// Sample residual Entropy offsets that already have tx migration
-    /// (`data_root_and_tx_offset_at` succeeds) and collect unique data_roots.
-    fn residual_data_roots_for_proof_lookup(storage_module: &StorageModule) -> Vec<DataRoot> {
+    /// (`data_root_and_tx_offset_at` succeeds) and collect unique root/offset pairs.
+    fn residual_data_roots_for_proof_lookup(
+        storage_module: &StorageModule,
+    ) -> Vec<(DataCommitment, u32)> {
         irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
             Self::residual_data_roots_in_caller(storage_module)
         })
     }
 
-    fn residual_data_roots_in_caller(storage_module: &StorageModule) -> Vec<DataRoot> {
+    fn residual_data_roots_in_caller(storage_module: &StorageModule) -> Vec<(DataCommitment, u32)> {
         // Sample a bounded prefix of each entropy span. Walking a packing tail
         // offset by offset is one iteration per chunk in the partition.
         let (low, high) = sample_residual_entropy_offsets(storage_module);
@@ -1902,10 +1952,10 @@ impl DataSyncServiceInner {
         roots
     }
 
-    /// Online peers that signed accepted local ingress proofs for residual data_roots.
+    /// Online peers whose accepted ingress proofs cover sampled residual chunks.
     ///
     /// Ingress-proof gossip is **not** chunk replication — these addresses are
-    /// hints for data_sync dual-fetch (data_root path). Cap at
+    /// hints for data_sync dual-fetch (data-commitment path). Cap at
     /// [`MAX_INGRESS_PROOF_SIGNER_PEERS`].
     fn collect_ingress_proof_signer_peers(
         &mut self,
@@ -1920,11 +1970,21 @@ impl DataSyncServiceInner {
         let mut signers = Vec::new();
         let mut seen = HashSet::new();
 
-        for data_root in data_roots {
-            let proofs = match self
-                .db
-                .view_cache_eyre(|tx| ingress_proofs_by_data_root(tx, data_root))
-            {
+        for (data_root, tx_offset) in data_roots {
+            let proofs = match self.db.view_cache_eyre(|tx| {
+                let Some(cdr) = irys_database::cached_data_root_by_commitment(tx, data_root)?
+                else {
+                    return Ok(Vec::new());
+                };
+                let mut tx_ids = cdr.txid_set;
+                tx_ids.sort_unstable();
+                tx_ids.dedup();
+                let mut proofs = Vec::new();
+                for tx_id in tx_ids {
+                    proofs.extend(ingress_proofs_by_tx(tx, tx_id)?);
+                }
+                Ok(proofs)
+            }) {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(
@@ -1937,6 +1997,9 @@ impl DataSyncServiceInner {
             };
 
             for (_root, compact) in proofs {
+                if tx_offset < compact.proof.chunk_start || tx_offset >= compact.proof.chunk_end {
+                    continue;
+                }
                 let address = compact.0.address;
                 if address == local_miner || !seen.insert(address) {
                     continue;
@@ -2190,14 +2253,15 @@ fn storage_module_has_entropy_at_or_below(
 fn push_residual_root(
     storage_module: &StorageModule,
     offset: u32,
-    roots: &mut Vec<DataRoot>,
-    seen: &mut HashSet<DataRoot>,
+    roots: &mut Vec<(DataCommitment, u32)>,
+    seen: &mut HashSet<(DataCommitment, u32)>,
 ) {
     let part_off = PartitionChunkOffset::from(offset);
-    if let Ok(Some((data_root, _))) = storage_module.data_root_and_tx_offset_at(part_off)
-        && seen.insert(data_root)
+    if let Ok(Some((data_commitment, _, tx_offset))) =
+        storage_module.data_root_and_tx_offset_at(part_off)
+        && seen.insert((data_commitment, tx_offset.0))
     {
-        roots.push(data_root);
+        roots.push((data_commitment, tx_offset.0));
     }
 }
 
@@ -2527,10 +2591,13 @@ mod ingress_handoff_tests {
         DeliveryError, DeliveryPipeline, forward_chunk_to_ingress,
         ingress_error_is_invalid_peer_data, settle_delivery, unpack_off_loop,
     };
-    use crate::chunk_ingress_service::{ChunkIngressError, CriticalChunkIngressError};
+    use crate::chunk_ingress_service::{
+        AdvisoryChunkIngressError, ChunkIngressError, CriticalChunkIngressError,
+    };
     use crate::services::ServiceSenders;
     use irys_domain::{BlockTree, BlockTreeReadGuard};
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
+    use irys_types::DataTreeRoot;
     use irys_types::{
         Base64, ChunkFormat, ConsensusConfig, H256, IrysAddress, IrysBlockHeader, PackedChunk,
         PartitionChunkOffset, TxChunkOffset, UnpackedChunk, partition::PartitionAssignment,
@@ -2581,7 +2648,9 @@ mod ingress_handoff_tests {
             unpack_permits: Arc::new(tokio::sync::Semaphore::new(unpack_permits)),
             ingress_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             held_bodies: Arc::default(),
-            chunk_size,
+            // One segment per chunk: any chunk size is a valid geometry.
+            data_tree_geometry: irys_types::data_tree::Geometry::new(chunk_size, 1)
+                .expect("valid test geometry"),
             chain_id: 7,
             block_tree,
             chain_sync_state: irys_domain::ChainSyncState::new(false, false),
@@ -2617,7 +2686,7 @@ mod ingress_handoff_tests {
             7,
         );
         PackedChunk {
-            data_root: H256::repeat_byte(0x31),
+            data_tree_root: DataTreeRoot(H256::repeat_byte(0x31)),
             data_size: chunk_size as u64,
             data_path: Base64(vec![1, 2, 3]),
             bytes: Base64(
@@ -2692,7 +2761,7 @@ mod ingress_handoff_tests {
             .expect("task")
             .expect("unpack");
         assert_eq!(unpacked.bytes.0, data);
-        assert_eq!(unpacked.data_root, packed.data_root);
+        assert_eq!(unpacked.data_tree_root, packed.data_tree_root);
         assert_eq!(unpacked.data_path, packed.data_path);
         assert_eq!(
             permits.available_permits(),
@@ -2806,6 +2875,9 @@ mod ingress_handoff_tests {
         assert!(!ingress_error_is_invalid_peer_data(
             &ChunkIngressError::Critical(CriticalChunkIngressError::DatabaseError,)
         ));
+        assert!(!ingress_error_is_invalid_peer_data(
+            &ChunkIngressError::Advisory(AdvisoryChunkIngressError::PartialWrite,)
+        ));
     }
 }
 
@@ -2899,7 +2971,7 @@ mod ingress_proof_peer_tests {
     /// `get_best_available_peers` beyond assignees-only — otherwise empty×empty
     /// assignee loops never try the proof generator that holds the body in cache.
     #[tokio::test]
-    async fn get_best_available_peers_includes_online_proof_signer() {
+    async fn data_sync_uses_a_signer_only_for_chunks_in_its_range() {
         let tmp = TempDirBuilder::new().with_tracing().build();
         let chunk_size = 32_u64;
         let node_config = super::sync_test_node_config(tmp.path(), 20);
@@ -2928,21 +3000,26 @@ mod ingress_proof_peer_tests {
         );
         sm.pack_with_zeros();
 
-        let data_size = chunk_size as usize; // 1 chunk
+        let data_size = (chunk_size * 2) as usize;
         let data_bytes = vec![7_u8; data_size];
         let irys = IrysSigner::random_signer(&config.consensus);
         let tx = irys.create_transaction(data_bytes, H256::zero()).unwrap();
         let tx = irys.sign_transaction(tx).unwrap();
-        let data_root = tx.header.data_root;
         let (_tx_root, proofs) =
             DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
-            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             0,
         )
         .expect("index");
+        assert!(sm.write_chunk(
+            PartitionChunkOffset::from(1),
+            vec![9_u8; chunk_size as usize],
+            irys_domain::ChunkType::Data,
+        ));
+        sm.force_sync_pending_chunks().expect("persist chunk 1");
 
         // Main DB: CDR + ingress proof from prover (non-assignee).
         let db = DatabaseProvider::for_testing(
@@ -2951,15 +3028,28 @@ mod ingress_proof_peer_tests {
         )
         .unwrap();
         db.update_cache_eyre(|wtx| {
-            cache_data_root(wtx, &tx.header, None)?;
-            let proof = IngressProof::V1(irys_types::ingress::IngressProofV1 {
+            cache_data_root(wtx, &tx.header, None, &config.data_tree_geometry())?;
+            let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
                 signature: Default::default(),
-                data_root,
-                proof: H256::random(),
+                tx_id: tx.header.id,
+                data_tree_root: tx.header.data_tree_root,
+                data_size: tx.header.data_size,
+                chunk_start: 1,
+                chunk_end: 2,
+                ingress_root: irys_types::IngressRoot(H256::random()),
                 chain_id: config.consensus.chain_id,
                 anchor: H256::zero(),
             });
-            store_external_ingress_proof_checked(wtx, &proof, prover)?;
+            store_external_ingress_proof_checked(
+                wtx,
+                &proof,
+                prover,
+                &config.data_tree_geometry(),
+                Some(u64::MAX),
+                0,
+                0,
+                |_| Ok(Some(0)),
+            )?;
             Ok(())
         })
         .unwrap();
@@ -3062,6 +3152,40 @@ mod ingress_proof_peer_tests {
 
         let peers = inner.get_best_available_peers(&sm, 4);
         assert!(
+            !peers.contains(&prover),
+            "the signer proves chunk 1, but the residual hole is chunk 0"
+        );
+
+        inner
+            .db
+            .update_cache_eyre(|wtx| {
+                let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
+                    signature: Default::default(),
+                    tx_id: tx.header.id,
+                    data_tree_root: tx.header.data_tree_root,
+                    data_size: tx.header.data_size,
+                    chunk_start: 0,
+                    chunk_end: 1,
+                    ingress_root: irys_types::IngressRoot(H256::random()),
+                    chain_id: inner.config.consensus.chain_id,
+                    anchor: H256::zero(),
+                });
+                store_external_ingress_proof_checked(
+                    wtx,
+                    &proof,
+                    prover,
+                    &inner.config.data_tree_geometry(),
+                    Some(u64::MAX),
+                    0,
+                    0,
+                    |_| Ok(Some(0)),
+                )?;
+                Ok(())
+            })
+            .expect("store matching range proof");
+
+        let peers = inner.get_best_available_peers(&sm, 4);
+        assert!(
             peers.contains(&prover),
             "online ingress-proof signer must be in peer set for residual hole; got {peers:?}"
         );
@@ -3080,6 +3204,7 @@ mod write_outcome_tests {
     use super::{DataSyncWriteOutcome, attempt_data_sync_write};
     use irys_domain::{StorageModule, StorageModuleInfo, WriteDataChunkError};
     use irys_testing_utils::TempDirBuilder;
+    use irys_types::DataTreeRoot;
     use irys_types::{
         Config, DataLedger, DataTransactionLedger, H256, IrysAddress, LedgerChunkOffset,
         LedgerChunkRange, PartitionChunkOffset, StorageSyncConfig, TxChunkOffset, UnpackedChunk,
@@ -3118,7 +3243,7 @@ mod write_outcome_tests {
         sm.pack_with_zeros();
 
         let chunk = UnpackedChunk {
-            data_root: H256::random(),
+            data_tree_root: DataTreeRoot(H256::random()),
             data_size: chunk_size,
             data_path: vec![1, 2, 3, 4].into(),
             bytes: vec![0xcd; chunk_size as usize].into(),
@@ -3317,17 +3442,21 @@ mod peer_chunk_validation_tests {
     use super::peer_bandwidth_manager::PeerBandwidthManager;
     use super::{DataSyncServiceInner, DataSyncServiceMessage, DeliveryError};
     use crate::chunk_fetcher::MockChunkFetcher;
-    use crate::chunk_ingress_service::ChunkIngressMessage;
+    use crate::chunk_ingress_service::{
+        AdvisoryChunkIngressError, ChunkIngressError, ChunkIngressMessage, ChunkIngressSource,
+    };
     use crate::services::ServiceSenders;
     use irys_database::DatabaseProvider;
     use irys_database::DatabaseProviderTestExt as _;
     use irys_domain::{BlockTree, ChunkType, PeerList, StorageModule, StorageModuleInfo};
     use irys_testing_utils::TempDirBuilder;
+    use irys_types::DataTreeRoot;
     use irys_types::{
         Base64, ChunkFormat, Config, DataLedger, H256, IrysAddress, IrysBlockHeader,
-        LedgerChunkOffset, LedgerChunkRange, PartitionChunkOffset, Traced, TxChunkOffset,
-        UnpackedChunk, irys::IrysSigner, ledger_chunk_offset_ii, partition::PartitionAssignment,
-        partition_chunk_offset_ie, partition_packing::PartitionPacking,
+        LedgerChunkOffset, LedgerChunkRange, PartitionChunkOffset, PeerListItem, Traced,
+        TxChunkOffset, UnpackedChunk, irys::IrysSigner, ledger_chunk_offset_ii,
+        partition::PartitionAssignment, partition_chunk_offset_ie,
+        partition_packing::PartitionPacking,
     };
     use nodit::interval::ii;
     use std::{
@@ -3336,6 +3465,36 @@ mod peer_chunk_validation_tests {
         time::{Duration, Instant},
     };
     use tokio::sync::mpsc::UnboundedReceiver;
+
+    /// Data sync sends a fetched chunk to ingress marked as fetched, so a
+    /// chunk that lands on a storage placement with no cache row does not
+    /// park.
+    #[tokio::test]
+    async fn fetched_chunk_goes_to_ingress_marked_not_to_park() {
+        let (service_senders, receivers) = ServiceSenders::new();
+        let mut ingress_rx = receivers.chunk_ingress;
+        let forward = tokio::spawn(async move {
+            super::forward_chunk_to_ingress(&service_senders, UnpackedChunk::default()).await
+        });
+        let (msg, _span) = ingress_rx
+            .recv()
+            .await
+            .expect("data sync sends the chunk to ingress")
+            .into_parts();
+        let ChunkIngressMessage::IngestChunk(_, Some(reply), None, source) = msg else {
+            panic!("expected an IngestChunk with a reply, got {msg:?}");
+        };
+        assert_eq!(
+            source,
+            ChunkIngressSource::Fetched,
+            "a fetched chunk must not park"
+        );
+        reply.send(Ok(())).expect("forward waits for the reply");
+        forward
+            .await
+            .expect("forward task")
+            .expect("ingress answered Ok");
+    }
 
     /// Deliver `chunk` as a peer body, then apply the result the spawned
     /// ingress sends back, the way the service loop does.
@@ -3454,7 +3613,7 @@ mod peer_chunk_validation_tests {
         tokio::spawn(async move {
             while let Some(traced) = ingress_rx.recv().await {
                 let (msg, _span) = traced.into_parts();
-                if let ChunkIngressMessage::IngestChunk(_, Some(reply), _) = msg {
+                if let ChunkIngressMessage::IngestChunk(_, Some(reply), ..) = msg {
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -3530,9 +3689,9 @@ mod peer_chunk_validation_tests {
             ChunkFormat::Unpacked(mismatched),
         )
         .await
-        .expect_err("bytes that miss the leaf hash must not be stored");
+        .expect_err("bytes the proof does not open must not be stored");
         assert!(
-            err.to_string().contains("leaf") || err.to_string().contains("hash"),
+            err.to_string().contains("commitment does not match"),
             "{err}"
         );
         assert!(!sm.is_data_write_pending_at(offset));
@@ -3620,12 +3779,12 @@ mod peer_chunk_validation_tests {
 
         let requested = PartitionChunkOffset::from(0_u32);
         let foreign_offset = PartitionChunkOffset::from(1_u32);
-        let (local_root, local_tx_offset) = sm
+        let (_, local_root, local_tx_offset) = sm
             .data_root_and_tx_offset_at(requested)
             .expect("local index read")
             .expect("offset 0 is indexed");
         let foreign = foreign_tx.data_chunks().expect("foreign chunk").remove(0);
-        assert_ne!(foreign.data_root, local_root);
+        assert_ne!(foreign.data_tree_root, local_root);
         assert_eq!(local_tx_offset, TxChunkOffset::from(0_u32));
         assert_eq!(sm.get_chunk_type(&requested), Some(ChunkType::Entropy));
         assert_eq!(sm.get_chunk_type(&foreign_offset), Some(ChunkType::Entropy));
@@ -3641,7 +3800,7 @@ mod peer_chunk_validation_tests {
         tokio::spawn(async move {
             while let Some(traced) = ingress_rx.recv().await {
                 let (msg, _span) = traced.into_parts();
-                if let ChunkIngressMessage::IngestChunk(_, Some(reply), _) = msg {
+                if let ChunkIngressMessage::IngestChunk(_, Some(reply), ..) = msg {
                     let _ = reply.send(Ok(()));
                 }
             }
@@ -3688,7 +3847,7 @@ mod peer_chunk_validation_tests {
         .await
         .expect_err("a chunk for another data_root must not be stored");
         assert!(
-            err.to_string().contains("data_root") || err.to_string().contains("tx_offset"),
+            err.to_string().contains("data commitment") || err.to_string().contains("tx_offset"),
             "{err}"
         );
         assert_eq!(sm.get_chunk_type(&requested), Some(ChunkType::Entropy));
@@ -3707,20 +3866,161 @@ mod peer_chunk_validation_tests {
         );
     }
 
+    /// A body that matches its own data path and the data_root and tx_offset
+    /// indexed at the requested offset, but was built for another data_size,
+    /// has another data commitment. The Submit ledger takes the ingress route,
+    /// whose captured placement rejects it before ingress.
+    #[tokio::test]
+    async fn same_root_chunk_of_another_size_does_not_fill_the_requested_offset() {
+        let tmp = TempDirBuilder::new().with_tracing().build();
+        let chunk_size = 32_u64;
+        let config = Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
+        let sm = Arc::new(
+            StorageModule::new(
+                &StorageModuleInfo {
+                    id: 0,
+                    partition_assignment: Some(PartitionAssignment {
+                        ledger_id: Some(DataLedger::Submit.into()),
+                        slot_index: Some(0),
+                        miner_address: IrysAddress::from([1_u8; 20]),
+                        partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
+                    }),
+                    submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
+                },
+                &config,
+            )
+            .expect("storage module"),
+        );
+        sm.pack_with_zeros();
+
+        // `delivered_tx` holds two chunks. The placement names the same
+        // data_root under a data_size of three chunks: another commitment.
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let delivered_tx = signer
+            .create_transaction(vec![1_u8; 2 * chunk_size as usize], H256::zero())
+            .expect("delivered tx");
+        let delivered_tx = signer
+            .sign_transaction(delivered_tx)
+            .expect("sign delivered");
+        let mut placed_header = delivered_tx.header.clone();
+        placed_header.data_size = 3 * chunk_size;
+        let (_root, placed_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            std::slice::from_ref(&placed_header),
+        );
+        sm.index_transaction_data(
+            &placed_header,
+            &placed_proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 2)),
+            0,
+        )
+        .expect("index the placed tx at offsets 0 to 2");
+
+        let requested = PartitionChunkOffset::from(0_u32);
+        let (placed_commitment, placed_root, placed_tx_offset) = sm
+            .data_root_and_tx_offset_at(requested)
+            .expect("local index read")
+            .expect("offset 0 is indexed");
+        let delivered = delivered_tx
+            .data_chunks()
+            .expect("delivered chunks")
+            .remove(0);
+        let geometry = config.data_tree_geometry();
+        assert_eq!(delivered.data_tree_root, placed_root);
+        assert_eq!(delivered.tx_offset, placed_tx_offset);
+        assert_ne!(delivered.data_commitment(&geometry), placed_commitment);
+        assert_eq!(sm.get_chunk_type(&requested), Some(ChunkType::Entropy));
+
+        let db = DatabaseProvider::for_testing(
+            &(tmp.path().join("db")),
+            &(tmp.path().join("db")).join("cache"),
+        )
+        .expect("db");
+        let (service_senders, receivers) = ServiceSenders::new();
+        let mut ingress_rx = receivers.chunk_ingress;
+        let mut data_sync_rx = receivers.data_sync;
+        tokio::spawn(async move {
+            while let Some(traced) = ingress_rx.recv().await {
+                let (msg, _span) = traced.into_parts();
+                if let ChunkIngressMessage::IngestChunk(_, Some(reply), ..) = msg {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+        });
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        {
+            use irys_testing_utils::IrysBlockHeaderTestExt as _;
+            genesis.test_sign();
+        }
+        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
+        let block_tree_guard =
+            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
+        let peer_list = PeerList::from_peers(
+            Vec::new(),
+            service_senders.peer_network.clone(),
+            &config,
+            tokio::sync::broadcast::channel(8).0,
+        )
+        .expect("peer list");
+        let factory: crate::chunk_fetcher::ChunkFetcherFactory =
+            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize)));
+        let mut inner = DataSyncServiceInner::new(
+            block_tree_guard,
+            Arc::new(RwLock::new(vec![sm.clone()])),
+            peer_list,
+            db,
+            factory,
+            service_senders,
+            config,
+            tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
+        );
+
+        let peer = IrysAddress::from([9_u8; 20]);
+        mark_requested(&mut inner, sm.id, requested, peer);
+        let err = deliver(
+            &mut inner,
+            &mut data_sync_rx,
+            sm.id,
+            requested,
+            peer,
+            ChunkFormat::Unpacked(delivered),
+        )
+        .await
+        .expect_err("a chunk for another data commitment must not be stored");
+        assert!(err.to_string().contains("data_size"), "{err}");
+        assert_eq!(sm.get_chunk_type(&requested), Some(ChunkType::Entropy));
+        assert!(!sm.is_data_write_pending_at(requested));
+        let request = &inner.chunk_orchestrators[&sm.id].chunk_requests[&requested];
+        assert!(
+            request.excluded.contains(&peer),
+            "the peer that returned the other-size chunk must be excluded"
+        );
+        assert!(
+            !matches!(request.request_state, ChunkRequestState::Blocked(_)),
+            "an other-size chunk is not a local index miss: {:?}",
+            request.request_state
+        );
+    }
+
     struct RouteHarness {
         inner: DataSyncServiceInner,
         sm: Arc<StorageModule>,
         data_sync_rx: UnboundedReceiver<Traced<DataSyncServiceMessage>>,
         /// `IngestChunk` messages that reached ingress.
         ingested: Arc<std::sync::atomic::AtomicUsize>,
+        /// Make the ingress stub report that it could not store the body.
+        reject_ingress: Arc<std::sync::atomic::AtomicBool>,
         chunk: UnpackedChunk,
     }
 
-    /// One storage module on `ledger` with a one-chunk tx at offset 0. With
+    /// One storage module on `ledger` with a one-chunk tx at offset 0.
     /// With `index` false the offset has no placement.
     /// The second value is the temp dir; keep it alive for the test.
     fn route_harness(ledger: DataLedger, index: bool) -> (RouteHarness, impl Sized) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let tmp = TempDirBuilder::new().with_tracing().build();
         let config = Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
@@ -3772,12 +4072,23 @@ mod peer_chunk_validation_tests {
         let mut ingress_rx = receivers.chunk_ingress;
         let ingested = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&ingested);
+        let reject_ingress = Arc::new(AtomicBool::new(false));
+        let reject = Arc::clone(&reject_ingress);
         tokio::spawn(async move {
             while let Some(traced) = ingress_rx.recv().await {
                 let (msg, _span) = traced.into_parts();
-                if let ChunkIngressMessage::IngestChunk(_, Some(reply), _) = msg {
+                if let ChunkIngressMessage::IngestChunk(_, Some(reply), ..) = msg {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    let _ = reply.send(Ok(()));
+                    let result = if reject.load(Ordering::SeqCst) {
+                        Err(ChunkIngressError::Advisory(
+                            AdvisoryChunkIngressError::Other(
+                                "fetched chunk has no local storage placement".to_string(),
+                            ),
+                        ))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(result);
                 }
             }
         });
@@ -3812,6 +4123,7 @@ mod peer_chunk_validation_tests {
             sm,
             data_sync_rx: receivers.data_sync,
             ingested,
+            reject_ingress,
             chunk,
         };
         (harness, tmp)
@@ -3830,7 +4142,7 @@ mod peer_chunk_validation_tests {
             assert_eq!(
                 h.inner.delivery_route(h.sm.id, expected),
                 super::DeliveryRoute::Direct {
-                    data_root: h.chunk.data_root,
+                    data_root: DataTreeRoot(h.chunk.data_tree_root.0),
                     tx_offset: h.chunk.tx_offset,
                     data_size: h.chunk.data_size,
                 },
@@ -3841,13 +4153,21 @@ mod peer_chunk_validation_tests {
         let expected = submit.inner.local_placement(submit.sm.id, offset);
         assert_eq!(
             submit.inner.delivery_route(submit.sm.id, expected),
-            super::DeliveryRoute::Ingress,
+            super::DeliveryRoute::Ingress {
+                expected_placement: Some((
+                    DataTreeRoot(submit.chunk.data_tree_root.0),
+                    submit.chunk.tx_offset,
+                    submit.chunk.data_size,
+                )),
+            },
             "Submit keeps the compact-leaf fence"
         );
         let (unplaced, _tmp_unplaced) = route_harness(DataLedger::ThirtyDay, false);
         assert_eq!(
             unplaced.inner.delivery_route(unplaced.sm.id, None),
-            super::DeliveryRoute::Ingress,
+            super::DeliveryRoute::Ingress {
+                expected_placement: None,
+            },
             "no placement: ingress keeps the missing-index handling"
         );
     }
@@ -3884,6 +4204,62 @@ mod peer_chunk_validation_tests {
                 "{ledger:?} ingress messages"
             );
         }
+    }
+
+    /// Ingress can reject a fetched body because this node has no placement
+    /// for it. Data sync requeues the offset as a local failure: it neither
+    /// marks the requested offset stored nor gives the peer success credit.
+    #[tokio::test]
+    async fn a_fetched_body_without_a_local_placement_is_not_stored_or_credited() {
+        use std::sync::atomic::Ordering;
+
+        let offset = PartitionChunkOffset::from(0_u32);
+        let peer = IrysAddress::from([9_u8; 20]);
+        let (mut h, _tmp) = route_harness(DataLedger::Submit, false);
+        let manager = super::peer_bandwidth_manager::PeerBandwidthManager::new(
+            &peer,
+            &PeerListItem {
+                mining_address: peer,
+                ..Default::default()
+            },
+            &h.inner.config,
+        );
+        h.inner
+            .active_peer_bandwidth_managers
+            .write()
+            .unwrap()
+            .insert(peer, manager);
+        h.reject_ingress.store(true, Ordering::SeqCst);
+        mark_requested(&mut h.inner, h.sm.id, offset, peer);
+
+        let error = deliver(
+            &mut h.inner,
+            &mut h.data_sync_rx,
+            h.sm.id,
+            offset,
+            peer,
+            ChunkFormat::Unpacked(h.chunk.clone()),
+        )
+        .await
+        .expect_err("ingress did not store the fetched body");
+
+        assert!(error.to_string().contains("no local storage placement"));
+        assert_eq!(h.ingested.load(Ordering::SeqCst), 1);
+        assert!(!h.sm.is_data_write_pending_at(offset));
+        let request = &h.inner.chunk_orchestrators[&h.sm.id].chunk_requests[&offset];
+        assert!(matches!(request.request_state, ChunkRequestState::Pending));
+        assert!(
+            !request.excluded.contains(&peer),
+            "a missing local placement is not the peer's fault"
+        );
+        let peers = h.inner.active_peer_bandwidth_managers.read().unwrap();
+        let manager = &peers[&peer];
+        assert_eq!(
+            manager.current_bandwidth_bps(),
+            0,
+            "a body ingress did not store earns no byte credit"
+        );
+        assert_eq!(manager.consecutive_failures(), 0);
     }
 
     /// Chunk ingress answers `Ok` to a duplicate while another write occupies
@@ -3974,7 +4350,7 @@ mod peer_chunk_validation_tests {
         let requested_placement = h.inner.local_placement(h.sm.id, offset);
         assert_eq!(
             requested_placement,
-            Some((h.chunk.data_root, h.chunk.tx_offset, h.chunk.data_size))
+            Some((h.chunk.data_tree_root, h.chunk.tx_offset, h.chunk.data_size))
         );
 
         let signer = IrysSigner::random_signer(&h.inner.config.consensus);
@@ -3987,8 +4363,13 @@ mod peer_chunk_validation_tests {
         let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             std::slice::from_ref(&replacement_tx.header),
         );
-        h.sm.rollback_unassigned_range(offset, offset, &[h.chunk.data_root])
-            .expect("rollback old placement");
+        h.sm.rollback_unassigned_range(
+            offset,
+            offset,
+            &[h.chunk
+                .data_commitment(&h.inner.config.data_tree_geometry())],
+        )
+        .expect("rollback old placement");
         h.sm.index_transaction_data(
             &replacement_tx.header,
             &proofs[0].proof,
@@ -4045,6 +4426,62 @@ mod peer_chunk_validation_tests {
         assert_eq!(manager.total_failures(), 0, "no peer failure recorded");
     }
 
+    /// Submit uses ingress for its compact-leaf fence, but a body still has
+    /// to match the requested offset's placement before it reaches ingress.
+    /// Both the commitment and tx offset are part of that identity.
+    #[tokio::test]
+    async fn an_ingress_body_that_misses_the_placement_is_rejected_before_ingress() {
+        use std::sync::atomic::Ordering;
+
+        let offset = PartitionChunkOffset::from(0_u32);
+        let peer = IrysAddress::from([9_u8; 20]);
+        for mismatch in ["commitment", "tx_offset"] {
+            let (mut h, _tmp) = route_harness(DataLedger::Submit, true);
+            let wrong = if mismatch == "commitment" {
+                let signer = IrysSigner::random_signer(&h.inner.config.consensus);
+                let tx = signer
+                    .create_transaction(vec![4_u8; 32], H256::zero())
+                    .expect("other tx");
+                signer
+                    .sign_transaction(tx)
+                    .expect("sign other tx")
+                    .data_chunks()
+                    .expect("other chunk")
+                    .remove(0)
+            } else {
+                UnpackedChunk {
+                    tx_offset: TxChunkOffset::from(1),
+                    ..h.chunk.clone()
+                }
+            };
+            mark_requested(&mut h.inner, h.sm.id, offset, peer);
+
+            let error = deliver(
+                &mut h.inner,
+                &mut h.data_sync_rx,
+                h.sm.id,
+                offset,
+                peer,
+                ChunkFormat::Unpacked(wrong),
+            )
+            .await
+            .unwrap_err();
+
+            assert!(error.to_string().contains("does not match"), "{error}");
+            assert_eq!(
+                h.ingested.load(Ordering::SeqCst),
+                0,
+                "the {mismatch} mismatch must not reach ingress"
+            );
+            assert!(!h.sm.is_data_write_pending_at(offset));
+            let request = &h.inner.chunk_orchestrators[&h.sm.id].chunk_requests[&offset];
+            assert!(
+                request.excluded.contains(&peer),
+                "the peer is blamed for the {mismatch} mismatch"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_direct_body_that_misses_the_placement_is_rejected() {
         use std::sync::atomic::Ordering;
@@ -4090,9 +4527,9 @@ mod peer_chunk_validation_tests {
             ChunkFormat::Unpacked(bad_bytes),
         )
         .await
-        .expect_err("bytes that miss the leaf hash must not be stored");
+        .expect_err("bytes the proof does not open must not be stored");
         assert!(
-            error.to_string().contains("leaf") || error.to_string().contains("hash"),
+            error.to_string().contains("commitment does not match"),
             "{error}"
         );
         assert!(!h.sm.is_data_write_pending_at(offset));
@@ -4648,7 +5085,6 @@ mod residual_scan_tests {
             .create_transaction(data, H256::zero())
             .expect("transaction");
         let tx = signer.sign_transaction(tx).expect("signed transaction");
-        let data_root = tx.header.data_root;
         let (_tx_root, proofs) =
             DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
         sm.index_transaction_data(
@@ -4678,7 +5114,9 @@ mod residual_scan_tests {
         let elapsed = started.elapsed();
         eprintln!("scale_residual roots={} elapsed={elapsed:?}", roots.len());
         assert!(
-            roots.contains(&data_root),
+            roots.iter().any(|(data_commitment, _)| {
+                *data_commitment == tx.header.data_commitment(&config.data_tree_geometry())
+            }),
             "the low indexed hole must still be reported"
         );
         assert!(
@@ -5433,7 +5871,7 @@ mod assignment_follow_tests {
         tokio::spawn(async move {
             while let Some(traced) = ingress_rx.recv().await {
                 let (msg, _span) = traced.into_parts();
-                if let ChunkIngressMessage::IngestChunk(chunk, Some(reply), _) = msg {
+                if let ChunkIngressMessage::IngestChunk(chunk, Some(reply), ..) = msg {
                     let _ = held_tx.send((chunk, reply));
                 }
             }
@@ -5705,6 +6143,36 @@ mod assignment_follow_tests {
         assert_eq!(t.slots().3, 0, "an overloaded lane is not the peer's fault");
     }
 
+    /// A partial write leaves the healthy module's write in place. Data sync
+    /// requeues the offset instead of resending while it holds the body.
+    #[tokio::test]
+    async fn partial_write_requeues_without_sending_the_body_again() {
+        use crate::chunk_ingress_service::{AdvisoryChunkIngressError, ChunkIngressError};
+
+        let mut t = pipelined();
+        t.inner.tick().expect("tick");
+        let offset = t.requested()[0];
+        let body = t.chunks[0].clone();
+        t.complete(offset, body.clone()).await;
+
+        let (first, reply) = t.next_ingress().await;
+        assert_eq!(first, body);
+        reply
+            .send(Err(ChunkIngressError::from(
+                AdvisoryChunkIngressError::PartialWrite,
+            )))
+            .expect("reply");
+        t.no_more_ingress().await;
+        t.apply_results(1).await;
+
+        let request = &t.inner.chunk_orchestrators[&t.sm_id].chunk_requests[&offset];
+        assert!(matches!(request.request_state, ChunkRequestState::Pending));
+        assert!(
+            !request.excluded.contains(&t.assignee),
+            "a partial local write is not the peer's fault"
+        );
+    }
+
     /// Data sync keeps at most its ingress permits in ingress. At the
     /// held-body limit the tick starts no fetch, so a slow ingress backs up
     /// to the network. Freeing one body lets both move again.
@@ -5828,9 +6296,9 @@ mod assignment_follow_tests {
             Ok(irys_types::ChunkFormat::Unpacked(self.body.clone()))
         }
 
-        async fn fetch_chunk_by_data_root(
+        async fn fetch_chunk_by_commitment(
             &self,
-            _data_root: irys_types::DataRoot,
+            _data_commitment: irys_types::DataCommitment,
             _tx_offset: irys_types::TxChunkOffset,
             _api_addr: std::net::SocketAddr,
             _timeout: std::time::Duration,

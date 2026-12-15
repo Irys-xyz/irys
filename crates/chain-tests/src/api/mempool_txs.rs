@@ -146,7 +146,7 @@ async fn test_mempool_txs_lifecycle_and_mixed_paging() -> eyre::Result<()> {
         .expect("entry");
     assert_eq!(entry.byte_size, data_size);
     assert!(entry.chunks >= 1);
-    assert_eq!(entry.data_root, tx.header.data_root);
+    assert_eq!(entry.data_root, tx.header.data_tree_root.0);
 
     // 3. Interleave data & stake txs + extra data txs; verify full set & limit=1 dual-cursor paging.
     let mut expected_data = BTreeSet::from([tx_id]);

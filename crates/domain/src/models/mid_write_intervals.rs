@@ -76,6 +76,10 @@ impl MidWriteLog {
         self.entries.is_empty()
     }
 
+    pub(super) fn spans(&self) -> impl Iterator<Item = Interval<PartitionChunkOffset>> + '_ {
+        self.entries.iter().map(|(_, span)| *span)
+    }
+
     /// `true` when an entry at or below `seq` is still held.
     pub(super) fn has_entries_through(&self, seq: u64) -> bool {
         self.entries.iter().any(|(entry_seq, _)| *entry_seq <= seq)
