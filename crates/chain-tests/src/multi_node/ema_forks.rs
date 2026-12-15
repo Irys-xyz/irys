@@ -1,4 +1,4 @@
-use crate::utils::IrysNodeTest;
+use crate::utils::{IrysNodeTest, TimeMode};
 use irys_types::{NodeConfig, OracleConfig, storage_pricing::Amount};
 use rust_decimal_macros::dec;
 use std::sync::Arc;
@@ -36,7 +36,11 @@ async fn spiky_slow_heavy4_ema_intervals_roll_over_in_forks() -> eyre::Result<()
 
     let peer_signer = genesis_config.new_random_signer();
     genesis_config.fund_genesis_accounts(vec![&peer_signer]);
+    // Real clock: the mock oracle stamps wall time. An accelerated clock can run
+    // past the producer's oracle staleness limit, and then node_2 reuses the
+    // parent's price instead of its own.
     let node_1 = IrysNodeTest::new_genesis(genesis_config.clone())
+        .with_time_mode(TimeMode::Real)
         .start_and_wait_for_packing("GENESIS", seconds_to_wait)
         .await;
     let mut peer_config = node_1.testing_peer_with_signer(&peer_signer);
