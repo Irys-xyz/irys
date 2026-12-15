@@ -4222,9 +4222,13 @@ mod peer_chunk_validation_tests {
         let replacement_tx = signer
             .sign_transaction(replacement_tx)
             .expect("sign replacement");
+        let ledger = DataLedger::Submit;
         let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            ledger.get_id(),
             std::slice::from_ref(&replacement_tx.header),
-        );
+            h.inner.config.consensus.chunk_size,
+        )
+        .expect("replacement tx root");
         h.sm.rollback_unassigned_range(
             offset,
             offset,
@@ -4237,6 +4241,7 @@ mod peer_chunk_validation_tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             1,
+            ledger,
         )
         .expect("index replacement placement");
         assert_ne!(
