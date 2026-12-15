@@ -15018,7 +15018,10 @@ mod pending_resize_tests {
                 .is_ok()
         );
 
-        let unscheduled = EpochConsensusContext::new(&ConsensusConfig::testing(), None);
+        let mut unscheduled_config = ConsensusConfig::testing();
+        // Unscheduled control case: the testing preset now schedules Fission.
+        unscheduled_config.hardforks.fission = None;
+        let unscheduled = EpochConsensusContext::new(&unscheduled_config, None);
         assert!(
             data_ledgers_empty_while_pending_resize(&block_with_submit_chunks(1), &unscheduled)
                 .is_ok()

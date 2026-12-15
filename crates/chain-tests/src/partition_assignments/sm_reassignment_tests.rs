@@ -27,6 +27,8 @@ async fn spiky_heavy_sm_reassignment_with_restart_test() -> eyre::Result<()> {
     // Pre-Cascade: slot 0 is never filled, and the term ledgers would take the
     // capacity partition this test tracks.
     config.consensus.get_mut().hardforks.cascade = None;
+    // Legacy reassignment layout: Fission changes reserve allocation.
+    config.consensus.get_mut().hardforks.fission = None;
 
     let chunk_size: usize = 32;
     config.consensus.get_mut().chunk_size = chunk_size as u64;

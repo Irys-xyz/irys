@@ -63,6 +63,7 @@ async fn heavy_test_multi_node_epoch_replay() -> eyre::Result<()> {
             consensus.hardforks.cascade = None;
             consensus.num_chunks_in_partition = 20;
             consensus.num_chunks_in_recall_range = 5;
+            consensus.match_fission_geometry();
         })
         .with_genesis_peer_discovery_timeout(1000);
 

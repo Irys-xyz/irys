@@ -110,6 +110,7 @@ async fn slow_heavy_two_nodes_upload_promote_migrate_sync_and_mine_v2_data() -> 
         consensus.num_chunks_in_partition = 4;
         consensus.epoch.num_blocks_in_epoch = 4;
         consensus.epoch.submit_ledger_epoch_length = 1000;
+        consensus.match_fission_geometry();
     });
     let peer_signer = IrysSigner::random_signer(&config.consensus_config());
     config.fund_genesis_accounts(vec![&peer_signer]);
