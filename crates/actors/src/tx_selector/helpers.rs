@@ -575,6 +575,7 @@ mod tests {
         ingress::IngressProofV2,
     };
     use proptest::prelude::*;
+    use rstest::rstest;
 
     use super::{
         CachedIngressProof, CompactCachedIngressProof, CoverageTx, ingress_proof_credit_order_key,
@@ -1005,6 +1006,54 @@ mod tests {
 
         assert_eq!(selected, vec![proof_for_tx(2, 0, 10, 1)]);
         assert_eq!(tx_indices, vec![1]);
+    }
+
+    /// A 10-chunk tx crosses two Submit slots.
+    /// Offset 5 maps chunks `[0, 5)` to slot 0 and `[5, 10)` to slot 1.
+    /// Offset 8 maps chunks `[0, 2)` to slot 0 and `[2, 10)` to slot 1.
+    /// Proof `[0, 5)` contains slot 0 at both offsets.
+    /// Proof `[5, 10)` contains slot 1 only at offset 5.
+    #[rstest]
+    #[case::at_submit_offset_5(5, true)]
+    #[case::at_submit_offset_8(8, false)]
+    fn partial_range_proof_coverage_uses_the_current_submit_placement(
+        #[case] submit_start_offset: u64,
+        #[case] promotable: bool,
+    ) {
+        let candidates = vec![candidate(1, 0, 5, 1), candidate(2, 5, 10, 2)];
+        let tx = coverage_tx(
+            1,
+            submit_start_offset,
+            1,
+            vec![1, 1],
+            vec![assignees(&[1]), assignees(&[2])],
+        );
+        assert_eq!(tx.slot_ranges.len(), 2);
+
+        let selected = select_coverage(&candidates, std::slice::from_ref(&tx), CHUNK_SIZE, 80, 8);
+        let Some((selected, tx_indices)) = selected else {
+            assert!(!promotable);
+            return;
+        };
+        assert!(promotable);
+        assert_eq!(selected, vec![proof(0, 5, 1), proof(5, 10, 2)]);
+        assert_eq!(tx_indices, vec![0]);
+        assert_valid_selection(
+            &selected,
+            &tx_indices,
+            &candidates,
+            std::slice::from_ref(&tx),
+        );
+        assert!(
+            select_coverage(
+                &candidates[..1],
+                std::slice::from_ref(&tx),
+                CHUNK_SIZE,
+                80,
+                8,
+            )
+            .is_none()
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ const MAX_BATCH_SIZE: usize = 64;
 
 struct PendingChunkWrite {
     chunk: Arc<UnpackedChunk>,
-    done: oneshot::Sender<Result<(), QueueError>>,
+    done: oneshot::Sender<Result<CacheChunkOutcome, QueueError>>,
 }
 
 /// Async write-behind buffer for chunk MDBX writes.
@@ -31,7 +31,7 @@ pub(crate) struct ChunkDataWriter {
 
 pub(crate) struct QueuedChunkWrite {
     is_duplicate: bool,
-    done: oneshot::Receiver<Result<(), QueueError>>,
+    done: oneshot::Receiver<Result<CacheChunkOutcome, QueueError>>,
 }
 
 impl QueuedChunkWrite {
@@ -39,7 +39,7 @@ impl QueuedChunkWrite {
         self.is_duplicate
     }
 
-    pub(crate) async fn committed(self) -> Result<(), QueueError> {
+    pub(crate) async fn committed(self) -> Result<CacheChunkOutcome, QueueError> {
         self.done.await.map_err(|_| QueueError::ChannelClosed)?
     }
 }
@@ -62,9 +62,39 @@ impl ChunkDataWriter {
             address,
             geometry,
             pending_chunk_keys: Arc::clone(&pending_chunk_keys),
+            before_write: None,
         };
         runtime_handle.spawn(writer.run());
 
+        Self {
+            tx,
+            pending_chunk_keys,
+            geometry,
+        }
+    }
+
+    /// A writer that runs `before_write` after it builds the batch and before
+    /// the cache transaction. Tests use it to drop a cache row in that window.
+    #[cfg(test)]
+    pub(super) fn spawn_with_before_write_for_test(
+        db: DatabaseProvider,
+        address: IrysAddress,
+        geometry: Geometry,
+        buffer_size: usize,
+        runtime_handle: &tokio::runtime::Handle,
+        before_write: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(buffer_size.max(1));
+        let pending_chunk_keys = Arc::new(DashSet::new());
+        let writer = BackgroundWriter {
+            rx,
+            db,
+            address,
+            geometry,
+            pending_chunk_keys: Arc::clone(&pending_chunk_keys),
+            before_write: Some(before_write),
+        };
+        runtime_handle.spawn(writer.run());
         Self {
             tx,
             pending_chunk_keys,
@@ -132,6 +162,7 @@ struct BackgroundWriter {
     /// Derives each chunk's `data_commitment`, the cache key.
     geometry: Geometry,
     pending_chunk_keys: Arc<DashSet<ChunkKey>>,
+    before_write: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl BackgroundWriter {
@@ -168,23 +199,35 @@ impl BackgroundWriter {
         }
     }
 
-    /// Commits one batch and reports the same transaction outcome to every
-    /// write it contained, so an auto-drain failure reaches each exact caller.
+    /// Commits one batch and reports each item's transaction outcome to its
+    /// exact caller. A transaction failure still reaches every batch member.
     fn commit_batch(&self, batch: &mut Vec<PendingChunkWrite>) -> Result<(), QueueError> {
         if batch.is_empty() {
             return Ok(());
         }
-        let result = self.write_batch(batch);
-        for pending in batch.drain(..) {
-            let _ = pending.done.send(result);
+        match self.write_batch(batch) {
+            Ok(outcomes) => {
+                for (pending, outcome) in batch.drain(..).zip(outcomes) {
+                    let _ = pending.done.send(Ok(outcome));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                for pending in batch.drain(..) {
+                    let _ = pending.done.send(Err(error));
+                }
+                Err(error)
+            }
         }
-        result
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(batch_size = batch.len()))]
-    fn write_batch(&self, batch: &[PendingChunkWrite]) -> Result<(), QueueError> {
+    fn write_batch(
+        &self,
+        batch: &[PendingChunkWrite],
+    ) -> Result<Vec<CacheChunkOutcome>, QueueError> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let chunk_key_ingress_hashes: Vec<(ChunkKey, H256)> = batch
@@ -202,8 +245,15 @@ impl BackgroundWriter {
             .collect::<eyre::Result<_>>()
             .map_err(|_| QueueError::WriteFailed)?;
 
+        // Tests use this point to drop a commitment after ingress read it
+        // and before the cache transaction rechecks it.
+        if let Some(before_write) = &self.before_write {
+            before_write();
+        }
+
         let result = self.db.update_cache_eyre(|tx| {
             let mut written = 0_usize;
+            let mut outcomes = Vec::with_capacity(batch.len());
             for (pending, (chunk_key, signer_chunk_root)) in
                 batch.iter().zip(&chunk_key_ingress_hashes)
             {
@@ -213,6 +263,7 @@ impl BackgroundWriter {
                             "Dropping chunk {} of {} in write-behind batch: data commitment no longer cached",
                             chunk_key, pending.chunk.data_tree_root
                         );
+                        outcomes.push(CacheChunkOutcome::DataRootGone);
                     }
                     Ok(outcome) => {
                         if outcome == CacheChunkOutcome::Duplicate {
@@ -231,6 +282,7 @@ impl BackgroundWriter {
                             *signer_chunk_root,
                         )
                         .map_err(eyre::Report::from)?;
+                        outcomes.push(outcome);
                     }
                     Err(e) => {
                         error!(
@@ -241,7 +293,7 @@ impl BackgroundWriter {
                     }
                 }
             }
-            Ok(written)
+            Ok((written, outcomes))
         });
 
         for (chunk_key, _) in &chunk_key_ingress_hashes {
@@ -249,13 +301,13 @@ impl BackgroundWriter {
         }
 
         match result {
-            Ok(written) => {
+            Ok((written, outcomes)) => {
                 debug!(
                     "ChunkDataWriter committed batch of {} ({} written)",
                     batch.len(),
                     written
                 );
-                Ok(())
+                Ok(outcomes)
             }
             Err(e) => {
                 error!("ChunkDataWriter batch transaction failed: {:?}", e);
@@ -269,8 +321,9 @@ impl BackgroundWriter {
 mod tests {
     use super::*;
     use irys_database::{
-        DatabaseProviderTestExt as _, cached_chunk_by_chunk_offset, cached_ingress_chunk_root,
-        complete_ingress_chunk_roots, db_cache::CachedDataRoot, tables::CachedDataRoots,
+        CacheChunkOutcome, DatabaseProviderTestExt as _, cached_chunk_by_chunk_offset,
+        cached_ingress_chunk_root, complete_ingress_chunk_roots, db_cache::CachedDataRoot,
+        tables::CachedDataRoots,
     };
     use irys_testing_utils::TempDirBuilder;
     use irys_types::DataTreeRoot;
@@ -350,7 +403,11 @@ mod tests {
         );
         let queued = writer.queue_write(chunk).await?;
         assert!(!queued.is_duplicate());
-        queued.committed().await?;
+        assert_eq!(
+            queued.committed().await?,
+            CacheChunkOutcome::Written,
+            "the cache row is present, so the chunk is stored"
+        );
 
         db.view_cache_eyre(|tx| {
             assert!(cached_chunk_by_chunk_offset(tx, data_key, tx_offset)?.is_some());
@@ -401,6 +458,7 @@ mod tests {
             address,
             geometry: irys_types::data_tree::Geometry::TESTING,
             pending_chunk_keys,
+            before_write: None,
         };
         let (first_done_tx, first_done_rx) = oneshot::channel();
         let (second_done_tx, second_done_rx) = oneshot::channel();

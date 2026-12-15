@@ -27,7 +27,6 @@ pub fn decode_rlp_version(buf: &mut &[u8]) -> alloy_rlp::Result<(u8, Vec<u8>)> {
     let inner_payload_length = list_payload.len();
     buf.advance(payload_length - inner_payload_length);
 
-    let mut tmp = Vec::new();
     // encode the inner header
     // validation will happen in the decode methods for the txs
     let header = alloy_rlp::Header {
@@ -35,12 +34,14 @@ pub fn decode_rlp_version(buf: &mut &[u8]) -> alloy_rlp::Result<(u8, Vec<u8>)> {
         payload_length: inner_payload_length,
     };
 
+    let mut tmp = Vec::with_capacity(header.length_with_payload());
     header.encode(&mut tmp);
     // TODO: figure out how to remove this copy - we can't overwrite the now-defunct external header as the slice isn't &mut &mut [u8] (unless we're cheeky and use unsafe)
     // maybe some type that lets us create a modified "view" over the original data?
 
-    // copy remaining bytes (expected internal payload) to after the reconstructed internal header)
-    tmp.put_slice(buf);
+    // Copy only this value's internal payload. `buf` can also contain the next
+    // RLP value, which must stay outside the reconstructed inner list.
+    tmp.put_slice(&buf[..inner_payload_length]);
 
     // advance the inner buf by the bytes we're meant to be reading
     buf.advance(inner_payload_length);
@@ -148,5 +149,42 @@ mod tests {
     #[case::list_shorter_than_two_byte_version(vec![0xc1, 0x81, 0x80])]
     fn decode_rejects_a_list_without_a_whole_version(#[case] bytes: Vec<u8>) {
         assert!(decode_rlp_version(&mut &bytes[..]).is_err());
+    }
+
+    fn decode_adjacent_values(count: u8) {
+        let values: Vec<_> = (0..count)
+            .map(|value| {
+                let version = value + 1;
+                let inner = alloy_rlp::encode(vec![u64::from(value), u64::from(value) + 300]);
+                let mut encoded = Vec::new();
+                encode_rlp_version(inner.clone(), version, &mut encoded);
+                (version, inner, encoded)
+            })
+            .collect();
+        let encoded: Vec<u8> = values
+            .iter()
+            .flat_map(|(_, _, encoded)| encoded.iter().copied())
+            .collect();
+        let mut remaining = encoded.len();
+        let mut buf = &encoded[..];
+
+        for (expected_version, expected_inner, encoded_value) in values {
+            let (version, inner) = decode_rlp_version(&mut buf).expect("decode versioned value");
+            assert_eq!(version, expected_version);
+            assert_eq!(inner, expected_inner);
+            remaining -= encoded_value.len();
+            assert_eq!(buf.len(), remaining, "decoder consumed exactly one value");
+        }
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn decodes_two_adjacent_versioned_values() {
+        decode_adjacent_values(2);
+    }
+
+    #[test]
+    fn decodes_three_adjacent_versioned_values() {
+        decode_adjacent_values(3);
     }
 }

@@ -49,9 +49,10 @@ pub struct IrysHardforkConfig {
     /// Fission hardfork (partition resize) - shrinks partitions and the HDD recall range,
     /// switches slot allocation to a target-based rule, and expands the
     /// partition-ID supply byte-preservingly. Activation block E is the first
-    /// positive-height epoch block whose timestamp meets `activation_timestamp`
-    /// (Cascade's convention); E is mined under the old geometry and its children
-    /// under the new one. Scheduled independently of Delta. None means disabled.
+    /// epoch block whose timestamp meets `activation_timestamp` (Cascade's
+    /// convention), genesis included; E is mined under the old geometry and its
+    /// children under the new one. Scheduled independently of Delta. None means
+    /// disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fission: Option<Fission>,
 }
@@ -1057,6 +1058,33 @@ mod tests {
         assert_eq!(
             fission,
             Fission::proposed(UnixTimestamp::from_secs(1_798_761_600))
+        );
+    }
+
+    /// The optional fixed activation value parses as a decimal string.
+    #[test]
+    fn test_fission_toml_parses_fixed_activation_difficulty() {
+        let toml_str = "
+            [frontier]
+            number_of_ingress_proofs_total = 5
+            number_of_ingress_proofs_from_assignees = 0
+
+            [fission]
+            activation_timestamp = \"2027-01-01T00:00:00+00:00\"
+            partition_chunks = 14500000
+            recall_chunks = 80
+            target_ingress_bytes_per_second = 20000000
+            minimum_partition_ids = 0
+            activation_difficulty = \"1000000\"
+        ";
+        let config: IrysHardforkConfig = toml::from_str(toml_str).unwrap();
+        let fission = config.fission.expect("fission must parse");
+        assert_eq!(
+            fission,
+            Fission {
+                activation_difficulty: Some(crate::U256::from(1_000_000_u64)),
+                ..Fission::proposed(UnixTimestamp::from_secs(1_798_761_600))
+            }
         );
     }
 

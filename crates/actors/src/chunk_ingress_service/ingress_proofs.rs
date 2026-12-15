@@ -4,7 +4,7 @@ use irys_database::StoreOutcome;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::data_size_to_chunk_count;
 use irys_database::{cached_data_root_by_commitment, complete_ingress_chunk_roots_in_range};
-use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
+use irys_domain::{BlockIndexReadGuard, BlockTreeReadGuard, StorageModulesReadGuard};
 use irys_types::irys::IrysSigner;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
@@ -23,6 +23,18 @@ pub struct IngressProofGenerationState {
     inner: Arc<RwLock<IngressProofGenerationStateInner>>,
 }
 
+/// Finished folds kept for a retry after index lag. A dropped entry costs one
+/// more fold, not a wrong proof.
+const MAX_FINISHED_INGRESS_ROOTS: usize = 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct FinishedIngressRoot {
+    data_commitment: DataCommitment,
+    data_tree_root: irys_types::DataTreeRoot,
+    data_size: u64,
+    ingress_root: irys_types::IngressRoot,
+}
+
 #[derive(Debug, Default)]
 struct IngressProofGenerationStateInner {
     active: BTreeMap<H256, Vec<(u32, u32)>>,
@@ -30,6 +42,8 @@ struct IngressProofGenerationStateInner {
     active_root_checks: BTreeSet<DataCommitment>,
     pending_root_checks: BTreeSet<DataCommitment>,
     chunk_ingress_sender: Option<tokio::sync::mpsc::UnboundedSender<Traced<ChunkIngressMessage>>>,
+    /// A finished fold for one transaction range. The next attempt signs it.
+    finished_roots: BTreeMap<(H256, u32, u32), FinishedIngressRoot>,
     retry_attempts: BTreeMap<H256, u8>,
     retry_scheduled: BTreeSet<H256>,
     #[cfg(test)]
@@ -48,6 +62,73 @@ impl IngressProofGenerationState {
                 ..Default::default()
             })),
         }
+    }
+
+    pub(crate) fn remember_finished_ingress_root(
+        &self,
+        tx_id: H256,
+        data_commitment: DataCommitment,
+        data_tree_root: irys_types::DataTreeRoot,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+        ingress_root: irys_types::IngressRoot,
+    ) {
+        let mut inner = self
+            .inner
+            .write()
+            .expect("proof generation state lock poisoned");
+        // An entry leaves only when its store succeeds. Cap the map, so a tx
+        // that is pruned during index lag cannot keep its entry forever.
+        if inner.finished_roots.len() >= MAX_FINISHED_INGRESS_ROOTS
+            && !inner
+                .finished_roots
+                .contains_key(&(tx_id, chunk_start, chunk_end))
+        {
+            inner.finished_roots.pop_first();
+        }
+        inner.finished_roots.insert(
+            (tx_id, chunk_start, chunk_end),
+            FinishedIngressRoot {
+                data_commitment,
+                data_tree_root,
+                data_size,
+                ingress_root,
+            },
+        );
+    }
+
+    pub(crate) fn finished_ingress_root(
+        &self,
+        tx_id: H256,
+        data_commitment: DataCommitment,
+        data_tree_root: irys_types::DataTreeRoot,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+    ) -> Option<irys_types::IngressRoot> {
+        let inner = self
+            .inner
+            .read()
+            .expect("proof generation state lock poisoned");
+        let finished = inner.finished_roots.get(&(tx_id, chunk_start, chunk_end))?;
+        (finished.data_commitment == data_commitment
+            && finished.data_tree_root == data_tree_root
+            && finished.data_size == data_size)
+            .then_some(finished.ingress_root)
+    }
+
+    pub(crate) fn forget_finished_ingress_root(
+        &self,
+        tx_id: H256,
+        chunk_start: u32,
+        chunk_end: u32,
+    ) {
+        self.inner
+            .write()
+            .expect("proof generation state lock poisoned")
+            .finished_roots
+            .remove(&(tx_id, chunk_start, chunk_end));
     }
 
     pub fn try_acquire(
@@ -299,6 +380,12 @@ pub struct IngressProofGenerationLease {
     chunk_end: u32,
 }
 
+impl IngressProofGenerationLease {
+    pub(crate) fn generation_state(&self) -> &IngressProofGenerationState {
+        &self.state
+    }
+}
+
 impl Drop for IngressProofGenerationLease {
     fn drop(&mut self) {
         let (pending_check, sender) = {
@@ -408,6 +495,15 @@ pub enum IngressProofGenerationError {
     /// Failed to generate the proof.
     #[error("Proof generation failed: {0}")]
     GenerationFailed(String),
+    /// The latest migrated block is below the signing floor for the live tip.
+    /// Signing now would expire the proof before its transaction can migrate.
+    #[error(
+        "migrated anchor height {anchor_height} is below the signing floor {min_anchor_height}"
+    )]
+    MigratedAnchorTooOld {
+        anchor_height: u64,
+        min_anchor_height: u64,
+    },
 }
 
 impl IngressProofGenerationError {
@@ -419,6 +515,7 @@ impl IngressProofGenerationError {
                 | Self::AlreadyGenerating
                 | Self::DataRootUnavailable
                 | Self::IncompleteLeaves
+                | Self::MigratedAnchorTooOld { .. }
         )
     }
 }
@@ -951,12 +1048,208 @@ impl ProofCheckResult {
     }
 }
 
+/// The latest migrated block, as the anchor of a new or reanchored proof.
+///
+/// Reads the block index first, then the canonical tip, so a tip move between
+/// the two reads raises the signing floor.
+///
+/// # Errors
+///
+/// Returns [`IngressProofGenerationError::MigratedAnchorTooOld`] when that
+/// block is below [`min_signing_anchor_height`].
+pub(crate) fn latest_migrated_anchor(
+    block_tree_guard: &BlockTreeReadGuard,
+    block_index_guard: &BlockIndexReadGuard,
+    config: &Config,
+) -> Result<(u64, H256), IngressProofGenerationError> {
+    let (anchor_height, anchor) = block_index_guard
+        .read()
+        .try_latest_item()
+        .map_err(|error| {
+            IngressProofGenerationError::GenerationFailed(format!(
+                "cannot read the block index to select an ingress proof anchor: {error}"
+            ))
+        })?
+        .map(|(height, item)| (height, item.block_hash))
+        .ok_or_else(|| {
+            IngressProofGenerationError::GenerationFailed(
+                "block index is empty; cannot select a migrated ingress proof anchor".to_string(),
+            )
+        })?;
+    let tip_height = block_tree_guard
+        .latest_canonical_block_height()
+        .ok_or_else(|| {
+            IngressProofGenerationError::GenerationFailed(
+                "block tree has no canonical tip; cannot check the ingress proof anchor"
+                    .to_string(),
+            )
+        })?;
+    let anchor = select_migrated_anchor(tip_height, anchor_height, anchor, config)?;
+    Ok((anchor_height, anchor))
+}
+
+/// Accepts `anchor` when its height meets the signing floor for `tip_height`.
+pub(crate) fn select_migrated_anchor(
+    tip_height: u64,
+    anchor_height: u64,
+    anchor: H256,
+    config: &Config,
+) -> Result<H256, IngressProofGenerationError> {
+    let min_anchor_height = min_signing_anchor_height(tip_height, config);
+    if anchor_height < min_anchor_height {
+        return Err(IngressProofGenerationError::MigratedAnchorTooOld {
+            anchor_height,
+            min_anchor_height,
+        });
+    }
+    Ok(anchor)
+}
+
+/// The tip can move after [`latest_migrated_anchor`] samples it. Refuse a
+/// proof whose anchor is below the live tip's signing floor.
+///
+/// This takes the block-tree read lock. Call it outside a cache write.
+/// Inside a write, check [`select_migrated_anchor`] against a tip height
+/// read before that write opens.
+pub(crate) fn reject_if_anchor_too_old_for_live_tip(
+    block_tree_guard: &BlockTreeReadGuard,
+    config: &Config,
+    anchor_height: u64,
+    anchor: H256,
+) -> Result<(), IngressProofGenerationError> {
+    let tip_height = block_tree_guard
+        .latest_canonical_block_height()
+        .ok_or_else(|| {
+            IngressProofGenerationError::GenerationFailed(
+                "block tree has no canonical tip; cannot check the ingress proof anchor"
+                    .to_string(),
+            )
+        })?;
+    select_migrated_anchor(tip_height, anchor_height, anchor, config).map(|_| ())
+}
+
+/// Lowest anchor height for a proof signed while the canonical tip is at
+/// `tip_height`.
+///
+/// A transaction confirmed at the tip migrates `block_migration_depth` blocks
+/// later. The proof must stay inside the anchor window until then.
+pub(crate) fn min_signing_anchor_height(tip_height: u64, config: &Config) -> u64 {
+    crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+        tip_height.saturating_add(u64::from(config.consensus.block_migration_depth)),
+        config,
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static POST_STORE_SIGNING_FLOOR_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs a one-shot hook. The next post-store signing-floor read runs it, then clears it.
+#[cfg(test)]
+pub(crate) fn set_post_store_signing_floor_hook(hook: impl FnOnce() + 'static) {
+    POST_STORE_SIGNING_FLOOR_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+/// Clears a hook that the post-store read did not run.
+#[cfg(test)]
+pub(crate) fn clear_post_store_signing_floor_hook() {
+    POST_STORE_SIGNING_FLOOR_HOOK.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+/// Drops a leftover post-store hook at the end of a test.
+#[cfg(test)]
+#[must_use = "the guard clears the post-store signing-floor hook"]
+pub(crate) struct PostStoreSigningFloorHookGuard;
+
+#[cfg(test)]
+impl Drop for PostStoreSigningFloorHookGuard {
+    fn drop(&mut self) {
+        clear_post_store_signing_floor_hook();
+    }
+}
+
+/// Runs once after a local proof store commits, before the signing-floor read.
+#[cfg(test)]
+fn invoke_post_store_signing_floor_hook() {
+    let hook = POST_STORE_SIGNING_FLOOR_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static STORE_TIP_SAMPLE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs a one-shot hook. The next store-tip sample runs it, then clears it.
+#[cfg(test)]
+pub(crate) fn set_store_tip_sample_hook(hook: impl FnOnce() + 'static) {
+    STORE_TIP_SAMPLE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+/// Clears a hook that the store-tip sample did not run.
+#[cfg(test)]
+pub(crate) fn clear_store_tip_sample_hook() {
+    STORE_TIP_SAMPLE_HOOK.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+/// Drops a leftover store-tip sample hook at the end of a test.
+#[cfg(test)]
+#[must_use = "the guard clears the store-tip sample hook"]
+pub(crate) struct StoreTipSampleHookGuard;
+
+#[cfg(test)]
+impl Drop for StoreTipSampleHookGuard {
+    fn drop(&mut self) {
+        clear_store_tip_sample_hook();
+    }
+}
+
+/// Runs once at the start of a store-tip sample, before that sample reads the tip.
+#[cfg(test)]
+pub(crate) fn invoke_store_tip_sample_hook() {
+    let hook = STORE_TIP_SAMPLE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// The store committed this proof. A later tip can put the anchor below the
+/// signing floor. Keep the proof.
+/// The proof stays valid for a short time. The sweep re-anchors it after
+/// migration passes the re-anchor margin. The sweep signs a fresh proof when
+/// this proof expires. The sweep gossips the replacement.
+pub(crate) fn reject_if_stored_anchor_misses_live_signing_floor(
+    block_tree_guard: &BlockTreeReadGuard,
+    config: &Config,
+    anchor_height: u64,
+    anchor: H256,
+) -> Result<(), IngressProofGenerationError> {
+    #[cfg(test)]
+    invoke_post_store_signing_floor_hook();
+    reject_if_anchor_too_old_for_live_tip(block_tree_guard, config, anchor_height, anchor)
+}
+
 /// Generates and stores an ingress proof once every leaf in the requested
 /// range is present for the local signer.
 /// Validates the generated proof's anchor against the canonical chain and gossips it if valid.
 /// Returns the generated proof and its durable-store outcome on success.
+/// The proof anchors to the latest migrated block.
 pub fn generate_and_store_ingress_proof(
     block_tree_guard: &BlockTreeReadGuard,
+    block_index_guard: &BlockIndexReadGuard,
     db: &DatabaseProvider,
     config: &Config,
     tx_id: H256,
@@ -983,6 +1276,7 @@ pub fn generate_and_store_ingress_proof(
         .ok_or(IngressProofGenerationError::AlreadyGenerating)?;
     generate_and_store_ingress_proof_from_chunk_roots(
         block_tree_guard,
+        block_index_guard,
         db,
         config,
         tx_id,
@@ -996,12 +1290,25 @@ pub fn generate_and_store_ingress_proof(
         generation_lease,
         || {},
         || {
-            let tree = block_tree_guard.read();
-            let latest = tree.get_latest_canonical_entry();
-            Ok((latest.block_hash(), latest.height(), ()))
+            // Placements are not resolved on this path. This tip tightens the
+            // store floor. The sign step reads the index again.
+            Ok((live_tip_height(block_tree_guard)?, ()))
         },
         |_, ()| Ok(()),
     )
+}
+
+pub(crate) fn live_tip_height(
+    block_tree_guard: &BlockTreeReadGuard,
+) -> Result<u64, IngressProofGenerationError> {
+    block_tree_guard
+        .latest_canonical_block_height()
+        .ok_or_else(|| {
+            IngressProofGenerationError::GenerationFailed(
+                "block tree has no canonical tip; cannot check the ingress proof anchor"
+                    .to_string(),
+            )
+        })
 }
 
 /// Generates a proof from a leaf sequence already verified by the readiness
@@ -1009,6 +1316,7 @@ pub fn generate_and_store_ingress_proof(
 /// path to one ordered leaf walk.
 pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots<S>(
     block_tree_guard: &BlockTreeReadGuard,
+    block_index_guard: &BlockIndexReadGuard,
     db: &DatabaseProvider,
     config: &Config,
     tx_id: H256,
@@ -1021,12 +1329,13 @@ pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots<S>(
     gossip_sender: &tokio::sync::mpsc::UnboundedSender<Traced<GossipBroadcastMessageV2>>,
     generation_lease: IngressProofGenerationLease,
     after_fold: impl FnOnce(),
-    signing_snapshot: impl FnOnce() -> Result<(H256, u64, S), IngressProofGenerationError>,
+    signing_snapshot: impl FnOnce() -> Result<(u64, S), IngressProofGenerationError>,
     store_check: impl FnMut(
         &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
         &S,
     ) -> eyre::Result<()>,
 ) -> Result<(IngressProof, StoreOutcome), IngressProofGenerationError> {
+    let generation_state = generation_lease.generation_state().clone();
     let _generation_lease = generation_lease;
     let signer: IrysSigner = config.irys_signer();
 
@@ -1041,7 +1350,11 @@ pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots<S>(
     let anchor_expiry_depth = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
 
     let (proof, store_outcome) = super::chunks::generate_ingress_proof_with_store_check(
+        block_tree_guard,
+        block_index_guard,
         db.clone(),
+        config,
+        &generation_state,
         tx_id,
         data_commitment,
         chunk_roots,
@@ -1074,6 +1387,7 @@ pub(crate) fn generate_and_store_ingress_proof_from_chunk_roots<S>(
 
 pub(crate) fn reanchor_and_store_held_ingress_proof(
     block_tree_guard: &BlockTreeReadGuard,
+    block_index_guard: &BlockIndexReadGuard,
     db: &DatabaseProvider,
     config: &Config,
     storage_modules: &StorageModulesReadGuard,
@@ -1094,7 +1408,7 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
             proof.chunk_end,
         )
         .ok_or(IngressProofGenerationError::AlreadyGenerating)?;
-    let (_, _, latest_anchor, latest_height) = super::chunks::revalidate_upload_range(
+    let (_, _, _tip_hash, latest_height) = super::chunks::revalidate_upload_range(
         block_tree_guard,
         db,
         config,
@@ -1106,8 +1420,18 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
         proof.chunk_start,
         proof.chunk_end,
     )?;
+    let (anchor_height, anchor) =
+        latest_migrated_anchor(block_tree_guard, block_index_guard, config)?;
     let expiry = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
-    let minimum = latest_height.saturating_sub(expiry);
+    let tip_height = latest_height.max(
+        block_tree_guard
+            .latest_canonical_block_height()
+            .unwrap_or(latest_height),
+    );
+    let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+        tip_height.saturating_add(1),
+        config,
+    );
     let margin = expiry / 2;
     let own = db
         .view_cache_eyre(|tx| {
@@ -1118,9 +1442,11 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
         db,
         proof.tx_id,
         signer.address(),
-        latest_anchor,
-        Some(latest_height),
-        |anchor| crate::anchor_validation::get_anchor_height(block_tree_guard, db, anchor, true),
+        anchor,
+        Some(anchor_height),
+        |stored_anchor| {
+            crate::anchor_validation::get_anchor_height(block_tree_guard, db, stored_anchor, true)
+        },
     )
     .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
     for compact in own {
@@ -1128,8 +1454,9 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
             && compact.proof.chunk_end >= proof.chunk_end
         {
             let height = anchor_heights.get(&compact.proof.anchor).copied().flatten();
+            // A proof must cover the range and remain usable by the next block.
             if height.is_some_and(|height| {
-                height >= minimum && latest_height <= height.saturating_add(margin)
+                height >= minimum && anchor_height <= height.saturating_add(margin)
             }) {
                 return Ok(None);
             }
@@ -1137,32 +1464,63 @@ pub(crate) fn reanchor_and_store_held_ingress_proof(
     }
 
     let mut refreshed = proof.clone();
-    refreshed.anchor = latest_anchor;
+    refreshed.anchor = anchor;
     signer
         .sign_ingress_proof(&mut refreshed)
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-    let outcome = super::chunks::store_ingress_proof_with_retry(
+    let store_tip_height = std::cell::Cell::new(None);
+    let outcome = super::chunks::store_ingress_proof_with_pre_write(
         db,
         refreshed.tx_id,
         signer.address(),
         refreshed.anchor,
-        Some(latest_height),
-        |anchor| crate::anchor_validation::get_anchor_height(block_tree_guard, db, anchor, true),
+        Some(anchor_height),
+        |stored_anchor| {
+            crate::anchor_validation::get_anchor_height(block_tree_guard, db, stored_anchor, true)
+        },
+        || {
+            // Sample the tip before the cache write. The check below is arithmetic.
+            #[cfg(test)]
+            invoke_store_tip_sample_hook();
+            store_tip_height.set(Some(live_tip_height(block_tree_guard)?));
+            Ok(())
+        },
         |tx, anchor_heights| {
+            let sampled_tip = store_tip_height
+                .get()
+                .expect("signing tip is sampled before the cache write");
+            select_migrated_anchor(sampled_tip, anchor_height, refreshed.anchor, config)
+                .map_err(eyre::Report::new)?;
+            let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+                sampled_tip.max(tip_height).saturating_add(1),
+                config,
+            );
             irys_database::store_ingress_proof_checked(
                 tx,
                 &refreshed,
                 &signer,
                 &geometry,
-                Some(latest_height),
+                Some(anchor_height),
                 minimum,
                 margin,
-                |anchor| Ok(anchor_heights.get(&anchor).copied().flatten()),
+                |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
             )
         },
     )
-    .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
+    .map_err(|error| {
+        error
+            .downcast::<IngressProofGenerationError>()
+            .unwrap_or_else(|error| {
+                IngressProofGenerationError::GenerationFailed(error.to_string())
+            })
+    })?;
     if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
+        reject_if_stored_anchor_misses_live_signing_floor(
+            block_tree_guard,
+            config,
+            anchor_height,
+            refreshed.anchor,
+        )?;
         gossip_ingress_proof(gossip_sender, &refreshed, block_tree_guard, db, config);
     }
     Ok(Some((refreshed, outcome)))
@@ -1175,14 +1533,29 @@ pub fn gossip_ingress_proof(
     db: &DatabaseProvider,
     config: &Config,
 ) {
-    // Validate anchor freshness prior to broadcast
+    // Validate anchor freshness prior to broadcast. The store check accepts an
+    // anchor the current tip can see. The next block's minimum is one higher,
+    // so a proof at that floor must not leave this node.
     match ChunkIngressServiceInner::validate_ingress_proof_anchor_static(
         block_tree_guard,
         db,
         config,
         ingress_proof,
     ) {
-        Ok(_) => {
+        Ok(anchor_height) => {
+            let live_tip = block_tree_guard.latest_canonical_block_height();
+            let expiry = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
+            let includable = live_tip.is_some_and(|live_tip| {
+                next_block_can_include_anchor(live_tip, anchor_height, expiry)
+            });
+            if !includable {
+                warn!(
+                    proof.anchor_height = anchor_height,
+                    proof.live_tip = ?live_tip,
+                    "Ingress proof anchor is not includable by the next block (not gossiped)"
+                );
+                return;
+            }
             let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
             if let Err(e) = gossip_sender.send_traced(msg) {
                 tracing::error!(proof.data_tree_root = ?ingress_proof.data_tree_root, "Failed to gossip regenerated ingress proof: {e}");
@@ -1193,6 +1566,16 @@ pub fn gossip_ingress_proof(
             warn!(proof.data_tree_root = ?ingress_proof.data_tree_root, "Generated ingress proof anchor invalid (not gossiped): {e}");
         }
     }
+}
+
+/// The block after `live_tip` includes `anchor_height` when
+/// `live_tip + 1 <= anchor_height + expiry_depth`.
+pub(crate) fn next_block_can_include_anchor(
+    live_tip: u64,
+    anchor_height: u64,
+    expiry_depth: u64,
+) -> bool {
+    live_tip.saturating_add(1) <= anchor_height.saturating_add(expiry_depth)
 }
 
 /// Loads the exact gap-free compact leaf sequence for a confirmed commitment.
@@ -1245,6 +1628,13 @@ fn cached_data_size(
 #[cfg(test)]
 mod generation_state_tests {
     use super::*;
+
+    #[test]
+    fn next_block_rejects_an_anchor_the_current_tip_still_accepts() {
+        assert!(!next_block_can_include_anchor(10, 7, 3));
+        assert!(next_block_can_include_anchor(10, 8, 3));
+        assert!(next_block_can_include_anchor(10, 10, 3));
+    }
 
     #[test]
     fn root_check_lease_keeps_an_arrival_after_the_last_pending_check() {
@@ -1543,6 +1933,9 @@ mod unknown_anchor_tests {
         let (service_senders, mut receivers) = crate::test_helpers::build_test_service_senders();
         let inner = ChunkIngressServiceInner {
             block_tree_read_guard,
+            block_index_guard: BlockIndexReadGuard::new(irys_domain::BlockIndex::new_for_testing(
+                db.clone(),
+            )),
             config: config.clone(),
             exec: TaskExecutor::test(),
             irys_db: db.clone(),
@@ -1759,6 +2152,9 @@ mod ingest_tests {
         let max_pending_ingress_proofs = config.mempool.max_pending_ingress_proofs;
         let inner = ChunkIngressServiceInner {
             block_tree_read_guard: BlockTreeReadGuard::new(Arc::new(StdRwLock::new(block_tree))),
+            block_index_guard: BlockIndexReadGuard::new(irys_domain::BlockIndex::new_for_testing(
+                irys_db.clone(),
+            )),
             config,
             exec: TaskExecutor::test(),
             irys_db,
@@ -2578,5 +2974,35 @@ mod ingest_tests {
             Err(IngressProofError::InvalidSignature)
         );
         assert!(receivers.gossip_broadcast.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod migrated_anchor_tests {
+    use super::*;
+    use irys_types::NodeConfig;
+
+    #[test]
+    fn select_migrated_anchor_uses_the_live_tip_as_the_signing_floor() {
+        let mut node_config = NodeConfig::testing();
+        {
+            let consensus = node_config.consensus.get_mut();
+            consensus.block_migration_depth = 2;
+            consensus.mempool.ingress_proof_anchor_expiry_depth = 5;
+        }
+        let config = Config::new_with_random_peer_id(node_config);
+        let anchor = H256::repeat_byte(9);
+        let too_old = select_migrated_anchor(10, 6, anchor, &config).unwrap_err();
+        assert!(matches!(
+            too_old,
+            IngressProofGenerationError::MigratedAnchorTooOld {
+                anchor_height: 6,
+                min_anchor_height: 7,
+            }
+        ));
+        assert_eq!(
+            select_migrated_anchor(10, 7, anchor, &config).unwrap(),
+            anchor
+        );
     }
 }

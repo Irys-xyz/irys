@@ -11,4 +11,4 @@ pub(crate) mod treasury_tracking;
 pub(crate) mod unpledge_refund;
 mod unstake_refund;
 
-mod partition_resize;
+pub(crate) mod partition_resize;

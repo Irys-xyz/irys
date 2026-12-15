@@ -81,12 +81,18 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
         .get_mut()
         .num_chunks_in_recall_range = 10;
     genesis_config.consensus.get_mut().num_partitions_per_slot = ReplicaCount::new(1);
+    // Fission activates at the first epoch block after genesis, as on a chain
+    // that schedules it later. The Submit slot assignees below depend on that.
+    let activation_timestamp = crate::block_production::partition_resize::activation_after_genesis(
+        genesis_config.consensus.get_mut(),
+    );
     genesis_config.consensus.get_mut().hardforks.fission = Some(Fission {
-        activation_timestamp: UnixTimestamp::from_secs(0),
+        activation_timestamp,
         partition_chunks: 8,
         recall_chunks: 2,
         target_ingress_bytes_per_second: 256,
         minimum_partition_ids: 20,
+        activation_difficulty: None,
     });
     genesis_config
         .consensus
@@ -276,6 +282,7 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
         recall_chunks: 2,
         target_ingress_bytes_per_second: 256,
         minimum_partition_ids: 20,
+        activation_difficulty: None,
     });
     config
         .consensus

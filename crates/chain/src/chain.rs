@@ -880,6 +880,14 @@ impl IrysNode {
             );
         }
 
+        // Before genesis is persisted, Reth starts, or any drive opens: a
+        // misconfigured genesis activation would cut every drive.
+        crate::genesis_builder::ensure_genesis_matches_fission_activation(
+            &self.config,
+            &genesis_block,
+            &genesis_commitments,
+        )?;
+
         // Persist the genesis block to the block_index and db if it's not there already
         if block_index.num_blocks() == 0 {
             self.persist_genesis_block_and_commitments(
@@ -2071,6 +2079,7 @@ impl IrysNode {
                 irys_db.clone(),
                 storage_modules_guard.clone(),
                 &block_tree_guard,
+                &block_index_guard,
                 receivers.chunk_ingress,
                 &config,
                 &service_senders,
@@ -2201,6 +2210,7 @@ impl IrysNode {
             irys_actors::ingress_proof_sweep_service::IngressProofSweepService::spawn_service(
                 irys_db.clone(),
                 block_tree_guard.clone(),
+                block_index_guard.clone(),
                 config.clone(),
                 service_senders.gossip_broadcast.clone(),
                 storage_modules_guard.clone(),

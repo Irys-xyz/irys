@@ -300,7 +300,6 @@ impl EpochSnapshot {
             "\u{001b}[32mProcessing epoch block\u{001b}[0m"
         );
 
-        self.activate_partition_resize(new_epoch_block)?;
         self.epoch_block = new_epoch_block.clone();
         self.previous_epoch_block = previous_epoch_block.clone();
 
@@ -322,6 +321,11 @@ impl EpochSnapshot {
         self.compute_commitment_state(&new_epoch_commitments);
 
         self.try_genesis_init(new_epoch_block);
+
+        // After genesis init: when genesis is activation block E, the epoch-0
+        // inventory is the pre-resize inventory, so its pledge assignments stay
+        // and the preserved-ID floor expands the pool from it, as at a later E.
+        self.activate_partition_resize(new_epoch_block)?;
 
         // Epoch-aligned, like the Cascade gate above, but only for slot seeding:
         // the epoch block's own timestamp gates `allocate_additional_ledger_slots`.

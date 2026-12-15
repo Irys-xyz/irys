@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use irys_database::DatabaseProvider;
 use irys_database::{db::DatabaseProviderCacheExt as _, get_cache_size, tables::CachedChunks};
-use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
+use irys_domain::{BlockIndexReadGuard, BlockTreeReadGuard, StorageModulesReadGuard};
 use irys_types::ingress::IngressProof;
 use irys_types::{
     BlockHash, ChunkKey, Config, DataCommitment, H256, IrysAddress, SendTraced as _,
@@ -207,6 +207,7 @@ impl ChunkIngressState {
 
 pub(crate) struct ChunkIngressServiceInner {
     pub(crate) block_tree_read_guard: BlockTreeReadGuard,
+    pub(crate) block_index_guard: BlockIndexReadGuard,
     pub(crate) config: Config,
     pub(crate) exec: TaskExecutor,
     pub(crate) irys_db: DatabaseProvider,
@@ -377,6 +378,7 @@ impl ChunkIngressService {
         irys_db: DatabaseProvider,
         storage_modules_guard: StorageModulesReadGuard,
         block_tree_read_guard: &BlockTreeReadGuard,
+        block_index_guard: &BlockIndexReadGuard,
         rx: UnboundedReceiver<Traced<ChunkIngressMessage>>,
         config: &Config,
         service_senders: &ServiceSenders,
@@ -389,6 +391,7 @@ impl ChunkIngressService {
         let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
 
         let block_tree_read_guard = block_tree_read_guard.clone();
+        let block_index_guard = block_index_guard.clone();
         let config = config.clone();
         let mempool_config = &config.mempool;
         let max_valid_chunks = mempool_config.max_valid_chunks;
@@ -491,6 +494,7 @@ impl ChunkIngressService {
 
                 let inner = Arc::new(ChunkIngressServiceInner {
                     block_tree_read_guard,
+                    block_index_guard,
                     config,
                     exec: task_executor,
                     irys_db,

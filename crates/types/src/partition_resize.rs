@@ -54,8 +54,8 @@ impl PartitionGeometry {
 #[serde(deny_unknown_fields)]
 pub struct Fission {
     /// Timestamp (seconds since epoch) at which this hardfork activates. Like
-    /// Cascade, activation block E is the first positive-height epoch block
-    /// whose timestamp meets or exceeds it.
+    /// Cascade, activation block E is the first epoch block whose timestamp
+    /// meets or exceeds it. Genesis is E when its timestamp meets it.
     #[serde(with = "unix_timestamp_string_serde")]
     pub activation_timestamp: UnixTimestamp,
     pub partition_chunks: u64,
@@ -63,6 +63,13 @@ pub struct Fission {
     pub target_ingress_bytes_per_second: u64,
     #[serde(default)]
     pub minimum_partition_ids: u64,
+    /// Fixed genesis difficulty. It applies only when genesis is activation
+    /// block E: startup refuses it when E is a later block, where it would
+    /// also change E's fork-choice weight against a sibling that does not
+    /// activate. Unset: the initial difficulty sized for the resized recall
+    /// range.
+    #[serde(default)]
+    pub activation_difficulty: Option<U256>,
 }
 
 impl Fission {
@@ -76,6 +83,7 @@ impl Fission {
             recall_chunks: 80,
             target_ingress_bytes_per_second: 20_000_000,
             minimum_partition_ids: 0,
+            activation_difficulty: None,
         }
     }
 
@@ -117,21 +125,25 @@ impl Fission {
             "partition resize ingress target must be nonzero"
         );
         self.reserve_chunks(config)?;
+        // `next_cumulative_diff` divides by `U256::MAX - diff`; the
+        // difficulty adjustment clamps below this value, a fixed value does not.
+        ensure!(
+            self.activation_difficulty != Some(U256::MAX),
+            "activation_difficulty must be below U256::MAX"
+        );
         Ok(())
     }
 
     /// Whether an epoch block at `height` with `timestamp` meets this fork's
-    /// activation timestamp. E is the first such block on a branch; callers
-    /// track whether the fork already activated.
+    /// activation timestamp. E is the first such block on a branch, genesis
+    /// included; callers track whether the fork already activated.
     pub fn is_activation_block(
         &self,
         num_blocks_in_epoch: u64,
         height: u64,
         timestamp: UnixTimestamp,
     ) -> bool {
-        height > 0
-            && height.is_multiple_of(num_blocks_in_epoch)
-            && timestamp >= self.activation_timestamp
+        height.is_multiple_of(num_blocks_in_epoch) && timestamp >= self.activation_timestamp
     }
 
     pub fn reserve_chunks(&self, config: &ConsensusConfig) -> Result<u64, PartitionResizeError> {
@@ -169,9 +181,10 @@ impl Fission {
         .map_err(|_| PartitionResizeError::Overflow("partition-ID floor"))
     }
 
-    /// Mining accepts hash >= difficulty: there are MAX - difficulty + 1 winners.
-    /// Widen that inclusive set, saturating at the entire 256-bit hash space.
-    pub fn activation_difficulty(&self, difficulty: U256, old_recall_chunks: u64) -> U256 {
+    /// Mining accepts hash >= difficulty, so there are MAX - difficulty + 1
+    /// winners; widen that inclusive set, saturating at the entire 256-bit hash
+    /// space.
+    pub fn scaled_activation_difficulty(&self, difficulty: U256, old_recall_chunks: u64) -> U256 {
         let factor = U256::from(old_recall_chunks / self.recall_chunks);
         (U256::MAX - difficulty)
             .checked_add(U256::from(1))
@@ -284,12 +297,31 @@ mod tests {
         let resize = Fission::proposed(UnixTimestamp::from_secs(0));
         for winners in [1_u64, 2, 100, 1_000_000] {
             let diff = U256::MAX - U256::from(winners - 1);
-            let new = resize.activation_difficulty(diff, 400);
+            let new = resize.scaled_activation_difficulty(diff, 400);
             assert_eq!(U256::MAX - new + U256::from(1), U256::from(winners * 5));
         }
         for diff in [U256::zero(), U256::from(1), U256::MAX / U256::from(2)] {
-            assert_eq!(resize.activation_difficulty(diff, 400), U256::zero());
+            assert_eq!(resize.scaled_activation_difficulty(diff, 400), U256::zero());
         }
+    }
+
+    /// The fixed difficulty is used by the genesis builder only. Activation
+    /// scaling does not use it.
+    #[test]
+    fn scaling_ignores_fixed_activation_difficulty() -> Result<()> {
+        let config = ConsensusConfig::mainnet();
+        let scaled = Fission::proposed(UnixTimestamp::from_secs(0));
+        let fixed = Fission {
+            activation_difficulty: Some(U256::from(12_345)),
+            ..scaled
+        };
+        fixed.validate(&config)?;
+
+        assert_eq!(
+            fixed.scaled_activation_difficulty(U256::from(1_000_000), 400),
+            scaled.scaled_activation_difficulty(U256::from(1_000_000), 400)
+        );
+        Ok(())
     }
 
     #[test]
@@ -306,6 +338,10 @@ mod tests {
             },
             Fission {
                 target_ingress_bytes_per_second: 0,
+                ..Fission::proposed(UnixTimestamp::from_secs(0))
+            },
+            Fission {
+                activation_difficulty: Some(U256::MAX),
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
         ] {
