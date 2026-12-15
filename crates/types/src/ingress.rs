@@ -198,7 +198,6 @@ impl Compact for CachedIngressProof {
 pub struct IngressProofV2 {
     pub signature: IrysSignature,
     pub tx_id: H256,
-    #[serde(rename = "dataTreeRoot")]
     pub data_root: DataRoot,
     pub data_size: u64,
     pub chunk_start: u32,

@@ -8,7 +8,6 @@ use super::impl_json_version_tagged_serde;
 pub struct IngressProofV2Inner {
     pub signature: IrysSignature,
     pub tx_id: H256,
-    #[serde(rename = "dataTreeRoot")]
     pub data_root: DataRoot,
     pub data_size: u64,
     pub chunk_start: u32,
