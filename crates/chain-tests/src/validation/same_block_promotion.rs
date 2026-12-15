@@ -92,6 +92,7 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
         recall_chunks: 2,
         target_ingress_bytes_per_second: 256,
         minimum_partition_ids: 20,
+        activation_difficulty: None,
     });
     genesis_config
         .consensus
@@ -281,6 +282,7 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
         recall_chunks: 2,
         target_ingress_bytes_per_second: 256,
         minimum_partition_ids: 20,
+        activation_difficulty: None,
     });
     config
         .consensus
