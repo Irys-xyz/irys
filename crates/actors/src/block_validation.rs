@@ -5058,18 +5058,21 @@ mod fork_local_recall_window_tests {
 
 pub fn get_recall_range(
     step_num: u64,
-    config: &ConsensusConfig,
+    geometry: PartitionGeometry,
     steps_guard: &VdfStateReadonly,
     partition_hash: &H256,
 ) -> eyre::Result<usize> {
-    let num_recall_ranges_in_partition =
-        irys_efficient_sampling::num_recall_ranges_in_partition(config);
-    let reset_step_number = irys_efficient_sampling::reset_step_number(step_num, config);
+    let num_recall_ranges_in_partition = geometry.recall_ranges();
+    let reset_step_number = irys_efficient_sampling::reset_step_from_origin(
+        step_num,
+        num_recall_ranges_in_partition,
+        geometry.sampling_origin,
+    )?;
     let steps = steps_guard
         .read()
         .get_steps(ii(reset_step_number, step_num))?;
     irys_efficient_sampling::get_recall_range(
-        num_recall_ranges_in_partition as usize,
+        usize::try_from(num_recall_ranges_in_partition)?,
         &steps,
         partition_hash,
     )
