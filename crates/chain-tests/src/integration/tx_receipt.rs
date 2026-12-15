@@ -177,10 +177,21 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         publish_verified.ledger_chunk_offset,
         publish_anchor.previous_total_chunks
     );
+    assert_eq!(submit.tx_path.as_ref(), publish.tx_path.as_ref());
+    assert_eq!(submit.tx_path.as_ref().len(), 16);
+    assert_eq!(
+        u64::from_be_bytes(submit.tx_path.as_ref()[..8].try_into()?),
+        0
+    );
+    assert_eq!(
+        u64::from_be_bytes(submit.tx_path.as_ref()[8..16].try_into()?),
+        tx.header
+            .data_size
+            .div_ceil(TX_RECEIPT_GEOMETRY.chunk_size())
+    );
     assert_ne!(
-        &submit.tx_path.as_ref()[..32],
-        &publish.tx_path.as_ref()[..32],
-        "Submit and Publish receipts open different leaves"
+        submit_anchor.tx_root, publish_anchor.tx_root,
+        "the ledger ID changes the leaf and root, not the plain one-leaf path"
     );
 
     peer.stop().await;

@@ -396,7 +396,6 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::PoADataPartitionExpired { .. }
         | PreValidationError::PoALedgerInactive { .. }
         | PreValidationError::PoAOffCanonicalAncestor { .. }
-        | PreValidationError::PoaTxEntryMismatch { .. }
         | PreValidationError::SolutionHashLinkInvalid { .. }
         | PreValidationError::TimestampTooFarInFuture { .. }
         | PreValidationError::UnexpectedCommitmentTransactions

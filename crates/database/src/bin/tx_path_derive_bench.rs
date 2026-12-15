@@ -21,7 +21,7 @@ use irys_database::reth_db::transaction::DbTx as _;
 use irys_database::reth_db::{Database as _, DatabaseEnv, DatabaseEnvKind};
 use irys_database::submodule::tables::{
     Metadata, SUBMODULE_CONVERT_INCOMPLETE, SUBMODULE_SCHEMA, SUBMODULE_SCHEMA_ROCKS_V1,
-    TxPathIntervalByStart, unrecognised_rocks_layout,
+    TxLeafBinding, TxPathIntervalByStart, unrecognised_rocks_layout,
 };
 use irys_database::submodule::{SubmoduleIndex, SubmoduleStore as _};
 use irys_database::tables::{CacheTables, ConsensusTables, IrysDataTxHeaders, MigratedBlockHashes};
@@ -1511,8 +1511,14 @@ fn store_paths(
             let chunks = header.data_size.div_ceil(DEFAULT_CHUNK);
             eyre::ensure!(chunks > 0, "fixture tx has no chunks");
             let end = cursor + chunks - 1;
-            let path_hash = tx_path_hash(&proof.proof);
+            let binding = TxLeafBinding::from_header(DataLedger::Publish.get_id(), header);
+            let path_hash = tx_path_hash(binding.tx_entry_hash(), &proof.proof);
             write.add_full_tx_path(path_hash, proof.proof.clone())?;
+            write.add_tx_leaf_binding(
+                path_hash,
+                &binding,
+                &irys_types::data_tree::Geometry::MAINNET,
+            )?;
             write.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset(u32_offset(cursor)?),
                 PartitionChunkOffset(u32_offset(end)?),

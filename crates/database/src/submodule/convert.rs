@@ -1640,6 +1640,12 @@ fn split_stored_interval(
     }
     let first_header = load_header(db, &first, start)?;
     let expected_binding = binding_for_derived(map, &first, &first_header)?;
+    if tx_path_hash(expected_binding.tx_entry_hash(), stored) != path_hash {
+        eyre::bail!(
+            "tx path key at partition offset {} does not match the derived entry and stored path",
+            start.0
+        );
+    }
     let data_commitment = expected_binding.data_commitment(&map.data_tree_geometry);
     if let Some(binding) = &binding
         && *binding != expected_binding
@@ -1684,7 +1690,10 @@ fn split_stored_interval(
                 );
             }
             let header = load_header(db, &derived, seg_start)?;
-            let seg_hash = tx_path_hash(&derived.proof.proof);
+            let seg_hash = tx_path_hash(
+                TxLeafBinding::from_header(map.ledger.get_id(), &header).tx_entry_hash(),
+                &derived.proof.proof,
+            );
             (derived, header, seg_hash, true)
         };
         if map.data_commitment(derived.data_root, header.data_size) != data_commitment {
@@ -1944,7 +1953,7 @@ fn rebuild_from_placement(
     Ok(Some(RebuiltPlacement {
         start: placement.start,
         end: placement.end,
-        path_hash: tx_path_hash(&derived.proof.proof),
+        path_hash: tx_path_hash(derived.tx_entry_hash(), &derived.proof.proof),
         proof: derived.proof.proof,
         data_commitment: placement.data_commitment,
         binding: TxLeafBinding::from_header(map.ledger.get_id(), &header),
@@ -2257,7 +2266,7 @@ fn compare_one_placement<S: SubmoduleStore>(
         }
     };
     if let Some(stored) = &stored
-        && tx_path_hash(stored) != interval.tx_path_hash
+        && tx_path_hash(derived.tx_entry_hash(), stored) != interval.tx_path_hash
     {
         report.mismatch_tx_path_hash = report.mismatch_tx_path_hash.saturating_add(1);
         note(report, "tx_path_hash", format!("offset {}", key.0));
@@ -3528,12 +3537,6 @@ fn prepare_v1_placement(
     let end = PartitionChunkOffset(run.end);
     let stored = read_v1_tx_path(env, run.tx_hash)?
         .ok_or_else(|| eyre::eyre!("partition offset {} has no stored tx path", start.0))?;
-    if tx_path_hash(&stored) != run.tx_hash {
-        eyre::bail!(
-            "tx path hash at partition offset {} does not match the stored path",
-            start.0
-        );
-    }
     let binding = read_v1_binding(env, run.tx_hash)?;
     split_stored_interval(
         db,
@@ -4336,10 +4339,6 @@ fn compare_v1_interval(
         note(report, "tx_path", format!("offset {}", start.0));
         return Ok(());
     };
-    if tx_path_hash(&stored) != run.tx_hash {
-        report.mismatch_tx_path_hash = report.mismatch_tx_path_hash.saturating_add(1);
-        note(report, "tx_path_hash", format!("offset {}", start.0));
-    }
     let Some(derived) = derive_at(db, cache, map, start)? else {
         report.skipped_frontier = report.skipped_frontier.saturating_add(1);
         frontier.push(start, end);
@@ -4377,6 +4376,11 @@ fn compare_v1_interval(
         return Ok(());
     }
     let binding = read_v1_binding(env, run.tx_hash)?;
+    let expected_binding = binding_for_derived(map, &derived, &header)?;
+    if tx_path_hash(expected_binding.tx_entry_hash(), &stored) != run.tx_hash {
+        report.mismatch_tx_path_hash = report.mismatch_tx_path_hash.saturating_add(1);
+        note(report, "tx_path_hash", format!("offset {}", start.0));
+    }
     let infos = v1_infos(env, v1_key(derived.data_root))?;
     let segments = tx_segments(start, end, &infos);
     let mut written_end = None;
@@ -5478,8 +5482,8 @@ mod tests {
 
     fn write_index(store: &impl SubmoduleStore, consensus: &Path) -> eyre::Result<()> {
         let pair = derived_pair(consensus)?;
-        let hash_a = tx_path_hash(&pair.proof_a);
-        let hash_b = tx_path_hash(&pair.proof_b);
+        let hash_a = tx_path_hash(pair.binding_a.tx_entry_hash(), &pair.proof_a);
+        let hash_b = tx_path_hash(pair.binding_b.tx_entry_hash(), &pair.proof_b);
         let data_0 = indexed_data_leaf(1);
         let data_3 = indexed_data_leaf(3);
         store.update(|tx| {
@@ -5622,7 +5626,10 @@ mod tests {
         let pair = derived_pair(consensus)?;
         store.view(|tx| {
             assert_eq!(tx.get_tx_path_by_offset(PartitionChunkOffset(0))?, None);
-            assert_eq!(tx.get_full_tx_path(tx_path_hash(&pair.proof_a))?, None);
+            assert_eq!(
+                tx.get_full_tx_path(tx_path_hash(pair.binding_a.tx_entry_hash(), &pair.proof_a,))?,
+                None
+            );
             let place = tx
                 .placement_at(PartitionChunkOffset(1), &Geometry::TESTING)?
                 .expect("placement covers 1");
@@ -6101,7 +6108,7 @@ mod tests {
             let store = MdbxSubmoduleStore::open(&mdbx, testing_args()?)?;
             store.update(|tx| {
                 tx.add_tx_leaf_binding(
-                    tx_path_hash(&pair.proof_a),
+                    tx_path_hash(pair.binding_a.tx_entry_hash(), &pair.proof_a),
                     &binding_with_other_size(&pair),
                     &Geometry::TESTING,
                 )
@@ -6130,7 +6137,7 @@ mod tests {
         // The live span is cleared first. A different commitment cannot
         // overwrite it.
         {
-            let hash = tx_path_hash(&pair.proof_a);
+            let hash = tx_path_hash(pair.binding_a.tx_entry_hash(), &pair.proof_a);
             let opened = RocksSubmoduleStore::open(&rocks)?;
             opened.update(|tx| {
                 tx.add_tx_path_hash_to_offset_range(
@@ -6175,7 +6182,7 @@ mod tests {
 
         let pair = derived_pair(consensus)?;
         let data_hash = H256::from(hash_sha256(data));
-        let path_hash = tx_path_hash(&pair.proof_a);
+        let path_hash = tx_path_hash(pair.binding_a.tx_entry_hash(), &pair.proof_a);
         let db = open_or_create_db(mdbx, master::MasterV1Tables::ALL, testing_args()?)?;
         let tx = db.tx_mut()?;
         tx.put::<master::ChunkPathHashesByOffset>(
@@ -7929,8 +7936,8 @@ mod tests {
         let second = derive_tx_path_at_offset(&opened, DataLedger::Publish, 1, 32)?;
         assert_ne!(first.tx_index, second.tx_index);
         assert_eq!(first.data_root, data_root);
-        let stored_hash = tx_path_hash(&first.proof.proof);
         let first_binding = binding_for(&first, &left);
+        let stored_hash = tx_path_hash(first_binding.tx_entry_hash(), &first.proof.proof);
         drop(opened);
 
         let mdbx = root.path().join("db");
@@ -8012,7 +8019,7 @@ mod tests {
         let consensus = root.path().join("consensus");
         write_chain(&consensus)?;
         let pair = derived_pair(&consensus)?;
-        let hash_b = tx_path_hash(&pair.proof_b);
+        let hash_b = tx_path_hash(pair.binding_b.tx_entry_hash(), &pair.proof_b);
         let mdbx = root.path().join("db");
         let store = MdbxSubmoduleStore::open(&mdbx, testing_args()?)?;
         store.update(|tx| {
@@ -8112,8 +8119,8 @@ mod tests {
                     offset,
                     32,
                 )?;
+                let path_hash = tx_path_hash(derived.tx_entry_hash(), &derived.proof.proof);
                 let proof = derived.proof.proof;
-                let path_hash = tx_path_hash(&proof);
                 let data = v1_path_of(offset, path_len);
                 let data_hash = H256::from(hash_sha256(&data));
                 let key = PartitionChunkOffset(offset as u32);
@@ -8184,8 +8191,8 @@ mod tests {
                     offset,
                     32,
                 )?;
+                let path_hash = tx_path_hash(derived.tx_entry_hash(), &derived.proof.proof);
                 let proof = derived.proof.proof;
-                let path_hash = tx_path_hash(&proof);
                 let key = PartitionChunkOffset(offset as u32);
                 let data_path_hash = if holes.contains(&offset) {
                     None
@@ -8795,8 +8802,8 @@ mod tests {
                     offset,
                     32,
                 )?;
+                let path_hash = tx_path_hash(derived.tx_entry_hash(), &derived.proof.proof);
                 let proof = derived.proof.proof;
-                let path_hash = tx_path_hash(&proof);
                 let mut data = vec![0xab; data_len.max(8)];
                 data[..8].copy_from_slice(&offset.to_be_bytes());
                 let data_hash = H256::from(hash_sha256(&data));

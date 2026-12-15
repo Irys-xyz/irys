@@ -141,8 +141,8 @@ tables! {
         type Value = DataRootInfos;
     }
 
-    /// Maps a tx_path hash to its data identity and noted-tree claims.
-    /// A read checks the step length and the leaf value before it uses the
+    /// Maps a tx_path key to its transaction-entry identity.
+    /// A read checks the path length and recomputes the key before it uses the
     /// data-tree root.
     table TxLeafBindingByTxPathHash {
         type Key = TxPathHash;
@@ -245,11 +245,10 @@ pub struct DataRootInfo {
     pub data_tree_root: DataTreeRoot,
 }
 
-/// The inputs for the tx entry in a stored noted `tx_path`.
+/// The inputs for the tx entry in a stored plain `tx_path`.
 ///
 /// These fields are 85 bytes. The record does not store the tx-entry name. A read
-/// uses the tx-entry hash function to build the 32-byte tree-leaf value. It then
-/// compares that value with the leaf step in the stored path. This check binds the
+/// uses the tx-entry hash with the wire path to recompute the storage key. This binds the
 /// returned data-tree root to the path. It does not prove that the path opens against
 /// a block `tx_root`. PoA validation does that check with trusted block data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
@@ -281,7 +280,7 @@ impl TxLeafBinding {
         }
     }
 
-    /// Build the tx-entry hash that the stored path must contain.
+    /// Build the tx-entry hash that is associated with the stored path.
     pub fn tx_entry_hash(&self) -> H256 {
         irys_types::DataTransactionLedger::tx_entry_hash_fields(
             self.ledger_id,
@@ -315,26 +314,21 @@ impl TxLeafBinding {
         )
     }
 
-    /// Check that a stored noted path contains the leaf from this binding.
+    /// Check the storage key and the plain wire-path shape for this binding.
     ///
     /// This check does not walk the path to a root. The path does not contain
     /// trusted directions. PoA validation gets the directions and the root from the
     /// block data.
-    pub fn check_stored_path(&self, tx_path: &[u8]) -> eyre::Result<()> {
-        const NOTED_STEP_SIZE: usize = size_of::<H256>() + size_of::<u64>();
-
-        let mut steps = tx_path.chunks_exact(NOTED_STEP_SIZE);
-        let leaf = steps
-            .next()
-            .ok_or_else(|| eyre::eyre!("stored tx_path length is not a positive multiple of 40"))?;
+    pub fn check_stored_path(&self, path_hash: H256, tx_path: &[u8]) -> eyre::Result<()> {
+        const PATH_HEADER_SIZE: usize = size_of::<u64>() * 2;
         eyre::ensure!(
-            steps.remainder().is_empty(),
-            "stored tx_path length is not a positive multiple of 40"
+            tx_path.len() >= PATH_HEADER_SIZE
+                && (tx_path.len() - PATH_HEADER_SIZE).is_multiple_of(size_of::<H256>()),
+            "stored tx_path length is not 16 plus a multiple of 32"
         );
-        let stored_leaf = H256::from_slice(&leaf[..size_of::<H256>()]);
         eyre::ensure!(
-            stored_leaf == self.tx_entry_hash(),
-            "stored tx_path leaf does not match its binding"
+            crate::tx_path_derive::tx_path_hash(self.tx_entry_hash(), tx_path) == path_hash,
+            "stored tx_path key does not match its binding and bytes"
         );
         Ok(())
     }
@@ -428,13 +422,14 @@ mod tests {
         assert_eq!(decoded, binding);
         assert!(rest.is_empty());
 
-        let tree =
-            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
-                &[decoded.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
-            )
-            .expect("positive data size");
+        let tree = irys_types::data_tree::TxRootTree::from_entries(&[
+            decoded.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())
+        ])
+        .expect("positive data size");
+        let proof = tree.proof(0).expect("one-leaf proof");
+        let path_hash = crate::tx_path_derive::tx_path_hash(decoded.tx_entry_hash(), &proof);
         decoded
-            .check_stored_path(&tree.proof(0).expect("one-leaf proof"))
+            .check_stored_path(path_hash, &proof)
             .expect("decoded binding matches its path");
         assert_eq!(4 + 32 + 32 + 8 + 8 + 1, 85);
     }

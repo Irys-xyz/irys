@@ -443,7 +443,7 @@ pub enum PreValidationError {
     #[error("Too many publish transactions: max {max}, got {got}")]
     TooManyPublishTxs { max: u64, got: usize },
 
-    /// The ledger `tx_root` does not match the noted root of its transactions.
+    /// The ledger `tx_root` does not match the plain root of its transactions.
     #[error("tx_root mismatch for ledger {ledger_id}: header {expected}, recomputed {recomputed}")]
     TxRootMismatch {
         ledger_id: u32,
@@ -464,14 +464,10 @@ pub enum PreValidationError {
         recomputed: u64,
     },
 
-    /// The value opened by the PoA tx path does not equal the recall chunk's tx entry.
-    #[error("PoA tx entry mismatch: expected {expected}, got {got}")]
-    PoaTxEntryMismatch { expected: H256, got: H256 },
-
     /// A data transaction with `data_size == 0` was included in a ledger. A zero-size
     /// tx stores no data and would inject a zero-width leaf into the ledger `tx_root`
     /// tree, colliding start offsets with the following transaction and breaking PoA
-    /// owning-transaction recovery from the cumulative chunk notes.
+    /// owning-transaction recovery from the block-relative ranges.
     #[error("zero-size data tx {txid} in ledger {ledger_id}")]
     ZeroSizeDataTx { ledger_id: u32, txid: H256 },
 
@@ -732,7 +728,6 @@ impl PreValidationError {
             | Self::TooManyPublishTxs { .. }
             | Self::TxRootMismatch { .. }
             | Self::TotalChunksMismatch { .. }
-            | Self::PoaTxEntryMismatch { .. }
             | Self::ZeroSizeDataTx { .. }
             | Self::PrefixSizeExceedsDataSize { .. }
             | Self::DataTxChainIdMismatch { .. }
@@ -859,7 +854,6 @@ impl PreValidationError {
             Self::DataLedgersNotEmptyWhilePendingResize { .. } => {
                 "data_ledgers_not_empty_while_pending_resize"
             }
-            Self::PoaTxEntryMismatch { .. } => "poa_tx_entry_mismatch",
             Self::ZeroSizeDataTx { .. } => "zero_size_data_tx",
             Self::PrefixSizeExceedsDataSize { .. } => "prefix_size_exceeds_data_size",
             Self::DataTxChainIdMismatch { .. } => "data_tx_chain_id_mismatch",
@@ -2456,7 +2450,7 @@ pub async fn prevalidate_block(
 
     // Recompute each ledger integrity field from its transactions. Compare each
     // result with the signed header:
-    //   * `tx_root` is the noted root of the ordered transaction leaves.
+    //   * `tx_root` is the plain root of the ordered transaction leaves.
     //   * `total_chunks` — cumulative chunk frontier = parent total + chunks contributed
     //     by this block's txs (same formula the producer writes). Without this check a
     //     peer can inflate/deflate capacity/expiry/PoA bounds while keeping a valid
@@ -4828,7 +4822,7 @@ fn ledger_entry_in(header: &IrysBlockHeader, ledger: DataLedger) -> Option<(u64,
 }
 
 /// The ordered `tx_ids` that a block applied to `ledger`.
-/// The ledger noted tree uses this order.
+/// The ledger transaction tree uses this order.
 fn ledger_tx_ids_in(header: &IrysBlockHeader, ledger: DataLedger) -> Option<Vec<H256>> {
     header
         .data_ledgers
@@ -4970,39 +4964,33 @@ fn validate_poa_tx_path(
     leaf_index: usize,
     leaf_count: usize,
     block_chunk_start: u64,
+    trusted_block_total: u64,
     ledger_id: u32,
     owning_tx: &DataTransactionHeader,
     chunk_size: u64,
 ) -> Result<(), PreValidationError> {
-    let tx_root =
-        irys_types::data_tree::NotedRoot::<irys_types::data_tree::TxRootDomain>::from_header(
-            tx_root.0,
-        );
-    let tx_path =
-        irys_types::data_tree::NotedProof::<irys_types::data_tree::TxRootDomain>::from_block(
-            tx_path.to_vec(),
-        );
     let tx_entry = DataTransactionLedger::tx_root_entry(ledger_id, owning_tx, chunk_size);
-    irys_types::verify_tx_root_proof_at_offset(
+    let (_, proved_block_total) = irys_types::verify_tx_root_proof_at_offset(
         &tx_root,
         leaf_index,
         leaf_count,
-        &tx_path,
+        tx_path,
         &tx_entry,
         block_chunk_start,
     )
     .map_err(|error| match error {
-        irys_types::TxRootError::LeafMismatch { expected, actual } => {
-            PreValidationError::PoaTxEntryMismatch {
-                expected,
-                got: actual,
-            }
-        }
-        irys_types::TxRootError::ChunkRangeMismatch { .. } => {
+        irys_types::TxRootError::TrustedOffsetMismatch { .. } => {
             PreValidationError::PoAChunkOffsetOutOfTxBounds
         }
         error => PreValidationError::MerkleProofInvalid(error.to_string()),
     })?;
+    // The trusted root already authenticated the proved total, so the prover
+    // cannot cause a mismatch. The local ledger bounds are wrong.
+    if proved_block_total != trusted_block_total {
+        return Err(PreValidationError::BlockBoundsLookupError(format!(
+            "local ledger bounds give a block total of {trusted_block_total} chunks, but the tx_root binds {proved_block_total}"
+        )));
+    }
     Ok(())
 }
 
@@ -5438,9 +5426,11 @@ pub fn poa_is_valid(
         // full path check follows that lookup. A buffer that cannot be a proof
         // is invalid for every target. Reject it first, or a missing header
         // turns an empty path into a node fault. The same holds for the data path.
-        if tx_path.is_empty() || !tx_path.len().is_multiple_of(40) {
+        // The tx count is a u32, so a path has at most 32 siblings.
+        if !(16..=16 + 32 * 32).contains(&tx_path.len()) || !(tx_path.len() - 16).is_multiple_of(32)
+        {
             return Err(PreValidationError::MerkleProofInvalid(
-                "tx_path is not a sequence of 40-byte noted steps".to_owned(),
+                "tx_path length is not 16 plus at most 32 siblings of 32 bytes".to_owned(),
             ));
         }
         let data_tree_geometry = config
@@ -5464,6 +5454,7 @@ pub fn poa_is_valid(
             hit.leaf_index,
             hit.leaf_count,
             hit.block_chunk_start,
+            bb.end_chunk_offset - bb.start_chunk_offset,
             ledger_id,
             &hit.tx,
             config.chunk_size,
@@ -11796,10 +11787,9 @@ mod tests {
     }
 
     /// Two 1-byte txs put the next tx's chunk at ledger offset 2, while its
-    /// tx entry starts at chunk 2. Every chunk validates. (The old byte
-    /// lookup landed inside a different tx's tree leaf here, not past the tree's
-    /// end as in the 40/40 layout.) A proof whose tx_path and data_path belong
-    /// to a different tx than the chunk layout is rejected.
+    /// tx entry starts at chunk 2. Every chunk validates. A proof whose
+    /// tx_path and data_path belong to a different tx than the chunk layout is
+    /// rejected.
     #[tokio::test]
     async fn poa_accepts_one_byte_txs_and_rejects_a_foreign_proof() {
         let (_tmp, _cache_tmp, mut context) = init().await;
@@ -11868,11 +11858,27 @@ mod tests {
             1,
             3,
             block_chunk_start,
+            3,
             ledger_id,
             &headers[1],
             chunk_size,
         )
         .expect("the honest PoA tx path must pass");
+        // The root binds 3 chunks. A trusted total of 2 means that the local
+        // index is wrong, so the peer must not get the blame.
+        let wrong_local_total = validate_poa_tx_path(
+            root,
+            proof,
+            1,
+            3,
+            block_chunk_start,
+            2,
+            ledger_id,
+            &headers[1],
+            chunk_size,
+        )
+        .expect_err("the local total disagrees with the authenticated total");
+        assert!(wrong_local_total.is_node_fault(), "{wrong_local_total}");
         assert!(matches!(
             validate_poa_tx_path(
                 root,
@@ -11880,11 +11886,12 @@ mod tests {
                 1,
                 3,
                 block_chunk_start,
+                3,
                 DataLedger::Publish.get_id(),
                 &headers[1],
                 chunk_size,
             ),
-            Err(PreValidationError::PoaTxEntryMismatch { .. })
+            Err(PreValidationError::MerkleProofInvalid(_))
         ));
         assert!(matches!(
             validate_poa_tx_path(
@@ -11893,11 +11900,12 @@ mod tests {
                 1,
                 3,
                 block_chunk_start,
+                3,
                 ledger_id,
                 &headers[2],
                 chunk_size,
             ),
-            Err(PreValidationError::PoaTxEntryMismatch { .. })
+            Err(PreValidationError::MerkleProofInvalid(_))
         ));
 
         let mut wrong_size = headers[1].clone();
@@ -11909,11 +11917,12 @@ mod tests {
                 1,
                 3,
                 block_chunk_start,
+                3,
                 ledger_id,
                 &wrong_size,
                 chunk_size,
             ),
-            Err(PreValidationError::PoaTxEntryMismatch { .. })
+            Err(PreValidationError::MerkleProofInvalid(_))
         ));
         assert!(matches!(
             validate_poa_tx_path(
@@ -11922,6 +11931,7 @@ mod tests {
                 0,
                 3,
                 block_chunk_start,
+                3,
                 ledger_id,
                 &headers[1],
                 chunk_size,
@@ -11935,6 +11945,7 @@ mod tests {
                 1,
                 2,
                 block_chunk_start,
+                3,
                 ledger_id,
                 &headers[1],
                 chunk_size,
@@ -12011,11 +12022,12 @@ mod tests {
         }
     }
 
-    /// A proof buffer with no room for a leaf is invalid for every target. It
-    /// is rejected before the owning tx headers are read, so a missing owning
-    /// header cannot turn it into a node fault.
+    /// A tx path that is empty, cut inside a field, or deeper than a `u32` tx
+    /// count permits is invalid for every target. It is rejected before the
+    /// owning tx headers are read, so a missing owning header cannot turn it
+    /// into a node fault.
     #[tokio::test]
-    async fn poa_rejects_an_empty_proof_before_the_header_fetch() {
+    async fn poa_rejects_a_malformed_tx_path_before_the_header_fetch() {
         use irys_database::tables::IrysBlockHeaders;
         use reth_db::transaction::DbTxMut as _;
 
@@ -12030,14 +12042,19 @@ mod tests {
             })
             .expect("delete the owning header");
 
-        let mut empty = built.poas[0].clone();
-        empty.poa.tx_path = Some(Base64(Vec::new()));
-        match validate_indexed_poa(&context, &built, &empty) {
-            Err(err @ PreValidationError::MerkleProofInvalid(_)) => {
-                assert!(err.to_string().contains("40-byte noted steps"), "{err}");
-                assert!(!err.is_node_fault());
+        for length in [0, 15, 17, 16 + 33 * 32] {
+            let mut malformed = built.poas[0].clone();
+            malformed.poa.tx_path = Some(Base64(vec![0_u8; length]));
+            match validate_indexed_poa(&context, &built, &malformed) {
+                Err(err @ PreValidationError::MerkleProofInvalid(_)) => {
+                    assert!(
+                        err.to_string().contains("16 plus at most 32 siblings"),
+                        "{length}: {err}"
+                    );
+                    assert!(!err.is_node_fault(), "{length}");
+                }
+                other => panic!("{length}: expected MerkleProofInvalid, got {other:?}"),
             }
-            other => panic!("expected MerkleProofInvalid, got {other:?}"),
         }
     }
 
@@ -12106,7 +12123,7 @@ mod tests {
         }
     }
 
-    /// A zero-size tx cannot enter a noted tx_root tree.
+    /// A zero-size tx cannot enter a transaction-root tree.
     #[tokio::test]
     async fn poa_tree_rejects_zero_size_tx() {
         let (_tmp, _cache_tmp, context) = init().await;

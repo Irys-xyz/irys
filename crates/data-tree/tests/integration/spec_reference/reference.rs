@@ -24,6 +24,22 @@ const INGRESS_SEGMENT_TAG: &str = "irys/l1/ingress-root/v1/segment-leaf";
 const INGRESS_CHUNK_TAG: &str = "irys/l1/ingress-root/v1/chunk-leaf";
 const INGRESS_NODE_TAG: &str = "irys/l1/ingress-root/v1/node";
 const INGRESS_RANGE_TAG: &str = "irys/l1/ingress-root/v1/range-witness";
+const TX_ENTRY_TAG: &str = "irys/l1/tx-root/v2/tx-entry";
+const TX_ROOT_LEAF_TAG: &str = "irys/l1/tx-root/v2/leaf";
+const TX_ROOT_NODE_TAG: &str = "irys/l1/tx-root/v2/node";
+const TX_ROOT_COUNT_TAG: &str = "irys/l1/tx-root/v2/count";
+
+/// Transaction entry input for the plain transaction-root reference.
+#[derive(Clone, Copy)]
+pub(crate) struct TxRootEntry {
+    pub(crate) ledger_id: u32,
+    pub(crate) tx_id: Hash,
+    pub(crate) data_tree_root: Hash,
+    pub(crate) data_size: u64,
+    pub(crate) prefix_size: u64,
+    pub(crate) metadata_format: u8,
+    pub(crate) chunk_size: u64,
+}
 
 /// Three caller-selected names for the generic offset-annotated tree (spec §13).
 pub(crate) struct NotedDomain {
@@ -32,11 +48,11 @@ pub(crate) struct NotedDomain {
     count: &'static str,
 }
 
-/// Node `tx_root` domain used by the shared noted-tree vectors.
-pub(crate) const TX_ROOT_DOMAIN: NotedDomain = NotedDomain {
-    leaf: "irys/l1/tx-root/v1/leaf",
-    node: "irys/l1/tx-root/v1/node",
-    count: "irys/l1/tx-root/v1/count",
+/// Test-only domain used by the shared noted-tree vectors.
+pub(crate) const TEST_NOTED_DOMAIN: NotedDomain = NotedDomain {
+    leaf: "irys/test/noted-tree/v1/leaf",
+    node: "irys/test/noted-tree/v1/node",
+    count: "irys/test/noted-tree/v1/count",
 };
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).
@@ -140,6 +156,126 @@ pub(crate) fn tagged_hash(name: &str, message: &[u8]) -> Hash {
     preimage.extend_from_slice(&tag_hash);
     preimage.extend_from_slice(message);
     sha256(&preimage)
+}
+
+/// Plain RFC 9162 transaction root (spec §13.5).
+pub(crate) fn tx_root(entries: &[TxRootEntry]) -> Hash {
+    if entries.is_empty() {
+        return [0; HASH_SIZE];
+    }
+    let leaves = tx_root_leaves(entries);
+    let inner = tx_root_subtree(&leaves);
+    let count = u32::try_from(entries.len()).expect("vector entry count fits u32");
+    let total = leaves.last().expect("non-empty leaves").end;
+    let mut message = Vec::with_capacity(44);
+    message.extend_from_slice(&inner);
+    message.extend_from_slice(&count.to_be_bytes());
+    message.extend_from_slice(&total.to_be_bytes());
+    tagged_hash(TX_ROOT_COUNT_TAG, &message)
+}
+
+/// Plain path bytes for one transaction entry (spec §13.5).
+pub(crate) fn tx_root_proof(entries: &[TxRootEntry], entry_index: usize) -> Vec<u8> {
+    let leaves = tx_root_leaves(entries);
+    assert!(entry_index < leaves.len());
+    let mut siblings = Vec::new();
+    append_tx_root_proof(&leaves, entry_index, &mut siblings);
+    let mut proof = Vec::with_capacity(16 + siblings.len());
+    proof.extend_from_slice(&leaves[entry_index].start.to_be_bytes());
+    proof.extend_from_slice(&leaves.last().expect("non-empty leaves").end.to_be_bytes());
+    proof.extend_from_slice(&siblings);
+    proof
+}
+
+/// Block-relative range of one reference entry.
+pub(crate) fn tx_root_range(entries: &[TxRootEntry], entry_index: usize) -> (u64, u64, u64) {
+    let leaves = tx_root_leaves(entries);
+    let leaf = leaves[entry_index];
+    (
+        leaf.start,
+        leaf.end,
+        leaves.last().expect("non-empty leaves").end,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct TxRootLeaf {
+    hash: Hash,
+    start: u64,
+    end: u64,
+}
+
+fn tx_root_leaves(entries: &[TxRootEntry]) -> Vec<TxRootLeaf> {
+    let mut start = 0_u64;
+    entries
+        .iter()
+        .map(|entry| {
+            assert!(entry.data_size > 0 && entry.chunk_size > 0);
+            let width = entry.data_size / entry.chunk_size
+                + u64::from(!entry.data_size.is_multiple_of(entry.chunk_size));
+            let end = start.checked_add(width).expect("vector total fits u64");
+            let entry_hash = tx_entry_hash(entry);
+            let mut message = Vec::with_capacity(48);
+            message.extend_from_slice(&entry_hash);
+            message.extend_from_slice(&start.to_be_bytes());
+            message.extend_from_slice(&end.to_be_bytes());
+            let leaf = TxRootLeaf {
+                hash: tagged_hash(TX_ROOT_LEAF_TAG, &message),
+                start,
+                end,
+            };
+            start = end;
+            leaf
+        })
+        .collect()
+}
+
+fn tx_entry_hash(entry: &TxRootEntry) -> Hash {
+    let mut message = Vec::with_capacity(85);
+    message.extend_from_slice(&entry.ledger_id.to_be_bytes());
+    message.extend_from_slice(&entry.tx_id);
+    message.extend_from_slice(&entry.data_tree_root);
+    message.extend_from_slice(&entry.data_size.to_be_bytes());
+    message.extend_from_slice(&entry.prefix_size.to_be_bytes());
+    message.push(entry.metadata_format);
+    tagged_hash(TX_ENTRY_TAG, &message)
+}
+
+fn tx_root_subtree(leaves: &[TxRootLeaf]) -> Hash {
+    if let [leaf] = leaves {
+        return leaf.hash;
+    }
+    let split = largest_power_of_two_less_than(leaves.len());
+    tx_root_node(
+        &tx_root_subtree(&leaves[..split]),
+        &tx_root_subtree(&leaves[split..]),
+    )
+}
+
+fn append_tx_root_proof(leaves: &[TxRootLeaf], entry_index: usize, proof: &mut Vec<u8>) {
+    if leaves.len() == 1 {
+        return;
+    }
+    let split = largest_power_of_two_less_than(leaves.len());
+    if entry_index < split {
+        append_tx_root_proof(&leaves[..split], entry_index, proof);
+        proof.extend_from_slice(&tx_root_subtree(&leaves[split..]));
+    } else {
+        append_tx_root_proof(&leaves[split..], entry_index - split, proof);
+        proof.extend_from_slice(&tx_root_subtree(&leaves[..split]));
+    }
+}
+
+fn tx_root_node(left: &Hash, right: &Hash) -> Hash {
+    let mut message = Vec::with_capacity(64);
+    message.extend_from_slice(left);
+    message.extend_from_slice(right);
+    tagged_hash(TX_ROOT_NODE_TAG, &message)
+}
+
+fn largest_power_of_two_less_than(value: usize) -> usize {
+    assert!(value > 1);
+    1_usize << (usize::BITS - (value - 1).leading_zeros() - 1)
 }
 
 /// Segment-leaf tagged hash (spec §3).

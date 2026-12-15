@@ -246,7 +246,7 @@ fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
     let binding = reader
         .get_tx_leaf_binding(tx_path_hash)?
         .ok_or_else(|| eyre!("missing tx_path binding for stored tx_path"))?;
-    binding.check_stored_path(&tx_path)?;
+    binding.check_stored_path(tx_path_hash, &tx_path)?;
     Ok(Some((
         DataTreeRoot(binding.data_tree_root),
         binding.data_commitment(geometry),

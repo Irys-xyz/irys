@@ -216,15 +216,18 @@ Example:
   "dataSize": "524289",
   "prefixSize": "32",
   "metadataFormat": 1,
-  "txPath": "base64url-noted-proof"
+  "txPath": "base64url-plain-proof"
 }
 ```
 
 The header path checks the position and count against the signed transaction
 list and takes the previous ledger total from a trusted chain index. The anchor
 path takes the root and both ledger totals from a trusted block index. In both
-paths, the proved block chunk range comes from the `txPath` notes. It does not
-come from a receipt field. The full trust rules are in
+paths, `txPath` is `be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC
+9162 siblings in leaf-to-root order. The verifier requires the authenticated
+block total to equal the trusted current total minus the previous total. The
+proved block chunk range comes from the bound start and transaction width. It
+does not come from a receipt field. The full trust rules are in
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
 A receipt proves inclusion only. To prove data content, fetch the chunks in a

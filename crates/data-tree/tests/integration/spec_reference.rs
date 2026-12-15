@@ -24,7 +24,7 @@ const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
 
 /// Vector files in `vectors/` (spec §10).
-const VECTOR_FILE_NAMES: [&str; 12] = [
+const VECTOR_FILE_NAMES: [&str; 13] = [
     "chunk_proofs.json",
     "ingress-independent.json",
     "ingress.json",
@@ -37,6 +37,7 @@ const VECTOR_FILE_NAMES: [&str; 12] = [
     "segment_proofs.json",
     "segment_range_negative.json",
     "segment_range_proofs.json",
+    "tx_root.json",
 ];
 
 /// Bytes of `pattern` from byte offset `start`, `length` bytes (spec §10).
@@ -134,6 +135,34 @@ struct NotedProofVector {
     value: String,
     start: u64,
     end: u64,
+    proof: String,
+}
+
+#[derive(Deserialize)]
+struct TxRootCase {
+    name: String,
+    entries: Vec<TxRootEntryVector>,
+    root: String,
+    proofs: Vec<TxRootProofVector>,
+}
+
+#[derive(Deserialize)]
+struct TxRootEntryVector {
+    ledger_id: u32,
+    tx_id: String,
+    data_tree_root: String,
+    data_size: u64,
+    prefix_size: u64,
+    metadata_format: u8,
+    chunk_size: u64,
+}
+
+#[derive(Deserialize)]
+struct TxRootProofVector {
+    entry_index: usize,
+    start: u64,
+    end: u64,
+    block_total_chunks: u64,
     proof: String,
 }
 
@@ -602,18 +631,18 @@ fn reference_matches_noted_tree_vectors() {
                 proofs,
             } => {
                 let leaves = reference_noted_leaves(&leaves);
-                let expected_root = reference::noted_root(&reference::TX_ROOT_DOMAIN, &leaves);
+                let expected_root = reference::noted_root(&reference::TEST_NOTED_DOMAIN, &leaves);
                 assert_eq!(hex_of(&expected_root), root, "{name}");
                 for vector in proofs {
                     let proof = reference::noted_proof(
-                        &reference::TX_ROOT_DOMAIN,
+                        &reference::TEST_NOTED_DOMAIN,
                         &leaves,
                         vector.leaf_index,
                     );
                     assert_eq!(hex_of(&proof), vector.proof, "{name}");
                     assert_eq!(
                         reference::validate_noted(
-                            &reference::TX_ROOT_DOMAIN,
+                            &reference::TEST_NOTED_DOMAIN,
                             &expected_root,
                             vector.leaf_index,
                             leaves.len(),
@@ -635,13 +664,13 @@ fn reference_matches_noted_tree_vectors() {
             } => {
                 let leaves = reference_noted_leaves(&leaves);
                 let proof = hex::decode(proof).expect("proof hex");
-                let honest = reference::noted_root(&reference::TX_ROOT_DOMAIN, &leaves);
+                let honest = reference::noted_root(&reference::TEST_NOTED_DOMAIN, &leaves);
                 if matches!(
                     name.as_str(),
                     "rule_a_leaf_note" | "rule_b_right_pivot" | "rule_c_left_pivot"
                 ) {
                     let forged = reference::forged_noted_root(
-                        &reference::TX_ROOT_DOMAIN,
+                        &reference::TEST_NOTED_DOMAIN,
                         leaf_index,
                         leaf_count,
                         &proof,
@@ -655,7 +684,7 @@ fn reference_matches_noted_tree_vectors() {
                 }
                 assert_eq!(
                     reference::validate_noted(
-                        &reference::TX_ROOT_DOMAIN,
+                        &reference::TEST_NOTED_DOMAIN,
                         &hash_of(&root),
                         leaf_index,
                         leaf_count,
@@ -674,6 +703,48 @@ fn reference_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<(Hash, u64)> {
         .iter()
         .map(|leaf| (hash_of(&leaf.value), leaf.size))
         .collect()
+}
+
+#[test]
+fn reference_matches_tx_root_vectors() {
+    let file = read_vector_file::<TxRootCase>("tx_root.json");
+    for case in file.cases {
+        let entries: Vec<reference::TxRootEntry> = case
+            .entries
+            .iter()
+            .map(|entry| reference::TxRootEntry {
+                ledger_id: entry.ledger_id,
+                tx_id: hash_of(&entry.tx_id),
+                data_tree_root: hash_of(&entry.data_tree_root),
+                data_size: entry.data_size,
+                prefix_size: entry.prefix_size,
+                metadata_format: entry.metadata_format,
+                chunk_size: entry.chunk_size,
+            })
+            .collect();
+        assert_eq!(
+            hex_of(&reference::tx_root(&entries)),
+            case.root,
+            "{}",
+            case.name
+        );
+        for vector in case.proofs {
+            assert_eq!(
+                hex_of(&reference::tx_root_proof(&entries, vector.entry_index)),
+                vector.proof,
+                "{} entry {}",
+                case.name,
+                vector.entry_index
+            );
+            assert_eq!(
+                reference::tx_root_range(&entries, vector.entry_index),
+                (vector.start, vector.end, vector.block_total_chunks),
+                "{} entry {}",
+                case.name,
+                vector.entry_index
+            );
+        }
+    }
 }
 
 fn check_root_file(file_name: &str) {

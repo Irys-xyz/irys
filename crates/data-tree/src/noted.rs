@@ -7,8 +7,7 @@ use crate::error::{NotedError, NotedVerifyError};
 use std::marker::PhantomData;
 
 use crate::hash::{
-    NotedTreeDomain, TxRootDomain, checked_noted_leaf_count, noted_count_root, noted_leaf,
-    noted_node,
+    NotedTreeDomain, checked_noted_leaf_count, noted_count_root, noted_leaf, noted_node,
 };
 use crate::shape::{SiblingSide, path_steps};
 use crate::types::{HASH_SIZE, NodeHash};
@@ -74,18 +73,6 @@ impl<D: NotedTreeDomain> AsRef<[u8]> for NotedRoot<D> {
     }
 }
 
-impl NotedRoot<TxRootDomain> {
-    /// Decode a node-ledger `tx_root` from a signed block header.
-    pub fn from_header(bytes: [u8; HASH_SIZE]) -> Self {
-        Self::from_hash(NodeHash::from(bytes))
-    }
-
-    /// Decode a node-ledger `tx_root` from a trusted block-index anchor.
-    pub fn from_anchor(bytes: [u8; HASH_SIZE]) -> Self {
-        Self::from_hash(NodeHash::from(bytes))
-    }
-}
-
 /// Noted proof bytes that can only be used with their domain.
 #[derive(Debug)]
 pub struct NotedProof<D: NotedTreeDomain> {
@@ -148,23 +135,6 @@ impl<D: NotedTreeDomain> std::ops::Deref for NotedProof<D> {
 
     fn deref(&self) -> &Self::Target {
         self.as_bytes()
-    }
-}
-
-impl NotedProof<TxRootDomain> {
-    /// Decode transaction-path bytes carried by a block PoA.
-    pub fn from_block(bytes: Vec<u8>) -> Self {
-        Self::from_bytes(bytes)
-    }
-
-    /// Decode transaction-path bytes carried by a receipt JSON value.
-    pub fn from_receipt(bytes: Vec<u8>) -> Self {
-        Self::from_bytes(bytes)
-    }
-
-    /// Decode transaction-path bytes read from a database row.
-    pub fn from_database(bytes: Vec<u8>) -> Self {
-        Self::from_bytes(bytes)
     }
 }
 
@@ -293,39 +263,6 @@ impl<D: NotedTreeDomain> NotedTree<D> {
 /// The domain is inferred from `root`, `proof`, and `entry`; callers cannot
 /// select a different hash domain while keeping those values typed.
 ///
-/// ```compile_fail
-/// use irys_data_tree::{
-///     NotedError, NotedProof, NotedRoot, NotedTreeDomain, TaggedHashDomain,
-///     TxRootDomain, TxRootEntry, verify_noted_path,
-/// };
-///
-/// enum OtherDomain {}
-/// impl NotedTreeDomain for OtherDomain {
-///     type Entry = TxRootEntry;
-///     fn leaf_value(_: &Self::Entry) -> [u8; 32] { [0; 32] }
-///     fn leaf_size(_: &Self::Entry) -> Result<u64, NotedError> { Ok(1) }
-///     fn leaf_hash_domain() -> &'static TaggedHashDomain {
-///         static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/other/leaf/v1");
-///         &DOMAIN
-///     }
-///     fn node_hash_domain() -> &'static TaggedHashDomain {
-///         static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/other/node/v1");
-///         &DOMAIN
-///     }
-///     fn count_hash_domain() -> &'static TaggedHashDomain {
-///         static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("test/other/count/v1");
-///         &DOMAIN
-///     }
-/// }
-/// let root: NotedRoot<TxRootDomain> = NotedRoot::from_header([0; 32]);
-/// let proof: NotedProof<TxRootDomain> = NotedProof::from_receipt(Vec::new());
-/// let entry = TxRootEntry {
-///     ledger_id: 0, tx_id: [0; 32], data_tree_root: [0; 32], data_size: 1,
-///     prefix_size: 0, metadata_format: 0, chunk_size: 1,
-/// };
-/// let other_root: &NotedRoot<OtherDomain> = &root;
-/// verify_noted_path(other_root, 0, 1, &proof, &entry);
-/// ```
 pub fn verify_noted_path<D: NotedTreeDomain>(
     root: &NotedRoot<D>,
     leaf_index: usize,

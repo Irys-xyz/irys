@@ -488,7 +488,8 @@ impl DataTransactionHeaderV1 {
 
 pub type TxPath = Vec<u8>;
 
-/// sha256(tx_path)
+/// Key of a stored tx path: `sha256(tx_entry_hash ‖ tx_path)`. The path bytes
+/// alone do not identify a tx.
 pub type TxPathHash = H256;
 
 // Trait to abstract common behavior

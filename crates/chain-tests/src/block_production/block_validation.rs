@@ -721,7 +721,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             .expect("Submit ledger should exist");
         ledger.tx_ids = H256List(vec![ztx.id()]);
         // Structural validation rejects the zero-size transaction before it
-        // checks this root. A noted tree cannot contain a zero-size leaf.
+        // checks this root. The tree cannot contain a zero-size leaf.
         ledger.tx_root = H256::zero();
         ctx.config.signer().sign_block_header(&mut header)?;
 

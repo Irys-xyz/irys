@@ -1,0 +1,1235 @@
+{
+  "description": "Plain RFC 9162 transaction roots and leaf-to-root paths (spec §10, §13.5). Trees have 0, 1, 2, 3, 5, 8, and 100 entries. The empty root is 32 zero bytes and has no path. Each non-empty tree has paths for its first, middle, and last entries. Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. The chunk size is 4 for every entry.",
+  "cases": [
+    {
+      "name": "0_entries",
+      "entries": [],
+      "root": "0000000000000000000000000000000000000000000000000000000000000000",
+      "proofs": []
+    },
+    {
+      "name": "1_entries",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "data_tree_root": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_size": 1,
+          "prefix_size": 0,
+          "metadata_format": 0,
+          "chunk_size": 4
+        }
+      ],
+      "root": "74c3d613e62b6e69dc706d612ffb6b7624e8594414a4a2c8ac6ede3887da7f21",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 1,
+          "proof": "00000000000000000000000000000001"
+        }
+      ]
+    },
+    {
+      "name": "2_entries",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "data_tree_root": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_size": 1,
+          "prefix_size": 0,
+          "metadata_format": 0,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_tree_root": "0202020202020202020202020202020202020202020202020202020202020202",
+          "data_size": 2,
+          "prefix_size": 1,
+          "metadata_format": 1,
+          "chunk_size": 4
+        }
+      ],
+      "root": "11e9a16360b711eed9601d26bde3260b7fb4111a1867aa55c61ec0e157d28912",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 2,
+          "proof": "000000000000000000000000000000025611e51d1a02a7f29943578b25976cbfcd1e8b68991611c9c2e54f23a5db0e65"
+        },
+        {
+          "entry_index": 1,
+          "start": 1,
+          "end": 2,
+          "block_total_chunks": 2,
+          "proof": "00000000000000010000000000000002db3a16ac3d046a24fedec9068686e662d48c005f7c0a4a50a5cad5ab7d2bf338"
+        }
+      ]
+    },
+    {
+      "name": "3_entries",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "data_tree_root": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_size": 1,
+          "prefix_size": 0,
+          "metadata_format": 0,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_tree_root": "0202020202020202020202020202020202020202020202020202020202020202",
+          "data_size": 2,
+          "prefix_size": 1,
+          "metadata_format": 1,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0202020202020202020202020202020202020202020202020202020202020202",
+          "data_tree_root": "0303030303030303030303030303030303030303030303030303030303030303",
+          "data_size": 3,
+          "prefix_size": 2,
+          "metadata_format": 2,
+          "chunk_size": 4
+        }
+      ],
+      "root": "ef456f052b1abf2d6dd60456f33c7dabd81c1107544329f81e31e22738ff2f32",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 3,
+          "proof": "000000000000000000000000000000035611e51d1a02a7f29943578b25976cbfcd1e8b68991611c9c2e54f23a5db0e6565bbddfe6559ec7ae154fda1f2dc885a85a72b88152e3eef1ab63599107e56f0"
+        },
+        {
+          "entry_index": 1,
+          "start": 1,
+          "end": 2,
+          "block_total_chunks": 3,
+          "proof": "00000000000000010000000000000003db3a16ac3d046a24fedec9068686e662d48c005f7c0a4a50a5cad5ab7d2bf33865bbddfe6559ec7ae154fda1f2dc885a85a72b88152e3eef1ab63599107e56f0"
+        },
+        {
+          "entry_index": 2,
+          "start": 2,
+          "end": 3,
+          "block_total_chunks": 3,
+          "proof": "00000000000000020000000000000003ef4bbbc7c856a35e165bdffe11b453cc9209847cf60225ad4b19434cbbe3fa3e"
+        }
+      ]
+    },
+    {
+      "name": "5_entries",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "data_tree_root": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_size": 1,
+          "prefix_size": 0,
+          "metadata_format": 0,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_tree_root": "0202020202020202020202020202020202020202020202020202020202020202",
+          "data_size": 2,
+          "prefix_size": 1,
+          "metadata_format": 1,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0202020202020202020202020202020202020202020202020202020202020202",
+          "data_tree_root": "0303030303030303030303030303030303030303030303030303030303030303",
+          "data_size": 3,
+          "prefix_size": 2,
+          "metadata_format": 2,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0303030303030303030303030303030303030303030303030303030303030303",
+          "data_tree_root": "0404040404040404040404040404040404040404040404040404040404040404",
+          "data_size": 4,
+          "prefix_size": 3,
+          "metadata_format": 3,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0404040404040404040404040404040404040404040404040404040404040404",
+          "data_tree_root": "0505050505050505050505050505050505050505050505050505050505050505",
+          "data_size": 5,
+          "prefix_size": 4,
+          "metadata_format": 4,
+          "chunk_size": 4
+        }
+      ],
+      "root": "f377d412385d6791d9ad74d438cc85cf6048979e02aef904f09ad4b74c0f95ea",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 6,
+          "proof": "000000000000000000000000000000065611e51d1a02a7f29943578b25976cbfcd1e8b68991611c9c2e54f23a5db0e6591120ddd58ed6755cd4669af18ba0da36e08f10a2747212929fb9d39854083ad2d2e230026f7ac1f29e272fa81ffb27f5676fe447e929f58995f51ff3d6e12fd"
+        },
+        {
+          "entry_index": 2,
+          "start": 2,
+          "end": 3,
+          "block_total_chunks": 6,
+          "proof": "00000000000000020000000000000006bb75159947ae8d2413361bd73d845c3f3af450ec8da4c5cf64ecd01393f9e49eef4bbbc7c856a35e165bdffe11b453cc9209847cf60225ad4b19434cbbe3fa3e2d2e230026f7ac1f29e272fa81ffb27f5676fe447e929f58995f51ff3d6e12fd"
+        },
+        {
+          "entry_index": 4,
+          "start": 4,
+          "end": 6,
+          "block_total_chunks": 6,
+          "proof": "0000000000000004000000000000000694113c9991bd159b1ad28e8a240b3562f95bfb40cfe58c67ea4a077f0f91b50b"
+        }
+      ]
+    },
+    {
+      "name": "8_entries",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "data_tree_root": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_size": 1,
+          "prefix_size": 0,
+          "metadata_format": 0,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_tree_root": "0202020202020202020202020202020202020202020202020202020202020202",
+          "data_size": 2,
+          "prefix_size": 1,
+          "metadata_format": 1,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0202020202020202020202020202020202020202020202020202020202020202",
+          "data_tree_root": "0303030303030303030303030303030303030303030303030303030303030303",
+          "data_size": 3,
+          "prefix_size": 2,
+          "metadata_format": 2,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0303030303030303030303030303030303030303030303030303030303030303",
+          "data_tree_root": "0404040404040404040404040404040404040404040404040404040404040404",
+          "data_size": 4,
+          "prefix_size": 3,
+          "metadata_format": 3,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0404040404040404040404040404040404040404040404040404040404040404",
+          "data_tree_root": "0505050505050505050505050505050505050505050505050505050505050505",
+          "data_size": 5,
+          "prefix_size": 4,
+          "metadata_format": 4,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0505050505050505050505050505050505050505050505050505050505050505",
+          "data_tree_root": "0606060606060606060606060606060606060606060606060606060606060606",
+          "data_size": 6,
+          "prefix_size": 5,
+          "metadata_format": 5,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0606060606060606060606060606060606060606060606060606060606060606",
+          "data_tree_root": "0707070707070707070707070707070707070707070707070707070707070707",
+          "data_size": 7,
+          "prefix_size": 6,
+          "metadata_format": 6,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0707070707070707070707070707070707070707070707070707070707070707",
+          "data_tree_root": "0808080808080808080808080808080808080808080808080808080808080808",
+          "data_size": 8,
+          "prefix_size": 7,
+          "metadata_format": 7,
+          "chunk_size": 4
+        }
+      ],
+      "root": "da0588977efe4cbe5144d9c7f8bb1a1b0c8743e67c6703051d0e15ae58a5c252",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 12,
+          "proof": "0000000000000000000000000000000c5611e51d1a02a7f29943578b25976cbfcd1e8b68991611c9c2e54f23a5db0e6591120ddd58ed6755cd4669af18ba0da36e08f10a2747212929fb9d39854083add8ee43702f4e07afd9547a922d87db58576da091f052cde76eede5ae6a05f3e5"
+        },
+        {
+          "entry_index": 4,
+          "start": 4,
+          "end": 6,
+          "block_total_chunks": 12,
+          "proof": "0000000000000004000000000000000cf0e8502a9076eefbc843d988ff1e70c35160ce5c65bdbd195dada60ebf39b6ffa294e4fc5ecffdd6ca57e0488b7086da7a06807e9ea99715c3cb9625d668e04094113c9991bd159b1ad28e8a240b3562f95bfb40cfe58c67ea4a077f0f91b50b"
+        },
+        {
+          "entry_index": 7,
+          "start": 10,
+          "end": 12,
+          "block_total_chunks": 12,
+          "proof": "000000000000000a000000000000000cea24c124a2354a7c93a55b27d4e0b85943c361b811e6bbea57b927297b4e27acd011c1e4014dabb66901f0a4a43b79c9e091bf5d1e73e2a04b323518701be69994113c9991bd159b1ad28e8a240b3562f95bfb40cfe58c67ea4a077f0f91b50b"
+        }
+      ]
+    },
+    {
+      "name": "100_entries",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0000000000000000000000000000000000000000000000000000000000000000",
+          "data_tree_root": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_size": 1,
+          "prefix_size": 0,
+          "metadata_format": 0,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0101010101010101010101010101010101010101010101010101010101010101",
+          "data_tree_root": "0202020202020202020202020202020202020202020202020202020202020202",
+          "data_size": 2,
+          "prefix_size": 1,
+          "metadata_format": 1,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0202020202020202020202020202020202020202020202020202020202020202",
+          "data_tree_root": "0303030303030303030303030303030303030303030303030303030303030303",
+          "data_size": 3,
+          "prefix_size": 2,
+          "metadata_format": 2,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0303030303030303030303030303030303030303030303030303030303030303",
+          "data_tree_root": "0404040404040404040404040404040404040404040404040404040404040404",
+          "data_size": 4,
+          "prefix_size": 3,
+          "metadata_format": 3,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0404040404040404040404040404040404040404040404040404040404040404",
+          "data_tree_root": "0505050505050505050505050505050505050505050505050505050505050505",
+          "data_size": 5,
+          "prefix_size": 4,
+          "metadata_format": 4,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0505050505050505050505050505050505050505050505050505050505050505",
+          "data_tree_root": "0606060606060606060606060606060606060606060606060606060606060606",
+          "data_size": 6,
+          "prefix_size": 5,
+          "metadata_format": 5,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0606060606060606060606060606060606060606060606060606060606060606",
+          "data_tree_root": "0707070707070707070707070707070707070707070707070707070707070707",
+          "data_size": 7,
+          "prefix_size": 6,
+          "metadata_format": 6,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0707070707070707070707070707070707070707070707070707070707070707",
+          "data_tree_root": "0808080808080808080808080808080808080808080808080808080808080808",
+          "data_size": 8,
+          "prefix_size": 7,
+          "metadata_format": 7,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0808080808080808080808080808080808080808080808080808080808080808",
+          "data_tree_root": "0909090909090909090909090909090909090909090909090909090909090909",
+          "data_size": 9,
+          "prefix_size": 8,
+          "metadata_format": 8,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0909090909090909090909090909090909090909090909090909090909090909",
+          "data_tree_root": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "data_size": 1,
+          "prefix_size": 9,
+          "metadata_format": 9,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "data_tree_root": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+          "data_size": 2,
+          "prefix_size": 10,
+          "metadata_format": 10,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+          "data_tree_root": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+          "data_size": 3,
+          "prefix_size": 11,
+          "metadata_format": 11,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+          "data_tree_root": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+          "data_size": 4,
+          "prefix_size": 12,
+          "metadata_format": 12,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+          "data_tree_root": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+          "data_size": 5,
+          "prefix_size": 13,
+          "metadata_format": 13,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+          "data_tree_root": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "data_size": 6,
+          "prefix_size": 14,
+          "metadata_format": 14,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+          "data_tree_root": "1010101010101010101010101010101010101010101010101010101010101010",
+          "data_size": 7,
+          "prefix_size": 15,
+          "metadata_format": 15,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1010101010101010101010101010101010101010101010101010101010101010",
+          "data_tree_root": "1111111111111111111111111111111111111111111111111111111111111111",
+          "data_size": 8,
+          "prefix_size": 16,
+          "metadata_format": 16,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "data_tree_root": "1212121212121212121212121212121212121212121212121212121212121212",
+          "data_size": 9,
+          "prefix_size": 17,
+          "metadata_format": 17,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1212121212121212121212121212121212121212121212121212121212121212",
+          "data_tree_root": "1313131313131313131313131313131313131313131313131313131313131313",
+          "data_size": 1,
+          "prefix_size": 18,
+          "metadata_format": 18,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1313131313131313131313131313131313131313131313131313131313131313",
+          "data_tree_root": "1414141414141414141414141414141414141414141414141414141414141414",
+          "data_size": 2,
+          "prefix_size": 19,
+          "metadata_format": 19,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1414141414141414141414141414141414141414141414141414141414141414",
+          "data_tree_root": "1515151515151515151515151515151515151515151515151515151515151515",
+          "data_size": 3,
+          "prefix_size": 20,
+          "metadata_format": 20,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1515151515151515151515151515151515151515151515151515151515151515",
+          "data_tree_root": "1616161616161616161616161616161616161616161616161616161616161616",
+          "data_size": 4,
+          "prefix_size": 21,
+          "metadata_format": 21,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1616161616161616161616161616161616161616161616161616161616161616",
+          "data_tree_root": "1717171717171717171717171717171717171717171717171717171717171717",
+          "data_size": 5,
+          "prefix_size": 22,
+          "metadata_format": 22,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1717171717171717171717171717171717171717171717171717171717171717",
+          "data_tree_root": "1818181818181818181818181818181818181818181818181818181818181818",
+          "data_size": 6,
+          "prefix_size": 23,
+          "metadata_format": 23,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1818181818181818181818181818181818181818181818181818181818181818",
+          "data_tree_root": "1919191919191919191919191919191919191919191919191919191919191919",
+          "data_size": 7,
+          "prefix_size": 24,
+          "metadata_format": 24,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1919191919191919191919191919191919191919191919191919191919191919",
+          "data_tree_root": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+          "data_size": 8,
+          "prefix_size": 25,
+          "metadata_format": 25,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+          "data_tree_root": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b",
+          "data_size": 9,
+          "prefix_size": 26,
+          "metadata_format": 26,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b",
+          "data_tree_root": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c",
+          "data_size": 1,
+          "prefix_size": 27,
+          "metadata_format": 27,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c",
+          "data_tree_root": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+          "data_size": 2,
+          "prefix_size": 28,
+          "metadata_format": 28,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d",
+          "data_tree_root": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "data_size": 3,
+          "prefix_size": 29,
+          "metadata_format": 29,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e",
+          "data_tree_root": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f",
+          "data_size": 4,
+          "prefix_size": 30,
+          "metadata_format": 30,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f",
+          "data_tree_root": "2020202020202020202020202020202020202020202020202020202020202020",
+          "data_size": 5,
+          "prefix_size": 31,
+          "metadata_format": 31,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2020202020202020202020202020202020202020202020202020202020202020",
+          "data_tree_root": "2121212121212121212121212121212121212121212121212121212121212121",
+          "data_size": 6,
+          "prefix_size": 32,
+          "metadata_format": 32,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2121212121212121212121212121212121212121212121212121212121212121",
+          "data_tree_root": "2222222222222222222222222222222222222222222222222222222222222222",
+          "data_size": 7,
+          "prefix_size": 33,
+          "metadata_format": 33,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2222222222222222222222222222222222222222222222222222222222222222",
+          "data_tree_root": "2323232323232323232323232323232323232323232323232323232323232323",
+          "data_size": 8,
+          "prefix_size": 34,
+          "metadata_format": 34,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2323232323232323232323232323232323232323232323232323232323232323",
+          "data_tree_root": "2424242424242424242424242424242424242424242424242424242424242424",
+          "data_size": 9,
+          "prefix_size": 35,
+          "metadata_format": 35,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2424242424242424242424242424242424242424242424242424242424242424",
+          "data_tree_root": "2525252525252525252525252525252525252525252525252525252525252525",
+          "data_size": 1,
+          "prefix_size": 36,
+          "metadata_format": 36,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2525252525252525252525252525252525252525252525252525252525252525",
+          "data_tree_root": "2626262626262626262626262626262626262626262626262626262626262626",
+          "data_size": 2,
+          "prefix_size": 37,
+          "metadata_format": 37,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2626262626262626262626262626262626262626262626262626262626262626",
+          "data_tree_root": "2727272727272727272727272727272727272727272727272727272727272727",
+          "data_size": 3,
+          "prefix_size": 38,
+          "metadata_format": 38,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2727272727272727272727272727272727272727272727272727272727272727",
+          "data_tree_root": "2828282828282828282828282828282828282828282828282828282828282828",
+          "data_size": 4,
+          "prefix_size": 39,
+          "metadata_format": 39,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2828282828282828282828282828282828282828282828282828282828282828",
+          "data_tree_root": "2929292929292929292929292929292929292929292929292929292929292929",
+          "data_size": 5,
+          "prefix_size": 40,
+          "metadata_format": 40,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2929292929292929292929292929292929292929292929292929292929292929",
+          "data_tree_root": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+          "data_size": 6,
+          "prefix_size": 41,
+          "metadata_format": 41,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+          "data_tree_root": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+          "data_size": 7,
+          "prefix_size": 42,
+          "metadata_format": 42,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b",
+          "data_tree_root": "2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c",
+          "data_size": 8,
+          "prefix_size": 43,
+          "metadata_format": 43,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c",
+          "data_tree_root": "2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d",
+          "data_size": 9,
+          "prefix_size": 44,
+          "metadata_format": 44,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d",
+          "data_tree_root": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+          "data_size": 1,
+          "prefix_size": 45,
+          "metadata_format": 45,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
+          "data_tree_root": "2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f",
+          "data_size": 2,
+          "prefix_size": 46,
+          "metadata_format": 46,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f",
+          "data_tree_root": "3030303030303030303030303030303030303030303030303030303030303030",
+          "data_size": 3,
+          "prefix_size": 47,
+          "metadata_format": 47,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3030303030303030303030303030303030303030303030303030303030303030",
+          "data_tree_root": "3131313131313131313131313131313131313131313131313131313131313131",
+          "data_size": 4,
+          "prefix_size": 48,
+          "metadata_format": 48,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3131313131313131313131313131313131313131313131313131313131313131",
+          "data_tree_root": "3232323232323232323232323232323232323232323232323232323232323232",
+          "data_size": 5,
+          "prefix_size": 49,
+          "metadata_format": 49,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3232323232323232323232323232323232323232323232323232323232323232",
+          "data_tree_root": "3333333333333333333333333333333333333333333333333333333333333333",
+          "data_size": 6,
+          "prefix_size": 50,
+          "metadata_format": 50,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "data_tree_root": "3434343434343434343434343434343434343434343434343434343434343434",
+          "data_size": 7,
+          "prefix_size": 51,
+          "metadata_format": 51,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3434343434343434343434343434343434343434343434343434343434343434",
+          "data_tree_root": "3535353535353535353535353535353535353535353535353535353535353535",
+          "data_size": 8,
+          "prefix_size": 52,
+          "metadata_format": 52,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3535353535353535353535353535353535353535353535353535353535353535",
+          "data_tree_root": "3636363636363636363636363636363636363636363636363636363636363636",
+          "data_size": 9,
+          "prefix_size": 53,
+          "metadata_format": 53,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3636363636363636363636363636363636363636363636363636363636363636",
+          "data_tree_root": "3737373737373737373737373737373737373737373737373737373737373737",
+          "data_size": 1,
+          "prefix_size": 54,
+          "metadata_format": 54,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3737373737373737373737373737373737373737373737373737373737373737",
+          "data_tree_root": "3838383838383838383838383838383838383838383838383838383838383838",
+          "data_size": 2,
+          "prefix_size": 55,
+          "metadata_format": 55,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3838383838383838383838383838383838383838383838383838383838383838",
+          "data_tree_root": "3939393939393939393939393939393939393939393939393939393939393939",
+          "data_size": 3,
+          "prefix_size": 56,
+          "metadata_format": 56,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3939393939393939393939393939393939393939393939393939393939393939",
+          "data_tree_root": "3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a",
+          "data_size": 4,
+          "prefix_size": 57,
+          "metadata_format": 57,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a",
+          "data_tree_root": "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b",
+          "data_size": 5,
+          "prefix_size": 58,
+          "metadata_format": 58,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b",
+          "data_tree_root": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+          "data_size": 6,
+          "prefix_size": 59,
+          "metadata_format": 59,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+          "data_tree_root": "3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d",
+          "data_size": 7,
+          "prefix_size": 60,
+          "metadata_format": 60,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d",
+          "data_tree_root": "3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e",
+          "data_size": 8,
+          "prefix_size": 61,
+          "metadata_format": 61,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e",
+          "data_tree_root": "3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f",
+          "data_size": 9,
+          "prefix_size": 62,
+          "metadata_format": 62,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f",
+          "data_tree_root": "4040404040404040404040404040404040404040404040404040404040404040",
+          "data_size": 1,
+          "prefix_size": 63,
+          "metadata_format": 63,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4040404040404040404040404040404040404040404040404040404040404040",
+          "data_tree_root": "4141414141414141414141414141414141414141414141414141414141414141",
+          "data_size": 2,
+          "prefix_size": 64,
+          "metadata_format": 64,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4141414141414141414141414141414141414141414141414141414141414141",
+          "data_tree_root": "4242424242424242424242424242424242424242424242424242424242424242",
+          "data_size": 3,
+          "prefix_size": 65,
+          "metadata_format": 65,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4242424242424242424242424242424242424242424242424242424242424242",
+          "data_tree_root": "4343434343434343434343434343434343434343434343434343434343434343",
+          "data_size": 4,
+          "prefix_size": 66,
+          "metadata_format": 66,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4343434343434343434343434343434343434343434343434343434343434343",
+          "data_tree_root": "4444444444444444444444444444444444444444444444444444444444444444",
+          "data_size": 5,
+          "prefix_size": 67,
+          "metadata_format": 67,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4444444444444444444444444444444444444444444444444444444444444444",
+          "data_tree_root": "4545454545454545454545454545454545454545454545454545454545454545",
+          "data_size": 6,
+          "prefix_size": 68,
+          "metadata_format": 68,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4545454545454545454545454545454545454545454545454545454545454545",
+          "data_tree_root": "4646464646464646464646464646464646464646464646464646464646464646",
+          "data_size": 7,
+          "prefix_size": 69,
+          "metadata_format": 69,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4646464646464646464646464646464646464646464646464646464646464646",
+          "data_tree_root": "4747474747474747474747474747474747474747474747474747474747474747",
+          "data_size": 8,
+          "prefix_size": 70,
+          "metadata_format": 70,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4747474747474747474747474747474747474747474747474747474747474747",
+          "data_tree_root": "4848484848484848484848484848484848484848484848484848484848484848",
+          "data_size": 9,
+          "prefix_size": 71,
+          "metadata_format": 71,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4848484848484848484848484848484848484848484848484848484848484848",
+          "data_tree_root": "4949494949494949494949494949494949494949494949494949494949494949",
+          "data_size": 1,
+          "prefix_size": 72,
+          "metadata_format": 72,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4949494949494949494949494949494949494949494949494949494949494949",
+          "data_tree_root": "4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a",
+          "data_size": 2,
+          "prefix_size": 73,
+          "metadata_format": 73,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a",
+          "data_tree_root": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+          "data_size": 3,
+          "prefix_size": 74,
+          "metadata_format": 74,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+          "data_tree_root": "4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+          "data_size": 4,
+          "prefix_size": 75,
+          "metadata_format": 75,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+          "data_tree_root": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+          "data_size": 5,
+          "prefix_size": 76,
+          "metadata_format": 76,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+          "data_tree_root": "4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
+          "data_size": 6,
+          "prefix_size": 77,
+          "metadata_format": 77,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
+          "data_tree_root": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+          "data_size": 7,
+          "prefix_size": 78,
+          "metadata_format": 78,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f",
+          "data_tree_root": "5050505050505050505050505050505050505050505050505050505050505050",
+          "data_size": 8,
+          "prefix_size": 79,
+          "metadata_format": 79,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5050505050505050505050505050505050505050505050505050505050505050",
+          "data_tree_root": "5151515151515151515151515151515151515151515151515151515151515151",
+          "data_size": 9,
+          "prefix_size": 80,
+          "metadata_format": 80,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5151515151515151515151515151515151515151515151515151515151515151",
+          "data_tree_root": "5252525252525252525252525252525252525252525252525252525252525252",
+          "data_size": 1,
+          "prefix_size": 81,
+          "metadata_format": 81,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5252525252525252525252525252525252525252525252525252525252525252",
+          "data_tree_root": "5353535353535353535353535353535353535353535353535353535353535353",
+          "data_size": 2,
+          "prefix_size": 82,
+          "metadata_format": 82,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5353535353535353535353535353535353535353535353535353535353535353",
+          "data_tree_root": "5454545454545454545454545454545454545454545454545454545454545454",
+          "data_size": 3,
+          "prefix_size": 83,
+          "metadata_format": 83,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5454545454545454545454545454545454545454545454545454545454545454",
+          "data_tree_root": "5555555555555555555555555555555555555555555555555555555555555555",
+          "data_size": 4,
+          "prefix_size": 84,
+          "metadata_format": 84,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5555555555555555555555555555555555555555555555555555555555555555",
+          "data_tree_root": "5656565656565656565656565656565656565656565656565656565656565656",
+          "data_size": 5,
+          "prefix_size": 85,
+          "metadata_format": 85,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5656565656565656565656565656565656565656565656565656565656565656",
+          "data_tree_root": "5757575757575757575757575757575757575757575757575757575757575757",
+          "data_size": 6,
+          "prefix_size": 86,
+          "metadata_format": 86,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5757575757575757575757575757575757575757575757575757575757575757",
+          "data_tree_root": "5858585858585858585858585858585858585858585858585858585858585858",
+          "data_size": 7,
+          "prefix_size": 87,
+          "metadata_format": 87,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5858585858585858585858585858585858585858585858585858585858585858",
+          "data_tree_root": "5959595959595959595959595959595959595959595959595959595959595959",
+          "data_size": 8,
+          "prefix_size": 88,
+          "metadata_format": 88,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5959595959595959595959595959595959595959595959595959595959595959",
+          "data_tree_root": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+          "data_size": 9,
+          "prefix_size": 89,
+          "metadata_format": 89,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+          "data_tree_root": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b",
+          "data_size": 1,
+          "prefix_size": 90,
+          "metadata_format": 90,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b",
+          "data_tree_root": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+          "data_size": 2,
+          "prefix_size": 91,
+          "metadata_format": 91,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+          "data_tree_root": "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+          "data_size": 3,
+          "prefix_size": 92,
+          "metadata_format": 92,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d",
+          "data_tree_root": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+          "data_size": 4,
+          "prefix_size": 93,
+          "metadata_format": 93,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+          "data_tree_root": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+          "data_size": 5,
+          "prefix_size": 94,
+          "metadata_format": 94,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+          "data_tree_root": "6060606060606060606060606060606060606060606060606060606060606060",
+          "data_size": 6,
+          "prefix_size": 95,
+          "metadata_format": 95,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "6060606060606060606060606060606060606060606060606060606060606060",
+          "data_tree_root": "6161616161616161616161616161616161616161616161616161616161616161",
+          "data_size": 7,
+          "prefix_size": 96,
+          "metadata_format": 96,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "6161616161616161616161616161616161616161616161616161616161616161",
+          "data_tree_root": "6262626262626262626262626262626262626262626262626262626262626262",
+          "data_size": 8,
+          "prefix_size": 97,
+          "metadata_format": 97,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "6262626262626262626262626262626262626262626262626262626262626262",
+          "data_tree_root": "6363636363636363636363636363636363636363636363636363636363636363",
+          "data_size": 9,
+          "prefix_size": 98,
+          "metadata_format": 98,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "6363636363636363636363636363636363636363636363636363636363636363",
+          "data_tree_root": "6464646464646464646464646464646464646464646464646464646464646464",
+          "data_size": 1,
+          "prefix_size": 99,
+          "metadata_format": 99,
+          "chunk_size": 4
+        }
+      ],
+      "root": "ec282bd0a0cc591087d9d5fe801eb123a9ac36b3dabfb520eb8e4a554b761e0f",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 166,
+          "proof": "000000000000000000000000000000a65611e51d1a02a7f29943578b25976cbfcd1e8b68991611c9c2e54f23a5db0e6591120ddd58ed6755cd4669af18ba0da36e08f10a2747212929fb9d39854083add8ee43702f4e07afd9547a922d87db58576da091f052cde76eede5ae6a05f3e5e3c0be51f7837b5f69b11d0c94d1e9fac769a46f749095611c5b14f84962b74ddf39266cd2f6cd04ae1859237cddb837d4ebbeb49ac851ef0c28868f3249ceafb760c36c52ce92dcda1517029dc8575dcd8278a6f546572decf110604affabac8f4ed7be0ab15a8858f9a08fa8ace7fe3d75f422ace919a5d9fadb1a9bb55c81"
+        },
+        {
+          "entry_index": 50,
+          "start": 81,
+          "end": 83,
+          "block_total_chunks": 166,
+          "proof": "000000000000005100000000000000a682ab978e7ab3dcf7c6d6ea0b6602a0011ae84b2516becd3af1dda6aaf48ee12d60c94903a91b14995657329402c800ec13ed7ff0b4bbeffe7fc4ae11d4830a71d28363165161f821805a14e0a4ec286020ce744351b43b5772789356828ccc6053efbdd3178c2b43516679c69d5291daf7a0d1783ea21f88f26300c23697450770ba5f8e8f1a3b57e111afde88e8640a98f4be5f1da36445b4deb8cbe3fb6db6952ffa205f11da8d016c8ade8c80003a4ba0823345bfb79144216cbba76f584b8f4ed7be0ab15a8858f9a08fa8ace7fe3d75f422ace919a5d9fadb1a9bb55c81"
+        },
+        {
+          "entry_index": 99,
+          "start": 165,
+          "end": 166,
+          "block_total_chunks": 166,
+          "proof": "00000000000000a500000000000000a697cc7435d35df27af647c99e70b929fc48c5c1ae417538726dcf532022abb10200006117ec03b2f3ae52a89407034ab3a01afc01c7bbe3f8f46c99e8f7ef0304cfba95cbbe4e85c4ef63fde5ef66d28bd5fc925c438e6f3f3bc1247e0270e71bba57315cf2c496c028da9d8070bdf4644eed147e773d34417e7e05b40b8433e6"
+        }
+      ]
+    }
+  ]
+}

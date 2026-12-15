@@ -22,6 +22,7 @@ use irys_database::submodule::{
         TxLeafBinding,
     },
 };
+use irys_database::tx_path_derive::tx_path_hash;
 use irys_packing::unpack;
 use irys_types::{
     Base64, ChunkBytes, ChunkDataPath, ChunkPathHash, Config, DataCommitment, DataLedger,
@@ -120,15 +121,19 @@ fn intersect_data_runs(ranges: Vec<(u32, u32)>, map: &StorageIntervals) -> Vec<(
     merge_inclusive_ranges(intersections)
 }
 
-fn check_stored_tx_path(tx_path: &[u8], binding: &TxLeafBinding) -> eyre::Result<()> {
-    binding.check_stored_path(tx_path)
+fn check_stored_tx_path(
+    tx_path_hash: H256,
+    tx_path: &[u8],
+    binding: &TxLeafBinding,
+) -> eyre::Result<()> {
+    binding.check_stored_path(tx_path_hash, tx_path)
 }
 
 /// Data tree root and data commitment for a stored tx path.
 ///
-/// The leaf re-check binds the returned root and size to the stored leaf. It
-/// does not check a ledger root. `Ok(None)` means that the path bytes are
-/// absent. A missing binding or a leaf mismatch is corruption.
+/// The keyed binding supplies the returned root and size. This check does not
+/// check a ledger root. `Ok(None)` means that the path bytes are absent. A
+/// missing binding or a key mismatch is corruption.
 fn data_root_for_tx_path_hash(
     tx: &dyn SubmoduleRead,
     tx_path_hash: irys_types::TxPathHash,
@@ -143,7 +148,7 @@ fn data_root_for_tx_path_hash(
     let binding = tx
         .get_tx_leaf_binding(tx_path_hash)?
         .ok_or_eyre("missing tx_path binding for stored tx_path")?;
-    check_stored_tx_path(&tx_path, &binding)?;
+    check_stored_tx_path(tx_path_hash, &tx_path, &binding)?;
 
     Ok(Some((
         DataTreeRoot(binding.data_tree_root),
@@ -180,11 +185,14 @@ fn metas_in_tx(
     index_read_metrics::note("offset_walk");
     let rows = tx.path_hashes_in_inclusive_range(start, end)?;
     let placements = tx.placements_in_range(start, end, geometry)?;
-    let mut noted_roots: HashMap<DataCommitment, ()> = HashMap::new();
+    let mut bound_commitments: HashMap<DataCommitment, ()> = HashMap::new();
     for placement in &placements {
         index_read_metrics::note("tx_path");
         index_read_metrics::note("tx_leaf");
-        if noted_roots.insert(placement.data_commitment, ()).is_none() {
+        if bound_commitments
+            .insert(placement.data_commitment, ())
+            .is_none()
+        {
             index_read_metrics::note("data_commitment");
         }
     }
@@ -9353,11 +9361,11 @@ impl StorageModule {
         // Use the captured slot. A later read could see a different slot and
         // back, and the equality check would then commit the wrong rows.
         let storage_range = self.ledger_range_for_assignment(&captured)?;
-        let tx_path_hash = H256::from(irys_types::hash_sha256(tx_path));
         let (partition_overlap, start_offset) =
             self.partition_overlap_in(chunk_range, storage_range)?;
         let data_commitment = data_tx.data_commitment(&self.config.data_tree_geometry());
         let binding = TxLeafBinding::from_header(ledger.get_id(), data_tx);
+        let tx_path_hash = tx_path_hash(binding.tx_entry_hash(), tx_path);
         let geometry = self.config.data_tree_geometry();
 
         // Rows are computed. The commit has not started. A test can reset
@@ -11638,27 +11646,27 @@ mod tests {
         )
     }
 
-    fn noted_binding(
+    fn stored_binding(
         data_tree_root: H256,
         tx_id: H256,
         data_size: u64,
     ) -> (TxLeafBinding, Vec<u8>) {
         let binding = test_binding(data_tree_root, tx_id, data_size);
-        let tree =
-            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
-                &[binding.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
-            )
-            .expect("positive test data size");
+        let tree = irys_types::data_tree::TxRootTree::from_entries(&[
+            binding.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())
+        ])
+        .expect("positive test data size");
         let proof = tree.proof(0).expect("one-leaf proof");
-        (binding, proof.into_bytes())
+        (binding, proof)
     }
 
     #[test]
-    fn stored_noted_path_binding_rechecks_all_claims() {
+    fn stored_path_key_rechecks_all_claims() {
         let data_root = H256::repeat_byte(1);
         let tx_id = H256::repeat_byte(2);
-        let (binding, proof) = noted_binding(data_root, tx_id, 64);
-        check_stored_tx_path(&proof, &binding).expect("the stored path is valid");
+        let (binding, proof) = stored_binding(data_root, tx_id, 64);
+        let path_hash = tx_path_hash(binding.tx_entry_hash(), &proof);
+        check_stored_tx_path(path_hash, &proof, &binding).expect("the stored path is valid");
 
         for corrupt in [
             TxLeafBinding {
@@ -11686,11 +11694,11 @@ mod tests {
                 ..binding
             },
         ] {
-            assert!(check_stored_tx_path(&proof, &corrupt).is_err());
+            assert!(check_stored_tx_path(path_hash, &proof, &corrupt).is_err());
         }
 
         for malformed in [&[][..], &proof[..proof.len() - 1]] {
-            assert!(check_stored_tx_path(malformed, &binding).is_err());
+            assert!(check_stored_tx_path(path_hash, malformed, &binding).is_err());
         }
     }
 
@@ -13746,7 +13754,7 @@ mod tests {
     fn seed_mixed_index(module: &StorageModule) -> eyre::Result<SeededIndex> {
         let tx_hash = H256::repeat_byte(9);
         let data_root = H256::repeat_byte(4);
-        let (leaf, tx_path) = noted_binding(data_root, H256::repeat_byte(1), 64);
+        let (leaf, tx_path) = stored_binding(data_root, H256::repeat_byte(1), 64);
         let data_commitment = leaf.data_commitment(&module.config.data_tree_geometry());
         let info = DataRootInfo {
             start_offset: RelativeChunkOffset(1),
@@ -14269,7 +14277,7 @@ mod tests {
                 let offset = PartitionChunkOffset::from(2);
                 let tx_hash = H256::repeat_byte(9);
                 let data_root = H256::repeat_byte(4);
-                let (leaf, tx_path) = noted_binding(data_root, H256::repeat_byte(1), 64);
+                let (leaf, tx_path) = stored_binding(data_root, H256::repeat_byte(1), 64);
                 // RocksDB v1 writes the interval only when this batch also stores
                 // the leaf. That interval is what lets a pre-clear proof commit
                 // on RocksDB. MDBX stores the proof either way.
@@ -14397,7 +14405,7 @@ mod tests {
     fn seed_proof_coverage(storage: &StorageModule) -> eyre::Result<()> {
         let tx_hash = H256::repeat_byte(9);
         let data_root = H256::repeat_byte(4);
-        let (leaf, tx_path) = noted_binding(data_root, H256::repeat_byte(1), 64);
+        let (leaf, tx_path) = stored_binding(data_root, H256::repeat_byte(1), 64);
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         submodule.db.update(|tx| {
             tx.add_full_tx_path(tx_hash, tx_path)?;

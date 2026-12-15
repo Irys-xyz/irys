@@ -1,7 +1,12 @@
 # Ledger transaction root
 
-Each data-ledger entry has a `tx_root`. The root commits to the ordered
-transactions in that ledger entry. An empty ledger has `tx_root = 0x00...00`.
+Each data-ledger entry has a `tx_root`. It commits to the ordered transactions
+in that block ledger. An empty ledger has a root of 32 zero bytes.
+
+The tree uses the RFC 9162 shape. Plain 32-byte siblings keep paths small. The
+block validator rebuilds the root and the ledger total from the ordered
+transaction list. This validation supplies the range-order guarantee that a
+plain inclusion path does not supply by itself.
 
 The node uses this format for every block, with no fork switch. This is safe
 because no existing block has a non-empty data ledger: mainnet has only
@@ -13,32 +18,21 @@ validate.
 
 ## Transaction entry
 
-The transaction-entry name is `irys/l1/tx-root/v1/tx-entry`. The node name
-table is in `crates/data-tree/docs/spec.md` section 3.
-
-For transaction `tx` in ledger `ledger_id`, the tx entry is:
+For transaction `tx` in `ledger_id`, define:
 
 ```text
-tagged_hash("irys/l1/tx-root/v1/tx-entry",
+entry = tagged_hash("irys/l1/tx-root/v2/tx-entry",
   be32(ledger_id)
   || tx.id[32]
   || data_tree_root[32]
   || be64(data_size)
   || be64(prefix_size)
-  || u8(metadata_format)
-)
+  || u8(metadata_format))
 ```
 
-The tagged-hash message is 85 bytes. `tagged_hash` is the BIP-340 construction
-in the data-tree spec.
-`ledger_id` is the ledger that holds the tx entry. Thus, the Submit tx entry
-and the Publish tx entry for one transaction are different.
-
-The tx entry identifies the transaction, the inclusion ledger, the data tree, the
-raw data size, and the prefix format. A receipt verifier can use the receipt,
-the signed block header, and the previous block's ledger total from a trusted
-index. The verifier does not need a transaction-header lookup or a
-transaction-signature check.
+The message is 85 bytes. The tagged hash uses the BIP-340 construction from
+the data-tree spec. The ledger ID makes Submit and Publish entries different.
+The chunk size is trusted consensus geometry. It is not part of this message.
 
 ## Prefix commitment decision
 
@@ -60,43 +54,91 @@ formats change in place. The current `DatabaseVersion` is V6. A database
 written by an earlier build of this branch line that contains data transactions
 is not supported and must be wiped. There is no migration.
 
-## Tree and path
+## Tree and root
 
-The node makes a noted tree as specified in
-`crates/data-tree/docs/spec.md` section 13. The leaves have ledger transaction
-order. Each leaf size is `ceil(data_size / chunk_size)`. The note is the
-cumulative chunk count within the block ledger entry. Zero leaves give a root
-of 32 zero bytes. The count wrapper is not applied.
+Let `N` be the transaction count. For each transaction in ledger order:
 
-The tree uses `irys/l1/tx-root/v1/leaf`, `irys/l1/tx-root/v1/node`, and
-`irys/l1/tx-root/v1/count`. The Bundle V2 codec's root in the gateway uses its
-own names, so its proofs do not verify as node `tx_root` proofs.
+```text
+width = ceil(data_size / chunk_size)
+start = sum of all earlier widths
+end = start + width
 
-The noted tree does not accept a zero-size leaf. Structural transaction
-validation rejects `data_size == 0` before the mempool or a block producer can
-use the transaction.
+leaf = tagged_hash("irys/l1/tx-root/v2/leaf",
+  entry || be64(start) || be64(end))
+node = tagged_hash("irys/l1/tx-root/v2/node", left || right)
+```
 
-A `tx_path` is `NotedTree::proof(leaf_index)`. A verifier gets `leaf_index`
-and `leaf_count` from trusted block data. The verifier must not get either
-value from the proof. The count root binds `leaf_count` into `tx_root`, so a
-wrong count fails even when it gives the same proof shape.
+The builder rejects a zero chunk size, zero data size, a count above
+`u32::MAX`, and an offset overflow. It combines leaves with the RFC 9162
+shape. For a non-empty tree:
 
-There are two verifier forms:
+```text
+tx_root = tagged_hash("irys/l1/tx-root/v2/count",
+  inner_root || be32(N) || be64(block_total_chunks))
+```
 
-- `verify_tx_root_proof` opens the path against the trusted root. It then
-  checks the complete `TxRootEntry` value and the
-  `end - start == ceil(data_size / chunk_size)` width, in that order. It
-  returns the `[start, end)` range from the path notes. Receipt verification
-  uses this form. It adds the trusted previous ledger total to both bounds,
-  rejects an end past the current total, and requires the last leaf to end at
-  the current total.
-- `verify_tx_root_proof_at_offset` first derives the transaction chunk count
-  and uses checked addition to derive the expected end. It then runs
-  `verify_tx_root_proof` and requires the returned range to equal the trusted
-  expected range. PoA and stored-path verification use this form. PoA selects
-  the owning transaction from the same trusted chunk layout.
+`block_total_chunks` is the sum of all widths. For `N == 0`, `tx_root` is 32
+zero bytes and the node does not hash a count message. Block validation must
+still recompute `total_chunks`; the zero root does not bind an empty block
+total.
+
+## Path format
+
+A transaction path has this exact form:
+
+```text
+be64(start) || be64(block_total_chunks) || siblings
+```
+
+Siblings are 32-byte hashes in leaf-to-root order. The exact length is:
+
+```text
+16 + 32 * depth(leaf_index, N)
+```
+
+`leaf_index` and `N` are verifier inputs. They are not path fields. The
+verifier derives every direction from only `(leaf_index, N)`.
+
+The verifier checks the count and index, then the exact path length before it
+hashes. It checks trusted geometry and uses overflow-safe ceiling division. It
+derives `end = start + width`, requires `end <= block_total_chunks`, requires
+the first leaf to start at 0, and requires the last leaf to end at the block
+total. It then rebuilds the leaf, climbs the RFC 9162 path, applies the count
+hash, and compares the trusted root. The at-offset form also requires `start`
+to equal the trusted block-relative offset. Both forms return `[start, end)`
+and the authenticated block total.
+
+Geometry always comes from a trusted source. A proof does not select the
+chunk size.
+
+## Range guarantee
+
+A plain path proves only one leaf and its bound `start` and `end`. It does not
+prove that all ranges in a root from an unvalidated block are ordered and do
+not overlap. Internal offset boundaries are not in the path.
+
+Consensus block validation rebuilds the root from the ordered transaction
+list. Under that validated root, a transaction owns ledger offset `X` when
+`start <= X < end`. A middle-leaf proof from an unvalidated malformed root can
+hide an overlap or a gap in another leaf.
+
+Ranges count chunks, not raw bytes. A path does not prove the raw byte offset
+of a transaction in the block or the raw byte total of the block. Those values
+need the `data_size` of every earlier transaction. The ledger allocates whole
+chunks, so no consensus rule uses raw byte offsets.
+
+No fraud proof for a malformed range layout is defined. One can be added
+later without a tree-format change. Each leaf already binds its `start` and
+`end`, and the count root binds `N` and `block_total_chunks`.
 
 ## Stored path binding
+
+Plain one-leaf trees with the same width can have equal path bytes because a
+path does not contain its leaf. A path store therefore uses this key:
+
+```text
+SHA-256(tx_entry_hash || wire_path)
+```
 
 The V5 submodule record stores the inputs of one tx entry:
 
@@ -111,25 +153,24 @@ Their tx-entry message uses 85 bytes. The compact record also stores its flag
 header. The record does not store `data_commitment`,
 `tx_root`, the tx-entry value, `leaf_index`, or `leaf_count`.
 
-When the node reads a stored `tx_path`, it first checks the path format. The
-path length must be more than zero and must be a multiple of 40 bytes. The
-first 40-byte step contains the 32-byte tree-leaf value and its 8-byte note.
-The node builds the tx entry from all fields in the record. It requires this
-value to equal the value in the first step. Thus, the check binds
-`data_tree_root` and all other tx-entry inputs to the stored path.
-
-This local check does not walk the path to a `tx_root`. It does not prove the
-leaf position or the leaf count. PoA validation gets these values and the
-`tx_root` from trusted block data. It checks the full path against that root.
+The stored value is `wire_path`. A reader rebuilds the transaction entry from
+the stored binding, recomputes this key, and requires a path length of
+`16 + 32*d` for some integer `d`. This local check binds the path record to
+the transaction entry. It does not verify a root, position, or count. PoA
+validation gets these values from trusted block data and checks the full path.
 The node derives `data_commitment` from `data_tree_root` and `data_size` with
 the active consensus geometry.
 
+The RocksDB storage-module index does not persist transaction paths. Its
+`tx_path_hash` field stores the data-tree root for its existing lookup. This
+meaning does not change.
+
 ## Shared vectors
 
-The gateway vectors are in
-`crates/types/vectors/tx_root_noted.json`. A unit test generates the same JSON
-values and compares them with the file. The file includes one empty ledger.
-Its root is 32 zero bytes and it has no proofs.
+`crates/data-tree/vectors/tx_root.json` contains roots and paths for 0, 1, 2,
+3, 5, 8, and 100 entries. The generator uses the crate implementation. The
+spec-only integration reference rebuilds each value from this document and
+does not import the implementation.
 
 ## Transaction receipt
 
@@ -182,7 +223,7 @@ The receipt has these fields:
 - `dataSize`: The raw data size as a decimal JSON string.
 - `prefixSize`: The prefix size as a decimal JSON string.
 - `metadataFormat`: The metadata format as a JSON number.
-- `txPath`: The base64url, unpadded (no `=`), noted-tree proof.
+- `txPath`: The base64url, unpadded (no `=`) path bytes described above.
 
 The header verifier does these steps in this order:
 
@@ -192,23 +233,25 @@ The header verifier does these steps in this order:
 2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
    `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
    length from the signed header.
-3. Open `txPath` with the trusted root, position, and count. Require the opened
-   entry to equal the entry rebuilt from the receipt fields. Require the path's
-   noted range width to equal `ceil(dataSize / chunk_size)`. The block chunk
-   range comes from these path notes. It does not come from a receipt field.
-4. Add the trusted previous ledger total to both range bounds with checked
-   addition. Require the absolute end to be at or before the current header's
-   signed ledger `total_chunks`. If this is the last leaf, require the absolute
-   end to equal that signed `total_chunks` value.
+3. Subtract the trusted previous ledger total from the current header's signed
+   ledger `total_chunks` with checked subtraction. The result is the trusted
+   block total.
+4. Open `txPath` with the trusted root, position, and count, and with the entry
+   rebuilt from the receipt fields. Require the path's block total to equal the
+   trusted block total. The block chunk range comes from the bound start and
+   the width `ceil(dataSize / chunk_size)`. It does not come from a receipt
+   field.
+5. Add the trusted previous ledger total to the range start. The result is the
+   absolute ledger chunk offset.
 
 The anchor verifier takes a `TxRootAnchor` with `block_hash`, `ledger_id`,
 `tx_root`, `total_chunks`, and `previous_total_chunks`. Every field must come
 from the caller's trusted block index. It checks that the block hash and ledger
-ID match the receipt. It then runs steps 3 and 4 with
+ID match the receipt. It then runs steps 3 to 5 with
 the anchor root and totals and with the receipt's `leafIndex` and `leafCount`.
 It requires `leafIndex < leafCount`; both values are in the `u32` range.
 
-The receipt position and count are safe hints. The noted count root binds
+The receipt position and count are safe hints. The count root binds
 `leafCount`, so another count cannot verify against the trusted `tx_root`.
 `leafIndex` selects the opened leaf. Another index either makes the path fail
 or opens another transaction entry. That entry cannot equal this receipt's
@@ -227,5 +270,14 @@ The node builds `txPath` again from the transaction headers in the selected
 block ledger and encodes only the requested leaf's path. It checks the new root
 against the signed block header. It does not read or unpack data chunks.
 
+To prove that a transaction owns an absolute ledger offset `X`, verify the
+receipt and subtract the trusted previous total from `X`. Then require the
+result to be in the returned half-open range.
+
 A receipt proves inclusion only. To prove data content, fetch the chunks in a
 separate read and check each chunk against `dataRoot` with its data path.
+
+## PoA
+
+PoA validation uses the at-offset verifier. It also requires the proved
+block total to equal the trusted block ledger total minus the previous total.

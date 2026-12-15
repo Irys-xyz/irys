@@ -1939,15 +1939,14 @@ mod tests {
 
     fn leaf_proof(data_root: H256, value: H256, data_size: u64) -> (H256, Vec<u8>, TxLeafBinding) {
         let binding = test_binding(data_root, value, data_size);
-        let tree =
-            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
-                &[binding.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
-            )
-            .expect("positive test size");
+        let tree = irys_types::data_tree::TxRootTree::from_entries(&[
+            binding.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())
+        ])
+        .expect("positive test size");
         let proof = tree.proof(0).expect("one leaf");
         (
-            H256(irys_types::hash_sha256(&proof)),
-            proof.into_bytes(),
+            crate::tx_path_derive::tx_path_hash(binding.tx_entry_hash(), &proof),
+            proof,
             binding,
         )
     }
@@ -2186,10 +2185,10 @@ mod tests {
                 )?;
                 let err = tx
                     .placement_at(PartitionChunkOffset::from(40), &Geometry::TESTING)
-                    .expect_err("a leaf that does not match the binding is corruption");
+                    .expect_err("a path key that does not match the binding is corruption");
                 assert!(
                     err.to_string()
-                        .contains("stored tx_path leaf does not match its binding")
+                        .contains("stored tx_path key does not match its binding and bytes")
                 );
                 Ok(())
             })?;

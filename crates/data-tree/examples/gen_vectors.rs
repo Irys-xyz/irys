@@ -17,9 +17,9 @@ use std::process::ExitCode;
 use irys_data_tree::{
     DataCommitment, DataPath, DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder,
     MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree, NotedTreeDomain,
-    NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TreeDomainTag, VerifyError,
-    chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf,
-    node, size_witness, verify_noted_path,
+    NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TxRootEntry, TxRootTree,
+    VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
+    ingress_range_witness, leaf, node, size_witness, verify_noted_path, verify_tx_root_path,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -102,17 +102,17 @@ impl NotedTreeDomain for VectorNotedDomain {
     }
 
     fn leaf_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/leaf");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/test/noted-tree/v1/leaf");
         &DOMAIN
     }
 
     fn node_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/node");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/test/noted-tree/v1/node");
         &DOMAIN
     }
 
     fn count_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/count");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/test/noted-tree/v1/count");
         &DOMAIN
     }
 }
@@ -280,7 +280,7 @@ const NEGATIVE_DESCRIPTION: &str = concat!(
 
 const NOTED_TREE_DESCRIPTION: &str = concat!(
     "Noted trees and leaf-to-root proofs (spec §10, §13). ",
-    "These cases use the node tx_root leaf, node, and count domains. ",
+    "These cases use a test-only leaf, node, and count domain. ",
     "Positive trees have 0, 1, 2, 3, 5, and 8 leaves. ",
     "The empty tree root is 32 zero bytes and has no proof. ",
     "Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. ",
@@ -288,6 +288,15 @@ const NOTED_TREE_DESCRIPTION: &str = concat!(
     "Negative cases record the exact NotedError variant. ",
     "The note-rule cases use the count root of the mutated proof. ",
     "Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
+);
+
+const TX_ROOT_DESCRIPTION: &str = concat!(
+    "Plain RFC 9162 transaction roots and leaf-to-root paths (spec §10, §13.5). ",
+    "Trees have 0, 1, 2, 3, 5, 8, and 100 entries. ",
+    "The empty root is 32 zero bytes and has no path. ",
+    "Each non-empty tree has paths for its first, middle, and last entries. ",
+    "Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. ",
+    "The chunk size is 4 for every entry."
 );
 
 fn main() -> ExitCode {
@@ -315,6 +324,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         &out_dir,
         "noted_tree.json",
         &group(NOTED_TREE_DESCRIPTION, None, noted_tree_cases()),
+    )?;
+    write_group(
+        &out_dir,
+        "tx_root.json",
+        &group(TX_ROOT_DESCRIPTION, None, tx_root_cases()),
     )?;
     let ingress = ingress_cases();
     write_group(
@@ -740,6 +754,65 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
     cases
 }
 
+fn tx_root_cases() -> Vec<TxRootCase> {
+    [0_usize, 1, 2, 3, 5, 8, 100]
+        .into_iter()
+        .map(|entry_count| {
+            let entries: Vec<TxRootEntry> = (0..entry_count).map(tx_root_entry).collect();
+            let tree = TxRootTree::from_entries(&entries).expect("vector entries are valid");
+            let mut indexes = if entry_count == 0 {
+                Vec::new()
+            } else {
+                vec![0, entry_count / 2, entry_count - 1]
+            };
+            indexes.sort_unstable();
+            indexes.dedup();
+            let proofs = indexes
+                .into_iter()
+                .map(|entry_index| {
+                    let proof = tree.proof(entry_index).expect("index is in range");
+                    let (range, block_total_chunks) = verify_tx_root_path(
+                        &tree.root(),
+                        entry_index,
+                        entries.len(),
+                        &proof,
+                        &entries[entry_index],
+                    )
+                    .expect("generated path verifies");
+                    TxRootProofVector {
+                        entry_index,
+                        start: range.start,
+                        end: range.end,
+                        block_total_chunks,
+                        proof: hex_of(proof),
+                    }
+                })
+                .collect();
+            TxRootCase {
+                name: format!("{entry_count}_entries"),
+                entries: entries.into_iter().map(Into::into).collect(),
+                root: hex_of(tree.root()),
+                proofs,
+            }
+        })
+        .collect()
+}
+
+fn tx_root_entry(entry_index: usize) -> TxRootEntry {
+    let index = u64::try_from(entry_index).expect("vector index fits u64");
+    let byte = u8::try_from(entry_index % 251).expect("modulo 251 fits u8");
+    let root_byte = u8::try_from((entry_index + 1) % 251).expect("modulo 251 fits u8");
+    TxRootEntry {
+        ledger_id: 1,
+        tx_id: [byte; HASH_SIZE],
+        data_tree_root: [root_byte; HASH_SIZE],
+        data_size: index % 9 + 1,
+        prefix_size: index,
+        metadata_format: byte,
+        chunk_size: 4,
+    }
+}
+
 fn noted_leaves(leaf_count: usize) -> Vec<NotedLeafVector> {
     (0..leaf_count)
         .map(|leaf_index| {
@@ -838,7 +911,10 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
     let (value, end) = proof[..40].split_at(HASH_SIZE);
     let value: [u8; HASH_SIZE] = value.try_into().expect("the leaf value is one hash");
     let end = u64::from_be_bytes(end.try_into().expect("the leaf note is u64"));
-    let mut inner = tagged_digest(TreeDomainTag::TxRootLeaf, &[&value, &end.to_be_bytes()]);
+    let mut inner = tagged_digest(
+        "irys/test/noted-tree/v1/leaf",
+        &[&value, &end.to_be_bytes()],
+    );
     assert!(
         proof[40..].len().is_multiple_of(40),
         "a forged proof is whole steps"
@@ -855,11 +931,11 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
         let pivot = u64::from_be_bytes(step[HASH_SIZE..].try_into().expect("a pivot is u64"));
         inner = match side {
             ForgedSiblingSide::Left => tagged_digest(
-                TreeDomainTag::TxRootNode,
+                "irys/test/noted-tree/v1/node",
                 &[sibling.as_bytes(), inner.as_bytes(), &pivot.to_be_bytes()],
             ),
             ForgedSiblingSide::Right => tagged_digest(
-                TreeDomainTag::TxRootNode,
+                "irys/test/noted-tree/v1/node",
                 &[inner.as_bytes(), sibling.as_bytes(), &pivot.to_be_bytes()],
             ),
         };
@@ -867,13 +943,13 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
     assert!(steps.next().is_none(), "the path has no step left");
     let count = u32::try_from(leaf_count).expect("a forged vector count fits u32");
     tagged_digest(
-        TreeDomainTag::TxRootCount,
+        "irys/test/noted-tree/v1/count",
         &[inner.as_bytes(), &count.to_be_bytes()],
     )
 }
 
-fn tagged_digest(tag: TreeDomainTag, parts: &[&[u8]]) -> NodeHash {
-    let tag_hash = Sha256::digest(tag.name().as_bytes());
+fn tagged_digest(tag: &str, parts: &[&[u8]]) -> NodeHash {
+    let tag_hash = Sha256::digest(tag.as_bytes());
     let mut hasher = Sha256::new();
     hasher.update(tag_hash);
     hasher.update(tag_hash);
@@ -3483,6 +3559,48 @@ struct NotedProofVector {
     value: String,
     start: u64,
     end: u64,
+    proof: String,
+}
+
+#[derive(Serialize)]
+struct TxRootCase {
+    name: String,
+    entries: Vec<TxRootEntryVector>,
+    root: String,
+    proofs: Vec<TxRootProofVector>,
+}
+
+#[derive(Serialize)]
+struct TxRootEntryVector {
+    ledger_id: u32,
+    tx_id: String,
+    data_tree_root: String,
+    data_size: u64,
+    prefix_size: u64,
+    metadata_format: u8,
+    chunk_size: u64,
+}
+
+impl From<TxRootEntry> for TxRootEntryVector {
+    fn from(entry: TxRootEntry) -> Self {
+        Self {
+            ledger_id: entry.ledger_id,
+            tx_id: hex_of(entry.tx_id),
+            data_tree_root: hex_of(entry.data_tree_root),
+            data_size: entry.data_size,
+            prefix_size: entry.prefix_size,
+            metadata_format: entry.metadata_format,
+            chunk_size: entry.chunk_size,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TxRootProofVector {
+    entry_index: usize,
+    start: u64,
+    end: u64,
+    block_total_chunks: u64,
     proof: String,
 }
 

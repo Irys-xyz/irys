@@ -25,11 +25,10 @@ use alloy_primitives::map::foldhash::HashSet;
 use alloy_primitives::{B256, TxHash, keccak256};
 use alloy_rlp::{Encodable as _, RlpDecodable, RlpEncodable};
 use derive_more::Display;
-pub use irys_data_tree::checked_tx_chunk_count;
 use irys_data_tree::{
-    NotedError, NotedProof, NotedRoot, NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry,
-    verify_noted_path,
+    NodeHash, TxRootEntry, TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset,
 };
+pub use irys_data_tree::{TxRootError, checked_tx_chunk_count};
 use irys_macros_integer_tagged::IntegerTagged;
 
 #[cfg(feature = "db")]
@@ -43,7 +42,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::sync::Arc;
-use thiserror::Error;
 use tracing::debug;
 
 pub type BlockHash = H256;
@@ -835,94 +833,48 @@ pub type TxRoot = H256;
 /// One transaction proof in a ledger `tx_root`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxRootProof {
-    /// Cumulative last chunk index of this transaction within the block ledger entry.
+    /// Last block-relative chunk index of this transaction.
     pub last_chunk_index: u64,
-    /// Noted-tree proof bytes for this transaction.
+    /// Plain RFC 9162 proof bytes for this transaction.
     pub proof: Vec<u8>,
-}
-
-/// A ledger transaction-root build or proof check failed.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum TxRootError {
-    /// The chain chunk size must be positive.
-    #[error("chunk_size must be greater than 0")]
-    ChunkSizeZero,
-    /// The noted tree rejected the leaves or proof.
-    #[error(transparent)]
-    Noted(#[from] NotedError),
-    /// The proof opened a leaf other than the transaction entry.
-    #[error("transaction-root proof opened leaf {actual} instead of {expected}")]
-    LeafMismatch { expected: H256, actual: H256 },
-    /// The proved tree leaf width differs from the transaction chunk count.
-    #[error("transaction-root proof range width is {actual}, expected {expected}")]
-    RangeWidthMismatch { expected: u64, actual: u64 },
-    /// The proof range differs from the transaction's block chunk range.
-    #[error(
-        "transaction-root proof range [{actual_start}, {actual_end}) does not match [{expected_start}, {expected_end})"
-    )]
-    ChunkRangeMismatch {
-        expected_start: u64,
-        expected_end: u64,
-        actual_start: u64,
-        actual_end: u64,
-    },
-    /// The expected transaction chunk range does not fit in `u64`.
-    #[error("transaction chunk range overflows u64")]
-    ChunkRangeOverflow,
 }
 
 /// Verify one transaction-root proof against its complete entry.
 ///
-/// Returns the chunk range committed by the path notes.
+/// Returns the block chunk range and the authenticated block total.
 pub fn verify_tx_root_proof(
-    tx_root: &NotedRoot<TxRootDomain>,
+    tx_root: &H256,
     leaf_index: usize,
     leaf_count: usize,
-    tx_path: &NotedProof<TxRootDomain>,
+    tx_path: &[u8],
     entry: &TxRootEntry,
-) -> Result<std::ops::Range<u64>, TxRootError> {
-    verify_noted_path(tx_root, leaf_index, leaf_count, tx_path, entry).map_err(
-        |error| match error {
-            NotedVerifyError::Noted(NotedError::ChunkSizeZero) => TxRootError::ChunkSizeZero,
-            NotedVerifyError::Noted(error) => TxRootError::Noted(error),
-            NotedVerifyError::EntryMismatch { expected, actual } => TxRootError::LeafMismatch {
-                expected: H256(expected),
-                actual: H256(actual),
-            },
-            NotedVerifyError::RangeWidthMismatch {
-                expected, actual, ..
-            } => TxRootError::RangeWidthMismatch { expected, actual },
-        },
+) -> Result<(std::ops::Range<u64>, u64), TxRootError> {
+    verify_tx_root_path(
+        &NodeHash::from(tx_root.0),
+        leaf_index,
+        leaf_count,
+        tx_path,
+        entry,
     )
 }
 
 /// Verify one transaction-root proof and require its path range to start at a trusted offset.
 pub fn verify_tx_root_proof_at_offset(
-    tx_root: &NotedRoot<TxRootDomain>,
+    tx_root: &H256,
     leaf_index: usize,
     leaf_count: usize,
-    tx_path: &NotedProof<TxRootDomain>,
+    tx_path: &[u8],
     entry: &TxRootEntry,
     block_chunk_offset: u64,
-) -> Result<std::ops::Range<u64>, TxRootError> {
-    let chunk_count =
-        checked_tx_chunk_count(entry.data_size, entry.chunk_size).map_err(|error| match error {
-            NotedError::ChunkSizeZero => TxRootError::ChunkSizeZero,
-            error => TxRootError::Noted(error),
-        })?;
-    let expected_end = block_chunk_offset
-        .checked_add(chunk_count)
-        .ok_or(TxRootError::ChunkRangeOverflow)?;
-    let opened = verify_tx_root_proof(tx_root, leaf_index, leaf_count, tx_path, entry)?;
-    if (opened.start, opened.end) != (block_chunk_offset, expected_end) {
-        return Err(TxRootError::ChunkRangeMismatch {
-            expected_start: block_chunk_offset,
-            expected_end,
-            actual_start: opened.start,
-            actual_end: opened.end,
-        });
-    }
-    Ok(opened)
+) -> Result<(std::ops::Range<u64>, u64), TxRootError> {
+    verify_tx_root_path_at_offset(
+        &NodeHash::from(tx_root.0),
+        leaf_index,
+        leaf_count,
+        tx_path,
+        entry,
+        block_chunk_offset,
+    )
 }
 
 #[derive(
@@ -943,7 +895,7 @@ pub fn verify_tx_root_proof_at_offset(
 pub struct DataTransactionLedger {
     /// Unique identifier for this ledger, maps to discriminant in `Ledger` enum
     pub ledger_id: u32,
-    /// Root of the noted tree built from the ledger transaction leaves.
+    /// Root of the plain RFC 9162 tree built from the ledger transaction leaves.
     pub tx_root: H256,
     /// List of transaction ids included in the block
     pub tx_ids: H256List,
@@ -1039,7 +991,7 @@ impl DataTransactionLedger {
 
     /// Compute a ledger `tx_root` and all transaction paths.
     ///
-    /// Leaves use transaction order. Notes are cumulative chunk counts. An empty
+    /// Leaves use transaction order and block-relative chunk ranges. An empty
     /// ledger keeps the protocol value `H256::zero()`.
     pub fn merklize_tx_root(
         ledger_id: u32,
@@ -1047,21 +999,20 @@ impl DataTransactionLedger {
         chunk_size: u64,
     ) -> Result<(H256, Vec<TxRootProof>), TxRootError> {
         let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
-        let tree =
-            NotedTree::<TxRootDomain>::from_entries(&entries).map_err(|error| match error {
-                NotedError::ChunkSizeZero => TxRootError::ChunkSizeZero,
-                error => TxRootError::Noted(error),
-            })?;
+        let tree = TxRootTree::from_entries(&entries)?;
         let mut proofs = Vec::with_capacity(data_txs.len());
         let mut end = 0_u64;
         for (leaf_index, tx) in data_txs.iter().enumerate() {
             let chunk_count = checked_tx_chunk_count(tx.data_size, chunk_size)?;
             end = end
                 .checked_add(chunk_count)
-                .ok_or(NotedError::OffsetOverflow { leaf_index })?;
+                .ok_or(TxRootError::ChunkRangeOverflow {
+                    start: end,
+                    width: chunk_count,
+                })?;
             proofs.push(TxRootProof {
                 last_chunk_index: end - 1,
-                proof: tree.proof(leaf_index)?.into_bytes(),
+                proof: tree.proof(leaf_index)?,
             });
         }
         Ok((H256(*tree.root().as_bytes()), proofs))
@@ -1074,11 +1025,7 @@ impl DataTransactionLedger {
         chunk_size: u64,
     ) -> Result<H256, TxRootError> {
         let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
-        let tree =
-            NotedTree::<TxRootDomain>::from_entries(&entries).map_err(|error| match error {
-                NotedError::ChunkSizeZero => TxRootError::ChunkSizeZero,
-                error => TxRootError::Noted(error),
-            })?;
+        let tree = TxRootTree::from_entries(&entries)?;
         Ok(H256(*tree.root().as_bytes()))
     }
 }
@@ -1919,38 +1866,11 @@ mod tests {
     use super::*;
     use alloy_primitives::{Signature, keccak256};
     use alloy_rlp::Decodable;
-    use irys_data_tree::NotedTreeDomain;
     use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
     use serde_json;
     use zerocopy::IntoBytes as _;
 
     const TX_ROOT_TEST_CHUNK_SIZE: u64 = 4;
-
-    enum WrongWidthTxRootDomain {}
-
-    impl NotedTreeDomain for WrongWidthTxRootDomain {
-        type Entry = (TxRootEntry, u64);
-
-        fn leaf_value(entry: &Self::Entry) -> [u8; 32] {
-            irys_data_tree::tx_entry_hash(&entry.0)
-        }
-
-        fn leaf_size(entry: &Self::Entry) -> Result<u64, NotedError> {
-            Ok(entry.1)
-        }
-
-        fn leaf_hash_domain() -> &'static irys_data_tree::TaggedHashDomain {
-            TxRootDomain::leaf_hash_domain()
-        }
-
-        fn node_hash_domain() -> &'static irys_data_tree::TaggedHashDomain {
-            TxRootDomain::node_hash_domain()
-        }
-
-        fn count_hash_domain() -> &'static irys_data_tree::TaggedHashDomain {
-            TxRootDomain::count_hash_domain()
-        }
-    }
 
     #[test]
     fn poa_data_rlp_round_trip_includes_chunk() {
@@ -2328,21 +2248,20 @@ mod tests {
         let (tx_root, proofs) =
             DataTransactionLedger::merklize_tx_root(0, &txs, TX_ROOT_TEST_CHUNK_SIZE).unwrap();
 
-        let typed_root = NotedRoot::<TxRootDomain>::from_header(tx_root.0);
         let mut block_chunk_offset = 0;
         for (leaf_index, proof) in proofs.into_iter().enumerate() {
-            let typed_proof = NotedProof::<TxRootDomain>::from_block(proof.proof);
             let entry =
                 DataTransactionLedger::tx_root_entry(0, &txs[leaf_index], TX_ROOT_TEST_CHUNK_SIZE);
-            let opened = verify_tx_root_proof_at_offset(
-                &typed_root,
+            let (opened, block_total) = verify_tx_root_proof_at_offset(
+                &tx_root,
                 leaf_index,
                 txs.len(),
-                &typed_proof,
+                &proof.proof,
                 &entry,
                 block_chunk_offset,
             )
             .unwrap();
+            assert_eq!(block_total, 160);
             block_chunk_offset = opened.end;
         }
     }
@@ -2515,27 +2434,6 @@ mod tests {
         })
     }
 
-    fn vector_tx(
-        id: u8,
-        data_tree_root: u8,
-        data_size: u64,
-        prefix_size: u64,
-        metadata_format: u8,
-    ) -> DataTransactionHeader {
-        let tx = DataTransactionHeaderV1 {
-            id: H256::repeat_byte(id),
-            data_tree_root: DataTreeRoot(H256::repeat_byte(data_tree_root)),
-            data_size,
-            prefix_size,
-            metadata_format,
-            ..Default::default()
-        };
-        DataTransactionHeader::V1(crate::DataTransactionHeaderV1WithMetadata {
-            tx,
-            metadata: crate::DataTransactionMetadata::new(),
-        })
-    }
-
     fn independent_tx_root_message(ledger_id: u32, tx: &DataTransactionHeader) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(85);
         bytes.extend_from_slice(&ledger_id.to_be_bytes());
@@ -2567,348 +2465,6 @@ mod tests {
             DataTransactionLedger::tx_entry_hash(ledger_id, &tx),
             independent_tagged_hash(irys_data_tree::TreeDomainTag::TxEntry.name(), &message)
         );
-    }
-
-    fn tx_root_vector_json() -> serde_json::Value {
-        use serde_json::json;
-
-        let shared = vector_tx(0x11, 0x21, 3, 2, 1);
-        let second = vector_tx(0x12, 0x22, 5, 3, 2);
-        let third = vector_tx(0x13, 0x23, 9, 4, 3);
-        let exact_one_chunk = vector_tx(0x14, 0x24, 4, 4, 4);
-        let exact_two_chunks = vector_tx(0x15, 0x25, 8, 8, 5);
-        let leaf_cases = [
-            ("same_tx_publish", DataLedger::Publish.get_id(), &shared),
-            ("same_tx_submit", DataLedger::Submit.get_id(), &shared),
-            ("second_tx_submit", DataLedger::Submit.get_id(), &second),
-            (
-                "exact_one_chunk_submit",
-                DataLedger::Submit.get_id(),
-                &exact_one_chunk,
-            ),
-            (
-                "exact_two_chunks_submit",
-                DataLedger::Submit.get_id(),
-                &exact_two_chunks,
-            ),
-        ];
-        let leaf_vectors: Vec<_> = leaf_cases
-            .into_iter()
-            .map(|(name, ledger_id, tx)| {
-                let message = independent_tx_root_message(ledger_id, tx);
-                json!({
-                    "name": name,
-                    "ledger_id": ledger_id,
-                    "tx_id": hex::encode(tx.id.as_bytes()),
-                    "data_tree_root": hex::encode(tx.data_tree_root.0.as_bytes()),
-                    "data_size": tx.data_size,
-                    "prefix_size": tx.prefix_size,
-                    "metadata_format": tx.metadata_format,
-                    "message_hex": hex::encode(&message),
-                    "leaf_hex": hex::encode(DataTransactionLedger::tx_entry_hash(ledger_id, tx).0),
-                })
-            })
-            .collect();
-
-        let headers = vec![shared.clone(), second.clone(), third.clone()];
-        let ledger_id = DataLedger::Submit.get_id();
-        let (root, proofs) =
-            DataTransactionLedger::merklize_tx_root(ledger_id, &headers, TX_ROOT_TEST_CHUNK_SIZE)
-                .unwrap();
-        let leaves: Vec<_> = headers
-            .iter()
-            .map(|tx| hex::encode(DataTransactionLedger::tx_entry_hash(ledger_id, tx).0))
-            .collect();
-        let mut start = 0_u64;
-        let paths: Vec<_> = proofs
-            .iter()
-            .enumerate()
-            .map(|(leaf_index, proof)| {
-                let end = start
-                    + headers[leaf_index]
-                        .data_size
-                        .div_ceil(TX_ROOT_TEST_CHUNK_SIZE);
-                let value = json!({
-                    "leaf_index": leaf_index,
-                    "leaf_count": headers.len(),
-                    "tx_path_hex": hex::encode(&proof.proof),
-                    "expected_start": start,
-                    "expected_end": end,
-                });
-                start = end;
-                value
-            })
-            .collect();
-
-        let typed_root = NotedRoot::<TxRootDomain>::from_header(root.0);
-        let typed_proof = NotedProof::<TxRootDomain>::from_block(proofs[1].proof.clone());
-        let second_entry =
-            DataTransactionLedger::tx_root_entry(ledger_id, &second, TX_ROOT_TEST_CHUNK_SIZE);
-        let honest = verify_tx_root_proof_at_offset(
-            &typed_root,
-            1,
-            headers.len(),
-            &typed_proof,
-            &second_entry,
-            1,
-        )
-        .unwrap();
-        assert_eq!(honest, 1..3);
-        assert_ne!(
-            DataTransactionLedger::tx_entry_hash(ledger_id, &second).0,
-            DataTransactionLedger::tx_entry_hash(DataLedger::Publish.get_id(), &second).0,
-            "the wrong ledger must cause a leaf mismatch"
-        );
-        assert_ne!(
-            DataTransactionLedger::tx_entry_hash(ledger_id, &second).0,
-            DataTransactionLedger::tx_entry_hash(ledger_id, &third).0,
-            "the wrong transaction must cause a leaf mismatch"
-        );
-        assert_ne!(
-            honest.end - honest.start,
-            second.data_size.div_ceil(TX_ROOT_TEST_CHUNK_SIZE) + 1
-        );
-        assert!(
-            verify_tx_root_proof_at_offset(
-                &typed_root,
-                0,
-                headers.len(),
-                &typed_proof,
-                &second_entry,
-                1,
-            )
-            .is_err()
-        );
-        assert!(
-            verify_tx_root_proof_at_offset(
-                &typed_root,
-                1,
-                headers.len() - 1,
-                &typed_proof,
-                &second_entry,
-                1,
-            )
-            .is_err()
-        );
-
-        let (empty_root, empty_paths) =
-            DataTransactionLedger::merklize_tx_root(ledger_id, &[], TX_ROOT_TEST_CHUNK_SIZE)
-                .unwrap();
-        assert_eq!(empty_root, H256::zero());
-        assert!(empty_paths.is_empty());
-
-        let tree_vector = |name: &str, headers: &[DataTransactionHeader]| {
-            let (root, proofs) = DataTransactionLedger::merklize_tx_root(
-                ledger_id,
-                headers,
-                TX_ROOT_TEST_CHUNK_SIZE,
-            )
-            .unwrap();
-            let mut start = 0_u64;
-            let paths = proofs
-                .iter()
-                .enumerate()
-                .map(|(leaf_index, proof)| {
-                    let end = start
-                        + headers[leaf_index]
-                            .data_size
-                            .div_ceil(TX_ROOT_TEST_CHUNK_SIZE);
-                    let value = json!({
-                        "leaf_index": leaf_index,
-                        "leaf_count": headers.len(),
-                        "tx_path_hex": hex::encode(&proof.proof),
-                        "expected_start": start,
-                        "expected_end": end,
-                    });
-                    start = end;
-                    value
-                })
-                .collect::<Vec<_>>();
-            json!({
-                "name": name,
-                "ledger_id": ledger_id,
-                "leaves_hex": headers.iter().map(|tx| hex::encode(DataTransactionLedger::tx_entry_hash(ledger_id, tx).0)).collect::<Vec<_>>(),
-                "chunk_counts": headers.iter().map(|tx| tx.data_size.div_ceil(TX_ROOT_TEST_CHUNK_SIZE)).collect::<Vec<_>>(),
-                "root_hex": hex::encode(root.0),
-                "paths": paths,
-            })
-        };
-        let exact_multiple_tree_vectors = vec![
-            tree_vector(
-                "one_leaf_exact_chunk",
-                std::slice::from_ref(&exact_one_chunk),
-            ),
-            tree_vector(
-                "two_leaves_exact_chunks",
-                &[exact_one_chunk.clone(), exact_two_chunks.clone()],
-            ),
-        ];
-
-        let entries = headers
-            .iter()
-            .map(|tx| DataTransactionLedger::tx_root_entry(ledger_id, tx, TX_ROOT_TEST_CHUNK_SIZE))
-            .collect::<Vec<_>>();
-        let wrong_width_entries = entries
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, entry)| {
-                let width = checked_tx_chunk_count(entry.data_size, entry.chunk_size).unwrap();
-                (entry, if index == 1 { width + 1 } else { width })
-            })
-            .collect::<Vec<_>>();
-        let wrong_width_tree =
-            NotedTree::<WrongWidthTxRootDomain>::from_entries(&wrong_width_entries).unwrap();
-        let wrong_width_proof = wrong_width_tree.proof(1).unwrap().into_bytes();
-
-        let negative = |name: &str,
-                        root: [u8; 32],
-                        proof: &[u8],
-                        leaf_index: usize,
-                        leaf_count: usize,
-                        entry_index: usize,
-                        entry_ledger_id: u32,
-                        block_chunk_offset: u64,
-                        expected: &str| {
-            json!({
-                "name": name,
-                "root_hex": hex::encode(root),
-                "tx_path_hex": hex::encode(proof),
-                "leaf_index": leaf_index,
-                "leaf_count": leaf_count,
-                "entry_index": entry_index,
-                "entry_ledger_id": entry_ledger_id,
-                "block_chunk_offset": block_chunk_offset,
-                "expected": expected,
-            })
-        };
-
-        json!({
-            "format": "irys-tx-root-noted-v5",
-            "verification_order": ["entry_value", "range_width", "chunk_range"],
-            "tx_entry_name": irys_data_tree::TreeDomainTag::TxEntry.name(),
-            "tree_domain_names": {
-                "leaf": irys_data_tree::TreeDomainTag::TxRootLeaf.name(),
-                "node": irys_data_tree::TreeDomainTag::TxRootNode.name(),
-                "count": irys_data_tree::TreeDomainTag::TxRootCount.name(),
-            },
-            "chunk_size": TX_ROOT_TEST_CHUNK_SIZE,
-            "leaf_vectors": leaf_vectors,
-            "empty_ledger": {
-                "ledger_id": ledger_id,
-                "root_hex": hex::encode(empty_root.0),
-                "paths": [],
-            },
-            "tree_vector": {
-                "ledger_id": ledger_id,
-                "leaves_hex": leaves,
-                "chunk_counts": headers.iter().map(|tx| tx.data_size.div_ceil(TX_ROOT_TEST_CHUNK_SIZE)).collect::<Vec<_>>(),
-                "root_hex": hex::encode(root.0),
-                "paths": paths,
-            },
-            "exact_multiple_tree_vectors": exact_multiple_tree_vectors,
-            "negative_vectors": [
-                negative("wrong_ledger_id", root.0, &proofs[1].proof, 1, 3, 1, 0, 1, "leaf_mismatch"),
-                negative("wrong_tx", root.0, &proofs[1].proof, 1, 3, 2, ledger_id, 1, "leaf_mismatch"),
-                negative("wrong_range_width", *wrong_width_tree.root().as_bytes(), &wrong_width_proof, 1, 3, 1, ledger_id, 1, "range_width_mismatch"),
-                negative("wrong_block_chunk_offset", root.0, &proofs[1].proof, 1, 3, 1, ledger_id, 0, "chunk_range_mismatch"),
-                negative("wrong_leaf_index", root.0, &proofs[1].proof, 0, 3, 1, ledger_id, 1, "invalid_left_pivot"),
-                negative("wrong_leaf_count", root.0, &proofs[1].proof, 1, 2, 1, ledger_id, 1, "invalid_proof_length"),
-            ],
-        })
-    }
-
-    #[test]
-    fn tx_root_shared_vectors_match_generated_values() {
-        let generated = tx_root_vector_json();
-        let stored: serde_json::Value =
-            serde_json::from_str(include_str!("../vectors/tx_root_noted.json")).unwrap();
-        assert_eq!(stored, generated);
-    }
-
-    #[test]
-    fn every_tx_root_negative_vector_has_the_expected_error() {
-        let stored: serde_json::Value =
-            serde_json::from_str(include_str!("../vectors/tx_root_noted.json")).unwrap();
-        let headers = [
-            vector_tx(0x11, 0x21, 3, 2, 1),
-            vector_tx(0x12, 0x22, 5, 3, 2),
-            vector_tx(0x13, 0x23, 9, 4, 3),
-        ];
-        let cases = stored["negative_vectors"].as_array().unwrap();
-        assert!(!cases.is_empty());
-        for case in cases {
-            let name = case["name"].as_str().unwrap();
-            let root_bytes: [u8; 32] = hex::decode(case["root_hex"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
-            let proof_bytes = hex::decode(case["tx_path_hex"].as_str().unwrap()).unwrap();
-            let entry_index = usize::try_from(case["entry_index"].as_u64().unwrap()).unwrap();
-            let entry = DataTransactionLedger::tx_root_entry(
-                u32::try_from(case["entry_ledger_id"].as_u64().unwrap()).unwrap(),
-                &headers[entry_index],
-                TX_ROOT_TEST_CHUNK_SIZE,
-            );
-            let error = verify_tx_root_proof_at_offset(
-                &NotedRoot::<TxRootDomain>::from_header(root_bytes),
-                usize::try_from(case["leaf_index"].as_u64().unwrap()).unwrap(),
-                usize::try_from(case["leaf_count"].as_u64().unwrap()).unwrap(),
-                &NotedProof::<TxRootDomain>::from_block(proof_bytes),
-                &entry,
-                case["block_chunk_offset"].as_u64().unwrap(),
-            )
-            .unwrap_err();
-            let actual = match error {
-                TxRootError::LeafMismatch { .. } => "leaf_mismatch",
-                TxRootError::RangeWidthMismatch { .. } => "range_width_mismatch",
-                TxRootError::ChunkRangeMismatch { .. } => "chunk_range_mismatch",
-                TxRootError::Noted(NotedError::ChunkSizeZero) => "chunk_size_zero",
-                TxRootError::Noted(NotedError::ZeroSizeLeaf { .. }) => "zero_size_leaf",
-                TxRootError::Noted(NotedError::OffsetOverflow { .. }) => "offset_overflow",
-                TxRootError::Noted(NotedError::LeafCountOutOfRange { .. }) => {
-                    "leaf_count_out_of_range"
-                }
-                TxRootError::Noted(NotedError::LeafIndexOutOfRange { .. }) => {
-                    "leaf_index_out_of_range"
-                }
-                TxRootError::Noted(NotedError::InvalidProofLength { .. }) => "invalid_proof_length",
-                TxRootError::Noted(NotedError::InvalidLeafNote) => "invalid_leaf_note",
-                TxRootError::Noted(NotedError::InvalidRightPivot) => "invalid_right_pivot",
-                TxRootError::Noted(NotedError::InvalidLeftPivot) => "invalid_left_pivot",
-                TxRootError::Noted(NotedError::RootMismatch) => "root_mismatch",
-                other => panic!("{name}: unexpected error {other:?}"),
-            };
-            assert_eq!(actual, case["expected"].as_str().unwrap(), "{name}");
-        }
-    }
-
-    #[test]
-    fn tx_root_verifier_rejects_zero_chunk_size_and_range_overflow() {
-        let tx = vector_tx(0x11, 0x21, 1, 0, 0);
-        let mut entry = DataTransactionLedger::tx_root_entry(0, &tx, 0);
-        let root = NotedRoot::<TxRootDomain>::from_header([0; 32]);
-        let proof = NotedProof::<TxRootDomain>::from_block(Vec::new());
-        assert_eq!(
-            verify_tx_root_proof_at_offset(&root, 0, 1, &proof, &entry, 0),
-            Err(TxRootError::ChunkSizeZero)
-        );
-        assert_eq!(checked_tx_chunk_count(1, 0), Err(NotedError::ChunkSizeZero));
-
-        entry.chunk_size = 1;
-        assert_eq!(
-            verify_tx_root_proof_at_offset(&root, 0, 1, &proof, &entry, u64::MAX),
-            Err(TxRootError::ChunkRangeOverflow)
-        );
-    }
-
-    #[test]
-    #[ignore = "regenerates the shared tx-root vectors"]
-    fn generate_tx_root_shared_vectors() {
-        let crate_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-        let output = crate_dir.join("vectors/tx_root_noted.json");
-        let json = serde_json::to_string_pretty(&tx_root_vector_json()).unwrap();
-        std::fs::write(output, format!("{json}\n")).unwrap();
     }
 
     #[test]
@@ -3027,9 +2583,7 @@ mod tests {
         let tx = receipt_tx(H256::from([1; 32]), 0);
         assert!(matches!(
             DataTransactionLedger::merklize_tx_root(0, &[tx], TX_ROOT_TEST_CHUNK_SIZE),
-            Err(TxRootError::Noted(NotedError::ZeroSizeLeaf {
-                leaf_index: 0
-            }))
+            Err(TxRootError::DataSizeZero)
         ));
     }
 

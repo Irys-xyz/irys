@@ -14,9 +14,9 @@ use super::{verify_chunk, verify_segment, verify_segment_range};
 use irys_data_tree::{
     DataCommitment, DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder,
     MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree, NotedTreeDomain,
-    NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, VerifyError, chunk_key,
-    chunk_leaf, chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf, node,
-    size_witness, verify_noted_path,
+    NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TxRootEntry, TxRootTree,
+    VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
+    ingress_range_witness, leaf, node, size_witness, verify_noted_path, verify_tx_root_path,
 };
 use serde::Deserialize;
 
@@ -39,17 +39,17 @@ impl NotedTreeDomain for VectorNotedDomain {
     }
 
     fn leaf_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/leaf");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/test/noted-tree/v1/leaf");
         &DOMAIN
     }
 
     fn node_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/node");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/test/noted-tree/v1/node");
         &DOMAIN
     }
 
     fn count_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v1/count");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/test/noted-tree/v1/count");
         &DOMAIN
     }
 }
@@ -80,6 +80,8 @@ const FIXED_NEGATIVE_CASES: usize = 23;
 
 /// Six positive shapes, including the empty tree, and nine negative cases (spec §10).
 const NOTED_TREE_CASES: usize = 17;
+/// Plain transaction-tree shapes in the shared corpus.
+const TX_ROOT_CASES: usize = 7;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -165,7 +167,7 @@ fn negative_names() -> Vec<String> {
     names
 }
 
-const FILE_NAMES: [&str; 12] = [
+const FILE_NAMES: [&str; 13] = [
     "chunk_proofs.json",
     "ingress-independent.json",
     "ingress.json",
@@ -178,6 +180,7 @@ const FILE_NAMES: [&str; 12] = [
     "segment_proofs.json",
     "segment_range_negative.json",
     "segment_range_proofs.json",
+    "tx_root.json",
 ];
 
 #[test]
@@ -196,6 +199,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     let multi_segment: VectorFile<MultiSegmentCase> = read_json("multi_segment.json");
     let negative: VectorFile<NegativeCase> = read_json("negative.json");
     let noted: VectorFile<NotedTreeCase> = read_json("noted_tree.json");
+    let tx_root: VectorFile<TxRootCase> = read_json("tx_root.json");
 
     assert_eq!(primitives.cases.len(), PRIMITIVE_CASES);
     assert_eq!(roots_testing.cases.len(), TESTING_ROOT_CASES);
@@ -238,6 +242,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert_eq!(multi_segment.cases.len(), MULTI_SEGMENT_CASES);
     assert_eq!(negative.cases.len(), NEGATIVE_CASES);
     assert_eq!(noted.cases.len(), NOTED_TREE_CASES);
+    assert_eq!(tx_root.cases.len(), TX_ROOT_CASES);
     assert_descriptions(
         &primitives.description,
         &roots_testing.description,
@@ -263,6 +268,7 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert!(ingress.geometry.is_none());
     assert!(segment_proofs.geometry.is_none());
     assert!(noted.geometry.is_none());
+    assert!(tx_root.geometry.is_none());
     assert_same_geometry(
         segment_range_proofs.geometry.as_ref().unwrap(),
         Geometry::TESTING,
@@ -296,12 +302,49 @@ fn shared_vectors_match_the_crate_and_spec() {
     check_multi_segment(&multi_segment);
     check_negative(&negative);
     check_noted(&noted);
+    check_tx_root(&tx_root);
+}
+
+fn check_tx_root(file: &VectorFile<TxRootCase>) {
+    assert_eq!(
+        file.description,
+        "Plain RFC 9162 transaction roots and leaf-to-root paths (spec §10, §13.5). Trees have 0, 1, 2, 3, 5, 8, and 100 entries. The empty root is 32 zero bytes and has no path. Each non-empty tree has paths for its first, middle, and last entries. Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. The chunk size is 4 for every entry."
+    );
+    for case in &file.cases {
+        let entries: Vec<TxRootEntry> =
+            case.entries.iter().map(TxRootEntryVector::decode).collect();
+        let tree = TxRootTree::from_entries(&entries).unwrap();
+        assert_eq!(hex_of(tree.root()), case.root, "{}", case.name);
+        for vector in &case.proofs {
+            let proof = decode_hex(&vector.proof, &case.name);
+            assert_eq!(
+                tree.proof(vector.entry_index).unwrap(),
+                proof,
+                "{} entry {}",
+                case.name,
+                vector.entry_index
+            );
+            assert_eq!(
+                verify_tx_root_path(
+                    &NodeHash::from(decode_hash(&case.root)),
+                    vector.entry_index,
+                    entries.len(),
+                    &proof,
+                    &entries[vector.entry_index],
+                ),
+                Ok((vector.start..vector.end, vector.block_total_chunks)),
+                "{} entry {}",
+                case.name,
+                vector.entry_index
+            );
+        }
+    }
 }
 
 fn check_noted(file: &VectorFile<NotedTreeCase>) {
     assert_eq!(
         file.description,
-        "Noted trees and leaf-to-root proofs (spec §10, §13). These cases use the node tx_root leaf, node, and count domains. Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant. The note-rule cases use the count root of the mutated proof. Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
+        "Noted trees and leaf-to-root proofs (spec §10, §13). These cases use a test-only leaf, node, and count domain. Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant. The note-rule cases use the count root of the mutated proof. Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
     );
     for case in &file.cases {
         match case {
@@ -2114,6 +2157,51 @@ struct NotedProofVector {
     value: String,
     start: u64,
     end: u64,
+    proof: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TxRootCase {
+    name: String,
+    entries: Vec<TxRootEntryVector>,
+    root: String,
+    proofs: Vec<TxRootProofVector>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TxRootEntryVector {
+    ledger_id: u32,
+    tx_id: String,
+    data_tree_root: String,
+    data_size: u64,
+    prefix_size: u64,
+    metadata_format: u8,
+    chunk_size: u64,
+}
+
+impl TxRootEntryVector {
+    fn decode(&self) -> TxRootEntry {
+        TxRootEntry {
+            ledger_id: self.ledger_id,
+            tx_id: decode_hash(&self.tx_id),
+            data_tree_root: decode_hash(&self.data_tree_root),
+            data_size: self.data_size,
+            prefix_size: self.prefix_size,
+            metadata_format: self.metadata_format,
+            chunk_size: self.chunk_size,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TxRootProofVector {
+    entry_index: usize,
+    start: u64,
+    end: u64,
+    block_total_chunks: u64,
     proof: String,
 }
 
