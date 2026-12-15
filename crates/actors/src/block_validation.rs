@@ -12581,17 +12581,11 @@ mod tests {
             "assignment stamp must validate: stamp {with_stamp:?}; active {with_active:?}; global {with_global:?}"
         );
         assert!(
-            matches!(
-                with_active,
-                Err(PreValidationError::PoAChunkHashMismatch { .. })
-            ),
+            matches!(with_active, Err(PreValidationError::MerkleProofInvalid(_))),
             "active Fission packing must not validate: {with_active:?}"
         );
         assert!(
-            matches!(
-                with_global,
-                Err(PreValidationError::PoAChunkHashMismatch { .. })
-            ),
+            matches!(with_global, Err(PreValidationError::MerkleProofInvalid(_))),
             "global legacy packing must not validate: {with_global:?}"
         );
     }
