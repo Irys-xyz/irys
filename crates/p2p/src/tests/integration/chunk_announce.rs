@@ -1061,6 +1061,14 @@ async fn wrong_first_claim_does_not_block_the_correct_one() -> eyre::Result<()> 
     let honest_peer = add_fake_peer(&receiver, 0x67, spawn_fake(honest).await);
     let handler = receiver.data_handler().expect("handler");
 
+    // Hold every fetch slot, so the wrong claim is still live when the correct
+    // one arrives.
+    let permits = handler.chunk_announce.fetch_permits.available_permits();
+    let held_permits = Arc::clone(&handler.chunk_announce.fetch_permits)
+        .acquire_many_owned(u32::try_from(permits).expect("fits"))
+        .await
+        .expect("hold fetch permits");
+
     let mut wrong = ChunkAnnouncement::from(&chunk);
     wrong.data_size = chunk.data_size * 6;
     wrong.tx_offset = TxChunkOffset::from(5_i32);
@@ -1075,6 +1083,12 @@ async fn wrong_first_claim_does_not_block_the_correct_one() -> eyre::Result<()> 
         ChunkAnnouncement::from(&chunk),
     )
     .await;
+    assert_eq!(
+        handler.chunk_announce.claim_count(),
+        2,
+        "the correct claim does not join the wrong one"
+    );
+    drop(held_permits);
     poll_until(Duration::from_secs(10), "correct claim fetched", || {
         held(&receiver, &chunk)
     })
