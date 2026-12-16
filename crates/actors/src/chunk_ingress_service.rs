@@ -159,6 +159,10 @@ pub struct ChunkIngressState {
     /// chunk after `POST /v1/chunk` has already returned 200.
     pub http_ingress_open: Arc<Mutex<bool>>,
     cache_watermark: CacheWatermark,
+    /// Lets a test hold a generation lease, so no background service replaces
+    /// the proof that the test stored.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub ingress_proof_generation_state: IngressProofGenerationState,
 }
 
 /// HTTP admission's rejection watermark on the chunk cache.
@@ -452,6 +456,8 @@ impl ChunkIngressService {
                 chunk_size: config.consensus.chunk_size,
                 max_cache_size_bytes: config.node_config.cache.max_cache_size_bytes,
             },
+            #[cfg(any(test, feature = "test-utils"))]
+            ingress_proof_generation_state: ingress_proof_generation_state.clone(),
         };
 
         let handle_for_inner = runtime_handle.clone();
@@ -1092,6 +1098,7 @@ mod overload_helpers_tests {
                 chunk_size,
                 max_cache_size_bytes,
             },
+            ingress_proof_generation_state: IngressProofGenerationState::default(),
         }
     }
 
