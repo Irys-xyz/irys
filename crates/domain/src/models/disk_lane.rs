@@ -5735,17 +5735,21 @@ mod tests {
         let wrote = std::thread::scope(|scope| {
             let write = scope.spawn(|| module.write_data_chunk(&chunk));
             let paused = module.wait_for_sync_pause(Duration::from_secs(5));
+            // While occupy holds the interval map, a sync cannot finish, so
+            // occupy must continue first. If occupy does not hold it, let the
+            // sync finish in the gap.
+            let interval_map_held = module.intervals.try_write().is_err();
             let sync = scope.spawn(|| module.force_sync_pending_chunks());
-            // The sync cannot finish while occupy holds the interval map, so
-            // this wait is bounded. It only has to be long enough for a sync
-            // that nothing holds back.
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while !sync.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            module.release_sync_pause();
+            let synced = if interval_map_held {
+                module.release_sync_pause();
+                sync.join()
+            } else {
+                let synced = sync.join();
+                module.release_sync_pause();
+                synced
+            };
             assert!(paused, "occupy did not pause after the interval read");
-            sync.join().expect("sync thread").expect("entropy sync");
+            synced.expect("sync thread").expect("entropy sync");
             write.join().expect("write thread")
         });
         // The sync can replace the copied pad before the fold. That call
