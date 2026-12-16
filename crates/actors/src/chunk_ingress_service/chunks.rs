@@ -3537,6 +3537,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 4), "hdd0".into())],
             },
@@ -4036,6 +4039,9 @@ mod tests {
                     slot_index: Some(slot_index),
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 4), submodule_path.into())],
             },
@@ -5121,6 +5127,9 @@ mod tests {
                     slot_index: Some(1),
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &inner.config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 4), "hdd1".into())],
             },
@@ -5134,6 +5143,9 @@ mod tests {
                     slot_index: None,
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &inner.config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 4), "hdd2".into())],
             },
@@ -5669,6 +5681,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 4), "hdd0".into())],
             },
@@ -5798,6 +5813,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: inner.config.node_config.miner_address(),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &inner.config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 4), "hdd0".into())],
             },
@@ -8610,6 +8628,9 @@ mod tests {
                 miner_address: local_address,
                 ledger_id: Some(DataLedger::Submit.into()),
                 slot_index: Some(slot_index),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             snapshot
                 .partition_assignments
@@ -8784,6 +8805,9 @@ mod tests {
                 miner_address: local_address,
                 ledger_id: Some(DataLedger::Submit.into()),
                 slot_index: Some(slot_index),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             snapshot
                 .partition_assignments
@@ -9439,6 +9463,9 @@ mod tests {
                         slot_index: Some(0),
                         miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                         partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
                     }),
                     submodules: vec![(partition_chunk_offset_ii!(0, 4), "hdd0".into())],
                 },

@@ -5087,7 +5087,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
-            irys_types::DataLedger::Submit,
+            irys_types::DataLedger::Publish,
         )?;
         Ok(UnpackedChunk {
             data_tree_root: DataTreeRoot(data_root),
@@ -6410,7 +6410,7 @@ mod tests {
             &path,
             LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
             0,
-            irys_types::DataLedger::Submit,
+            irys_types::DataLedger::Publish,
         )?;
         Ok(UnpackedChunk {
             data_tree_root: DataTreeRoot(data_root),

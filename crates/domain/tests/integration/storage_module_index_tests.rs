@@ -46,7 +46,8 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
                 partition_hash: H256::random(),
                 miner_address: config.node_config.miner_address(),
                 ledger_id: Some(DataLedger::Submit.into()),
-                slot_index: Some(0), // Submit Ledger Slot 0
+                slot_index: Some(0), // Submit Ledger Slot 0,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![
                 (partition_chunk_offset_ii!(0, 4), "hdd0".into()), // 0 to 4 inclusive
@@ -60,7 +61,8 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
                 partition_hash: H256::random(),
                 miner_address: config.node_config.miner_address(),
                 ledger_id: Some(DataLedger::Submit.into()),
-                slot_index: Some(1), // Submit Ledger Slot 1
+                slot_index: Some(1), // Submit Ledger Slot 1,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![
                 (partition_chunk_offset_ii!(0, 9), "hdd3".into()), // 0 to 9 inclusive
@@ -79,7 +81,8 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
                 partition_hash: H256::random(),
                 miner_address: config.node_config.miner_address(),
                 ledger_id: Some(DataLedger::Submit.into()),
-                slot_index: Some(2), // Submit Ledger Slot 2
+                slot_index: Some(2), // Submit Ledger Slot 2,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![
                 (
@@ -144,7 +147,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
 
     // Create a tx_root (and paths) from the tx
     let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-        DataLedger::Publish.get_id(),
+        DataLedger::Submit.get_id(),
         &tx_headers,
         config.consensus.chunk_size,
     )?;
@@ -172,7 +175,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         tx_path,
         tx_ledger_range,
         0,
-        DataLedger::Publish,
+        DataLedger::Submit,
         Some(0),
     )?;
 
@@ -208,7 +211,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         tx_path,
         tx_ledger_range,
         0,
-        DataLedger::Publish,
+        DataLedger::Submit,
         Some(1),
     )?;
 
@@ -252,7 +255,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         tx_path,
         tx_ledger_range,
         0,
-        DataLedger::Publish,
+        DataLedger::Submit,
         Some(2),
     )?;
 
@@ -302,7 +305,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
             tx_path,
             tx_ledger_range,
             0,
-            DataLedger::Publish,
+            DataLedger::Submit,
             Some(3),
         )?;
     }
@@ -352,7 +355,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
         tx_path,
         tx_ledger_range,
         0,
-        DataLedger::Publish,
+        DataLedger::Submit,
         Some(4),
     )?;
 

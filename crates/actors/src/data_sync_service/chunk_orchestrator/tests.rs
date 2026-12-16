@@ -62,6 +62,7 @@ fn packed_sm_for_ledger(
         slot_index: Some(0),
         miner_address: IrysAddress::from([1_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let info = StorageModuleInfo {
         id: 0,
@@ -86,6 +87,7 @@ fn unpacked_sm_for_ledger(
         slot_index: Some(0),
         miner_address: IrysAddress::from([1_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let info = StorageModuleInfo {
         id: 0,
@@ -1858,7 +1860,7 @@ fn index_tx(sm: &StorageModule, tx: &DataTransaction, last_inclusive: u64) {
         &proofs[0].proof,
         LedgerChunkRange(ledger_chunk_offset_ii!(0, last_inclusive)),
         0,
-        DataLedger::Submit,
+        DataLedger::try_from(sm.partition_assignment().unwrap().ledger_id.unwrap()).unwrap(),
     )
     .expect("index tx");
 }
@@ -2105,6 +2107,7 @@ async fn local_cache_descending_run_crosses_a_submodule_boundary() {
             slot_index: Some(0),
             miner_address: IrysAddress::from([1_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }),
         submodules: vec![
             (partition_chunk_offset_ie!(0, 2), "chunks_low".into()),
@@ -2856,6 +2859,7 @@ async fn fragmented_entropy_tick_does_not_rebuild_every_interval() {
             slot_index: Some(0),
             miner_address: IrysAddress::from([1_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }),
         submodules: vec![(
             partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -3003,7 +3007,7 @@ async fn assigned_populate_queues_and_cleared_assignment_returns() {
     );
     let queued = orch.chunk_requests.len();
 
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     orch.populate_request_queue_at(Instant::now());
     assert_eq!(
         orch.chunk_requests.len(),
@@ -3041,9 +3045,10 @@ async fn cleared_assignment_requeues_a_ledger_fetch() {
         slot_index: None,
         miner_address: IrysAddress::from([42_u8; 20]),
         partition_hash: H256::repeat_byte(9),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let peer = add_peer_with_assignment(&mut orch, &config, 42, 9042, stale);
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     let offset = PartitionChunkOffset::from(1);
     insert_pending(&mut orch, offset);
     orch.ready_offsets.clear();
@@ -3119,6 +3124,7 @@ async fn dispatch_rejects_a_proof_signer_outside_its_range() {
         slot_index: Some(9),
         miner_address: signer,
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let signer =
         add_peer_with_assignment(&mut orchestrator, &config, 44, 9044, unrelated_assignment);
@@ -3171,9 +3177,10 @@ async fn dispatch_does_not_spin_when_ledger_offsets_are_gone() {
         slot_index: None,
         miner_address: IrysAddress::from([43_u8; 20]),
         partition_hash: H256::repeat_byte(10),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let _peer = add_peer_with_assignment(&mut orch, &config, 43, 9043, stale);
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     let offset = PartitionChunkOffset::from(0);
     insert_pending(&mut orch, offset);
 
@@ -3206,19 +3213,24 @@ async fn cleared_assignment_does_not_panic_orchestrator_construction() {
     assert_eq!(orch.ledger_id(), publish);
     drop(orch);
 
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     assert!(
         try_make_orchestrator(Arc::clone(&sm), &config, publish).is_none(),
         "a cleared assignment aborts the build"
     );
 
     let submit = u32::from(DataLedger::Submit);
-    *sm.partition_assignment.write().unwrap() = Some(PartitionAssignment {
-        ledger_id: Some(submit),
-        slot_index: Some(0),
-        miner_address: IrysAddress::from([1_u8; 20]),
-        partition_hash: H256::repeat_byte(3),
-    });
+    sm.assign_partition(
+        PartitionAssignment {
+            ledger_id: Some(submit),
+            slot_index: Some(0),
+            miner_address: IrysAddress::from([1_u8; 20]),
+            partition_hash: H256::repeat_byte(3),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+        },
+        0,
+    )
+    .expect("assign");
     assert!(
         try_make_orchestrator(sm, &config, publish).is_none(),
         "a live ledger that differs from the fetcher ledger aborts the build"
@@ -3717,6 +3729,7 @@ async fn with_a_signer_unclaimed_offsets_are_queued_for_it() {
         slot_index: Some(9),
         miner_address: IrysAddress::from([25_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     add_peer_with_assignment(&mut orch, &config, 25, 9125, other_slot);
 
@@ -3771,6 +3784,7 @@ async fn an_offset_only_a_busy_signer_can_serve_does_not_block_the_queue() {
         slot_index: Some(9),
         miner_address: IrysAddress::from([73_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let signer = add_peer_with_assignment(&mut orch, &config, 73, 9173, other_slot);
     fill_peer(&orch, signer);
@@ -3915,6 +3929,7 @@ async fn term_ledger_orchestrator_handles_block_without_ledger_entry() {
         slot_index: Some(0),
         miner_address: IrysAddress::from([9_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let storage_module_info = StorageModuleInfo {
         id: 0,

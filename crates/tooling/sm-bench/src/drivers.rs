@@ -735,7 +735,7 @@ fn commit_built(module: &StorageModule, built: &BuiltTx) -> eyre::Result<()> {
         &built.tx_path,
         built.range,
         BLOCK_HEIGHT,
-        DataLedger::Submit,
+        DataLedger::Publish,
     )?;
     Ok(())
 }

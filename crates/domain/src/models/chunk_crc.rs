@@ -843,11 +843,23 @@ mod tests {
             miner_address: config.node_config.miner_address(),
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         module.assign_partition(assign(hash_a), 1)?;
+        let packing = irys_types::partition_packing::PartitionPacking::legacy(&config.consensus);
+        let miner = config.node_config.miner_address();
+        let packed = |hash| irys_types::partition::EntropyIdentity {
+            partition_hash: hash,
+            miner_address: miner,
+            packing,
+        };
         let first = vec![0x11_u8; CHUNK];
         assert_eq!(
-            module.write_entropy_chunk(PartitionChunkOffset::from(0), first.clone(), hash_a),
+            module.write_entropy_chunk(
+                PartitionChunkOffset::from(0),
+                first.clone(),
+                packed(hash_a)
+            ),
             EntropyWrite::Queued
         );
         module.sync_pending_chunks()?;
@@ -869,7 +881,11 @@ mod tests {
         );
 
         assert_eq!(
-            module.write_entropy_chunk(PartitionChunkOffset::from(0), vec![0x33_u8; CHUNK], hash_a),
+            module.write_entropy_chunk(
+                PartitionChunkOffset::from(0),
+                vec![0x33_u8; CHUNK],
+                packed(hash_a),
+            ),
             EntropyWrite::Rejected(EntropyRejection::NotAssigned)
         );
         assert!(!module.has_pending_writes());
@@ -886,7 +902,11 @@ mod tests {
 
         let fresh = vec![0x44_u8; CHUNK];
         assert_eq!(
-            module.write_entropy_chunk(PartitionChunkOffset::from(0), fresh.clone(), hash_b),
+            module.write_entropy_chunk(
+                PartitionChunkOffset::from(0),
+                fresh.clone(),
+                packed(hash_b)
+            ),
             EntropyWrite::Queued
         );
         module.sync_pending_chunks()?;
@@ -900,7 +920,11 @@ mod tests {
 
         module.reset_with_assignment(None, 3)?;
         assert_eq!(
-            module.write_entropy_chunk(PartitionChunkOffset::from(1), vec![0x55_u8; CHUNK], hash_b),
+            module.write_entropy_chunk(
+                PartitionChunkOffset::from(1),
+                vec![0x55_u8; CHUNK],
+                packed(hash_b),
+            ),
             EntropyWrite::Rejected(EntropyRejection::NotAssigned)
         );
         assert!(!module.has_pending_writes());
@@ -938,6 +962,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: config.node_config.miner_address(),
                     partition_hash: irys_types::H256::repeat_byte(0x11),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 7), "sub".into())],
             },
@@ -969,7 +996,7 @@ mod tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
-            irys_types::DataLedger::Submit,
+            irys_types::DataLedger::Publish,
         )?;
         Ok(unpacked[0].clone())
     }
