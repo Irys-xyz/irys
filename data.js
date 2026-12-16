@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797433457801,
+  "lastUpdate": 1797438341664,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27475,6 +27475,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000002",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fff1fb833be9e57583e09166c507d3c02f1006df",
+          "message": "test: activate Fission from genesis in the testing config (#1927)\n\n* test: pick the test PoA solution's recall range from the epoch geometry\n\nThe test solution helper chose its recall range from the legacy geometry:\nrotation from step 1 and the legacy recall size. After Fission the producer\nchecks the range against the epoch geometry, whose rotation starts at the\nactivation step, so it dropped the helper's solutions.\n\nget_recall_range now takes a PartitionGeometry, and the helper passes the\nparent block's epoch geometry.\n\n* test: run the EMA fork test on the real clock\n\nThe mock oracle stamps wall time. On the accelerated clock, block time can\npass the producer's three-minute oracle staleness limit, so the second node\nreuses the parent's price and the two forks get equal EMA snapshots.\n\n* test: activate Fission from genesis in the testing config\n\nTests now run under the rules the network will use. The testing geometry\nequals the legacy geometry, so genesis does not resize, and the ingress\ntarget reserves one partition per epoch.\n\nTests of legacy slot allocation, expiry layouts and the Cascade transition\nturn Fission off, because Fission replaces what they check. Tests that only\nchange the partition or recall size call match_fission_geometry.\n\n* test: turn Fission off in both new-ledger slot seeding cases\n\nWith Fission active, slots come from the resize path and the Delta seed is\nskipped. The Delta case then passed even with the seed removed.\n\n* test: wait for the peer's drive to record its partition in epoch replay\n\nThe test read the drive right after the epoch block became canonical. The\nstorage module service writes the assignment later, so the read could find\nno partition.",
+          "timestamp": "2026-12-16T16:06:11Z",
+          "tree_id": "2a238c3f4c56be3360f39669dafc15364d262277",
+          "url": "https://github.com/Irys-xyz/irys/commit/fff1fb833be9e57583e09166c507d3c02f1006df"
+        },
+        "date": 1797438340041,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.00799,
+            "range": "± 0.000164",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.079601,
+            "range": "± 0.002885",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.799667,
+            "range": "± 0.066133",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.244249,
+            "range": "± 0.096106",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065661,
+            "range": "± 0.000669",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 657.182476,
+            "range": "± 8.593997",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 881.896955,
+            "range": "± 48.574072",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090294,
+            "range": "± 0.002397",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 909.609935,
+            "range": "± 4.433143",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1241.013737,
+            "range": "± 34.739197",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026003,
+            "range": "± 0.001328",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 143.576011,
+            "range": "± 2.789986",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 181.003494,
+            "range": "± 1.516287",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000003",
             "unit": "ms/iter"
           }
         ]
