@@ -1,12 +1,5 @@
 [
   {
-    "date": "2026-10-08T20:51:07Z",
-    "commit": "30e949d35a34",
-    "total_lines": 120229,
-    "covered_lines": 94107,
-    "percentage": 78.27
-  },
-  {
     "date": "2026-10-12T09:04:04Z",
     "commit": "8470cd2f4950",
     "total_lines": 121187,
@@ -698,5 +691,12 @@
     "total_lines": 262658,
     "covered_lines": 119502,
     "percentage": 45.5
+  },
+  {
+    "date": "2026-12-16T12:12:10Z",
+    "commit": "93b92d4a2a6b",
+    "total_lines": 262680,
+    "covered_lines": 225858,
+    "percentage": 85.98
   }
 ]
