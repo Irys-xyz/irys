@@ -833,6 +833,9 @@ impl IngressProofSweepService {
                     }
                     Ok(Err(error)) if error.is_benign() => stats.lease_deferred += 1,
                     Ok(Err(error)) => {
+                        if matches!(error, IngressProofGenerationError::PublicationFailed(_)) {
+                            *signatures_left = signatures_left.saturating_sub(1);
+                        }
                         stats.failed += 1;
                         warn!(
                             ?data_commitment,
@@ -959,6 +962,9 @@ impl IngressProofSweepService {
                         return ProcessResult {
                             unattempted_runs: true,
                         };
+                    }
+                    if is_publication_failed(&error) {
+                        *signatures_left = signatures_left.saturating_sub(1);
                     }
                     *leaf_hashes_left = leaf_hashes_left.saturating_sub(end - start);
                     *body_chunks_left = body_chunks_left.saturating_sub(body_chunks);
@@ -1715,6 +1721,12 @@ fn is_migrated_anchor_lag(error: &eyre::Report) -> bool {
                 IngressProofGenerationError::MigratedAnchorTooOld { .. }
             )
         })
+}
+
+fn is_publication_failed(error: &eyre::Report) -> bool {
+    error
+        .downcast_ref::<IngressProofGenerationError>()
+        .is_some_and(|error| matches!(error, IngressProofGenerationError::PublicationFailed(_)))
 }
 
 fn for_leaf_batches(
@@ -5760,5 +5772,103 @@ mod tests {
             failed: 1,
             ..Default::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn publication_failed_charges_signature_budget_on_small_build_and_reanchor()
+    -> eyre::Result<()> {
+        // Small-build path: signing and storage succeed before closed gossip returns PublicationFailed.
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached, _modules, _chunks) =
+            fixture.seed_straddling_module_copy(9, true)?;
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed_rx);
+        fixture.service.gossip = closed_tx;
+
+        let mut signatures = 4;
+        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut stats = SweepStats::default();
+        let result = fixture
+            .service
+            .process_commitment(
+                commitment,
+                &cached,
+                &[(9, 2)],
+                0,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                true,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
+
+        assert!(!result.unattempted_runs);
+        assert_eq!(
+            signatures, 3,
+            "small-build PublicationFailed must charge signature budget"
+        );
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.stored, 0);
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![fixture.anchor]
+        );
+
+        // Re-anchor path: signing and storage succeed before closed gossip returns PublicationFailed.
+        let mut reanchor_fixture = SweepFixture::new()?;
+        let (commitment, cached) = reanchor_fixture.seed_cached_run(4, 0, 4)?;
+        let (indexed_hash, indexed_height, latest_hash) =
+            reanchor_fixture.migrated_parent_under_tip(cached.txid_set[0], 4);
+        reanchor_fixture.store_local_proof(&cached, 0, 4, reanchor_fixture.anchor)?;
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed_rx);
+        reanchor_fixture.service.gossip = closed_tx;
+
+        let mut signatures = 4;
+        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut stats = SweepStats::default();
+        let result = reanchor_fixture
+            .service
+            .process_tx(
+                cached.txid_set[0],
+                commitment,
+                &cached,
+                &[(0, 4)],
+                latest_hash,
+                indexed_height + 1,
+                UnixTimestamp::from_secs(0),
+                &reanchor_fixture.snapshot,
+                false,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
+
+        assert!(!result.unattempted_runs);
+        assert_eq!(
+            signatures, 3,
+            "reanchor PublicationFailed must charge signature budget"
+        );
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.reanchored, 0);
+        assert_eq!(
+            reanchor_fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![indexed_hash]
+        );
+
+        assert!(is_publication_failed(&eyre::Report::new(
+            IngressProofGenerationError::PublicationFailed("closed".to_owned()),
+        )));
+        assert!(!is_publication_failed(&eyre::Report::new(
+            IngressProofGenerationError::GenerationFailed("pre-sign".to_owned()),
+        )));
+        Ok(())
     }
 }
