@@ -4598,7 +4598,7 @@ mod tests {
             let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
             tokio::time::timeout(
                 Duration::from_secs(1),
-                wait_for_peer_tip(&[], &peer_list, &gossip_client(), || U256::zero()),
+                wait_for_peer_tip(&[], &peer_list, &gossip_client(), U256::zero),
             )
             .await
             .expect("there is no tip to wait for");
