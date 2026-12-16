@@ -4,6 +4,7 @@
 //! A typical disk is one submodule per module. Several smaller drives can
 //! share one module.
 
+use std::collections::HashSet;
 use std::os::unix::fs::FileExt as _;
 
 use atomic_write_file::AtomicWriteFile;
@@ -291,6 +292,161 @@ where
 // In-memory chunk data indexed by offset within partition
 type ChunkMap = BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>;
 
+/// Contiguous slice of chunks read in a single recall `pread`, backed by a
+/// pooled buffer returned to [`recall_direct::RecallBufferPool`] on drop.
+struct RecallPiece {
+    start: PartitionChunkOffset,
+    count: u32,
+    chunk_type: ChunkType,
+    chunk_len: usize,
+    bytes: recall_direct::RecallBytes,
+}
+
+impl RecallPiece {
+    fn contains(&self, offset: PartitionChunkOffset) -> bool {
+        let end = self.start.0.saturating_add(self.count);
+        offset.0 >= self.start.0 && offset.0 < end
+    }
+
+    fn chunk_bytes(&self, index: u32) -> &[u8] {
+        let start = index as usize * self.chunk_len;
+        &self.bytes.bytes()[start..start + self.chunk_len]
+    }
+}
+
+impl std::fmt::Debug for RecallPiece {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecallPiece")
+            .field("start", &self.start)
+            .field("count", &self.count)
+            .field("chunk_type", &self.chunk_type)
+            .field("chunk_len", &self.chunk_len)
+            .field("mode", &self.bytes.mode)
+            .finish()
+    }
+}
+
+/// Zero-copy collection of mining-recall chunks backed by pooled `pread`
+/// buffers, with an optional overlay for in-memory `pending_writes` and a
+/// small rejection set for CRC mismatches.
+///
+/// Dropping this batch automatically returns its pooled `pread` buffers to
+/// [`StorageModule`] for reuse on the next recall.
+#[derive(Debug, Default)]
+pub struct RecallBatch {
+    pieces: Vec<RecallPiece>,
+    overlays: BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>,
+    rejected: HashSet<PartitionChunkOffset>,
+}
+
+impl RecallBatch {
+    fn push_piece(&mut self, piece: RecallPiece) {
+        if piece.count > 0 {
+            self.pieces.push(piece);
+        }
+    }
+
+    fn insert_overlay(&mut self, offset: PartitionChunkOffset, data: (ChunkBytes, ChunkType)) {
+        // A pending write that landed after a disk read supersedes any CRC
+        // mismatch observed on the older disk bytes.
+        self.rejected.remove(&offset);
+        self.overlays.insert(offset, data);
+    }
+
+    fn reject_offset(&mut self, offset: PartitionChunkOffset) {
+        if !self.overlays.contains_key(&offset) && self.piece_contains(offset) {
+            self.rejected.insert(offset);
+        }
+    }
+
+    fn piece_contains(&self, offset: PartitionChunkOffset) -> bool {
+        self.pieces.iter().any(|piece| piece.contains(offset))
+    }
+
+    /// Number of valid (non-rejected) chunks in this batch.
+    pub fn len(&self) -> usize {
+        let piece_total: usize = self.pieces.iter().map(|piece| piece.count as usize).sum();
+        let rejected_in_pieces = self
+            .rejected
+            .iter()
+            .filter(|off| self.piece_contains(**off))
+            .count();
+        let overlay_only = self
+            .overlays
+            .keys()
+            .filter(|off| !self.piece_contains(**off))
+            .count();
+        piece_total - rejected_in_pieces + overlay_only
+    }
+
+    /// `true` when this batch holds no chunks.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Look up one chunk's bytes and type without copying.
+    pub fn get(&self, offset: &PartitionChunkOffset) -> Option<(&[u8], ChunkType)> {
+        if let Some((bytes, chunk_type)) = self.overlays.get(offset) {
+            return Some((bytes.as_slice(), *chunk_type));
+        }
+        if self.rejected.contains(offset) {
+            return None;
+        }
+        for piece in &self.pieces {
+            if piece.contains(*offset) {
+                return Some((
+                    piece.chunk_bytes(offset.0 - piece.start.0),
+                    piece.chunk_type,
+                ));
+            }
+        }
+        None
+    }
+
+    /// `true` when `offset` is present and not CRC-rejected.
+    pub fn contains_key(&self, offset: &PartitionChunkOffset) -> bool {
+        self.get(offset).is_some()
+    }
+
+    /// Borrowed `(offset, bytes, chunk_type)` entries in strictly ascending
+    /// [`PartitionChunkOffset`] order, with zero chunk-byte copies.
+    pub fn as_slices(&self) -> Vec<(PartitionChunkOffset, &[u8], ChunkType)> {
+        let mut slices = Vec::with_capacity(self.len());
+        if self.overlays.is_empty() && self.rejected.is_empty() {
+            for piece in &self.pieces {
+                for step in 0..piece.count {
+                    slices.push((
+                        PartitionChunkOffset(piece.start.0 + step),
+                        piece.chunk_bytes(step),
+                        piece.chunk_type,
+                    ));
+                }
+            }
+            return slices;
+        }
+        for piece in &self.pieces {
+            for step in 0..piece.count {
+                let offset = PartitionChunkOffset(piece.start.0 + step);
+                if self.rejected.contains(&offset) || self.overlays.contains_key(&offset) {
+                    continue;
+                }
+                slices.push((offset, piece.chunk_bytes(step), piece.chunk_type));
+            }
+        }
+        for (&offset, (bytes, chunk_type)) in &self.overlays {
+            slices.push((offset, bytes.as_slice(), *chunk_type));
+        }
+        slices.sort_unstable_by_key(|(offset, _, _)| *offset);
+        slices
+    }
+
+    /// Iterate borrowed `(offset, bytes, chunk_type)` entries in ascending
+    /// offset order.
+    pub fn iter(&self) -> impl Iterator<Item = (PartitionChunkOffset, &[u8], ChunkType)> {
+        self.as_slices().into_iter()
+    }
+}
+
 /// Mining recall. `chunks` are the packed bytes. `rows` are the offset records
 /// those bytes were checked against, including checksum-only rows.
 ///
@@ -298,7 +454,7 @@ type ChunkMap = BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>;
 /// reads the proofs from this map. This read does not check them.
 #[derive(Debug, Default)]
 pub struct RecallChunks {
-    pub chunks: BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>,
+    pub chunks: RecallBatch,
     pub rows: BTreeMap<PartitionChunkOffset, OffsetMeta>,
 }
 
@@ -1131,6 +1287,12 @@ pub struct StorageModule {
     /// Recall, packed writes, and entropy reads. Callers enqueue; this lane
     /// takes `chunks.dat`.
     disk: disk_lane::DiskGate,
+    /// Reusable page-aligned `pread` buffers for mining recall. Keeps recall
+    /// RSS bounded and avoids per-step `mmap`/page-fault/zero-fill overhead.
+    recall_buffers: Arc<recall_direct::RecallBufferPool>,
+    /// Lazy single-thread helper that pairs with the calling thread for
+    /// `RECALL_INFLIGHT == 2` waves without spawning OS threads per recall.
+    recall_worker: Mutex<Option<RecallIoWorker>>,
     /// Settled offsets whose bytes failed the crc check. The storage-module
     /// service drains this into the existing packing queue.
     crc_repairs: Mutex<BTreeSet<PartitionChunkOffset>>,
@@ -1885,15 +2047,84 @@ fn recall_file_byte_offset(origin_chunks: u32, submodule_offset: u32, chunk_size
         .saturating_mul(chunk_size)
 }
 
+struct RecallPieceJob {
+    buffered: Arc<disk_lane::SharedChunkFile>,
+    direct: Option<Arc<File>>,
+    direct_requested: bool,
+    file_offset: u64,
+    nbytes: usize,
+    pool: Arc<recall_direct::RecallBufferPool>,
+    reply: std::sync::mpsc::SyncSender<std::io::Result<recall_direct::RecallBytes>>,
+}
+
+/// Persistent single-thread I/O helper for the second concurrent `pread` of a
+/// `RECALL_INFLIGHT == 2` mining recall wave. Spawned lazily on the first
+/// multi-piece recall and joined cleanly when [`StorageModule`] drops.
+#[derive(Debug)]
+struct RecallIoWorker {
+    tx: Option<std::sync::mpsc::SyncSender<RecallPieceJob>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RecallIoWorker {
+    fn spawn(module_id: usize) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RecallPieceJob>(1);
+        let handle = std::thread::Builder::new()
+            .name(format!("sm-recall-io-{module_id}"))
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let result = recall_direct::read_recall_piece(
+                        job.buffered.file(),
+                        job.direct.as_deref(),
+                        job.direct_requested,
+                        job.file_offset,
+                        job.nbytes,
+                        &job.pool,
+                    );
+                    let _ = job.reply.send(result);
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(
+        &self,
+        job: RecallPieceJob,
+    ) -> Result<(), std::sync::mpsc::SendError<RecallPieceJob>> {
+        self.tx
+            .as_ref()
+            .expect("recall worker sender exists until drop")
+            .send(job)
+    }
+}
+
+impl Drop for RecallIoWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Two `pread`s of one recall run share `buffered`. These reads do not wait
 /// for packed writes already in the kernel. `direct`, when present, is the
 /// `O_DIRECT` descriptor and is the only file mining recall reads when the
 /// range is 4096-byte aligned.
-/// Chunk bytes land in `chunk_map` after each wave joins. `note` records the
-/// mode of each `pread`.
+///
+/// Piece 0 runs on the calling thread while piece 1 runs concurrently on the
+/// module's lazy persistent [`RecallIoWorker`] (falling back to a scoped
+/// thread only if another recall holds the worker or thread spawn fails).
+/// Pooled piece buffers are attached directly to `recall_batch` with zero
+/// per-chunk copies. `note` records the mode of each `pread`.
+#[expect(clippy::too_many_arguments)]
 fn read_recall_run(
-    buffered: &File,
-    direct: Option<&File>,
+    module_id: usize,
+    buffered: &Arc<disk_lane::SharedChunkFile>,
+    direct: Option<&Arc<File>>,
     direct_requested: bool,
     start: PartitionChunkOffset,
     len: u64,
@@ -1903,7 +2134,9 @@ fn read_recall_run(
     chunk_size: u64,
     chunk_len: usize,
     max_chunks: u64,
-    chunk_map: &mut ChunkMap,
+    pool: &Arc<recall_direct::RecallBufferPool>,
+    worker: &Mutex<Option<RecallIoWorker>>,
+    recall_batch: &mut RecallBatch,
     note: &impl Fn(&'static str),
 ) -> eyre::Result<()> {
     let pieces = recall_piece_plan(len, max_chunks);
@@ -1919,36 +2152,120 @@ fn read_recall_run(
             batch.push((piece, file_offset, n, nbytes));
         }
         let pread_started = Instant::now();
-        let loaded = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(batch.len());
-            for (piece, file_offset, n, nbytes) in batch {
-                handles.push(scope.spawn(move || {
-                    let result = recall_direct::read_recall_piece(
-                        buffered,
-                        direct,
+        let loaded: Vec<(
+            PartitionChunkOffset,
+            u64,
+            std::io::Result<recall_direct::RecallBytes>,
+        )> = if batch.len() == 1 {
+            let (piece, file_offset, n, nbytes) = batch[0];
+            let result = recall_direct::read_recall_piece(
+                buffered.file(),
+                direct.map(Arc::as_ref),
+                direct_requested,
+                file_offset,
+                nbytes,
+                pool,
+            );
+            vec![(piece, n, result)]
+        } else if batch.len() == 2 {
+            let (p0, off0, n0, nbytes0) = batch[0];
+            let (p1, off1, n1, nbytes1) = batch[1];
+            let mut dispatched = None;
+            let mut worker_guard = worker.try_lock().ok();
+            if let Some(guard) = worker_guard.as_mut() {
+                if guard.is_none() {
+                    **guard = RecallIoWorker::spawn(module_id).ok();
+                }
+                if let Some(helper) = guard.as_ref() {
+                    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                    let job = RecallPieceJob {
+                        buffered: Arc::clone(buffered),
+                        direct: direct.cloned(),
                         direct_requested,
-                        file_offset,
-                        nbytes,
-                    );
-                    (piece, n, result)
-                }));
+                        file_offset: off1,
+                        nbytes: nbytes1,
+                        pool: Arc::clone(pool),
+                        reply: reply_tx,
+                    };
+                    if helper.submit(job).is_ok() {
+                        dispatched = Some(reply_rx);
+                    }
+                }
             }
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("recall read"))
-                .collect::<Vec<_>>()
-        });
+            if let Some(reply_rx) = dispatched {
+                let res0 = recall_direct::read_recall_piece(
+                    buffered.file(),
+                    direct.map(Arc::as_ref),
+                    direct_requested,
+                    off0,
+                    nbytes0,
+                    pool,
+                );
+                let res1 = reply_rx.recv().unwrap_or_else(|_| {
+                    Err(std::io::Error::other("recall worker exited unexpectedly"))
+                });
+                drop(worker_guard);
+                vec![(p0, n0, res0), (p1, n1, res1)]
+            } else {
+                drop(worker_guard);
+                std::thread::scope(|scope| {
+                    let h1 = scope.spawn(move || {
+                        recall_direct::read_recall_piece(
+                            buffered.file(),
+                            direct.map(Arc::as_ref),
+                            direct_requested,
+                            off1,
+                            nbytes1,
+                            pool,
+                        )
+                    });
+                    let res0 = recall_direct::read_recall_piece(
+                        buffered.file(),
+                        direct.map(Arc::as_ref),
+                        direct_requested,
+                        off0,
+                        nbytes0,
+                        pool,
+                    );
+                    let res1 = h1.join().expect("recall read");
+                    vec![(p0, n0, res0), (p1, n1, res1)]
+                })
+            }
+        } else {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(batch.len());
+                for (piece, file_offset, n, nbytes) in batch {
+                    handles.push(scope.spawn(move || {
+                        let result = recall_direct::read_recall_piece(
+                            buffered.file(),
+                            direct.map(Arc::as_ref),
+                            direct_requested,
+                            file_offset,
+                            nbytes,
+                            pool,
+                        );
+                        (piece, n, result)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("recall read"))
+                    .collect()
+            })
+        };
         index_read_metrics::note_recall_pread(pread_started.elapsed());
         for (piece, n, result) in loaded {
             let loaded =
                 result.wrap_err_with(|| format!("recall read at offset {piece} count {n}"))?;
             note(loaded.mode);
-            let buf = loaded.bytes();
-            for step in 0..n {
-                let at = step as usize * chunk_len;
-                let off = PartitionChunkOffset(piece.0 + step as u32);
-                chunk_map.insert(off, (buf[at..at + chunk_len].to_vec(), chunk_type));
-            }
+            let count = u32::try_from(n).wrap_err("recall piece count exceeds u32")?;
+            recall_batch.push_piece(RecallPiece {
+                start: piece,
+                count,
+                chunk_type,
+                chunk_len,
+                bytes: loaded,
+            });
         }
         next = end;
     }
@@ -3009,6 +3326,8 @@ impl StorageModule {
             recent_chunk_times: Arc::new(RwLock::new(CircularBuffer::new(8_000))), // sample window 10s = 10s x 800 chunks/s = capacity 8_000
             config: config.clone(),
             disk: disk_lane::DiskGate::new(config.node_config.storage.recall_io_priority),
+            recall_buffers: Arc::new(recall_direct::RecallBufferPool::new(RECALL_INFLIGHT)),
+            recall_worker: Mutex::new(None),
             #[cfg(test)]
             recall_io: RecallIoAtoms::new(),
             crc_repairs: Mutex::new(BTreeSet::new()),
@@ -6892,17 +7211,21 @@ impl StorageModule {
         // Entropy-class read: mining recalls and an in-progress flush go first.
         self.disk.yield_to_recall();
         self.disk.yield_to_writes();
-        Ok(self.read_chunks_inner(chunk_range, false, true)?.0)
+        Ok(self.read_chunks_inner(chunk_range, true)?.0)
     }
 
-    fn read_chunks_inner(
+    /// Plan disk runs for `chunk_range`, snapshotting `intervals` once and
+    /// `pending_writes` once (rather than per offset). Pending chunks already
+    /// in memory are forwarded to `on_pending` and split disk runs so a hole
+    /// is never filled from the next chunk.
+    fn plan_read_runs(
         &self,
         chunk_range: Interval<PartitionChunkOffset>,
-        recall: bool,
-        check_crc: bool,
-    ) -> eyre::Result<(ChunkMap, BTreeMap<PartitionChunkOffset, OffsetMeta>)> {
-        let mut chunk_map = ChunkMap::new();
-
+        mut on_pending: impl FnMut(PartitionChunkOffset, (ChunkBytes, ChunkType)),
+    ) -> (
+        Vec<(Interval<PartitionChunkOffset>, ChunkType)>,
+        Vec<(PartitionChunkOffset, u64, ChunkType)>,
+    ) {
         // Snapshot only the relevant interval metadata. Physical reads and
         // pending-write lookups must not hold the global interval lock.
         let overlapping = self
@@ -6918,26 +7241,46 @@ impl StorageModule {
         // each chunks.dat barrier and reads at once. Any other read holds the
         // file lock across the runs on that file.
         let mut disk_runs: Vec<(PartitionChunkOffset, u64, ChunkType)> = Vec::new();
-        let mut visited: Vec<PartitionChunkOffset> = Vec::new();
+        let pending = self.pending_writes.read().unwrap();
+        let pending_empty = pending.chunks.is_empty();
 
-        for (interval, interval_chunk_type) in overlapping {
+        for &(interval, interval_chunk_type) in &overlapping {
             let start = *chunk_range.start().max(interval.start());
             let end = *chunk_range.end().min(interval.end());
+
+            if interval_chunk_type == ChunkType::Uninitialized {
+                if !pending_empty {
+                    for (&offset, (bytes, chunk_type)) in pending
+                        .chunks
+                        .range(PartitionChunkOffset(start)..=PartitionChunkOffset(end))
+                    {
+                        on_pending(offset, (bytes.clone(), *chunk_type));
+                    }
+                }
+                continue;
+            }
+
+            if pending_empty {
+                let span = partition_chunk_offset_ii!(start, end);
+                for (sub_range, _) in self.submodules.overlapping(span) {
+                    let s = *sub_range.start().max(span.start());
+                    let e = *sub_range.end().min(span.end());
+                    let len = u64::from(e - s) + 1;
+                    disk_runs.push((PartitionChunkOffset(s), len, interval_chunk_type));
+                }
+                continue;
+            }
 
             let mut run_start: Option<PartitionChunkOffset> = None;
             let mut run_len = 0_u64;
             for chunk_offset in start..=end {
                 let partition_chunk_offset = PartitionChunkOffset::from(chunk_offset);
-                visited.push(partition_chunk_offset);
-
-                let pending = self.pending_writes.read().unwrap();
                 let pending_chunk = pending
                     .get(&partition_chunk_offset)
                     .map(|(bytes, chunk_type)| (bytes.clone(), *chunk_type));
-                drop(pending);
 
-                match (pending_chunk, interval_chunk_type) {
-                    (Some(chunk_data), _) => {
+                match pending_chunk {
+                    Some(chunk_data) => {
                         // Pending bytes are still in memory. No durable crc
                         // entry exists for them yet, so this read does not
                         // check a checksum.
@@ -6949,19 +7292,9 @@ impl StorageModule {
                             ));
                             run_len = 0;
                         }
-                        chunk_map.insert(partition_chunk_offset, chunk_data);
+                        on_pending(partition_chunk_offset, chunk_data);
                     }
-                    (None, ChunkType::Uninitialized) => {
-                        if run_len > 0 {
-                            disk_runs.push((
-                                run_start.take().expect("run length has a start"),
-                                run_len,
-                                interval_chunk_type,
-                            ));
-                            run_len = 0;
-                        }
-                    }
-                    (None, _) => {
+                    None => {
                         let crosses_file = run_start.is_some_and(|start| {
                             !self.same_chunks_file(start, partition_chunk_offset)
                         });
@@ -6988,25 +7321,72 @@ impl StorageModule {
                 ));
             }
         }
+        drop(pending);
+        (overlapping, disk_runs)
+    }
 
-        let caller = if recall {
-            index_read_metrics::RECALL
-        } else {
-            index_read_metrics::caller()
-        };
-        let rows = self.read_disk_runs(&disk_runs, &mut chunk_map, recall, check_crc, caller)?;
-
-        // A chunk that landed in pending while the disk read held the file
-        // lock must win over the bytes just read.
+    /// Overlay any chunk that landed in `pending_writes` while the disk read
+    /// ran, using one lock acquisition and range queries over `overlapping`.
+    fn overlay_post_read_pending(
+        &self,
+        chunk_range: Interval<PartitionChunkOffset>,
+        overlapping: &[(Interval<PartitionChunkOffset>, ChunkType)],
+        mut on_pending: impl FnMut(PartitionChunkOffset, (ChunkBytes, ChunkType)),
+    ) {
         let pending = self.pending_writes.read().unwrap();
-        for offset in visited {
-            if let Some((bytes, chunk_type)) = pending.get(&offset) {
-                chunk_map.insert(offset, (bytes.clone(), *chunk_type));
+        if pending.chunks.is_empty() {
+            return;
+        }
+        for &(interval, _) in overlapping {
+            let start = chunk_range.start().max(interval.start());
+            let end = chunk_range.end().min(interval.end());
+            for (&offset, (bytes, chunk_type)) in pending.chunks.range(start..=end) {
+                on_pending(offset, (bytes.clone(), *chunk_type));
             }
         }
-        drop(pending);
+    }
 
+    fn read_chunks_inner(
+        &self,
+        chunk_range: Interval<PartitionChunkOffset>,
+        check_crc: bool,
+    ) -> eyre::Result<(ChunkMap, BTreeMap<PartitionChunkOffset, OffsetMeta>)> {
+        let mut chunk_map = ChunkMap::new();
+        let (overlapping, disk_runs) = self.plan_read_runs(chunk_range, |offset, data| {
+            chunk_map.insert(offset, data);
+        });
+        let caller = index_read_metrics::caller();
+        let rows = self.read_disk_runs(&disk_runs, &mut chunk_map, check_crc, caller)?;
+        // A chunk that landed in pending while the disk read held the file
+        // lock must win over the bytes just read.
+        self.overlay_post_read_pending(chunk_range, &overlapping, |offset, data| {
+            chunk_map.insert(offset, data);
+        });
         Ok((chunk_map, rows))
+    }
+
+    /// Zero-copy mining-recall read path backed by [`Self::recall_buffers`].
+    pub(super) fn read_recall_inner(
+        &self,
+        chunk_range: Interval<PartitionChunkOffset>,
+        check_crc: bool,
+    ) -> eyre::Result<(RecallBatch, BTreeMap<PartitionChunkOffset, OffsetMeta>)> {
+        let mut batch = RecallBatch::default();
+        let (overlapping, disk_runs) = self.plan_read_runs(chunk_range, |offset, data| {
+            batch.insert_overlay(offset, data);
+        });
+        let rows = self.read_recall_disk_runs(
+            &disk_runs,
+            &mut batch,
+            check_crc,
+            index_read_metrics::RECALL,
+        )?;
+        // A chunk that landed in pending while the disk read ran must win
+        // over the bytes just read (and supersedes any CRC mismatch on them).
+        self.overlay_post_read_pending(chunk_range, &overlapping, |offset, data| {
+            batch.insert_overlay(offset, data);
+        });
+        Ok((batch, rows))
     }
 
     /// True when both offsets live in the same `chunks.dat`.
@@ -7020,15 +7400,11 @@ impl StorageModule {
         left_span.start() == right_span.start()
     }
 
-    /// Read every planned run. A mining recall passes the `chunks.dat` barrier
-    /// and starts its `pread`s without waiting for in-flight writes. Any other
-    /// read takes the file lock, waits for those writes, then issues one
-    /// `pread`.
+    /// Read every planned non-recall run under the file lock.
     fn read_disk_runs(
         &self,
         runs: &[(PartitionChunkOffset, u64, ChunkType)],
         chunk_map: &mut ChunkMap,
-        recall: bool,
         check_crc: bool,
         caller: &'static str,
     ) -> eyre::Result<BTreeMap<PartitionChunkOffset, OffsetMeta>> {
@@ -7056,7 +7432,7 @@ impl StorageModule {
             });
             #[cfg(feature = "bench")]
             let file_arc = if let Some((recall_file, write_file, ..)) = &split_files {
-                if recall || runs[index].2 != ChunkType::Data {
+                if runs[index].2 != ChunkType::Data {
                     Arc::clone(recall_file)
                 } else {
                     Arc::clone(write_file)
@@ -7069,121 +7445,170 @@ impl StorageModule {
             #[cfg(feature = "bench")]
             drop(fallback);
             let mut group = Vec::new();
-            if recall {
-                // `file_arc` is the buffered descriptor. Mining recall uses
-                // `recall_direct` when that descriptor is open and the range
-                // is 4096-byte aligned. A dirty buffered page for the same
-                // range is written back by the kernel before the direct read,
-                // so `written_ahead` bytes (pwritten, not yet fdatasync'd)
-                // come back as the new bytes. `pending.chunks` is overlaid
-                // after this function returns.
-                drop(
-                    file_arc
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                let buffered = file_arc.file();
-                let direct = submodule.recall_direct.as_deref();
-                let direct_requested = self.config.node_config.storage.recall_direct_io;
+            let file = self.disk.lock_chunks(&file_arc);
+            while index < runs.len() {
+                let (start, len, chunk_type) = runs[index];
+                let (run_interval, _) = self
+                    .submodules
+                    .get_key_value_at_point(start)
+                    .expect("disk run starts at a mapped offset");
+                if *run_interval.start() != origin {
+                    break;
+                }
                 #[cfg(feature = "bench")]
-                let origin_chunks = split_files
-                    .as_ref()
-                    .map(|(_, _, _, _, origin)| *origin)
-                    .unwrap_or(0);
-                #[cfg(not(feature = "bench"))]
-                let origin_chunks = 0;
-                while index < runs.len() {
-                    let (start, len, chunk_type) = runs[index];
-                    let (run_interval, _) = self
-                        .submodules
-                        .get_key_value_at_point(start)
-                        .expect("disk run starts at a mapped offset");
-                    if *run_interval.start() != origin {
+                if let Some((recall_file, write_file, ..)) = &split_files {
+                    let run_write = chunk_type == ChunkType::Data;
+                    let opened_write = Arc::ptr_eq(&file_arc, write_file);
+                    let opened_recall = Arc::ptr_eq(&file_arc, recall_file);
+                    if run_write != opened_write || (!run_write && !opened_recall) {
                         break;
                     }
-                    read_recall_run(
-                        buffered,
-                        direct,
-                        direct_requested,
-                        start,
-                        len,
-                        chunk_type,
-                        run_interval.start(),
-                        origin_chunks,
-                        chunk_size,
-                        chunk_len,
-                        max_chunks,
-                        chunk_map,
-                        &|mode| self.record_recall_io(mode),
-                    )?;
-                    group.push((start, len, chunk_type));
-                    index += 1;
                 }
-            } else {
-                let file = self.disk.lock_chunks(&file_arc);
-                while index < runs.len() {
-                    let (start, len, chunk_type) = runs[index];
-                    let (run_interval, _) = self
-                        .submodules
-                        .get_key_value_at_point(start)
-                        .expect("disk run starts at a mapped offset");
-                    if *run_interval.start() != origin {
-                        break;
-                    }
+                let mut done = 0_u64;
+                while done < len {
+                    let n = (len - done).min(max_chunks);
+                    let piece = PartitionChunkOffset(start.0 + done as u32);
+                    let relative = *(piece - run_interval.start());
+                    let file_offset = u64::from(relative) * chunk_size;
                     #[cfg(feature = "bench")]
-                    if let Some((recall_file, write_file, ..)) = &split_files {
-                        let run_write = chunk_type == ChunkType::Data;
-                        let opened_write = Arc::ptr_eq(&file_arc, write_file);
-                        let opened_recall = Arc::ptr_eq(&file_arc, recall_file);
-                        if run_write != opened_write || (!run_write && !opened_recall) {
-                            break;
-                        }
+                    let file_offset = if chunk_type == ChunkType::Data
+                        && let Some((_, _, write_origin, write_chunks, _)) = split_files.as_ref()
+                    {
+                        split_backing::map_write_offset(
+                            *write_origin,
+                            *write_chunks,
+                            relative,
+                            chunk_size,
+                        )?
+                    } else if let Some((_, _, _, _, origin)) = split_files.as_ref() {
+                        recall_file_byte_offset(*origin, relative, chunk_size)
+                    } else {
+                        file_offset
+                    };
+                    let mut buf = vec![0_u8; n as usize * chunk_len];
+                    file.read_exact_at(&mut buf, file_offset)
+                        .wrap_err_with(|| format!("recall read at offset {piece} count {n}"))?;
+                    #[cfg(test)]
+                    self.disk.source_preads.fetch_add(1, Ordering::SeqCst);
+                    for step in 0..n {
+                        let at = step as usize * chunk_len;
+                        let off = PartitionChunkOffset(piece.0 + step as u32);
+                        chunk_map.insert(off, (buf[at..at + chunk_len].to_vec(), chunk_type));
                     }
-                    let mut done = 0_u64;
-                    while done < len {
-                        let n = (len - done).min(max_chunks);
-                        let piece = PartitionChunkOffset(start.0 + done as u32);
-                        let relative = *(piece - run_interval.start());
-                        let file_offset = u64::from(relative) * chunk_size;
-                        #[cfg(feature = "bench")]
-                        let file_offset = if chunk_type == ChunkType::Data
-                            && let Some((_, _, write_origin, write_chunks, _)) =
-                                split_files.as_ref()
-                        {
-                            split_backing::map_write_offset(
-                                *write_origin,
-                                *write_chunks,
-                                relative,
-                                chunk_size,
-                            )?
-                        } else if let Some((_, _, _, _, origin)) = split_files.as_ref() {
-                            recall_file_byte_offset(*origin, relative, chunk_size)
-                        } else {
-                            file_offset
-                        };
-                        let mut buf = vec![0_u8; n as usize * chunk_len];
-                        file.read_exact_at(&mut buf, file_offset)
-                            .wrap_err_with(|| format!("recall read at offset {piece} count {n}"))?;
-                        #[cfg(test)]
-                        self.disk.source_preads.fetch_add(1, Ordering::SeqCst);
-                        for step in 0..n {
-                            let at = step as usize * chunk_len;
-                            let off = PartitionChunkOffset(piece.0 + step as u32);
-                            chunk_map.insert(off, (buf[at..at + chunk_len].to_vec(), chunk_type));
-                        }
-                        done += n;
-                    }
-                    group.push((start, len, chunk_type));
-                    index += 1;
+                    done += n;
                 }
-                drop(file);
+                group.push((start, len, chunk_type));
+                index += 1;
             }
+            drop(file);
             // The chunk-file lock is not held. A mismatch takes the interval
             // lock, which must not nest under the file lock.
             if check_crc && self.crc_covers_file(&file_arc) {
-                // Recall still holds `begin_recall`. Confirming under
-                // `sync_in_progress` here deadlocks with `yield_to_recall`.
-                rows.extend(self.reject_settled_crc(&group, chunk_map, caller, recall)?);
+                rows.extend(self.reject_settled_crc(&group, chunk_map, caller)?);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Read every planned mining-recall run directly into pooled buffers on
+    /// `batch` without waiting for in-flight writes and without per-chunk
+    /// copies.
+    fn read_recall_disk_runs(
+        &self,
+        runs: &[(PartitionChunkOffset, u64, ChunkType)],
+        batch: &mut RecallBatch,
+        check_crc: bool,
+        caller: &'static str,
+    ) -> eyre::Result<BTreeMap<PartitionChunkOffset, OffsetMeta>> {
+        let mut rows = BTreeMap::new();
+        let chunk_size = self.config.consensus.chunk_size;
+        let chunk_len = chunk_size as usize;
+        let max_chunks = self.config.consensus.num_chunks_in_recall_range.max(1);
+        let mut index = 0;
+        while index < runs.len() {
+            let (origin_interval, submodule) = self
+                .submodules
+                .get_key_value_at_point(runs[index].0)
+                .expect("disk run starts at a mapped offset");
+            let origin = *origin_interval.start();
+            let fallback = Arc::clone(&submodule.file);
+            #[cfg(feature = "bench")]
+            let split_files = submodule.split.as_ref().map(|split| {
+                (
+                    Arc::clone(&split.recall),
+                    Arc::clone(&split.write),
+                    split.write_origin,
+                    split.write_chunks,
+                    split.recall_origin,
+                )
+            });
+            #[cfg(feature = "bench")]
+            let file_arc = if let Some((recall_file, ..)) = &split_files {
+                Arc::clone(recall_file)
+            } else {
+                Arc::clone(&fallback)
+            };
+            #[cfg(not(feature = "bench"))]
+            let file_arc = fallback;
+            #[cfg(feature = "bench")]
+            drop(fallback);
+            let mut group = Vec::new();
+            // `file_arc` is the buffered descriptor. Mining recall uses
+            // `recall_direct` when that descriptor is open and the range
+            // is 4096-byte aligned. A dirty buffered page for the same
+            // range is written back by the kernel before the direct read,
+            // so `written_ahead` bytes (pwritten, not yet fdatasync'd)
+            // come back as the new bytes. `pending.chunks` is overlaid
+            // after this function returns.
+            drop(
+                file_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let direct = submodule.recall_direct.as_ref();
+            let direct_requested = self.config.node_config.storage.recall_direct_io;
+            #[cfg(feature = "bench")]
+            let origin_chunks = split_files
+                .as_ref()
+                .map(|(_, _, _, _, origin)| *origin)
+                .unwrap_or(0);
+            #[cfg(not(feature = "bench"))]
+            let origin_chunks = 0;
+            while index < runs.len() {
+                let (start, len, chunk_type) = runs[index];
+                let (run_interval, _) = self
+                    .submodules
+                    .get_key_value_at_point(start)
+                    .expect("disk run starts at a mapped offset");
+                if *run_interval.start() != origin {
+                    break;
+                }
+                read_recall_run(
+                    self.id,
+                    &file_arc,
+                    direct,
+                    direct_requested,
+                    start,
+                    len,
+                    chunk_type,
+                    run_interval.start(),
+                    origin_chunks,
+                    chunk_size,
+                    chunk_len,
+                    max_chunks,
+                    &self.recall_buffers,
+                    &self.recall_worker,
+                    batch,
+                    &|mode| self.record_recall_io(mode),
+                )?;
+                group.push((start, len, chunk_type));
+                index += 1;
+            }
+            // The chunk-file lock is not held. Recall still holds
+            // `begin_recall`: confirming under `sync_in_progress` here
+            // deadlocks with `yield_to_recall`, so mismatches are queued.
+            if check_crc && self.crc_covers_file(&file_arc) {
+                rows.extend(self.reject_settled_crc_recall(&group, batch, caller)?);
             }
         }
         Ok(rows)
@@ -7219,15 +7644,43 @@ impl StorageModule {
     /// omits the chunk and queues it. Any other caller confirms under
     /// `sync_in_progress` before `note_crc_mismatch`. A false suspect is
     /// put back from the fresh read.
-    fn reject_settled_crc(
+    /// Snapshot unsettled offsets (`pending.chunks` or `written_ahead`) within
+    /// `[min..=max]` under a single `pending_writes` read lock. Returns `None`
+    /// in the common settled case with zero allocations.
+    fn snapshot_unsettled_in_range(
+        &self,
+        min: PartitionChunkOffset,
+        max: PartitionChunkOffset,
+    ) -> Option<HashSet<PartitionChunkOffset>> {
+        let pending = self.pending_writes.read().unwrap();
+        if pending.chunks.is_empty() && pending.written_ahead.is_empty() {
+            return None;
+        }
+        let mut unsettled = HashSet::new();
+        for &off in pending.chunks.range(min..=max).map(|(off, _)| off) {
+            unsettled.insert(off);
+        }
+        for &off in pending.written_ahead.keys() {
+            if off >= min && off <= max {
+                unsettled.insert(off);
+            }
+        }
+        (!unsettled.is_empty()).then_some(unsettled)
+    }
+
+    /// Shared CRC verification helper over `runs`. `lookup` borrows the read
+    /// bytes for each offset without copying.
+    fn scan_settled_crc_mismatches<'a>(
         &self,
         runs: &[(PartitionChunkOffset, u64, ChunkType)],
-        chunk_map: &mut ChunkMap,
         caller: &'static str,
-        recall: bool,
-    ) -> eyre::Result<BTreeMap<PartitionChunkOffset, OffsetMeta>> {
+        lookup: impl Fn(PartitionChunkOffset) -> Option<&'a [u8]>,
+    ) -> eyre::Result<(
+        BTreeMap<PartitionChunkOffset, OffsetMeta>,
+        Vec<(PartitionChunkOffset, ChunkType)>,
+    )> {
         let Some(&(first, _, _)) = runs.first() else {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), Vec::new()));
         };
         let (_, submodule) = self.get_submodule_for_offset(first)?;
         let mut min = u32::MAX;
@@ -7245,7 +7698,7 @@ impl StorageModule {
             max = max.max(end);
         }
         if !any {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), Vec::new()));
         }
         #[cfg(test)]
         self.wait_if_crc_check_paused();
@@ -7254,6 +7707,8 @@ impl StorageModule {
         })?;
         let by_offset: BTreeMap<_, _> = stored.into_iter().collect();
         let complete = submodule.crc_complete.load(Ordering::SeqCst);
+        let unsettled =
+            self.snapshot_unsettled_in_range(PartitionChunkOffset(min), PartitionChunkOffset(max));
         let mut mismatches = Vec::new();
         for &(start, len, chunk_type) in runs {
             if !matches!(chunk_type, ChunkType::Data | ChunkType::Entropy) || len == 0 {
@@ -7261,10 +7716,10 @@ impl StorageModule {
             }
             for step in 0..len {
                 let off = PartitionChunkOffset(start.0 + step as u32);
-                if self.crc_bytes_are_unsettled(off) {
+                if unsettled.as_ref().is_some_and(|set| set.contains(&off)) {
                     continue;
                 }
-                let Some((bytes, _)) = chunk_map.get(&off) else {
+                let Some(bytes) = lookup(off) else {
                     continue;
                 };
                 let crc = by_offset.get(&off).and_then(|meta| meta.crc);
@@ -7275,20 +7730,44 @@ impl StorageModule {
                 }
             }
         }
+        Ok((by_offset, mismatches))
+    }
+
+    fn reject_settled_crc(
+        &self,
+        runs: &[(PartitionChunkOffset, u64, ChunkType)],
+        chunk_map: &mut ChunkMap,
+        caller: &'static str,
+    ) -> eyre::Result<BTreeMap<PartitionChunkOffset, OffsetMeta>> {
+        let (by_offset, mismatches) = self.scan_settled_crc_mismatches(runs, caller, |off| {
+            chunk_map.get(&off).map(|(bytes, _)| bytes.as_slice())
+        })?;
         for (offset, _) in &mismatches {
             chunk_map.remove(offset);
         }
         for (offset, kind) in mismatches {
-            if recall {
-                recover_mutex(&self.crc_suspects).insert(offset);
-                continue;
-            }
             match self.confirm_crc_mismatch(offset, kind, caller)? {
                 CrcConfirm::NotConfirmed(bytes) => {
                     chunk_map.insert(offset, (bytes, kind));
                 }
                 CrcConfirm::Confirmed | CrcConfirm::Unsettled => {}
             }
+        }
+        Ok(by_offset)
+    }
+
+    fn reject_settled_crc_recall(
+        &self,
+        runs: &[(PartitionChunkOffset, u64, ChunkType)],
+        batch: &mut RecallBatch,
+        caller: &'static str,
+    ) -> eyre::Result<BTreeMap<PartitionChunkOffset, OffsetMeta>> {
+        let (by_offset, mismatches) = self.scan_settled_crc_mismatches(runs, caller, |off| {
+            batch.get(&off).map(|(bytes, _)| bytes)
+        })?;
+        for (offset, _) in &mismatches {
+            batch.reject_offset(*offset);
+            recover_mutex(&self.crc_suspects).insert(*offset);
         }
         Ok(by_offset)
     }
@@ -9423,7 +9902,7 @@ impl StorageModule {
         self.disk.yield_to_recall();
         self.disk.yield_to_writes();
         let (mut bodies, _) =
-            self.read_chunks_inner(partition_chunk_offset_ii!(start, end), false, false)?;
+            self.read_chunks_inner(partition_chunk_offset_ii!(start, end), false)?;
         // The checksum rows above were loaded before this read. A durable
         // point can commit a new pair in the gap. The match arm re-reads the
         // checksum under `sync_in_progress` before it serves the old bytes.
@@ -22374,9 +22853,16 @@ mod tests {
         chunk_bytes(&map, offset)
     }
 
+    fn recall_chunk_bytes(batch: &RecallBatch, offset: u32) -> eyre::Result<Vec<u8>> {
+        batch
+            .get(&PartitionChunkOffset::from(offset))
+            .map(|(bytes, _)| bytes.to_vec())
+            .ok_or_else(|| eyre!("offset {offset} was omitted"))
+    }
+
     fn recalled_chunk(storage: &StorageModule, offset: u32) -> eyre::Result<Vec<u8>> {
         let recalled = storage.read_recall_chunks(partition_chunk_offset_ii!(offset, offset))?;
-        chunk_bytes(&recalled.chunks, offset)
+        recall_chunk_bytes(&recalled.chunks, offset)
     }
 
     /// `Ok(true)` when an explicit open of this module's `chunks.dat` is
@@ -22459,9 +22945,65 @@ mod tests {
                     ChunkType::Data,
                 ));
                 let recalled = storage.read_recall_chunks(partition_chunk_offset_ii!(0, 1))?;
-                assert_eq!(chunk_bytes(&recalled.chunks, 0)?, synced);
-                assert_eq!(chunk_bytes(&recalled.chunks, 1)?, pending);
+                assert_eq!(recall_chunk_bytes(&recalled.chunks, 0)?, synced);
+                assert_eq!(recall_chunk_bytes(&recalled.chunks, 1)?, pending);
                 assert_eq!(storage.recall_io_counts_for_test(), (2, 0, 0));
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn recall_batch_reuses_buffers_and_preserves_overlay_and_slice_order() -> eyre::Result<()> {
+        for_each_recall_io(
+            "recall_pool_reuse",
+            true,
+            RECALL_DIRECT_CHUNK,
+            0,
+            |storage| {
+                let c0 = chunk_fill(0x10, RECALL_DIRECT_CHUNK);
+                let c1 = chunk_fill(0x20, RECALL_DIRECT_CHUNK);
+                write_synced(storage, 0, c0.clone())?;
+                write_synced(storage, 1, c1.clone())?;
+
+                // First 2-piece recall populates both slots of the buffer pool on drop.
+                assert_eq!(storage.recall_buffers.pooled_count(), 0);
+                let first = storage.read_recall_chunks(partition_chunk_offset_ii!(0, 1))?;
+                assert_eq!(first.chunks.len(), 2);
+                let slices = first.chunks.as_slices();
+                assert_eq!(
+                    slices
+                        .iter()
+                        .map(|(off, bytes, ty)| (off.0, bytes.to_vec(), *ty))
+                        .collect::<Vec<_>>(),
+                    vec![(0, c0.clone(), ChunkType::Data), (1, c1, ChunkType::Data)]
+                );
+                drop(first);
+                assert_eq!(
+                    storage.recall_buffers.pooled_count(),
+                    RECALL_INFLIGHT,
+                    "dropping a 2-piece recall batch must return both buffers to the pool"
+                );
+
+                // Overlay offset 1 in pending_writes and verify ordering, len, and get().
+                let pending = chunk_fill(0x99, RECALL_DIRECT_CHUNK);
+                assert!(storage.write_chunk(
+                    PartitionChunkOffset::from(1),
+                    pending.clone(),
+                    ChunkType::Data,
+                ));
+                let second = storage.read_recall_chunks(partition_chunk_offset_ii!(0, 1))?;
+                assert_eq!(second.chunks.len(), 2);
+                let second_slices = second.chunks.as_slices();
+                assert_eq!(
+                    second_slices
+                        .iter()
+                        .map(|(off, bytes, ty)| (off.0, bytes.to_vec(), *ty))
+                        .collect::<Vec<_>>(),
+                    vec![(0, c0, ChunkType::Data), (1, pending, ChunkType::Data)]
+                );
+                drop(second);
+                assert_eq!(storage.recall_buffers.pooled_count(), RECALL_INFLIGHT);
                 Ok(())
             },
         )
