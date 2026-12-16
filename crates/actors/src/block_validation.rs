@@ -6011,7 +6011,20 @@ pub async fn shadow_transactions_are_valid(
     validate_shadow_transactions_match(actual_shadow_txs, expected_txs.into_iter(), block)
         .map_err(|e| reject(e.to_string()))?;
 
-    Ok(())
+    // 6. The signer of every transaction must be recoverable. Reject the block here: Reth reports
+    // an unrecoverable signature as an internal error, not as an invalid payload.
+    let transactions = evm_block.body.transactions;
+    tokio::task::spawn_blocking(move || {
+        transactions.iter().enumerate().try_for_each(|(idx, tx)| {
+            tx.recover_signer().map(|_| ()).map_err(|e| {
+                reject(format!(
+                    "EVM transaction at idx {idx} has an invalid signature: {e}"
+                ))
+            })
+        })
+    })
+    .await
+    .map_err(|e| ValidationError::ShadowTxNodeFault(format!("recover EVM signers: {e}")))?
 }
 
 /// Lazily extract all leading shadow transactions from a block's transactions using a streaming iterator.

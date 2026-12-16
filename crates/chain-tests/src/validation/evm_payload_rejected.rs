@@ -3,7 +3,8 @@ use std::sync::Arc;
 use super::send_block_and_read_state;
 use crate::utils::{IrysNodeTest, assert_validation_error, solution_context};
 use alloy_consensus::proofs::{calculate_transaction_root, calculate_withdrawals_root};
-use alloy_consensus::{EthereumTxEnvelope, SignableTransaction as _, TxEip4844};
+use alloy_consensus::transaction::SignerRecoverable as _;
+use alloy_consensus::{EthereumTxEnvelope, SignableTransaction as _, TxEip1559, TxEip4844};
 use alloy_eips::eip4895::{Withdrawal, Withdrawals};
 use alloy_primitives::Signature as AlloySignature;
 use alloy_primitives::{B256, Bytes, U256};
@@ -113,8 +114,8 @@ async fn assert_mutated_payload_rejected(
 }
 
 /// Validates that malformed EVM payloads (`blob_gas_used`, `excess_blob_gas`,
-/// `withdrawals`, EIP-4844 `versioned_hashes`, non-empty EIP-7685 `requests_hash`)
-/// and spoofed `reward_address` vs EVM coinbase are all rejected by full validation.
+/// `withdrawals`, EIP-4844 `versioned_hashes`, non-empty EIP-7685 `requests_hash`,
+/// unrecoverable transaction signature) and spoofed `reward_address` vs EVM coinbase are all rejected by full validation.
 #[test_log::test(tokio::test)]
 async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     let num_blocks_in_epoch = 4;
@@ -243,7 +244,33 @@ async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     )
     .await?;
 
-    // 6. Spoof header `reward_address` while keeping original EVM coinbase
+    // 6. Mutate: append a normal transaction whose signature does not recover
+    assert_mutated_payload_rejected(
+        &genesis_node,
+        &signer,
+        &irys_block,
+        &eth_payload,
+        |genesis_node, blk| {
+            let tx = TxEip1559 {
+                chain_id: genesis_node.node_ctx.config.consensus.chain_id,
+                gas_limit: 21_000,
+                max_fee_per_gas: 1_000_000_000_000_u128,
+                ..Default::default()
+            };
+            let unrecoverable = AlloySignature::new(U256::ZERO, U256::ONE, false);
+            let env = EthereumTxEnvelope::<TxEip4844>::Eip1559(tx.into_signed(unrecoverable));
+            assert!(env.recover_signer().is_err());
+            blk.body.transactions.push(env);
+        },
+        |e| {
+            matches!(e, ValidationError::ShadowTransactionInvalid(msg)
+                if msg.contains("signature"))
+        },
+        "block with an unrecoverable transaction signature should be rejected",
+    )
+    .await?;
+
+    // 7. Spoof header `reward_address` while keeping original EVM coinbase
     // (absorbed from reward_address_coinbase.rs).
     let coinbase = eth_payload.block().header().beneficiary;
     assert_eq!(
