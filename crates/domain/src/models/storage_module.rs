@@ -1956,6 +1956,29 @@ pub enum BatchEnqueueItem {
     DataRootNotFound,
 }
 
+/// Outcome of single-lookup ingress enqueue ([`StorageModule::enqueue_ingress_chunk`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngressEnqueueOutcome {
+    /// Chunk was queued onto this module's disk lane.
+    Queued,
+    /// No writeable entropy offsets on this module (unplaced, already written,
+    /// or currently in flight under another writer when `in_flight` is true).
+    NotWriteable { in_flight: bool },
+    /// Module has writeable offsets but is at its pending-memory ceiling.
+    AtMemoryCeiling,
+    /// Module has writeable offsets but data writes are currently paused.
+    WritesPaused,
+}
+
+/// Failure from [`StorageModule::enqueue_ingress_chunk`], preserving the
+/// distinction between an index-lookup failure (partial-write retryable) and
+/// a write-queue failure.
+#[derive(Debug)]
+pub enum IngressEnqueueError {
+    Lookup(eyre::Report),
+    Write(WriteDataChunkError),
+}
+
 // we can't put this in `types` due to dependency cycles
 #[derive(Debug, Clone, Deref, DerefMut)]
 pub struct StorageModules(pub StorageModuleVec);

@@ -31,7 +31,10 @@ use irys_types::{ChunkDataPath, ChunkPathHash, PartitionChunkOffset, UnpackedChu
 use nodit::Interval;
 use std::os::unix::fs::FileExt as _;
 
-use super::{BatchEnqueueItem, ChunkType, StorageModule, WriteDataChunkError, WriteRun};
+use super::{
+    BatchEnqueueItem, ChunkType, IngressEnqueueError, IngressEnqueueOutcome, StorageModule,
+    WriteDataChunkError, WriteRun,
+};
 
 /// How long a caller waits for its entropy read before it gives up.
 const SWEEP_WAIT: Duration = Duration::from_secs(30);
@@ -330,6 +333,17 @@ struct OccupiedChunk {
     waited: bool,
     notify: Option<SweepNotify>,
     selected: Vec<SelectedOffset>,
+}
+
+enum OccupyOutcome {
+    /// Reserved one or more entropy offsets for packing.
+    Occupied(OccupiedChunk),
+    /// No eligible live `Entropy` placement existed on this module.
+    NotWriteable,
+    /// At least one placement had a live `Entropy` interval, yet none could
+    /// be reserved (for example, pending packed `Data` is waiting to flush or
+    /// funding changed concurrently).
+    BlockedEntropy,
 }
 
 enum OccupyFailure {
@@ -1518,6 +1532,103 @@ impl StorageModule {
         self.enqueue_unpacked_batch(chunks, WritePriority::Ingress)
     }
 
+    /// Single-lookup ingress enqueue for [`ModuleWritePolicy::Enqueue`].
+    ///
+    /// Resolves `partition_offsets_for_commitment_chunk` once and reuses those
+    /// offsets for occupancy / ceiling / pause / enqueue checks, eliminating
+    /// the duplicate RocksDB reads previously incurred by calling
+    /// `get_writeable_offsets`, `has_in_flight_index_for`, and
+    /// `enqueue_ingress_batch` separately.
+    pub fn enqueue_ingress_chunk(
+        &self,
+        chunk: &UnpackedChunk,
+    ) -> Result<IngressEnqueueOutcome, IngressEnqueueError> {
+        let Some(partition_offsets) = super::index_read_metrics::trace_index_read(
+            super::index_read_metrics::PLACEMENT,
+            || {
+                self.partition_offsets_for_commitment_chunk(
+                    chunk.data_commitment(&self.config.data_tree_geometry()),
+                    chunk.tx_offset,
+                )
+            },
+        )
+        .map_err(IngressEnqueueError::Lookup)?
+        else {
+            return Ok(IngressEnqueueOutcome::NotWriteable { in_flight: false });
+        };
+
+        if partition_offsets.is_empty() {
+            return Ok(IngressEnqueueOutcome::NotWriteable { in_flight: false });
+        }
+
+        // Preserve exact ceiling / pause semantics: modules with no writeable
+        // entropy offsets for this chunk return `NotWriteable` rather than
+        // reporting `AtMemoryCeiling` or `WritesPaused`.
+        let at_ceiling = self.pending_write_bytes() >= self.pending_memory_ceiling_bytes();
+        let writes_paused = self.data_writes_paused();
+        if at_ceiling || writes_paused {
+            let (has_writeable, in_flight) = self.inspect_offset_writeability(&partition_offsets);
+            if !has_writeable {
+                return Ok(IngressEnqueueOutcome::NotWriteable { in_flight });
+            }
+            return Ok(if at_ceiling {
+                IngressEnqueueOutcome::AtMemoryCeiling
+            } else {
+                IngressEnqueueOutcome::WritesPaused
+            });
+        }
+
+        match self.occupy_unpacked_with_offsets(
+            chunk,
+            partition_offsets,
+            WritePriority::Ingress,
+            false,
+            None,
+        ) {
+            Ok(OccupyOutcome::Occupied(occupied)) => match self.push_occupied(vec![occupied]) {
+                Ok(_) => Ok(IngressEnqueueOutcome::Queued),
+                Err(WriteDataChunkError::WritesPaused) => Ok(IngressEnqueueOutcome::WritesPaused),
+                Err(error) => Err(IngressEnqueueError::Write(error)),
+            },
+            Ok(OccupyOutcome::NotWriteable) => {
+                Ok(IngressEnqueueOutcome::NotWriteable { in_flight: false })
+            }
+            Ok(OccupyOutcome::BlockedEntropy) | Err(OccupyFailure::InFlight) => {
+                Ok(IngressEnqueueOutcome::NotWriteable { in_flight: true })
+            }
+            Err(OccupyFailure::Write(WriteDataChunkError::WritesPaused)) => {
+                Ok(IngressEnqueueOutcome::WritesPaused)
+            }
+            Err(OccupyFailure::Write(error)) => Err(IngressEnqueueError::Write(error)),
+        }
+    }
+
+    fn inspect_offset_writeability(
+        &self,
+        partition_offsets: &[PartitionChunkOffset],
+    ) -> (bool, bool) {
+        let intervals = self.intervals.read().unwrap();
+        let entropy_offsets: Vec<_> = partition_offsets
+            .iter()
+            .copied()
+            .filter(|offset| {
+                intervals
+                    .get_at_point(*offset)
+                    .is_some_and(|ty| *ty == ChunkType::Entropy)
+            })
+            .collect();
+        drop(intervals);
+        let pending = self.pending_writes.read().unwrap();
+        let has_writeable = entropy_offsets
+            .iter()
+            .any(|offset| !pending.occupancy.contains_key(offset));
+        let in_flight = !has_writeable
+            && partition_offsets
+                .iter()
+                .any(|offset| pending.occupancy.contains_key(offset));
+        (has_writeable, in_flight)
+    }
+
     pub(super) fn enqueue_unpacked(
         &self,
         chunk: &UnpackedChunk,
@@ -1535,11 +1646,11 @@ impl StorageModule {
         notify: Option<SweepNotify>,
     ) -> Result<Option<u64>, WriteDataChunkError> {
         match self.occupy_unpacked(chunk, priority, waited, notify) {
-            Ok(Some(occupied)) => {
+            Ok(OccupyOutcome::Occupied(occupied)) => {
                 let groups = self.push_occupied(vec![occupied])?;
                 Ok(groups.into_iter().next())
             }
-            Ok(None) => Ok(None),
+            Ok(OccupyOutcome::NotWriteable | OccupyOutcome::BlockedEntropy) => Ok(None),
             Err(OccupyFailure::InFlight) => Err(WriteDataChunkError::Backpressure),
             Err(OccupyFailure::Write(error)) => Err(error),
         }
@@ -1555,7 +1666,7 @@ impl StorageModule {
         let mut items = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             match self.occupy_unpacked(chunk, priority, false, None) {
-                Ok(Some(occupied)) => {
+                Ok(OccupyOutcome::Occupied(occupied)) => {
                     let offsets = occupied
                         .selected
                         .iter()
@@ -1564,7 +1675,9 @@ impl StorageModule {
                     held.push(occupied);
                     items.push(BatchEnqueueItem::Queued(offsets));
                 }
-                Ok(None) => items.push(BatchEnqueueItem::NotQueued),
+                Ok(OccupyOutcome::NotWriteable | OccupyOutcome::BlockedEntropy) => {
+                    items.push(BatchEnqueueItem::NotQueued);
+                }
                 // Nothing was reserved. The caller retries this body.
                 Err(OccupyFailure::InFlight) => items.push(BatchEnqueueItem::NotQueued),
                 Err(OccupyFailure::Write(WriteDataChunkError::DataRootNotFound)) => {
@@ -1593,7 +1706,7 @@ impl StorageModule {
         priority: WritePriority,
         waited: bool,
         notify: Option<SweepNotify>,
-    ) -> Result<Option<OccupiedChunk>, OccupyFailure> {
+    ) -> Result<OccupyOutcome, OccupyFailure> {
         if self.data_writes_paused() {
             return Err(OccupyFailure::Write(WriteDataChunkError::WritesPaused));
         }
@@ -1612,12 +1725,19 @@ impl StorageModule {
             }
             Err(error) => return Err(OccupyFailure::Write(error.into())),
         };
+        self.occupy_unpacked_with_offsets(chunk, partition_offsets, priority, waited, notify)
+    }
+
+    fn occupy_unpacked_with_offsets(
+        &self,
+        chunk: &UnpackedChunk,
+        partition_offsets: Vec<PartitionChunkOffset>,
+        priority: WritePriority,
+        waited: bool,
+        notify: Option<SweepNotify>,
+    ) -> Result<OccupyOutcome, OccupyFailure> {
         #[cfg(test)]
         self.wait_if_sync_paused(super::SyncPausePoint::AfterOccupyResolved);
-
-        let data_path = Arc::new(chunk.data_path.0.clone());
-        let path_hash = UnpackedChunk::hash_data_path(&data_path);
-        let unpacked = Arc::new(chunk.bytes.0.clone());
 
         let chunk_size = self.config.consensus.chunk_size;
         let num_chunks_in_partition = self.partition_chunks();
@@ -1751,11 +1871,21 @@ impl StorageModule {
                 ));
             }
             if selected.is_empty() {
-                return Ok(None);
+                return Ok(if !disk_entropy.is_empty() {
+                    OccupyOutcome::BlockedEntropy
+                } else {
+                    OccupyOutcome::NotWriteable
+                });
             }
-            let queued = unpacked.len() as u64 * selected.len() as u64;
+            let queued = chunk.bytes.0.len() as u64 * selected.len() as u64;
             pending.queued_unpacked_bytes = pending.queued_unpacked_bytes.saturating_add(queued);
         }
+
+        // Only clone the 256 KiB body and hash the proof once at least one
+        // offset was actually reserved (and outside `pending_writes`).
+        let data_path = Arc::new(chunk.data_path.0.clone());
+        let path_hash = UnpackedChunk::hash_data_path(&data_path);
+        let unpacked = Arc::new(chunk.bytes.0.clone());
 
         // Not queued yet. A newer entropy write can durable-point in this gap.
         #[cfg(any(test, feature = "test-utils"))]
@@ -1763,7 +1893,7 @@ impl StorageModule {
             .entropy_pack_pause
             .wait_if(EntropyPackPause::AfterEntropyCopied);
 
-        Ok(Some(OccupiedChunk {
+        Ok(OccupyOutcome::Occupied(OccupiedChunk {
             unpacked,
             data_path,
             path_hash,
@@ -7421,6 +7551,75 @@ mod tests {
                 .get_at_point(offset2)
                 .copied(),
             Some(super::super::ChunkType::Entropy)
+        );
+        Ok(())
+    }
+
+    /// A concurrent `pause_data_writes()` between `occupy_unpacked_with_offsets`
+    /// and `push_occupied` must return `IngressEnqueueOutcome::WritesPaused`,
+    /// never a critical `IngressEnqueueError::Write`.
+    #[test]
+    fn enqueue_ingress_chunk_reports_writes_paused_when_paused_before_push() -> eyre::Result<()> {
+        let (_tmp, module) = span_fixture("ingress_pause_race", 4, 4, 0)?;
+        let module = Arc::new(module);
+        let offset = PartitionChunkOffset::from(0);
+        assert!(module.write_chunk(offset, vec![0xAA; 32], super::super::ChunkType::Entropy));
+        module.force_sync_pending_chunks()?;
+        let chunk = index_unpacked_byte(&module)?;
+
+        module
+            .disk
+            .entropy_pack_pause
+            .arm(super::EntropyPackPause::AfterEntropyCopied);
+        let module_for_thread = Arc::clone(&module);
+        let worker = std::thread::spawn(move || module_for_thread.enqueue_ingress_chunk(&chunk));
+
+        assert!(
+            module
+                .disk
+                .entropy_pack_pause
+                .wait_arrived(Duration::from_secs(5)),
+            "enqueue did not reach AfterEntropyCopied"
+        );
+        module.pause_data_writes();
+        module.disk.entropy_pack_pause.release();
+
+        let outcome = worker
+            .join()
+            .expect("enqueue thread")
+            .expect("concurrent pause must map to WritesPaused, not Write error");
+        assert_eq!(outcome, super::super::IngressEnqueueOutcome::WritesPaused);
+        Ok(())
+    }
+
+    /// When a live `Entropy` interval already has packed `Data` sitting in
+    /// `pending.chunks` (occupancy released, durable point not yet committed),
+    /// `enqueue_ingress_chunk` must classify it as `in_flight: true` so
+    /// ingress does not suppress retries via a replay key.
+    #[test]
+    fn enqueue_ingress_chunk_classifies_pending_packed_data_over_entropy_as_in_flight()
+    -> eyre::Result<()> {
+        let (_tmp, module) = span_fixture("ingress_pending_data_in_flight", 4, 4, 0)?;
+        let offset = PartitionChunkOffset::from(0);
+        assert!(module.write_chunk(offset, vec![0xAA; 32], super::super::ChunkType::Entropy));
+        module.force_sync_pending_chunks()?;
+        let chunk = index_unpacked_byte(&module)?;
+
+        // Simulate post-pack state: occupancy released, packed Data inserted in
+        // pending.chunks, live interval still Entropy before durable point.
+        {
+            let mut pending = module.pending_writes.write().unwrap();
+            pending
+                .chunks
+                .insert(offset, (vec![0x33; 32], super::super::ChunkType::Data));
+        }
+
+        let outcome = module
+            .enqueue_ingress_chunk(&chunk)
+            .expect("enqueue_ingress_chunk");
+        assert_eq!(
+            outcome,
+            super::super::IngressEnqueueOutcome::NotWriteable { in_flight: true }
         );
         Ok(())
     }

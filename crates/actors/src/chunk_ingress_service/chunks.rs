@@ -17,7 +17,7 @@ use irys_data_tree::{SizeError, VerifyError};
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::tables::CachedChunksIndex;
 use irys_database::{CacheChunkOutcome, DatabaseProvider};
-use irys_domain::{BatchEnqueueItem, StorageModule, StorageModulesReadGuard, WriteDataChunkError};
+use irys_domain::{StorageModule, StorageModulesReadGuard, WriteDataChunkError};
 use irys_types::gossip::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2};
 use irys_types::{
     ChunkKey, DataCommitment, H256, IngressProof, SendTraced as _, chunk::UnpackedChunk,
@@ -334,6 +334,60 @@ async fn deliver_chunk_to_assigned_modules(
         {
             barrier.wait().await;
         }
+        let module_write_err = |sm_id: usize, action: &str, error: WriteDataChunkError| {
+            error!(
+                "Failed to {action} chunk data_root {:?} tx_offset {} on storage_module {}: {:?}",
+                chunk.data_root, chunk.tx_offset, sm_id, error
+            );
+            ChunkIngressError::Critical(CriticalChunkIngressError::Other(format!(
+                "Failed to write chunk to storage_module {sm_id}"
+            )))
+        };
+        if policy == ModuleWritePolicy::Enqueue {
+            match sm.enqueue_ingress_chunk(chunk) {
+                Ok(irys_domain::IngressEnqueueOutcome::Queued) => {
+                    checked_any = true;
+                    wrote_any = true;
+                }
+                Ok(irys_domain::IngressEnqueueOutcome::NotWriteable {
+                    in_flight: module_in_flight,
+                }) => {
+                    checked_any = true;
+                    if module_in_flight {
+                        in_flight = true;
+                    }
+                }
+                Ok(irys_domain::IngressEnqueueOutcome::AtMemoryCeiling) => {
+                    checked_any = true;
+                    record_module_write_skipped();
+                    debug!(
+                        storage_module = sm.id,
+                        data_root = %chunk.data_root,
+                        tx_offset = %chunk.tx_offset,
+                        "storage module at its pending-memory ceiling; leaving the body to data sync"
+                    );
+                    paused = true;
+                }
+                Ok(irys_domain::IngressEnqueueOutcome::WritesPaused) => {
+                    checked_any = true;
+                    paused = true;
+                }
+                Err(irys_domain::IngressEnqueueError::Lookup(error)) => {
+                    skipped_any = true;
+                    warn!(
+                        ?error,
+                        storage_module = sm.id,
+                        data_root = ?chunk.data_root,
+                        tx_offset = %chunk.tx_offset,
+                        "Skipping storage module whose writeable offsets could not be resolved"
+                    );
+                }
+                Err(irys_domain::IngressEnqueueError::Write(error)) => {
+                    return Err(module_write_err(sm.id, "queue", error));
+                }
+            }
+            continue;
+        }
         let writeable_offsets = match sm.get_writeable_offsets(chunk) {
             Ok(offsets) => {
                 checked_any = true;
@@ -357,61 +411,20 @@ async fn deliver_chunk_to_assigned_modules(
             }
             continue;
         }
-        let module_write_err = |sm_id: usize, action: &str, error: WriteDataChunkError| {
-            error!(
-                "Failed to {action} chunk data_root {:?} tx_offset {} on storage_module {}: {:?}",
-                chunk.data_root, chunk.tx_offset, sm_id, error
-            );
-            ChunkIngressError::Critical(CriticalChunkIngressError::Other(format!(
-                "Failed to write chunk to storage_module {sm_id}"
-            )))
-        };
-        match policy {
-            ModuleWritePolicy::Await => {
-                info!(
-                    target: "irys::mempool::chunk_ingress",
-                    "Writing chunk with offset {} for data_root {} to sm {}",
-                    &chunk.tx_offset,
-                    &chunk.data_root,
-                    &sm.id
-                );
-                match sm.write_data_chunk_queued(chunk).await {
-                    Ok(()) => wrote_any = true,
-                    Err(WriteDataChunkError::WritesPaused) => paused = true,
-                    Err(WriteDataChunkError::Backpressure) => {
-                        return Err(AdvisoryChunkIngressError::Overloaded.into());
-                    }
-                    Err(error) => return Err(module_write_err(sm.id, "write", error)),
-                }
+        info!(
+            target: "irys::mempool::chunk_ingress",
+            "Writing chunk with offset {} for data_root {} to sm {}",
+            &chunk.tx_offset,
+            &chunk.data_root,
+            &sm.id
+        );
+        match sm.write_data_chunk_queued(chunk).await {
+            Ok(()) => wrote_any = true,
+            Err(WriteDataChunkError::WritesPaused) => paused = true,
+            Err(WriteDataChunkError::Backpressure) => {
+                return Err(AdvisoryChunkIngressError::Overloaded.into());
             }
-            ModuleWritePolicy::Enqueue => {
-                if sm.pending_write_bytes() >= sm.pending_memory_ceiling_bytes() {
-                    record_module_write_skipped();
-                    debug!(
-                        storage_module = sm.id,
-                        data_root = %chunk.data_root,
-                        tx_offset = %chunk.tx_offset,
-                        "storage module at its pending-memory ceiling; leaving the body to data sync"
-                    );
-                    paused = true;
-                    continue;
-                }
-                let enqueued = sm
-                    .enqueue_ingress_batch(std::slice::from_ref(chunk))
-                    .and_then(|items| match items.into_iter().next() {
-                        Some(BatchEnqueueItem::DataRootNotFound) => {
-                            Err(WriteDataChunkError::DataRootNotFound)
-                        }
-                        item => Ok(item),
-                    });
-                match enqueued {
-                    Ok(Some(BatchEnqueueItem::Queued(_))) => wrote_any = true,
-                    // Another writer took the placement after the offset check.
-                    Ok(_) => in_flight = true,
-                    Err(WriteDataChunkError::WritesPaused) => paused = true,
-                    Err(error) => return Err(module_write_err(sm.id, "queue", error)),
-                }
-            }
+            Err(error) => return Err(module_write_err(sm.id, "write", error)),
         }
     }
     if skipped_any && !checked_any {
@@ -1015,20 +1028,35 @@ impl ChunkIngressServiceInner {
         };
 
         // The commitment binds the size, so the cached size is the size this
-        // chunk claims.
+        // chunk claims. Compute the signer leaf immediately after proof
+        // verification while the 256 KiB chunk is still hot in L2 cache, so
+        // the dedicated MDBX writer thread stays purely I/O-bound without
+        // paying a cross-thread `spawn_blocking` hop for ~140 us of SHA-NI.
         let chunk_len = verify_anchored_chunk(
             &geometry,
             data_commitment,
             cached_data_root.data_size,
             chunk.as_ref(),
         )?;
+        let signer_chunk_root =
+            irys_types::generate_signer_chunk_root(&geometry, &chunk.bytes.0, self.ingress_address)
+                .map_err(|error| {
+                    error!(
+                        ?error,
+                        data_root = %chunk.data_root,
+                        tx_offset = %chunk.tx_offset,
+                        "Failed to compute signer chunk root"
+                    );
+                    CriticalChunkIngressError::DatabaseError
+                })?;
 
-        // The background writer batches concurrent MDBX writes, but returns
-        // only after the exact batch containing this chunk commits.
+        // The background writer batches concurrent MDBX writes on a dedicated
+        // blocking thread, returning only after the exact batch containing this
+        // chunk commits.
         let storage_start = Instant::now();
         let queued_write = match self
             .chunk_data_writer
-            .queue_write(Arc::clone(&chunk))
+            .queue_write(Arc::clone(&chunk), signer_chunk_root)
             .instrument(info_span!("chunk.cache_write"))
             .await
         {
