@@ -1172,15 +1172,21 @@ impl IrysNode {
                 // Pledges are counted from the canonical chain. If blocks are still
                 // missing, pledges that this node made before are not counted, and
                 // it pays for more partitions than it has drives for.
+                // Operators can share one list of trusted peers, so it can contain this
+                // node. Its own tip proves nothing.
+                let own_api_address = config.node_config.peer_address().api;
+                let mut trusted_peers = config.node_config.trusted_peers.clone();
+                trusted_peers.retain(|peer| peer.api != own_api_address);
                 let caught_up = wait_for_peer_tip(
-                    &config.node_config.trusted_peers,
+                    &trusted_peers,
                     &peer_list,
                     &gossip_client,
                     || {
                         block_tree_guard
                             .read()
                             .get_latest_canonical_entry()
-                            .height()
+                            .header()
+                            .cumulative_diff
                     },
                 );
                 tokio::select! {
