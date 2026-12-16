@@ -35,7 +35,7 @@ pub use block_status_provider::{BlockStatus, BlockStatusProvider};
 pub use cache::GossipCache;
 pub use chain_sync::{
     ChainSyncError, ChainSyncResult, ChainSyncService, ChainSyncServiceInner,
-    SyncChainServiceFacade, SyncChainServiceMessage, wait_for_trusted_peer_tip,
+    SyncChainServiceFacade, SyncChainServiceMessage, wait_for_peer_tip,
 };
 pub use chunk_announce::{ChunkAnnounceLimits, ChunkAnnounceState, ChunkGossipStatsSnapshot};
 pub use gossip_client::GossipClient;

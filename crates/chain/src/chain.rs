@@ -49,8 +49,7 @@ use irys_domain::{
 use irys_p2p::{
     BlockPool, BlockStatusProvider, ChainSyncService, ChainSyncServiceInner, GossipDataHandler,
     GossipServer, P2PService, ServiceHandleWithShutdownSignal, SyncChainServiceFacade,
-    SyncChainServiceMessage, spawn_peer_network_service_with_circuit_breaker,
-    wait_for_trusted_peer_tip,
+    SyncChainServiceMessage, spawn_peer_network_service_with_circuit_breaker, wait_for_peer_tip,
 };
 use irys_price_oracle::IrysPriceOracle;
 use irys_price_oracle::SingleOracle;
@@ -1164,6 +1163,7 @@ impl IrysNode {
             let mempool_pledge_provider = ctx.mempool_pledge_provider.clone();
             let sync_state = ctx.sync_state.clone();
             let gossip_client = ctx.gossip_data_handler.gossip_client.clone();
+            let peer_list = ctx.peer_list.clone();
             let shutdown_token = ctx.shutdown_token.clone();
             // this is a task as we don't want to block startup, & it lets us gossip blocks to the peer in the auto_stake_pledge test so it syncs to the network tip
             runtime_handle.spawn(async move {
@@ -1172,8 +1172,9 @@ impl IrysNode {
                 // Pledges are counted from the canonical chain. If blocks are still
                 // missing, pledges that this node made before are not counted, and
                 // it pays for more partitions than it has drives for.
-                let caught_up = wait_for_trusted_peer_tip(
+                let caught_up = wait_for_peer_tip(
                     &config.node_config.trusted_peers,
+                    &peer_list,
                     &gossip_client,
                     || {
                         block_tree_guard

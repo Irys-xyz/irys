@@ -44,8 +44,12 @@ const SYNCED_PEER_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Interval between retries when waiting for a non-syncing peer.
 const SYNCED_PEER_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Time between requests for the trusted peers' tip height while none gives an answer.
-const TRUSTED_PEER_TIP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// Time between requests for the peers' tip height while none gives an answer.
+const PEER_TIP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Time limit to reach the tip that peers report when no trusted peers are configured.
+/// Such a peer can report a false height, so the wait must end.
+const UNTRUSTED_PEER_TIP_WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// Fewer retries for the best-effort block index fetch inside queue-slot recovery.
 const QUEUE_SLOT_RETRY_BLOCK_INDEX_RETRIES: usize = 3;
@@ -2374,54 +2378,85 @@ async fn is_local_index_is_behind_trusted_peers(
     })
 }
 
-/// Waits until the local canonical tip is at the height that the trusted peers report.
+/// Waits until the local canonical tip is at the height that other nodes report.
 ///
 /// The end of a chain sync does not show this: the last blocks are pulled, but they can
 /// still wait for processing and validation. No pending validation does not show it
 /// either, because a block enters the block tree only when its parent is there.
 ///
-/// The target height is read one time. A block that the network adds later is not waited
-/// for. With no trusted peers there is no target, and this returns immediately. If no
-/// trusted peer gives an answer, this asks again and has no time limit: the caller must
-/// not act on a chain that can be old. The caller cancels it at shutdown.
-pub async fn wait_for_trusted_peer_tip(
+/// Only the trusted peers are asked when there are any. There is no time limit then: the
+/// caller must not act on a chain that can be old. The caller cancels it at shutdown.
+///
+/// With no trusted peers, the active peers are asked, and the wait ends after
+/// [`UNTRUSTED_PEER_TIP_WAIT_LIMIT`]. A node that knows no peers does not wait.
+pub async fn wait_for_peer_tip(
     trusted_peers: &[PeerAddress],
+    peer_list: &PeerList,
     gossip_client: &GossipClient,
     local_tip_height: impl Fn() -> u64,
 ) {
-    if trusted_peers.is_empty() {
+    if !trusted_peers.is_empty() {
+        wait_for_reported_tip(|| trusted_peers.to_vec(), gossip_client, local_tip_height).await;
         return;
     }
 
+    if peer_list.all_peers_sorted_by_score().is_empty() {
+        return;
+    }
+    let active_peers = || {
+        peer_list
+            .top_active_peers(None, None)
+            .into_iter()
+            .map(|(_, peer)| peer.address)
+            .collect()
+    };
+    let caught_up = wait_for_reported_tip(active_peers, gossip_client, &local_tip_height);
+    if tokio::time::timeout(UNTRUSTED_PEER_TIP_WAIT_LIMIT, caught_up)
+        .await
+        .is_err()
+    {
+        warn!(
+            local_height = local_tip_height(),
+            "No trusted peers are configured, and the local tip did not reach the tip that other peers report in {:?}. Continuing with the local chain",
+            UNTRUSTED_PEER_TIP_WAIT_LIMIT
+        );
+    }
+}
+
+/// Reads the highest tip height from `peers`, then waits until the local tip is there.
+/// Asks again while no peer gives an answer. The target is read one time: a block that the
+/// network adds later is not waited for.
+async fn wait_for_reported_tip(
+    peers: impl Fn() -> Vec<PeerAddress>,
+    gossip_client: &GossipClient,
+    local_tip_height: impl Fn() -> u64,
+) {
     let target_height = loop {
-        if let Some(height) = trusted_peer_tip_height(trusted_peers, gossip_client).await {
+        if let Some(height) = highest_reported_tip(&peers(), gossip_client).await {
             break height;
         }
         warn!(
-            "No trusted peer that is in sync reported its tip height, asking again in {:?}",
-            TRUSTED_PEER_TIP_RETRY_INTERVAL
+            "No peer that is in sync reported its tip height, asking again in {:?}",
+            PEER_TIP_RETRY_INTERVAL
         );
-        tokio::time::sleep(TRUSTED_PEER_TIP_RETRY_INTERVAL).await;
+        tokio::time::sleep(PEER_TIP_RETRY_INTERVAL).await;
     };
 
     debug!(
         target_height,
         local_height = local_tip_height(),
-        "Waiting for the local tip to reach the trusted peers' tip"
+        "Waiting for the local tip to reach the tip that peers report"
     );
     while local_tip_height() < target_height {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-/// The highest canonical tip height that a trusted peer reports. A peer that is syncing
+/// The highest canonical tip height that one of `peers` reports. A peer that is syncing
 /// does not count: its tip can be old.
-async fn trusted_peer_tip_height(
-    trusted_peers: &[PeerAddress],
-    gossip_client: &GossipClient,
-) -> Option<u64> {
+async fn highest_reported_tip(peers: &[PeerAddress], gossip_client: &GossipClient) -> Option<u64> {
     let answers = futures::future::join_all(
-        trusted_peers
+        peers
             .iter()
             .map(|address| async move { (address, gossip_client.get_info(*address).await) }),
     )
@@ -2432,7 +2467,7 @@ async fn trusted_peer_tip_height(
         .filter_map(|(address, answer)| match answer {
             Ok(info) => (!info.is_syncing).then_some(info.height),
             Err(err) => {
-                warn!("Trusted peer {} did not answer: {}", address.gossip, err);
+                warn!("Peer {} did not answer: {}", address.gossip, err);
                 None
             }
         })
@@ -4508,8 +4543,9 @@ mod tests {
             let trusted = [trusted_address(low), trusted_address(high)];
 
             let client = gossip_client();
+            let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
             let local = AtomicUsize::new(6);
-            let mut wait = std::pin::pin!(wait_for_trusted_peer_tip(&trusted, &client, || {
+            let mut wait = std::pin::pin!(wait_for_peer_tip(&trusted, &peer_list, &client, || {
                 local.load(Ordering::SeqCst) as u64
             }));
             for height in 6..9 {
@@ -4539,24 +4575,76 @@ mod tests {
                 _ => info_at_tip(3, false),
             });
             let trusted = [trusted_address(server)];
+            let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
 
             tokio::time::timeout(
                 Duration::from_secs(20),
-                wait_for_trusted_peer_tip(&trusted, &gossip_client(), || 3),
+                wait_for_peer_tip(&trusted, &peer_list, &gossip_client(), || 3),
             )
             .await
             .expect("the wait ends after the peer is in sync");
             assert_eq!(requests.load(Ordering::SeqCst), 2);
         }
 
+        /// A new network starts with one node.
         #[tokio::test]
-        async fn tip_wait_returns_immediately_with_no_trusted_peers() {
+        async fn tip_wait_returns_immediately_when_the_node_knows_no_peers() {
+            let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
             tokio::time::timeout(
                 Duration::from_secs(1),
-                wait_for_trusted_peer_tip(&[], &gossip_client(), || 0),
+                wait_for_peer_tip(&[], &peer_list, &gossip_client(), || 0),
             )
             .await
             .expect("there is no tip to wait for");
+        }
+
+        /// With no trusted peers, the wait uses the tip of the other peers.
+        #[tokio::test]
+        async fn tip_wait_uses_the_active_peers_when_none_is_trusted() {
+            let server = FakeGossipServer::new();
+            server.set_on_info_request(|| info_at_tip(9, false));
+            let peer = peer_list_item(1, server.spawn(), true, 100);
+            let (_config, peer_list) = peer_list_with_trusted(vec![peer], vec![]);
+
+            let client = gossip_client();
+            let local = AtomicUsize::new(8);
+            let mut wait = std::pin::pin!(wait_for_peer_tip(&[], &peer_list, &client, || {
+                local.load(Ordering::SeqCst) as u64
+            }));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(600), &mut wait)
+                    .await
+                    .is_err(),
+                "the wait ended below the reported tip"
+            );
+            local.store(9, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .expect("the wait ends at the reported tip");
+        }
+
+        /// A peer that is not trusted can report a height that does not exist. It can
+        /// delay the caller, but not stop it.
+        #[tokio::test]
+        async fn tip_wait_ends_when_an_untrusted_peer_reports_a_false_tip() {
+            let server = FakeGossipServer::new();
+            server.set_on_info_request(|| info_at_tip(u64::MAX, false));
+            let peer = peer_list_item(1, server.spawn(), true, 100);
+            let (_config, peer_list) = peer_list_with_trusted(vec![peer], vec![]);
+
+            let client = gossip_client();
+            let mut wait = std::pin::pin!(wait_for_peer_tip(&[], &peer_list, &client, || 3));
+            // The request needs real time. Skip only the wait that follows it.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(600), &mut wait)
+                    .await
+                    .is_err(),
+                "the wait ended before its limit"
+            );
+            tokio::time::pause();
+            tokio::time::timeout(UNTRUSTED_PEER_TIP_WAIT_LIMIT, wait)
+                .await
+                .expect("the wait ends at its limit");
         }
 
         fn decides_to_start(status: &TrustedPeerIndexStatus, peer_list: &PeerList) -> bool {
