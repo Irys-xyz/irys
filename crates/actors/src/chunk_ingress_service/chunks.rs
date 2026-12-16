@@ -305,11 +305,12 @@ enum ModuleWriteOutcome {
     /// No module had a writeable offset and the caller did not establish a
     /// placement before this scan.
     NothingToWrite,
-    /// Nothing written: another write still occupies every placement, and
-    /// that write may yet fail.
+    /// Another write still occupies at least one placement, and that write may
+    /// yet fail. The other modules may have any other result.
     InFlight,
-    /// A module's placement lookup failed. Every module whose lookup worked
-    /// holds the chunk, accepted this write or is paused.
+    /// At least one module's placement lookup failed and at least one worked.
+    /// A module whose lookup worked holds the chunk, accepted this write, is
+    /// paused or has no placement for the chunk.
     PartialWrite,
 }
 
@@ -560,9 +561,9 @@ pub(super) fn module_write_policy_for_admission(
 /// than the `recent_valid_chunks` early return.
 ///
 /// A partial write is remembered like a paused one. The chunk cache holds the
-/// body, and data sync fills the skipped module. A broken module index fails
-/// for every chunk, so an error here would stop gossip and ingress proofs for
-/// all data.
+/// body, and data sync fills the skipped module. With no data-sync peers, that
+/// fill can wait for a peer or a restart. A broken module index fails for every
+/// chunk, so an error here would stop gossip and ingress proofs for all data.
 async fn remember_after_module_writes(
     recent_valid_chunks: &RwLock<LruCache<ChunkKey, ()>>,
     recent_chunk: ChunkKey,

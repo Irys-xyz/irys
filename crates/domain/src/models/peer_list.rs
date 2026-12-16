@@ -1372,7 +1372,8 @@ impl PeerListDataInner {
             "Peer changed mining address"
         );
 
-        // The mining key signs a handshake covering the unproven peer id, matching address updates.
+        // The handshake signature proves the new mining key only. It does not
+        // prove ownership of the peer id.
         if self.miner_addr_to_peer_id_map.get(&old_mining_addr) == Some(&peer_id) {
             // A mining address is not unique to one peer. If another peer still
             // uses the old address, V1 gossip checks must find that peer.
