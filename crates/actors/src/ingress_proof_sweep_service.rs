@@ -94,7 +94,10 @@ impl SweepStats {
 struct ActiveBuild {
     tx_id: H256,
     data_commitment: DataCommitment,
-    next_large_candidate: Option<(DataCommitment, H256)>,
+    chunk_start: u32,
+    chunk_end: u32,
+    started_from_deferred_large_run: bool,
+    next_large_candidate: Option<((DataCommitment, H256), (u32, u32))>,
     remaining: Arc<AtomicU64>,
     handle: tokio::task::JoinHandle<eyre::Result<BuildResult>>,
 }
@@ -155,6 +158,7 @@ struct TxDeferral {
     new_builds_deferred: bool,
     large_builds_deferred: bool,
     preferred_run: Option<(u32, u32)>,
+    preferred_large_run: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -181,6 +185,7 @@ pub struct IngressProofSweepService {
     deferred_build_cursor: Option<(DataCommitment, H256)>,
     deferred_build_run: Option<(u32, u32)>,
     deferred_large_build_cursor: Option<(DataCommitment, H256)>,
+    deferred_large_build_run: Option<(u32, u32)>,
     last_scanned_pair: Option<(DataCommitment, H256)>,
     active_build: Option<ActiveBuild>,
     last_tick: Instant,
@@ -238,6 +243,7 @@ impl IngressProofSweepService {
                 deferred_build_cursor: None,
                 deferred_build_run: None,
                 deferred_large_build_cursor: None,
+                deferred_large_build_run: None,
                 last_scanned_pair: None,
                 active_build: None,
                 last_tick: Instant::now(),
@@ -301,24 +307,48 @@ impl IngressProofSweepService {
         self.persist_cursor().await;
     }
 
-    async fn tick(&mut self) {
-        let started = Instant::now();
-        let local_address = self.config.irys_signer().address();
-        let staked = self
-            .block_tree
-            .read()
-            .canonical_epoch_snapshot()
-            .is_staked(local_address);
-        if !staked {
-            if self
-                .active_build
-                .as_ref()
-                .is_some_and(|active| active.handle.is_finished())
-            {
-                let active = self.active_build.take().expect("active build exists");
-                match active.handle.await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => {
+    async fn reap_finished_active_build(&mut self, stats: Option<&mut SweepStats>) {
+        if !self
+            .active_build
+            .as_ref()
+            .is_some_and(|active| active.handle.is_finished())
+        {
+            return;
+        }
+        let active = self.active_build.take().expect("active build exists");
+        let mut active_stalled = false;
+        match active.handle.await {
+            Ok(Ok(result)) => {
+                if matches!(
+                    result.disposition,
+                    BuildDisposition::Stored(
+                        StoreOutcome::RejectedOverLimit | StoreOutcome::DroppedAsDuplicate
+                    )
+                ) {
+                    active_stalled = true;
+                }
+                if let Some(stats) = stats {
+                    stats.large_completed = 1;
+                    stats.body_chunks += result.body_chunks;
+                    classify_build_disposition(result.disposition, stats);
+                }
+            }
+            Ok(Err(error)) => {
+                if self.shutdown.load(Ordering::Acquire) {
+                    if let Some(stats) = stats {
+                        stats.large_aborted = 1;
+                    }
+                } else {
+                    active_stalled = true;
+                    if let Some(stats) = stats {
+                        stats.failed = 1;
+                        warn!(
+                            proof.tx_id = ?active.tx_id,
+                            proof.data_commitment = ?active.data_commitment,
+                            ?error,
+                            "Large ingress-proof build failed"
+                        );
+                    } else {
                         debug!(
                             proof.tx_id = ?active.tx_id,
                             proof.data_commitment = ?active.data_commitment,
@@ -326,7 +356,24 @@ impl IngressProofSweepService {
                             "Large ingress-proof build ended while unstaked"
                         );
                     }
-                    Err(error) => {
+                }
+            }
+            Err(error) => {
+                if self.shutdown.load(Ordering::Acquire) {
+                    if let Some(stats) = stats {
+                        stats.large_aborted = 1;
+                    }
+                } else {
+                    active_stalled = true;
+                    if let Some(stats) = stats {
+                        stats.failed = 1;
+                        warn!(
+                            proof.tx_id = ?active.tx_id,
+                            proof.data_commitment = ?active.data_commitment,
+                            ?error,
+                            "Large ingress-proof worker stopped"
+                        );
+                    } else {
                         warn!(
                             proof.tx_id = ?active.tx_id,
                             proof.data_commitment = ?active.data_commitment,
@@ -336,52 +383,31 @@ impl IngressProofSweepService {
                     }
                 }
             }
+        }
+        if active_stalled
+            && let Some((candidate_pair, candidate_run)) = active.next_large_candidate
+            && self.deferred_large_build_cursor.is_none()
+        {
+            self.deferred_large_build_cursor = Some(candidate_pair);
+            self.deferred_large_build_run = Some(candidate_run);
+        }
+    }
+
+    async fn tick(&mut self) {
+        let started = Instant::now();
+        let local_address = self.config.irys_signer().address();
+        let staked = self
+            .block_tree
+            .read()
+            .canonical_epoch_snapshot()
+            .is_staked(local_address);
+        if !staked {
+            self.reap_finished_active_build(None).await;
             return;
         }
 
         let mut stats = SweepStats::default();
-        if let Some(active) = self.active_build.as_ref()
-            && active.handle.is_finished()
-        {
-            let active = self.active_build.take().expect("active build exists");
-            let mut active_stalled = false;
-            match active.handle.await {
-                Ok(Ok(result)) => {
-                    if matches!(
-                        result.disposition,
-                        BuildDisposition::Stored(
-                            StoreOutcome::RejectedOverLimit | StoreOutcome::DroppedAsDuplicate
-                        )
-                    ) {
-                        active_stalled = true;
-                    }
-                    stats.large_completed = 1;
-                    stats.body_chunks += result.body_chunks;
-                    classify_build_disposition(result.disposition, &mut stats);
-                }
-                Ok(Err(error)) => {
-                    if self.shutdown.load(Ordering::Acquire) {
-                        stats.large_aborted = 1;
-                    } else {
-                        active_stalled = true;
-                        stats.failed = 1;
-                        warn!(proof.tx_id = ?active.tx_id, proof.data_commitment = ?active.data_commitment, ?error, "Large ingress-proof build failed");
-                    }
-                }
-                Err(error) => {
-                    if self.shutdown.load(Ordering::Acquire) {
-                        stats.large_aborted = 1;
-                    } else {
-                        active_stalled = true;
-                        stats.failed = 1;
-                        warn!(proof.tx_id = ?active.tx_id, proof.data_commitment = ?active.data_commitment, ?error, "Large ingress-proof worker stopped");
-                    }
-                }
-            }
-            if active_stalled && let Some(candidate) = active.next_large_candidate {
-                self.deferred_large_build_cursor.get_or_insert(candidate);
-            }
-        }
+        self.reap_finished_active_build(Some(&mut stats)).await;
 
         if self.shutdown.load(Ordering::Acquire) {
             self.finish_tick(stats, 0, started).await;
@@ -494,15 +520,21 @@ impl IngressProofSweepService {
                     preferred_run = saved_run;
                 }
             }
+            let mut preferred_large_run = None;
             if let Some(target) = self.deferred_large_build_cursor
                 && cyclic_step_reaches(self.last_scanned_pair, pair, target)
             {
                 self.deferred_large_build_cursor = None;
+                let saved_run = self.deferred_large_build_run.take();
+                if pair == target {
+                    preferred_large_run = saved_run;
+                }
             }
             let deferral = TxDeferral {
                 new_builds_deferred: self.deferred_build_cursor.is_some(),
                 large_builds_deferred: self.deferred_large_build_cursor.is_some(),
                 preferred_run,
+                preferred_large_run,
             };
             stats.checked += 1;
             let tx_placements = placements.get(&unit.tx_id).map_or(&[][..], Vec::as_slice);
@@ -558,6 +590,7 @@ impl IngressProofSweepService {
                 self.deferred_build_cursor = None;
                 self.deferred_build_run = None;
                 self.deferred_large_build_cursor = None;
+                self.deferred_large_build_run = None;
                 self.last_scanned_pair = None;
             }
             self.set_cursor(page.after_last);
@@ -885,7 +918,8 @@ impl IngressProofSweepService {
             placements,
         );
         runs.sort_by_key(|&(start, end)| {
-            let is_preferred = deferral.preferred_run == Some((start, end));
+            let is_preferred = deferral.preferred_run == Some((start, end))
+                || deferral.preferred_large_run == Some((start, end));
             let contains_assigned = assigned
                 .iter()
                 .any(|range| start <= range.chunk_start && end >= range.chunk_end);
@@ -1034,7 +1068,7 @@ impl IngressProofSweepService {
             if !large
                 && (end - start > budget.leaf_hashes_left || body_chunks > budget.body_chunks_left)
             {
-                if budget.reanchors_left == 0 {
+                if budget.reanchors_left == 0 && end - start > budget.leaf_hashes_left {
                     return ProcessResult {
                         stop_tick: true,
                         build_budget_skipped: true,
@@ -1051,10 +1085,16 @@ impl IngressProofSweepService {
             }
             if large {
                 if let Some(active) = self.active_build.as_mut() {
-                    if (active.data_commitment, active.tx_id) != (data_commitment, tx_id) {
+                    let same_tx =
+                        (active.data_commitment, active.tx_id) == (data_commitment, tx_id);
+                    let same_range =
+                        same_tx && (active.chunk_start, active.chunk_end) == (start, end);
+                    let eligible_candidate =
+                        !same_range && (!same_tx || !active.started_from_deferred_large_run);
+                    if eligible_candidate {
                         active
                             .next_large_candidate
-                            .get_or_insert((data_commitment, tx_id));
+                            .get_or_insert(((data_commitment, tx_id), (start, end)));
                     }
                     stats.skipped += 1;
                     continue;
@@ -1126,6 +1166,10 @@ impl IngressProofSweepService {
                 self.active_build = Some(ActiveBuild {
                     tx_id,
                     data_commitment,
+                    chunk_start: start,
+                    chunk_end: end,
+                    started_from_deferred_large_run: deferral.preferred_large_run
+                        == Some((start, end)),
                     next_large_candidate: None,
                     remaining,
                     handle,
@@ -2448,6 +2492,7 @@ mod tests {
                 deferred_build_cursor: None,
                 deferred_build_run: None,
                 deferred_large_build_cursor: None,
+                deferred_large_build_run: None,
                 last_scanned_pair: None,
                 active_build: None,
                 last_tick: Instant::now(),
@@ -3426,6 +3471,9 @@ mod tests {
         fixture.service.active_build = Some(ActiveBuild {
             tx_id: H256::repeat_byte(0xbb),
             data_commitment: DataCommitment(H256::repeat_byte(0xaa)),
+            chunk_start: 0,
+            chunk_end: 1,
+            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(move || {
@@ -3488,6 +3536,9 @@ mod tests {
         fixture.service.active_build = Some(ActiveBuild {
             tx_id: active_tx,
             data_commitment: DataCommitment(H256::repeat_byte(0xbb)),
+            chunk_start: 0,
+            chunk_end: 1,
+            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(move || {
@@ -3556,6 +3607,9 @@ mod tests {
         fixture.service.active_build = Some(ActiveBuild {
             tx_id: H256::repeat_byte(0xcc),
             data_commitment: DataCommitment(H256::repeat_byte(0xdd)),
+            chunk_start: 0,
+            chunk_end: 1,
+            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(move || {
@@ -3677,7 +3731,9 @@ mod tests {
 
             // Tick 1 starts the large build on tx2 and wraps cursor onto tx1 < tx2.
             fixture.service.tick().await;
-            started_rx.recv().expect("large build entered first batch");
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("large build did not enter first batch before timeout");
             let wrapped_cursor = (tx1_commitment, tx1_id);
             assert_eq!(fixture.service.cursor, Some(wrapped_cursor));
             assert!(fixture.service.active_build.is_some());
@@ -3720,6 +3776,9 @@ mod tests {
                     fixture.service.active_build = Some(ActiveBuild {
                         tx_id: tx2_id,
                         data_commitment: tx2_commitment,
+                        chunk_start: 0,
+                        chunk_end: large_chunks,
+                        started_from_deferred_large_run: false,
                         next_large_candidate: None,
                         remaining: Arc::new(AtomicU64::new(0)),
                         handle: tokio::task::spawn_blocking(|| {
@@ -3850,6 +3909,9 @@ mod tests {
         fixture.service.active_build = Some(ActiveBuild {
             tx_id: first_tx,
             data_commitment: commitment,
+            chunk_start: 0,
+            chunk_end: chunk_count,
+            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(|| eyre::bail!("terminal build failure")),
@@ -4039,6 +4101,9 @@ mod tests {
         fixture.service.active_build = Some(ActiveBuild {
             tx_id: H256::repeat_byte(0xee),
             data_commitment: DataCommitment(H256::repeat_byte(0xef)),
+            chunk_start: 0,
+            chunk_end: 1,
+            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(move || {
@@ -4945,6 +5010,9 @@ mod tests {
         completed.service.active_build = Some(ActiveBuild {
             tx_id,
             data_commitment: current,
+            chunk_start: 0,
+            chunk_end: 1,
+            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(0)),
             handle: tokio::task::spawn_blocking(|| {
@@ -4963,6 +5031,9 @@ mod tests {
         interrupted.service.active_build = Some(ActiveBuild {
             tx_id,
             data_commitment: current,
+            chunk_start: 0,
+            chunk_end: 1,
+            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(|| eyre::bail!("interrupted")),
@@ -4993,6 +5064,9 @@ mod tests {
         fixture.service.active_build = Some(ActiveBuild {
             tx_id,
             data_commitment: current,
+            chunk_start: 0,
+            chunk_end: 1,
+            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(|| eyre::bail!("shutdown")),
@@ -6585,7 +6659,9 @@ mod tests {
         // Tick 1: starts large build on first_tx, skips second_tx (recorded as next_large_candidate),
         // and wraps cursor back onto first_tx.
         fixture.service.tick().await;
-        started_rx.recv().expect("first large build started");
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first large build did not start before timeout");
         assert_eq!(fixture.service.cursor, Some((first_c, first_tx)));
         assert_eq!(
             fixture
@@ -6594,10 +6670,10 @@ mod tests {
                 .as_ref()
                 .expect("first large build active")
                 .next_large_candidate,
-            Some((second_c, second_tx))
+            Some(((second_c, second_tx), (0, large_chunks)))
         );
 
-        // Fail first_tx's worker by evicting its chunks before releasing it.
+        // Fail first_tx's worker by temporarily evicting its index before releasing it.
         fixture.service.db.update_cache_eyre(|tx| {
             tx.delete::<CachedChunksIndex>(first_c, None)?;
             Ok(())
@@ -6613,12 +6689,27 @@ mod tests {
         {
             tokio::task::yield_now().await;
         }
+        // Restore first_tx's CachedChunksIndex so first_tx remains fully eligible on Tick 2;
+        // only deferred_large_build_cursor prevents first_tx from retaking the slot ahead of second_tx.
+        fixture.service.db.update_cache_eyre(|tx| {
+            for offset in 0..large_chunks {
+                tx.put::<CachedChunksIndex>(
+                    first_c,
+                    CachedChunkIndexEntry {
+                        index: TxChunkOffset::from(offset),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
         // Clear observer so second_tx's build does not block.
         fixture.service.build_batch_observer = None;
 
         // Tick 2: reaps first_tx failure, defers first_tx's large build, and starts second_tx.
         fixture.service.tick().await;
         assert_eq!(fixture.service.deferred_large_build_cursor, None);
+        assert_eq!(fixture.service.deferred_large_build_run, None);
         let active = fixture
             .service
             .active_build
@@ -6762,6 +6853,387 @@ mod tests {
             Some((seeded[4].0, seeded[4].0.0)),
             "5th tx skipped by exhausted new_builds_left after failures must be deferred"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unstaked_reap_preserves_next_large_candidate_for_resume() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let local_address = fixture.service.config.irys_signer().address();
+        let failed_pair = (
+            DataCommitment(H256::from_low_u64_be(1)),
+            H256::from_low_u64_be(1),
+        );
+        let candidate_pair = (
+            DataCommitment(H256::from_low_u64_be(2)),
+            H256::from_low_u64_be(2),
+        );
+        let candidate_run = (0, MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK + 1);
+        fixture.service.cursor = Some(failed_pair);
+        fixture.service.active_build = Some(ActiveBuild {
+            tx_id: failed_pair.1,
+            data_commitment: failed_pair.0,
+            chunk_start: 0,
+            chunk_end: candidate_run.1,
+            started_from_deferred_large_run: false,
+            next_large_candidate: Some((candidate_pair, candidate_run)),
+            remaining: Arc::new(AtomicU64::new(1)),
+            handle: tokio::task::spawn_blocking(|| eyre::bail!("worker failed while unstaked")),
+        });
+        while !fixture
+            .service
+            .active_build
+            .as_ref()
+            .expect("active build")
+            .handle
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+        // Unstake local signer before the tick reaps the finished worker.
+        {
+            let mut tree = fixture.service.block_tree.write();
+            let tip = tree.tip;
+            let mut unstaked_snapshot = (*tree.canonical_epoch_snapshot()).clone();
+            unstaked_snapshot
+                .commitment_state
+                .stake_commitments
+                .remove(&local_address);
+            tree.blocks.get_mut(&tip).expect("tip entry").epoch_snapshot =
+                Arc::new(unstaked_snapshot);
+        }
+
+        fixture.service.tick().await;
+
+        assert!(fixture.service.active_build.is_none());
+        assert_eq!(fixture.service.cursor, Some(failed_pair));
+        assert_eq!(
+            fixture.service.deferred_large_build_cursor,
+            Some(candidate_pair),
+            "unstaked reap must preserve next_large_candidate for when sweeping resumes"
+        );
+        assert_eq!(
+            fixture.service.deferred_large_build_run,
+            Some(candidate_run)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn body_budget_overflow_still_allows_later_cached_only_build_when_reanchors_exhausted()
+    -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let full_body_budget = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        // Order commitments: 4 stale-proof txs < 256-body healthy tx < 2-body tx < 2-leaf cached-only tx.
+        let (c_body_full, r_full, ch_full, p_full) =
+            fixture.build_payload_matching(full_body_budget, |c| {
+                c > DataCommitment(H256::repeat_byte(0x20))
+                    && c < DataCommitment(H256::repeat_byte(0xc0))
+            })?;
+        let (c_body_small, r_small, ch_small, p_small) = fixture
+            .build_payload_matching(2, |c| {
+                c > c_body_full && c < DataCommitment(H256::repeat_byte(0xe0))
+            })?;
+        let mut stale_txs = Vec::new();
+        while stale_txs.len() < 4 {
+            let root = DataTreeRoot(H256::random());
+            let data_size = 2 * fixture.service.config.consensus.chunk_size;
+            let commitment = irys_types::data_tree::data_commitment(
+                &fixture.service.config.data_tree_geometry(),
+                root,
+                data_size,
+            );
+            if commitment < c_body_full
+                && stale_txs
+                    .iter()
+                    .all(|(existing, _): &(DataCommitment, _)| *existing != commitment)
+            {
+                let cached = irys_database::db_cache::CachedDataRoot {
+                    data_size,
+                    txid_set: vec![commitment.0],
+                    block_set: vec![fixture.anchor],
+                    expiry_height: None,
+                    cached_at: UnixTimestamp::now()?,
+                    data_tree_root: root,
+                };
+                let address = fixture.service.config.irys_signer().address();
+                fixture.service.db.update_cache_eyre(|tx| {
+                    tx.put::<CachedDataRoots>(commitment, cached.clone())?;
+                    for offset in 0_u32..2 {
+                        irys_database::cache_chunk(
+                            tx,
+                            &UnpackedChunk {
+                                data_tree_root: root,
+                                data_size,
+                                data_path: Base64::default(),
+                                bytes: Base64(vec![u8::try_from(offset).unwrap_or(0); 32]),
+                                tx_offset: TxChunkOffset::from(offset),
+                            },
+                            &fixture.service.config.data_tree_geometry(),
+                        )?;
+                        irys_database::store_signer_chunk_root(
+                            tx,
+                            commitment,
+                            address,
+                            TxChunkOffset::from(offset),
+                            generate_signer_chunk_root(
+                                &fixture.service.config.data_tree_geometry(),
+                                &[u8::try_from(offset).unwrap_or(0); 32],
+                                address,
+                            )?,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                stale_txs.push((commitment, cached));
+            }
+        }
+        stale_txs.sort_by_key(|(c, _)| *c);
+
+        // Cached-only tx sorted strictly after c_body_small.
+        let (c_cached_only, cached_only) = loop {
+            let root = DataTreeRoot(H256::random());
+            let data_size = 2 * fixture.service.config.consensus.chunk_size;
+            let commitment = irys_types::data_tree::data_commitment(
+                &fixture.service.config.data_tree_geometry(),
+                root,
+                data_size,
+            );
+            if commitment > c_body_small {
+                let cached = irys_database::db_cache::CachedDataRoot {
+                    data_size,
+                    txid_set: vec![commitment.0],
+                    block_set: vec![fixture.anchor],
+                    expiry_height: None,
+                    cached_at: UnixTimestamp::now()?,
+                    data_tree_root: root,
+                };
+                let address = fixture.service.config.irys_signer().address();
+                fixture.service.db.update_cache_eyre(|tx| {
+                    tx.put::<CachedDataRoots>(commitment, cached.clone())?;
+                    for offset in 0_u32..2 {
+                        irys_database::cache_chunk(
+                            tx,
+                            &UnpackedChunk {
+                                data_tree_root: root,
+                                data_size,
+                                data_path: Base64::default(),
+                                bytes: Base64(vec![u8::try_from(offset).unwrap_or(0); 32]),
+                                tx_offset: TxChunkOffset::from(offset),
+                            },
+                            &fixture.service.config.data_tree_geometry(),
+                        )?;
+                        irys_database::store_signer_chunk_root(
+                            tx,
+                            commitment,
+                            address,
+                            TxChunkOffset::from(offset),
+                            generate_signer_chunk_root(
+                                &fixture.service.config.data_tree_geometry(),
+                                &[u8::try_from(offset).unwrap_or(0); 32],
+                                address,
+                            )?,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                break (commitment, cached);
+            }
+        };
+
+        // Module txs sit at submit offsets [0..256) and [256..258); cached txs follow after them.
+        let module_seeded = fixture.seed_module_txs_in_single_slot(&[
+            (c_body_full, r_full, ch_full, p_full, false),
+            (c_body_small, r_small, ch_small, p_small, false),
+        ])?;
+        let mut indexed_hash = fixture.anchor;
+        for height in 1..=5 {
+            let hash = fixture.push_child(None, 0);
+            fixture.index_block(hash, height);
+            indexed_hash = hash;
+        }
+        let mut block_txs = module_seeded
+            .iter()
+            .map(|(c, _, chunks)| (c.0, *chunks))
+            .collect::<Vec<_>>();
+        for (c, _) in &stale_txs {
+            block_txs.push((c.0, 2));
+        }
+        block_txs.push((c_cached_only.0, 2));
+        fixture.push_child_with_txs(&block_txs);
+        for (_, cached) in &stale_txs {
+            fixture.store_local_proof(cached, 0, 2, fixture.anchor)?;
+        }
+
+        // Tick 1: 4 stale txs exhaust reanchors_left; c_body_full exhausts body_chunks_left;
+        // c_body_small does not fit body budget; c_cached_only MUST still build in the same tick.
+        fixture.service.tick().await;
+
+        for (c, _) in &stale_txs {
+            assert_eq!(fixture.stored_local_anchors(c.0)?, vec![indexed_hash]);
+        }
+        assert_eq!(
+            fixture.stored_local_anchors(c_body_full.0)?,
+            vec![indexed_hash]
+        );
+        assert!(
+            fixture.stored_local_anchors(c_body_small.0)?.is_empty(),
+            "2-body tx cannot fit once body_chunks_left == 0"
+        );
+        assert_eq!(
+            fixture.stored_local_anchors(cached_only.txid_set[0])?,
+            vec![indexed_hash],
+            "later cached-only tx must build using remaining leaf and new-build budget"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn intra_tx_failed_large_run_defers_and_prioritizes_second_large_run() -> eyre::Result<()>
+    {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let run_len = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK + 1; // 257 bodies -> large
+        let second_start = run_len + 1; // gap at 257 -> two disjoint 257-body runs
+        let total_chunks = second_start + run_len; // 515 chunks
+        let (commitment, data_tree_root, chunks, data_paths) =
+            fixture.build_payload_matching(total_chunks, |_| true)?;
+        let local_address = fixture.service.config.irys_signer().address();
+        let partition_chunks = fixture.service.config.consensus.num_chunks_in_partition;
+        let data_size = u64::from(total_chunks) * fixture.service.config.consensus.chunk_size;
+        let module = Arc::new(StorageModule::new(
+            &StorageModuleInfo {
+                id: 0,
+                partition_assignment: Some(PartitionAssignment {
+                    partition_hash: H256::random(),
+                    miner_address: local_address,
+                    ledger_id: Some(irys_types::DataLedger::Submit.into()),
+                    slot_index: Some(0),
+                }),
+                submodules: vec![(
+                    partition_chunk_offset_ie!(0, u32::try_from(partition_chunks)?),
+                    "slot_0/chunks".into(),
+                )],
+            },
+            &fixture.service.config,
+        )?);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: commitment.0,
+                data_tree_root,
+                data_size,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (_, tx_paths) =
+            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx_header));
+        module.index_transaction_data(
+            &tx_header,
+            &tx_paths[0].proof,
+            LedgerChunkRange(irys_types::ledger_chunk_offset_ii!(
+                0,
+                u64::from(total_chunks - 1)
+            )),
+            0,
+        )?;
+        let partition_hash = module.partition_hash().expect("assigned module").0;
+        for offset in (0..run_len).chain(second_start..total_chunks) {
+            let mut entropy = Vec::with_capacity(32);
+            irys_packing::capacity_single::compute_entropy_chunk(
+                local_address,
+                u64::from(offset),
+                partition_hash,
+                fixture.service.config.consensus.entropy_packing_iterations,
+                32,
+                &mut entropy,
+                fixture.service.config.consensus.chain_id,
+            );
+            assert!(module.write_chunk(
+                PartitionChunkOffset::from(offset),
+                entropy,
+                irys_domain::ChunkType::Entropy,
+            ));
+        }
+        module.force_sync_pending_chunks()?;
+        for offset in (0..run_len).chain(second_start..total_chunks) {
+            let idx = usize::try_from(offset)?;
+            module.write_data_chunk(&UnpackedChunk {
+                data_tree_root,
+                data_size,
+                data_path: Base64(data_paths[idx].clone()),
+                bytes: Base64(chunks[idx].clone()),
+                tx_offset: TxChunkOffset::from(offset),
+            })?;
+        }
+        module.force_sync_pending_chunks()?;
+        // Corrupt chunk 0 of the first large run [0..257), leaving [258..515) valid.
+        assert!(module.write_chunk(
+            PartitionChunkOffset::from(0),
+            vec![0xA5; 32],
+            irys_domain::ChunkType::Data,
+        ));
+        module.force_sync_pending_chunks()?;
+        let cached = irys_database::db_cache::CachedDataRoot {
+            data_size,
+            txid_set: vec![commitment.0],
+            block_set: vec![fixture.anchor],
+            expiry_height: None,
+            cached_at: UnixTimestamp::now()?,
+            data_tree_root,
+        };
+        fixture.service.db.update_cache_eyre(|tx| {
+            tx.put::<CachedDataRoots>(commitment, cached.clone())?;
+            Ok(())
+        })?;
+        fixture.service.modules = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![module])));
+        fixture.push_child(Some(commitment.0), total_chunks);
+
+        // Tick 1: starts large run [0..257) and records same-tx run [258..515) as next_large_candidate.
+        fixture.service.tick().await;
+        let active = fixture
+            .service
+            .active_build
+            .as_ref()
+            .expect("first large run started");
+        assert_eq!((active.chunk_start, active.chunk_end), (0, run_len));
+        assert_eq!(
+            active.next_large_candidate,
+            Some(((commitment, commitment.0), (second_start, total_chunks)))
+        );
+        while !fixture
+            .service
+            .active_build
+            .as_ref()
+            .expect("first large run")
+            .handle
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+
+        // Tick 2: reaps failed [0..257) and prioritizes same-tx [258..515) for the large slot.
+        fixture.service.tick().await;
+        assert_eq!(fixture.service.deferred_large_build_cursor, None);
+        assert_eq!(fixture.service.deferred_large_build_run, None);
+        let active = fixture
+            .service
+            .active_build
+            .take()
+            .expect("second large run started");
+        assert_eq!(
+            (active.chunk_start, active.chunk_end),
+            (second_start, total_chunks)
+        );
+        active.handle.await??;
+        let ranges = fixture.service.db.view_cache_eyre(|tx| {
+            Ok(
+                ingress_proofs_by_tx_signer(tx, commitment.0, local_address)?
+                    .into_iter()
+                    .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
+                    .collect::<Vec<_>>(),
+            )
+        })?;
+        assert_eq!(ranges, vec![(second_start, total_chunks)]);
         Ok(())
     }
 }
