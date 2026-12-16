@@ -3,7 +3,7 @@ use proptest::prelude::*;
 use crate::error::TxRootError;
 use crate::hash::{TxRootEntry, tx_entry_hash, tx_root_count, tx_root_leaf, tx_root_node};
 use crate::shape::depth;
-use crate::tx_root::{TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset};
+use crate::tx_root::{TxRootLeaf, TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset};
 use crate::types::{HASH_SIZE, NodeHash};
 
 fn entry(index: usize, data_size: u64, chunk_size: u64) -> TxRootEntry {
@@ -72,6 +72,30 @@ fn required_shapes_build_prove_and_verify() {
             expected_start = expected_end;
         }
     }
+}
+
+#[test]
+fn saved_leaves_build_the_same_tree() {
+    for count in [0_usize, 1, 2, 3, 100] {
+        let entries = entries(count);
+        let tree = TxRootTree::from_entries(&entries).unwrap();
+        let saved = TxRootTree::from_leaves(&TxRootLeaf::from_entries(&entries).unwrap()).unwrap();
+        assert_eq!(saved.root(), tree.root());
+        for index in 0..count {
+            assert_eq!(saved.proof(index), tree.proof(index));
+        }
+    }
+}
+
+#[test]
+fn saved_leaves_must_cover_at_least_one_chunk_each() {
+    let mut leaves = TxRootLeaf::from_entries(&entries(3)).unwrap();
+    leaves[1].end = leaves[0].end;
+    let end = leaves[0].end;
+    assert!(matches!(
+        TxRootTree::from_leaves(&leaves),
+        Err(TxRootError::EmptyLeafRange { start, end: e }) if start == end && e == end
+    ));
 }
 
 #[test]

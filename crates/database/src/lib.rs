@@ -30,6 +30,7 @@ pub mod tables;
 /// Tx-path rebuild from consensus tables. Mining derives a path when the index
 /// does not store one.
 pub mod tx_path_derive;
+pub mod tx_root_leaves;
 
 pub use data_ledger::*;
 pub use database::*;

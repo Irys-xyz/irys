@@ -26,7 +26,8 @@ use alloy_primitives::{B256, TxHash, keccak256};
 use alloy_rlp::{Encodable as _, RlpDecodable, RlpEncodable};
 use derive_more::Display;
 use irys_data_tree::{
-    NodeHash, TxRootEntry, TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset,
+    NodeHash, TxRootEntry, TxRootLeaf, TxRootTree, verify_tx_root_path,
+    verify_tx_root_path_at_offset,
 };
 pub use irys_data_tree::{TxRootError, checked_tx_chunk_count};
 use irys_macros_integer_tagged::IntegerTagged;
@@ -987,6 +988,15 @@ impl DataTransactionLedger {
             .iter()
             .map(|tx| Self::tx_root_entry(ledger_id, tx, chunk_size))
             .collect()
+    }
+
+    /// Hash the `tx_root` leaves of a ledger, in transaction order.
+    pub fn tx_root_leaves(
+        ledger_id: u32,
+        data_txs: &[DataTransactionHeader],
+        chunk_size: u64,
+    ) -> Result<Vec<TxRootLeaf>, TxRootError> {
+        TxRootLeaf::from_entries(&Self::tx_root_entries(ledger_id, data_txs, chunk_size))
     }
 
     /// Compute a ledger `tx_root` and all transaction paths.

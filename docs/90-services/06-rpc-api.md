@@ -230,6 +230,15 @@ proved block chunk range comes from the bound start and transaction width. It
 does not come from a receipt field. The full trust rules are in
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
+`Cache-Control` tells a client how long the receipt stays valid. A receipt from a final block
+never changes: `public, max-age=31536000, immutable`. A block that is not final can be replaced by
+a reorg, so its receipt has `no-cache`.
+
+At migration, a node saves the hashed `tx_root` leaves of the block (`IrysTxRootLeaves`, 40 bytes
+per transaction). A receipt then needs no transaction header except its own. The node compares the
+rebuilt root with the block header. If the row is missing or does not match, the node rebuilds the
+tree from the transaction headers.
+
 A receipt proves inclusion only. To prove data content, fetch the chunks in a
 separate read and check them against `dataRoot` with their data paths.
 

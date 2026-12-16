@@ -45,7 +45,7 @@ pub use ingress::{IngressTreeBuilder, signer_chunk_root};
 pub use noted::{NotedProof, NotedRoot, NotedTree, verify_noted_path};
 pub use range::segment_range_proof_from_chunk_proofs;
 pub use shape::depth;
-pub use tx_root::{TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset};
+pub use tx_root::{TxRootLeaf, TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset};
 pub use types::{
     ChunkKey, DataCommitment, DataPath, DataTreeRoot, HASH_SIZE, IngressPath, IngressRangeWitness,
     IngressRoot, NodeHash, SizeWitness,
