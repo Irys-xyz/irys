@@ -10,10 +10,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use eyre::{WrapErr as _, eyre};
-use irys_domain::{
-    BenchIndex, SplitBacking, StorageModule, StorageModuleInfo, read_intervals_file,
-    write_entropy_intervals,
-};
+use irys_domain::{BenchIndex, SplitBacking, StorageModule, StorageModuleInfo};
 use irys_types::{
     Config, ConsensusConfig, ConsensusOptions, DataLedger, H256, NodeConfig, PartitionChunkOffset,
     StorageSyncConfig, ii, partition::PartitionAssignment, partition_chunk_offset_ii,
@@ -67,16 +64,6 @@ pub(crate) fn open_module(request: OpenRequest<'_>) -> eyre::Result<OpenedModule
             "irys-sm-bench: {} exists and stays closed; the bench does not use it",
             chunks_dat.display()
         );
-    }
-    let intervals_path = dir.join("intervals.json");
-    // An existing file is normalized before open. A span that is only
-    // Uninitialized or Interrupted becomes Entropy, and open loads that span.
-    // Replacing it after open would let open reconcile those chunks as
-    // Uninitialized. A missing file is written only after open returns: a
-    // failure before the index exists must not leave a new intervals.json.
-    let intervals_missing = !intervals_path.exists();
-    if !intervals_missing {
-        write_entropy_intervals(&intervals_path, request.partition_chunks)?;
     }
 
     let parent = dir
@@ -157,17 +144,7 @@ pub(crate) fn open_module(request: OpenRequest<'_>) -> eyre::Result<OpenedModule
         Arc::new(split),
         request.index,
     )?);
-    if intervals_missing {
-        write_entropy_intervals(&intervals_path, request.partition_chunks)?;
-        // Open stored the default Uninitialized span. The file is now Entropy.
-        // The live map must match, or the next rewrite puts Uninitialized back.
-        let loaded = read_intervals_file(&intervals_path)?;
-        let mut live = module
-            .intervals()
-            .write()
-            .map_err(|_| eyre!("intervals lock poisoned"))?;
-        *live = loaded;
-    }
+    module.ensure_entropy_intervals_for_bench(request.partition_chunks)?;
     if request.index_group_commit > 0 {
         module.enable_index_group_commit(request.index_group_commit)?;
     }
@@ -232,6 +209,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use irys_database::submodule::RocksTuning;
     use irys_domain::{BenchIndex, ChunkType, StorageModule};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{PartitionChunkOffset, ii, partition_chunk_offset_ii};
@@ -300,8 +278,7 @@ mod tests {
             durable_headroom_permille: 1000,
             recall_direct_io: direct,
             recall_offset_chunks,
-            // MDBX-SUBMODULE-INDEX: retarget this open at BenchIndex::Rocks. The check is not MDBX-specific.
-            index: BenchIndex::Mdbx,
+            index: BenchIndex::Rocks(RocksTuning::baseline()),
             index_group_commit: 0,
         })
         .unwrap_or_else(|error| panic!("open {}: {error}", dir.display()))
@@ -432,8 +409,7 @@ mod tests {
             durable_headroom_permille: 1000,
             recall_direct_io: false,
             recall_offset_chunks: 0,
-            // MDBX-SUBMODULE-INDEX: retarget this open at BenchIndex::Rocks. The check is not MDBX-specific.
-            index: BenchIndex::Mdbx,
+            index: BenchIndex::Rocks(RocksTuning::baseline()),
             index_group_commit: 0,
         }
     }
@@ -479,8 +455,6 @@ mod tests {
 
     #[test]
     fn a_missing_intervals_file_is_entropy_after_a_successful_open() {
-        // Breaks if a successful open leaves Uninitialized labels, or if the
-        // live map does not match the file the open published.
         let tmp = TempDirBuilder::new().prefix("sm-intervals-ok-").build();
         let root = tmp.path().join("loadtest");
         let recall = root.join("recall.dat");
@@ -490,9 +464,6 @@ mod tests {
         let dir = root.join("mod");
         let opened = open_module(open_request(&dir, &recall, &write))
             .unwrap_or_else(|error| panic!("open: {error:#}"));
-        let text = fs::read_to_string(dir.join("intervals.json")).unwrap();
-        assert!(text.contains("\"Entropy\""), "{text}");
-        assert!(!text.contains("Uninitialized"), "{text}");
         assert_eq!(mining_mark(&opened.module, 0), 0xA2);
         assert!(
             opened
@@ -501,11 +472,23 @@ mod tests {
                 .is_empty()
         );
         assert!(!opened.module.get_intervals(ChunkType::Entropy).is_empty());
+        let rows = opened
+            .module
+            .get_submodule(PartitionChunkOffset::from(0))
+            .unwrap()
+            .db
+            .chunk_intervals()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].chunk_type,
+            irys_database::submodule::ChunkIntervalType::Entropy
+        );
     }
 
     #[test]
     fn an_existing_data_intervals_file_is_kept() {
-        // Breaks if open replaces a Data span with Entropy.
+        // Legacy intervals.json with Data is imported into RocksDB and kept.
         let tmp = TempDirBuilder::new().prefix("sm-intervals-data-").build();
         let root = tmp.path().join("loadtest");
         fs::create_dir_all(root.join("mod")).unwrap();
@@ -521,18 +504,24 @@ mod tests {
         .unwrap();
         let opened = open_module(open_request(&dir, &recall, &write))
             .unwrap_or_else(|error| panic!("open: {error:#}"));
-        let text = fs::read_to_string(dir.join("intervals.json")).unwrap();
-        assert!(text.contains("\"Data\""), "{text}");
-        assert!(!text.contains("Entropy"), "{text}");
         assert!(!opened.module.get_intervals(ChunkType::Data).is_empty());
         assert!(opened.module.get_intervals(ChunkType::Entropy).is_empty());
+        let rows = opened
+            .module
+            .get_submodule(PartitionChunkOffset::from(0))
+            .unwrap()
+            .db
+            .chunk_intervals()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].chunk_type,
+            irys_database::submodule::ChunkIntervalType::Data
+        );
     }
 
     #[test]
     fn an_existing_uninitialized_intervals_file_becomes_entropy() {
-        // Breaks if a file that is only Uninitialized is left in place.
-        // That span is what a fresh open would reconcile, and the bench
-        // replaces it so recall reads the entropy file.
         let tmp = TempDirBuilder::new().prefix("sm-intervals-uninit-").build();
         let root = tmp.path().join("loadtest");
         fs::create_dir_all(root.join("mod")).unwrap();
@@ -548,15 +537,24 @@ mod tests {
         .unwrap();
         let opened = open_module(open_request(&dir, &recall, &write))
             .unwrap_or_else(|error| panic!("open: {error:#}"));
-        let text = fs::read_to_string(dir.join("intervals.json")).unwrap();
-        assert!(text.contains("\"Entropy\""), "{text}");
-        assert!(!text.contains("Uninitialized"), "{text}");
         assert_eq!(mining_mark(&opened.module, 0), 0xA2);
         assert!(
             opened
                 .module
                 .get_intervals(ChunkType::Uninitialized)
                 .is_empty()
+        );
+        let rows = opened
+            .module
+            .get_submodule(PartitionChunkOffset::from(0))
+            .unwrap()
+            .db
+            .chunk_intervals()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].chunk_type,
+            irys_database::submodule::ChunkIntervalType::Entropy
         );
     }
 }

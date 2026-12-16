@@ -1,5 +1,5 @@
+use actix_web::http::StatusCode;
 use actix_web::{HttpResponse, ResponseError as _, web};
-use awc::http::StatusCode;
 use irys_types::serialization::{string_u64, string_u128};
 use serde::{Deserialize, Serialize};
 

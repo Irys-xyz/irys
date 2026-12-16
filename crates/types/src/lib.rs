@@ -3,8 +3,6 @@
 //! This module implements a single location where these types are managed,
 //! making them easy to reference and maintain.
 #[cfg(feature = "db")]
-pub mod app_state;
-#[cfg(feature = "db")]
 pub mod arbiter_handle;
 pub mod block;
 pub mod block_production;
@@ -35,7 +33,9 @@ pub mod peer_list;
 pub mod peer_response;
 pub use config::node::DEFAULT_MAX_PEER_RESPONSE_BYTES;
 pub use peer_response::{ResponseBodyTooLarge, accumulate_response_bytes};
+#[cfg(any(test, feature = "test-utils"))]
 pub mod precompile;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod range_specifier;
 pub mod serialization;
 pub mod shutdown;
@@ -48,7 +48,6 @@ pub mod time;
 pub mod transaction;
 pub mod transaction_metadata;
 pub mod tx_known_status;
-pub mod tx_source;
 pub mod version;
 pub mod versioning;
 pub mod versions;
@@ -86,18 +85,15 @@ pub use system_ledger::*;
 pub use time::*;
 pub use transaction::*;
 pub use transaction_metadata::*;
-pub use tx_source::*;
 
 pub use alloy_primitives::{/* Address, */ Signature};
 
-#[cfg(feature = "db")]
-pub use app_state::*;
 #[cfg(feature = "db")]
 pub use arbiter_handle::*;
 #[cfg(feature = "arbitrary")]
 pub use arbitrary::Arbitrary;
 pub use chunk::*;
-pub use conversions::{AddressParseError, parse_address, u256_from_le_bytes};
+pub use conversions::{AddressParseError, u256_from_le_bytes};
 pub use data_tree::{ChunkKey, DataCommitment, DataRoot, IngressRoot, generate_signer_chunk_root};
 pub use merkle::*;
 pub use node_version::*;

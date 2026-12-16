@@ -9,7 +9,7 @@ use irys_database::tables::PeerListItems;
 use irys_types::{
     Config, PeerAddress, PeerFilterMode, PeerListItem, PeerNetworkError, PeerNetworkSender,
 };
-use irys_types::{IrysAddress, IrysPeerId, ProtocolVersion};
+use irys_types::{IrysAddress, IrysPeerId};
 use lru::LruCache;
 use std::collections::{HashMap, HashSet};
 use std::iter::Chain;
@@ -48,8 +48,6 @@ pub struct PeerListDataInner {
 
     /// Mapping to find peer_id from miner_address (for v1 compatibility)
     miner_addr_to_peer_id_map: HashMap<IrysAddress, IrysPeerId>,
-    /// Reverse mapping to find miner_address from peer_id (for database storage and events)
-    peer_id_to_miner_addr_map: HashMap<IrysPeerId, IrysAddress>,
 
     /// IP-based lookups for PeerId
     gossip_addr_to_peer_id_map: HashMap<IpAddr, IrysPeerId>,
@@ -90,10 +88,7 @@ impl<'a> AllPeersReadGuard<'a> {
         std::collections::hash_map::Iter<'a, IrysPeerId, PeerListItem>,
         lru::Iter<'a, IrysPeerId, PeerListItem>,
     > {
-        self.guard
-            .persistent_peers_cache
-            .iter()
-            .chain(self.guard.unstaked_peer_purgatory.iter())
+        self.guard.iter_peers()
     }
 }
 
@@ -152,6 +147,7 @@ impl PeerList {
         Ok(Self(Arc::new(RwLock::new(inner))))
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn from_peers(
         peers: Vec<PeerListItem>,
         peer_network: PeerNetworkSender,
@@ -163,23 +159,17 @@ impl PeerList {
     }
 
     pub fn add_or_update_peer(&self, peer: PeerListItem, is_staked: bool) {
-        let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
-        inner.add_or_update_peer(peer, is_staked);
+        self.write().add_or_update_peer(peer, is_staked);
     }
 
     /// Get a peer by their peer_id (V2)
     pub fn peer_by_id(&self, peer_id: &IrysPeerId) -> Option<PeerListItem> {
-        let inner = self.read();
-        inner
-            .persistent_peers_cache
-            .get(peer_id)
-            .or_else(|| inner.unstaked_peer_purgatory.peek(peer_id))
-            .cloned()
+        self.read().get_peer(peer_id).cloned()
     }
 
     /// Increase peer score by mining address (looks up peer_id via mapping)
     pub fn increase_peer_score(&self, mining_addr: &IrysAddress, reason: ScoreIncreaseReason) {
-        let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
+        let mut inner = self.write();
         if let Some(&peer_id) = inner.miner_addr_to_peer_id_map.get(mining_addr) {
             inner.increase_score(&peer_id, reason);
         }
@@ -191,13 +181,12 @@ impl PeerList {
         peer_id: &IrysPeerId,
         reason: ScoreIncreaseReason,
     ) {
-        let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
-        inner.increase_score(peer_id, reason);
+        self.write().increase_score(peer_id, reason);
     }
 
     /// Decrease peer score by mining address (looks up peer_id via mapping)
     pub fn decrease_peer_score(&self, mining_addr: &IrysAddress, reason: ScoreDecreaseReason) {
-        let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
+        let mut inner = self.write();
         if let Some(&peer_id) = inner.miner_addr_to_peer_id_map.get(mining_addr) {
             inner.decrease_peer_score(&peer_id, reason);
         }
@@ -209,101 +198,24 @@ impl PeerList {
         peer_id: &IrysPeerId,
         reason: ScoreDecreaseReason,
     ) {
-        let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
-        inner.decrease_peer_score(peer_id, reason);
+        self.write().decrease_peer_score(peer_id, reason);
     }
 
     pub fn set_is_online(&self, mining_addr: &IrysAddress, is_online: bool) {
-        let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
-
-        // Look up peer_id from mining address
-        let peer_id = match inner.miner_addr_to_peer_id_map.get(mining_addr) {
-            Some(id) => *id,
-            None => return, // Peer not found
-        };
-
-        let mut became_active: Option<irys_types::PeerListItem> = None;
-        let mut became_inactive: Option<irys_types::PeerListItem> = None;
-        if let Some(peer) = inner.persistent_peers_cache.get_mut(&peer_id) {
-            let was_active = peer.is_active();
-            peer.is_online = is_online;
-            let now_active = peer.is_active();
-            if !was_active && now_active {
-                became_active = Some(peer.clone());
-            }
-            if was_active && !now_active {
-                became_inactive = Some(peer.clone());
-            }
-        } else if let Some(peer) = inner.unstaked_peer_purgatory.get_mut(&peer_id) {
-            let was_active = peer.is_active();
-            peer.is_online = is_online;
-            let now_active = peer.is_active();
-            if !was_active && now_active {
-                became_active = Some(peer.clone());
-            }
-            if was_active && !now_active {
-                became_inactive = Some(peer.clone());
-            }
-        }
-        if let Some(peer) = became_active {
-            inner.emit_peer_event(PeerEvent::BecameActive {
-                mining_addr: *mining_addr,
-                peer,
-            });
-        }
-        if let Some(peer) = became_inactive {
-            inner.emit_peer_event(PeerEvent::BecameInactive {
-                mining_addr: *mining_addr,
-                peer,
-            });
+        let mut inner = self.write();
+        if let Some(&peer_id) = inner.miner_addr_to_peer_id_map.get(mining_addr) {
+            inner.set_is_online_for(&peer_id, is_online, Some(*mining_addr));
         }
     }
 
     /// Set peer's online status by peer_id directly (for iteration-based callers)
     pub fn set_is_online_by_peer_id(&self, peer_id: &IrysPeerId, is_online: bool) {
-        let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
-
-        let mut became_active: Option<irys_types::PeerListItem> = None;
-        let mut became_inactive: Option<irys_types::PeerListItem> = None;
-        if let Some(peer) = inner.persistent_peers_cache.get_mut(peer_id) {
-            let was_active = peer.is_active();
-            peer.is_online = is_online;
-            let now_active = peer.is_active();
-            if !was_active && now_active {
-                became_active = Some(peer.clone());
-            }
-            if was_active && !now_active {
-                became_inactive = Some(peer.clone());
-            }
-        } else if let Some(peer) = inner.unstaked_peer_purgatory.get_mut(peer_id) {
-            let was_active = peer.is_active();
-            peer.is_online = is_online;
-            let now_active = peer.is_active();
-            if !was_active && now_active {
-                became_active = Some(peer.clone());
-            }
-            if was_active && !now_active {
-                became_inactive = Some(peer.clone());
-            }
-        }
-        if let Some(peer) = became_active {
-            let mining_addr = peer.mining_address;
-            inner.emit_peer_event(PeerEvent::BecameActive { mining_addr, peer });
-        }
-        if let Some(peer) = became_inactive {
-            let mining_addr = peer.mining_address;
-            inner.emit_peer_event(PeerEvent::BecameInactive { mining_addr, peer });
-        }
+        self.write().set_is_online_for(peer_id, is_online, None);
     }
 
     /// Get a peer from any cache (persistent or purgatory) by peer_id
     pub fn get_peer(&self, peer_id: &IrysPeerId) -> Option<PeerListItem> {
-        let inner = self.read();
-        inner
-            .persistent_peers_cache
-            .get(peer_id)
-            .or_else(|| inner.unstaked_peer_purgatory.peek(peer_id))
-            .cloned()
+        self.peer_by_id(peer_id)
     }
 
     /// Addresses we advertise (`GET /v1/peer-list`, handshake `peers`).
@@ -314,41 +226,38 @@ impl PeerList {
 
     /// `peer_id`s that must be deleted from the peer-list table on the next flush.
     pub fn take_pending_db_removals(&self) -> HashSet<IrysPeerId> {
-        let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
-        std::mem::take(&mut inner.pending_db_removals)
+        std::mem::take(&mut self.write().pending_db_removals)
     }
 
     /// Get all peers (persistent + purgatory) for gossip purposes
     pub fn all_peers(&self) -> AllPeersReadGuard<'_> {
-        let guard = self.read();
-        AllPeersReadGuard::new(guard)
+        AllPeersReadGuard::new(self.read())
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     /// Get only persistable peers (for database storage)
     pub fn persistable_peers(&self) -> HashMap<IrysPeerId, PeerListItem> {
-        let guard = self.read();
-        guard.persistent_peers_cache.clone()
+        self.read().persistent_peers_cache.clone()
     }
 
     /// Get persistable peers with their mining addresses (for database storage)
     /// Returns tuples of (IrysPeerId, PeerListItem) from the persistent_peers_cache.
     pub fn persistable_peers_with_mining_addr(&self) -> Vec<(IrysPeerId, PeerListItem)> {
-        let guard = self.read();
-        guard
+        self.read()
             .persistent_peers_cache
             .iter()
             .map(|(peer_id, peer)| (*peer_id, peer.clone()))
             .collect()
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn temporary_peers(&self) -> LruCache<IrysPeerId, PeerListItem> {
         self.read().unstaked_peer_purgatory.clone()
     }
 
     /// Subscribe to peer lifecycle/activity events.
     pub fn subscribe_to_peer_events(&self) -> broadcast::Receiver<PeerEvent> {
-        let guard = self.read();
-        guard.peer_events.subscribe()
+        self.read().peer_events.subscribe()
     }
 
     pub fn contains_api_address(&self, api_address: &SocketAddr) -> bool {
@@ -364,19 +273,10 @@ impl PeerList {
     /// the caller is expected to proceed best-effort.
     pub async fn wait_for_active_peers(&self, min_count: usize, timeout: Duration) -> usize {
         let count_active = || -> usize {
-            let bindings = self.read();
-            let persistent = bindings
-                .persistent_peers_cache
-                .values()
-                .filter(|peer| peer.is_active())
-                .count();
-            let purgatory = bindings
-                .unstaked_peer_purgatory
-                .iter()
-                .map(|(_, v)| v)
-                .filter(|peer| peer.is_active())
-                .count();
-            persistent + purgatory
+            self.read()
+                .iter_peers()
+                .filter(|(_, peer)| peer.is_active())
+                .count()
         };
 
         // Fast path: already satisfied
@@ -413,35 +313,11 @@ impl PeerList {
 
     pub fn all_trusted_peers(&self) -> Vec<(IrysPeerId, PeerListItem)> {
         let guard = self.read();
-
-        let mut peers: Vec<(IrysPeerId, PeerListItem)> = Vec::new();
-
-        // Add peers from persistent cache
-        peers.extend(
-            guard
-                .persistent_peers_cache
-                .iter()
-                .map(|(key, value)| (*key, value.clone())),
-        );
-
-        // Add peers from purgatory
-        peers.extend(
-            guard
-                .unstaked_peer_purgatory
-                .iter()
-                .map(|(key, value)| (*key, value.clone())),
-        );
-
-        peers.retain(|(_peer_id, peer)| {
+        PeerListDataInner::sorted_by_score_desc(guard.iter_peers().filter(|(_, peer)| {
             guard
                 .trusted_peers_api_to_gossip_addresses
                 .contains_key(&peer.address.api)
-        });
-
-        peers.sort_by_key(|(_address, peer)| peer.reputation_score.get());
-        peers.reverse();
-
-        peers
+        }))
     }
 
     pub fn online_trusted_peers(&self) -> Vec<(IrysPeerId, PeerListItem)> {
@@ -460,22 +336,15 @@ impl PeerList {
         exclude_peers: Option<HashSet<IrysPeerId>>,
     ) -> Vec<(IrysPeerId, PeerListItem)> {
         let guard = self.read();
-
-        // Create a chained iterator that combines both peer sources
-        let persistent_peers = guard
+        let eligible = guard
             .persistent_peers_cache
             .iter()
-            .map(|(key, value)| (*key, value.clone()));
-
-        let purgatory_peers = guard
-            .unstaked_peer_purgatory
-            .iter()
-            .filter(|(_, peer)| peer.reputation_score.is_reputable())
-            .map(|(key, value)| (*key, value.clone()));
-
-        // Chain iterators and apply all filters in one pass
-        let filtered_peers = persistent_peers
-            .chain(purgatory_peers)
+            .chain(
+                guard
+                    .unstaked_peer_purgatory
+                    .iter()
+                    .filter(|(_, peer)| peer.reputation_score.is_reputable()),
+            )
             .filter(|(peer_id, peer)| {
                 let exclude = exclude_peers
                     .as_ref()
@@ -483,35 +352,22 @@ impl PeerList {
                 !exclude && peer.is_active()
             });
 
-        let mut peers: Vec<(IrysPeerId, PeerListItem)> = filtered_peers.collect();
-
-        peers.sort_by_key(|(_address, peer)| peer.reputation_score.get());
-        peers.reverse();
-
+        let mut peers = PeerListDataInner::sorted_by_score_desc(eligible);
         if let Some(truncate) = limit {
             peers.truncate(truncate);
         }
-
         peers
     }
 
     /// The peer's latest health probe answered `GossipDisabled`.
     /// The peer stays online and eligible for pulls, at a lower rank.
     pub fn mark_not_gossiping(&self, peer_id: &IrysPeerId) {
-        self.0
-            .write()
-            .expect("PeerListDataInner lock poisoned")
-            .not_gossiping
-            .insert(*peer_id);
+        self.write().not_gossiping.insert(*peer_id);
     }
 
     /// The peer is serving again: a `Healthy` probe, or an accepted pull.
     pub fn clear_not_gossiping(&self, peer_id: &IrysPeerId) {
-        self.0
-            .write()
-            .expect("PeerListDataInner lock poisoned")
-            .not_gossiping
-            .remove(peer_id);
+        self.write().not_gossiping.remove(peer_id);
     }
 
     pub fn is_not_gossiping(&self, peer_id: &IrysPeerId) -> bool {
@@ -525,93 +381,36 @@ impl PeerList {
 
     pub fn all_peers_sorted_by_score(&self) -> Vec<(IrysPeerId, PeerListItem)> {
         let guard = self.read();
-
-        // Create a chained iterator that combines both peer sources
-        let persistent_peers = guard
-            .persistent_peers_cache
-            .iter()
-            .map(|(key, value)| (*key, value.clone()));
-
-        let purgatory_peers = guard
-            .unstaked_peer_purgatory
-            .iter()
-            .map(|(key, value)| (*key, value.clone()));
-
-        let all_peers = persistent_peers.chain(purgatory_peers);
-        let mut peers: Vec<(IrysPeerId, PeerListItem)> = all_peers.collect();
-
-        peers.sort_by_key(|(_address, peer)| peer.reputation_score.get());
-        peers.reverse();
-
-        peers
+        PeerListDataInner::sorted_by_score_desc(guard.iter_peers())
     }
 
     /// Peers worth re-probing. Keyed on `is_active`, not reputation alone:
     /// that misses well-scored peers that are merely offline, and returns
     /// nothing at all when scoring is disabled.
     pub fn inactive_peers(&self) -> Vec<(IrysPeerId, PeerListItem)> {
-        let guard = self.read();
-        let mut inactive = Vec::new();
-
-        // Add inactive peers from main cache
-        inactive.extend(
-            guard
-                .persistent_peers_cache
-                .iter()
-                .filter(|(_peer_id, peer)| !peer.is_active())
-                .map(|(peer_id, peer)| (*peer_id, peer.clone())),
-        );
-
-        // Add inactive peers from purgatory
-        inactive.extend(
-            guard
-                .unstaked_peer_purgatory
-                .iter()
-                .filter(|(_peer_id, peer)| !peer.is_active())
-                .map(|(peer_id, peer)| (*peer_id, peer.clone())),
-        );
-
-        inactive
+        self.read()
+            .iter_peers()
+            .filter(|(_, peer)| !peer.is_active())
+            .map(|(peer_id, peer)| (*peer_id, peer.clone()))
+            .collect()
     }
 
     pub fn peer_by_gossip_address(&self, address: SocketAddr) -> Option<PeerListItem> {
         let binding = self.read();
-        let peer_id = binding
-            .gossip_addr_to_peer_id_map
-            .get(&address.ip())
-            .copied()?;
-        binding
-            .persistent_peers_cache
-            .get(&peer_id)
-            .or_else(|| binding.unstaked_peer_purgatory.peek(&peer_id))
-            .cloned()
+        let peer_id = binding.gossip_addr_to_peer_id_map.get(&address.ip())?;
+        binding.get_peer(peer_id).cloned()
     }
 
     pub fn peer_by_mining_address(&self, mining_address: &IrysAddress) -> Option<PeerListItem> {
         let binding = self.read();
-        // Use the miner_address -> peer_id mapping
         let peer_id = binding.miner_addr_to_peer_id_map.get(mining_address)?;
-        binding
-            .persistent_peers_cache
-            .get(peer_id)
-            .or_else(|| binding.unstaked_peer_purgatory.peek(peer_id))
-            .cloned()
-    }
-
-    /// Get mining address for a peer by their peer_id (reverse lookup)
-    pub fn mining_address_by_peer_id(&self, peer_id: &IrysPeerId) -> Option<IrysAddress> {
-        let binding = self.read();
-        binding.peer_id_to_miner_addr_map.get(peer_id).copied()
+        binding.get_peer(peer_id).cloned()
     }
 
     pub fn peer_by_api_address(&self, address: SocketAddr) -> Option<PeerListItem> {
         let binding = self.read();
-        let peer_id = binding.api_addr_to_peer_id_map.get(&address).copied()?;
-        binding
-            .persistent_peers_cache
-            .get(&peer_id)
-            .or_else(|| binding.unstaked_peer_purgatory.peek(&peer_id))
-            .cloned()
+        let peer_id = binding.api_addr_to_peer_id_map.get(&address)?;
+        binding.get_peer(peer_id).cloned()
     }
 
     /// Evict a peer (identified by its API address) from the in-memory cache and
@@ -621,37 +420,17 @@ impl PeerList {
     /// membership, so a peer we can no longer peer with must be removed from the
     /// cache, not merely left un-handshaked.
     pub fn remove_peer_by_api_address(&self, api_address: &SocketAddr) -> Option<PeerListItem> {
-        let mut guard = self.0.write().expect("PeerListDataInner lock poisoned");
-        guard.remove_peer_by_api_address(api_address)
-    }
-
-    pub fn get_trusted_peer_gossip_address(&self, api_address: SocketAddr) -> Option<SocketAddr> {
-        let binding = self.read();
-        binding
-            .config
-            .node_config
-            .trusted_peers
-            .iter()
-            .find(|p| p.api == api_address)
-            .map(|p| p.gossip)
+        self.write().remove_peer_by_api_address(api_address)
     }
 
     pub fn is_a_trusted_peer(&self, miner_address: IrysAddress, source_ip: IpAddr) -> bool {
         let binding = self.read();
 
-        // Look up peer_id from miner address, then check caches
-        let peer_id = match binding.miner_addr_to_peer_id_map.get(&miner_address) {
-            Some(id) => *id,
-            None => return false,
+        // Look up peer_id from miner address, then check both caches
+        let Some(peer_id) = binding.miner_addr_to_peer_id_map.get(&miner_address) else {
+            return false;
         };
-
-        // Check both persistent cache and purgatory
-        let peer = binding
-            .persistent_peers_cache
-            .get(&peer_id)
-            .or_else(|| binding.unstaked_peer_purgatory.peek(&peer_id));
-
-        let Some(peer) = peer else {
+        let Some(peer) = binding.get_peer(peer_id) else {
             return false;
         };
         let peer_api_ip = peer.address.api.ip();
@@ -660,8 +439,8 @@ impl PeerList {
         let ip_matches_cached_ip = source_ip == peer_gossip_ip;
         let ip_is_in_a_trusted_list = binding
             .trusted_peers_api_to_gossip_addresses
-            .iter()
-            .any(|(api, _gossip)| api.ip() == peer_api_ip);
+            .keys()
+            .any(|api| api.ip() == peer_api_ip);
 
         ip_matches_cached_ip && ip_is_in_a_trusted_list
     }
@@ -671,13 +450,7 @@ impl PeerList {
         evm_payload_hash: B256,
         use_trusted_peers_only: bool,
     ) -> Result<(), PeerNetworkError> {
-        let sender = {
-            self.0
-                .read()
-                .expect("PeerListDataInner lock poisoned")
-                .peer_network_service_sender
-                .clone()
-        };
+        let sender = self.read().peer_network_service_sender.clone();
         sender
             .request_payload_to_be_gossiped_from_network(evm_payload_hash, use_trusted_peers_only)
             .await
@@ -685,6 +458,10 @@ impl PeerList {
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, PeerListDataInner> {
         self.0.read().expect("PeerListDataInner lock poisoned")
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, PeerListDataInner> {
+        self.0.write().expect("PeerListDataInner lock poisoned")
     }
 
     pub fn peer_count(&self) -> usize {
@@ -701,16 +478,12 @@ impl PeerList {
 
     /// Add peers to the whitelist (used for TrustedAndHandshake mode)
     pub fn add_peers_to_whitelist(&self, peer_addresses: Vec<SocketAddr>) {
-        let mut guard = self.0.write().expect("PeerListDataInner lock poisoned");
-        for address in peer_addresses {
-            guard.peer_whitelist.insert(address);
-        }
+        self.write().peer_whitelist.extend(peer_addresses);
     }
 
     /// Check if an API address is a trusted peer
     pub fn is_trusted_peer(&self, api_address: &SocketAddr) -> bool {
-        let guard = self.read();
-        guard
+        self.read()
             .trusted_peers_api_to_gossip_addresses
             .contains_key(api_address)
     }
@@ -722,8 +495,8 @@ impl PeerList {
         software_version: Option<semver::Version>,
         consensus_config_hash: Option<irys_types::H256>,
     ) {
-        let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
-        inner.observe_handshake(api_address, software_version, consensus_config_hash);
+        self.write()
+            .observe_handshake(api_address, software_version, consensus_config_hash);
     }
 
     /// Initiate a handshake with a peer by its API address. If force is set to true, the networking
@@ -734,8 +507,8 @@ impl PeerList {
         gossip_address: SocketAddr,
         force: bool,
     ) {
-        let guard = self.read();
-        guard.initiate_handshake(api_address, gossip_address, force);
+        self.read()
+            .initiate_handshake(api_address, gossip_address, force);
     }
 }
 
@@ -773,7 +546,6 @@ impl PeerListDataInner {
                     .expect("Expected to be able to create an LRU cache"),
             ),
             miner_addr_to_peer_id_map: HashMap::new(),
-            peer_id_to_miner_addr_map: HashMap::new(),
             gossip_addr_to_peer_id_map: HashMap::new(),
             api_addr_to_peer_id_map: HashMap::new(),
             pending_db_removals: HashSet::new(),
@@ -832,14 +604,85 @@ impl PeerListDataInner {
                 .miner_addr_to_peer_id_map
                 .insert(mining_address, peer_id);
             peer_list
-                .peer_id_to_miner_addr_map
-                .insert(peer_id, mining_address);
-            peer_list
                 .persistent_peers_cache
                 .insert(peer_id, peer_list_item);
         }
 
         Ok(peer_list)
+    }
+
+    fn get_peer(&self, peer_id: &IrysPeerId) -> Option<&PeerListItem> {
+        self.persistent_peers_cache
+            .get(peer_id)
+            .or_else(|| self.unstaked_peer_purgatory.peek(peer_id))
+    }
+
+    fn get_peer_mut(&mut self, peer_id: &IrysPeerId) -> Option<&mut PeerListItem> {
+        if let Some(peer) = self.persistent_peers_cache.get_mut(peer_id) {
+            Some(peer)
+        } else {
+            self.unstaked_peer_purgatory.get_mut(peer_id)
+        }
+    }
+
+    fn iter_peers(
+        &self,
+    ) -> Chain<
+        std::collections::hash_map::Iter<'_, IrysPeerId, PeerListItem>,
+        lru::Iter<'_, IrysPeerId, PeerListItem>,
+    > {
+        self.persistent_peers_cache
+            .iter()
+            .chain(self.unstaked_peer_purgatory.iter())
+    }
+
+    fn sorted_by_score_desc<'a>(
+        iter: impl Iterator<Item = (&'a IrysPeerId, &'a PeerListItem)>,
+    ) -> Vec<(IrysPeerId, PeerListItem)> {
+        let mut peers: Vec<(IrysPeerId, PeerListItem)> =
+            iter.map(|(id, peer)| (*id, peer.clone())).collect();
+        peers.sort_by_key(|(_, peer)| peer.reputation_score.get());
+        peers.reverse();
+        peers
+    }
+
+    fn remove_peer_indexes(&mut self, peer_id: &IrysPeerId, peer: &PeerListItem) {
+        self.gossip_addr_to_peer_id_map
+            .remove(&peer.address.gossip.ip());
+        self.api_addr_to_peer_id_map.remove(&peer.address.api);
+        self.miner_addr_to_peer_id_map.remove(&peer.mining_address);
+        self.not_gossiping.remove(peer_id);
+    }
+
+    fn set_is_online_for(
+        &mut self,
+        peer_id: &IrysPeerId,
+        is_online: bool,
+        event_mining_addr: Option<IrysAddress>,
+    ) {
+        let Some(peer) = self.get_peer_mut(peer_id) else {
+            return;
+        };
+        let was_active = peer.is_active();
+        peer.is_online = is_online;
+        let now_active = peer.is_active();
+        if was_active == now_active {
+            return;
+        }
+        let peer_clone = peer.clone();
+        let mining_addr = event_mining_addr.unwrap_or(peer_clone.mining_address);
+        let event = if now_active {
+            PeerEvent::BecameActive {
+                mining_addr,
+                peer: peer_clone,
+            }
+        } else {
+            PeerEvent::BecameInactive {
+                mining_addr,
+                peer: peer_clone,
+            }
+        };
+        self.emit_peer_event(event);
     }
 
     fn observe_handshake(
@@ -853,12 +696,7 @@ impl PeerListDataInner {
                 .put(api_address, (software_version, consensus_config_hash));
             return;
         };
-        let peer = if let Some(peer) = self.persistent_peers_cache.get_mut(&peer_id) {
-            Some(peer)
-        } else {
-            self.unstaked_peer_purgatory.get_mut(&peer_id)
-        };
-        if let Some(peer) = peer {
+        if let Some(peer) = self.get_peer_mut(&peer_id) {
             peer.merge_handshake_observed(software_version, consensus_config_hash);
             self.pending_handshake.pop(&api_address);
         }
@@ -876,12 +714,7 @@ impl PeerListDataInner {
             );
             return;
         };
-        let peer = if let Some(peer) = self.persistent_peers_cache.get_mut(&peer_id) {
-            Some(peer)
-        } else {
-            self.unstaked_peer_purgatory.get_mut(&peer_id)
-        };
-        if let Some(peer) = peer {
+        if let Some(peer) = self.get_peer_mut(&peer_id) {
             peer.merge_handshake_observed(software_version, consensus_config_hash);
         } else {
             debug!(
@@ -911,35 +744,20 @@ impl PeerListDataInner {
         let mining_addr = peer.mining_address;
 
         // Determine previous active state (if existed)
-        let was_active = self
-            .persistent_peers_cache
-            .get(&peer_id)
-            .map(PeerListItem::is_active)
-            .or_else(|| {
-                self.unstaked_peer_purgatory
-                    .peek(&peer_id)
-                    .map(PeerListItem::is_active)
-            })
-            .unwrap_or(false);
+        let was_active = self.get_peer(&peer_id).is_some_and(PeerListItem::is_active);
 
         let is_updated = self.add_or_update_peer_internal(peer.clone(), is_staked);
         self.apply_pending_handshake(peer.address.api);
 
         // Determine a new active state
-        let now_peer = self
-            .persistent_peers_cache
-            .get(&peer_id)
-            .cloned()
-            .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id).cloned());
-
-        if let Some(now_peer) = now_peer {
-            let now_active = now_peer.is_active();
-            if !was_active && now_active {
-                self.emit_peer_event(PeerEvent::BecameActive {
-                    mining_addr,
-                    peer: now_peer,
-                });
-            }
+        if let Some(now_peer) = self.get_peer(&peer_id).cloned()
+            && !was_active
+            && now_peer.is_active()
+        {
+            self.emit_peer_event(PeerEvent::BecameActive {
+                mining_addr,
+                peer: now_peer,
+            });
         }
 
         if is_updated {
@@ -955,12 +773,7 @@ impl PeerListDataInner {
                 error!("Failed to send peer updated message: {:?}", e);
             }
             // Emit a generic PeerUpdated for other subscribers
-            if let Some(updated_peer) = self
-                .persistent_peers_cache
-                .get(&peer_id)
-                .cloned()
-                .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id).cloned())
-            {
+            if let Some(updated_peer) = self.get_peer(&peer_id).cloned() {
                 self.emit_peer_event(PeerEvent::PeerUpdated {
                     mining_addr,
                     peer: updated_peer,
@@ -987,69 +800,29 @@ impl PeerListDataInner {
         if !self.config.node_config.p2p_gossip.enable_scoring {
             return;
         }
+        let _ = reason;
+        let in_persistent = self.persistent_peers_cache.contains_key(peer_id);
+        let Some(peer) = self.get_peer_mut(peer_id) else {
+            return;
+        };
+        let was_active = peer.is_active();
+        peer.reputation_score.increase_online();
+        let promote = !in_persistent && peer.reputation_score.is_persistable();
+        let became_active = (!was_active && peer.is_active()).then(|| peer.clone());
 
-        if let Some(peer) = self.persistent_peers_cache.get_mut(peer_id) {
-            let was_active = peer.is_active();
-            match reason {
-                ScoreIncreaseReason::Online => {
-                    peer.reputation_score.increase_online();
-                }
-                ScoreIncreaseReason::DataRequest => {
-                    peer.reputation_score.increase_online();
-                }
-                ScoreIncreaseReason::TimelyResponse => {
-                    peer.reputation_score.increase_online();
-                }
+        if promote {
+            debug!(
+                "Unstaked peer {:?} has reached persistence threshold, promoting to persistent cache",
+                peer_id
+            );
+            if let Some(promoted) = self.unstaked_peer_purgatory.pop(peer_id) {
+                self.persistent_peers_cache.insert(*peer_id, promoted);
             }
-            let now_active = peer.is_active();
-            let to_send = (!was_active && now_active).then(|| peer.clone());
-            let _ = peer;
-            if let Some(peer) = to_send {
-                let mining_addr = peer.mining_address;
-                self.emit_peer_event(PeerEvent::BecameActive { mining_addr, peer });
-            }
-        } else if let Some(peer) = self.unstaked_peer_purgatory.get_mut(peer_id) {
-            // Update score in purgatory
-            let was_active = peer.is_active();
-            match reason {
-                ScoreIncreaseReason::Online => {
-                    peer.reputation_score.increase_online();
-                }
-                ScoreIncreaseReason::DataRequest => {
-                    peer.reputation_score.increase_online();
-                }
-                ScoreIncreaseReason::TimelyResponse => {
-                    peer.reputation_score.increase_online();
-                }
-            }
+        }
 
-            if peer.reputation_score.is_persistable() {
-                debug!(
-                    "Unstaked peer {:?} has reached persistence threshold, promoting to persistent cache",
-                    peer_id
-                );
-                // Move from purgatory to persistent cache
-                let peer_clone = peer.clone();
-                self.unstaked_peer_purgatory.pop(peer_id);
-                self.persistent_peers_cache.insert(*peer_id, peer_clone);
-            }
-
-            // Check post-state (may be in persistent now)
-            let now_peer = self
-                .persistent_peers_cache
-                .get(peer_id)
-                .cloned()
-                .or_else(|| self.unstaked_peer_purgatory.peek(peer_id).cloned());
-            if let Some(now_peer) = now_peer {
-                let now_active = now_peer.is_active();
-                if !was_active && now_active {
-                    let mining_addr = now_peer.mining_address;
-                    self.emit_peer_event(PeerEvent::BecameActive {
-                        mining_addr,
-                        peer: now_peer,
-                    });
-                }
-            }
+        if let Some(peer) = became_active {
+            let mining_addr = peer.mining_address;
+            self.emit_peer_event(PeerEvent::BecameActive { mining_addr, peer });
         }
     }
 
@@ -1066,23 +839,39 @@ impl PeerListDataInner {
             peer_id, reason
         );
 
+        let apply_decrease = |peer_item: &mut PeerListItem, is_persistent: bool| match &reason {
+            ScoreDecreaseReason::BogusData(message) => {
+                peer_item.reputation_score.decrease_bogus_data(message);
+            }
+            ScoreDecreaseReason::Offline(message) => {
+                peer_item.reputation_score.decrease_offline(message);
+            }
+            ScoreDecreaseReason::SlowResponse => {
+                peer_item.reputation_score.decrease_slow();
+            }
+            ScoreDecreaseReason::NetworkError(message) if is_persistent => {
+                peer_item.reputation_score.decrease_network_error(message);
+            }
+            // Transient network errors should not drive purgatory
+            // eviction. An unstaked peer reachable now can become
+            // unreachable for seconds at a time during honest
+            // overload. Keep the peer in purgatory and let the
+            // next successful request re-confirm liveness instead
+            // of eroding the reputation toward eviction.
+            ScoreDecreaseReason::NetworkError(message) => {
+                debug!(
+                    ?peer_id,
+                    ?message,
+                    "Network error on unstaked purgatory peer ignored \
+                     (no reputation decrement)"
+                );
+            }
+        };
+
         // Check the persistent cache first
         if let Some(peer_item) = self.persistent_peers_cache.get_mut(peer_id) {
             let was_active = peer_item.is_active();
-            match reason {
-                ScoreDecreaseReason::BogusData(message) => {
-                    peer_item.reputation_score.decrease_bogus_data(&message);
-                }
-                ScoreDecreaseReason::Offline(message) => {
-                    peer_item.reputation_score.decrease_offline(&message);
-                }
-                ScoreDecreaseReason::SlowResponse => {
-                    peer_item.reputation_score.decrease_slow();
-                }
-                ScoreDecreaseReason::NetworkError(message) => {
-                    peer_item.reputation_score.decrease_network_error(&message);
-                }
-            }
+            apply_decrease(peer_item, true);
 
             // Don't propagate inactive peers. `all_known_peers` projects from
             // `is_reputable()`, so dropping below the threshold unlists the
@@ -1093,8 +882,7 @@ impl PeerListDataInner {
                     peer_id
                 );
             }
-            let now_active = peer_item.is_active();
-            if was_active && !now_active {
+            if was_active && !peer_item.is_active() {
                 warn!("Peer {:?} became inactive", peer_id);
                 let peer_clone = peer_item.clone();
                 let mining_addr = peer_item.mining_address;
@@ -1105,45 +893,16 @@ impl PeerListDataInner {
             }
         } else {
             let should_evict =
-                if let Some(peer_item) = self.unstaked_peer_purgatory.get_mut(peer_id) {
-                    match reason {
-                        ScoreDecreaseReason::BogusData(message) => {
-                            peer_item.reputation_score.decrease_bogus_data(&message);
-                        }
-                        ScoreDecreaseReason::Offline(message) => {
-                            peer_item.reputation_score.decrease_offline(&message);
-                        }
-                        ScoreDecreaseReason::SlowResponse => {
-                            peer_item.reputation_score.decrease_slow();
-                        }
-                        // Transient network errors should not drive purgatory
-                        // eviction. An unstaked peer reachable now can become
-                        // unreachable for seconds at a time during honest
-                        // overload. Keep the peer in purgatory and let the
-                        // next successful request re-confirm liveness instead
-                        // of eroding the reputation toward eviction.
-                        ScoreDecreaseReason::NetworkError(message) => {
-                            debug!(
-                                ?peer_id,
-                                ?message,
-                                "Network error on unstaked purgatory peer ignored \
-                                 (no reputation decrement)"
-                            );
-                        }
-                    }
-                    !peer_item.reputation_score.is_reputable()
-                } else {
-                    false
-                };
+                self.unstaked_peer_purgatory
+                    .get_mut(peer_id)
+                    .is_some_and(|peer_item| {
+                        apply_decrease(peer_item, false);
+                        !peer_item.reputation_score.is_reputable()
+                    });
 
             if should_evict && let Some(peer) = self.unstaked_peer_purgatory.pop(peer_id) {
                 let mining_addr = peer.mining_address;
-                self.gossip_addr_to_peer_id_map
-                    .remove(&peer.address.gossip.ip());
-                self.api_addr_to_peer_id_map.remove(&peer.address.api);
-                self.miner_addr_to_peer_id_map.remove(&mining_addr);
-                self.peer_id_to_miner_addr_map.remove(peer_id);
-                self.not_gossiping.remove(peer_id);
+                self.remove_peer_indexes(peer_id, &peer);
                 debug!("Removed unstaked peer {:?} from all caches", peer_id);
                 self.emit_peer_event(PeerEvent::PeerRemoved { mining_addr, peer });
             }
@@ -1160,12 +919,7 @@ impl PeerListDataInner {
             .remove(&peer_id)
             .or_else(|| self.unstaked_peer_purgatory.pop(&peer_id))?;
         let mining_addr = peer.mining_address;
-        self.gossip_addr_to_peer_id_map
-            .remove(&peer.address.gossip.ip());
-        self.api_addr_to_peer_id_map.remove(&peer.address.api);
-        self.miner_addr_to_peer_id_map.remove(&mining_addr);
-        self.peer_id_to_miner_addr_map.remove(&peer_id);
-        self.not_gossiping.remove(&peer_id);
+        self.remove_peer_indexes(&peer_id, &peer);
         debug!(
             "Evicted peer {:?} (api {:?}) from all caches",
             peer_id, api_address
@@ -1177,128 +931,69 @@ impl PeerListDataInner {
         Some(peer)
     }
 
-    /// Helper method to update a peer in any cache (persistent or purgatory)
-    fn update_peer_in_cache<F>(
+    /// Helper method to update a peer in either cache (persistent or purgatory)
+    fn update_peer_in_cache(
         &mut self,
         mining_addr: IrysAddress,
         peer_id: IrysPeerId,
         peer: PeerListItem,
         peer_address: PeerAddress,
-        cache_getter: F,
-        address_updater: fn(&mut Self, IrysAddress, IrysPeerId, PeerAddress, ProtocolVersion),
-        cache_name: &str,
-    ) -> bool
-    where
-        F: FnOnce(&mut Self) -> Option<&mut PeerListItem>,
-    {
-        if let Some(existing_peer) = cache_getter(self) {
-            let handshake_cooldown_expired =
-                existing_peer.last_seen + HANDSHAKE_COOLDOWN < peer.last_seen;
-            existing_peer.last_seen = peer.last_seen;
-            existing_peer.reputation_score = peer.reputation_score;
-            existing_peer.protocol_version = peer.protocol_version;
-            existing_peer.merge_handshake_meta(&peer);
-            if existing_peer.address != peer_address {
-                debug!(
-                    "Peer address mismatch, updating from {:?} to {:?}",
-                    existing_peer.address, peer_address
-                );
-                address_updater(
-                    self,
-                    mining_addr,
-                    peer_id,
-                    peer_address,
-                    peer.protocol_version,
-                );
-                if let Some(updated_peer) = self
-                    .persistent_peers_cache
-                    .get(&peer_id)
-                    .cloned()
-                    .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id).cloned())
-                {
-                    self.emit_peer_event(PeerEvent::PeerUpdated {
-                        mining_addr,
-                        peer: updated_peer,
-                    });
-                }
-                true
-            } else if handshake_cooldown_expired {
-                debug!(
-                    "Peer address {} is the same, but the handshake cooldown has expired, so we need to re-handshake",
-                    peer_address.gossip.ip()
-                );
-                address_updater(
-                    self,
-                    mining_addr,
-                    peer_id,
-                    peer_address,
-                    peer.protocol_version,
-                );
-                if let Some(updated_peer) = self
-                    .persistent_peers_cache
-                    .get(&peer_id)
-                    .cloned()
-                    .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id).cloned())
-                {
-                    self.emit_peer_event(PeerEvent::PeerUpdated {
-                        mining_addr,
-                        peer: updated_peer,
-                    });
-                }
-                true
-            } else {
-                debug!(
-                    "Peer {:?} ({}) address is the same, no update needed",
-                    mining_addr,
-                    peer_address.gossip.ip()
-                );
-                false
-            }
+        is_persistent: bool,
+    ) -> bool {
+        let existing_peer = if is_persistent {
+            self.persistent_peers_cache.get_mut(&peer_id)
         } else {
+            self.unstaked_peer_purgatory.get_mut(&peer_id)
+        };
+        let Some(existing_peer) = existing_peer else {
+            let cache_name = if is_persistent {
+                "persistent"
+            } else {
+                "purgatory"
+            };
             warn!(
                 "Peer {:?} is not found in the {} cache, which shouldn't happen",
                 mining_addr, cache_name
             );
-            false
+            return false;
+        };
+
+        let handshake_cooldown_expired =
+            existing_peer.last_seen + HANDSHAKE_COOLDOWN < peer.last_seen;
+        let old_address = existing_peer.address;
+        existing_peer.last_seen = peer.last_seen;
+        existing_peer.reputation_score = peer.reputation_score;
+        existing_peer.protocol_version = peer.protocol_version;
+        existing_peer.merge_handshake_meta(&peer);
+
+        let address_changed = old_address != peer_address;
+        if !address_changed && !handshake_cooldown_expired {
+            debug!(
+                "Peer {:?} ({}) address is the same, no update needed",
+                mining_addr,
+                peer_address.gossip.ip()
+            );
+            return false;
         }
-    }
-
-    /// Helper method to update a peer in the persistent cache
-    fn update_peer_in_persistent_cache(
-        &mut self,
-        mining_addr: IrysAddress,
-        peer_id: IrysPeerId,
-        peer: PeerListItem,
-        peer_address: PeerAddress,
-    ) -> bool {
-        self.update_peer_in_cache(
+        if address_changed {
+            debug!(
+                "Peer address mismatch, updating from {:?} to {:?}",
+                old_address, peer_address
+            );
+        } else {
+            debug!(
+                "Peer address {} is the same, but the handshake cooldown has expired, so we need to re-handshake",
+                peer_address.gossip.ip()
+            );
+        }
+        existing_peer.address = peer_address;
+        let updated_peer = existing_peer.clone();
+        self.update_address_mappings(mining_addr, peer_id, old_address, peer_address);
+        self.emit_peer_event(PeerEvent::PeerUpdated {
             mining_addr,
-            peer_id,
-            peer,
-            peer_address,
-            |slf| slf.persistent_peers_cache.get_mut(&peer_id),
-            Self::update_peer_address,
-            "persistent",
-        )
-    }
-
-    /// Helper method to update a peer in the purgatory cache
-    fn update_peer_in_purgatory_cache(
-        &mut self,
-        mining_addr: IrysAddress,
-        peer_id: IrysPeerId,
-        peer: PeerListItem,
-        peer_address: PeerAddress,
-    ) -> bool {
-        self.update_peer_in_cache(
-            mining_addr,
-            peer_id,
-            peer,
-            peer_address,
-            |slf| slf.unstaked_peer_purgatory.get_mut(&peer_id),
-            Self::update_peer_address_purgatory,
-            "purgatory",
-        )
+            peer: updated_peer,
+        });
+        true
     }
 
     /// Helper method to add a peer to a cache with address mappings
@@ -1324,7 +1019,6 @@ impl PeerListDataInner {
         self.api_addr_to_peer_id_map
             .insert(peer_address.api, peer_id);
         self.miner_addr_to_peer_id_map.insert(mining_addr, peer_id);
-        self.peer_id_to_miner_addr_map.insert(peer_id, mining_addr);
     }
 
     /// Helper method to update address mappings
@@ -1347,11 +1041,9 @@ impl PeerListDataInner {
     }
 
     fn advertised_addresses(&self) -> Vec<PeerAddress> {
-        self.persistent_peers_cache
-            .values()
-            .chain(self.unstaked_peer_purgatory.iter().map(|(_, peer)| peer))
-            .filter(|peer| peer.reputation_score.is_reputable())
-            .map(|peer| peer.address)
+        self.iter_peers()
+            .filter(|(_, peer)| peer.reputation_score.is_reputable())
+            .map(|(_, peer)| peer.address)
             .collect()
     }
 
@@ -1387,7 +1079,6 @@ impl PeerListDataInner {
         if self.miner_addr_to_peer_id_map.get(&peer.mining_address) == Some(&peer_id) {
             self.miner_addr_to_peer_id_map.remove(&peer.mining_address);
         }
-        self.peer_id_to_miner_addr_map.remove(&peer_id);
         self.not_gossiping.remove(&peer_id);
         self.pending_handshake.pop(&peer.address.api);
     }
@@ -1397,33 +1088,19 @@ impl PeerListDataInner {
         gossip: SocketAddr,
         except: IrysPeerId,
     ) -> Option<IrysPeerId> {
-        for (id, peer) in &self.persistent_peers_cache {
-            if *id != except && peer.address.gossip == gossip {
-                return Some(*id);
-            }
-        }
-        for (id, peer) in self.unstaked_peer_purgatory.iter() {
-            if *id != except && peer.address.gossip == gossip {
-                return Some(*id);
-            }
-        }
-        None
+        self.iter_peers()
+            .find(|(id, peer)| **id != except && peer.address.gossip == gossip)
+            .map(|(id, _)| *id)
     }
 
     /// Drop extra cache entries that share this process's gossip socket.
     /// Does not emit `PeerRemoved`: the peer is still present under `keep`.
     fn evict_duplicate_identities(&mut self, gossip: SocketAddr, keep: IrysPeerId) {
-        let mut extras = Vec::new();
-        for (id, peer) in &self.persistent_peers_cache {
-            if peer.address.gossip == gossip && *id != keep {
-                extras.push(*id);
-            }
-        }
-        for (id, peer) in self.unstaked_peer_purgatory.iter() {
-            if peer.address.gossip == gossip && *id != keep {
-                extras.push(*id);
-            }
-        }
+        let extras: Vec<IrysPeerId> = self
+            .iter_peers()
+            .filter(|(id, peer)| peer.address.gossip == gossip && **id != keep)
+            .map(|(id, _)| *id)
+            .collect();
 
         for extra_id in extras {
             let extra = self
@@ -1474,17 +1151,10 @@ impl PeerListDataInner {
             }
 
             self.miner_addr_to_peer_id_map.insert(mining_addr, peer_id);
-            self.peer_id_to_miner_addr_map.remove(&old_peer_id);
-            self.peer_id_to_miner_addr_map.insert(peer_id, mining_addr);
-            if let Some(peer_item) = self
-                .persistent_peers_cache
-                .get(&peer_id)
-                .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id))
-            {
+            if let Some(addr) = self.get_peer(&peer_id).map(|item| item.address) {
                 self.gossip_addr_to_peer_id_map
-                    .insert(peer_item.address.gossip.ip(), peer_id);
-                self.api_addr_to_peer_id_map
-                    .insert(peer_item.address.api, peer_id);
+                    .insert(addr.gossip.ip(), peer_id);
+                self.api_addr_to_peer_id_map.insert(addr.api, peer_id);
             }
             // Flush only inserts current keys; the old row stays on disk unless
             // we stage it. Drop the new key from the delete set if a previous
@@ -1508,7 +1178,7 @@ impl PeerListDataInner {
                     mining_addr,
                     peer_address.gossip.ip()
                 );
-                self.update_peer_in_persistent_cache(mining_addr, peer_id, peer, peer_address)
+                self.update_peer_in_cache(mining_addr, peer_id, peer, peer_address, true)
             }
 
             // Case 2: is_staked is false and peer is in purgatory - update purgatory
@@ -1518,34 +1188,28 @@ impl PeerListDataInner {
                     mining_addr,
                     peer_address.gossip.ip()
                 );
-                self.update_peer_in_purgatory_cache(mining_addr, peer_id, peer, peer_address)
+                self.update_peer_in_cache(mining_addr, peer_id, peer, peer_address, false)
             }
 
-            // Case 3: is_staked is true and peer is not in both caches - add to persistent cache
-            (true, false, false) => {
-                debug!("Adding staked peer {:?} to persistent cache", mining_addr);
-                self.add_peer_to_cache(mining_addr, peer_id, peer, peer_address, gossip_addr, true);
-                debug!(
-                    "Peer {:?} added to the peer list with address {:?}",
-                    mining_addr, peer_address
-                );
-                true
-            }
-
-            // Case 4: is_staked is false, and peer is not in both caches - add to purgatory
-            (false, false, false) => {
-                debug!("Adding unstaked peer {:?} to purgatory", mining_addr);
+            // Case 3/4: peer is not in either cache - add to persistent (if staked) or purgatory
+            (_, false, false) => {
+                let (kind, dest) = if is_staked {
+                    ("staked", "persistent cache")
+                } else {
+                    ("unstaked", "purgatory")
+                };
+                debug!("Adding {} peer {:?} to {}", kind, mining_addr, dest);
                 self.add_peer_to_cache(
                     mining_addr,
                     peer_id,
                     peer,
                     peer_address,
                     gossip_addr,
-                    false,
+                    is_staked,
                 );
                 debug!(
-                    "Unstaked peer {:?} added to purgatory with address {:?}",
-                    mining_addr, peer_address
+                    "Added {} peer {:?} to {} with address {:?}",
+                    kind, mining_addr, dest, peer_address
                 );
                 true
             }
@@ -1556,9 +1220,8 @@ impl PeerListDataInner {
                     "Moving staked peer {:?} from purgatory to persistent cache",
                     mining_addr
                 );
-                if let Some(purgatory_peer) = self.unstaked_peer_purgatory.pop(&peer_id) {
+                if let Some(mut updated_peer) = self.unstaked_peer_purgatory.pop(&peer_id) {
                     // Update the peer data with new information
-                    let mut updated_peer = purgatory_peer;
                     let old_address = updated_peer.address;
                     updated_peer.last_seen = peer.last_seen;
                     updated_peer.reputation_score = peer.reputation_score;
@@ -1591,36 +1254,6 @@ impl PeerListDataInner {
                     false
                 }
             }
-        }
-    }
-
-    fn update_peer_address_purgatory(
-        &mut self,
-        mining_addr: IrysAddress,
-        peer_id: IrysPeerId,
-        new_address: PeerAddress,
-        new_protocol_version: ProtocolVersion,
-    ) {
-        if let Some(peer) = self.unstaked_peer_purgatory.get_mut(&peer_id) {
-            let old_address = peer.address;
-            peer.address = new_address;
-            peer.protocol_version = new_protocol_version;
-            self.update_address_mappings(mining_addr, peer_id, old_address, new_address);
-        }
-    }
-
-    fn update_peer_address(
-        &mut self,
-        mining_addr: IrysAddress,
-        peer_id: IrysPeerId,
-        new_address: PeerAddress,
-        new_protocol_version: ProtocolVersion,
-    ) {
-        if let Some(peer) = self.persistent_peers_cache.get_mut(&peer_id) {
-            let old_address = peer.address;
-            peer.address = new_address;
-            peer.protocol_version = new_protocol_version;
-            self.update_address_mappings(mining_addr, peer_id, old_address, new_address);
         }
     }
 }
@@ -1684,7 +1317,6 @@ mod tests {
             gossip_addr_to_peer_id_map: HashMap::new(),
             api_addr_to_peer_id_map: HashMap::new(),
             miner_addr_to_peer_id_map: HashMap::new(),
-            peer_id_to_miner_addr_map: HashMap::new(),
             trusted_peers_api_to_gossip_addresses: HashMap::new(),
             peer_whitelist: HashSet::new(),
             peer_network_service_sender: create_mock_sender(),
@@ -2341,29 +1973,19 @@ mod tests {
         let peer_list =
             create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
 
-        // Create a peer with protocol version V1
         let (mining_addr, peer_id, mut peer) = create_test_peer(1);
-        peer.protocol_version = ProtocolVersion::V1;
-        assert_eq!(peer.protocol_version, ProtocolVersion::V1);
+        peer.protocol_version = ProtocolVersion::V2;
+        assert_eq!(peer.protocol_version, ProtocolVersion::V2);
 
         // Add peer to persistent cache (staked)
         peer_list.add_or_update_peer(peer.clone(), true);
 
-        // Verify initial protocol version
-        let retrieved = peer_list.peer_by_mining_address(&mining_addr).unwrap();
-        assert_eq!(retrieved.protocol_version, ProtocolVersion::V1);
-
-        // Update peer with new protocol version (V2)
-        peer.protocol_version = ProtocolVersion::V2;
-        peer.last_seen += HANDSHAKE_COOLDOWN + 1; // Ensure cooldown expired
-        peer_list.add_or_update_peer(peer.clone(), true);
-
-        // Verify protocol_version is updated via peer_by_mining_address
+        // Verify protocol_version via peer_by_mining_address
         let updated = peer_list.peer_by_mining_address(&mining_addr).unwrap();
         assert_eq!(
             updated.protocol_version,
             ProtocolVersion::V2,
-            "protocol_version should be updated in persistent cache"
+            "protocol_version should be stored in persistent cache"
         );
 
         // Verify protocol_version is visible via peer_by_gossip_address
@@ -2395,25 +2017,20 @@ mod tests {
 
         // Test protocol_version propagation in purgatory (unstaked)
         let (unstaked_mining_addr, _unstaked_peer_id, mut unstaked_peer) = create_test_peer(2);
-        unstaked_peer.protocol_version = ProtocolVersion::V1;
-        assert_eq!(unstaked_peer.protocol_version, ProtocolVersion::V1);
-
-        // Add to purgatory
+        unstaked_peer.protocol_version = ProtocolVersion::V2;
         peer_list.add_or_update_peer(unstaked_peer.clone(), false);
 
-        // Update protocol version for unstaked peer to V2
-        unstaked_peer.protocol_version = ProtocolVersion::V2;
         unstaked_peer.last_seen += HANDSHAKE_COOLDOWN + 1;
         peer_list.add_or_update_peer(unstaked_peer, false);
 
-        // Verify protocol_version updated in purgatory
+        // Verify protocol_version in purgatory
         let unstaked_updated = peer_list
             .peer_by_mining_address(&unstaked_mining_addr)
             .unwrap();
         assert_eq!(
             unstaked_updated.protocol_version,
             ProtocolVersion::V2,
-            "protocol_version should be updated in purgatory"
+            "protocol_version should be preserved in purgatory"
         );
 
         // Test promotion flow: move unstaked peer to persistent cache with protocol_version preserved
@@ -2673,11 +2290,6 @@ mod tests {
             inner.miner_addr_to_peer_id_map.get(&mining_addr).copied(),
             Some(peer_id_new),
         );
-        assert!(!inner.peer_id_to_miner_addr_map.contains_key(&peer_id_old));
-        assert_eq!(
-            inner.peer_id_to_miner_addr_map.get(&peer_id_new).copied(),
-            Some(mining_addr),
-        );
         assert_eq!(
             inner
                 .gossip_addr_to_peer_id_map
@@ -2699,7 +2311,7 @@ mod tests {
         let peer_list =
             create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
         let (_addr, peer_id, mut peer) = create_test_peer(1);
-        peer.protocol_version = ProtocolVersion::V1;
+        peer.protocol_version = ProtocolVersion::V2;
         peer.software_version = Some("4.0.5+irys-rs".parse().unwrap());
         peer.consensus_config_hash = None;
         peer_list.add_or_update_peer(peer.clone(), false);

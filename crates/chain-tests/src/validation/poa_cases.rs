@@ -1,8 +1,8 @@
 use crate::utils::IrysNodeTest;
 use irys_actors::block_validation::poa_is_valid;
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_packing::{capacity_single::compute_entropy_chunk, xor_vec_u8_arrays_in_place};
 use irys_testing_utils::initialize_tracing;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     Base64, DataLedger, DataTransaction, DataTransactionLedger, LedgerChunkOffset, NodeConfig,
     PoaData, TxChunkOffset,

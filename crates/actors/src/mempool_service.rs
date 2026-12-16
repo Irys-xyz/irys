@@ -14,11 +14,10 @@ use crate::pledge_provider::MempoolPledgeProvider;
 use crate::services::ServiceSenders;
 use crate::shadow_tx_generator::PublishLedgerWithTxs;
 use crate::{MempoolReadGuard, TxMetadata};
-use irys_database::DatabaseProvider;
 use irys_database::db::IrysDatabaseExt as _;
+use irys_database::{DatabaseProvider, RecoveredMempoolState};
 use irys_domain::{BlockTreeReadGuard, CommitmentSnapshotStatus, get_atomic_file};
 use irys_reth_node_bridge::IrysRethNodeAdapter;
-use irys_storage::RecoveredMempoolState;
 use irys_types::CommitmentTypeV2;
 use irys_types::{
     BoundedFee, Config, H256, IrysTransactionCommon, IrysTransactionId, NodeConfig, SealedBlock,
@@ -237,6 +236,12 @@ impl MempoolServiceMessage {
     }
 }
 
+fn reply<T: std::fmt::Debug>(tx: oneshot::Sender<T>, value: T) {
+    if let Err(e) = tx.send(value) {
+        tracing::error!("response.send() error: {:?}", e);
+    }
+}
+
 impl Inner {
     #[tracing::instrument(level = "trace", skip_all, err)]
     /// handle inbound MempoolServiceMessage and send oneshot responses where required to do so
@@ -255,102 +260,90 @@ impl Inner {
                 }
             }
             MempoolServiceMessage::IngestCommitmentTxFromApi(commitment_tx, response) => {
-                let response_message = self
+                let res = self
                     .handle_ingress_commitment_tx_message_api(commitment_tx)
                     .instrument(tracing::info_span!(
                         "mempool.ingest_commitment_tx",
                         source = "api"
                     ))
                     .await;
-                if let Err(e) = response.send(response_message) {
-                    tracing::error!("response.send() error: {:?}", e);
-                };
+                reply(response, res);
             }
             MempoolServiceMessage::IngestCommitmentTxFromGossip(commitment_tx, response) => {
-                let response_message = self
+                let res = self
                     .handle_ingress_commitment_tx_message_gossip(commitment_tx)
                     .instrument(tracing::info_span!(
                         "mempool.ingest_commitment_tx",
                         source = "gossip"
                     ))
                     .await;
-                if let Err(e) = response.send(response_message) {
-                    tracing::error!("response.send() error: {:?}", e);
-                };
+                reply(response, res);
             }
             MempoolServiceMessage::DataTxExists(txid, response) => {
-                let response_value = self.handle_data_tx_exists_message(txid).await;
-                if let Err(e) = response.send(response_value) {
-                    tracing::error!("response.send() error: {:?}", e);
-                };
+                reply(response, self.handle_data_tx_exists_message(txid).await);
             }
             MempoolServiceMessage::CommitmentTxExists(txid, response) => {
-                let response_value = self.handle_commitment_tx_exists_message(txid).await;
-                if let Err(e) = response.send(response_value) {
-                    tracing::error!("response.send() error: {:?}", e);
-                };
+                reply(
+                    response,
+                    self.handle_commitment_tx_exists_message(txid).await,
+                );
             }
             MempoolServiceMessage::IngestDataTxFromApi(tx, response) => {
-                let response_value = self
+                let res = self
                     .handle_data_tx_ingress_message_api(tx)
                     .instrument(tracing::info_span!(
                         "mempool.ingest_data_tx",
                         source = "api"
                     ))
                     .await;
-                if let Err(e) = response.send(response_value) {
-                    tracing::error!("response.send() error: {:?}", e);
-                };
+                reply(response, res);
             }
             MempoolServiceMessage::IngestDataTxFromGossip(tx, response) => {
-                let response_value = self
+                let res = self
                     .handle_data_tx_ingress_message_gossip(tx)
                     .instrument(tracing::info_span!(
                         "mempool.ingest_data_tx",
                         source = "gossip"
                     ))
                     .await;
-                if let Err(e) = response.send(response_value) {
-                    tracing::error!("response.send() error: {:?}", e);
-                };
+                reply(response, res);
             }
-
             MempoolServiceMessage::GetState(response) => {
-                if let Err(e) = response.send(self.mempool_state.clone()) {
-                    tracing::error!("response.send() error: {:?}", e);
-                }
+                reply(response, self.mempool_state.clone());
             }
             MempoolServiceMessage::RemoveFromBlacklist(tx_ids, response) => {
-                let response_value = self.remove_from_blacklists(tx_ids).await;
-                if let Err(e) = response.send(response_value) {
-                    tracing::error!("response.send() error: {:?}", e);
-                };
+                self.mempool_state
+                    .write_or_skip("remove_blacklisted_txids", |state| {
+                        for tx_id in &tx_ids {
+                            state.recent_invalid_tx.pop(tx_id);
+                        }
+                    })
+                    .await;
+                reply(response, ());
             }
             MempoolServiceMessage::UpdateStakeAndPledgeWhitelist(new_entries, response) => {
-                self.extend_stake_and_pledge_whitelist(new_entries).await;
-                if let Err(e) = response.send(()) {
-                    tracing::error!("response.send() error: {:?}", e);
-                };
+                self.mempool_state
+                    .write_or_skip("extend_stake_and_pledge_whitelist", |g| {
+                        g.stake_and_pledge_whitelist.extend(new_entries);
+                    })
+                    .await;
+                reply(response, ());
             }
             MempoolServiceMessage::CloneStakeAndPledgeWhitelist(tx) => {
-                let whitelist = self.get_stake_and_pledge_whitelist_cloned().await;
-                if let Err(e) = tx.send(whitelist) {
-                    tracing::error!("response.send() error: {:?}", e);
-                };
+                reply(
+                    tx,
+                    self.mempool_state
+                        .read_or("get_stake_and_pledge_whitelist_cloned", HashSet::new, |g| {
+                            g.stake_and_pledge_whitelist.clone()
+                        })
+                        .await,
+                );
             }
             MempoolServiceMessage::GetReadGuard(tx) => {
-                let guard = MempoolReadGuard::new(self.mempool_state.clone());
-                if let Err(e) = tx.send(guard) {
-                    tracing::error!("response.send() error: {:?}", e);
-                };
+                reply(tx, MempoolReadGuard::new(self.mempool_state.clone()));
             }
         }
         Ok(())
-    }
-
-    #[tracing::instrument(level = "trace", skip_all, fields(tx.count = tx_ids.len()))]
-    async fn remove_from_blacklists(&self, tx_ids: Vec<H256>) {
-        self.mempool_state.remove_blacklisted_txids(&tx_ids).await;
     }
 
     // Helper to validate anchor
@@ -416,49 +409,43 @@ impl Inner {
 
     #[tracing::instrument(level = "trace", skip_all)]
     pub async fn persist_mempool_to_disk(&self) -> eyre::Result<()> {
+        fn write_txs_to_dir<'a, T: serde::Serialize + 'a>(
+            dir: &std::path::Path,
+            txs: impl IntoIterator<Item = (H256, &'a T)>,
+        ) -> eyre::Result<()> {
+            fs::create_dir_all(dir)?;
+            for (id, tx) in txs {
+                let tx_path = dir.join(format!("{id}.json"));
+                if tx_path.exists() {
+                    continue;
+                }
+                let json = serde_json::to_string(tx)?;
+                let mut file = get_atomic_file(tx_path)?;
+                file.write_all(json.as_bytes())?;
+                file.commit()?;
+            }
+            Ok(())
+        }
+
         let base_path = self.config.node_config.mempool_dir();
+        let commitment_hash_map = self
+            .mempool_state
+            .read_or("get_all_commitment_tx", HashMap::new, |g| {
+                g.all_commitment_txs()
+                    .map(|(id, tx)| (id, tx.clone()))
+                    .collect()
+            })
+            .await;
+        write_txs_to_dir(
+            &base_path.join("commitment_tx"),
+            commitment_hash_map.values().map(|tx| (tx.id(), tx)),
+        )?;
 
-        let commitment_tx_path = base_path.join("commitment_tx");
-        fs::create_dir_all(commitment_tx_path.clone())?;
-        let commitment_hash_map = self.mempool_state.get_all_commitment_tx().await;
-        for tx in commitment_hash_map.values() {
-            // Create a filepath for this transaction
-            let tx_path = commitment_tx_path.join(format!("{}.json", tx.id()));
-
-            // Check to see if the file exists
-            if tx_path.exists() {
-                continue;
-            }
-
-            // If not, write it to  {mempool_dir}/commitment_tx/{txid}.json
-            let json = serde_json::to_string(tx)?;
-            debug!("{}", json);
-            debug!("{}", tx_path.display());
-
-            let mut file = get_atomic_file(tx_path)?;
-            file.write_all(json.as_bytes())?;
-            file.commit()?;
-        }
-
-        let storage_tx_path = base_path.join("storage_tx");
-        fs::create_dir_all(storage_tx_path.clone())?;
-        let storage_hash_map = self.get_all_storage_tx().await;
-        for tx in storage_hash_map.values() {
-            // Create a filepath for this transaction
-            let tx_path = storage_tx_path.join(format!("{}.json", tx.id));
-
-            // Check to see if the file exists
-            if tx_path.exists() {
-                continue;
-            }
-
-            // If not, write it to  {mempool_dir}/storage_tx/{txid}.json
-            let json = serde_json::to_string(tx)?;
-
-            let mut file = get_atomic_file(tx_path)?;
-            file.write_all(json.as_bytes())?;
-            file.commit()?;
-        }
+        let storage_hash_map = self.mempool_state.all_valid_submit_ledgers_cloned().await;
+        write_txs_to_dir(
+            &base_path.join("storage_tx"),
+            storage_hash_map.values().map(|tx| (tx.id, tx)),
+        )?;
 
         Ok(())
     }
@@ -499,7 +486,13 @@ impl Inner {
             }
         }
 
-        self.mempool_state.wipe_blacklists().await;
+        // Wipe blacklists after disk restore so stale anchor errors don't affect block validation.
+        self.mempool_state
+            .write_or_skip("wipe_blacklists", |g| {
+                g.recent_invalid_tx.clear();
+                g.recent_invalid_payload_fingerprints.clear();
+            })
+            .await;
     }
 
     /// After restoring the mempool from disk, reconstruct metadata fields
@@ -547,18 +540,6 @@ impl Inner {
                 "Reconstructed metadata (included_height, promoted_height) from DB for mempool txs"
             );
         }
-    }
-
-    async fn extend_stake_and_pledge_whitelist(&self, new_entries: HashSet<IrysAddress>) {
-        self.mempool_state
-            .extend_stake_and_pledge_whitelist(new_entries)
-            .await;
-    }
-
-    async fn get_stake_and_pledge_whitelist_cloned(&self) -> HashSet<IrysAddress> {
-        self.mempool_state
-            .get_stake_and_pledge_whitelist_cloned()
-            .await
     }
 }
 
@@ -655,31 +636,54 @@ impl AtomicMempoolState {
         }
     }
 
-    pub async fn remove_blacklisted_txids(&self, tx_ids: &[H256]) {
-        let mut state = match self.write().await {
-            Ok(g) => g,
+    pub(crate) async fn read_or<T>(
+        &self,
+        op: &str,
+        default: impl FnOnce() -> T,
+        f: impl FnOnce(&MempoolState) -> T,
+    ) -> T {
+        match self.read().await {
+            Ok(g) => f(&g),
             Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool write lock contention; skipping remove_blacklisted_txids"
-                );
-                return;
+                warn!(?e, op, "Mempool read lock contention; returning fallback");
+                default()
             }
-        };
-        for tx_id in tx_ids {
-            state.recent_invalid_tx.pop(tx_id);
         }
+    }
+
+    pub(crate) async fn write_or<T>(
+        &self,
+        op: &str,
+        default: impl FnOnce() -> T,
+        f: impl FnOnce(&mut MempoolState) -> T,
+    ) -> T {
+        match self.write().await {
+            Ok(mut g) => f(&mut g),
+            Err(e) => {
+                warn!(?e, op, "Mempool write lock contention; skipping operation");
+                default()
+            }
+        }
+    }
+
+    pub(crate) async fn write_or_skip(&self, op: &str, f: impl FnOnce(&mut MempoolState)) {
+        self.write_or(op, || (), f).await;
+    }
+
+    pub(crate) async fn try_write<T>(
+        &self,
+        f: impl FnOnce(&mut MempoolState) -> T,
+    ) -> Result<T, MempoolError> {
+        let mut g = self.write().await?;
+        Ok(f(&mut g))
     }
 
     /// Marks a given tx as invalid, adding it's ID to `recent_invalid_tx` and removing it from `recent_valid_tx`
     pub async fn mark_tx_as_invalid(&self, tx_id: IrysTransactionId, err_reason: impl ToString) {
-        match self.write().await {
-            Ok(mut g) => g.mark_tx_as_invalid(tx_id, err_reason),
-            Err(e) => warn!(
-                ?e,
-                "Mempool write lock contention; skipping mark_tx_as_invalid"
-            ),
-        }
+        self.write_or_skip("mark_tx_as_invalid", |g| {
+            g.mark_tx_as_invalid(tx_id, err_reason)
+        })
+        .await;
     }
 
     /// Batch-removes expired data txs under a single write lock.
@@ -696,8 +700,7 @@ impl AtomicMempoolState {
         if expired.is_empty() {
             return Ok(());
         }
-        let mut g = self.write().await?;
-        g.batch_prune_data_txs(expired);
+        self.write().await?.batch_prune_data_txs(expired);
         Ok(())
     }
 
@@ -718,8 +721,7 @@ impl AtomicMempoolState {
         if expired.is_empty() {
             return Ok(());
         }
-        let mut g = self.write().await?;
-        g.batch_prune_commitment_txs(expired);
+        self.write().await?.batch_prune_commitment_txs(expired);
         Ok(())
     }
 
@@ -734,22 +736,13 @@ impl AtomicMempoolState {
     /// safe outside the shutdown window; if ever called from a steady-state
     /// path, switch to a `Result`-returning variant.
     pub async fn sorted_commitments(&self) -> Vec<CommitmentTransaction> {
-        let mempool_state_guard = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; sorted_commitments returning empty (signal_fatal_shutdown already triggered)"
-                );
-                return Vec::new();
-            }
-        };
-
-        mempool_state_guard
-            .valid_commitment_tx
-            .values()
-            .flat_map(|txs| txs.iter().cloned())
-            .collect::<Vec<_>>()
+        self.read_or("sorted_commitments", Vec::new, |g| {
+            g.valid_commitment_tx
+                .values()
+                .flat_map(|txs| txs.iter().cloned())
+                .collect()
+        })
+        .await
     }
 
     /// Get specific commitment transactions by their IDs from the mempool
@@ -780,19 +773,8 @@ impl AtomicMempoolState {
             mempool_state_guard.valid_commitment_tx.len()
                 + mempool_state_guard.pending_pledges.len() * PRESUMED_PLEDGES_PER_ACCOUNT,
         );
-
-        // Collect from valid_commitment_tx
-        for txs in mempool_state_guard.valid_commitment_tx.values() {
-            for tx in txs {
-                all_txs.insert(tx.id(), tx);
-            }
-        }
-
-        // Collect from pending_pledges
-        for (_, inner_cache) in mempool_state_guard.pending_pledges.iter() {
-            for (id, tx) in inner_cache.iter() {
-                all_txs.insert(*id, tx);
-            }
+        for (id, tx) in mempool_state_guard.all_commitment_txs() {
+            all_txs.insert(id, tx);
         }
 
         // Lookup requested transactions - O(n)
@@ -817,30 +799,15 @@ impl AtomicMempoolState {
         data_tx_ids: &[IrysTransactionId],
     ) -> Result<HashMap<IrysTransactionId, DataTransactionHeader>, MempoolError> {
         let mempool_state_guard = self.read().await?;
-        let mut results = HashMap::with_capacity(data_tx_ids.len());
-        for tx_id in data_tx_ids {
-            if let Some(tx) = mempool_state_guard.valid_submit_ledger_tx.get(tx_id) {
-                results.insert(*tx_id, tx.clone());
-            }
-        }
-        Ok(results)
-    }
-
-    // wipes all the "blacklists", primarily used after trying to restore the mempool from disk so that validation errors then (i.e if we have a saved tx that uses an anchor from some blocks that we forgot we when restarted) don't affect block validation
-    // right now this only wipes `recent_invalid_tx`
-    pub async fn wipe_blacklists(&self) {
-        let mut write = match self.write().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool write lock contention; skipping wipe_blacklists"
-                );
-                return;
-            }
-        };
-        write.recent_invalid_tx.clear();
-        write.recent_invalid_payload_fingerprints.clear();
+        Ok(data_tx_ids
+            .iter()
+            .filter_map(|tx_id| {
+                mempool_state_guard
+                    .valid_submit_ledger_tx
+                    .get(tx_id)
+                    .map(|tx| (*tx_id, tx.clone()))
+            })
+            .collect())
     }
 
     pub async fn get_status(
@@ -850,89 +817,79 @@ impl AtomicMempoolState {
     ) -> MempoolStatus {
         // Read chunk ingress count first to avoid holding the mempool lock across the await.
         let pending_chunks_count = chunk_ingress.pending_chunks_count().await;
+        let mempool_config = config.consensus_config().mempool;
 
-        let state = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; get_status returning best-effort empty status"
-                );
-                let mempool_config = config.consensus_config().mempool;
-                return MempoolStatus {
-                    data_tx_count: 0,
-                    commitment_tx_count: 0,
-                    pending_chunks_count,
-                    pending_pledges_count: 0,
-                    recent_valid_tx_count: 0,
-                    recent_invalid_tx_count: 0,
-                    data_tx_total_size: 0,
-                    config: mempool_config,
-                    data_tx_capacity_pct: 0.0,
-                    commitment_address_capacity_pct: 0.0,
+        self.read_or(
+            "get_status",
+            || MempoolStatus {
+                data_tx_count: 0,
+                commitment_tx_count: 0,
+                pending_chunks_count,
+                pending_pledges_count: 0,
+                recent_valid_tx_count: 0,
+                recent_invalid_tx_count: 0,
+                data_tx_total_size: 0,
+                config: config.consensus_config().mempool,
+                data_tx_capacity_pct: 0.0,
+                commitment_address_capacity_pct: 0.0,
+            },
+            |state| {
+                let data_tx_total_size: u64 = state
+                    .valid_submit_ledger_tx
+                    .values()
+                    .map(|tx| tx.data_size)
+                    .sum();
+                let pct = |count: usize, max: usize| {
+                    if max > 0 {
+                        (count as f64 / max as f64) * 100.0
+                    } else {
+                        0.0
+                    }
                 };
-            }
-        };
+                let data_tx_capacity_pct =
+                    pct(state.valid_submit_ledger_tx.len(), state.max_submit_txs);
+                let commitment_address_capacity_pct = pct(
+                    state.valid_commitment_tx.len(),
+                    state.max_commitment_addresses,
+                );
 
-        // Calculate total data size
-        let data_tx_total_size: u64 = state
-            .valid_submit_ledger_tx
-            .values()
-            .map(|tx| tx.data_size)
-            .sum();
+                if data_tx_capacity_pct > 90.0 {
+                    warn!(
+                        mempool.data_tx_capacity = data_tx_capacity_pct,
+                        mempool.data_tx_count = state.valid_submit_ledger_tx.len(),
+                        mempool.data_tx_max = state.max_submit_txs,
+                        "Data tx mempool approaching capacity"
+                    );
+                }
+                if commitment_address_capacity_pct > 90.0 {
+                    warn!(
+                        mempool.commitment_address_capacity = commitment_address_capacity_pct,
+                        mempool.commitment_address_count = state.valid_commitment_tx.len(),
+                        mempool.commitment_address_max = state.max_commitment_addresses,
+                        "Commitment address mempool approaching capacity"
+                    );
+                }
+                debug!(
+                    mempool.data_tx_capacity = data_tx_capacity_pct,
+                    mempool.commitment_address_capacity = commitment_address_capacity_pct,
+                    "Mempool capacity utilization"
+                );
 
-        let mempool_config = &config.consensus_config().mempool;
-
-        // Calculate capacity utilization
-        let data_tx_capacity_pct = if state.max_submit_txs > 0 {
-            (state.valid_submit_ledger_tx.len() as f64 / state.max_submit_txs as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        let commitment_address_capacity_pct = if state.max_commitment_addresses > 0 {
-            (state.valid_commitment_tx.len() as f64 / state.max_commitment_addresses as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        // Log capacity warnings
-        if data_tx_capacity_pct > 90.0 {
-            warn!(
-                mempool.data_tx_capacity = data_tx_capacity_pct,
-                mempool.data_tx_count = state.valid_submit_ledger_tx.len(),
-                mempool.data_tx_max = state.max_submit_txs,
-                "Data tx mempool approaching capacity"
-            );
-        }
-
-        if commitment_address_capacity_pct > 90.0 {
-            warn!(
-                mempool.commitment_address_capacity = commitment_address_capacity_pct,
-                mempool.commitment_address_count = state.valid_commitment_tx.len(),
-                mempool.commitment_address_max = state.max_commitment_addresses,
-                "Commitment address mempool approaching capacity"
-            );
-        }
-
-        debug!(
-            mempool.data_tx_capacity = data_tx_capacity_pct,
-            mempool.commitment_address_capacity = commitment_address_capacity_pct,
-            "Mempool capacity utilization"
-        );
-
-        MempoolStatus {
-            data_tx_count: state.valid_submit_ledger_tx.len(),
-            commitment_tx_count: state.valid_commitment_tx.values().map(Vec::len).sum(),
-            pending_chunks_count,
-            pending_pledges_count: state.pending_pledges.len(),
-            recent_valid_tx_count: state.recent_valid_tx.len(),
-            recent_invalid_tx_count: state.recent_invalid_tx.len(),
-            data_tx_total_size,
-            config: mempool_config.clone(),
-            data_tx_capacity_pct,
-            commitment_address_capacity_pct,
-        }
+                MempoolStatus {
+                    data_tx_count: state.valid_submit_ledger_tx.len(),
+                    commitment_tx_count: state.valid_commitment_tx.values().map(Vec::len).sum(),
+                    pending_chunks_count,
+                    pending_pledges_count: state.pending_pledges.len(),
+                    recent_valid_tx_count: state.recent_valid_tx.len(),
+                    recent_invalid_tx_count: state.recent_invalid_tx.len(),
+                    data_tx_total_size,
+                    config: mempool_config,
+                    data_tx_capacity_pct,
+                    commitment_address_capacity_pct,
+                }
+            },
+        )
+        .await
     }
 
     /// Unconfirmed pending txs for `GET /v1/mempool/txs`.
@@ -970,130 +927,74 @@ impl AtomicMempoolState {
         let pending_chunks_count = chunk_ingress.pending_chunks_count().await;
         let chunk_size = chunk_size.max(1);
 
-        let state = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; get_pending_txs returning empty"
-                );
-                return MempoolPendingTxs::empty(pending_chunks_count);
-            }
-        };
+        self.read_or(
+            "get_pending_txs",
+            || MempoolPendingTxs::empty(pending_chunks_count),
+            |state| {
+                // Confirmed txs stay in mempool for reorgs — exclude them here.
+                let data_txs: Vec<MempoolPendingDataTx> = state
+                    .valid_submit_ledger_tx
+                    .values()
+                    .filter(|tx| {
+                        tx.metadata().included_height.is_none() && tx.promoted_height().is_none()
+                    })
+                    .map(|tx| MempoolPendingDataTx {
+                        id: tx.id,
+                        byte_size: tx.data_size,
+                        chunks: tx.data_size.div_ceil(chunk_size),
+                        data_root: tx.data_root.0,
+                        ledger_id: tx.ledger_id,
+                    })
+                    .collect();
 
-        // Confirmed txs stay in mempool for reorgs — exclude them here.
-        let data_txs: Vec<MempoolPendingDataTx> = state
-            .valid_submit_ledger_tx
-            .values()
-            .filter(|tx| tx.metadata().included_height.is_none() && tx.promoted_height().is_none())
-            .map(|tx| {
-                let byte_size = tx.data_size;
-                MempoolPendingDataTx {
-                    id: tx.id,
-                    byte_size,
-                    chunks: byte_size.div_ceil(chunk_size),
-                    data_root: tx.data_root.0,
-                    ledger_id: tx.ledger_id,
+                // Include `pending_pledges` (out-of-order, still unconfirmed).
+                let commitment_txs: Vec<MempoolPendingCommitmentTx> = state
+                    .all_commitment_txs()
+                    .filter(|(_, tx)| tx.metadata().included_height.is_none())
+                    .map(|(_, tx)| MempoolPendingCommitmentTx {
+                        id: tx.id(),
+                        address: tx.signer(),
+                    })
+                    .collect();
+
+                let (data_txs, total_data_tx_count, data_more) =
+                    paginate_by_id(data_txs, |t| t.id, cursor.after_data_id, limit);
+                let (commitment_txs, total_commitment_tx_count, commitment_more) =
+                    paginate_by_id(commitment_txs, |t| t.id, cursor.after_commitment_id, limit);
+                let truncated = data_more || commitment_more;
+                let next_cursor =
+                    truncated.then(|| cursor.advance(&data_txs, &commitment_txs).encode());
+
+                MempoolPendingTxs {
+                    data_tx_count: data_txs.len(),
+                    commitment_tx_count: commitment_txs.len(),
+                    data_txs,
+                    commitment_txs,
+                    pending_chunks_count,
+                    truncated,
+                    next_cursor,
+                    total_data_tx_count: truncated.then_some(total_data_tx_count),
+                    total_commitment_tx_count: truncated.then_some(total_commitment_tx_count),
                 }
-            })
-            .collect();
-
-        // Include `pending_pledges` (out-of-order, still unconfirmed).
-        let commitment_txs: Vec<MempoolPendingCommitmentTx> = state
-            .valid_commitment_tx
-            .values()
-            .flatten()
-            .chain(
-                state
-                    .pending_pledges
-                    .iter()
-                    .flat_map(|(_, inner)| inner.iter().map(|(_, tx)| tx)),
-            )
-            .filter(|tx| tx.metadata().included_height.is_none())
-            .map(|tx| MempoolPendingCommitmentTx {
-                id: tx.id(),
-                address: tx.signer(),
-            })
-            .collect();
-
-        let (data_txs, total_data_tx_count, data_more) =
-            paginate_by_id(data_txs, |t| t.id, cursor.after_data_id, limit);
-        let (commitment_txs, total_commitment_tx_count, commitment_more) =
-            paginate_by_id(commitment_txs, |t| t.id, cursor.after_commitment_id, limit);
-        let truncated = data_more || commitment_more;
-        let next_cursor = truncated.then(|| cursor.advance(&data_txs, &commitment_txs).encode());
-
-        MempoolPendingTxs {
-            data_tx_count: data_txs.len(),
-            commitment_tx_count: commitment_txs.len(),
-            data_txs,
-            commitment_txs,
-            pending_chunks_count,
-            truncated,
-            next_cursor,
-            total_data_tx_count: truncated.then_some(total_data_tx_count),
-            total_commitment_tx_count: truncated.then_some(total_commitment_tx_count),
-        }
+            },
+        )
+        .await
     }
 
     pub async fn mark_fingerprint_as_invalid(&self, fingerprint: H256) {
-        match self.write().await {
-            Ok(mut g) => {
-                g.recent_invalid_payload_fingerprints.put(fingerprint, ());
-            }
-            Err(e) => warn!(
-                ?e,
-                "Mempool write lock contention; skipping mark_fingerprint_as_invalid"
-            ),
-        }
+        self.write_or_skip("mark_fingerprint_as_invalid", |g| {
+            g.recent_invalid_payload_fingerprints.put(fingerprint, ());
+        })
+        .await;
     }
 
     pub async fn is_a_recent_invalid_fingerprint(&self, fingerprint: &H256) -> bool {
-        match self.read().await {
-            Ok(g) => g.recent_invalid_payload_fingerprints.contains(fingerprint),
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; is_a_recent_invalid_fingerprint returning false"
-                );
-                false
-            }
-        }
-    }
-
-    pub async fn extend_stake_and_pledge_whitelist(&self, new_entries: HashSet<IrysAddress>) {
-        match self.write().await {
-            Ok(mut g) => g.stake_and_pledge_whitelist.extend(new_entries),
-            Err(e) => warn!(
-                ?e,
-                "Mempool write lock contention; skipping extend_stake_and_pledge_whitelist"
-            ),
-        }
-    }
-
-    pub async fn get_stake_and_pledge_whitelist_cloned(&self) -> HashSet<IrysAddress> {
-        match self.read().await {
-            Ok(g) => g.stake_and_pledge_whitelist.clone(),
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; whitelist returning empty"
-                );
-                HashSet::new()
-            }
-        }
-    }
-
-    pub async fn valid_submit_ledger_tx_cloned(
-        &self,
-        tx_id: &H256,
-    ) -> Option<DataTransactionHeader> {
-        self.state
-            .read()
-            .await
-            .valid_submit_ledger_tx
-            .get(tx_id)
-            .cloned()
+        self.read_or(
+            "is_a_recent_invalid_fingerprint",
+            || false,
+            |g| g.recent_invalid_payload_fingerprints.contains(fingerprint),
+        )
+        .await
     }
 
     /// Snapshot of all valid Submit-ledger txs.
@@ -1103,67 +1004,26 @@ impl AtomicMempoolState {
     /// causes `tx_selector` to produce an under-filled block, but the
     /// lifecycle is already winding down via `signal_fatal_shutdown`.
     pub async fn all_valid_submit_ledgers_cloned(&self) -> HashMap<H256, DataTransactionHeader> {
-        match self.read().await {
-            Ok(g) => g.valid_submit_ledger_tx.clone(),
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; all_valid_submit_ledgers_cloned returning empty (signal_fatal_shutdown already triggered)"
-                );
-                HashMap::new()
-            }
-        }
+        self.read_or("all_valid_submit_ledgers_cloned", HashMap::new, |g| {
+            g.valid_submit_ledger_tx.clone()
+        })
+        .await
     }
 
     /// For confirmed blocks, we log warnings but don't fail if mempool is full
     pub async fn bounded_insert_data_tx(&self, header: DataTransactionHeader) {
-        let mut mempool_guard = match self.write().await {
-            Ok(g) => g,
-            Err(e) => {
+        self.write_or_skip("bounded_insert_data_tx", |g| {
+            let tx_id = header.id;
+            if let Err(e) = g.bounded_insert_data_tx(header) {
                 warn!(
-                    ?e,
-                    "Mempool write lock contention; skipping bounded_insert_data_tx"
+                    tx.id = ?tx_id,
+                    error = ?e,
+                    "Failed to insert confirmed promoted tx into mempool (likely at capacity)"
                 );
-                return;
             }
-        };
-        if let Err(e) = mempool_guard.bounded_insert_data_tx(header.clone()) {
-            warn!(
-                tx.id = ?header.id,
-                error = ?e,
-                "Failed to insert confirmed promoted tx into mempool (likely at capacity)"
-            );
-        }
-        mempool_guard.recent_valid_tx.put(header.id, ());
-    }
-
-    pub async fn count_mempool_commitments(
-        &self,
-        user_address: &IrysAddress,
-        commitment_type_filter: impl Fn(CommitmentTypeV2) -> bool,
-        seen_ids: &mut HashSet<H256>,
-    ) -> u64 {
-        let mempool = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; count_mempool_commitments returning 0"
-                );
-                return 0;
-            }
-        };
-
-        mempool
-            .valid_commitment_tx
-            .get(user_address)
-            .map(|txs| {
-                txs.iter()
-                    .filter(|tx| commitment_type_filter(tx.commitment_type()))
-                    .filter(|tx| seen_ids.insert(tx.id()))
-                    .count() as u64
-            })
-            .unwrap_or(0)
+            g.recent_valid_tx.put(tx_id, ());
+        })
+        .await;
     }
 
     /// Inserts tx into the mempool and marks it as recently valid.
@@ -1189,72 +1049,6 @@ impl AtomicMempoolState {
             .insert_tx_and_mark_valid_with_funding(tx, funding_verified)
     }
 
-    pub async fn all_valid_commitment_txs_cloned(
-        &self,
-    ) -> HashMap<IrysAddress, Vec<CommitmentTransaction>> {
-        match self.read().await {
-            Ok(g) => g.valid_commitment_tx.clone(),
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; all_valid_commitment_txs_cloned returning empty"
-                );
-                HashMap::new()
-            }
-        }
-    }
-
-    pub async fn all_valid_submit_ledger_ids(&self) -> Vec<H256> {
-        match self.read().await {
-            Ok(g) => g.valid_submit_ledger_tx.keys().copied().collect::<Vec<_>>(),
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; all_valid_submit_ledger_ids returning empty"
-                );
-                Vec::new()
-            }
-        }
-    }
-
-    pub async fn all_valid_commitment_ledger_addresses(&self) -> Vec<IrysAddress> {
-        match self.read().await {
-            Ok(g) => g.valid_commitment_tx.keys().copied().collect::<Vec<_>>(),
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; all_valid_commitment_ledger_addresses returning empty"
-                );
-                Vec::new()
-            }
-        }
-    }
-
-    pub async fn valid_commitment_txs_cloned(
-        &self,
-        address: &IrysAddress,
-    ) -> Option<Vec<CommitmentTransaction>> {
-        self.state
-            .read()
-            .await
-            .valid_commitment_tx
-            .get(address)
-            .cloned()
-    }
-
-    pub async fn remove_valid_submit_ledger_tx(&self, tx_id: &H256) {
-        match self.write().await {
-            Ok(mut g) => {
-                g.valid_submit_ledger_tx.remove(tx_id);
-                g.unfunded_submit_txs.remove(tx_id);
-            }
-            Err(e) => warn!(
-                ?e,
-                "Mempool write lock contention; skipping remove_valid_submit_ledger_tx"
-            ),
-        }
-    }
-
     /// Drops unconfirmed data transactions that failed canonical funding checks during
     /// block selection, freeing their mempool slots while keeping `recent_valid_tx` intact
     /// so identical unfunded gossip payloads are not immediately re-admitted.
@@ -1262,180 +1056,27 @@ impl AtomicMempoolState {
         if tx_ids.is_empty() {
             return;
         }
-        match self.write().await {
-            Ok(mut g) => {
-                for tx_id in tx_ids {
-                    let is_unconfirmed = g
-                        .valid_submit_ledger_tx
-                        .get(tx_id)
-                        .is_some_and(|tx| tx.metadata().included_height.is_none());
-                    if is_unconfirmed {
-                        g.valid_submit_ledger_tx.remove(tx_id);
-                        g.unfunded_submit_txs.remove(tx_id);
-                    }
+        self.write_or_skip("remove_unfunded_submit_txs", |g| {
+            for tx_id in tx_ids {
+                if g.valid_submit_ledger_tx
+                    .get(tx_id)
+                    .is_some_and(|tx| tx.metadata().included_height.is_none())
+                {
+                    g.remove_submit_tx(tx_id);
                 }
             }
-            Err(e) => warn!(
-                ?e,
-                "Mempool write lock contention; skipping remove_unfunded_submit_txs"
-            ),
-        }
-    }
-
-    /// Clear included_height for a data transaction (re-org handling).
-    ///
-    /// Returns:
-    /// - `Ok(true)` — tx found and height cleared
-    /// - `Ok(false)` — tx not present in mempool (benign no-op)
-    /// - `Err(LockContention)` — write lock contended; `signal_fatal_shutdown`
-    ///   was already triggered. Distinguishing this from `Ok(false)` matters
-    ///   for reorg cleanup: pre-fix, contention silently looked like
-    ///   "tx absent", and stale `included_height` survived the reorg with the
-    ///   mempool state disagreeing with the canonical chain.
-    async fn clear_data_tx_included_height_inner(&self, tx_id: H256) -> Result<bool, MempoolError> {
-        let mut state = self.write().await?;
-        Ok(
-            if let Some(wrapped_tx) = state.valid_submit_ledger_tx.get_mut(&tx_id) {
-                wrapped_tx.metadata_mut().included_height = None;
-                true
-            } else {
-                false
-            },
-        )
-    }
-
-    /// Set included_height for a commitment transaction
-    /// Returns true if the transaction was found and updated
-    pub async fn set_commitment_tx_included_height(&self, tx_id: H256, height: u64) -> bool {
-        let mut state = match self.write().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool write lock contention; set_commitment_tx_included_height returning false"
-                );
-                return false;
-            }
-        };
-
-        // Check valid commitment transactions
-        for txs in state.valid_commitment_tx.values_mut() {
-            if let Some(tx) = txs.iter_mut().find(|t| t.id() == tx_id) {
-                tx.metadata_mut().included_height = Some(height);
-                return true;
-            }
-        }
-
-        // Check pending pledges
-        for (_, pledges_cache) in state.pending_pledges.iter_mut() {
-            if let Some(tx) = pledges_cache.get_mut(&tx_id) {
-                tx.metadata_mut().included_height = Some(height);
-                return true;
-            }
-        }
-
-        false
-    }
-
-    /// Clears the included_height for a commitment transaction.
-    ///
-    /// Returns:
-    /// - `Ok(true)` — tx found and height cleared
-    /// - `Ok(false)` — tx not present in mempool (benign no-op)
-    /// - `Err(LockContention)` — write lock contended; reorg cleanup must
-    ///   distinguish this from `Ok(false)` to avoid leaving stale
-    ///   `included_height` after the canonical chain has diverged.
-    pub async fn clear_commitment_tx_included_height(
-        &self,
-        tx_id: H256,
-    ) -> Result<bool, MempoolError> {
-        let mut state = self.write().await?;
-
-        // Check valid commitment transactions
-        for txs in state.valid_commitment_tx.values_mut() {
-            if let Some(tx) = txs.iter_mut().find(|t| t.id() == tx_id) {
-                tx.metadata_mut().included_height = None;
-                return Ok(true);
-            }
-        }
-
-        // Check pending pledges
-        for (_, pledges_cache) in state.pending_pledges.iter_mut() {
-            if let Some(tx) = pledges_cache.get_mut(&tx_id) {
-                tx.metadata_mut().included_height = None;
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
-    }
-
-    /// Removes a commitment transaction with the specified transaction ID from the valid_commitment_tx map
-    /// Returns true if the transaction was found and removed, false otherwise
-    pub async fn remove_commitment_tx(&self, txid: &H256) -> bool {
-        self.remove_commitment_txs([*txid]).await
-    }
-
-    /// Removes commitment transactions with the specified transaction IDs from the valid_commitment_tx map
-    /// Returns true if any transactions were found and removed, false otherwise
-    pub async fn remove_commitment_txs(&self, txids: impl IntoIterator<Item = H256>) -> bool {
-        let mut found = false;
-        let txids_set: HashSet<H256> = txids.into_iter().collect();
-        let mut mempool_state_guard = match self.write().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool write lock contention; remove_commitment_txs returning false"
-                );
-                return false;
-            }
-        };
-
-        // Remove all txids from recent_valid_tx cache
-        for txid in &txids_set {
-            mempool_state_guard.recent_valid_tx.pop(txid);
-        }
-
-        // Create a vector of addresses to update to avoid borrowing issues
-        let addresses_to_check: Vec<IrysAddress> = mempool_state_guard
-            .valid_commitment_tx
-            .keys()
-            .copied()
-            .collect();
-
-        for address in addresses_to_check {
-            if let Some(transactions) = mempool_state_guard.valid_commitment_tx.get_mut(&address) {
-                // Remove all transactions that match any of the txids
-                let original_len = transactions.len();
-                transactions.retain(|tx| !txids_set.contains(&tx.id()));
-
-                if transactions.len() < original_len {
-                    found = true;
-                }
-
-                // If the vector is now empty, remove the entry
-                if transactions.is_empty() {
-                    mempool_state_guard.valid_commitment_tx.remove(&address);
-                }
-            }
-        }
-
-        found
+        })
+        .await;
     }
 
     /// Check if a transaction ID is in the recent valid transactions cache
     pub async fn is_recent_valid_tx(&self, tx_id: &H256) -> bool {
-        match self.read().await {
-            Ok(g) => g.recent_valid_tx.contains(tx_id),
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; is_recent_valid_tx returning false"
-                );
-                false
-            }
-        }
+        self.read_or(
+            "is_recent_valid_tx",
+            || false,
+            |g| g.recent_valid_tx.contains(tx_id),
+        )
+        .await
     }
 
     /// Get transaction metadata from the mempool.
@@ -1443,106 +1084,28 @@ impl AtomicMempoolState {
     /// Returns `Some(TxMetadata)` when a transaction with metadata is found in
     /// [`valid_submit_ledger_tx`], [`valid_commitment_tx`], or [`pending_pledges`].
     /// Returns `None` only when the transaction ID is not present in the mempool.
-    ///
-    /// [`get_tx_metadata`]: Self::get_tx_metadata
-    /// [`TxMetadata`]: TxMetadata
-    /// [`valid_submit_ledger_tx`]: MempoolState::valid_submit_ledger_tx
-    /// [`valid_commitment_tx`]: MempoolState::valid_commitment_tx
-    /// [`pending_pledges`]: MempoolState::pending_pledges
     pub async fn get_tx_metadata(&self, tx_id: &H256) -> Option<TxMetadata> {
-        let state = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; get_tx_metadata returning None"
-                );
-                return None;
-            }
-        };
-
-        // Check data transactions - metadata is embedded
-        if let Some(wrapped_tx) = state.valid_submit_ledger_tx.get(tx_id) {
-            return Some(TxMetadata::Data(*wrapped_tx.metadata()));
-        }
-
-        // Check commitment transactions - metadata is embedded
-        for txs in state.valid_commitment_tx.values() {
-            if let Some(tx) = txs.iter().find(|t| t.id() == *tx_id) {
-                return Some(TxMetadata::Commitment(*tx.metadata()));
-            }
-        }
-
-        // Check pending pledges - they also have metadata
-        for (_, pledges_cache) in state.pending_pledges.iter() {
-            if let Some(tx) = pledges_cache.peek(tx_id) {
-                return Some(TxMetadata::Commitment(*tx.metadata()));
-            }
-        }
-
-        None
-    }
-
-    pub async fn remove_transactions_from_pending_valid_pool(&self, submit_tx_ids: &[H256]) {
-        let mut guard = match self.write().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool write lock contention; skipping remove_transactions_from_pending_valid_pool"
-                );
-                return;
-            }
-        };
-        for txid in submit_tx_ids {
-            guard.valid_submit_ledger_tx.remove(txid);
-            guard.unfunded_submit_txs.remove(txid);
-            guard.recent_valid_tx.pop(txid);
-        }
-    }
-
-    /// Merge incoming metadata into the existing submit-ledger entry under the
-    /// timeout-bounded write wrapper. Lock contention beyond `LOCK_TIMEOUT`
-    /// returns `Err(LockContention)` and triggers `signal_fatal_shutdown`;
-    /// callers in the reorg dual-publish path must propagate so the lifecycle
-    /// runs the controlled-shutdown sequence rather than wedging the
-    /// dispatcher on the inner `RwLock`.
-    pub async fn update_submit_transaction(
-        &self,
-        tx: DataTransactionHeader,
-    ) -> Result<(), MempoolError> {
-        let mut guard = self.write().await?;
-        guard
-            .valid_submit_ledger_tx
-            .entry(tx.id)
-            .and_modify(|existing| {
-                let merged_metadata = existing.metadata().merge(tx.metadata());
-                *existing = tx;
-                existing.set_metadata(merged_metadata);
-            });
-        Ok(())
-    }
-
-    /// Clears `promoted_height` for a tx during reorg unpromotion.
-    ///
-    /// Returns:
-    /// - `Ok(true)` — tx found and `promoted_height` cleared
-    /// - `Ok(false)` — tx not present in mempool (benign no-op)
-    /// - `Err(LockContention)` — write lock contended; reorg cleanup must
-    ///   surface this distinctly so a stale `promoted_height` doesn't survive
-    ///   the reorg and cause `tx_selector::retain_unconfirmed_submit_candidates`
-    ///   to drop a now-orphaned tx from block production candidates.
-    pub async fn clear_promoted_height(&self, txid: H256) -> Result<bool, MempoolError> {
-        let mut cleared = false;
-        let mut state = self.write().await?;
-        if let Some(wrapped_header) = state.valid_submit_ledger_tx.get_mut(&txid) {
-            // Clear promoted_height in metadata
-            wrapped_header.metadata_mut().promoted_height = None;
-            state.recent_valid_tx.put(txid, ());
-            tracing::debug!(tx.id = %txid, "Cleared promoted_height in mempool");
-            cleared = true;
-        }
-        Ok(cleared)
+        self.read_or(
+            "get_tx_metadata",
+            || None,
+            |state| {
+                if let Some(wrapped_tx) = state.valid_submit_ledger_tx.get(tx_id) {
+                    return Some(TxMetadata::Data(*wrapped_tx.metadata()));
+                }
+                for txs in state.valid_commitment_tx.values() {
+                    if let Some(tx) = txs.iter().find(|t| t.id() == *tx_id) {
+                        return Some(TxMetadata::Commitment(*tx.metadata()));
+                    }
+                }
+                for (_, pledges_cache) in state.pending_pledges.iter() {
+                    if let Some(tx) = pledges_cache.peek(tx_id) {
+                        return Some(TxMetadata::Commitment(*tx.metadata()));
+                    }
+                }
+                None
+            },
+        )
+        .await
     }
 
     /// Atomically sets the promoted_height on a transaction in the mempool.
@@ -1553,25 +1116,21 @@ impl AtomicMempoolState {
         txid: H256,
         height: u64,
     ) -> Option<DataTransactionHeader> {
-        let mut state = match self.write().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool write lock contention; set_promoted_height returning None"
-                );
-                return None;
-            }
-        };
-        let wrapped_header = state.valid_submit_ledger_tx.get_mut(&txid)?;
-        if wrapped_header.promoted_height().is_none() {
-            // Set promoted_height in metadata
-            wrapped_header.metadata_mut().promoted_height = Some(height);
-        }
-        let result = wrapped_header.clone();
-        tracing::debug!(tx.id = %txid, promoted_height = height, "Set promoted_height in mempool");
-        state.recent_valid_tx.put(txid, ());
-        Some(result)
+        self.write_or(
+            "set_promoted_height",
+            || None,
+            |state| {
+                let wrapped_header = state.valid_submit_ledger_tx.get_mut(&txid)?;
+                if wrapped_header.promoted_height().is_none() {
+                    wrapped_header.metadata_mut().promoted_height = Some(height);
+                }
+                let result = wrapped_header.clone();
+                tracing::debug!(tx.id = %txid, promoted_height = height, "Set promoted_height in mempool");
+                state.recent_valid_tx.put(txid, ());
+                Some(result)
+            },
+        )
+        .await
     }
 
     /// Applies all metadata updates for a confirmed block under a single write lock.
@@ -1613,7 +1172,6 @@ impl AtomicMempoolState {
                 wrapped_tx.metadata_mut().included_height = Some(height);
                 // `overwrite` flags the intentional-clobber case (reorg replay
                 // re-confirming a tx that already carried an included_height).
-                // Useful when diffing logs across replays.
                 tracing::debug!(
                     tx.id = %txid,
                     included_height = height,
@@ -1625,23 +1183,10 @@ impl AtomicMempoolState {
         }
 
         // 2. Set included_height for commitment txs
-        'next_commitment: for tx_id in commitment_txids {
-            // Check valid commitment transactions
-            for txs in state.valid_commitment_tx.values_mut() {
-                if let Some(tx) = txs.iter_mut().find(|t| t.id() == *tx_id) {
-                    tx.metadata_mut().included_height = Some(height);
-                    state.recent_valid_tx.put(*tx_id, ());
-                    continue 'next_commitment;
-                }
-            }
-
-            // Check pending pledges
-            for (_, pledges_cache) in state.pending_pledges.iter_mut() {
-                if let Some(tx) = pledges_cache.get_mut(tx_id) {
-                    tx.metadata_mut().included_height = Some(height);
-                    state.recent_valid_tx.put(*tx_id, ());
-                    continue 'next_commitment;
-                }
+        for tx_id in commitment_txids {
+            if let Some(tx) = state.find_commitment_mut(tx_id) {
+                tx.metadata_mut().included_height = Some(height);
+                state.recent_valid_tx.put(*tx_id, ());
             }
         }
 
@@ -1659,188 +1204,46 @@ impl AtomicMempoolState {
         Ok(())
     }
 
-    /// Atomically clears the included_height on a data transaction in the mempool.
-    /// See `clear_data_tx_included_height_inner` for the contention semantics.
-    pub async fn clear_data_tx_included_height(&self, txid: H256) -> Result<bool, MempoolError> {
-        self.clear_data_tx_included_height_inner(txid).await
-    }
-
     pub async fn put_recent_invalid(&self, tx_id: H256) {
-        match self.write().await {
-            Ok(mut g) => g.put_recent_invalid(tx_id),
-            Err(e) => warn!(
-                ?e,
-                "Mempool write lock contention; skipping put_recent_invalid"
-            ),
-        }
+        self.write_or_skip("put_recent_invalid", |g| g.put_recent_invalid(tx_id))
+            .await;
     }
 
     pub async fn mempool_data_tx_status(&self, txid: &H256) -> Option<TxKnownStatus> {
-        let mempool_state_guard = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; mempool_data_tx_status returning None"
-                );
-                return None;
-            }
-        };
-
-        // #[expect(clippy::if_same_then_else, reason = "readability")]
-        if mempool_state_guard
-            .valid_submit_ledger_tx
-            .contains_key(txid)
-        {
-            Some(TxKnownStatus::Valid)
-        } else if mempool_state_guard.recent_valid_tx.contains(txid) {
-            Some(TxKnownStatus::ValidSeen)
-        } else if mempool_state_guard.recent_invalid_tx.contains(txid) {
-            // Still has it, just invalid
-            Some(TxKnownStatus::InvalidSeen)
-        } else {
-            None
-        }
+        self.read_or(
+            "mempool_data_tx_status",
+            || None,
+            |g| {
+                if g.valid_submit_ledger_tx.contains_key(txid) {
+                    Some(TxKnownStatus::Valid)
+                } else {
+                    g.recent_tx_status(txid)
+                }
+            },
+        )
+        .await
     }
 
     pub async fn mempool_commitment_tx_status(
         &self,
         commitment_tx_id: &H256,
     ) -> Option<TxKnownStatus> {
-        let mempool_state_guard = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; mempool_commitment_tx_status returning None"
-                );
-                return None;
-            }
-        };
-
-        // Check live mempool storage (`Valid`) before the bounded `recent_*` LRUs
-        // (`ValidSeen` / `InvalidSeen`), matching `mempool_data_tx_status`.
-        if mempool_state_guard
-            .valid_commitment_tx
-            .values()
-            .flat_map(|txs| txs.iter())
-            .any(|tx| &tx.id() == commitment_tx_id)
-            || mempool_state_guard
-                .pending_pledges
-                .iter()
-                .flat_map(|(_, inner)| inner.iter())
-                .any(|(id, _tx)| id == commitment_tx_id)
-        {
-            Some(TxKnownStatus::Valid)
-        } else if mempool_state_guard
-            .recent_valid_tx
-            .contains(commitment_tx_id)
-        {
-            Some(TxKnownStatus::ValidSeen)
-        } else if mempool_state_guard
-            .recent_invalid_tx
-            .contains(commitment_tx_id)
-        {
-            // Still has it, just invalid
-            Some(TxKnownStatus::InvalidSeen)
-        } else {
-            None
-        }
-    }
-
-    pub async fn is_address_in_a_whitelist(&self, address: &IrysAddress) -> bool {
-        let read_guard = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; is_address_in_a_whitelist returning false"
-                );
-                return false;
-            }
-        };
-        let whitelist = &read_guard.stake_and_pledge_whitelist;
-        whitelist.is_empty() || whitelist.contains(address)
-    }
-
-    /// Returns true if the commitment tx is already known in the mempool caches/maps.
-    pub async fn is_known_commitment_in_mempool(&self, tx_id: &H256, signer: IrysAddress) -> bool {
-        let guard = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; is_known_commitment_in_mempool returning false"
-                );
-                return false;
-            }
-        };
-        // Only treat recent valid entries as known. Invalid must not block legitimate re-ingress.
-        if guard.recent_valid_tx.contains(tx_id) {
-            return true;
-        }
-        if guard
-            .valid_commitment_tx
-            .get(&signer)
-            .is_some_and(|txs| txs.iter().any(|c| c.id() == *tx_id))
-        {
-            return true;
-        }
-        false
-    }
-
-    /// should really only be called by persist_mempool_to_disk, all other scenarios need a more
-    /// subtle filtering of commitment state, recently confirmed? pending? valid? etc.
-    pub async fn get_all_commitment_tx(&self) -> HashMap<IrysTransactionId, CommitmentTransaction> {
-        let mut hash_map = HashMap::new();
-
-        // first flat_map all the commitment transactions
-        let mempool_state_guard = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; get_all_commitment_tx returning empty"
-                );
-                return hash_map;
-            }
-        };
-
-        // Get any CommitmentTransactions from the valid commitments
-        mempool_state_guard
-            .valid_commitment_tx
-            .values()
-            .flat_map(|txs| txs.iter())
-            .for_each(|tx| {
-                hash_map.insert(tx.id(), tx.clone());
-            });
-
-        // Get any CommitmentTransactions from the pending commitments
-        mempool_state_guard
-            .pending_pledges
-            .iter()
-            .flat_map(|(_, inner)| inner.iter())
-            .for_each(|(tx_id, tx)| {
-                hash_map.insert(*tx_id, tx.clone());
-            });
-
-        hash_map
-    }
-
-    pub async fn pop_pending_pledges_for_signer(
-        &self,
-        signer: &IrysAddress,
-    ) -> Option<LruCache<IrysTransactionId, CommitmentTransaction>> {
-        match self.write().await {
-            Ok(mut g) => g.pending_pledges.pop(signer),
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool write lock contention; pop_pending_pledges_for_signer returning None"
-                );
-                None
-            }
-        }
+        self.read_or(
+            "mempool_commitment_tx_status",
+            || None,
+            |g| {
+                // Check live mempool storage (`Valid`) before the bounded `recent_*` LRUs
+                // (`ValidSeen` / `InvalidSeen`), matching `mempool_data_tx_status`.
+                if g.all_commitment_txs()
+                    .any(|(id, _)| id == *commitment_tx_id)
+                {
+                    Some(TxKnownStatus::Valid)
+                } else {
+                    g.recent_tx_status(commitment_tx_id)
+                }
+            },
+        )
+        .await
     }
 
     /// Caches an unstaked pledge in the two-level LRU structure.
@@ -1849,13 +1252,10 @@ impl AtomicMempoolState {
         tx: &CommitmentTransaction,
         max_pending_pledge_items: usize,
     ) {
-        match self.write().await {
-            Ok(mut g) => g.cache_unstaked_pledge(tx, max_pending_pledge_items),
-            Err(e) => warn!(
-                ?e,
-                "Mempool write lock contention; skipping cache_unstaked_pledge"
-            ),
-        }
+        self.write_or_skip("cache_unstaked_pledge", |g| {
+            g.cache_unstaked_pledge(tx, max_pending_pledge_items)
+        })
+        .await;
     }
 
     /// Inserts a commitment into the mempool valid map and marks it as recently valid.
@@ -1867,32 +1267,6 @@ impl AtomicMempoolState {
         self.write().await?.insert_commitment_and_mark_valid(tx)
     }
 
-    async fn is_there_a_pledge_for_unstaked_address(&self, signer: &IrysAddress) -> bool {
-        // For unstaked addresses, check for pending stake transactions
-        let mempool_state_guard = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; is_there_a_pledge_for_unstaked_address returning false"
-                );
-                return false;
-            }
-        };
-        // Get pending transactions for this address
-        if let Some(pending) = mempool_state_guard.valid_commitment_tx.get(signer) {
-            // Check if there's at least one pending stake transaction
-            if pending
-                .iter()
-                .any(|c| c.commitment_type() == CommitmentTypeV2::Stake)
-            {
-                return true;
-            }
-        }
-
-        false
-    }
-
     // --- Batch methods for reduced lock contention ---
 
     /// Batch lookup data transactions from mempool in a single READ lock.
@@ -1900,20 +1274,17 @@ impl AtomicMempoolState {
         &self,
         tx_ids: &[H256],
     ) -> Vec<Option<DataTransactionHeader>> {
-        let state = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; batch_valid_submit_ledger_tx_cloned returning all-None"
-                );
-                return vec![None; tx_ids.len()];
-            }
-        };
-        tx_ids
-            .iter()
-            .map(|tx_id| state.valid_submit_ledger_tx.get(tx_id).cloned())
-            .collect()
+        self.read_or(
+            "batch_valid_submit_ledger_tx_cloned",
+            || vec![None; tx_ids.len()],
+            |state| {
+                tx_ids
+                    .iter()
+                    .map(|tx_id| state.valid_submit_ledger_tx.get(tx_id).cloned())
+                    .collect()
+            },
+        )
+        .await
     }
 
     /// Returns a write guard for callers that need to hold the lock across
@@ -2008,6 +1379,59 @@ pub fn create_state(
 }
 
 impl MempoolState {
+    fn all_commitment_txs(&self) -> impl Iterator<Item = (H256, &CommitmentTransaction)> {
+        self.valid_commitment_tx
+            .values()
+            .flat_map(|txs| txs.iter().map(|tx| (tx.id(), tx)))
+            .chain(
+                self.pending_pledges
+                    .iter()
+                    .flat_map(|(_, inner)| inner.iter().map(|(id, tx)| (*id, tx))),
+            )
+    }
+
+    fn find_commitment_mut(&mut self, tx_id: &H256) -> Option<&mut CommitmentTransaction> {
+        for txs in self.valid_commitment_tx.values_mut() {
+            if let Some(tx) = txs.iter_mut().find(|t| t.id() == *tx_id) {
+                return Some(tx);
+            }
+        }
+        for (_, pledges_cache) in self.pending_pledges.iter_mut() {
+            if let Some(tx) = pledges_cache.get_mut(tx_id) {
+                return Some(tx);
+            }
+        }
+        None
+    }
+
+    fn recent_tx_status(&self, tx_id: &H256) -> Option<TxKnownStatus> {
+        if self.recent_valid_tx.contains(tx_id) {
+            Some(TxKnownStatus::ValidSeen)
+        } else if self.recent_invalid_tx.contains(tx_id) {
+            Some(TxKnownStatus::InvalidSeen)
+        } else {
+            None
+        }
+    }
+
+    fn remove_submit_tx(&mut self, tx_id: &H256) {
+        self.valid_submit_ledger_tx.remove(tx_id);
+        self.unfunded_submit_txs.remove(tx_id);
+    }
+
+    fn remove_commitments_by_ids(&mut self, txids_set: &HashSet<H256>) -> bool {
+        let mut found = false;
+        self.valid_commitment_tx.retain(|_, transactions| {
+            let before = transactions.len();
+            transactions.retain(|tx| !txids_set.contains(&tx.id()));
+            if transactions.len() < before {
+                found = true;
+            }
+            !transactions.is_empty()
+        });
+        found
+    }
+
     /// Insert a funding-verified data tx with bounds enforcement.
     /// Evicts lowest fee tx if at capacity (preferring unfunded txs first).
     /// Returns error only if capacity is exceeded and no transaction can be evicted.
@@ -2112,27 +1536,27 @@ impl MempoolState {
         Ok(())
     }
 
-    /// Find lowest fee unfunded data transaction for eviction.
-    /// Returns (tx_id, fee) tuple. Ties are broken by tx id for determinism.
-    fn find_lowest_fee_unfunded_data_tx(&self) -> Option<(H256, BoundedFee)> {
-        self.unfunded_submit_txs
-            .iter()
-            .filter_map(|id| self.valid_submit_ledger_tx.get(id).map(|tx| (id, tx)))
-            .min_by(|(id_a, tx_a), (id_b, tx_b)| {
-                BoundedFee::cmp_fee_then_id((&tx_a.user_fee(), id_a), (&tx_b.user_fee(), id_b))
-            })
-            .map(|(id, wrapped_tx)| (*id, wrapped_tx.user_fee()))
+    /// Find lowest fee data tx among an iterator of `(tx_id, header)` pairs.
+    /// Ties are broken by tx id for determinism.
+    fn min_fee_data_tx<'a>(
+        txs: impl Iterator<Item = (&'a H256, &'a DataTransactionHeader)>,
+    ) -> Option<(H256, BoundedFee)> {
+        txs.min_by(|(id_a, tx_a), (id_b, tx_b)| {
+            BoundedFee::cmp_fee_then_id((&tx_a.user_fee(), id_a), (&tx_b.user_fee(), id_b))
+        })
+        .map(|(id, tx)| (*id, tx.user_fee()))
     }
 
-    /// Find lowest fee data transaction for eviction.
-    /// Returns (tx_id, fee) tuple. Ties are broken by tx id for determinism.
+    fn find_lowest_fee_unfunded_data_tx(&self) -> Option<(H256, BoundedFee)> {
+        Self::min_fee_data_tx(
+            self.unfunded_submit_txs
+                .iter()
+                .filter_map(|id| self.valid_submit_ledger_tx.get(id).map(|tx| (id, tx))),
+        )
+    }
+
     fn find_lowest_fee_data_tx(&self) -> Option<(H256, BoundedFee)> {
-        self.valid_submit_ledger_tx
-            .iter()
-            .min_by(|(id_a, tx_a), (id_b, tx_b)| {
-                BoundedFee::cmp_fee_then_id((&tx_a.user_fee(), id_a), (&tx_b.user_fee(), id_b))
-            })
-            .map(|(id, wrapped_tx)| (*id, wrapped_tx.user_fee()))
+        Self::min_fee_data_tx(self.valid_submit_ledger_tx.iter())
     }
 
     /// Insert commitment tx with bounds enforcement.
@@ -2245,15 +1669,8 @@ impl MempoolState {
     /// Each entry is (tx_id, anchor) — the anchor is used for the InvalidAnchor error reason.
     pub fn batch_prune_data_txs(&mut self, expired: &[(H256, H256)]) {
         for &(tx_id, anchor) in expired {
-            self.valid_submit_ledger_tx.remove(&tx_id);
-            self.unfunded_submit_txs.remove(&tx_id);
-            warn!(
-                "Tx {} is invalid: {:?}",
-                &tx_id,
-                &TxIngressError::InvalidAnchor(anchor).to_string()
-            );
-            self.recent_invalid_tx.put(tx_id, ());
-            self.recent_valid_tx.pop(&tx_id);
+            self.remove_submit_tx(&tx_id);
+            self.mark_tx_as_invalid(tx_id, TxIngressError::InvalidAnchor(anchor));
         }
     }
 
@@ -2261,29 +1678,10 @@ impl MempoolState {
     /// Each entry is (tx_id, anchor) — the anchor is used for the InvalidAnchor error reason.
     pub fn batch_prune_commitment_txs(&mut self, expired: &[(H256, H256)]) {
         let txids_set: HashSet<H256> = expired.iter().map(|&(tx_id, _)| tx_id).collect();
-
-        // Mark all as invalid and remove from recent_valid_tx
         for &(tx_id, anchor) in expired {
-            warn!(
-                "Tx {} is invalid: {:?}",
-                &tx_id,
-                &TxIngressError::InvalidAnchor(anchor).to_string()
-            );
-            self.recent_invalid_tx.put(tx_id, ());
-            self.recent_valid_tx.pop(&tx_id);
+            self.mark_tx_as_invalid(tx_id, TxIngressError::InvalidAnchor(anchor));
         }
-
-        // Remove from valid_commitment_tx map
-        let addresses_to_check: Vec<IrysAddress> =
-            self.valid_commitment_tx.keys().copied().collect();
-        for address in addresses_to_check {
-            if let Some(transactions) = self.valid_commitment_tx.get_mut(&address) {
-                transactions.retain(|tx| !txids_set.contains(&tx.id()));
-                if transactions.is_empty() {
-                    self.valid_commitment_tx.remove(&address);
-                }
-            }
-        }
+        self.remove_commitments_by_ids(&txids_set);
     }
 
     /// Inserts tx into the mempool and marks it as recently valid.
@@ -2425,10 +1823,7 @@ impl MempoolState {
         // Remove moved-to-pending txs from valid set
         let moved_set: HashSet<H256> = to_pending.iter().map(CommitmentTransaction::id).collect();
         if !moved_set.is_empty() {
-            self.valid_commitment_tx.retain(|_addr, txs| {
-                txs.retain(|tx| !moved_set.contains(&tx.id()));
-                !txs.is_empty()
-            });
+            self.remove_commitments_by_ids(&moved_set);
 
             // Clear recent_valid_tx for moved txs so re-ingress via
             // process_pending_pledges_for_new_stake is not blocked by
@@ -2611,8 +2006,6 @@ impl MempoolService {
     ) -> eyre::Result<TokioServiceHandle> {
         info!("Spawning mempool service");
 
-        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-
         let initial_stake_and_pledge_whitelist = config
             .node_config
             .initial_stake_and_pledge_whitelist
@@ -2636,8 +2029,10 @@ impl MempoolService {
         let reorg_rx = service_senders.subscribe_reorgs();
 
         let handle_for_inner = runtime_handle.clone();
-        let handle = runtime_handle.spawn(
-            async move {
+        Ok(crate::services::spawn_service_task(
+            "mempool_service",
+            &runtime_handle,
+            |shutdown| async move {
                 let mempool_state = AtomicMempoolState::new(mempool_state);
                 // Install the node-wide cancellation token so a fatal lock
                 // contention requests a graceful node shutdown instead of
@@ -2648,11 +2043,8 @@ impl MempoolService {
                     block_tree_read_guard.clone(),
                 );
 
-                let mut stake_and_pledge_whitelist = HashSet::new();
-                stake_and_pledge_whitelist.extend(initial_stake_and_pledge_whitelist);
-
                 let mempool_service = Self {
-                    shutdown: shutdown_rx,
+                    shutdown,
                     msg_rx: rx,
                     reorg_rx,
                     inner: Arc::new(Inner {
@@ -2703,15 +2095,8 @@ impl MempoolService {
                     );
                 }
                 sweep_handle.abort();
-            }
-            .instrument(tracing::Span::current()),
-        );
-
-        Ok(TokioServiceHandle {
-            name: "mempool_service".to_string(),
-            handle,
-            shutdown_signal: shutdown_tx,
-        })
+            },
+        ))
     }
 
     async fn start(mut self, runtime_handle: tokio::runtime::Handle) -> eyre::Result<()> {

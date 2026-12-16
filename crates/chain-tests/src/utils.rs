@@ -43,11 +43,11 @@ use irys_packing::capacity_single::compute_entropy_chunk;
 use irys_packing::unpack;
 
 use irys_database::DatabaseProvider;
-use irys_storage::ii;
 use irys_testing_utils::chunk_bytes_gen;
 use irys_testing_utils::utils::TempDirBuilder;
 use irys_testing_utils::utils::tempfile::TempDir;
 use irys_types::SendTraced as _;
+use irys_types::ii;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
     Base64, ChunkBytes, CommitmentTransaction, CommitmentTransactionV2, CommitmentTypeV2,
@@ -62,8 +62,7 @@ use irys_types::{
     partition::PartitionAssignment,
 };
 use irys_types::{
-    HandshakeRequest, HandshakeRequestV2, Interval, PartitionChunkOffset, ProtocolVersion,
-    partition_resize::PartitionGeometry,
+    HandshakeRequestV2, Interval, PartitionChunkOffset, partition_resize::PartitionGeometry,
 };
 use irys_vdf::compute_step_checkpoints;
 use irys_vdf::state::VdfStateReadonly;
@@ -688,7 +687,7 @@ impl IrysNodeTest<IrysNodeCtx> {
     /// The drive paths in this node's `.irys_submodules.toml`: the list
     /// startup opens drives from.
     pub fn submodule_paths(&self) -> Vec<std::path::PathBuf> {
-        use irys_config::submodules::{SUBMODULES_CONFIG_FILE_NAME, StorageSubmodulesConfig};
+        use irys_types::submodules::{SUBMODULES_CONFIG_FILE_NAME, StorageSubmodulesConfig};
         StorageSubmodulesConfig::from_toml(
             self.cfg.base_directory.join(SUBMODULES_CONFIG_FILE_NAME),
             NodeMode::Miner,
@@ -3571,22 +3570,6 @@ impl IrysNodeTest<IrysNodeCtx> {
         self.node_ctx.config.node_config.peer_address().gossip
     }
 
-    // Build a signed HandshakeRequest describing this node (V1 version for compatibility)
-    pub fn build_handshake_request(&self) -> HandshakeRequest {
-        let mut handshake = HandshakeRequest {
-            chain_id: self.node_ctx.config.consensus.chain_id,
-            address: self.node_ctx.config.node_config.peer_address(),
-            mining_address: self.node_ctx.config.node_config.reward_address,
-            ..HandshakeRequest::default()
-        };
-        self.node_ctx
-            .config
-            .irys_signer()
-            .sign_p2p_handshake_v1(&mut handshake)
-            .expect("sign p2p handshake");
-        handshake
-    }
-
     // Build a signed HandshakeRequestV2 describing this node
     pub fn build_handshake_request_v2(&self) -> HandshakeRequestV2 {
         let mut handshake = HandshakeRequestV2 {
@@ -3605,23 +3588,12 @@ impl IrysNodeTest<IrysNodeCtx> {
         handshake
     }
 
-    // Announce this node to another node via gossip handshake
+    // Announce this node to another node via V2 gossip handshake
     pub async fn announce_to(&self, dst: &Self) -> eyre::Result<()> {
-        let protocol_version = ProtocolVersion::current();
-        match protocol_version {
-            ProtocolVersion::V1 => {
-                let vr = self.build_handshake_request();
-                self.get_gossip_client()
-                    .post_handshake_v1(dst.get_gossip_addr(), vr)
-                    .await?;
-            }
-            ProtocolVersion::V2 => {
-                let vr = self.build_handshake_request_v2();
-                self.get_gossip_client()
-                    .post_handshake_v2(dst.get_gossip_addr(), vr)
-                    .await?;
-            }
-        }
+        let vr = self.build_handshake_request_v2();
+        self.get_gossip_client()
+            .post_handshake_v2(dst.get_gossip_addr(), vr)
+            .await?;
         Ok(())
     }
 

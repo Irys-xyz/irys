@@ -31,6 +31,7 @@ impl CommitmentTransactionMetadata {
         }
     }
 
+    #[cfg(test)]
     pub fn with_included_height(height: u64) -> Self {
         Self {
             included_height: Some(height),
@@ -83,6 +84,7 @@ impl DataTransactionMetadata {
         }
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn with_included_height(height: u64) -> Self {
         Self {
             included_height: Some(height),
@@ -92,6 +94,7 @@ impl DataTransactionMetadata {
 
     /// Creates metadata with only a promoted height.
     /// This is used for testing or when you need to track promotion independently from inclusion.
+    #[cfg(test)]
     pub fn with_promoted_height(height: u64) -> Self {
         Self {
             included_height: None,
@@ -103,6 +106,7 @@ impl DataTransactionMetadata {
         self.included_height.is_some()
     }
 
+    #[cfg(test)]
     pub fn is_promoted(&self) -> bool {
         self.promoted_height.is_some()
     }

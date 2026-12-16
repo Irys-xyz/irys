@@ -53,6 +53,17 @@ impl ChunkDataWriter {
         buffer_size: usize,
         runtime_handle: &tokio::runtime::Handle,
     ) -> Self {
+        Self::spawn_inner(db, address, geometry, buffer_size, runtime_handle, None)
+    }
+
+    fn spawn_inner(
+        db: DatabaseProvider,
+        address: IrysAddress,
+        geometry: Geometry,
+        buffer_size: usize,
+        runtime_handle: &tokio::runtime::Handle,
+        before_write: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(buffer_size.max(1));
         let pending_chunk_keys = Arc::new(DashSet::new());
 
@@ -62,7 +73,7 @@ impl ChunkDataWriter {
             address,
             geometry,
             pending_chunk_keys: Arc::clone(&pending_chunk_keys),
-            before_write: None,
+            before_write,
         };
         runtime_handle.spawn(writer.run());
 
@@ -84,22 +95,14 @@ impl ChunkDataWriter {
         runtime_handle: &tokio::runtime::Handle,
         before_write: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let (tx, rx) = mpsc::channel(buffer_size.max(1));
-        let pending_chunk_keys = Arc::new(DashSet::new());
-        let writer = BackgroundWriter {
-            rx,
+        Self::spawn_inner(
             db,
             address,
             geometry,
-            pending_chunk_keys: Arc::clone(&pending_chunk_keys),
-            before_write: Some(before_write),
-        };
-        runtime_handle.spawn(writer.run());
-        Self {
-            tx,
-            pending_chunk_keys,
-            geometry,
-        }
+            buffer_size,
+            runtime_handle,
+            Some(before_write),
+        )
     }
 
     /// A writer whose channel is already closed, so `queue_write` fails before
@@ -169,31 +172,17 @@ impl BackgroundWriter {
     async fn run(mut self) {
         let mut batch: Vec<PendingChunkWrite> = Vec::with_capacity(MAX_BATCH_SIZE);
 
-        loop {
-            let write = match self.rx.recv().await {
-                Some(write) => write,
-                None => {
-                    debug!("ChunkDataWriter channel closed, committing remaining writes");
-                    break;
-                }
-            };
-
+        while let Some(write) = self.rx.recv().await {
             batch.push(write);
-
             while batch.len() < MAX_BATCH_SIZE {
-                match self.rx.try_recv() {
-                    Ok(write) => batch.push(write),
-                    Err(_) => break,
-                }
+                let Ok(write) = self.rx.try_recv() else { break };
+                batch.push(write);
             }
-
-            if !batch.is_empty()
-                && let Err(e) = self.commit_batch(&mut batch)
-            {
+            if let Err(e) = self.commit_batch(&mut batch) {
                 error!("ChunkDataWriter auto-drain write failed: {:?}", e);
             }
         }
-
+        debug!("ChunkDataWriter channel closed, committing remaining writes");
         if let Err(e) = self.commit_batch(&mut batch) {
             error!("ChunkDataWriter shutdown-drain write failed: {:?}", e);
         }
@@ -226,10 +215,6 @@ impl BackgroundWriter {
         &self,
         batch: &[PendingChunkWrite],
     ) -> Result<Vec<CacheChunkOutcome>, QueueError> {
-        if batch.is_empty() {
-            return Ok(Vec::new());
-        }
-
         let chunk_key_ingress_hashes: Vec<(ChunkKey, H256)> = batch
             .iter()
             .map(|pending| -> eyre::Result<_> {
@@ -257,41 +242,36 @@ impl BackgroundWriter {
             for (pending, (chunk_key, signer_chunk_root)) in
                 batch.iter().zip(&chunk_key_ingress_hashes)
             {
-                match cache_chunk_verified(tx, &pending.chunk, &self.geometry) {
-                    Ok(CacheChunkOutcome::DataRootGone) => {
-                        warn!(
-                            "Dropping chunk {} of {} in write-behind batch: data commitment no longer cached",
-                            chunk_key, pending.chunk.data_root
-                        );
-                        outcomes.push(CacheChunkOutcome::DataRootGone);
-                    }
-                    Ok(outcome) => {
-                        if outcome == CacheChunkOutcome::Duplicate {
-                            warn!(
-                                "Duplicate chunk {} of {} in write-behind batch",
-                                chunk_key, pending.chunk.data_root
-                            );
-                        } else {
-                            written += 1;
-                        }
-                        store_signer_chunk_root(
-                            tx,
-                            pending.chunk.data_commitment(&self.geometry),
-                            self.address,
-                            pending.chunk.tx_offset,
-                            *signer_chunk_root,
-                        )
-                        .map_err(eyre::Report::from)?;
-                        outcomes.push(outcome);
-                    }
-                    Err(e) => {
+                let outcome =
+                    cache_chunk_verified(tx, &pending.chunk, &self.geometry).inspect_err(|e| {
                         error!(
                             "Failed to cache chunk {} of {}: {:?}",
                             chunk_key, pending.chunk.data_root, e
                         );
-                        return Err(e);
+                    })?;
+                if outcome == CacheChunkOutcome::DataRootGone {
+                    warn!(
+                        "Dropping chunk {} of {} in write-behind batch: data commitment no longer cached",
+                        chunk_key, pending.chunk.data_root
+                    );
+                } else {
+                    if outcome == CacheChunkOutcome::Duplicate {
+                        warn!(
+                            "Duplicate chunk {} of {} in write-behind batch",
+                            chunk_key, pending.chunk.data_root
+                        );
+                    } else {
+                        written += 1;
                     }
+                    store_signer_chunk_root(
+                        tx,
+                        pending.chunk.data_commitment(&self.geometry),
+                        self.address,
+                        pending.chunk.tx_offset,
+                        *signer_chunk_root,
+                    )?;
                 }
+                outcomes.push(outcome);
             }
             Ok((written, outcomes))
         });
@@ -300,20 +280,19 @@ impl BackgroundWriter {
             self.pending_chunk_keys.remove(chunk_key);
         }
 
-        match result {
-            Ok((written, outcomes)) => {
+        result
+            .map(|(written, outcomes)| {
                 debug!(
                     "ChunkDataWriter committed batch of {} ({} written)",
                     batch.len(),
                     written
                 );
-                Ok(outcomes)
-            }
-            Err(e) => {
+                outcomes
+            })
+            .map_err(|e| {
                 error!("ChunkDataWriter batch transaction failed: {:?}", e);
-                Err(QueueError::WriteFailed)
-            }
-        }
+                QueueError::WriteFailed
+            })
     }
 }
 

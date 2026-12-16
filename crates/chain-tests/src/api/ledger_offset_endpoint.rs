@@ -13,7 +13,7 @@ use actix_web::http::StatusCode;
 use actix_web::test::{TestRequest, call_service, read_body_json};
 use irys_api_server::routes::ledger::{LedgerOffsetTxResponse, LedgerOffsetTxsResponse};
 use irys_api_server::routes::tx::TxOffset;
-use irys_config::submodules::StorageSubmodulesConfig;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     BoundedFee, DataLedger, H256, NodeConfig, UnixTimestamp, hardfork_config::Cascade,
     irys::IrysSigner,

@@ -1,5 +1,4 @@
 use crate::block_reward::block_emission;
-use crate::chunk_migration_service::ChunkMigrationServiceMessage;
 use crate::packing_service::{PackingRequest, PackingSender};
 use eyre::{OptionExt as _, ensure};
 use irys_database::DatabaseProvider;
@@ -14,7 +13,6 @@ use irys_domain::{
     forkchoice_markers::{finalized_height, stored_finalized_height},
 };
 use irys_reward_curve::HalvingCurve;
-use irys_storage::ii;
 use irys_types::block_stream::{BlockEvent, BlockRef, StreamEvent, StreamFrame};
 use irys_types::data_tree::Geometry;
 use irys_types::{
@@ -22,6 +20,7 @@ use irys_types::{
     LedgerChunkRange, SealedBlock, SendTraced as _, SystemLedger, Traced, U256,
 };
 use lru::LruCache;
+use nodit::interval::ii;
 use std::{
     collections::HashMap,
     sync::{
@@ -104,13 +103,12 @@ pub struct BlockMigrationService {
     block_tree_depth: u64,
     block_migration_depth: u64,
     cache: Arc<RwLock<BlockTree>>,
-    chunk_migration_sender: UnboundedSender<Traced<ChunkMigrationServiceMessage>>,
     /// Used by `recover_from_network_partition` to re-request packing for
     /// offsets re-marked `Uninitialized` during a deep-reorg rollback (packing
     /// is otherwise only requested at startup / assignment transitions).
     packing_sender: PackingSender,
-    /// A span the packing channel did not accept. The storage-module tick
-    /// resends it while any offset is still `Uninitialized`.
+    /// Receives migrated blocks (index-only chunk migration) and deferred
+    /// rollback repack spans.
     storage_module_sender: UnboundedSender<Traced<crate::StorageModuleServiceMessage>>,
     storage_modules_guard: Option<StorageModulesReadGuard>,
 }
@@ -216,7 +214,6 @@ impl BlockMigrationService {
         block_tree_depth: u64,
         block_migration_depth: u64,
         cache: Arc<RwLock<BlockTree>>,
-        chunk_migration_sender: UnboundedSender<Traced<ChunkMigrationServiceMessage>>,
         packing_sender: PackingSender,
         storage_module_sender: UnboundedSender<Traced<crate::StorageModuleServiceMessage>>,
         // When false (`http.expose_internal_api` off), skip the 10k-entry log
@@ -258,7 +255,6 @@ impl BlockMigrationService {
             block_tree_depth,
             block_migration_depth,
             cache,
-            chunk_migration_sender,
             packing_sender,
             storage_module_sender,
             storage_modules_guard: None,
@@ -1253,7 +1249,7 @@ impl BlockMigrationService {
         }
     }
 
-    /// Notify ChunkMigrationService about the migrated block (fire-and-forget).
+    /// Notify StorageModuleService about the migrated block (fire-and-forget).
     fn send_chunk_migration(&self, sealed_block: &SealedBlock) -> eyre::Result<()> {
         let header = sealed_block.header();
         let transactions = sealed_block.transactions();
@@ -1265,8 +1261,8 @@ impl BlockMigrationService {
             }
         }
 
-        self.chunk_migration_sender
-            .send_traced(ChunkMigrationServiceMessage::BlockMigrated(
+        self.storage_module_sender
+            .send_traced(crate::StorageModuleServiceMessage::BlockMigrated(
                 Arc::clone(header),
                 Arc::new(all_txs_map),
             ))
@@ -1344,7 +1340,6 @@ mod tests {
         let tree = BlockTree::new(&genesis, ConsensusConfig::testing());
         let cache = Arc::new(RwLock::new(tree));
 
-        let (chunk_migration_sender, _rx) = tokio::sync::mpsc::unbounded_channel();
         // Packing sender: these tests don't assert on packing, so a buffered
         // channel whose receiver is held (not dropped) is sufficient (enqueue
         // failures are warn-and-continue).
@@ -1367,7 +1362,6 @@ mod tests {
             ConsensusConfig::testing().block_tree_depth,
             ConsensusConfig::testing().block_migration_depth as u64,
             cache,
-            chunk_migration_sender,
             packing_sender,
             storage_module_sender,
             true, // unit tests that exercise stream emission need a seeded de-dup
@@ -2789,9 +2783,9 @@ mod tests {
             index.push_item(&submit_index_item(&orphan, 8), 1)?;
         }
 
-        // Body-migration jobs: one for the orphaned tx spanning both modules
+        // Indexed placements: one for the orphaned tx spanning both modules
         // (block 1), one for a genesis-range tx that must survive (block 0).
-        let body_job_tx = |data_size: u64| {
+        let placement_tx = |data_size: u64| {
             irys_types::DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
                 tx: irys_types::DataTransactionHeaderV1 {
                     data_root: DataRoot(H256::random()),
@@ -2802,20 +2796,43 @@ mod tests {
             })
         };
         let chunk_size = config.consensus.chunk_size;
-        let orphan_tx = body_job_tx(5 * chunk_size);
+        let geometry = config.data_tree_geometry();
+        let orphan_tx = placement_tx(5 * chunk_size);
+        let orphan_commitment = orphan_tx.data_commitment(&geometry);
         let orphan_range =
             LedgerChunkRange(ii(LedgerChunkOffset::from(3), LedgerChunkOffset::from(7)));
         for module in &modules {
             module.index_transaction_data(&orphan_tx, &vec![1, 2, 3], orphan_range, 1)?;
         }
+        let genesis_tx = placement_tx(3 * chunk_size);
+        let genesis_commitment = genesis_tx.data_commitment(&geometry);
         modules[0].index_transaction_data(
-            &body_job_tx(3 * chunk_size),
+            &genesis_tx,
             &vec![4, 5, 6],
             LedgerChunkRange(ii(LedgerChunkOffset::from(0), LedgerChunkOffset::from(2))),
             0,
         )?;
-        assert_eq!(modules[0].pending_body_migrations()?.len(), 2);
-        assert_eq!(modules[1].pending_body_migrations()?.len(), 1);
+        assert_eq!(
+            modules[0]
+                .collect_data_root_infos(orphan_commitment)?
+                .0
+                .len(),
+            1
+        );
+        assert_eq!(
+            modules[0]
+                .collect_data_root_infos(genesis_commitment)?
+                .0
+                .len(),
+            1
+        );
+        assert_eq!(
+            modules[1]
+                .collect_data_root_infos(orphan_commitment)?
+                .0
+                .len(),
+            1
+        );
         svc.recover_from_network_partition(0)?;
 
         {
@@ -2823,15 +2840,27 @@ mod tests {
             assert_eq!(index.num_blocks(), 1);
             assert_eq!(index.latest_height(), 0);
         }
-        // The orphaned tx's body jobs are gone from both modules; the genesis
-        // tx's job (partition offset 0 in slot 0) survives.
-        let surviving: Vec<_> = modules[0]
-            .pending_body_migrations()?
-            .into_iter()
-            .map(|(key, job)| (key, job.block_height))
-            .collect();
-        assert_eq!(surviving, vec![(PartitionChunkOffset::from(0), 0)]);
-        assert!(modules[1].pending_body_migrations()?.is_empty());
+        // The orphaned tx's placements are gone from both modules; the genesis
+        // tx's placement (partition offsets 0..=2 in slot 0) survives.
+        assert!(
+            modules[0]
+                .collect_data_root_infos(orphan_commitment)?
+                .0
+                .is_empty()
+        );
+        assert!(
+            modules[1]
+                .collect_data_root_infos(orphan_commitment)?
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            modules[0]
+                .collect_data_root_infos(genesis_commitment)?
+                .0
+                .len(),
+            1
+        );
         // The write pause is scoped to the rollback: both modules accept data again.
         assert!(modules.iter().all(|module| !module.data_writes_paused()));
 
@@ -3043,10 +3072,7 @@ mod tests {
     /// is also placed by a still-canonical block.
     #[test]
     fn recover_from_network_partition_scopes_data_root_infos_clear() -> eyre::Result<()> {
-        use irys_database::submodule::{
-            SubmoduleStore as _,
-            tables::{DataRootInfo, TxLeafBinding},
-        };
+        use irys_database::submodule::tables::{DataRootInfo, TxLeafBinding};
         use irys_types::RelativeChunkOffset;
 
         let (db, _db_tmp) = open_db()?;
@@ -3230,7 +3256,6 @@ mod tests {
         genesis_header.test_sign();
         let tree = BlockTree::new(&genesis_header, ConsensusConfig::testing());
         let cache = Arc::new(RwLock::new(tree));
-        let (chunk_migration_sender, _chunk_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut svc = BlockMigrationService::new(
             db.clone(),
             block_index_guard,
@@ -3242,7 +3267,6 @@ mod tests {
             ConsensusConfig::testing().block_tree_depth,
             ConsensusConfig::testing().block_migration_depth as u64,
             cache,
-            chunk_migration_sender,
             packing_sender,
             storage_module_sender,
             false,

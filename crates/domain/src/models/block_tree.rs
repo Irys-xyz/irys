@@ -8,7 +8,7 @@ use irys_types::{
 use reth_db::Database as _;
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::SystemTime,
 };
@@ -121,14 +121,6 @@ pub struct BlockTree {
     // Main block storage
     pub blocks: HashMap<BlockHash, BlockMetadata>,
 
-    // Track solutions -> block hashes
-    /// Index of blocks by their solution hash. Used to detect competing blocks
-    /// with the same PoA solution (re-mining of the same VDF step, or
-    /// double-signing). Ordered containers (BTreeMap/BTreeSet) make iteration
-    /// deterministic across nodes — `get_by_solution_hash` relies on this for
-    /// stable, fork-safe selection when multiple candidates qualify.
-    solutions: BTreeMap<H256, BTreeSet<BlockHash>>,
-
     // Current tip
     pub tip: BlockHash,
 
@@ -141,9 +133,8 @@ pub struct BlockTree {
     // Height -> Hash mapping.  The inner container is intentionally
     // `HashSet`: the only reader (`get_hashes_for_height`) is API-server
     // observability and does not feed consensus.  If a consensus-path
-    // caller is ever added, switch to `BTreeSet<BlockHash>` — mirroring
-    // the `solutions` field — to keep iteration deterministic across
-    // nodes.
+    // caller is ever added, switch to `BTreeSet<BlockHash>` to keep
+    // iteration deterministic across nodes.
     height_index: BTreeMap<u64, HashSet<BlockHash>>,
 
     // Cache of longest chain: (block/tx pairs, count of non-onchain blocks)
@@ -190,17 +181,6 @@ pub enum BlockState {
     ValidBlock,
 }
 
-/// The result of marking a new tip for the canonical chain
-#[derive(Debug, Clone)]
-pub enum TipChangeResult {
-    NoChange,
-    Extension,
-    Reorg {
-        orphaned_blocks: Vec<BlockHash>,
-        fork_height: u64,
-    },
-}
-
 impl BlockTree {
     /// Create a new cache initialized with a starting block. The block is marked as
     /// on-chain and set as the tip. Only used in testing that doesn't intersect
@@ -210,12 +190,10 @@ impl BlockTree {
         use crate::dummy_epoch_snapshot;
 
         let block_hash = genesis_block_header.block_hash;
-        let solution_hash = genesis_block_header.solution_hash;
         let height = genesis_block_header.height;
         let cumulative_diff = genesis_block_header.cumulative_diff;
 
         let mut blocks = HashMap::new();
-        let mut solutions = BTreeMap::new();
         let mut height_index = BTreeMap::new();
 
         // Create a dummy commitment snapshot
@@ -254,12 +232,10 @@ impl BlockTree {
 
         // Initialize all indices
         blocks.insert(block_hash, block_entry);
-        solutions.insert(solution_hash, BTreeSet::from([block_hash]));
         height_index.insert(height, HashSet::from([block_hash]));
 
         Self {
             blocks,
-            solutions,
             tip: block_hash,
             max_cumulative_difficulty: (cumulative_diff, block_hash),
             next_insertion_sequence: 1,
@@ -371,7 +347,6 @@ impl BlockTree {
         let entry = make_block_tree_entry(Arc::clone(&sealed_start_block));
         let mut block_tree_cache = Self {
             blocks: HashMap::new(),
-            solutions: BTreeMap::new(),
             tip: start_block_hash,
             max_cumulative_difficulty: (start_block.cumulative_diff, start_block_hash),
             next_insertion_sequence: 0,
@@ -411,10 +386,6 @@ impl BlockTree {
         block_tree_cache
             .blocks
             .insert(start_block_hash, block_entry);
-        block_tree_cache.solutions.insert(
-            start_block.solution_hash,
-            BTreeSet::from([start_block_hash]),
-        );
         block_tree_cache
             .height_index
             .insert(start_block.height, HashSet::from([start_block_hash]));
@@ -550,10 +521,6 @@ impl BlockTree {
 
         // Update indices
         prev_entry.children.insert(hash);
-        self.solutions
-            .entry(block.header().solution_hash)
-            .or_default()
-            .insert(hash);
         self.height_index
             .entry(block.header().height)
             .or_default()
@@ -662,7 +629,6 @@ impl BlockTree {
             .get(block_hash)
             .ok_or_else(|| eyre::eyre!("Block not found"))?;
 
-        let solution_hash = block_entry.block.header().solution_hash;
         let height = block_entry.block.header().height;
         let prev_hash = block_entry.block.header().previous_block_hash;
         let chain_state = block_entry.chain_state;
@@ -677,14 +643,6 @@ impl BlockTree {
             height_set.remove(block_hash);
             if height_set.is_empty() {
                 self.height_index.remove(&height);
-            }
-        }
-
-        // Update solutions map
-        if let Some(solutions) = self.solutions.get_mut(&solution_hash) {
-            solutions.remove(block_hash);
-            if solutions.is_empty() {
-                self.solutions.remove(&solution_hash);
             }
         }
 
@@ -1259,47 +1217,6 @@ impl BlockTree {
             })
     }
 
-    /// Walk backwards from a block to find the validation status of the chain
-    /// Returns: (blocks_awaiting_validation, last_validated_block_hash)
-    pub fn get_validation_chain_status(
-        &self,
-        from_block_hash: &BlockHash,
-    ) -> (usize, Option<BlockHash>) {
-        let mut current_hash = *from_block_hash;
-        let mut blocks_awaiting = 0;
-        let mut last_validated = None;
-
-        while let Some(entry) = self.blocks.get(&current_hash) {
-            match entry.chain_state {
-                ChainState::Onchain | ChainState::Validated(BlockState::ValidBlock) => {
-                    // Found a validated block
-                    if last_validated.is_none() {
-                        last_validated = Some(current_hash);
-                    }
-                }
-                ChainState::NotOnchain(BlockState::ValidBlock) => {
-                    // This block passed validation but isn't on chain yet
-                    if last_validated.is_none() {
-                        blocks_awaiting += 1;
-                    }
-                }
-                ChainState::NotOnchain(BlockState::Unknown | BlockState::ValidationScheduled)
-                | ChainState::Validated(BlockState::Unknown | BlockState::ValidationScheduled) => {
-                    // This block is awaiting validation
-                    blocks_awaiting += 1;
-                }
-            }
-
-            if entry.block.header().height == 0 {
-                break; // Reached genesis
-            }
-
-            current_hash = entry.block.header().previous_block_hash;
-        }
-
-        (blocks_awaiting, last_validated)
-    }
-
     /// Collect previous blocks up to the last on-chain block
     pub fn get_fork_blocks(&self, previous_block_hash: BlockHash) -> Vec<Arc<SealedBlock>> {
         let mut prev_hash = previous_block_hash;
@@ -1425,65 +1342,6 @@ impl BlockTree {
             .unwrap_or(true)
     }
 
-    /// Gets block with matching solution hash, excluding specified block.
-    /// Returns a block meeting these requirements:
-    /// - Has matching `solution_hash`
-    /// - Is not the excluded block
-    /// - Either has same `cumulative_diff` as input or meets double-signing criteria
-    ///
-    /// **Determinism:** when multiple blocks qualify under the same arm
-    /// (exact-diff, double-signing, or fallback), this returns the block with
-    /// the **lexicographically smallest `BlockHash`**.  `BTreeSet<BlockHash>`
-    /// iterates in sorted order, so the first qualifying hash is the smallest
-    /// by construction.  The selection is identical across nodes — a
-    /// prerequisite for any consensus-path use of this function.
-    #[must_use]
-    pub fn get_by_solution_hash(
-        &self,
-        solution_hash: &H256,
-        excluding: &BlockHash,
-        cumulative_difficulty: U256,
-        previous_cumulative_difficulty: U256,
-    ) -> Option<&IrysBlockHeader> {
-        // Get set of blocks with this solution hash
-        let block_hashes = self.solutions.get(solution_hash)?;
-
-        let mut best_block = None;
-
-        // Examine each block hash (BTreeSet iterates ascending by BlockHash —
-        // see the determinism note in the doc comment above).
-        for &hash in block_hashes {
-            // Skip the excluded block
-            if hash == *excluding {
-                continue;
-            }
-
-            if let Some(entry) = self.blocks.get(&hash) {
-                let header: &IrysBlockHeader = entry.block.header();
-
-                // Case 1: Exact cumulative_diff match - return immediately
-                if header.cumulative_diff == cumulative_difficulty {
-                    return Some(header);
-                }
-
-                // Case 2: Double signing case - return immediately
-                if header.cumulative_diff > previous_cumulative_difficulty
-                    && cumulative_difficulty > header.previous_cumulative_diff
-                {
-                    return Some(header);
-                }
-
-                // Store as best block seen so far if we haven't found one yet
-                if best_block.is_none() {
-                    best_block = Some(header);
-                }
-            }
-        }
-
-        // Return best block found (if any)
-        best_block
-    }
-
     /// Prunes blocks below specified depth from tip. When pruning an on-chain block,
     /// removes all its non-on-chain children regardless of their height.
     pub fn prune(&mut self, depth: u64) {
@@ -1577,12 +1435,6 @@ impl BlockTree {
             blocks_removed = cache_size_before.saturating_sub(cache_size_after),
             "Completed block tree cache prune"
         );
-    }
-
-    /// Returns true if solution hash exists in cache
-    #[must_use]
-    pub fn is_known_solution_hash(&self, solution_hash: &H256) -> bool {
-        self.solutions.contains_key(solution_hash)
     }
 }
 
@@ -1951,28 +1803,9 @@ mod tests {
 
         // Verify cache returns `None` for unknown hashes
         assert_eq!(cache.get_block(&H256::random()), None);
-        assert_eq!(
-            cache.get_by_solution_hash(&H256::random(), &H256::random(), U256::one(), U256::one()),
-            None
-        );
 
         // Verify cache returns the expected block
         assert_eq!(cache.get_block(&b1.block_hash), Some(&b1));
-        assert_eq!(
-            cache.get_by_solution_hash(
-                &b1.solution_hash,
-                &H256::random(),
-                U256::one(),
-                U256::one()
-            ),
-            Some(&b1)
-        );
-
-        // Verify getting by `solution_hash` excludes the expected block
-        assert_matches!(
-            cache.get_by_solution_hash(&b1.solution_hash, &b1.block_hash, U256::one(), U256::one()),
-            None
-        );
 
         assert_matches!(check_longest_chain(&[&b1], 0, &cache), Ok(()));
 
@@ -1993,15 +1826,6 @@ mod tests {
         );
         assert_eq!(
             cache.get_block(&b1.block_hash).unwrap().data_ledgers[DataLedger::Submit]
-                .tx_ids
-                .len(),
-            0
-        );
-        assert_eq!(
-            cache
-                .get_by_solution_hash(&b1.solution_hash, &H256::random(), U256::one(), U256::one())
-                .unwrap()
-                .data_ledgers[DataLedger::Submit]
                 .tx_ids
                 .len(),
             0
@@ -2046,22 +1870,6 @@ mod tests {
             cache.get_block(&b2.block_hash).unwrap().data_ledgers[DataLedger::Submit].tx_ids[0],
             txid
         );
-        assert_eq!(
-            cache
-                .get_by_solution_hash(&b2.solution_hash, &H256::random(), U256::one(), U256::one())
-                .unwrap()
-                .data_ledgers[DataLedger::Submit]
-                .tx_ids[0],
-            txid
-        );
-        assert_eq!(
-            cache
-                .get_by_solution_hash(&b2.solution_hash, &b1.block_hash, U256::one(), U256::one())
-                .unwrap()
-                .data_ledgers[DataLedger::Submit]
-                .tx_ids[0],
-            txid
-        );
 
         // Remove b2_1
         assert_matches!(
@@ -2101,62 +1909,6 @@ mod tests {
             Ok(())
         );
 
-        println!(
-            "b1:   {} cdiff: {} solution_hash: {}",
-            b1.block_hash, b1.cumulative_diff, b1.solution_hash
-        );
-        println!(
-            "b2:   {} cdiff: {} solution_hash: {}",
-            b2.block_hash, b2.cumulative_diff, b2.solution_hash
-        );
-        println!(
-            "b1_2: {} cdiff: {} solution_hash: {}",
-            b1_2.block_hash, b1_2.cumulative_diff, b1_2.solution_hash
-        );
-
-        // Verify if we exclude b1_2 we wont get it back
-        assert_eq!(
-            cache
-                .get_by_solution_hash(
-                    &b1.solution_hash,
-                    &b1_2.block_hash,
-                    U256::one(),
-                    U256::one()
-                )
-                .unwrap()
-                .block_hash,
-            b1.block_hash
-        );
-
-        // Verify that we do get b1_2 back when not excluding it
-        assert_eq!(
-            cache
-                .get_by_solution_hash(
-                    &b1.solution_hash,
-                    &BlockHash::random(),
-                    b1_2.cumulative_diff,
-                    U256::one()
-                )
-                .unwrap()
-                .block_hash,
-            b1_2.block_hash
-        );
-
-        // Get result with empty excluded hash
-        let result = cache
-            .get_by_solution_hash(
-                &b1.solution_hash,
-                &BlockHash::default(), // Empty/zeroed hash
-                U256::one(),
-                U256::one(),
-            )
-            .unwrap();
-
-        // Assert result is either b1 or b1_2
-        assert!(
-            result.block_hash == b1.block_hash || result.block_hash == b1_2.block_hash,
-            "Expected either b1 or b1_2 to be returned"
-        );
         assert_matches!(check_longest_chain(&[&b1], 0, &cache), Ok(()));
 
         // b2 is marked as the tip, so the canonical chain follows it although b1_2 has
@@ -2171,63 +1923,22 @@ mod tests {
             Ok(())
         );
         assert_eq!(cache.get_block(&b1_2.block_hash), None);
-        assert_eq!(
-            cache
-                .get_by_solution_hash(
-                    &b1.solution_hash,
-                    &BlockHash::random(),
-                    U256::zero(),
-                    U256::zero()
-                )
-                .unwrap()
-                .block_hash,
-            b1.block_hash
-        );
+        assert_eq!(cache.get_block(&b1.block_hash), Some(&b1));
         assert_matches!(check_longest_chain(&[&b1, &b2], 0, &cache), Ok(()));
 
         // Prune to a depth of 1 behind the tip
         cache.prune(1);
         assert_eq!(Some(&b1), cache.get_block(&b1.block_hash));
-        assert_eq!(
-            cache
-                .get_by_solution_hash(
-                    &b1.solution_hash,
-                    &BlockHash::random(),
-                    U256::zero(),
-                    U256::zero()
-                )
-                .unwrap()
-                .block_hash,
-            b1.block_hash
-        );
         assert_matches!(check_longest_chain(&[&b1, &b2], 0, &cache), Ok(()));
 
         // Prune at the tip, removing all ancestors (verify b1 is pruned)
         cache.prune(0);
         assert_eq!(None, cache.get_block(&b1.block_hash));
-        assert_eq!(
-            None,
-            cache.get_by_solution_hash(
-                &b1.solution_hash,
-                &BlockHash::random(),
-                U256::zero(),
-                U256::zero()
-            )
-        );
         assert_matches!(check_longest_chain(&[&b2], 0, &cache), Ok(()));
 
         // Again, this time to make sure b1_2 is really gone
         cache.prune(0);
         assert_eq!(None, cache.get_block(&b1_2.block_hash));
-        assert_eq!(
-            None,
-            cache.get_by_solution_hash(
-                &b1_2.solution_hash,
-                &BlockHash::random(),
-                U256::zero(),
-                U256::zero()
-            )
-        );
         assert_matches!(check_longest_chain(&[&b2], 0, &cache), Ok(()));
 
         // <Reset the cache>
@@ -2410,91 +2121,31 @@ mod tests {
         // Prune to a depth of 1 past the tip and verify b1 and the b1_2 branch are pruned
         cache.prune(1);
         assert_eq!(None, cache.get_block(&b1.block_hash));
-        assert_eq!(
-            None,
-            cache.get_by_solution_hash(
-                &b1.solution_hash,
-                &BlockHash::random(),
-                U256::zero(),
-                U256::zero()
-            )
-        );
         assert_matches!(check_longest_chain(&[&b2, &b2_2], 0, &cache), Ok(()));
 
         // Mark a new tip for the longest chain, validating b2_3, and pruning again
         assert_matches!(cache.mark_tip(&b2_3.block_hash), Ok(_));
         cache.prune(1);
         assert_eq!(None, cache.get_block(&b2.block_hash));
-        assert_eq!(
-            None,
-            cache.get_by_solution_hash(
-                &b2.solution_hash,
-                &BlockHash::random(),
-                U256::zero(),
-                U256::zero()
-            )
-        );
         assert_matches!(check_longest_chain(&[&b2_2, &b2_3], 0, &cache), Ok(()));
 
         // Also make sure b3 (the old tip) got pruned
         cache.prune(1);
         assert_eq!(None, cache.get_block(&b3.block_hash));
-        assert_eq!(
-            None,
-            cache.get_by_solution_hash(
-                &b3.solution_hash,
-                &BlockHash::random(),
-                U256::zero(),
-                U256::zero()
-            )
-        );
         assert_matches!(check_longest_chain(&[&b2_2, &b2_3], 0, &cache), Ok(()));
 
         // and that the not yet validated b4 was also pruned
         cache.prune(1);
         assert_eq!(None, cache.get_block(&b4.block_hash));
-        assert_eq!(
-            None,
-            cache.get_by_solution_hash(
-                &b4.solution_hash,
-                &BlockHash::random(),
-                U256::zero(),
-                U256::zero()
-            )
-        );
         assert_matches!(check_longest_chain(&[&b2_2, &b2_3], 0, &cache), Ok(()));
 
         // Now make sure b2_2 and b2_3 are still in the cache/state
         cache.prune(1);
         assert_eq!(Some(&b2_2), cache.get_block(&b2_2.block_hash));
-        assert_eq!(
-            cache
-                .get_by_solution_hash(
-                    &b2_2.solution_hash,
-                    &BlockHash::random(),
-                    U256::zero(),
-                    U256::zero()
-                )
-                .unwrap()
-                .block_hash,
-            b2_2.block_hash
-        );
         assert_matches!(check_longest_chain(&[&b2_2, &b2_3], 0, &cache), Ok(()));
 
         cache.prune(1);
         assert_eq!(Some(&b2_3), cache.get_block(&b2_3.block_hash));
-        assert_eq!(
-            cache
-                .get_by_solution_hash(
-                    &b2_3.solution_hash,
-                    &BlockHash::random(),
-                    U256::zero(),
-                    U256::zero()
-                )
-                .unwrap()
-                .block_hash,
-            b2_3.block_hash
-        );
         assert_matches!(check_longest_chain(&[&b2_2, &b2_3], 0, &cache), Ok(()));
 
         // Verify previously pruned b3 can be safely removed again, with longest chain cache staying stable
@@ -2503,15 +2154,6 @@ mod tests {
             Err(e) if e.to_string() == "Block not found"
         );
         assert_eq!(None, cache.get_block(&b3.block_hash));
-        assert_eq!(
-            None,
-            cache.get_by_solution_hash(
-                &b3.solution_hash,
-                &BlockHash::random(),
-                U256::zero(),
-                U256::zero()
-            )
-        );
         assert_matches!(check_longest_chain(&[&b2_2, &b2_3], 0, &cache), Ok(()));
 
         // Same safety check for b4 - removing already pruned block shouldn't affect chain state
@@ -2520,15 +2162,6 @@ mod tests {
             Err(e) if e.to_string() == "Block not found"
         );
         assert_eq!(None, cache.get_block(&b4.block_hash));
-        assert_eq!(
-            None,
-            cache.get_by_solution_hash(
-                &b4.solution_hash,
-                &BlockHash::random(),
-                U256::zero(),
-                U256::zero()
-            )
-        );
         assert_matches!(check_longest_chain(&[&b2_2, &b2_3], 0, &cache), Ok(()));
 
         // <Reset the cache>
@@ -3074,124 +2707,6 @@ mod tests {
             )
         );
         Ok(())
-    }
-
-    /// Regression: when multiple blocks share the same `solution_hash` AND
-    /// satisfy the same arm of `get_by_solution_hash` (exact-cumdiff match
-    /// here), the selection must be deterministic across runs.  Before the
-    /// `solutions` field was switched from `HashMap<_, HashSet<_>>` to
-    /// `BTreeMap<_, BTreeSet<_>>`, iteration order was random, and which of
-    /// the qualifying blocks was returned varied across nodes — a
-    /// consensus-fork vector for any future caller of this function.
-    ///
-    /// Test shape: insert the two tied blocks in *opposite* orders into two
-    /// independent caches and assert both return the same block.  Repeating
-    /// the call on a single cache wouldn't catch a regression to
-    /// `HashMap`/`HashSet`, because a single hashed container is
-    /// iteration-stable within its own lifetime — only cross-instance variance
-    /// surfaces the bug.
-    #[tokio::test]
-    async fn get_by_solution_hash_is_deterministic_under_exact_match_tie() {
-        let b1 = random_block(U256::from(0));
-        let comm_cache = Arc::new(CommitmentSnapshot::default());
-
-        // Two competing children of b1 with the same solution_hash and the
-        // same cumulative_diff — both qualify under Case 1 (exact match).
-        let shared_solution = H256::random();
-        let mut b2 = extend_chain(random_block(U256::from(5)), &b1);
-        b2.solution_hash = shared_solution;
-        let sealed_b2 = seal_block(&mut b2);
-
-        let mut b3 = extend_chain(random_block(U256::from(5)), &b1);
-        b3.solution_hash = shared_solution;
-        let sealed_b3 = seal_block(&mut b3);
-
-        let expected = std::cmp::min(b2.block_hash, b3.block_hash);
-
-        for inserts in [
-            [&sealed_b2, &sealed_b3], // forward order
-            [&sealed_b3, &sealed_b2], // reversed order
-        ] {
-            let mut cache = BlockTree::new(&b1, ConsensusConfig::testing());
-            for sealed in inserts {
-                cache
-                    .add_block(
-                        sealed,
-                        comm_cache.clone(),
-                        dummy_epoch_snapshot(),
-                        dummy_ema_snapshot(),
-                    )
-                    .expect("add block");
-            }
-            let got = cache
-                .get_by_solution_hash(
-                    &shared_solution,
-                    &H256::random(),
-                    U256::from(5),
-                    U256::one(),
-                )
-                .expect("solution exists")
-                .block_hash;
-            assert_eq!(
-                got, expected,
-                "selection must be deterministic across insertion orders; expected smallest block_hash"
-            );
-        }
-    }
-
-    /// Regression companion: when no candidate matches Case 1 or Case 2, the
-    /// `best_block` fallback must also be deterministic — same root cause,
-    /// different arm.  Same cross-instance shape as the exact-match-tie test.
-    #[tokio::test]
-    async fn get_by_solution_hash_is_deterministic_under_fallback() {
-        let b1 = random_block(U256::from(0));
-        let comm_cache = Arc::new(CommitmentSnapshot::default());
-
-        // Two children with shared solution_hash but DIFFERENT cumulative_diff
-        // values, neither matching the query cumdiff — both fall through to
-        // the `best_block` fallback.
-        let shared_solution = H256::random();
-        let mut b2 = extend_chain(random_block(U256::from(7)), &b1);
-        b2.solution_hash = shared_solution;
-        let sealed_b2 = seal_block(&mut b2);
-
-        let mut b3 = extend_chain(random_block(U256::from(11)), &b1);
-        b3.solution_hash = shared_solution;
-        let sealed_b3 = seal_block(&mut b3);
-
-        let expected = std::cmp::min(b2.block_hash, b3.block_hash);
-
-        for inserts in [
-            [&sealed_b2, &sealed_b3], // forward order
-            [&sealed_b3, &sealed_b2], // reversed order
-        ] {
-            let mut cache = BlockTree::new(&b1, ConsensusConfig::testing());
-            for sealed in inserts {
-                cache
-                    .add_block(
-                        sealed,
-                        comm_cache.clone(),
-                        dummy_epoch_snapshot(),
-                        dummy_ema_snapshot(),
-                    )
-                    .expect("add block");
-            }
-            // Query cumdiff (=3) doesn't match either block; Case 2 also can't
-            // fire because the previous_cumulative_difficulty bound is high.
-            let got = cache
-                .get_by_solution_hash(
-                    &shared_solution,
-                    &H256::random(),
-                    U256::from(3),
-                    U256::from(1000),
-                )
-                .expect("solution exists")
-                .block_hash;
-            assert_eq!(
-                got, expected,
-                "fallback selection must be deterministic across insertion orders; expected smallest block_hash"
-            );
-        }
     }
 
     #[test]

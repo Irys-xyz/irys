@@ -141,7 +141,6 @@ mod tests {
         assert!(!mismatch_warning_due(1_500, 1_000));
     }
     use std::fs::OpenOptions;
-    use std::io::Write as _;
     use std::os::unix::fs::FileExt as _;
     use std::time::{Duration, Instant};
 
@@ -522,17 +521,15 @@ mod tests {
         );
         drop(kept);
 
-        let path = sub_path(&tmp, "intervals.json");
-        let mut intervals = super::super::StorageIntervals::new();
-        intervals
-            .insert_merge_touching_if_values_equal(
-                partition_chunk_offset_ii!(0, 7),
-                ChunkType::Uninitialized,
-            )
-            .expect("uninitialized span");
-        let mut file = super::super::get_atomic_file(&path)?;
-        file.write_all(serde_json::to_string(&intervals)?.as_bytes())?;
-        file.commit()?;
+        let db = irys_database::submodule::RocksSubmoduleStore::open(sub_path(&tmp, "rocks"))?;
+        db.update(|tx| {
+            tx.replace_chunk_intervals(&[irys_database::submodule::ChunkIntervalRow {
+                start: PartitionChunkOffset::from(0),
+                end: PartitionChunkOffset::from(7),
+                chunk_type: irys_database::submodule::ChunkIntervalType::Uninitialized,
+            }])
+        })?;
+        drop(db);
         let dropped = StorageModule::new(&presence_info(), &config)?;
         assert!(
             dropped
@@ -1392,53 +1389,6 @@ mod tests {
             module.take_crc_repair_ranges(),
             vec![partition_chunk_offset_ii!(0, 0)]
         );
-        Ok(())
-    }
-
-    #[test]
-    fn reset_during_interval_snapshot_keeps_the_file_uninitialized() -> eyre::Result<()> {
-        let (tmp, _config, module) = open_module("interval_epoch", fast_storage())?;
-        for offset in 0..N as u32 {
-            write_synced(&module, offset, 0x44, ChunkType::Data);
-        }
-        let path = sub_path(&tmp, "intervals.json");
-        let before = super::super::read_intervals_file(&path)?;
-        assert!(
-            before.iter().any(|(_, kind)| *kind == ChunkType::Data),
-            "the writer copies a Data image"
-        );
-        module.pause_next_interval_image();
-        std::thread::scope(|scope| -> eyre::Result<()> {
-            struct Release<'a>(&'a StorageModule);
-            impl Drop for Release<'_> {
-                fn drop(&mut self) {
-                    self.0.release_interval_image_pause();
-                }
-            }
-            let _release = Release(&module);
-            let writer = scope.spawn(|| module.write_intervals_to_submodules());
-            assert!(
-                module.wait_for_interval_image_pause(std::time::Duration::from_secs(5)),
-                "interval rewrite did not pause after the map copy"
-            );
-            module.reset()?;
-            let mid = super::super::read_intervals_file(&path)?;
-            assert!(
-                mid.iter()
-                    .all(|(_, kind)| *kind == ChunkType::Uninitialized),
-                "reset publishes Uninitialized"
-            );
-            module.release_interval_image_pause();
-            writer.join().expect("interval writer")?;
-            let after = super::super::read_intervals_file(&path)?;
-            assert!(
-                after
-                    .iter()
-                    .all(|(_, kind)| *kind == ChunkType::Uninitialized),
-                "the old snapshot must not replace the reset image"
-            );
-            Ok(())
-        })?;
         Ok(())
     }
 }

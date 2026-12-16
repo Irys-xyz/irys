@@ -27,11 +27,10 @@ use irys_testing_utils::tempfile::TempDir;
 use irys_testing_utils::utils::TempDirBuilder;
 use irys_types::IrysAddress;
 use irys_types::irys::IrysSigner;
-use irys_types::v1::GossipDataRequestV1;
 use irys_types::v2::{GossipBroadcastMessageV2, GossipDataRequestV2, GossipDataV2};
 use irys_types::{
     BlockIndexItem, BlockIndexQuery, CommitmentTransaction, Config, DataTransaction,
-    DataTransactionHeader, GossipRequest, H256, IrysBlockHeader, IrysPeerId, MempoolConfig,
+    DataTransactionHeader, GossipRequestV2, H256, IrysBlockHeader, IrysPeerId, MempoolConfig,
     NodeConfig, NodeInfo, PeerAddress, PeerListItem, PeerNetworkSender, PeerScore, ProtocolVersion,
     RethPeerInfo, SealedBlock, SendTraced as _, TokioServiceHandle, Traced, TxKnownStatus,
     UnpackedChunk,
@@ -753,7 +752,7 @@ impl FakeGossipServer {
         fake_peer_gossip_addr
     }
 
-    /// Advertise a specific protocol-version set (default: V1 + V2), so a test
+    /// Advertise a specific protocol-version set (default: V2), so a test
     /// can drive the no-compatible-version handshake path.
     pub(crate) fn set_protocol_versions(&self, versions: Vec<u32>) {
         self.handler
@@ -831,8 +830,6 @@ impl FakeGossipServer {
             App::new()
                 .app_data(web::Data::new(handler))
                 .wrap(middleware::Logger::new("%r %s %D ms"))
-                .service(web::resource("/gossip/get_data").route(web::post().to(handle_get_data)))
-                .service(web::resource("/gossip/pull_data").route(web::post().to(handle_pull_data)))
                 .service(
                     web::resource("/gossip/v2/get_data").route(web::post().to(handle_get_data_v2)),
                 )
@@ -847,15 +844,16 @@ impl FakeGossipServer {
                 .service(
                     web::resource("/gossip/v2/chunk").route(web::post().to(handle_chunk_push_v2)),
                 )
-                .service(web::resource("/gossip/info").route(web::get().to(handle_info)))
+                .service(web::resource("/gossip/v2/info").route(web::get().to(handle_info)))
                 .service(
-                    web::resource("/gossip/block-index").route(web::get().to(handle_block_index)),
+                    web::resource("/gossip/v2/block-index")
+                        .route(web::get().to(handle_block_index)),
                 )
                 .service(
                     web::resource("/gossip/protocol_version")
                         .route(web::get().to(handle_protocol_version)),
                 )
-                .service(web::resource("/gossip/health").route(web::get().to(handle_health)))
+                .service(web::resource("/gossip/v2/health").route(web::get().to(handle_health)))
                 .default_service(web::to(|| async {
                     warn!("Request hit default handler - check your route paths");
                     HttpResponse::NotFound()
@@ -877,7 +875,7 @@ impl FakeGossipServer {
 
 async fn handle_get_data_v2(
     handler: web::Data<Arc<RwLock<FakeGossipDataHandler>>>,
-    data_request: web::Json<GossipRequest<GossipDataRequestV2>>,
+    data_request: web::Json<GossipRequestV2<GossipDataRequestV2>>,
     _req: actix_web::HttpRequest,
 ) -> HttpResponse {
     warn!("Fake server got request: {:?}", data_request.data);
@@ -928,20 +926,6 @@ async fn handle_get_data_v2(
     }
 }
 
-async fn handle_get_data(
-    handler: web::Data<Arc<RwLock<FakeGossipDataHandler>>>,
-    data_request: web::Json<GossipRequest<GossipDataRequestV1>>,
-    req: actix_web::HttpRequest,
-) -> HttpResponse {
-    let v1_request = data_request.0;
-    let v2_data_request: GossipDataRequestV2 = v1_request.data.into();
-    let v2_request = GossipRequest {
-        miner_address: v1_request.miner_address,
-        data: v2_data_request,
-    };
-    handle_get_data_v2(handler, web::Json(v2_request), req).await
-}
-
 async fn handle_chunk_push_v2(
     handler: web::Data<Arc<RwLock<FakeGossipDataHandler>>>,
     _body: web::Bytes,
@@ -964,20 +948,14 @@ async fn handle_chunk_fetch_v2(
     request: web::Json<crate::wire_types::GossipRequestV2<crate::wire_types::ChunkAnnouncement>>,
 ) -> HttpResponse {
     let reply = (handler.read().expect("handler lock").on_chunk_fetch)(request.data);
-    let wire = match reply {
-        GossipResponse::Accepted(maybe) => {
-            GossipResponse::Accepted(maybe.map(crate::wire_types::UnpackedChunk::from))
-        }
-        GossipResponse::Rejected(reason) => GossipResponse::Rejected(reason),
-    };
     HttpResponse::Ok()
         .content_type("application/json")
-        .json(wire)
+        .json(reply)
 }
 
 async fn handle_pull_data_v2(
     handler: web::Data<Arc<RwLock<FakeGossipDataHandler>>>,
-    data_request: web::Json<GossipRequest<GossipDataRequestV2>>,
+    data_request: web::Json<GossipRequestV2<GossipDataRequestV2>>,
     _req: actix_web::HttpRequest,
 ) -> HttpResponse {
     warn!("Fake server got pull data request: {:?}", data_request.data);
@@ -999,49 +977,6 @@ async fn handle_pull_data_v2(
     }
 }
 
-async fn handle_pull_data(
-    handler: web::Data<Arc<RwLock<FakeGossipDataHandler>>>,
-    data_request: web::Json<GossipRequest<GossipDataRequestV1>>,
-    _req: actix_web::HttpRequest,
-) -> HttpResponse {
-    let v1_request = data_request.0;
-    let v2_data_request: GossipDataRequestV2 = v1_request.data.into();
-    let v2_request = GossipRequest {
-        miner_address: v1_request.miner_address,
-        data: v2_data_request,
-    };
-
-    warn!(
-        "Fake server got pull data v1 request: {:?}",
-        v2_request.data
-    );
-
-    match handler.read() {
-        Ok(handler) => {
-            let data_request = v2_request.data;
-            let response = handler.call_on_pull_data_request(data_request);
-            // response is GossipResponse<Option<GossipDataV2>>
-
-            let response_v1 = match response {
-                GossipResponse::Accepted(maybe_data) => {
-                    GossipResponse::Accepted(maybe_data.and_then(|d| d.to_v1()))
-                }
-                GossipResponse::Rejected(r) => GossipResponse::Rejected(r),
-            };
-
-            HttpResponse::Ok()
-                .content_type("application/json")
-                .json(response_v1)
-        }
-        Err(e) => {
-            warn!("Failed to acquire read lock on handler: {}", e);
-            HttpResponse::InternalServerError()
-                .content_type("application/json")
-                .json("Failed to process a request")
-        }
-    }
-}
-
 async fn handle_info(
     handler: web::Data<Arc<RwLock<FakeGossipDataHandler>>>,
     _req: actix_web::HttpRequest,
@@ -1050,7 +985,12 @@ async fn handle_info(
 
     match handler.read() {
         Ok(handler) => {
-            let response = handler.call_on_info_request();
+            let response = match handler.call_on_info_request() {
+                GossipResponse::Accepted(info) => {
+                    GossipResponse::Accepted(crate::wire_types::NodeInfoV2::from(info))
+                }
+                GossipResponse::Rejected(reason) => GossipResponse::Rejected(reason),
+            };
             HttpResponse::Ok()
                 .content_type("application/json")
                 .json(response)
@@ -1092,7 +1032,15 @@ async fn handle_block_index(
 
     match handler.read() {
         Ok(handler) => {
-            let response = handler.call_on_block_index_request(query.into_inner());
+            let response = match handler.call_on_block_index_request(query.into_inner()) {
+                GossipResponse::Accepted(items) => GossipResponse::Accepted(
+                    items
+                        .into_iter()
+                        .map(crate::wire_types::BlockIndexItemV2::from)
+                        .collect::<Vec<_>>(),
+                ),
+                GossipResponse::Rejected(reason) => GossipResponse::Rejected(reason),
+            };
             HttpResponse::Ok()
                 .content_type("application/json")
                 .json(response)

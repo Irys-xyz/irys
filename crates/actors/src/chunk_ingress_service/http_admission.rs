@@ -29,13 +29,13 @@ pub async fn enqueue_http_chunk(
     accepting: &Arc<Mutex<bool>>,
     cache_watermark_reached: bool,
 ) -> Result<(), HttpChunkEnqueueError> {
-    {
-        let open = accepting
+    let lock_open = || {
+        accepting
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*open {
-            return Err(HttpChunkEnqueueError::ChannelClosed);
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if !*lock_open() {
+        return Err(HttpChunkEnqueueError::ChannelClosed);
     }
     if cache_watermark_reached {
         return Err(HttpChunkEnqueueError::CacheFull);
@@ -46,41 +46,32 @@ pub async fn enqueue_http_chunk(
             return Err(HttpChunkEnqueueError::ChannelClosed);
         }
         Err(tokio::sync::TryAcquireError::NoPermits) => {
-            let waiter = match Arc::clone(waiters).try_acquire_owned() {
-                Ok(waiter) => waiter,
-                Err(tokio::sync::TryAcquireError::Closed) => {
-                    return Err(HttpChunkEnqueueError::ChannelClosed);
-                }
-                Err(tokio::sync::TryAcquireError::NoPermits) => {
-                    return Err(HttpChunkEnqueueError::WaitersSaturated);
-                }
-            };
-            let acquired = tokio::time::timeout(timeout, Arc::clone(admission).acquire_owned())
+            let _waiter = Arc::clone(waiters)
+                .try_acquire_owned()
+                .map_err(|err| match err {
+                    tokio::sync::TryAcquireError::Closed => HttpChunkEnqueueError::ChannelClosed,
+                    tokio::sync::TryAcquireError::NoPermits => {
+                        HttpChunkEnqueueError::WaitersSaturated
+                    }
+                })?;
+            tokio::time::timeout(timeout, Arc::clone(admission).acquire_owned())
                 .await
                 .map_err(|_| HttpChunkEnqueueError::AdmissionTimeout)?
-                .map_err(|_| HttpChunkEnqueueError::ChannelClosed)?;
-            drop(waiter);
-            acquired
+                .map_err(|_| HttpChunkEnqueueError::ChannelClosed)?
         }
     };
-    let guard = HttpAdmissionGuard::new(permit);
-    {
-        let open = accepting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*open {
-            return Err(HttpChunkEnqueueError::ChannelClosed);
-        }
-        sender
-            .send_traced(ChunkIngressMessage::IngestChunk(
-                chunk,
-                None,
-                Some(guard),
-                ChunkIngressSource::Sent,
-            ))
-            .map_err(|_| HttpChunkEnqueueError::ChannelClosed)?;
+    let open = lock_open();
+    if !*open {
+        return Err(HttpChunkEnqueueError::ChannelClosed);
     }
-    Ok(())
+    sender
+        .send_traced(ChunkIngressMessage::IngestChunk(
+            chunk,
+            None,
+            Some(HttpAdmissionGuard::new(permit)),
+            ChunkIngressSource::Sent,
+        ))
+        .map_err(|_| HttpChunkEnqueueError::ChannelClosed)
 }
 
 #[cfg(test)]

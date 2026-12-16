@@ -2,12 +2,12 @@ use crate::irys::IrysSigner;
 use crate::{
     DataCommitment, DataRoot, DataTransactionHeader, H256, IngressRoot, IrysAddress, IrysSignature,
     Signable, VersionDiscriminant, Versioned, decode_rlp_version, encode_rlp_version,
+    versioning::impl_integer_tagged,
 };
 use alloy_primitives::{ChainId, keccak256};
 use alloy_rlp::Encodable as _;
 use bytes::BufMut;
 use irys_data_tree::{Geometry, IngressTreeBuilder};
-use irys_macros_integer_tagged::IntegerTagged;
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
 use reth_db::DatabaseError;
@@ -16,14 +16,16 @@ use reth_db_api::table::{Compress, Decompress};
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
 
-#[derive(Debug, Clone, PartialEq, IntegerTagged, Eq, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Compact)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
-#[integer_tagged(tag = "version")]
 pub enum IngressProof {
-    #[integer_tagged(version = 2)]
     V2(IngressProofV2) = 2,
 }
+
+impl_integer_tagged!(IngressProof, tag = "version", {
+    2 => V2(IngressProofV2),
+});
 
 impl Default for IngressProof {
     fn default() -> Self {
@@ -254,6 +256,7 @@ impl Decompress for IngressProofV2 {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub fn generate_ingress_proof<C: AsRef<[u8]>>(
     signer: &IrysSigner,
     tx_id: H256,

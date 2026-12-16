@@ -1,6 +1,4 @@
-use crate::{
-    BlockHash, ChunkKey, Compact, H256, IrysAddress, IrysPeerId, PeerAddress, ProtocolVersion,
-};
+use crate::{Compact, H256, IrysAddress, IrysPeerId, PeerAddress, ProtocolVersion};
 
 use crate::v2::GossipDataRequestV2;
 use alloy_primitives::{B256, B512};
@@ -12,8 +10,8 @@ use std::hash::{Hash, Hasher};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::error::SendError;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tracing::debug;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq, Hash)]
@@ -543,9 +541,9 @@ impl Compact for PeerListItemInner {
             total_consumed += 1;
         }
 
-        // Read protocol_version (4 bytes) if available. If it's not available, it means that it's a
-        //  v1 record, so we default to ProtocolVersion::V1.
-        let mut protocol_version = ProtocolVersion::V1;
+        // Read protocol_version (4 bytes) if available. Legacy peer records
+        // written before protocol_version existed default to ProtocolVersion::current() (V2).
+        let mut protocol_version = ProtocolVersion::current();
         if buf.len() >= total_consumed + 4 {
             let version_bytes: [u8; 4] = buf[total_consumed..total_consumed + 4]
                 .try_into()
@@ -557,9 +555,9 @@ impl Compact for PeerListItemInner {
                     tracing::warn!(
                         version_u32,
                         peer.address = %address.gossip,
-                        "Unknown protocol version in peer record, defaulting to V1"
+                        "Unknown or retired protocol version in peer record, defaulting to V2"
                     );
-                    ProtocolVersion::V1
+                    ProtocolVersion::current()
                 }
             };
             total_consumed += 4;
@@ -679,11 +677,12 @@ impl PeerNetworkSender {
         Self(sender)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new_with_receiver() -> (
         Self,
         tokio::sync::mpsc::UnboundedReceiver<PeerNetworkServiceMessage>,
     ) {
-        let (sender, receiver) = unbounded_channel();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         (Self(sender), receiver)
     }
 
@@ -716,9 +715,10 @@ impl PeerNetworkSender {
         self.send(message)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn request_block_to_be_gossiped_from_network(
         &self,
-        block_hash: BlockHash,
+        block_hash: crate::BlockHash,
         use_trusted_peers_only: bool,
         retries: u8,
     ) -> Result<(), PeerNetworkError> {
@@ -746,27 +746,6 @@ impl PeerNetworkSender {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let message = PeerNetworkServiceMessage::RequestDataFromNetwork {
             data_request: GossipDataRequestV2::ExecutionPayload(evm_payload_hash),
-            use_trusted_peers_only,
-            response: sender,
-            retries: DATA_REQUEST_RETRIES,
-        };
-        self.send(message)?;
-
-        receiver.await.map_err(|recv_error| {
-            PeerNetworkError::OtherInternalError(format!(
-                "Failed to receive response: {recv_error:?}"
-            ))
-        })?
-    }
-
-    pub async fn request_chunk_from_network(
-        &self,
-        chunk_key: ChunkKey,
-        use_trusted_peers_only: bool,
-    ) -> Result<(), PeerNetworkError> {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let message = PeerNetworkServiceMessage::RequestDataFromNetwork {
-            data_request: GossipDataRequestV2::Chunk(chunk_key),
             use_trusted_peers_only,
             response: sender,
             retries: DATA_REQUEST_RETRIES,
@@ -1076,9 +1055,8 @@ mod tests {
         assert_eq!(decoded.address, item.address);
         assert_eq!(decoded.last_seen, item.last_seen);
         assert!(!decoded.is_online);
-        assert_ne!(decoded.protocol_version, item.protocol_version);
-        // For the records that don't have a protocol version, it should default to V1
-        assert_eq!(decoded.protocol_version, ProtocolVersion::V1);
+        // Legacy records without protocol_version default to ProtocolVersion::V2
+        assert_eq!(decoded.protocol_version, ProtocolVersion::V2);
     }
 
     #[test]

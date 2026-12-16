@@ -1,39 +1,14 @@
-use crate::metadata::MetadataKey;
 use irys_types::{
     ChunkDataPath, DataCommitment, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset,
-    TxPath, TxPathHash,
 };
-use paste::paste;
-use reth_codecs::Compact;
-use reth_db::table::TableInfo;
-use reth_db::{TableSet, tables};
-use reth_db::{TableType, TableViewer};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::fmt;
-
-/// Bytes stored in the submodule `Metadata` schema row after open succeeds.
-///
-/// Schema 3 keys data placements by the `data_commitment`. A schema v1
-/// directory has no row. Open migrates it to [`SUBMODULE_SCHEMA_DATA_ROOT_KEYS`]
-/// first. An index with that row and no data rows gets this value. Any other
-/// row is refused.
-// MDBX-SUBMODULE-INDEX: delete this MDBX schema marker with the MDBX engine. RocksDB v1 uses SUBMODULE_SCHEMA_ROCKS_V1.
-pub const SUBMODULE_SCHEMA: &str = "irys-submodule-index 3\n";
-
-/// Schema row of an MDBX index that keys data placements by the data root.
-///
-/// Open stamps [`SUBMODULE_SCHEMA`] over it when the index has no data rows,
-/// and refuses it when it has data rows: those rows cannot be re-keyed, so
-/// the network must reset.
-// MDBX-SUBMODULE-INDEX: delete with the MDBX engine.
-pub(crate) const SUBMODULE_SCHEMA_DATA_ROOT_KEYS: &str = "irys-submodule-index 2\n";
 
 /// Schema file for a RocksDB v1 index.
 ///
 /// The layout stores placements, inline data proofs, chunk checksums in the
-/// offset row, and `ChunkOffsetsByContentHash`. MDBX stays on
-/// [`SUBMODULE_SCHEMA`]. Any other `rocks/SCHEMA` text is refused.
+/// offset row, and `ChunkOffsetsByContentHash`. Any other `rocks/SCHEMA` text
+/// is refused.
 ///
 /// The metadata row held the same text while placements were keyed by the
 /// data root. The row is now [`SUBMODULE_SCHEMA_ROCKS_ROW`]. The file text
@@ -65,15 +40,13 @@ pub(crate) fn data_root_keyed_index(path: &std::path::Path) -> String {
 
 /// RocksDB column family for a RocksDB v1 offset record.
 ///
-/// The value is the versioned proof and checksum. MDBX uses
-/// `ChunkDataPathByOffset` and stores only the proof.
+/// The value is the versioned proof and checksum.
 pub const CHUNK_META_BY_OFFSET_CF: &str = "ChunkMetaByOffset";
 
 /// One message for every `rocks/` marker this build does not read.
 ///
 /// The text names RocksDB v1 and the recovery (move the directory aside and
-/// convert from MDBX, or reset the storage module). It does not name any
-/// other layout.
+/// reset the storage module). It does not name any other layout.
 pub fn unrecognised_rocks_layout(marker: &str) -> String {
     // Ansible (Irys-xyz/ansible) greps the irys binary for the sentence after
     // the layout marker. Keep that sentence in this one string literal.
@@ -85,94 +58,6 @@ pub fn unrecognised_rocks_layout(marker: &str) -> String {
     format!(
         "unrecognised RocksDB index layout {marker:?}; this build reads RocksDB v1 only. If this directory came from a pre-release build, move it aside and convert from MDBX or reset the storage module"
     )
-}
-
-/// Metadata row written while a conversion into MDBX is still copying.
-///
-/// Open refuses this value. The converter replaces it with
-/// [`SUBMODULE_SCHEMA`] only after every row is durable. A crash leaves
-/// this row, so the directory is incomplete and must be deleted and redone.
-// MDBX-SUBMODULE-INDEX: remove with rocks-to-mdbx. Open refuses a directory that still has this row.
-pub const SUBMODULE_CONVERT_INCOMPLETE: &str = "irys-submodule-index convert-incomplete\n";
-
-// Per-submodule database tables
-// MDBX-SUBMODULE-INDEX: delete this MDBX table set with the MDBX engine. OffsetMeta, PackedOffsetRow, and Placement below are shared with RocksDB v1 and stay.
-tables! {
-    SubmoduleTables;
-    /// Maps a partition offset to that chunk's data-path hash.
-    ///
-    /// The tx hash lives in [`TxPathIntervalByStart`], one row per placement.
-    /// `tx_path_hash` on the value stays so an older row still decodes. New
-    /// writes store `None` there.
-    table ChunkPathHashesByOffset {
-        type Key = PartitionChunkOffset;
-        type Value = ChunkPathHashes;
-    }
-
-    /// One data proof at a partition offset.
-    ///
-    /// MDBX uses this name. The value is the raw proof. RocksDB v1 stores the
-    /// versioned offset record in [`CHUNK_META_BY_OFFSET_CF`]. Offset order
-    /// keeps compaction on sequential keys.
-    table ChunkDataPathByOffset {
-        type Key = PartitionChunkOffset;
-        type Value = ChunkDataPath;
-    }
-
-    /// One inclusive placement: key is `start`, value is `(end, tx_path_hash)`.
-    ///
-    /// Intervals in one submodule do not overlap. A floor seek finds the tx
-    /// hash for an offset. A covered offset with no data-path row is indexed.
-    table TxPathIntervalByStart {
-        type Key = PartitionChunkOffset;
-        type Value = TxPathInterval;
-    }
-
-    /// Maps a tx path hash to the full tx path
-    table TxPathByTxPathHash {
-        type Key = TxPathHash;
-        type Value = TxPath;
-    }
-
-    /// Maps a `data_commitment` to the list of DataRootInfos for each occurrence of that
-    /// data in the submodule including their submodule relative start_offset and data_size
-    table DataRootInfosByDataRoot {
-        type Key = DataCommitment;
-        type Value = DataRootInfos;
-    }
-
-    /// Maps a tx_path hash to the `(data_root, prefix_hash)` of the transaction that
-    /// produced it. After the `prefix_hash` softfork, a tx_path leaf stores the folded
-    /// `hash_all_sha256([data_root, prefix_hash])` (the ledger `tx_root` leaf value), NOT
-    /// the raw `data_root`, so the `data_root` can no longer be read directly out of the
-    /// proof leaf. The stored pair is the source of the real `data_root` on read and is
-    /// cross-checked against the proof leaf via the same fold, so the binding and the
-    /// proof can never silently disagree (a mismatch indicates corruption).
-    table TxLeafBindingByTxPathHash {
-        type Key = TxPathHash;
-        type Value = TxLeafBinding;
-    }
-
-
-    /// Body-migration work still owed for a data_commitment placement in this submodule.
-    ///
-    /// Written in the same txn as the index (`StorageModule::index_transaction_data`)
-    /// so "indexed" and "bytes still owed" can never disagree; deleted by the body
-    /// worker once every offset in the range is durable or the job is retired.
-    /// Keyed on the partition-relative start of the tx range *clipped to this
-    /// submodule's interval*, so a cursor walk drains in ascending disk order.
-    /// Empty on a healthy, caught-up node — this is an intent log, not an index.
-    table PendingBodyMigrationsByOffset {
-        type Key = PartitionChunkOffset;
-        type Value = PendingBodyMigration;
-    }
-
-    /// Table to store various metadata, such as the current db schema version
-    table Metadata {
-        type Key = MetadataKey;
-        type Value = Vec<u8>;
-    }
-
 }
 
 /// Decoded [`CHUNK_META_BY_OFFSET_CF`] value on RocksDB v1.
@@ -200,10 +85,7 @@ pub struct PackedOffsetRow {
 
 /// One tx placement as a reader sees it.
 ///
-/// MDBX leaves `ledger`, `block_height`, and `tx_index` empty. The data
-/// tree root and commitment come from the tx-path leaf binding, and the
-/// unclipped start and `data_size` come from [`DataRootInfo`]. `start` and `end` are the clipped
-/// interval stored for this submodule.
+/// `start` and `end` are the clipped interval stored for this submodule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     pub data_root: DataRoot,
@@ -219,27 +101,19 @@ pub struct Placement {
     pub tx_index: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
-/// Inclusive end offset and the tx-path hash for the placement that starts at the key.
-pub struct TxPathInterval {
-    pub end: PartitionChunkOffset,
-    pub tx_path_hash: H256,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 /// compound value, containing the data path and tx path hashes
-/// `data_path_hash` is `sha256(proof)`: identical proofs are stored once. It is not chunk identity.
+/// `data_path_hash` is `sha256(proof)`. It is not chunk identity.
 pub struct ChunkPathHashes {
-    pub data_path_hash: Option<H256>, // ChunkPathHash - we can't use the alias types as proc_macro just deals with tokens
-    pub tx_path_hash: Option<H256>,   // TxPathHash
+    pub data_path_hash: Option<H256>,
+    pub tx_path_hash: Option<H256>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
-/// relative start offsets and data_size for each instance of a data_commitment in the submodule
-/// TODO: use a custom Compact as the default for `Vec<T>` sucks (make a custom one using const generics so we can optimize for fixed-size types?)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// relative start offsets and data_size for each instance of a data_root in the submodule
 pub struct DataRootInfos(pub Vec<DataRootInfo>);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct DataRootInfo {
     pub start_offset: RelativeChunkOffset,
     pub data_size: u64, // The data_size from the data transaction that paid to store the data_commitment at this start_offset
@@ -248,40 +122,14 @@ pub struct DataRootInfo {
     pub data_root: DataRoot,
 }
 
-/// The `(data_root, prefix_hash)` a tx_path leaf folds from. Stored per tx_path hash so
-/// the real `data_root` can be recovered (and the proof leaf re-verified via the fold)
-/// after `prefix_hash` is folded into the ledger `tx_root` leaf.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
+/// The `(data_root, prefix_hash)` a tx_path leaf folds from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TxLeafBinding {
     pub data_root: H256,
     pub prefix_hash: H256,
     /// Commitment of the tx's data: `data_root` and the tx's `data_size`
     /// under the consensus geometry. It keys the tx's [`DataRootInfos`] row.
     pub data_commitment: DataCommitment,
-}
-
-/// One outstanding body-migration job: the chunk bodies a data_commitment placement
-/// still owes this submodule. See [`PendingBodyMigrationsByOffset`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
-pub struct PendingBodyMigration {
-    /// Which data owes bytes at this placement. It keys the chunk cache.
-    pub data_commitment: DataCommitment,
-    /// Root of that data's tree. The worker checks each body against it.
-    pub data_root: DataRoot,
-    /// `data_size` of the paying tx; gives the worker its chunk count without a
-    /// second lookup.
-    pub data_size: u64,
-    /// Mirrors `DataRootInfo::start_offset` — the *unclipped* partition-relative
-    /// tx start (legitimately negative when the data_commitment begins before this
-    /// module's range). Maps partition offset <-> tx_chunk_offset for the cache
-    /// lookup without re-reading `DataRootInfosByDataRoot`.
-    pub start_offset: RelativeChunkOffset,
-    /// Canonical height whose migration enqueued this job. Matched on settle/bump
-    /// so a late drain cannot delete a replacement at the same offset.
-    pub block_height: u64,
-    /// Drain passes that ended with offsets still outstanding. Drives retirement
-    /// so a job whose bodies are gone from the cache is not retried forever.
-    pub attempts: u32,
 }
 
 impl PartialOrd for DataRootInfo {
@@ -302,33 +150,8 @@ impl Ord for DataRootInfo {
     }
 }
 
-/// Schema v1 table kept so migration can read hash-keyed data paths.
-///
-/// Not part of [`SubmoduleTables`]. A new database does not create it.
-// MDBX-SUBMODULE-INDEX: remove with the v1 to v2 migration. This is the schema v1 data-path table.
-pub mod v1 {
-    use irys_types::{ChunkDataPath, ChunkPathHash};
-    use paste::paste;
-    use reth_db::table::TableInfo;
-    use reth_db::{TableSet, TableType, TableViewer, tables};
-    use std::fmt;
-
-    tables! {
-        V1DataPathTables;
-        /// Data paths written by schema v1, keyed by the data-path hash.
-        table ChunkDataPathByPathHash {
-            type Key = ChunkPathHash;
-            type Value = ChunkDataPath;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::{IrysDatabaseArgs as _, open_or_create_db};
-
-    use reth_db::mdbx::DatabaseArguments;
-
     use super::*;
 
     /// Ansible greps the irys binary for this sentence. The formatted error
@@ -359,158 +182,5 @@ mod tests {
         infos.dedup();
         assert_eq!(infos, vec![info(2, 7), info(5, 3), info(5, 9)]);
         assert_ne!(info(5, 3).cmp(&info(5, 9)), Ordering::Equal);
-    }
-
-    #[test]
-    // MDBX-SUBMODULE-INDEX: delete this test with the MDBX table set.
-    fn test_offset_range_queries() -> eyre::Result<()> {
-        use irys_testing_utils::utils::TempDirBuilder;
-        use reth_db::cursor::*;
-        use reth_db::transaction::*;
-        use reth_db::*;
-
-        let temp_dir = TempDirBuilder::new()
-            .prefix("test_offset_range_queries")
-            .with_tracing()
-            .build();
-
-        let db = open_or_create_db(
-            temp_dir,
-            SubmoduleTables::ALL,
-            DatabaseArguments::irys_testing()?,
-        )
-        .unwrap();
-
-        let write_tx = db.tx_mut()?;
-
-        let data_path_hash = H256::random();
-        let tx_path_hash = H256::random();
-
-        let path_hashes = ChunkPathHashes {
-            data_path_hash: Some(data_path_hash),
-            tx_path_hash: Some(tx_path_hash),
-        };
-
-        write_tx
-            .put::<ChunkPathHashesByOffset>(PartitionChunkOffset::from(1), path_hashes.clone())?;
-        write_tx
-            .put::<ChunkPathHashesByOffset>(PartitionChunkOffset::from(100), path_hashes.clone())?;
-        write_tx
-            .put::<ChunkPathHashesByOffset>(PartitionChunkOffset::from(0), path_hashes.clone())?;
-
-        write_tx.commit()?;
-
-        let read_tx = db.tx()?;
-
-        let mut read_cursor = read_tx.cursor_read::<ChunkPathHashesByOffset>()?;
-
-        let walker = read_cursor.walk(None)?;
-
-        let res = walker.collect::<Result<Vec<_>, _>>()?;
-
-        assert_eq!(
-            res,
-            vec![
-                (PartitionChunkOffset::from(0), path_hashes.clone()),
-                (PartitionChunkOffset::from(1), path_hashes.clone()),
-                (PartitionChunkOffset::from(100), path_hashes)
-            ]
-        );
-
-        Ok(())
-    }
-}
-
-/// Table sets that match schema v1. Test writers use these to build a `db/`
-/// the way master and the release binaries do: same names, same encodings,
-/// no schema row.
-#[cfg(test)]
-// MDBX-SUBMODULE-INDEX: remove with the v1 to v2 migration. Test writers use this to build a release-4.0.8 db/.
-pub mod v1_fixture {
-    pub mod master {
-        use crate::metadata::MetadataKey;
-        use irys_types::{
-            ChunkDataPath, ChunkPathHash, H256, PartitionChunkOffset, TxPath, TxPathHash,
-        };
-        use paste::paste;
-        use reth_db::table::TableInfo;
-        use reth_db::{TableSet, TableType, TableViewer, tables};
-        use std::fmt;
-
-        use super::super::{ChunkPathHashes, DataRootInfos, PendingBodyMigration, TxLeafBinding};
-
-        tables! {
-            MasterV1Tables;
-            table ChunkPathHashesByOffset {
-                type Key = PartitionChunkOffset;
-                type Value = ChunkPathHashes;
-            }
-            table ChunkDataPathByPathHash {
-                type Key = ChunkPathHash;
-                type Value = ChunkDataPath;
-            }
-            table TxPathByTxPathHash {
-                type Key = TxPathHash;
-                type Value = TxPath;
-            }
-            table DataRootInfosByDataRoot {
-                type Key = H256;
-                type Value = DataRootInfos;
-            }
-            table TxLeafBindingByTxPathHash {
-                type Key = TxPathHash;
-                type Value = TxLeafBinding;
-            }
-            table PendingBodyMigrationsByOffset {
-                type Key = PartitionChunkOffset;
-                type Value = PendingBodyMigration;
-            }
-            table Metadata {
-                type Key = MetadataKey;
-                type Value = Vec<u8>;
-            }
-        }
-    }
-
-    /// Release mainnet 4.x has no `PendingBodyMigrationsByOffset` table.
-    pub mod mainnet {
-        use crate::metadata::MetadataKey;
-        use irys_types::{
-            ChunkDataPath, ChunkPathHash, H256, PartitionChunkOffset, TxPath, TxPathHash,
-        };
-        use paste::paste;
-        use reth_db::table::TableInfo;
-        use reth_db::{TableSet, TableType, TableViewer, tables};
-        use std::fmt;
-
-        use super::super::{ChunkPathHashes, DataRootInfos, TxLeafBinding};
-
-        tables! {
-            MainnetV1Tables;
-            table ChunkPathHashesByOffset {
-                type Key = PartitionChunkOffset;
-                type Value = ChunkPathHashes;
-            }
-            table ChunkDataPathByPathHash {
-                type Key = ChunkPathHash;
-                type Value = ChunkDataPath;
-            }
-            table TxPathByTxPathHash {
-                type Key = TxPathHash;
-                type Value = TxPath;
-            }
-            table DataRootInfosByDataRoot {
-                type Key = H256;
-                type Value = DataRootInfos;
-            }
-            table TxLeafBindingByTxPathHash {
-                type Key = TxPathHash;
-                type Value = TxLeafBinding;
-            }
-            table Metadata {
-                type Key = MetadataKey;
-                type Value = Vec<u8>;
-            }
-        }
     }
 }

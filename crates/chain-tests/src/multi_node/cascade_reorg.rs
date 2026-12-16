@@ -1,5 +1,5 @@
 use crate::utils::IrysNodeTest;
-use irys_config::submodules::StorageSubmodulesConfig;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{BoundedFee, DataLedger, NodeConfig, UnixTimestamp, hardfork_config::Cascade};
 use std::sync::Arc;
 

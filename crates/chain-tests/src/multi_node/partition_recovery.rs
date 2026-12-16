@@ -1,11 +1,10 @@
 use crate::utils::{IrysNodeTest, expected_block_emission, wait_supply_height};
 use irys_chain::IrysNodeCtx;
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_domain::ChunkType;
-use irys_storage::ii;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     BoundedFee, DataLedger, DataTransaction, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
-    UnixTimestamp, hardfork_config::Cascade, hardfork_config::Delta, irys::IrysSigner,
+    UnixTimestamp, hardfork_config::Cascade, hardfork_config::Delta, ii, irys::IrysSigner,
 };
 use irys_vdf::first_divergent_boundary;
 use tracing::info;

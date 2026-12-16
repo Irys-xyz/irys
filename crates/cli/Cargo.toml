@@ -24,7 +24,6 @@ irys-reth.workspace = true
 irys-chain.workspace = true
 tokio.workspace = true
 irys-domain.workspace = true
-irys-storage.workspace = true
 irys-utils.workspace = true
 irys-tui.workspace = true
 reth-provider.workspace = true
@@ -45,10 +44,8 @@ zeroize.workspace = true
 irys-types = { workspace = true, features = ["test-utils"] }
 workspace-hack.workspace = true
 irys-vdf = { workspace = true, features = ["test-utils"] }
-irys-storage = { workspace = true, features = ["test-utils"] }
 irys-domain = { workspace = true, features = ["bench", "test-utils"] }
 irys-database = { workspace = true, features = ["test-utils"] }
-irys-config = { workspace = true, features = ["test-utils"] }
 irys-api-client = { workspace = true, features = ["test-utils"] }
 irys-actors = { workspace = true, features = ["test-utils"] }
 irys-testing-utils.workspace = true

@@ -5,26 +5,31 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-test-utils = ["arbitrary"]
+# Implies `bench`, so test builds and the workspace build keep one feature set.
+# Also exposes test-only DB helpers (e.g. `open_or_create_irys_consensus_data_db`, which
+# applies the small TEST_DB_GEOMETRY_MAX_SIZE cap) to downstream crates' test builds.
+# Production code must never enable this — it opens the consensus DB via
+# `consensus_db_args` + `open_or_create_irys_consensus_data_db_with_args` instead.
+test-utils = ["arbitrary", "bench"]
+# Hooks for the bench binaries (crates/tooling/db-bench, crates/tooling/sm-bench). Off in
+# release builds.
+bench = []
 # `Arbitrary` impls for fuzz and property tests. Off in release builds.
 arbitrary = ["dep:arbitrary", "irys-types/arbitrary", "alloy-primitives/arbitrary"]
 
 [dependencies]
 rayon.workspace = true
 alloy-primitives.workspace = true
-irys-config.workspace = true
 arbitrary = { workspace = true, features = ["derive"], optional = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 bytes.workspace = true
 modular-bitfield.workspace = true
 eyre.workspace = true
 irys-types.workspace = true
 irys-utils.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-toml.workspace = true
-irys-testing-utils.workspace = true
-test-fuzz.workspace = true
 metrics.workspace = true
 reth-db.workspace = true
 reth-db-api.workspace = true
@@ -34,34 +39,11 @@ paste.workspace = true
 strum.workspace = true
 # Only irys-database depends on rocksdb (reth does not). Default features include lz4 and leave jemalloc off.
 rocksdb = "0.24.0"
-libc = "0.2"
-
-[[bin]]
-# MDBX-SUBMODULE-INDEX: delete the MDBX engine path of this bench. The RocksDB timings can stay.
-name = "submodule-index-bench"
-path = "src/bin/submodule_index_bench.rs"
-
-[[bin]]
-# MDBX-SUBMODULE-INDEX: remove this bin with the v1 to v2 MDBX migration.
-name = "submodule-index-migrate"
-path = "src/bin/submodule_index_migrate.rs"
-
-[[bin]]
-# MDBX-SUBMODULE-INDEX: remove this bin once the rollback window is closed.
-name = "submodule-index-convert"
-path = "src/bin/submodule_index_convert.rs"
-# No tests: without this, `cargo test` would build and link a test binary for it that runs
-# nothing.
-test = false
-
-[[bin]]
-name = "tx-path-derive-bench"
-path = "src/bin/tx_path_derive_bench.rs"
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-testing-utils.workspace = true
 irys-database = { workspace = true, features = ["test-utils"] }
-irys-config = { workspace = true, features = ["test-utils"] }
 irys-data-tree.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 test-log.workspace = true

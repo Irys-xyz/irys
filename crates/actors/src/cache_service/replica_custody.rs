@@ -322,16 +322,16 @@ impl HttpReplicaCoverage {
                     .or_insert(chunk);
             }
         }
+        let chunk_size = self.limits.max_entries_per_request.max(1);
         let mut queries = Vec::new();
         for ((ledger, slot_index), offsets) in asked {
             let Some(Some(slot)) = slots.get(&(ledger, slot_index)) else {
                 continue;
             };
-            let entries: Vec<PersistedQueryEntry> = offsets
+            let entries: Vec<_> = offsets
                 .into_iter()
                 .filter_map(|(offset, claimed)| {
-                    let (data_commitment, tx_offset) = claimed?;
-                    Some(PersistedQueryEntry {
+                    claimed.map(|(data_commitment, tx_offset)| PersistedQueryEntry {
                         offset,
                         data_commitment,
                         tx_offset,
@@ -341,19 +341,16 @@ impl HttpReplicaCoverage {
             let assignees: Vec<_> = slot
                 .assignees
                 .iter()
-                .filter(|assignee| **assignee != self.local_miner)
-                .filter_map(|assignee| {
-                    let Some(api_addr) = self.topology.api_addr(assignee) else {
-                        debug!(
-                            ?assignee,
-                            "Assignee has no known API address; no attestation"
-                        );
-                        return None;
-                    };
-                    Some((*assignee, api_addr))
+                .filter(|a| **a != self.local_miner)
+                .filter_map(|a| match self.topology.api_addr(a) {
+                    Some(addr) => Some((*a, addr)),
+                    None => {
+                        debug!(assignee = ?a, "Assignee has no known API address; no attestation");
+                        None
+                    }
                 })
                 .collect();
-            for batch in entries.chunks(self.limits.max_entries_per_request.max(1)) {
+            for batch in entries.chunks(chunk_size) {
                 for &(assignee, api_addr) in &assignees {
                     queries.push(SlotQuery {
                         ledger,
@@ -371,13 +368,7 @@ impl HttpReplicaCoverage {
 
     /// Runs `queries` at most `max_in_flight` at a time, each cut at
     /// `request_timeout` and all at `pass_deadline`. A failed, late or
-    /// unanswered query attests nothing; a `404 NotFound` marks the queried
-    /// points as pre-custody for rolling-upgrade release when no upgraded
-    /// assignee answers.
-    fn gather(&self, queries: Vec<SlotQuery>) -> Vec<(IrysAddress, SlotPoint)> {
-        self.runtime.block_on(self.gather_async(queries))
-    }
-
+    /// unanswered query attests nothing.
     async fn gather_async(&self, mut queries: Vec<SlotQuery>) -> Vec<(IrysAddress, SlotPoint)> {
         if queries.is_empty() {
             return Vec::new();
@@ -404,8 +395,8 @@ impl HttpReplicaCoverage {
                 (query, answer)
             })
         });
-        let round = async move {
-            let mut answers = Vec::new();
+        let mut answers = Vec::new();
+        {
             let mut in_flight =
                 futures::stream::iter(requests).buffer_unordered(limits.max_in_flight.max(1));
             let deadline = tokio::time::sleep(limits.pass_deadline);
@@ -422,9 +413,7 @@ impl HttpReplicaCoverage {
                     }
                 }
             }
-            answers
-        };
-        let answers = round.await;
+        }
         // Passes are serialized; only the cursor survives a truncated round.
         self.next_query
             .store((start + attempted) % query_count, Ordering::Relaxed);
@@ -436,12 +425,12 @@ impl HttpReplicaCoverage {
                     debug!(assignee = ?query.assignee, ?error, "No attestation from assignee");
                     continue;
                 }
-                Err(_elapsed) => {
+                Err(_) => {
                     debug!(assignee = ?query.assignee, "Attestation request timed out");
                     continue;
                 }
             };
-            let asked: BTreeSet<u32> = query.entries.iter().map(|entry| entry.offset).collect();
+            let asked: BTreeSet<u32> = query.entries.iter().map(|e| e.offset).collect();
             attestations.extend(
                 offsets
                     .into_iter()
@@ -482,7 +471,7 @@ impl ReplicaCoverage for HttpReplicaCoverage {
                 .is_none_or(|slot| slot.as_ref().is_none_or(|slot| !slot.expired))
         };
         let queries = self.queries(candidates, &slots, live);
-        let attestations = self.gather(queries);
+        let attestations = self.runtime.block_on(self.gather_async(queries));
         let witnessed = remote_witnesses(&attestations, self.local_miner);
         candidates
             .iter()
@@ -706,6 +695,12 @@ pub struct ReplicaCustody {
     hold_tracker: Arc<Mutex<CustodyHoldTracker>>,
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl ReplicaCustody {
     pub fn new(coverage: Arc<dyn ReplicaCoverage>) -> Self {
         Self {
@@ -738,10 +733,7 @@ impl ReplicaCustody {
         unreplicated: &BTreeMap<(DataCommitment, TxChunkOffset), UnixTimestamp>,
         now: Instant,
     ) -> BTreeSet<(DataCommitment, TxChunkOffset)> {
-        self.hold_tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_and_expire(replicated, unreplicated, now)
+        lock_unpoisoned(&self.hold_tracker).record_and_expire(replicated, unreplicated, now)
     }
 
     /// Orders currently held keys for `CacheFull` pressure eviction: known
@@ -751,18 +743,12 @@ impl ReplicaCustody {
         held: &BTreeSet<(DataCommitment, TxChunkOffset)>,
         unknown_placement: &BTreeSet<(DataCommitment, TxChunkOffset)>,
     ) -> Vec<(DataCommitment, TxChunkOffset)> {
-        self.hold_tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .oldest_first(held, unknown_placement)
+        lock_unpoisoned(&self.hold_tracker).oldest_first(held, unknown_placement)
     }
 
     /// Clears hold tracking for keys whose deletion has committed.
     pub(super) fn forget_held(&self, keys: &[(DataCommitment, TxChunkOffset)]) {
-        self.hold_tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .forget(keys);
+        lock_unpoisoned(&self.hold_tracker).forget(keys);
     }
 
     pub(super) fn due_reannouncements(
@@ -770,10 +756,7 @@ impl ReplicaCustody {
         held: &BTreeSet<(DataCommitment, TxChunkOffset)>,
         now: Instant,
     ) -> Vec<(DataCommitment, TxChunkOffset)> {
-        self.reannounce
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .due(held, now)
+        lock_unpoisoned(&self.reannounce).due(held, now)
     }
 
     /// Mode for a pass at `now`. A `HoldOnly` answer records `now`.
@@ -782,21 +765,11 @@ impl ReplicaCustody {
     /// `HOLD_ONLY_INTERVAL`, unless an already-announced key (for example from
     /// an earlier `Reclaim` pass) has become due for re-announcement sooner.
     pub(super) fn next_pass_mode(&self, above_threshold: bool, now: Instant) -> Option<PassMode> {
-        let due_announcement = !above_threshold
-            && self
-                .reannounce
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .has_due(now);
-        let mut last = self
-            .last_hold_only
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mode = if due_announcement {
-            Some(PassMode::HoldOnly)
-        } else {
-            pass_mode(above_threshold, *last, now, HOLD_ONLY_INTERVAL)
-        };
+        let due = !above_threshold && lock_unpoisoned(&self.reannounce).has_due(now);
+        let mut last = lock_unpoisoned(&self.last_hold_only);
+        let mode = due
+            .then_some(PassMode::HoldOnly)
+            .or_else(|| pass_mode(above_threshold, *last, now, HOLD_ONLY_INTERVAL));
         if mode == Some(PassMode::HoldOnly) {
             *last = Some(now);
         }

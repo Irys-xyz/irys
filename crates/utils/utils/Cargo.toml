@@ -16,7 +16,6 @@ eyre.workspace = true
 color-eyre.workspace = true
 chrono = { version = "0.4.41", default-features = false, features = ["now"] }
 nix = { workspace = true }
-dashmap = "6.1.0"
 irys-types.workspace = true
 socket2.workspace = true
 # Unconditional: install_metrics_recorder() must run in every build because

@@ -1,5 +1,8 @@
 use crate::chunk_ingress_service::ChunkIngressMessage;
-use crate::data_tx_validation::{DataTxStructuralDefect, data_tx_structural_defect};
+use crate::data_tx_validation::{
+    DataTxFeeDefect, DataTxStructuralDefect, FeeCheckMode, FeeKind, data_tx_structural_defect,
+    validate_data_tx_ema_fees, validate_data_tx_fee_structure,
+};
 use crate::mempool_service::TxIngressError;
 use crate::mempool_service::validate_tx_signature;
 use crate::mempool_service::{Inner, TxReadError};
@@ -15,11 +18,8 @@ use irys_domain::HardforkConfigExt as _;
 use irys_types::TxKnownStatus;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
-    DataLedger, DataTransactionHeader, H256, IrysTransactionCommon as _, IrysTransactionId,
-    SendTraced as _, U256,
-    transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
+    DataLedger, DataTransactionHeader, H256, IrysTransactionCommon as _, SendTraced as _, U256,
 };
-use std::collections::HashMap;
 use tracing::{debug, error, info, warn};
 
 impl Inner {
@@ -187,39 +187,10 @@ impl Inner {
         // Shared pre-checks: duplicate detection, signature, anchor/expiry, ledger parsing
         let (ledger, expiry_height) = self.precheck_data_ingress_common(&tx).await?;
 
-        // Protocol fee structure checks (Gossip: skip)
-        //
-        // Rationale:
-        // - When we receive a gossiped tx, it may belong to a different fork with a different
-        //   EMA/pricing context. To avoid false rejections, we limit validation for Gossip
-        //   sources to signature + anchor checks only (performed above), and skip fee structure
-        //   checks here.
-        // - Similarly, we skip balance and EMA pricing validation for gossip, as these are
-        //   canonical-chain-specific and may differ across forks.
-        match ledger {
-            DataLedger::Publish => {
-                // Gossip path: skip API-only checks here
-            }
-            DataLedger::OneYear | DataLedger::ThirtyDay => {
-                // Term ledgers: validate perm_fee rejection and fee structure
-                // (skip EMA pricing check since gossip may come from different fork)
-                if tx.perm_fee.is_some() {
-                    return Err(TxIngressError::FundMisalignment(
-                        "Term-only ledger transactions must not have a perm_fee".to_string(),
-                    ));
-                }
-                irys_types::transaction::fee_distribution::TermFeeCharges::new(
-                    tx.term_fee,
-                    &self.config.consensus,
-                )
-                .map_err(|e| {
-                    TxIngressError::FundMisalignment(format!("Invalid term fee structure: {}", e))
-                })?;
-            }
-            DataLedger::Submit => {
-                return Err(TxIngressError::InvalidLedger(tx.ledger_id));
-            }
-        }
+        // Protocol fee structure checks:
+        // - Gossip path skips Publish API-only checks (fork-relative EMA/pricing context).
+        // - Term ledgers still validate perm_fee rejection and fee structure.
+        self.validate_ledger_fee_structure(&tx, ledger, false)?;
 
         // Check canonical funding to gate eviction priority without rejecting
         // fork-relative gossip when the mempool has spare capacity. An unfunded
@@ -254,45 +225,33 @@ impl Inner {
         // Validate funding against canonical chain (API only)
         self.validate_data_tx_funding(&tx).await?;
 
-        // Protocol fee structure checks (API only)
-        //
-        // Rationale:
-        // - When a user submits a tx via our API, we validate balance, EMA pricing, and fee
-        //   structure against our canonical view so the user gets immediate feedback if it's
-        //   malformed/underfunded.
-        // - When we receive a gossiped tx, it may belong to a different fork with a different
-        //   EMA/pricing context or account balance state. To avoid false rejections, we limit
-        //   validation for Gossip sources to signature + anchor checks only (performed above),
-        //   and skip balance/fee checks here.
-        match ledger {
-            DataLedger::Publish => {
-                // Publish ledger - permanent storage
-                self.validate_fee_structure_api_only(&tx)?;
-            }
-            DataLedger::OneYear | DataLedger::ThirtyDay => {
-                // Term-only ledgers must not carry a perm_fee
-                if tx.perm_fee.is_some() {
-                    return Err(TxIngressError::FundMisalignment(
-                        "Term-only ledger transactions must not have a perm_fee".to_string(),
-                    ));
-                }
-                // Validate term fee structure only
-                TermFeeCharges::new(tx.term_fee, &self.config.node_config.consensus_config())
-                    .map_err(|e| {
-                        TxIngressError::FundMisalignment(format!(
-                            "Invalid term fee structure: {}",
-                            e
-                        ))
-                    })?;
-            }
-            DataLedger::Submit => {
-                return Err(TxIngressError::InvalidLedger(tx.ledger_id));
-            }
-        }
+        // Protocol fee structure checks (API validates Publish fee structure too; gossip skips it)
+        self.validate_ledger_fee_structure(&tx, ledger, true)?;
 
         // Shared post-processing (API path already verified funding above)
         self.postprocess_data_ingress(&tx, expiry_height, true)
             .await
+    }
+
+    fn validate_ledger_fee_structure(
+        &self,
+        tx: &DataTransactionHeader,
+        ledger: DataLedger,
+        validate_publish: bool,
+    ) -> Result<(), TxIngressError> {
+        match ledger {
+            DataLedger::Publish if validate_publish => self.validate_fee_structure_api_only(tx),
+            DataLedger::Publish => Ok(()),
+            DataLedger::OneYear | DataLedger::ThirtyDay => validate_data_tx_fee_structure(
+                tx,
+                ledger,
+                irys_types::UnixTimestamp::from_secs(0),
+                &self.config,
+                false,
+            )
+            .map_err(map_fee_defect_to_ingress),
+            DataLedger::Submit => Err(TxIngressError::InvalidLedger(tx.ledger_id)),
+        }
     }
 
     /// Returns whether the signer has sufficient balance on the canonical chain (including
@@ -396,72 +355,33 @@ impl Inner {
         let ledger = DataLedger::try_from(tx.ledger_id)
             .map_err(|_| TxIngressError::InvalidLedger(tx.ledger_id))?;
 
-        if ledger == DataLedger::Submit {
-            return Err(TxIngressError::InvalidLedger(tx.ledger_id));
-        }
-        let expected_term_fee = self
-            .config
-            .required_term_fee_at(
-                ledger,
-                latest_block_timestamp_secs,
-                next_block_height,
-                tx.data_size,
-                pricing_ema,
-            )
-            .map_err(|e| {
-                TxIngressError::FundMisalignment(format!("Failed to calculate term fee: {}", e))
-            })?;
-
-        // Validate term fee: user-provided must be >= expected
-        if tx.term_fee < expected_term_fee {
-            tracing::warn!(
-                tx.id = %tx.id,
-                tx.term_fee = %tx.term_fee,
-                expected_term_fee = %expected_term_fee,
-                pricing_ema = %pricing_ema.amount,
-                "Data tx insufficient term_fee"
-            );
-
-            return Err(TxIngressError::FundMisalignment(format!(
-                "Insufficient term fee: provided {}, required {}",
-                tx.term_fee, expected_term_fee
-            )));
-        }
-
-        // For Publish ledger, validate perm fee
-        if let Ok(DataLedger::Publish) = DataLedger::try_from(tx.ledger_id) {
-            let perm_fee = tx.perm_fee.ok_or_else(|| {
-                TxIngressError::FundMisalignment("Publish tx missing perm_fee".to_string())
-            })?;
-
-            let expected_perm_fee = self
-                .config
-                .required_publish_perm_fee_at(
-                    latest_block_timestamp_secs,
-                    tx.data_size,
-                    pricing_ema,
-                    tx.term_fee.get(),
-                    expected_term_fee,
-                )
-                .map_err(|e| {
-                    TxIngressError::FundMisalignment(format!("Failed to calculate perm fee: {}", e))
-                })?;
-
-            // Validate perm fee: user-provided must be >= expected
-            if perm_fee < expected_perm_fee.amount {
-                tracing::warn!(
+        if let Err(defect) = validate_data_tx_ema_fees(
+            tx,
+            ledger,
+            next_block_height,
+            latest_block_timestamp_secs,
+            pricing_ema,
+            &self.config,
+            FeeCheckMode::Ingress,
+        ) {
+            match &defect {
+                DataTxFeeDefect::InsufficientTermFee { expected, .. } => tracing::warn!(
                     tx.id = %tx.id,
-                    tx.perm_fee = %perm_fee,
-                    expected_perm_fee = %expected_perm_fee.amount,
+                    tx.term_fee = %tx.term_fee,
+                    expected_term_fee = %expected,
+                    pricing_ema = %pricing_ema.amount,
+                    "Data tx insufficient term_fee"
+                ),
+                DataTxFeeDefect::InsufficientPermFee { expected, actual } => tracing::warn!(
+                    tx.id = %tx.id,
+                    tx.perm_fee = %actual,
+                    expected_perm_fee = %expected,
                     pricing_ema = %pricing_ema.amount,
                     "Data tx insufficient perm_fee"
-                );
-
-                return Err(TxIngressError::FundMisalignment(format!(
-                    "Insufficient perm fee: provided {}, required {}",
-                    perm_fee, expected_perm_fee.amount
-                )));
+                ),
+                _ => {}
             }
+            return Err(map_fee_defect_to_ingress(defect));
         }
 
         tracing::debug!(
@@ -540,15 +460,11 @@ impl Inner {
         &self,
         tx: &DataTransactionHeader,
     ) -> Result<(), TxIngressError> {
-        let actual_perm_fee = tx.perm_fee.ok_or(TxIngressError::Other(
-            "Perm fee must be present".to_string(),
-        ))?;
-
-        let actual_term_fee = tx.term_fee;
-
-        TermFeeCharges::new(actual_term_fee, &self.config.node_config.consensus_config()).map_err(
-            |e| TxIngressError::FundMisalignment(format!("Invalid term fee structure: {}", e)),
-        )?;
+        if tx.perm_fee.is_none() {
+            return Err(TxIngressError::Other(
+                "Perm fee must be present".to_string(),
+            ));
+        }
 
         // Get latest block's timestamp for hardfork params
         let latest_block_timestamp_secs = {
@@ -559,30 +475,14 @@ impl Inner {
                 .ok_or_else(|| TxIngressError::Other("Empty canonical chain".to_string()))?;
             last_block_entry.header().timestamp_secs()
         };
-        self.config
-            .ingress_proof_reward_pool_at(latest_block_timestamp_secs, actual_term_fee.get())
-            .and_then(|pool| PublishFeeCharges::new(actual_perm_fee, pool))
-            .map_err(|e| {
-                TxIngressError::FundMisalignment(format!("Invalid perm fee structure: {}", e))
-            })?;
-
-        Ok(())
-    }
-
-    pub async fn get_all_storage_tx(&self) -> HashMap<IrysTransactionId, DataTransactionHeader> {
-        let mut hash_map = HashMap::new();
-
-        // first flat_map all the storage transactions
-        // Get any DataTransaction from the valid storage txs
-        self.mempool_state
-            .all_valid_submit_ledgers_cloned()
-            .await
-            .into_values()
-            .for_each(|tx| {
-                hash_map.insert(tx.id, tx);
-            });
-
-        hash_map
+        validate_data_tx_fee_structure(
+            tx,
+            DataLedger::Publish,
+            latest_block_timestamp_secs,
+            &self.config,
+            true,
+        )
+        .map_err(map_fee_defect_to_ingress)
     }
 
     /// checks mempool and mdbx
@@ -599,6 +499,44 @@ impl Inner {
             Ok(Some(_)) => Ok(TxKnownStatus::Migrated),
             Ok(None) => Ok(TxKnownStatus::Unknown),
             Err(_) => Err(TxReadError::DatabaseError),
+        }
+    }
+}
+
+fn map_fee_defect_to_ingress(defect: DataTxFeeDefect) -> TxIngressError {
+    match defect {
+        DataTxFeeDefect::InvalidLedger(id) => TxIngressError::InvalidLedger(id),
+        DataTxFeeDefect::TermLedgerHasPermFee => TxIngressError::FundMisalignment(
+            "Term-only ledger transactions must not have a perm_fee".to_string(),
+        ),
+        DataTxFeeDefect::CascadeNotConfigured => {
+            TxIngressError::FundMisalignment("Cascade hardfork not configured".to_string())
+        }
+        DataTxFeeDefect::FeeCalculationFailed { kind, reason } => {
+            let label = match kind {
+                FeeKind::Term => "term",
+                FeeKind::Perm => "perm",
+            };
+            TxIngressError::FundMisalignment(format!("Failed to calculate {label} fee: {reason}"))
+        }
+        DataTxFeeDefect::MissingPermFee => {
+            TxIngressError::FundMisalignment("Publish tx missing perm_fee".to_string())
+        }
+        DataTxFeeDefect::InsufficientTermFee { expected, actual } => {
+            TxIngressError::FundMisalignment(format!(
+                "Insufficient term fee: provided {actual}, required {expected}"
+            ))
+        }
+        DataTxFeeDefect::InsufficientPermFee { expected, actual } => {
+            TxIngressError::FundMisalignment(format!(
+                "Insufficient perm fee: provided {actual}, required {expected}"
+            ))
+        }
+        DataTxFeeDefect::InvalidTermFeeStructure(reason) => {
+            TxIngressError::FundMisalignment(format!("Invalid term fee structure: {reason}"))
+        }
+        DataTxFeeDefect::InvalidPermFeeStructure(reason) => {
+            TxIngressError::FundMisalignment(format!("Invalid perm fee structure: {reason}"))
         }
     }
 }

@@ -9,7 +9,6 @@ use irys_database::DatabaseProvider;
 use irys_domain::{ChunkType, RecallChunks, StorageModule};
 use irys_efficient_sampling::Ranges;
 use irys_packing::{compute_entropy, xor_vec_u8_arrays_in_place};
-use irys_storage::ii;
 use irys_types::partition_resize::PartitionGeometry;
 use irys_types::{
     BlockHash, ChunkDataPath, Config, DataLedger, H256List, PartitionChunkOffset, SendTraced as _,
@@ -19,6 +18,7 @@ use irys_types::{
     partition_chunk_offset_ie, u256_from_le_bytes,
 };
 use irys_vdf::state::VdfStateReadonly;
+use nodit::interval::ii;
 use reth::tasks::shutdown::Shutdown;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -149,9 +149,6 @@ impl SolutionPauseGate {
 
 /// What the derive job must compare against the rebuilt path.
 enum DerivePlacement {
-    /// MDBX stores no placement identity on the derive path.
-    // MDBX-SUBMODULE-INDEX: delete this variant. MDBX stores no placement identity on the derive path. RocksDB v1 checks the stored row.
-    Skip,
     /// RocksDB v1 row for this offset.
     Check(irys_database::tx_path_derive::PlacementCheck),
     /// RocksDB v1 has no usable row. The job fails with this text.
@@ -224,14 +221,10 @@ fn check_startup_placement(
         pool.as_deref(),
     )?;
     let check = match placement {
-        DerivePlacement::Skip => None,
-        DerivePlacement::Check(check) => Some(check),
+        DerivePlacement::Check(check) => check,
         DerivePlacement::Missing(reason) => {
             return Err(eyre::eyre!("{reason}"));
         }
-    };
-    let Some(check) = check else {
-        return Ok(());
     };
     let tx_index =
         u32::try_from(derived.tx_index).map_err(|_| eyre::eyre!("tx index exceeds u32"))?;
@@ -598,19 +591,18 @@ impl PartitionMiningServiceInner {
         self.data_path_lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The index key is the partition offset.
-        let (stored_tx_path, data_path) =
-            match self.storage_module.read_tx_data_paths(offset, offset) {
-                Ok(paths) => paths.get(&offset).cloned().unwrap_or((None, None)),
-                Err(error) => {
-                    warn!(
-                        storage_module.id = self.storage_module.id,
-                        chunk_offset = offset.0,
-                        %error,
-                        "winning data chunk path lookup failed"
-                    );
-                    return None;
-                }
-            };
+        let (_, data_path) = match self.storage_module.read_tx_data_paths(offset, offset) {
+            Ok(paths) => paths.get(&offset).cloned().unwrap_or((None, None)),
+            Err(error) => {
+                warn!(
+                    storage_module.id = self.storage_module.id,
+                    chunk_offset = offset.0,
+                    %error,
+                    "winning data chunk path lookup failed"
+                );
+                return None;
+            }
+        };
         let Some(data_path) = data_path else {
             warn!(
                 storage_module.id = self.storage_module.id,
@@ -627,14 +619,8 @@ impl PartitionMiningServiceInner {
             );
             return None;
         };
-        let tx_path = if let Some(stored) = stored_tx_path {
-            // MDBX-SUBMODULE-INDEX: delete this arm. Only MDBX returns a stored data-chunk tx path. RocksDB v1 derives it.
-            TxPathSource::Stored(Some(stored))
-        } else {
-            let job = self.spawn_tx_path_derive(offset, &data_path, chunk_data)?;
-            TxPathSource::Derive(job)
-        };
-        Some((tx_path, data_path))
+        let job = self.spawn_tx_path_derive(offset, &data_path, chunk_data)?;
+        Some((TxPathSource::Derive(job), data_path))
     }
 
     /// Start a derive for `offset`. `None` when this miner has no consensus
@@ -690,7 +676,6 @@ impl PartitionMiningServiceInner {
                 );
                 return None;
             }
-            Some(DerivePlacement::Skip) => None,
             Some(DerivePlacement::Check(check)) => Some(check),
         };
         let Some(job) = TxPathJob::try_spawn(move || {
@@ -721,14 +706,9 @@ impl PartitionMiningServiceInner {
         Some(job)
     }
 
-    /// MDBX skips the placement check. RocksDB v1 requires the stored row.
+    /// RocksDB v1 requires the stored placement row.
     fn placement_for_derive(&self, offset: PartitionChunkOffset) -> Option<DerivePlacement> {
         let (_, submodule) = self.storage_module.get_submodule_for_offset(offset).ok()?;
-        // MDBX-SUBMODULE-INDEX: delete this arm. MDBX stores the tx path and skips the placement check.
-        if submodule.db.stores_tx_paths() {
-            return Some(DerivePlacement::Skip);
-        }
-        use irys_database::submodule::SubmoduleStore as _;
         Some(match submodule.db.view(|tx| tx.placement_at(offset)) {
             Ok(Some(placement)) => {
                 DerivePlacement::Check(irys_database::tx_path_derive::PlacementCheck {
@@ -1103,33 +1083,24 @@ impl PartitionMiningService {
 
         // Broadcast subscription channel
         let broadcast_rx = inner.service_senders.subscribe_mining_broadcast();
-
-        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-
         let storage_module_id = inner.storage_module.id;
-        let svc = Self {
-            shutdown: shutdown_rx,
-            state: inner,
-            cmd_rx,
-            broadcast_rx,
-        };
 
-        let handle = runtime_handle.spawn(
-            async move {
-                svc.start().await;
-            }
-            .instrument(tracing::info_span!("partition_mining_service", %storage_module_id)),
+        let svc_handle = crate::services::spawn_service_task(
+            "partition_mining_service",
+            &runtime_handle,
+            |shutdown| {
+                let svc = Self {
+                    shutdown,
+                    state: inner,
+                    cmd_rx,
+                    broadcast_rx,
+                };
+                async move { svc.start().await }
+                    .instrument(tracing::info_span!("partition_mining_service", %storage_module_id))
+            },
         );
 
-        let controller = PartitionMiningController { cmd_tx };
-
-        let svc_handle = TokioServiceHandle {
-            name: "partition_mining_service".to_string(),
-            handle,
-            shutdown_signal: shutdown_tx,
-        };
-
-        (controller, svc_handle)
+        (PartitionMiningController { cmd_tx }, svc_handle)
     }
 
     /// `handle_seeds` reads `chunks.dat` and then hashes the recall ranges.
@@ -1763,17 +1734,11 @@ mod tests {
     /// entropy chunk is still a solution.
     #[test]
     fn unplaced_data_chunk_does_not_stop_the_recall_scan() {
-        use irys_database::submodule::SubmoduleStore as _;
-
         let (_tmp, storage, mut inner, _header) =
             open_data_miner_for_index(U256::zero(), true, None, true);
         let first = PartitionChunkOffset::from(0);
         let second = PartitionChunkOffset::from(1);
         let submodule = storage.get_submodule(first).expect("submodule");
-        assert!(
-            !submodule.db.stores_tx_paths(),
-            "RocksDB v1 stores no tx path, so a data win derives"
-        );
         assert!(
             submodule
                 .db
@@ -2153,8 +2118,6 @@ mod tests {
     /// A proof for chunk 0 must not bind there.
     #[test]
     fn mining_reads_the_chunk_index_from_the_placement() {
-        use irys_database::submodule::SubmoduleStore as _;
-
         let chunk_size = 32_usize;
         let data = [7_u8, 8, 7, 9]
             .iter()
@@ -2433,8 +2396,6 @@ mod tests {
 
     #[test]
     fn startup_derive_checks_assigned_drive_without_a_seed_and_parked_drive_on_a_seed() {
-        use irys_database::submodule::SubmoduleStore as _;
-
         let (assigned_tmp, assigned_storage, _inner, assigned_header) =
             open_data_miner(U256::zero(), true);
         let assigned_header = assigned_header.expect("indexed header");

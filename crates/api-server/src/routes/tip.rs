@@ -1,6 +1,6 @@
 use crate::{ApiState, error::ApiError};
+use actix_web::http::StatusCode;
 use actix_web::{HttpResponse, ResponseError as _, http::header::ContentType, web};
-use awc::http::StatusCode;
 use irys_domain::get_canonical_chain;
 use irys_types::{H256, U256};
 

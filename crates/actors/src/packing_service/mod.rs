@@ -662,11 +662,10 @@ mod tests {
 
     use irys_domain::{ChunkType, StorageModule, StorageModuleInfo};
     use irys_packing::capacity_single::compute_entropy_chunk;
-    use irys_storage::ie;
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::{
         Config, ConsensusConfig, NodeConfig, PartitionChunkOffset, PartitionChunkRange,
-        StorageSyncConfig, ii,
+        StorageSyncConfig, ie, ii,
         partition::{PartitionAssignment, PartitionHash},
     };
     use tokio::sync::Semaphore;

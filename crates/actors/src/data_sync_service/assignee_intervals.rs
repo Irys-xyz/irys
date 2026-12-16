@@ -207,8 +207,23 @@ struct PeerState {
 }
 
 impl PeerState {
+    fn unknown(now: Instant) -> Self {
+        Self {
+            scan: PeerHint::Unknown { retry_at: now },
+            head: PeerHint::Unknown { retry_at: now },
+            window: HINT_WINDOW_CHUNKS,
+        }
+    }
+
     fn knowns(&self) -> impl Iterator<Item = &Known> {
         self.scan.known().into_iter().chain(self.head.known())
+    }
+
+    fn hint_mut(&mut self, kind: WindowKind) -> &mut PeerHint {
+        match kind {
+            WindowKind::Scan => &mut self.scan,
+            WindowKind::Head => &mut self.head,
+        }
     }
 }
 
@@ -255,42 +270,41 @@ impl AssigneeIntervals {
             max_offset,
         );
         let mut planned = Vec::new();
-        let take_seq = || NEXT_FETCH_SEQ.fetch_add(1, Ordering::Relaxed);
-        for &peer in assignees {
-            let state = self.peers.entry(peer).or_insert(PeerState {
-                scan: PeerHint::Unknown { retry_at: now },
-                head: PeerHint::Unknown { retry_at: now },
-                window: HINT_WINDOW_CHUNKS,
+        let mut queue = |hint: &mut PeerHint, peer, start, end, kind| {
+            let seq = NEXT_FETCH_SEQ.fetch_add(1, Ordering::Relaxed);
+            hint.begin_fetch(seq, now);
+            planned.push(WindowFetch {
+                peer,
+                start,
+                end,
+                kind,
+                seq,
             });
+        };
+        for &peer in assignees {
+            let state = self
+                .peers
+                .entry(peer)
+                .or_insert_with(|| PeerState::unknown(now));
             let window = state.window;
             let (start, end) = window_at(cursor, max_offset, window, reverse);
             if state.scan.due(now, |known| {
                 near_window_edge(known, cursor, window, reverse)
             }) {
-                let seq = take_seq();
-                state.scan.begin_fetch(seq, now);
-                planned.push(WindowFetch {
-                    peer,
-                    start,
-                    end,
-                    kind: WindowKind::Scan,
-                    seq,
-                });
+                queue(&mut state.scan, peer, start, end, WindowKind::Scan);
             }
             // While the scan window reaches the head it answers for the head
             // band too. So does a full list from an older peer: fetching it
             // again for the head window would download the same list twice.
             let scan_is_full_list = state.scan.known().is_some_and(|known| known.full_list);
             if end < head_window.1 && !scan_is_full_list && state.head.due(now, |_| false) {
-                let seq = take_seq();
-                state.head.begin_fetch(seq, now);
-                planned.push(WindowFetch {
+                queue(
+                    &mut state.head,
                     peer,
-                    start: head_window.0,
-                    end: head_window.1,
-                    kind: WindowKind::Head,
-                    seq,
-                });
+                    head_window.0,
+                    head_window.1,
+                    WindowKind::Head,
+                );
             }
         }
         planned
@@ -308,13 +322,9 @@ impl AssigneeIntervals {
         let Some(state) = self.peers.get_mut(&fetch.peer) else {
             return;
         };
-        let hint = match fetch.kind {
-            WindowKind::Scan => &mut state.scan,
-            WindowKind::Head => &mut state.head,
-        };
         // Only the fetch this window is waiting for may fill it. A late answer
         // to a fetch that timed out, or one a newer fetch replaced, is dropped.
-        let (started, prior) = match hint {
+        let (started, prior) = match state.hint_mut(fetch.kind) {
             PeerHint::Fetching {
                 seq,
                 started,
@@ -336,15 +346,11 @@ impl AssigneeIntervals {
         let known = result
             .ok()
             .and_then(|page| into_known(page, fetch.start, head, self.frontier_margin, started));
-        let hint = match fetch.kind {
-            WindowKind::Scan => &mut state.scan,
-            WindowKind::Head => &mut state.head,
-        };
         // A failed or unusable answer keeps the previous one while it is not
         // too old, and waits before asking again. Dropping it would make the
         // scan probe, and dispatch ask, offsets the peer already answered for.
         let retry_at = now + HINT_RETRY_AFTER_FAILURE;
-        *hint = match known {
+        *state.hint_mut(fetch.kind) = match known {
             Some(known) => PeerHint::Known(known),
             None => match prior
                 .filter(|prior| now.saturating_duration_since(prior.fetched_at) < HINT_MAX_STALE)
@@ -374,18 +380,17 @@ impl AssigneeIntervals {
         if assignees.is_empty() || start > end {
             return unknown;
         }
-        let mut per_peer: Vec<Vec<&Known>> = Vec::with_capacity(assignees.len());
+        let mut per_peer: Vec<[Option<&Known>; 2]> = Vec::with_capacity(assignees.len());
         let mut cuts = vec![start];
         for peer in assignees {
-            let knowns: Vec<&Known> = self
-                .peers
-                .get(peer)
-                .map(|state| state.knowns().collect())
-                .unwrap_or_default();
-            if knowns.is_empty() {
+            let Some(state) = self.peers.get(peer) else {
+                return unknown;
+            };
+            let pair = [state.scan.known(), state.head.known()];
+            if pair.iter().all(Option::is_none) {
                 return unknown;
             }
-            for known in &knowns {
+            for known in pair.into_iter().flatten() {
                 for edge in [Some(known.covers.0), known.covers.1.checked_add(1)]
                     .into_iter()
                     .flatten()
@@ -395,7 +400,7 @@ impl AssigneeIntervals {
                     }
                 }
             }
-            per_peer.push(knowns);
+            per_peer.push(pair);
         }
         cuts.sort_unstable();
         cuts.dedup();
@@ -404,26 +409,22 @@ impl AssigneeIntervals {
         for (index, &low) in cuts.iter().enumerate() {
             let high = cuts.get(index + 1).map_or(end, |next| next - 1);
             let mut covering: Vec<&Known> = Vec::new();
-            let answered = per_peer.iter().all(|knowns| {
+            let answered = per_peer.iter().all(|pair| {
                 let before = covering.len();
                 covering.extend(
-                    knowns
-                        .iter()
+                    pair.iter()
+                        .flatten()
                         .copied()
                         .filter(|known| known.covers.0 <= low && high <= known.covers.1),
                 );
                 covering.len() > before
             });
-            let pieces = if answered {
-                split_by_claims(&covering, low, high)
-            } else {
-                vec![(low, high, Coverage::Unknown)]
-            };
-            for piece in pieces {
-                match segments.last_mut() {
-                    Some(last) if last.2 == piece.2 && last.1 + 1 == piece.0 => last.1 = piece.1,
-                    _ => segments.push(piece),
+            if answered {
+                for (s, e, cov) in split_by_claims(&covering, low, high) {
+                    push_segment(&mut segments, s, e, cov);
                 }
+            } else {
+                push_segment(&mut segments, low, high, Coverage::Unknown);
             }
         }
         segments
@@ -467,11 +468,10 @@ impl AssigneeIntervals {
         data: Vec<(u32, u32)>,
         now: Instant,
     ) {
-        let state = self.peers.entry(peer).or_insert(PeerState {
-            scan: PeerHint::Unknown { retry_at: now },
-            head: PeerHint::Unknown { retry_at: now },
-            window: HINT_WINDOW_CHUNKS,
-        });
+        let state = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerState::unknown(now));
         let known = PeerHint::Known(Known {
             covers,
             data,
@@ -481,10 +481,19 @@ impl AssigneeIntervals {
             full_list: false,
             next_attempt: None,
         });
-        match kind {
-            WindowKind::Scan => state.scan = known,
-            WindowKind::Head => state.head = known,
-        }
+        *state.hint_mut(kind) = known;
+    }
+}
+
+fn push_segment(
+    segments: &mut Vec<(u32, u32, Coverage)>,
+    start: u32,
+    end: u32,
+    coverage: Coverage,
+) {
+    match segments.last_mut() {
+        Some(last) if last.2 == coverage && last.1 + 1 == start => last.1 = end,
+        _ => segments.push((start, end, coverage)),
     }
 }
 
@@ -514,19 +523,18 @@ fn split_by_claims(knowns: &[&Known], low: u32, high: u32) -> Vec<(u32, u32, Cov
             continue;
         }
         if run_start > position {
-            segments.push((position, run_start - 1, Coverage::Unclaimed));
+            push_segment(&mut segments, position, run_start - 1, Coverage::Unclaimed);
         }
-        let claimed_from = run_start.max(position);
-        match segments.last_mut() {
-            Some(last) if last.2 == Coverage::Claimed && last.1 + 1 == claimed_from => {
-                last.1 = run_end;
-            }
-            _ => segments.push((claimed_from, run_end, Coverage::Claimed)),
-        }
+        push_segment(
+            &mut segments,
+            run_start.max(position),
+            run_end,
+            Coverage::Claimed,
+        );
         next = run_end.checked_add(1).filter(|offset| *offset <= high);
     }
     if let Some(position) = next {
-        segments.push((position, high, Coverage::Unclaimed));
+        push_segment(&mut segments, position, high, Coverage::Unclaimed);
     }
     segments
 }
@@ -630,29 +638,22 @@ pub(crate) async fn fetch_window(
         if covered >= end {
             break;
         }
-        let Ok(next) = fetcher
+        let Ok(DataIntervalsPage {
+            intervals,
+            coverage: coverage @ IntervalsCoverage::Window { assigned: true, .. },
+        }) = fetcher
             .fetch_data_intervals(slot_index, covered + 1, end, api_addr, timeout)
             .await
         else {
             break;
         };
-        let IntervalsCoverage::Window {
-            end: next_end,
-            assigned: true,
-        } = next.coverage
-        else {
-            break;
-        };
-        for run in next.intervals {
+        for run in intervals {
             match page.intervals.last_mut() {
                 Some(last) if last.1.checked_add(1) == Some(run.0) => last.1 = run.1,
                 _ => page.intervals.push(run),
             }
         }
-        page.coverage = IntervalsCoverage::Window {
-            end: next_end,
-            assigned: true,
-        };
+        page.coverage = coverage;
     }
     Ok(page)
 }

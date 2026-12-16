@@ -8,8 +8,8 @@ use irys_types::{DataLedger, NodeConfig, UnixTimestamp};
 /// - OneYear / ThirtyDay / Publish ledger metadata (`proofs`, `required_proof_count`, `expires`) matches spec.
 #[test_log::test(tokio::test)]
 async fn cascade_pre_genesis_activation_ledger_shape_and_migration() -> eyre::Result<()> {
-    use irys_config::submodules::StorageSubmodulesConfig;
     use irys_types::hardfork_config::Cascade;
+    use irys_types::submodules::StorageSubmodulesConfig;
 
     let seconds_to_wait = 20;
     let num_blocks_in_epoch = 4_u64;
@@ -135,8 +135,8 @@ async fn cascade_pre_genesis_activation_ledger_shape_and_migration() -> eyre::Re
 /// newly mined epoch blocks are cascade-active (no wall-clock race).
 #[test_log::test(tokio::test)]
 async fn heavy_cascade_midchain_activation_seeds_term_ledger_slots() -> eyre::Result<()> {
-    use irys_config::submodules::StorageSubmodulesConfig;
     use irys_types::hardfork_config::{Cascade, Delta};
+    use irys_types::submodules::StorageSubmodulesConfig;
     use irys_types::{BoundedFee, LedgerChunkOffset};
 
     // 4-block epochs leave room to include a term tx and migrate its block to

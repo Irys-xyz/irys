@@ -1,15 +1,12 @@
 use crate::{ApiClient, IrysApiClient, Method};
 use eyre::OptionExt as _;
-pub use irys_api_server::routes::block::BlockParam;
 use irys_api_server::routes::{
     anchor::AnchorResponse,
     price::PriceInfo,
     tx::{IngressStatus, PromotionStatus},
 };
-pub use irys_types::CombinedBlockHeader;
 use irys_types::{
-    Base64, BlockHash, ChunkFormat, DataCommitment, DataLedger, DataTransaction, H256,
-    TxChunkOffset, UnpackedChunk,
+    Base64, BlockHash, DataLedger, DataTransaction, H256, TxChunkOffset, UnpackedChunk,
 };
 use std::{
     net::SocketAddr,
@@ -21,12 +18,6 @@ use tracing::debug;
 /// Trait defining the interface for the extended API client
 #[async_trait::async_trait]
 pub trait ApiClientExt: ApiClient {
-    async fn get_block_by_param(
-        &self,
-        peer: SocketAddr,
-        param: BlockParam,
-    ) -> eyre::Result<CombinedBlockHeader>;
-
     async fn upload_chunks(&self, peer: SocketAddr, tx: &DataTransaction) -> eyre::Result<()>;
 
     async fn upload_chunks_iter(
@@ -57,35 +48,11 @@ pub trait ApiClientExt: ApiClient {
         data_size: u64,
     ) -> eyre::Result<PriceInfo>;
 
-    async fn get_chunk(
-        &self,
-        peer: SocketAddr,
-        ledger: DataLedger,
-        data_commitment: DataCommitment,
-        offset: u32, // data relative offset
-    ) -> eyre::Result<ChunkFormat>;
-
     async fn get_anchor(&self, peer: SocketAddr) -> eyre::Result<BlockHash>;
 }
 
 #[async_trait::async_trait]
 impl ApiClientExt for IrysApiClient {
-    async fn get_block_by_param(
-        &self,
-        peer: SocketAddr,
-        param: BlockParam,
-    ) -> eyre::Result<CombinedBlockHeader> {
-        let r = self
-            .make_request::<CombinedBlockHeader, _>(
-                peer,
-                Method::GET,
-                &format!("/block/{param}"),
-                None::<&()>,
-            )
-            .await?;
-        r.ok_or_eyre("unable to get block header")
-    }
-
     async fn upload_chunks(&self, peer: SocketAddr, tx: &DataTransaction) -> eyre::Result<()> {
         for chunk in tx.data_chunks()? {
             let _response = self
@@ -183,24 +150,6 @@ impl ApiClientExt for IrysApiClient {
             )
             .await?;
         response.ok_or_eyre("unable to get price info")
-    }
-
-    async fn get_chunk(
-        &self,
-        peer: SocketAddr,
-        ledger_id: DataLedger,
-        data_commitment: DataCommitment,
-        offset: u32, // data relative offset
-    ) -> eyre::Result<ChunkFormat> {
-        let ledger_num = u32::from(ledger_id);
-        self.make_request(
-            peer,
-            Method::GET,
-            &format!("/chunk/data-commitment/{ledger_num}/{data_commitment}/{offset}"),
-            None::<&()>,
-        )
-        .await?
-        .ok_or_eyre("Unable to fetch chunk")
     }
 
     async fn get_anchor(&self, peer: SocketAddr) -> eyre::Result<BlockHash> {

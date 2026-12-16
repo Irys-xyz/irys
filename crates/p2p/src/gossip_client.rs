@@ -14,10 +14,9 @@ use irys_domain::{PeerList, ScoreDecreaseReason, ScoreIncreaseReason};
 use irys_types::v2::{GossipDataRequestV2, GossipDataV2};
 use irys_types::{
     BlockBody, BlockHash, BlockIndexItem, BlockIndexQuery, DATA_REQUEST_RETRIES, GossipCacheKey,
-    H256, HandshakeRequest, HandshakeRequestV2, HandshakeResponseV1, HandshakeResponseV2,
-    IrysAddress, IrysBlockHeader, IrysPeerId, IrysTransactionCommon as _, IrysTransactionResponse,
-    NodeInfo, PeerAddress, PeerListItem, PeerNetworkError, PeerResponse, ProtocolVersion,
-    SealedBlock, UnpackedChunk,
+    H256, HandshakeRequestV2, IrysAddress, IrysBlockHeader, IrysPeerId, IrysTransactionCommon as _,
+    IrysTransactionResponse, NodeInfo, PeerAddress, PeerListItem, PeerNetworkError, PeerResponse,
+    ProtocolVersion, SealedBlock, UnpackedChunk,
 };
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use opentelemetry::propagation::Injector;
@@ -109,12 +108,96 @@ impl LazyPreserialized {
     }
 }
 
-/// Builds the base gossip URL for a given peer address and protocol version,
-/// e.g. `http://<addr>/gossip` for V1 or `http://<addr>/gossip/v2` for V2.
-fn gossip_base_url(addr: &SocketAddr, version: ProtocolVersion) -> String {
-    match version {
-        ProtocolVersion::V1 => format!("http://{}/gossip", addr),
-        ProtocolVersion::V2 => format!("http://{}/gossip/v2", addr),
+/// Builds the V2 base gossip URL for a peer address (`http://<addr>/gossip/v2`).
+fn gossip_base_url(addr: &SocketAddr) -> String {
+    format!("http://{addr}/gossip/v2")
+}
+
+fn gossip_url(addr: &SocketAddr, route: GossipRoutes) -> String {
+    match route {
+        // `/gossip/protocol_version` is the version-agnostic discovery route.
+        GossipRoutes::ProtocolVersion => format!("http://{addr}/gossip{route}"),
+        GossipRoutes::Transaction
+        | GossipRoutes::CommitmentTx
+        | GossipRoutes::Chunk
+        | GossipRoutes::ChunkAnnounce
+        | GossipRoutes::ChunkFetch
+        | GossipRoutes::Block
+        | GossipRoutes::BlockBody
+        | GossipRoutes::IngressProof
+        | GossipRoutes::ExecutionPayload
+        | GossipRoutes::GetData
+        | GossipRoutes::PullData
+        | GossipRoutes::Handshake
+        | GossipRoutes::Health
+        | GossipRoutes::StakeAndPledgeWhitelist
+        | GossipRoutes::Info
+        | GossipRoutes::PeerList
+        | GossipRoutes::BlockIndex => format!("{}{}", gossip_base_url(addr), route),
+    }
+}
+
+pub(crate) fn rejection_detail(reason: &RejectionReason, context_suffix: &str) -> String {
+    match reason {
+        RejectionReason::HandshakeRequired(_) => "requires a handshake".to_string(),
+        RejectionReason::GossipDisabled => "has gossip disabled".to_string(),
+        RejectionReason::InvalidData => "reported invalid data".to_string(),
+        RejectionReason::RateLimited => format!("rate limited the request{context_suffix}"),
+        RejectionReason::UnableToVerifyOrigin => {
+            format!("unable to verify our origin{context_suffix}")
+        }
+        RejectionReason::InvalidCredentials
+        | RejectionReason::ProtocolMismatch
+        | RejectionReason::ChainIdMismatch => format!("rejected with {reason:?}"),
+        RejectionReason::UnsupportedProtocolVersion(version) => {
+            format!("doesn't support protocol version {version:?}")
+        }
+        RejectionReason::UnsupportedFeature => "doesn't support the requested feature".to_string(),
+    }
+}
+
+fn map_handshake_rejection(
+    peer: SocketAddr,
+    reason: RejectionReason,
+) -> Result<PeerResponse, GossipClientError> {
+    match reason {
+        RejectionReason::InvalidCredentials => Ok(PeerResponse::Rejected(
+            irys_types::version::RejectedResponse {
+                reason: irys_types::version::RejectionReason::InvalidCredentials,
+                message: Some("Invalid credentials provided".to_string()),
+                retry_after: None,
+            },
+        )),
+        RejectionReason::ProtocolMismatch => Ok(PeerResponse::Rejected(
+            irys_types::version::RejectedResponse {
+                reason: irys_types::version::RejectionReason::ProtocolMismatch,
+                message: Some("Protocol mismatch".to_string()),
+                retry_after: None,
+            },
+        )),
+        // A chain-ID mismatch is terminal: the peer is on a different
+        // network and retrying won't help. Surface it as a rejection
+        // (not a retryable request error) so we stop announcing to it.
+        RejectionReason::ChainIdMismatch => Ok(PeerResponse::Rejected(
+            irys_types::version::RejectedResponse {
+                reason: irys_types::version::RejectionReason::NetworkMismatch,
+                message: Some("Chain ID mismatch — peer is on a different network".to_string()),
+                retry_after: None,
+            },
+        )),
+        // Backpressure, not a fault: the peer is up and asking us to
+        // come back later, so the caller backs off and retries rather
+        // than recording an unexplained request failure.
+        RejectionReason::RateLimited => Err(GossipClientError::RateLimited(peer.to_string())),
+        RejectionReason::HandshakeRequired(_)
+        | RejectionReason::GossipDisabled
+        | RejectionReason::InvalidData
+        | RejectionReason::UnableToVerifyOrigin
+        | RejectionReason::UnsupportedProtocolVersion(_)
+        | RejectionReason::UnsupportedFeature => Err(GossipClientError::GetRequest(
+            peer.to_string(),
+            format!("Unexpected rejection reason: {:?}", reason),
+        )),
     }
 }
 
@@ -159,27 +242,17 @@ fn pull_rejection_reason(reason: &RejectionReason) -> &'static str {
 /// Gives finer resolution than [`gossip_error_type`] by unpacking the wrapped
 /// [`PeerNetworkError`] variants we care about for pull diagnostics.
 fn pull_failure_reason(err: &GossipError) -> &'static str {
-    match err {
-        GossipError::CircuitBreakerOpen(_) => "circuit_breaker_open",
-        GossipError::Network(_) => "network",
-        GossipError::InvalidPeer(_) => "invalid_peer",
-        GossipError::Cache(_) => "cache",
-        GossipError::Internal(_) => "internal",
-        GossipError::InvalidData(_) => "invalid_data",
-        GossipError::BlockPool(_) => "block_pool",
-        GossipError::TransactionIsAlreadyHandled => "already_handled",
-        GossipError::CommitmentValidation(_) => "commitment_validation",
-        GossipError::PeerNetwork(inner) => match inner {
-            PeerNetworkError::NoPeersAvailable => "no_peers_available",
-            PeerNetworkError::FailedToRequestData(_) => "failed_to_request_data",
-            PeerNetworkError::UnexpectedData(_) => "unexpected_data",
-            PeerNetworkError::InvalidBlockBody { .. } => "invalid_block_body",
-            PeerNetworkError::Database(_)
-            | PeerNetworkError::InternalSendError(_)
-            | PeerNetworkError::OtherInternalError(_) => "peer_network_other",
-        },
-        GossipError::RateLimited => "rate_limited",
-        GossipError::Advisory(_) => "advisory",
+    let GossipError::PeerNetwork(inner) = err else {
+        return gossip_error_type(err);
+    };
+    match inner {
+        PeerNetworkError::NoPeersAvailable => "no_peers_available",
+        PeerNetworkError::FailedToRequestData(_) => "failed_to_request_data",
+        PeerNetworkError::UnexpectedData(_) => "unexpected_data",
+        PeerNetworkError::InvalidBlockBody { .. } => "invalid_block_body",
+        PeerNetworkError::Database(_)
+        | PeerNetworkError::InternalSendError(_)
+        | PeerNetworkError::OtherInternalError(_) => "peer_network_other",
     }
 }
 
@@ -226,6 +299,22 @@ fn traced_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     inject_trace_context(&mut headers);
     headers
+}
+
+/// `error` followed by each `source()` in its chain, joined by `": "`.
+///
+/// reqwest 0.12 leaves the cause out of `Display` (for example "connection
+/// refused" under "error sending request"), so a bare `to_string()` would
+/// drop it from logs and peer errors.
+fn reqwest_error_chain(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 /// Response time threshold for fast responses (deserving extra reward)
@@ -319,7 +408,6 @@ fn gossip_error_type(err: &GossipError) -> &'static str {
     match err {
         GossipError::Network(_) => "network",
         GossipError::InvalidPeer(_) => "invalid_peer",
-        GossipError::Cache(_) => "cache",
         GossipError::Internal(_) => "internal",
         GossipError::InvalidData(_) => "invalid_data",
         GossipError::BlockPool(_) => "block_pool",
@@ -462,7 +550,10 @@ impl GossipClient {
         let mut buf = Vec::new();
         let mut total = 0_u64;
         loop {
-            let next = response.chunk().await.map_err(|err| err.to_string())?;
+            let next = response
+                .chunk()
+                .await
+                .map_err(|err| reqwest_error_chain(&err))?;
             let Some(chunk) = next else {
                 break;
             };
@@ -480,11 +571,6 @@ impl GossipClient {
         &self,
     ) -> irys_utils::circuit_breaker::CircuitBreakerMetrics<IrysPeerId> {
         self.circuit_breaker.metrics()
-    }
-
-    /// Cleanup stale circuit breakers that haven't been accessed recently
-    pub fn cleanup_stale_circuit_breakers(&self) {
-        self.circuit_breaker.cleanup_stale();
     }
 
     fn check_circuit_breaker(&self, peer: &IrysPeerId) -> GossipResult<()> {
@@ -518,6 +604,79 @@ impl GossipClient {
         &self.circuit_breaker
     }
 
+    async fn read_capped_json<T: serde::de::DeserializeOwned>(
+        &self,
+        peer: SocketAddr,
+        response: reqwest::Response,
+    ) -> Result<T, GossipClientError> {
+        let bytes = self
+            .read_capped_bytes(response)
+            .await
+            .map_err(|error| GossipClientError::GetJsonResponsePayload(peer.to_string(), error))?;
+        serde_json::from_slice(&bytes).map_err(|error| {
+            GossipClientError::GetJsonResponsePayload(peer.to_string(), error.to_string())
+        })
+    }
+
+    async fn send_client_gossip_request<T: serde::de::DeserializeOwned>(
+        &self,
+        peer: SocketAddr,
+        request: reqwest::RequestBuilder,
+    ) -> Result<GossipResponse<T>, GossipClientError> {
+        let response = request
+            .headers(traced_headers())
+            .send()
+            .await
+            .map_err(|error| {
+                GossipClientError::GetRequest(peer.to_string(), reqwest_error_chain(&error))
+            })?;
+
+        if !response.status().is_success() {
+            return Err(GossipClientError::GetRequest(
+                peer.to_string(),
+                response.status().to_string(),
+            ));
+        }
+
+        self.read_capped_json(peer, response).await
+    }
+
+    fn unwrap_accepted_gossip_response<T>(
+        peer: SocketAddr,
+        response: GossipResponse<T>,
+    ) -> Result<T, GossipClientError> {
+        match response {
+            GossipResponse::Accepted(value) => Ok(value),
+            GossipResponse::Rejected(reason) => Err(GossipClientError::GetRequest(
+                peer.to_string(),
+                format!("Request rejected: {:?}", reason),
+            )),
+        }
+    }
+
+    /// Retry a push/announce operation with exponential backoff while the peer
+    /// is rate-limiting.
+    async fn retry_while_rate_limited<T, F, Fut>(
+        &self,
+        mut op: F,
+        is_rate_limited: impl Fn(&T) -> bool,
+    ) -> T
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let mut attempt = 0_u32;
+        loop {
+            let result = op().await;
+            if !is_rate_limited(&result) || attempt == PUSH_BACKPRESSURE_RETRIES {
+                return result;
+            }
+            let shift = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
+            tokio::time::sleep(self.push_backpressure_backoff.saturating_mul(shift)).await;
+            attempt = attempt.saturating_add(1);
+        }
+    }
+
     /// Request a specific data to be gossiped. Returns true if the peer has the data,
     /// and false if it doesn't.
     pub async fn make_get_data_request_and_update_the_score(
@@ -530,37 +689,13 @@ impl GossipClient {
 
         let start_time = std::time::Instant::now();
 
-        let res = if peer.1.protocol_version == irys_types::ProtocolVersion::V1 {
-            if let GossipDataRequestV2::BlockBody(_) = requested_data {
-                return Ok(GossipResponse::Rejected(
-                    RejectionReason::UnsupportedFeature,
-                ));
-            }
-
-            if let Some(req_v1) = requested_data.to_v1() {
-                let wire_req: wire_types::GossipDataRequestV1 = req_v1.into();
-                self.send_data_internal(
-                    &peer.1.address.gossip,
-                    GossipRoutes::GetData,
-                    &wire_req,
-                    ProtocolVersion::V1,
-                )
-                .await
-            } else {
-                Ok(GossipResponse::Rejected(
-                    RejectionReason::UnsupportedFeature,
-                ))
-            }
-        } else {
-            let wire_req: wire_types::GossipDataRequestV2 = requested_data.into();
-            self.send_data_internal(
+        let res = self
+            .send_data_internal(
                 &peer.1.address.gossip,
                 GossipRoutes::GetData,
-                &wire_req,
-                ProtocolVersion::V2,
+                &requested_data,
             )
-            .await
-        };
+            .await;
 
         let response_time = start_time.elapsed();
         Self::handle_data_retrieval_score(
@@ -573,84 +708,6 @@ impl GossipClient {
         res
     }
 
-    async fn pull_block_body_from_v1_peer(
-        &self,
-        peer: &(IrysPeerId, PeerListItem),
-        header: &IrysBlockHeader,
-        peer_list: &PeerList,
-    ) -> GossipResult<GossipResponse<Option<GossipDataV2>>> {
-        let commitment_tx_ids = header.commitment_tx_ids();
-        let Ok(data_tx_ids_map) = header.get_data_ledger_tx_ids() else {
-            return Ok(GossipResponse::Rejected(RejectionReason::InvalidData));
-        };
-        let data_tx_ids: Vec<H256> = data_tx_ids_map.values().flatten().copied().collect();
-
-        let mut commitment_transactions = Vec::new();
-        let mut data_transactions = Vec::new();
-
-        // Pull commitment transactions. The outer body pull already
-        // admitted this peer. Another trial here would burn the window
-        // on the transactions inside one body.
-        for &tx_id in commitment_tx_ids {
-            match self
-                .pull_admitted_transaction_from_peer(tx_id, peer, peer_list)
-                .await
-            {
-                Ok((_, IrysTransactionResponse::Commitment(tx))) => {
-                    commitment_transactions.push(tx)
-                }
-                Ok((_, IrysTransactionResponse::Storage(_))) => {
-                    return Ok(GossipResponse::Rejected(RejectionReason::InvalidData));
-                }
-                Err(err) => {
-                    debug!("Failed to pull commitment tx {}: {:?}", tx_id, err);
-                    return Ok(GossipResponse::Accepted(None));
-                }
-            }
-        }
-
-        // Pull data transactions. Same as the commitment loop: do not
-        // admit the peer again.
-        for tx_id in data_tx_ids {
-            match self
-                .pull_admitted_transaction_from_peer(tx_id, peer, peer_list)
-                .await
-            {
-                Ok((_, IrysTransactionResponse::Storage(tx))) => data_transactions.push(tx),
-                Ok((_, IrysTransactionResponse::Commitment(_))) => {
-                    return Ok(GossipResponse::Rejected(RejectionReason::InvalidData));
-                }
-                Err(err) => {
-                    debug!("Failed to pull data tx {}: {:?}", tx_id, err);
-                    return Ok(GossipResponse::Accepted(None));
-                }
-            }
-        }
-
-        let block_body = BlockBody {
-            block_hash: header.block_hash,
-            data_transactions,
-            commitment_transactions,
-        };
-
-        Ok(GossipResponse::Accepted(Some(GossipDataV2::BlockBody(
-            Arc::new(block_body),
-        ))))
-    }
-
-    /// Request specific data from the peer. Returns the data right away if the peer has it
-    /// and updates the peer's score based on the result.
-    async fn pull_primitive_data_and_update_the_score(
-        &self,
-        peer: &(IrysPeerId, PeerListItem),
-        requested_data: GossipDataRequestV2,
-        peer_list: &PeerList,
-    ) -> GossipResult<GossipResponse<Option<GossipDataV2>>> {
-        self.admit_pull(&peer.0, false)?;
-        self.fetch_primitive_and_score(peer, requested_data, peer_list)
-            .await
-    }
-
     /// The pull itself. The caller has already admitted the peer, so this
     /// must not take another trial for the same request.
     async fn fetch_primitive_and_score(
@@ -661,56 +718,13 @@ impl GossipClient {
     ) -> GossipResult<GossipResponse<Option<GossipDataV2>>> {
         let start_time = std::time::Instant::now();
 
-        let res: GossipResult<GossipResponse<Option<GossipDataV2>>> =
-            if peer.1.protocol_version == irys_types::ProtocolVersion::V1 {
-                // BlockBody does not exist in V1 - reject early for safety
-                if matches!(requested_data, GossipDataRequestV2::BlockBody(_)) {
-                    return Ok(GossipResponse::Rejected(
-                        RejectionReason::UnsupportedFeature,
-                    ));
-                }
-                if let Some(req_v1) = requested_data.to_v1() {
-                    let wire_req: wire_types::GossipDataRequestV1 = req_v1.into();
-                    let res_v1: GossipResult<GossipResponse<Option<wire_types::GossipDataV1>>> =
-                        self.send_data_internal(
-                            &peer.1.address.gossip,
-                            GossipRoutes::PullData,
-                            &wire_req,
-                            ProtocolVersion::V1,
-                        )
-                        .await;
-
-                    res_v1.map(|response| match response {
-                        GossipResponse::Accepted(maybe_data) => {
-                            GossipResponse::Accepted(maybe_data.map(|wire| {
-                                let canonical: irys_types::v1::GossipDataV1 = wire.into();
-                                GossipDataV2::from(canonical)
-                            }))
-                        }
-                        GossipResponse::Rejected(reason) => GossipResponse::Rejected(reason),
-                    })
-                } else {
-                    Ok(GossipResponse::Rejected(
-                        RejectionReason::UnsupportedFeature,
-                    ))
-                }
-            } else {
-                let wire_req: wire_types::GossipDataRequestV2 = requested_data.into();
-                let res: GossipResult<GossipResponse<Option<wire_types::GossipDataV2>>> = self
-                    .send_data_internal(
-                        &peer.1.address.gossip,
-                        GossipRoutes::PullData,
-                        &wire_req,
-                        ProtocolVersion::V2,
-                    )
-                    .await;
-                res.map(|response| match response {
-                    GossipResponse::Accepted(maybe_data) => {
-                        GossipResponse::Accepted(maybe_data.map(Into::into))
-                    }
-                    GossipResponse::Rejected(reason) => GossipResponse::Rejected(reason),
-                })
-            };
+        let res: GossipResult<GossipResponse<Option<GossipDataV2>>> = self
+            .send_data_internal(
+                &peer.1.address.gossip,
+                GossipRoutes::PullData,
+                &requested_data,
+            )
+            .await;
 
         let response_time = start_time.elapsed();
         Self::handle_data_retrieval_score(
@@ -730,210 +744,32 @@ impl GossipClient {
         &self,
         peer: &(IrysPeerId, PeerListItem),
         requested_data: GossipDataRequestV2,
-        fallback_header: Option<&IrysBlockHeader>,
         peer_list: &PeerList,
         probe: bool,
     ) -> GossipResult<GossipResponse<Option<GossipDataV2>>> {
         self.admit_pull(&peer.0, probe)?;
-
-        if peer.1.protocol_version == irys_types::ProtocolVersion::V1
-            && let GossipDataRequestV2::BlockBody(_block_hash) = requested_data
-        {
-            let header = fallback_header
-                .expect("BlockBody request must have fallback header for v1 peer compatibility");
-            return self
-                .pull_block_body_from_v1_peer(peer, header, peer_list)
-                .await;
-        }
         self.fetch_primitive_and_score(peer, requested_data, peer_list)
             .await
     }
 
     pub async fn get_info(&self, peer: PeerAddress) -> Result<NodeInfo, GossipClientError> {
-        let url = format!(
-            "{}{}",
-            gossip_base_url(&peer.gossip, ProtocolVersion::V1),
-            GossipRoutes::Info
-        );
-        let headers = traced_headers();
-        let response = self
-            .internal_client()
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await;
-
-        match response {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    Err(GossipClientError::GetRequest(
-                        peer.gossip.to_string(),
-                        resp.status().to_string(),
-                    ))
-                } else {
-                    match self.read_capped_bytes(resp).await.and_then(|bytes| {
-                        serde_json::from_slice::<GossipResponse<wire_types::NodeInfoV1>>(&bytes)
-                            .map_err(|error| error.to_string())
-                    }) {
-                        Ok(GossipResponse::Accepted(wire_info)) => Ok(wire_info.into()),
-                        Ok(GossipResponse::Rejected(reason)) => Err(GossipClientError::GetRequest(
-                            peer.gossip.to_string(),
-                            format!("Request rejected: {:?}", reason),
-                        )),
-                        Err(e) => Err(GossipClientError::GetJsonResponsePayload(
-                            peer.gossip.to_string(),
-                            e,
-                        )),
-                    }
-                }
-            }
-            Err(e) => Err(GossipClientError::GetRequest(
-                peer.gossip.to_string(),
-                e.to_string(),
-            )),
-        }
+        let url = gossip_url(&peer.gossip, GossipRoutes::Info);
+        let response: GossipResponse<wire_types::NodeInfoV2> = self
+            .send_client_gossip_request(peer.gossip, self.internal_client().get(&url))
+            .await?;
+        Self::unwrap_accepted_gossip_response(peer.gossip, response).map(Into::into)
     }
 
     pub async fn get_peer_list(
         &self,
         peer: SocketAddr,
     ) -> Result<Vec<PeerAddress>, GossipClientError> {
-        let url = format!(
-            "{}{}",
-            gossip_base_url(&peer, ProtocolVersion::V1),
-            GossipRoutes::PeerList
-        );
-        let headers = traced_headers();
-        let response = self
-            .internal_client()
-            .get(&url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|error| GossipClientError::GetRequest(peer.to_string(), error.to_string()))?;
-
-        if !response.status().is_success() {
-            return Err(GossipClientError::GetRequest(
-                peer.to_string(),
-                response.status().to_string(),
-            ));
-        }
-
-        let bytes = self
-            .read_capped_bytes(response)
-            .await
-            .map_err(|error| GossipClientError::GetJsonResponsePayload(peer.to_string(), error))?;
-        let response: GossipResponse<Vec<PeerAddress>> =
-            serde_json::from_slice(&bytes).map_err(|error| {
-                GossipClientError::GetJsonResponsePayload(peer.to_string(), error.to_string())
-            })?;
-
-        match response {
-            GossipResponse::Accepted(peers) => Ok(peers),
-            GossipResponse::Rejected(reason) => Err(GossipClientError::GetRequest(
-                peer.to_string(),
-                format!("Request rejected: {:?}", reason),
-            )),
-        }
-    }
-
-    pub async fn post_handshake_v1(
-        &self,
-        peer: SocketAddr,
-        version: HandshakeRequest,
-    ) -> Result<PeerResponse, GossipClientError> {
-        // V1 uses /version endpoint
-        let url = format!(
-            "{}{}",
-            gossip_base_url(&peer, ProtocolVersion::V1),
-            GossipRoutes::Version
-        );
-        debug!("Posting V1 handshake to {}: {:?}", url, version);
-        let wire_req: wire_types::HandshakeRequestV1 = version.into();
-        let headers = traced_headers();
-        let response = self
-            .internal_client()
-            .post(&url)
-            .headers(headers)
-            .json(&wire_req)
-            .send()
-            .await
-            .map_err(|error| GossipClientError::GetRequest(peer.to_string(), error.to_string()))?;
-
-        if !response.status().is_success() {
-            return Err(GossipClientError::GetRequest(
-                peer.to_string(),
-                response.status().to_string(),
-            ));
-        }
-
-        let bytes = self
-            .read_capped_bytes(response)
-            .await
-            .map_err(|error| GossipClientError::GetJsonResponsePayload(peer.to_string(), error))?;
-        let response: GossipResponse<wire_types::HandshakeResponseV1> =
-            serde_json::from_slice(&bytes).map_err(|error| {
-                GossipClientError::GetJsonResponsePayload(peer.to_string(), error.to_string())
-            })?;
-
-        match response {
-            GossipResponse::Accepted(v1_wire) => {
-                let v1_response: HandshakeResponseV1 = v1_wire.into();
-                // Convert V1 response to V2 format for internal compatibility
-                let v2_response = HandshakeResponseV2 {
-                    version: v1_response.version,
-                    protocol_version: v1_response.protocol_version,
-                    peers: v1_response.peers,
-                    timestamp: v1_response.timestamp,
-                    message: v1_response.message,
-                    consensus_config_hash: H256::zero(), // V1 doesn't have consensus hash
-                };
-                Ok(PeerResponse::Accepted(v2_response))
-            }
-            GossipResponse::Rejected(reason) => match reason {
-                RejectionReason::InvalidCredentials => Ok(PeerResponse::Rejected(
-                    irys_types::version::RejectedResponse {
-                        reason: irys_types::version::RejectionReason::InvalidCredentials,
-                        message: Some("Invalid credentials provided".to_string()),
-                        retry_after: None,
-                    },
-                )),
-                RejectionReason::ProtocolMismatch => Ok(PeerResponse::Rejected(
-                    irys_types::version::RejectedResponse {
-                        reason: irys_types::version::RejectionReason::ProtocolMismatch,
-                        message: Some("Protocol mismatch".to_string()),
-                        retry_after: None,
-                    },
-                )),
-                // A chain-ID mismatch is terminal: the peer is on a different
-                // network and retrying won't help. Surface it as a rejection
-                // (not a retryable request error) so we stop announcing to it.
-                RejectionReason::ChainIdMismatch => Ok(PeerResponse::Rejected(
-                    irys_types::version::RejectedResponse {
-                        reason: irys_types::version::RejectionReason::NetworkMismatch,
-                        message: Some(
-                            "Chain ID mismatch — peer is on a different network".to_string(),
-                        ),
-                        retry_after: None,
-                    },
-                )),
-                // Backpressure, not a fault: the peer is up and asking us to
-                // come back later, so the caller backs off and retries rather
-                // than recording an unexplained request failure.
-                RejectionReason::RateLimited => {
-                    Err(GossipClientError::RateLimited(peer.to_string()))
-                }
-                RejectionReason::HandshakeRequired(_)
-                | RejectionReason::GossipDisabled
-                | RejectionReason::InvalidData
-                | RejectionReason::UnableToVerifyOrigin
-                | RejectionReason::UnsupportedProtocolVersion(_)
-                | RejectionReason::UnsupportedFeature => Err(GossipClientError::GetRequest(
-                    peer.to_string(),
-                    format!("Unexpected rejection reason: {:?}", reason),
-                )),
-            },
-        }
+        let url = gossip_url(&peer, GossipRoutes::PeerList);
+        let response: GossipResponse<Vec<wire_types::PeerAddress>> = self
+            .send_client_gossip_request(peer, self.internal_client().get(&url))
+            .await?;
+        Self::unwrap_accepted_gossip_response(peer, response)
+            .map(|peers| peers.into_iter().map(Into::into).collect())
     }
 
     pub async fn post_handshake_v2(
@@ -942,87 +778,16 @@ impl GossipClient {
         version: HandshakeRequestV2,
     ) -> Result<PeerResponse, GossipClientError> {
         // V2 uses /v2/handshake endpoint
-        let url = format!(
-            "{}{}",
-            gossip_base_url(&peer, ProtocolVersion::V2),
-            GossipRoutes::Handshake
-        );
+        let url = gossip_url(&peer, GossipRoutes::Handshake);
         debug!("Posting V2 handshake to {}: {:?}", url, version);
-        let wire_req: wire_types::HandshakeRequestV2 = version.into();
-        let headers = traced_headers();
-        let response = self
-            .internal_client()
-            .post(&url)
-            .headers(headers)
-            .json(&wire_req)
-            .send()
-            .await
-            .map_err(|error| GossipClientError::GetRequest(peer.to_string(), error.to_string()))?;
-
-        if !response.status().is_success() {
-            return Err(GossipClientError::GetRequest(
-                peer.to_string(),
-                response.status().to_string(),
-            ));
-        }
-
-        let bytes = self
-            .read_capped_bytes(response)
-            .await
-            .map_err(|error| GossipClientError::GetJsonResponsePayload(peer.to_string(), error))?;
-        let response: GossipResponse<wire_types::HandshakeResponseV2> =
-            serde_json::from_slice(&bytes).map_err(|error| {
-                GossipClientError::GetJsonResponsePayload(peer.to_string(), error.to_string())
-            })?;
+        let wire_version: wire_types::HandshakeRequestV2 = version.into();
+        let response: GossipResponse<wire_types::HandshakeResponseV2> = self
+            .send_client_gossip_request(peer, self.internal_client().post(&url).json(&wire_version))
+            .await?;
 
         match response {
-            GossipResponse::Accepted(wire_response) => {
-                let version_response: HandshakeResponseV2 = wire_response.into();
-                Ok(PeerResponse::Accepted(version_response))
-            }
-            GossipResponse::Rejected(reason) => match reason {
-                RejectionReason::InvalidCredentials => Ok(PeerResponse::Rejected(
-                    irys_types::version::RejectedResponse {
-                        reason: irys_types::version::RejectionReason::InvalidCredentials,
-                        message: Some("Invalid credentials provided".to_string()),
-                        retry_after: None,
-                    },
-                )),
-                RejectionReason::ProtocolMismatch => Ok(PeerResponse::Rejected(
-                    irys_types::version::RejectedResponse {
-                        reason: irys_types::version::RejectionReason::ProtocolMismatch,
-                        message: Some("Protocol mismatch".to_string()),
-                        retry_after: None,
-                    },
-                )),
-                // A chain-ID mismatch is terminal: the peer is on a different
-                // network and retrying won't help. Surface it as a rejection
-                // (not a retryable request error) so we stop announcing to it.
-                RejectionReason::ChainIdMismatch => Ok(PeerResponse::Rejected(
-                    irys_types::version::RejectedResponse {
-                        reason: irys_types::version::RejectionReason::NetworkMismatch,
-                        message: Some(
-                            "Chain ID mismatch — peer is on a different network".to_string(),
-                        ),
-                        retry_after: None,
-                    },
-                )),
-                // Backpressure, not a fault: the peer is up and asking us to
-                // come back later, so the caller backs off and retries rather
-                // than recording an unexplained request failure.
-                RejectionReason::RateLimited => {
-                    Err(GossipClientError::RateLimited(peer.to_string()))
-                }
-                RejectionReason::HandshakeRequired(_)
-                | RejectionReason::GossipDisabled
-                | RejectionReason::InvalidData
-                | RejectionReason::UnableToVerifyOrigin
-                | RejectionReason::UnsupportedProtocolVersion(_)
-                | RejectionReason::UnsupportedFeature => Err(GossipClientError::GetRequest(
-                    peer.to_string(),
-                    format!("Unexpected rejection reason: {:?}", reason),
-                )),
-            },
+            GossipResponse::Accepted(response) => Ok(PeerResponse::Accepted(response.into())),
+            GossipResponse::Rejected(reason) => map_handshake_rejection(peer, reason),
         }
     }
 
@@ -1031,114 +796,45 @@ impl GossipClient {
         peer: PeerAddress,
         query: BlockIndexQuery,
     ) -> Result<Vec<BlockIndexItem>, GossipClientError> {
-        let url = format!(
-            "{}{}",
-            gossip_base_url(&peer.gossip, ProtocolVersion::V1),
-            GossipRoutes::BlockIndex
-        );
-        let headers = traced_headers();
-        let response = self
-            .internal_client()
-            .get(&url)
-            .headers(headers)
-            .query(&query)
-            .send()
-            .await;
-
-        match response {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    Err(GossipClientError::GetRequest(
-                        peer.gossip.to_string(),
-                        resp.status().to_string(),
-                    ))
-                } else {
-                    match self.read_capped_bytes(resp).await.and_then(|bytes| {
-                        serde_json::from_slice::<GossipResponse<Vec<wire_types::BlockIndexItemV1>>>(
-                            &bytes,
-                        )
-                        .map_err(|error| error.to_string())
-                    }) {
-                        Ok(GossipResponse::Accepted(wire_items)) => {
-                            Ok(wire_items.into_iter().map(Into::into).collect())
-                        }
-                        Ok(GossipResponse::Rejected(reason)) => Err(GossipClientError::GetRequest(
-                            peer.gossip.to_string(),
-                            format!("Request rejected: {:?}", reason),
-                        )),
-                        Err(e) => Err(GossipClientError::GetJsonResponsePayload(
-                            peer.gossip.to_string(),
-                            e,
-                        )),
-                    }
-                }
-            }
-            Err(e) => Err(GossipClientError::GetRequest(
-                peer.gossip.to_string(),
-                e.to_string(),
-            )),
-        }
+        let url = gossip_url(&peer.gossip, GossipRoutes::BlockIndex);
+        let response: GossipResponse<Vec<wire_types::BlockIndexItemV2>> = self
+            .send_client_gossip_request(peer.gossip, self.internal_client().get(&url).query(&query))
+            .await?;
+        let wire_items = Self::unwrap_accepted_gossip_response(peer.gossip, response)?;
+        wire_items
+            .into_iter()
+            .map(|item| {
+                item.try_into()
+                    .map_err(|e: wire_types::BlockIndexItemV2ConversionError| {
+                        GossipClientError::GetRequest(peer.gossip.to_string(), e.to_string())
+                    })
+            })
+            .collect()
     }
 
     pub async fn get_protocol_versions(
         &self,
         peer: PeerAddress,
     ) -> Result<Vec<u32>, GossipClientError> {
-        let url = format!(
-            "http://{}/gossip{}",
-            peer.gossip,
-            GossipRoutes::ProtocolVersion
-        );
-        let headers = traced_headers();
+        let url = gossip_url(&peer.gossip, GossipRoutes::ProtocolVersion);
         let response = self
             .internal_client()
             .get(&url)
-            .headers(headers)
+            .headers(traced_headers())
             .send()
             .await
             .map_err(|error| {
-                GossipClientError::GetRequest(peer.gossip.to_string(), error.to_string())
+                GossipClientError::GetRequest(peer.gossip.to_string(), reqwest_error_chain(&error))
             })?;
 
         if !response.status().is_success() {
-            // Very old V1 peers don't have the protocol versions endpoint.
-            // If we get a non-500 error (e.g., 404 Not Found), assume it's an old V1 peer.
-            if !response.status().is_server_error() {
-                debug!(
-                    "Peer {} doesn't have protocol versions endpoint, assuming V1",
-                    peer.gossip
-                );
-                return Ok(vec![1]);
-            }
-
             return Err(GossipClientError::GetRequest(
                 peer.gossip.to_string(),
                 response.status().to_string(),
             ));
         }
 
-        // Tolerate both shapes for v1 backwards-compat:
-        //   * `[1, 2]`  — current shape (array of supported versions)
-        //   * `1`       — older v1 peers' `/protocol_version` endpoint, which
-        //     returns the single u32 it understands. Rather than 404'ing on
-        //     the route, those peers serve `Ok(1)`, so the path above (which
-        //     looks at HTTP status) never fires for them.
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum ProtocolVersionsRepr {
-            Many(Vec<u32>),
-            Single(u32),
-        }
-        let bytes = self.read_capped_bytes(response).await.map_err(|error| {
-            GossipClientError::GetJsonResponsePayload(peer.gossip.to_string(), error)
-        })?;
-        let parsed: ProtocolVersionsRepr = serde_json::from_slice(&bytes).map_err(|error| {
-            GossipClientError::GetJsonResponsePayload(peer.gossip.to_string(), error.to_string())
-        })?;
-        let versions = match parsed {
-            ProtocolVersionsRepr::Many(v) => v,
-            ProtocolVersionsRepr::Single(v) => vec![v],
-        };
+        let versions: Vec<u32> = self.read_capped_json(peer.gossip, response).await?;
 
         // Reject peers advertising too many versions to prevent DDoS attacks
         if versions.len() > MAX_PROTOCOL_VERSIONS {
@@ -1155,7 +851,7 @@ impl GossipClient {
         Ok(versions)
     }
 
-    /// Probe a peer's `/gossip/health` endpoint.
+    /// Probe a peer's `/gossip/v2/health` endpoint.
     ///
     /// The outcome distinguishes "serving us" from "answered but refusing us",
     /// because the two deserve different reputation treatment: a peer that
@@ -1166,38 +862,30 @@ impl GossipClient {
         &self,
         peer_id: &IrysPeerId,
         peer: PeerAddress,
-        protocol_version: ProtocolVersion,
         peer_list: &PeerList,
     ) -> Result<PeerHealth, GossipClientError> {
         // Do not consult the breaker. This GET is the recovery probe. The
         // inactive-peer loop and the hydrate pass already bound how often it runs.
-        let url = format!(
-            "{}{}",
-            gossip_base_url(&peer.gossip, protocol_version),
-            GossipRoutes::Health
-        );
+        let url = gossip_url(&peer.gossip, GossipRoutes::Health);
         let peer_addr_str = peer.gossip.to_string();
 
-        let headers = traced_headers();
         let response = match self
             .internal_client()
             .get(&url)
-            .headers(headers)
+            .headers(traced_headers())
             .send()
             .await
         {
             Ok(resp) => resp,
             Err(error) => {
+                let error = reqwest_error_chain(&error);
                 tracing::debug!(
                     peer.id = ?peer_id,
                     error = %error,
                     "health check request failed, recording circuit breaker failure"
                 );
                 self.circuit_breaker.record_failure(peer_id);
-                return Err(GossipClientError::GetRequest(
-                    peer_addr_str,
-                    error.to_string(),
-                ));
+                return Err(GossipClientError::GetRequest(peer_addr_str, error));
             }
         };
 
@@ -1209,25 +897,14 @@ impl GossipClient {
             ));
         }
 
-        let response: GossipResponse<bool> = match self.read_capped_bytes(response).await {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
+        let response: GossipResponse<bool> =
+            match self.read_capped_json(peer.gossip, response).await {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     self.circuit_breaker.record_failure(peer_id);
-                    return Err(GossipClientError::GetJsonResponsePayload(
-                        peer_addr_str,
-                        error.to_string(),
-                    ));
+                    return Err(error);
                 }
-            },
-            Err(error) => {
-                self.circuit_breaker.record_failure(peer_id);
-                return Err(GossipClientError::GetJsonResponsePayload(
-                    peer_addr_str,
-                    error,
-                ));
-            }
-        };
+            };
 
         match response {
             GossipResponse::Accepted(is_gossip_enabled) => {
@@ -1349,11 +1026,7 @@ impl GossipClient {
         route: GossipRoutes,
         body: bytes::Bytes,
     ) -> GossipResult<GossipResponse<()>> {
-        let url = format!(
-            "{}{}",
-            gossip_base_url(gossip_address, ProtocolVersion::V2),
-            route
-        );
+        let url = gossip_url(gossip_address, route);
 
         debug!("Sending pre-serialized data to {}", url);
 
@@ -1373,23 +1046,27 @@ impl GossipClient {
             .map_err(|response_error| {
                 GossipError::Network(format!(
                     "Failed to send data to {}: {}",
-                    url, response_error
+                    url,
+                    reqwest_error_chain(&response_error)
                 ))
             })?;
 
-        let status = response.status();
+        self.parse_ok_or_status_error(&url, response).await
+    }
 
+    async fn parse_ok_or_status_error<R: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        response: reqwest::Response,
+    ) -> GossipResult<R> {
+        let status = response.status();
         match status {
-            StatusCode::OK => self.parse_gossip_response(&url, response).await,
+            StatusCode::OK => self.parse_gossip_response(url, response).await,
             _ => {
                 let error_text = match self.read_capped_bytes(response).await {
                     Ok(bytes) => String::from_utf8(bytes)
                         .unwrap_or_else(|_| "peer response is not valid utf-8".to_string()),
-                    Err(cap_error) => {
-                        return Err(GossipError::Network(format!(
-                            "API request {url} failed with status: {status} - {cap_error}"
-                        )));
-                    }
+                    Err(cap_error) => cap_error,
                 };
                 Err(GossipError::Network(format!(
                     "API request {} failed with status: {} - {}",
@@ -1485,16 +1162,11 @@ impl GossipClient {
         route: GossipRoutes,
         body: bytes::Bytes,
     ) -> GossipResult<GossipResponse<()>> {
-        let mut attempt = 0_u32;
-        loop {
-            let result = self.send_preserialized(address, route, body.clone()).await;
-            if !push_response_rate_limited(&result) || attempt == PUSH_BACKPRESSURE_RETRIES {
-                return result;
-            }
-            let shift = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
-            tokio::time::sleep(self.push_backpressure_backoff.saturating_mul(shift)).await;
-            attempt = attempt.saturating_add(1);
-        }
+        self.retry_while_rate_limited(
+            || self.send_preserialized(address, route, body.clone()),
+            push_response_rate_limited,
+        )
+        .await
     }
 
     /// Send data to a peer
@@ -1507,53 +1179,19 @@ impl GossipClient {
         peer: &PeerListItem,
         data: &GossipDataV2,
     ) -> GossipResult<GossipResponse<()>> {
-        if peer.protocol_version == irys_types::ProtocolVersion::V1 {
-            if let GossipDataV2::BlockBody(_) = data {
-                return Ok(GossipResponse::Rejected(
-                    RejectionReason::UnsupportedFeature,
-                ));
-            }
-
-            if let Some(data_v1) = data.to_v1() {
-                return self.send_data_v1(peer, &data_v1).await;
-            }
-
-            return Ok(GossipResponse::Rejected(
-                RejectionReason::UnsupportedFeature,
-            ));
-        }
-
+        let addr = &peer.address.gossip;
         match data {
             GossipDataV2::Chunk(unpacked_chunk) => {
-                let wire: wire_types::UnpackedChunk = unpacked_chunk.as_ref().clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::Chunk,
-                    wire,
-                    ProtocolVersion::V2,
-                )
-                .await
+                self.send_data_internal(addr, GossipRoutes::Chunk, unpacked_chunk.as_ref())
+                    .await
             }
             GossipDataV2::Transaction(irys_transaction_header) => {
-                let wire: wire_types::DataTransactionHeader =
-                    irys_transaction_header.clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::Transaction,
-                    wire,
-                    ProtocolVersion::V2,
-                )
-                .await
+                self.send_data_internal(addr, GossipRoutes::Transaction, irys_transaction_header)
+                    .await
             }
             GossipDataV2::CommitmentTransaction(commitment_tx) => {
-                let wire: wire_types::CommitmentTransaction = commitment_tx.clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::CommitmentTx,
-                    wire,
-                    ProtocolVersion::V2,
-                )
-                .await
+                self.send_data_internal(addr, GossipRoutes::CommitmentTx, commitment_tx)
+                    .await
             }
             GossipDataV2::BlockHeader(irys_block_header) => {
                 if irys_block_header.poa.chunk.is_none() {
@@ -1563,214 +1201,56 @@ impl GossipClient {
                         "Sending a block header without the POA chunk"
                     );
                 }
-                let wire: wire_types::IrysBlockHeader = irys_block_header.as_ref().clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::Block,
-                    wire,
-                    ProtocolVersion::V2,
-                )
-                .await
+                self.send_data_internal(addr, GossipRoutes::Block, irys_block_header.as_ref())
+                    .await
             }
             GossipDataV2::BlockBody(block_body) => {
-                let wire: wire_types::BlockBody = block_body.as_ref().clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::BlockBody,
-                    wire,
-                    ProtocolVersion::V2,
-                )
-                .await
+                self.send_data_internal(addr, GossipRoutes::BlockBody, block_body.as_ref())
+                    .await
             }
             GossipDataV2::ExecutionPayload(execution_payload) => {
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::ExecutionPayload,
-                    execution_payload.clone(), // clone: Block not Arc-wrapped, send_data_internal takes ownership
-                    ProtocolVersion::V2,
-                )
-                .await
+                self.send_data_internal(addr, GossipRoutes::ExecutionPayload, execution_payload)
+                    .await
             }
             GossipDataV2::IngressProof(ingress_proof) => {
-                let wire: wire_types::IngressProof = ingress_proof.clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::IngressProof,
-                    wire,
-                    ProtocolVersion::V2,
-                )
-                .await
+                self.send_data_internal(addr, GossipRoutes::IngressProof, ingress_proof)
+                    .await
             }
         }
     }
 
-    async fn send_data_v1(
-        &self,
-        peer: &PeerListItem,
-        data: &irys_types::v1::GossipDataV1,
-    ) -> GossipResult<GossipResponse<()>> {
-        use irys_types::v1::GossipDataV1;
-        match data {
-            GossipDataV1::Chunk(unpacked_chunk) => {
-                let wire: wire_types::UnpackedChunk = unpacked_chunk.clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::Chunk,
-                    &wire,
-                    ProtocolVersion::V1,
-                )
-                .await
-            }
-            GossipDataV1::Transaction(irys_transaction_header) => {
-                let wire: wire_types::DataTransactionHeader =
-                    irys_transaction_header.clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::Transaction,
-                    &wire,
-                    ProtocolVersion::V1,
-                )
-                .await
-            }
-            GossipDataV1::CommitmentTransaction(commitment_tx) => {
-                let wire: wire_types::CommitmentTransaction = commitment_tx.clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::CommitmentTx,
-                    &wire,
-                    ProtocolVersion::V1,
-                )
-                .await
-            }
-            GossipDataV1::Block(irys_block_header) => {
-                if irys_block_header.poa.chunk.is_none() {
-                    error!(
-                        target = "p2p::gossip_client::send_data",
-                        block.hash = ?irys_block_header.block_hash,
-                        "Sending a block header without the POA chunk"
-                    );
-                }
-                let wire: wire_types::IrysBlockHeader = irys_block_header.as_ref().clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::Block,
-                    &wire,
-                    ProtocolVersion::V1,
-                )
-                .await
-            }
-            GossipDataV1::ExecutionPayload(execution_payload) => {
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::ExecutionPayload,
-                    execution_payload,
-                    ProtocolVersion::V1,
-                )
-                .await
-            }
-            GossipDataV1::IngressProof(ingress_proof) => {
-                let wire: wire_types::IngressProof = ingress_proof.clone().into();
-                self.send_data_internal(
-                    &peer.address.gossip,
-                    GossipRoutes::IngressProof,
-                    &wire,
-                    ProtocolVersion::V1,
-                )
-                .await
-            }
-        }
-    }
-
-    #[instrument(name = "send_data_internal", skip_all, fields(%route, ?protocol_version))]
+    #[instrument(name = "send_data_internal", skip_all, fields(%route))]
     async fn send_data_internal<T, R>(
         &self,
         gossip_address: &SocketAddr,
         route: GossipRoutes,
         data: T,
-        protocol_version: ProtocolVersion,
     ) -> GossipResult<GossipResponse<R>>
     where
         T: Serialize,
         for<'de> R: Deserialize<'de>,
     {
-        // Construct URL based on protocol version
-        let url = format!(
-            "{}{}",
-            gossip_base_url(gossip_address, protocol_version),
-            route
-        );
+        let url = gossip_url(gossip_address, route);
 
-        debug!("Sending data to {} using {:?}", url, protocol_version);
+        debug!("Sending data to {}", url);
 
         let headers = traced_headers();
+        let response = self
+            .client
+            .post(&url)
+            .headers(headers)
+            .json(&self.create_request_v2(data))
+            .send()
+            .await
+            .map_err(|response_error| {
+                GossipError::Network(format!(
+                    "Failed to send data to {}: {}",
+                    url,
+                    reqwest_error_chain(&response_error)
+                ))
+            })?;
 
-        let response = match protocol_version {
-            ProtocolVersion::V1 => {
-                let req = self.create_request_v1(data);
-                self.client
-                    .post(&url)
-                    .headers(headers)
-                    .json(&req)
-                    .send()
-                    .await
-            }
-            ProtocolVersion::V2 => {
-                let req = self.create_request_v2(data);
-                self.client
-                    .post(&url)
-                    .headers(headers)
-                    .json(&req)
-                    .send()
-                    .await
-            }
-        };
-
-        let response = response.map_err(|response_error| {
-            GossipError::Network(format!(
-                "Failed to send data to {}: {}",
-                url, response_error
-            ))
-        })?;
-
-        let status = response.status();
-
-        match status {
-            StatusCode::OK => {
-                let bytes = self.read_capped_bytes(response).await.map_err(|e| {
-                    GossipError::Network(format!("Failed to read response from {url}: {e}"))
-                })?;
-                let text = String::from_utf8(bytes).map_err(|_| {
-                    GossipError::Network(format!("peer response from {url} is not valid utf-8"))
-                })?;
-
-                if text.trim().is_empty() {
-                    return Err(GossipError::Network(format!("Empty response from {}", url)));
-                }
-
-                let body = serde_json::from_str(&text).map_err(|e| {
-                    GossipError::Network(format!(
-                        "{}: Failed to parse JSON: {} - Response: {}",
-                        url, e, text
-                    ))
-                })?;
-                Ok(body)
-            }
-            _ => {
-                let error_text = match self.read_capped_bytes(response).await {
-                    Ok(bytes) => String::from_utf8(bytes)
-                        .unwrap_or_else(|_| "peer response is not valid utf-8".to_string()),
-                    Err(cap_error) => {
-                        return Err(GossipError::Network(format!(
-                            "API request {url} failed with status: {status} - {cap_error}"
-                        )));
-                    }
-                };
-                Err(GossipError::Network(format!(
-                    "API request {} failed with status: {} - {}",
-                    url, status, error_text
-                )))
-            }
-        }
+        self.parse_ok_or_status_error(&url, response).await
     }
 
     fn handle_score<T>(
@@ -1976,16 +1456,8 @@ impl GossipClient {
         // Same rule as the pre-serialized push: one admission, then every
         // rate-limit retry rides on it.
         self.check_circuit_breaker(peer_id)?;
-        let mut attempt = 0_u32;
-        loop {
-            let result = self.send_data(peer, data).await;
-            if !push_response_rate_limited(&result) || attempt == PUSH_BACKPRESSURE_RETRIES {
-                return result;
-            }
-            let shift = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
-            tokio::time::sleep(self.push_backpressure_backoff.saturating_mul(shift)).await;
-            attempt = attempt.saturating_add(1);
-        }
+        self.retry_while_rate_limited(|| self.send_data(peer, data), push_response_rate_limited)
+            .await
     }
 
     /// Sends data to a peer without updating their score
@@ -2036,13 +1508,6 @@ impl GossipClient {
                 }
             }
         });
-    }
-
-    fn create_request_v1<T>(&self, data: T) -> wire_types::GossipRequestV1<T> {
-        wire_types::GossipRequestV1 {
-            miner_address: self.mining_address,
-            data,
-        }
     }
 
     pub(crate) fn peer_lacks_announce(&self, peer_id: &IrysPeerId) -> bool {
@@ -2141,19 +1606,13 @@ impl GossipClient {
         address: &SocketAddr,
         announcement: &crate::wire_types::ChunkAnnouncement,
     ) -> AnnounceOutcome {
-        let mut attempt = 0_u32;
-        loop {
-            let outcome = self.send_chunk_announcement(address, announcement).await;
-            let AnnounceOutcome::Answered(result) = &outcome else {
-                return outcome;
-            };
-            if !push_response_rate_limited(result) || attempt == PUSH_BACKPRESSURE_RETRIES {
-                return outcome;
-            }
-            let shift = 1_u32.checked_shl(attempt).unwrap_or(u32::MAX);
-            tokio::time::sleep(self.push_backpressure_backoff.saturating_mul(shift)).await;
-            attempt = attempt.saturating_add(1);
-        }
+        self.retry_while_rate_limited(
+            || self.send_chunk_announcement(address, announcement),
+            |outcome| {
+                matches!(outcome, AnnounceOutcome::Answered(result) if push_response_rate_limited(result))
+            },
+        )
+        .await
     }
 
     pub(crate) async fn send_chunk_announcement(
@@ -2161,11 +1620,7 @@ impl GossipClient {
         address: &SocketAddr,
         announcement: &crate::wire_types::ChunkAnnouncement,
     ) -> AnnounceOutcome {
-        let url = format!(
-            "{}{}",
-            gossip_base_url(address, ProtocolVersion::V2),
-            GossipRoutes::ChunkAnnounce.as_str()
-        );
+        let url = gossip_url(address, GossipRoutes::ChunkAnnounce);
         let body = self.create_request_v2(*announcement);
         let response = match self
             .client
@@ -2178,7 +1633,8 @@ impl GossipClient {
             Ok(response) => response,
             Err(error) => {
                 return AnnounceOutcome::Answered(Err(GossipError::Network(format!(
-                    "Failed to send chunk announcement to {url}: {error}"
+                    "Failed to send chunk announcement to {url}: {}",
+                    reqwest_error_chain(&error)
                 ))));
             }
         };
@@ -2205,11 +1661,7 @@ impl GossipClient {
         timeout: Duration,
     ) -> GossipResult<Option<UnpackedChunk>> {
         self.admit_pull(peer_id, true)?;
-        let url = format!(
-            "{}{}",
-            gossip_base_url(address, ProtocolVersion::V2),
-            GossipRoutes::ChunkFetch.as_str()
-        );
+        let url = gossip_url(address, GossipRoutes::ChunkFetch);
         let started = std::time::Instant::now();
         let body = self.create_request_v2(*announcement);
         let request = async {
@@ -2229,7 +1681,8 @@ impl GossipClient {
                     response.status()
                 ))),
                 Err(error) => Err(GossipError::Network(format!(
-                    "chunk fetch from {url} failed: {error}"
+                    "chunk fetch from {url} failed: {}",
+                    reqwest_error_chain(&error)
                 ))),
             }
         };
@@ -2246,7 +1699,7 @@ impl GossipClient {
             &self.circuit_breaker,
         );
         match result? {
-            GossipResponse::Accepted(maybe) => Ok(maybe.map(Into::into)),
+            GossipResponse::Accepted(maybe) => Ok(maybe),
             GossipResponse::Rejected(RejectionReason::RateLimited) => Err(GossipError::RateLimited),
             GossipResponse::Rejected(reason) => Err(GossipError::Network(format!(
                 "chunk fetch rejected: {reason:?}"
@@ -2279,7 +1732,6 @@ impl GossipClient {
         let data_request = GossipDataRequestV2::BlockHeader(block_hash);
         self.pull_data_from_network(
             data_request,
-            None,
             use_trusted_peers_only,
             peer_list,
             |gossip_data| Self::requested_block_header(block_hash, gossip_data),
@@ -2296,24 +1748,13 @@ impl GossipClient {
         let data_request = GossipDataRequestV2::BlockBody(header.block_hash);
         self.pull_data_from_network(
             data_request,
-            Some(&header),
             use_trusted_peers_only,
             peer_list,
-            |gossip_data| match gossip_data {
-                GossipDataV2::BlockBody(body) => {
-                    SealedBlock::new(Arc::clone(&header), Arc::unwrap_or_clone(body)).map_err(|e| {
-                        PeerNetworkError::UnexpectedData(format!("Invalid block body: {e:?}"))
-                    })
-                }
-                GossipDataV2::Chunk(_)
-                | GossipDataV2::Transaction(_)
-                | GossipDataV2::CommitmentTransaction(_)
-                | GossipDataV2::BlockHeader(_)
-                | GossipDataV2::ExecutionPayload(_)
-                | GossipDataV2::IngressProof(_) => Err(PeerNetworkError::UnexpectedData(format!(
-                    "Expected BlockBody, got {:?}",
-                    gossip_data.data_type_and_id()
-                ))),
+            |gossip_data| {
+                let body = Self::block_body(gossip_data)?;
+                SealedBlock::new(Arc::clone(&header), Arc::unwrap_or_clone(body)).map_err(|e| {
+                    PeerNetworkError::UnexpectedData(format!("Invalid block body: {e:?}"))
+                })
             },
         )
         .await
@@ -2328,14 +1769,7 @@ impl GossipClient {
     ) -> Result<(IrysPeerId, SealedBlock), PeerNetworkError> {
         let data_request = GossipDataRequestV2::BlockBody(header.block_hash);
         let (peer_id, body) = self
-            .pull_data_from_peer_with_retry(
-                data_request,
-                Some(header.as_ref()),
-                peer,
-                peer_list,
-                Self::block_body,
-                true,
-            )
+            .pull_data_from_peer_with_retry(data_request, peer, peer_list, Self::block_body, true)
             .await?;
 
         let sealed =
@@ -2357,46 +1791,9 @@ impl GossipClient {
         let data_request = GossipDataRequestV2::ExecutionPayload(evm_payload_hash);
         self.pull_data_from_network(
             data_request,
-            None,
             use_trusted_peers_only,
             peer_list,
             |gossip_data| Self::requested_execution_payload(evm_payload_hash, gossip_data),
-        )
-        .await
-    }
-
-    pub async fn pull_transaction_from_network(
-        &self,
-        tx_id: H256,
-        use_trusted_peers_only: bool,
-        peer_list: &PeerList,
-    ) -> Result<(IrysPeerId, IrysTransactionResponse), PeerNetworkError> {
-        let data_request = GossipDataRequestV2::Transaction(tx_id);
-        self.pull_data_from_network(
-            data_request,
-            None,
-            use_trusted_peers_only,
-            peer_list,
-            |gossip_data| Self::transaction(tx_id, gossip_data),
-        )
-        .await
-    }
-
-    /// The caller has already admitted `peer`. Score the transaction, and
-    /// do not take another breaker trial for it.
-    async fn pull_admitted_transaction_from_peer(
-        &self,
-        tx_id: H256,
-        peer: &(IrysPeerId, PeerListItem),
-        peer_list: &PeerList,
-    ) -> Result<(IrysPeerId, IrysTransactionResponse), PeerNetworkError> {
-        let data_request = GossipDataRequestV2::Transaction(tx_id);
-        self.pull_with_handshake_retry(
-            data_request.clone(),
-            peer,
-            peer_list,
-            |gossip_data| Self::transaction(tx_id, gossip_data),
-            || self.fetch_primitive_and_score(peer, data_request.clone(), peer_list),
         )
         .await
     }
@@ -2410,7 +1807,7 @@ impl GossipClient {
     ) -> Result<(IrysPeerId, Arc<IrysBlockHeader>), PeerNetworkError> {
         let data_request = GossipDataRequestV2::BlockHeader(block_hash);
         let (peer_id, header) = self
-            .pull_data_from_peer_with_retry(data_request, None, peer, peer_list, Self::block, false)
+            .pull_data_from_peer_with_retry(data_request, peer, peer_list, Self::block, false)
             .await?;
         if let Err(err) = Self::ensure_requested_block_header(block_hash, &header) {
             peer_list.decrease_peer_score_by_peer_id(
@@ -2429,30 +1826,28 @@ impl GossipClient {
         peer_list: &PeerList,
     ) -> Result<(IrysPeerId, IrysTransactionResponse), PeerNetworkError> {
         let data_request = GossipDataRequestV2::Transaction(tx_id);
-        // Use primitive fetch to avoid recursion: pull_data_and_update_the_score
-        // can call pull_block_body_from_v1_peer which calls pull_transaction_from_peer.
-        self.pull_primitive_data_from_peer_with_retry(
+        self.pull_data_from_peer_with_retry(
             data_request,
             peer,
             peer_list,
             |gossip_data| Self::transaction(tx_id, gossip_data),
+            false,
         )
         .await
     }
 
+    fn unexpected_data(expected: &str, gossip_data: &GossipDataV2) -> PeerNetworkError {
+        PeerNetworkError::UnexpectedData(format!(
+            "Expected {expected}, got {:?}",
+            gossip_data.data_type_and_id()
+        ))
+    }
+
     fn block(gossip_data: GossipDataV2) -> Result<Arc<IrysBlockHeader>, PeerNetworkError> {
-        match gossip_data {
-            GossipDataV2::BlockHeader(block) => Ok(block),
-            GossipDataV2::Chunk(_)
-            | GossipDataV2::Transaction(_)
-            | GossipDataV2::CommitmentTransaction(_)
-            | GossipDataV2::BlockBody(_)
-            | GossipDataV2::ExecutionPayload(_)
-            | GossipDataV2::IngressProof(_) => Err(PeerNetworkError::UnexpectedData(format!(
-                "Expected IrysBlockHeader, got {:?}",
-                gossip_data.data_type_and_id()
-            ))),
-        }
+        let GossipDataV2::BlockHeader(block) = gossip_data else {
+            return Err(Self::unexpected_data("IrysBlockHeader", &gossip_data));
+        };
+        Ok(block)
     }
 
     /// The reply must be the requested header. `block_hash` is the keccak of the
@@ -2481,18 +1876,10 @@ impl GossipClient {
     }
 
     fn execution_payload(gossip_data: GossipDataV2) -> Result<Block, PeerNetworkError> {
-        match gossip_data {
-            GossipDataV2::ExecutionPayload(block) => Ok(block),
-            GossipDataV2::Chunk(_)
-            | GossipDataV2::Transaction(_)
-            | GossipDataV2::CommitmentTransaction(_)
-            | GossipDataV2::BlockHeader(_)
-            | GossipDataV2::BlockBody(_)
-            | GossipDataV2::IngressProof(_) => Err(PeerNetworkError::UnexpectedData(format!(
-                "Expected ExecutionPayload, got {:?}",
-                gossip_data.data_type_and_id()
-            ))),
-        }
+        let GossipDataV2::ExecutionPayload(block) = gossip_data else {
+            return Err(Self::unexpected_data("ExecutionPayload", &gossip_data));
+        };
+        Ok(block)
     }
 
     /// A payload whose hash is not the requested one, whose body does not
@@ -2519,18 +1906,16 @@ impl GossipClient {
         requested_id: H256,
         gossip_data: GossipDataV2,
     ) -> Result<IrysTransactionResponse, PeerNetworkError> {
-        let transaction = match gossip_data {
-            GossipDataV2::Transaction(tx) => Ok(IrysTransactionResponse::Storage(tx)),
-            GossipDataV2::CommitmentTransaction(tx) => Ok(IrysTransactionResponse::Commitment(tx)),
-            GossipDataV2::Chunk(_)
-            | GossipDataV2::BlockHeader(_)
-            | GossipDataV2::BlockBody(_)
-            | GossipDataV2::ExecutionPayload(_)
-            | GossipDataV2::IngressProof(_) => Err(PeerNetworkError::UnexpectedData(format!(
-                "Expected Transaction or CommitmentTransaction, got {:?}",
-                gossip_data.data_type_and_id()
-            ))),
-        }?;
+        let transaction = if let GossipDataV2::Transaction(tx) = gossip_data {
+            IrysTransactionResponse::Storage(tx)
+        } else if let GossipDataV2::CommitmentTransaction(tx) = gossip_data {
+            IrysTransactionResponse::Commitment(tx)
+        } else {
+            return Err(Self::unexpected_data(
+                "Transaction or CommitmentTransaction",
+                &gossip_data,
+            ));
+        };
         let (received_id, signature_valid) = match &transaction {
             IrysTransactionResponse::Storage(tx) => (tx.id(), tx.is_signature_valid()),
             IrysTransactionResponse::Commitment(tx) => (tx.id(), tx.is_signature_valid()),
@@ -2549,18 +1934,10 @@ impl GossipClient {
     }
 
     fn block_body(gossip_data: GossipDataV2) -> Result<Arc<BlockBody>, PeerNetworkError> {
-        match gossip_data {
-            GossipDataV2::BlockBody(body) => Ok(body),
-            GossipDataV2::Chunk(_)
-            | GossipDataV2::Transaction(_)
-            | GossipDataV2::CommitmentTransaction(_)
-            | GossipDataV2::BlockHeader(_)
-            | GossipDataV2::ExecutionPayload(_)
-            | GossipDataV2::IngressProof(_) => Err(PeerNetworkError::UnexpectedData(format!(
-                "Expected BlockBody, got {:?}",
-                gossip_data.data_type_and_id()
-            ))),
-        }
+        let GossipDataV2::BlockBody(body) = gossip_data else {
+            return Err(Self::unexpected_data("BlockBody", &gossip_data));
+        };
+        Ok(body)
     }
 
     /// Pull data from a specific peer with a single handshake retry.
@@ -2602,46 +1979,19 @@ impl GossipClient {
     }
 
     /// Pull data using `pull_data_and_update_the_score` with handshake retry.
-    ///
-    /// Includes circuit breaker checks and V1 BlockBody compatibility handling.
-    /// Used by `pull_block_body_from_peer` and `pull_block_header_from_peer`.
-    async fn pull_data_from_peer_with_retry<T>(
-        &self,
-        data_request: GossipDataRequestV2,
-        fallback_header: Option<&IrysBlockHeader>,
-        peer: &(IrysPeerId, PeerListItem),
-        peer_list: &PeerList,
-        map_data: fn(GossipDataV2) -> Result<T, PeerNetworkError>,
-        probe: bool,
-    ) -> Result<(IrysPeerId, T), PeerNetworkError> {
-        self.pull_with_handshake_retry(data_request.clone(), peer, peer_list, map_data, || {
-            self.pull_data_and_update_the_score(
-                peer,
-                data_request.clone(),
-                fallback_header,
-                peer_list,
-                probe,
-            )
-        })
-        .await
-    }
-
-    /// Like `pull_data_from_peer_with_retry` but uses
-    /// `pull_primitive_data_and_update_the_score` to avoid the recursive cycle
-    /// through `pull_block_body_from_v1_peer` → `pull_transaction_from_peer`.
-    /// Used by `pull_transaction_from_peer`.
-    async fn pull_primitive_data_from_peer_with_retry<T, M>(
+    async fn pull_data_from_peer_with_retry<T, M>(
         &self,
         data_request: GossipDataRequestV2,
         peer: &(IrysPeerId, PeerListItem),
         peer_list: &PeerList,
         map_data: M,
+        probe: bool,
     ) -> Result<(IrysPeerId, T), PeerNetworkError>
     where
         M: Fn(GossipDataV2) -> Result<T, PeerNetworkError>,
     {
         self.pull_with_handshake_retry(data_request.clone(), peer, peer_list, map_data, || {
-            self.pull_primitive_data_and_update_the_score(peer, data_request.clone(), peer_list)
+            self.pull_data_and_update_the_score(peer, data_request.clone(), peer_list, probe)
         })
         .await
     }
@@ -2723,7 +2073,6 @@ impl GossipClient {
                 other @ (GossipError::Network(_)
                 | GossipError::CircuitBreakerOpen(_)
                 | GossipError::InvalidPeer(_)
-                | GossipError::Cache(_)
                 | GossipError::Internal(_)
                 | GossipError::InvalidData(_)
                 | GossipError::BlockPool(_)
@@ -2788,7 +2137,6 @@ impl GossipClient {
     pub async fn pull_data_from_network<T>(
         &self,
         data_request: GossipDataRequestV2,
-        fallback_header: Option<&IrysBlockHeader>,
         use_trusted_peers_only: bool,
         peer_list: &PeerList,
         map_data: impl Fn(GossipDataV2) -> Result<T, PeerNetworkError>,
@@ -2812,9 +2160,7 @@ impl GossipClient {
         // per-attempt history, switch to `Vec<(IrysPeerId, GossipError)>` and update the
         // summary formatter accordingly.
         let mut errors_by_peer: BTreeMap<IrysPeerId, GossipError> = BTreeMap::new();
-
-        // Track peers eligible for retry across rounds (transient failures only)
-        let mut retryable_peers = peers.clone();
+        let mut retryable_peers = peers;
 
         // Peers that responded HandshakeRequired in any round. After the inner loop
         // we wait for handshakes to complete and retry these specifically, even
@@ -2822,79 +2168,71 @@ impl GossipClient {
         let mut handshake_retry_candidates: Vec<(IrysPeerId, PeerListItem)> = Vec::new();
         let mut had_any_attempts = false;
 
+        let record_failure = |errors_by_peer: &mut BTreeMap<IrysPeerId, GossipError>,
+                              peer_id: IrysPeerId,
+                              reason_override: Option<&'static str>,
+                              err: GossipError| {
+            let reason = reason_override.unwrap_or_else(|| pull_failure_reason(&err));
+            crate::metrics::record_gossip_pull_failure(kind, reason);
+            errors_by_peer.insert(peer_id, err);
+        };
+
         for attempt in 1..=DATA_REQUEST_RETRIES {
-            // If no peers remain to try, stop early
             if retryable_peers.is_empty() {
                 break;
             }
 
             // Fan-out concurrently to all retryable peers in this round and accept first success
-
-            let current_round = retryable_peers.clone();
             let mut futs = futures::stream::FuturesUnordered::new();
-
-            for peer in current_round {
+            for peer in std::mem::take(&mut retryable_peers) {
                 let gc = self.clone();
                 let dr = data_request.clone();
-                let pl = peer_list;
-                let fh = fallback_header;
                 futs.push(async move {
-                    let peer_id = peer.0;
                     let res = gc
-                        .pull_data_and_update_the_score(&peer, dr, fh, pl, false)
+                        .pull_data_and_update_the_score(&peer, dr, peer_list, false)
                         .await;
-                    (peer_id, peer, res)
+                    (peer, res)
                 });
             }
 
             let mut next_retryable = Vec::new();
-
-            while let Some((peer_id, peer, result)) = futs.next().await {
+            while let Some((peer, result)) = futs.next().await {
                 had_any_attempts = true;
+                let peer_id = peer.0;
                 match result {
-                    Ok(GossipResponse::Accepted(maybe_data)) => {
-                        match maybe_data {
-                            Some(data) => match map_data(data) {
-                                Ok(data) => {
-                                    debug!(
-                                        "Successfully pulled {:?} from peer {}",
-                                        data_request, peer_id
-                                    );
-                                    // Drop remaining futures to cancel outstanding requests
-                                    return Ok((peer_id, data));
-                                }
-                                Err(err) => {
-                                    warn!("Failed to map data from peer {}: {}", peer_id, err);
-                                    peer_list.decrease_peer_score_by_peer_id(
-                                        &peer_id,
-                                        ScoreDecreaseReason::BogusData(format!("{err}")),
-                                    );
-                                    let synth = GossipError::from(err);
-                                    crate::metrics::record_gossip_pull_failure(
-                                        kind,
-                                        pull_failure_reason(&synth),
-                                    );
-                                    errors_by_peer.insert(peer_id, synth);
-                                    // Not retriable: don't include this peer for future rounds
-                                }
-                            },
-                            None => {
-                                debug!("Peer {} doesn't have {:?}", peer_id, data_request);
-                                let synth = GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Peer {peer_id} did not have requested data {data_request:?}"
-                                    )),
-                                );
-                                crate::metrics::record_gossip_pull_failure(
-                                    kind,
-                                    pull_failure_reason(&synth),
-                                );
-                                errors_by_peer.insert(peer_id, synth);
-                                // Peer doesn't have this data yet; keep for future rounds in case
-                                // it receives the data via gossip between rounds.
-                                next_retryable.push(peer);
-                            }
+                    Ok(GossipResponse::Accepted(Some(data))) => match map_data(data) {
+                        Ok(data) => {
+                            debug!(
+                                "Successfully pulled {:?} from peer {}",
+                                data_request, peer_id
+                            );
+                            // Drop remaining futures to cancel outstanding requests
+                            return Ok((peer_id, data));
                         }
+                        Err(err) => {
+                            warn!("Failed to map data from peer {}: {}", peer_id, err);
+                            peer_list.decrease_peer_score_by_peer_id(
+                                &peer_id,
+                                ScoreDecreaseReason::BogusData(format!("{err}")),
+                            );
+                            record_failure(&mut errors_by_peer, peer_id, None, err.into());
+                            // Not retriable: don't include this peer for future rounds
+                        }
+                    },
+                    Ok(GossipResponse::Accepted(None)) => {
+                        debug!("Peer {} doesn't have {:?}", peer_id, data_request);
+                        record_failure(
+                            &mut errors_by_peer,
+                            peer_id,
+                            None,
+                            PeerNetworkError::FailedToRequestData(format!(
+                                "Peer {peer_id} did not have requested data {data_request:?}"
+                            ))
+                            .into(),
+                        );
+                        // Peer doesn't have this data yet; keep for future rounds in case
+                        // it receives the data via gossip between rounds.
+                        next_retryable.push(peer);
                     }
                     Ok(GossipResponse::Rejected(reason)) => {
                         warn!(
@@ -2906,109 +2244,37 @@ impl GossipClient {
                         // PeerNetworkError::FailedToRequestData, which would otherwise collapse
                         // every variant to "failed_to_request_data" via pull_failure_reason.
                         let reason_label = pull_rejection_reason(&reason);
-                        match reason {
-                            RejectionReason::HandshakeRequired(handshake_reason) => {
-                                warn!(
-                                    "Data request {:?} requires handshake: {:?}",
-                                    data_request, handshake_reason
-                                );
-                                peer_list.initiate_handshake(
-                                    peer.1.address.api,
-                                    peer.1.address.gossip,
-                                    true,
-                                );
-                                let synth = GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Request {:?}: Peer {:?} requires a handshake",
-                                        data_request, peer_id
-                                    )),
-                                );
-                                crate::metrics::record_gossip_pull_failure(kind, reason_label);
-                                errors_by_peer.insert(peer_id, synth);
-                                // Retry this peer after HANDSHAKE_WAIT_TIMEOUT, regardless of
-                                // other peers' outcomes — its handshake may complete by then.
-                                // Invariant: a peer can appear in `handshake_retry_candidates`
-                                // at most once per call, because this arm moves `peer` and does
-                                // NOT push it to `next_retryable`, so it drops out of
-                                // `retryable_peers` for subsequent rounds. Do not add a
-                                // `next_retryable.push(peer.clone())` here without also
-                                // deduping the candidates Vec — otherwise the post-loop retry
-                                // would send duplicate requests to the same peer.
-                                handshake_retry_candidates.push(peer);
-                            }
-                            RejectionReason::GossipDisabled => {
-                                let synth = GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Request {:?}: Peer {:?} has gossip disabled",
-                                        data_request, peer_id
-                                    )),
-                                );
-                                crate::metrics::record_gossip_pull_failure(kind, reason_label);
-                                errors_by_peer.insert(peer_id, synth);
-                            }
-                            RejectionReason::InvalidData => {
-                                let synth = GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Request {:?}: Peer {:?} reported invalid data",
-                                        data_request, peer_id
-                                    )),
-                                );
-                                crate::metrics::record_gossip_pull_failure(kind, reason_label);
-                                errors_by_peer.insert(peer_id, synth);
-                            }
-                            RejectionReason::RateLimited => {
-                                let synth = GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Request {:?}: Peer {:?} rate limited the request",
-                                        data_request, peer_id
-                                    )),
-                                );
-                                crate::metrics::record_gossip_pull_failure(kind, reason_label);
-                                errors_by_peer.insert(peer_id, synth);
-                            }
-                            RejectionReason::UnableToVerifyOrigin => {
-                                let synth = GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Request {:?}: Peer {:?} unable to verify our origin",
-                                        data_request, peer_id
-                                    )),
-                                );
-                                crate::metrics::record_gossip_pull_failure(kind, reason_label);
-                                errors_by_peer.insert(peer_id, synth);
-                            }
-                            RejectionReason::InvalidCredentials
-                            | RejectionReason::ProtocolMismatch
-                            | RejectionReason::ChainIdMismatch => {
-                                let synth = GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Request {:?}: Peer {:?} rejected with {:?}",
-                                        data_request, peer_id, reason
-                                    )),
-                                );
-                                crate::metrics::record_gossip_pull_failure(kind, reason_label);
-                                errors_by_peer.insert(peer_id, synth);
-                            }
-                            RejectionReason::UnsupportedProtocolVersion(unsupported_version) => {
-                                let synth = GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Request {:?}: Peer {:?} doesn't support protocol version {:?}",
-                                        data_request, peer_id, unsupported_version
-                                    )),
-                                );
-                                crate::metrics::record_gossip_pull_failure(kind, reason_label);
-                                errors_by_peer.insert(peer_id, synth);
-                            }
-                            RejectionReason::UnsupportedFeature => {
-                                let synth = GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Request {:?}: Peer {:?} doesn't support the requested feature",
-                                        data_request, peer_id
-                                    )),
-                                );
-                                crate::metrics::record_gossip_pull_failure(kind, reason_label);
-                                errors_by_peer.insert(peer_id, synth);
-                            }
+                        if let RejectionReason::HandshakeRequired(handshake_reason) = &reason {
+                            warn!(
+                                "Data request {:?} requires handshake: {:?}",
+                                data_request, handshake_reason
+                            );
+                            peer_list.initiate_handshake(
+                                peer.1.address.api,
+                                peer.1.address.gossip,
+                                true,
+                            );
+                            // Retry this peer after HANDSHAKE_WAIT_TIMEOUT, regardless of
+                            // other peers' outcomes — its handshake may complete by then.
+                            // Invariant: a peer can appear in `handshake_retry_candidates`
+                            // at most once per call, because this arm moves `peer` and does
+                            // NOT push it to `next_retryable`, so it drops out of
+                            // `retryable_peers` for subsequent rounds. Do not add a
+                            // `next_retryable.push(peer.clone())` here without also
+                            // deduping the candidates Vec — otherwise the post-loop retry
+                            // would send duplicate requests to the same peer.
+                            handshake_retry_candidates.push(peer);
                         }
+                        let detail = rejection_detail(&reason, "");
+                        record_failure(
+                            &mut errors_by_peer,
+                            peer_id,
+                            Some(reason_label),
+                            PeerNetworkError::FailedToRequestData(format!(
+                                "Request {data_request:?}: Peer {peer_id:?} {detail}"
+                            ))
+                            .into(),
+                        );
                         // Do not retry the same peer on rejection
                     }
                     Err(err) => {
@@ -3016,9 +2282,8 @@ impl GossipClient {
                             "Failed to fetch {:?} from peer {:?} (attempt {}/{}): {}",
                             data_request, peer_id, attempt, DATA_REQUEST_RETRIES, &err
                         );
-                        crate::metrics::record_gossip_pull_failure(kind, pull_failure_reason(&err));
                         let requeue = should_requeue_peer_after_error(&err);
-                        errors_by_peer.insert(peer_id, err);
+                        record_failure(&mut errors_by_peer, peer_id, None, err);
                         if requeue {
                             next_retryable.push(peer);
                         }
@@ -3052,14 +2317,11 @@ impl GossipClient {
             for peer in &handshake_retry_candidates {
                 let gc = self.clone();
                 let dr = data_request.clone();
-                let pl = peer_list;
-                let fh = fallback_header;
                 retry_futs.push(async move {
-                    let peer_id = peer.0;
                     let res = gc
-                        .pull_data_and_update_the_score(peer, dr, fh, pl, false)
+                        .pull_data_and_update_the_score(peer, dr, peer_list, false)
                         .await;
-                    (peer_id, res)
+                    (peer.0, res)
                 });
             }
 
@@ -3082,44 +2344,36 @@ impl GossipClient {
                                 &peer_id,
                                 ScoreDecreaseReason::BogusData(format!("{err}")),
                             );
-                            let synth = GossipError::from(err);
-                            crate::metrics::record_gossip_pull_failure(
-                                kind,
-                                pull_failure_reason(&synth),
-                            );
-                            errors_by_peer.insert(peer_id, synth);
+                            record_failure(&mut errors_by_peer, peer_id, None, err.into());
                         }
                     },
                     Ok(GossipResponse::Accepted(None)) => {
-                        let synth = GossipError::from(PeerNetworkError::FailedToRequestData(
-                            format!(
+                        record_failure(
+                            &mut errors_by_peer,
+                            peer_id,
+                            None,
+                            PeerNetworkError::FailedToRequestData(format!(
                                 "Peer {peer_id} did not have requested data {data_request:?} after handshake wait"
-                            ),
-                        ));
-                        crate::metrics::record_gossip_pull_failure(
-                            kind,
-                            pull_failure_reason(&synth),
+                            ))
+                            .into(),
                         );
-                        errors_by_peer.insert(peer_id, synth);
                     }
                     Ok(GossipResponse::Rejected(reason)) => {
-                        let synth = GossipError::from(PeerNetworkError::FailedToRequestData(
-                            format!(
-                                "Peer {peer_id} rejected {data_request:?} after handshake wait: {reason:?}"
-                            ),
-                        ));
                         // Use pull_rejection_reason to preserve the rejection taxonomy;
                         // synth is wrapped in PeerNetworkError::FailedToRequestData and would
                         // collapse to "failed_to_request_data" under pull_failure_reason.
-                        crate::metrics::record_gossip_pull_failure(
-                            kind,
-                            pull_rejection_reason(&reason),
+                        record_failure(
+                            &mut errors_by_peer,
+                            peer_id,
+                            Some(pull_rejection_reason(&reason)),
+                            PeerNetworkError::FailedToRequestData(format!(
+                                "Peer {peer_id} rejected {data_request:?} after handshake wait: {reason:?}"
+                            ))
+                            .into(),
                         );
-                        errors_by_peer.insert(peer_id, synth);
                     }
                     Err(err) => {
-                        crate::metrics::record_gossip_pull_failure(kind, pull_failure_reason(&err));
-                        errors_by_peer.insert(peer_id, err);
+                        record_failure(&mut errors_by_peer, peer_id, None, err);
                     }
                 }
             }
@@ -3203,9 +2457,7 @@ impl GossipClient {
             let attempted = &attempted;
             async move {
                 attempted.fetch_add(1, Ordering::Relaxed);
-                let outcome = self
-                    .check_health(&peer.0, peer.1.address, peer.1.protocol_version, peer_list)
-                    .await;
+                let outcome = self.check_health(&peer.0, peer.1.address, peer_list).await;
                 (peer.0, outcome)
             }
         }))
@@ -3280,17 +2532,15 @@ impl GossipClient {
                     "Attempting to fetch stake_and_pledge_whitelist from peer {} (attempt {}/5)",
                     peer.0, attempt
                 );
-                let url = format!(
-                    "{}{}",
-                    gossip_base_url(&peer.1.address.gossip, peer.1.protocol_version),
-                    GossipRoutes::StakeAndPledgeWhitelist
+                let url = gossip_url(
+                    &peer.1.address.gossip,
+                    GossipRoutes::StakeAndPledgeWhitelist,
                 );
 
-                let headers = traced_headers();
                 let response = self
                     .client
                     .get(&url)
-                    .headers(headers)
+                    .headers(traced_headers())
                     .send()
                     .await
                     .map_err(|response_error| {
@@ -3300,137 +2550,43 @@ impl GossipClient {
                         ))
                     })?;
 
-                let status = response.status();
-
-                let res: GossipResult<GossipResponse<Vec<IrysAddress>>> = match status {
-                    StatusCode::OK => match self.read_capped_bytes(response).await {
-                        Err(error) => Err(PeerNetworkError::FailedToRequestData(format!(
-                            "Failed to read response from {url}: {error}"
-                        ))
-                        .into()),
-                        Ok(bytes) => match String::from_utf8(bytes) {
-                            Err(_) => Err(PeerNetworkError::FailedToRequestData(format!(
-                                "peer response from {url} is not valid utf-8"
-                            ))
-                            .into()),
-                            Ok(text) => {
-                                if text.trim().is_empty() {
-                                    Err(PeerNetworkError::FailedToRequestData(format!(
-                                        "Empty response from {}",
-                                        url
-                                    ))
-                                    .into())
-                                } else {
-                                    serde_json::from_str(&text).map_err(|e| {
-                                        PeerNetworkError::FailedToRequestData(format!(
-                                            "{}: Failed to parse JSON: {} - Response: {}",
-                                            url, e, text
-                                        ))
-                                        .into()
-                                    })
-                                }
-                            }
-                        },
-                    },
-                    _ => {
-                        let error_text = match self.read_capped_bytes(response).await {
-                            Ok(bytes) => String::from_utf8(bytes)
-                                .unwrap_or_else(|_| "peer response is not valid utf-8".to_string()),
-                            Err(cap_error) => cap_error,
-                        };
-                        Err(PeerNetworkError::FailedToRequestData(format!(
-                            "API request {} failed with status: {} - {}",
-                            url, status, error_text
-                        ))
-                        .into())
-                    }
-                };
+                let res: GossipResult<GossipResponse<Vec<IrysAddress>>> = self
+                    .parse_ok_or_status_error(&url, response)
+                    .await
+                    .map_err(|err| {
+                        if let GossipError::Network(msg) = err {
+                            PeerNetworkError::FailedToRequestData(msg).into()
+                        } else {
+                            err
+                        }
+                    });
 
                 // Update score for the peer based on the result
                 Self::handle_score(peer_list, &res, &peer.0, &self.circuit_breaker);
 
                 match res {
-                    Ok(response) => match response {
-                        GossipResponse::Accepted(addresses) => return Ok(addresses),
-                        GossipResponse::Rejected(reason) => match reason {
-                            RejectionReason::HandshakeRequired(reason) => {
-                                warn!(
-                                    "Stake and pledge whitelist request requires handshake: {:?}",
-                                    reason
-                                );
-                                last_error =
-                                    Some(GossipError::from(PeerNetworkError::FailedToRequestData(
-                                        format!("{}: Peer {:?} requires a handshake", url, peer.0),
-                                    )));
-                                peer_list.initiate_handshake(
-                                    peer.1.address.api,
-                                    peer.1.address.gossip,
-                                    true,
-                                );
-                            }
-                            RejectionReason::GossipDisabled => {
-                                last_error =
-                                    Some(GossipError::from(PeerNetworkError::FailedToRequestData(
-                                        format!("{}: Peer {:?} has gossip disabled", url, peer.0),
-                                    )));
-                                round_failures_were_handshake = false;
-                            }
-                            RejectionReason::InvalidData => {
-                                last_error =
-                                    Some(GossipError::from(PeerNetworkError::FailedToRequestData(
-                                        format!("{}: Peer {:?} reported invalid data", url, peer.0),
-                                    )));
-                                round_failures_were_handshake = false;
-                            }
-                            RejectionReason::RateLimited => {
-                                last_error = Some(GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "{}: Peer {:?} rate limited the request when updating the stake and pledge list",
-                                        url, peer.0
-                                    )),
-                                ));
-                                round_failures_were_handshake = false;
-                            }
-                            RejectionReason::UnableToVerifyOrigin => {
-                                last_error = Some(GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "{}: Peer {:?} unable to verify our origin when updating the stake and pledge list",
-                                        url, peer.0
-                                    )),
-                                ));
-                                round_failures_were_handshake = false;
-                            }
-                            RejectionReason::InvalidCredentials
-                            | RejectionReason::ProtocolMismatch
-                            | RejectionReason::ChainIdMismatch => {
-                                last_error = Some(GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "{}: Peer {:?} rejected with {:?}",
-                                        url, peer.0, reason
-                                    )),
-                                ));
-                                round_failures_were_handshake = false;
-                            }
-                            RejectionReason::UnsupportedProtocolVersion(unsupported_version) => {
-                                last_error = Some(GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "{}: Peer {:?} doesn't support protocol version {:?}",
-                                        url, peer.0, unsupported_version
-                                    )),
-                                ));
-                                round_failures_were_handshake = false;
-                            }
-                            RejectionReason::UnsupportedFeature => {
-                                last_error = Some(GossipError::from(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "{}: Peer {:?} doesn't support the requested feature",
-                                        url, peer.0
-                                    )),
-                                ));
-                                round_failures_were_handshake = false;
-                            }
-                        },
-                    },
+                    Ok(GossipResponse::Accepted(addresses)) => return Ok(addresses),
+                    Ok(GossipResponse::Rejected(reason)) => {
+                        if let RejectionReason::HandshakeRequired(handshake_reason) = &reason {
+                            warn!(
+                                "Stake and pledge whitelist request requires handshake: {:?}",
+                                handshake_reason
+                            );
+                            peer_list.initiate_handshake(
+                                peer.1.address.api,
+                                peer.1.address.gossip,
+                                true,
+                            );
+                        } else {
+                            round_failures_were_handshake = false;
+                        }
+                        let detail =
+                            rejection_detail(&reason, " when updating the stake and pledge list");
+                        last_error =
+                            Some(GossipError::from(PeerNetworkError::FailedToRequestData(
+                                format!("{url}: Peer {:?} {detail}", peer.0),
+                            )));
+                    }
                     Err(err) => {
                         last_error = Some(err);
                         round_failures_were_handshake = false;
@@ -3697,18 +2853,19 @@ mod tests {
         use rstest::rstest;
         use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-        #[rstest]
-        #[case(ProtocolVersion::V1, "http://127.0.0.1:8080/gossip")]
-        #[case(ProtocolVersion::V2, "http://127.0.0.1:8080/gossip/v2")]
-        fn base_url_format(#[case] version: ProtocolVersion, #[case] expected: &str) {
+        #[test]
+        fn base_url_format() {
             let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 8080));
-            assert_eq!(gossip_base_url(&addr, version), expected);
+            assert_eq!(gossip_base_url(&addr), "http://127.0.0.1:8080/gossip/v2");
+            assert_eq!(
+                gossip_url(&addr, GossipRoutes::ProtocolVersion),
+                "http://127.0.0.1:8080/gossip/protocol_version"
+            );
         }
 
         #[rstest]
         #[case(GossipError::Network("x".into()), "network")]
         #[case(GossipError::InvalidPeer("x".into()), "invalid_peer")]
-        #[case(GossipError::Cache("x".into()), "cache")]
         #[case(GossipError::Internal(InternalGossipError::Unknown("x".into())), "internal")]
         #[case(
             GossipError::InvalidData(InvalidDataError::ChunkInvalidProof),
@@ -3735,7 +2892,7 @@ mod tests {
             let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
             let result = fixture
                 .client
-                .check_health(&peer_id, peer, ProtocolVersion::V1, &mock_list)
+                .check_health(&peer_id, peer, &mock_list)
                 .await;
 
             assert!(result.is_err());
@@ -3762,7 +2919,7 @@ mod tests {
             let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
             let result = fixture
                 .client
-                .check_health(&peer_id, peer, ProtocolVersion::V1, &mock_list)
+                .check_health(&peer_id, peer, &mock_list)
                 .await;
 
             assert!(result.is_err());
@@ -3788,7 +2945,7 @@ mod tests {
             let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
             let result = fixture
                 .client
-                .check_health(&peer_id, peer, ProtocolVersion::V1, &mock_list)
+                .check_health(&peer_id, peer, &mock_list)
                 .await;
 
             assert!(result.is_err());
@@ -3817,7 +2974,7 @@ mod tests {
 
     mod handshake_rejection_tests {
         use super::*;
-        use irys_types::{HandshakeRequest, HandshakeRequestV2};
+        use irys_types::HandshakeRequestV2;
 
         fn rejection_body(reason: RejectionReason) -> String {
             serde_json::to_string(&GossipResponse::<()>::Rejected(reason))
@@ -3827,27 +2984,6 @@ mod tests {
         /// A rate limit is the peer applying backpressure, not a fault. It has
         /// to be distinguishable from an unexpected rejection so the caller can
         /// back off instead of recording an unexplained request failure.
-        #[tokio::test]
-        async fn v1_handshake_reports_a_rate_limit_as_a_rate_limit() {
-            let body = rejection_body(RejectionReason::RateLimited);
-            let server = MockHttpServer::new_with_response(200, &body, "application/json");
-            let fixture = TestFixture::new();
-
-            let result = fixture
-                .client
-                .post_handshake_v1(
-                    format!("127.0.0.1:{}", server.port()).parse().unwrap(),
-                    HandshakeRequest::default(),
-                )
-                .await;
-
-            assert!(
-                matches!(result, Err(GossipClientError::RateLimited(_))),
-                "expected a rate-limit error, got {:?}",
-                result
-            );
-        }
-
         #[tokio::test]
         async fn v2_handshake_reports_a_rate_limit_as_a_rate_limit() {
             let body = rejection_body(RejectionReason::RateLimited);
@@ -3873,16 +3009,16 @@ mod tests {
         /// distinct from backpressure, or splitting the rate limit out buys
         /// nothing.
         #[tokio::test]
-        async fn v1_handshake_still_reports_an_unexpected_reason_as_a_request_error() {
+        async fn v2_handshake_still_reports_an_unexpected_reason_as_a_request_error() {
             let body = rejection_body(RejectionReason::GossipDisabled);
             let server = MockHttpServer::new_with_response(200, &body, "application/json");
             let fixture = TestFixture::new();
 
             let result = fixture
                 .client
-                .post_handshake_v1(
+                .post_handshake_v2(
                     format!("127.0.0.1:{}", server.port()).parse().unwrap(),
-                    HandshakeRequest::default(),
+                    HandshakeRequestV2::default(),
                 )
                 .await;
 
@@ -3907,7 +3043,7 @@ mod tests {
             let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
             let result = fixture
                 .client
-                .check_health(&peer_id, peer, ProtocolVersion::V2, &mock_list)
+                .check_health(&peer_id, peer, &mock_list)
                 .await;
 
             assert!(result.is_err());
@@ -3935,7 +3071,7 @@ mod tests {
             let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
             let result = fixture
                 .client
-                .check_health(&peer_id, peer, ProtocolVersion::V2, &mock_list)
+                .check_health(&peer_id, peer, &mock_list)
                 .await;
 
             assert!(
@@ -3960,7 +3096,7 @@ mod tests {
             let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
             let result = fixture
                 .client
-                .check_health(&peer_id, peer, ProtocolVersion::V2, &mock_list)
+                .check_health(&peer_id, peer, &mock_list)
                 .await;
 
             assert!(result.is_err());
@@ -3984,7 +3120,7 @@ mod tests {
             let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
             let result = fixture
                 .client
-                .check_health(&peer_id, peer, ProtocolVersion::V2, &mock_list)
+                .check_health(&peer_id, peer, &mock_list)
                 .await;
 
             assert!(result.is_err());
@@ -4010,7 +3146,7 @@ mod tests {
             let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
             let result = fixture
                 .client
-                .check_health(&peer_id, peer, ProtocolVersion::V1, &mock_list)
+                .check_health(&peer_id, peer, &mock_list)
                 .await;
 
             assert!(result.is_err());
@@ -4044,7 +3180,7 @@ mod tests {
             let peer_id = IrysPeerId::from(IrysAddress::from([1_u8; 20]));
             let result = fixture
                 .client
-                .check_health(&peer_id, peer, ProtocolVersion::V1, &mock_list)
+                .check_health(&peer_id, peer, &mock_list)
                 .await;
 
             assert!(result.is_err());
@@ -5627,7 +4763,6 @@ mod tests {
                 .check_health(
                     &recovered,
                     create_peer_address("127.0.0.1", disabled_server.port()),
-                    ProtocolVersion::V1,
                     &peer_list,
                 )
                 .await
@@ -5647,7 +4782,6 @@ mod tests {
                 .check_health(
                     &recovered,
                     create_peer_address("127.0.0.1", healthy_server.port()),
-                    ProtocolVersion::V1,
                     &peer_list,
                 )
                 .await
@@ -5763,7 +4897,7 @@ mod tests {
             let mut errors: BTreeMap<IrysPeerId, GossipError> = BTreeMap::new();
             errors.insert(p1, GossipError::Network("conn refused".to_string()));
             errors.insert(p2, GossipError::CircuitBreakerOpen(p2));
-            errors.insert(p3, GossipError::Cache("bogus tx".to_string()));
+            errors.insert(p3, GossipError::InvalidPeer("bogus tx".to_string()));
 
             let msg = format_pull_failure_summary("BlockBody(0x…)", &errors);
             let lines: Vec<&str> = msg.lines().collect();
@@ -5819,7 +4953,6 @@ mod tests {
                     .check_health(
                         probed_peer,
                         create_peer_address("127.0.0.1", port),
-                        ProtocolVersion::V1,
                         peer_list,
                     )
                     .await;
@@ -5943,7 +5076,6 @@ mod tests {
                 .check_health(
                     &peer_id,
                     create_peer_address("127.0.0.1", server.port()),
-                    ProtocolVersion::V1,
                     &peer_list,
                 )
                 .await;
@@ -5981,7 +5113,6 @@ mod tests {
                 .check_health(
                     &peer_id,
                     create_peer_address("127.0.0.1", server.port()),
-                    ProtocolVersion::V1,
                     &peer_list,
                 )
                 .await;
@@ -6025,7 +5156,6 @@ mod tests {
                     .check_health(
                         &peer_id,
                         create_peer_address("127.0.0.1", server.port()),
-                        ProtocolVersion::V1,
                         &peer_list,
                     )
                     .await;
@@ -6072,7 +5202,6 @@ mod tests {
                 .check_health(
                     &peer_id,
                     create_peer_address("127.0.0.1", server.port()),
-                    ProtocolVersion::V1,
                     &peer_list,
                 )
                 .await;
@@ -6083,116 +5212,6 @@ mod tests {
                 "ChainIdMismatch must record a failure and open the breaker"
             );
             assert_eq!(client.circuit_breaker.metrics().open_count, 1);
-        }
-
-        /// The outer V1 body pull already took the only half-open trial.
-        /// The inner transaction pulls must still run, and their outcome
-        /// must still score the peer.
-        #[tokio::test]
-        async fn v1_body_transaction_pulls_do_not_take_another_breaker_trial() {
-            use crate::tests::util::FakeGossipServer;
-            use irys_testing_utils::IrysBlockHeaderTestExt as _;
-            use irys_types::irys::IrysSigner;
-            use irys_types::{
-                ConsensusConfig, DataTransaction, DataTransactionHeader, H256List, PeerAddress,
-                PeerListItem, PeerScore, RethPeerInfo,
-            };
-            use irys_utils::circuit_breaker::{FailureThreshold, RecoveryAttempts};
-            use std::num::NonZeroU32;
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            use std::time::{SystemTime, UNIX_EPOCH};
-
-            let config = ConsensusConfig::testing();
-            let signer = IrysSigner::random_signer(&config);
-            let signed = signer
-                .sign_transaction({
-                    let mut tx = DataTransaction::default();
-                    tx.header = DataTransactionHeader::new(&config);
-                    tx
-                })
-                .expect("sign the data transaction");
-            let tx_id = signed.header.id;
-            let tx_header = signed.header;
-
-            let mut header = irys_testing_utils::new_mock_signed_header();
-            header.data_ledgers[0].tx_ids = H256List(vec![tx_id]);
-            header.test_sign();
-            let header = Arc::new(header);
-
-            let mut breaker_config = CircuitBreakerConfig::p2p_defaults();
-            breaker_config.failure_threshold = FailureThreshold::new(NonZeroU32::new(1).unwrap());
-            breaker_config.recovery_attempts = RecoveryAttempts::new(NonZeroU32::new(1).unwrap());
-            breaker_config.cooldown_duration = Duration::from_secs(60);
-            let client = GossipClient::with_circuit_breaker_config(
-                Duration::from_secs(5),
-                IrysAddress::from([1_u8; 20]),
-                IrysPeerId::from([2_u8; 20]),
-                breaker_config,
-                tokio::runtime::Handle::current(),
-                irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-            );
-
-            let pulls = Arc::new(AtomicUsize::new(0));
-            let hits = Arc::clone(&pulls);
-            let server = FakeGossipServer::new();
-            server.set_on_pull_data_request(move |_| {
-                hits.fetch_add(1, Ordering::SeqCst);
-                GossipResponse::Accepted(Some(GossipDataV2::Transaction(tx_header.clone())))
-            });
-            let addr = server.spawn();
-
-            let mining_address = IrysAddress::repeat_byte(0x71);
-            let peer_id = IrysPeerId::from(mining_address);
-            let peer = PeerListItem {
-                peer_id,
-                mining_address,
-                address: PeerAddress {
-                    gossip: addr,
-                    api: addr,
-                    execution: RethPeerInfo::default(),
-                },
-                reputation_score: PeerScore::new(PeerScore::INITIAL),
-                response_time: 0,
-                last_seen: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-                is_online: false,
-                protocol_version: ProtocolVersion::V1,
-                ..Default::default()
-            };
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(peer.clone(), true);
-            let initial_score = peer_list.get_peer(&peer_id).unwrap().reputation_score.get();
-
-            client.circuit_breaker.record_failure(&peer_id);
-            assert!(
-                !client.circuit_breaker.would_allow(&peer_id),
-                "the only recovery trial is still unused and the cooldown has not elapsed"
-            );
-
-            let result = client
-                .pull_block_body_from_peer(&header, &(peer_id, peer), &peer_list)
-                .await;
-
-            assert!(
-                pulls.load(Ordering::SeqCst) >= 1,
-                "the transaction pull must run on the trial the body pull already took"
-            );
-            assert!(
-                result.is_ok(),
-                "the V1 body must be assembled from that pull: {result:?}"
-            );
-            assert!(
-                client.circuit_breaker.would_allow(&peer_id),
-                "a served transaction closes the breaker"
-            );
-            let peer = peer_list.get_peer(&peer_id).unwrap();
-            assert!(peer.is_online, "a served transaction marks the peer online");
-            assert!(
-                peer.reputation_score.get() > initial_score,
-                "the transaction outcome must still score the peer"
-            );
         }
 
         #[tokio::test]
@@ -6503,7 +5522,7 @@ mod tests {
                     response_time: 0,
                     last_seen: 0,
                     is_online,
-                    protocol_version: ProtocolVersion::V1,
+                    protocol_version: ProtocolVersion::V2,
                     ..Default::default()
                 },
                 true,
@@ -6599,8 +5618,7 @@ mod tests {
                     response_time: 0,
                     last_seen: 0,
                     is_online: false,
-                    // V1 hits /gossip/health, the route the fake server serves.
-                    protocol_version: ProtocolVersion::V1,
+                    protocol_version: ProtocolVersion::V2,
                     ..Default::default()
                 },
                 true,
@@ -6719,7 +5737,7 @@ mod tests {
                         response_time: 0,
                         last_seen: 0,
                         is_online: true,
-                        protocol_version: ProtocolVersion::V1,
+                        protocol_version: ProtocolVersion::V2,
                         ..Default::default()
                     },
                     true,
@@ -6747,9 +5765,7 @@ mod tests {
                     response_time: 0,
                     last_seen: 0,
                     is_online: false,
-                    // V1, so the probe hits `/gossip/health` — the route the fake
-                    // server serves.
-                    protocol_version: ProtocolVersion::V1,
+                    protocol_version: ProtocolVersion::V2,
                     ..Default::default()
                 },
                 true,
@@ -6866,7 +5882,7 @@ mod tests {
 
         #[tokio::test]
         async fn test_get_protocol_versions() {
-            let server = MockHttpServer::new_with_response(200, "[1, 2]", "application/json");
+            let server = MockHttpServer::new_with_response(200, "[2]", "application/json");
             let fixture = TestFixture::new();
             let peer = create_peer_address("127.0.0.1", server.port());
 
@@ -6875,33 +5891,9 @@ mod tests {
                 .get_protocol_versions(peer)
                 .await
                 .expect("to get versions");
-            assert_eq!(versions, vec![1, 2]);
+            assert_eq!(versions, vec![2]);
         }
 
-        /// v1 peers — older nodes whose `/protocol_version` endpoint
-        /// returns the bare `u32` they understand instead of an array —
-        /// must round-trip through the untagged-enum fallback. This is the
-        /// exact regression the `ProtocolVersionsRepr` enum was added to
-        /// fix; without this test, a future "simplification" back to
-        /// `Vec<u32>` would silently break v1 peer discovery.
-        #[tokio::test]
-        async fn test_get_protocol_versions_accepts_single_u32() {
-            let server = MockHttpServer::new_with_response(200, "1", "application/json");
-            let fixture = TestFixture::new();
-            let peer = create_peer_address("127.0.0.1", server.port());
-
-            let versions = fixture
-                .client
-                .get_protocol_versions(peer)
-                .await
-                .expect("to accept the v1 single-u32 shape");
-            assert_eq!(versions, vec![1]);
-        }
-
-        /// Sanity: the untagged fallback isn't *too* permissive. An object
-        /// shape (e.g. `{"version": 1}`) is neither `Vec<u32>` nor `u32`,
-        /// so it must error rather than silently produce an empty Vec or
-        /// some other surprise.
         #[tokio::test]
         async fn test_get_protocol_versions_rejects_object_shape() {
             let server =
@@ -7007,9 +5999,8 @@ mod tests {
     mod requested_transaction_tests {
         use super::*;
         use crate::tests::util::{FakeGossipServer, peer_list_item};
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
         use irys_types::irys::IrysSigner;
-        use irys_types::{ConsensusConfig, DataTransactionHeader, H256List, PeerScore};
+        use irys_types::{ConsensusConfig, DataTransactionHeader, PeerScore};
 
         fn signed_data_transaction(anchor: H256) -> DataTransactionHeader {
             let config = ConsensusConfig::testing();
@@ -7092,40 +6083,6 @@ mod tests {
             assert!(
                 matches!(invalid_result, Err(PeerNetworkError::UnexpectedData(_))),
                 "{invalid_result:?}"
-            );
-        }
-
-        #[tokio::test]
-        async fn v1_body_pull_stops_after_first_transaction_with_other_id() {
-            let first = signed_data_transaction(H256::repeat_byte(6));
-            let second = signed_data_transaction(H256::repeat_byte(7));
-            let returned = signed_data_transaction(H256::repeat_byte(8));
-            let mut header = irys_testing_utils::new_mock_signed_header();
-            header.data_ledgers[0].tx_ids = H256List(vec![first.id, second.id]);
-            header.test_sign();
-            let header = Arc::new(header);
-
-            let pulls = Arc::new(AtomicUsize::new(0));
-            let pull_count = Arc::clone(&pulls);
-            let server = FakeGossipServer::new();
-            server.set_on_pull_data_request(move |_| {
-                pull_count.fetch_add(1, Ordering::SeqCst);
-                GossipResponse::Accepted(Some(GossipDataV2::Transaction(returned.clone())))
-            });
-            let mut peer = peer_list_item(0x74, server.spawn(), true, PeerScore::INITIAL);
-            peer.protocol_version = ProtocolVersion::V1;
-            let peer_list = PeerList::test_mock().expect("peer list");
-            peer_list.add_or_update_peer(peer.clone(), true);
-
-            let result = test_client()
-                .pull_block_body_from_peer(&header, &(peer.peer_id, peer), &peer_list)
-                .await;
-
-            assert!(result.is_err(), "{result:?}");
-            assert_eq!(
-                pulls.load(Ordering::SeqCst),
-                1,
-                "the first wrong transaction must stop the body pull"
             );
         }
     }

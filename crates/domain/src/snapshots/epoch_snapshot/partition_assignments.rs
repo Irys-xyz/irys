@@ -46,41 +46,22 @@ impl PartitionAssignments {
             self.data_partitions.len() + self.capacity_partitions.len()
         );
 
-        // List Publish ledger assignments, ordered by index
-        let mut publish_assignments: Vec<_> = self
-            .data_partitions
-            .iter()
-            .filter(|(_, a)| a.ledger_id == Some(DataLedger::Publish as u32))
-            .collect();
-        publish_assignments.sort_unstable_by_key(|(_, a1)| a1.slot_index);
-
-        for (hash, assignment) in publish_assignments {
-            let ledger = DataLedger::try_from(assignment.ledger_id.unwrap()).unwrap();
-            debug!(
-                "{:?}[{}] {} miner: {}",
-                ledger,
-                assignment.slot_index.unwrap(),
-                hash,
-                assignment.miner_address
-            );
-        }
-
-        // List Submit ledger assignments, ordered by index
-        let mut submit_assignments: Vec<_> = self
-            .data_partitions
-            .iter()
-            .filter(|(_, a)| a.ledger_id == Some(DataLedger::Submit as u32))
-            .collect();
-        submit_assignments.sort_unstable_by_key(|(_, a1)| a1.slot_index);
-        for (hash, assignment) in submit_assignments {
-            let ledger = DataLedger::try_from(assignment.ledger_id.unwrap()).unwrap();
-            debug!(
-                "{:?}[{}] {} miner: {}",
-                ledger,
-                assignment.slot_index.unwrap(),
-                hash,
-                assignment.miner_address
-            );
+        for ledger in [DataLedger::Publish, DataLedger::Submit] {
+            let mut assignments: Vec<_> = self
+                .data_partitions
+                .iter()
+                .filter(|(_, a)| a.ledger_id == Some(ledger as u32))
+                .collect();
+            assignments.sort_unstable_by_key(|(_, a)| a.slot_index);
+            for (hash, assignment) in assignments {
+                debug!(
+                    "{:?}[{}] {} miner: {}",
+                    ledger,
+                    assignment.slot_index.unwrap(),
+                    hash,
+                    assignment.miner_address
+                );
+            }
         }
 
         // List capacity ledger assignments, ordered by hash (natural ordering)

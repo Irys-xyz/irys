@@ -137,8 +137,10 @@ fn try_make_orchestrator(
     let block_tree = BlockTree::new(&genesis, config.consensus.clone());
     let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
     let (service_senders, _receivers) = build_test_service_senders();
+    let storage_modules = Arc::new(RwLock::new(vec![sm.clone()]));
     ChunkOrchestrator::try_new_for_ledger(
         sm,
+        storage_modules,
         Arc::new(RwLock::new(HashMap::new())),
         block_tree_guard,
         &service_senders,
@@ -150,15 +152,19 @@ fn try_make_orchestrator(
     )
 }
 
-fn make_orchestrator_with_db(
+fn make_orchestrator_with_db_and_rx(
     sm: Arc<StorageModule>,
     config: &Config,
     db: DatabaseProvider,
-) -> (ChunkOrchestrator, Arc<MockChunkFetcher>) {
+) -> (
+    ChunkOrchestrator,
+    Arc<MockChunkFetcher>,
+    tokio::sync::mpsc::UnboundedReceiver<irys_types::Traced<DataSyncServiceMessage>>,
+) {
     let genesis = irys_testing_utils::new_mock_signed_header();
     let block_tree = BlockTree::new(&genesis, config.consensus.clone());
     let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-    let (service_senders, _receivers) = build_test_service_senders();
+    let (service_senders, receivers) = build_test_service_senders();
     let ledger_id: u32 = DataLedger::Publish.into();
     let fetcher = Arc::new(MockChunkFetcher::new(ledger_id as usize));
     let orchestrator = ChunkOrchestrator::new(
@@ -171,6 +177,15 @@ fn make_orchestrator_with_db(
         tokio::runtime::Handle::current(),
         db,
     );
+    (orchestrator, fetcher, receivers.data_sync)
+}
+
+fn make_orchestrator_with_db(
+    sm: Arc<StorageModule>,
+    config: &Config,
+    db: DatabaseProvider,
+) -> (ChunkOrchestrator, Arc<MockChunkFetcher>) {
+    let (orchestrator, fetcher, _rx) = make_orchestrator_with_db_and_rx(sm, config, db);
     (orchestrator, fetcher)
 }
 
@@ -252,6 +267,7 @@ fn insert_request(
         ChunkRequest {
             excluded: HashSet::new(),
             local_cache_miss,
+            local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
             request_state,
@@ -356,6 +372,7 @@ async fn mark_helpers_require_valid_source_state() {
         ChunkRequest {
             excluded: HashSet::new(),
             local_cache_miss: false,
+            local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
             request_state: ChunkRequestState::Pending,
@@ -684,6 +701,7 @@ async fn blocked_excluded_from_pending_budget_and_dispatch_selection() {
         ChunkRequest {
             excluded: HashSet::new(),
             local_cache_miss: false,
+            local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
             request_state: ChunkRequestState::Pending,
@@ -728,6 +746,7 @@ async fn unblock_missing_data_root_index_requeues_only_that_reason() {
         ChunkRequest {
             excluded: HashSet::new(),
             local_cache_miss: false,
+            local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
             request_state: ChunkRequestState::Pending,
@@ -960,6 +979,57 @@ async fn unblock_where_respects_max_probes() {
     );
 }
 
+/// Rotating `rearm_probe_cursor` ensures ready higher offsets behind a large
+/// unready prefix make progress across bounded probe ticks and eventually wraps
+/// back to lower offsets that become ready later.
+#[test_log::test(tokio::test)]
+async fn unblock_where_rotates_probe_cursor_past_unready_prefix() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let num_chunks = 16;
+    let config = test_config(tmp.path().to_path_buf(), num_chunks);
+    let sm = packed_sm(&config, num_chunks);
+    let mut orch = make_orchestrator(sm, &config);
+    let peer = IrysAddress::from([7_u8; 20]);
+
+    // Blocked 0..10; only offset 7 is initially ready, while max_probes=3.
+    for i in 0..10_u32 {
+        let offset = PartitionChunkOffset::from(i);
+        insert_requested(&mut orch, offset, peer);
+        orch.mark_chunk_blocked(offset, ChunkBlockReason::MissingDataRootIndex)
+            .unwrap();
+    }
+
+    // Tick 1 probes 0,1,2 -> none ready.
+    assert_eq!(
+        orch.unblock_missing_data_root_index_where(3, 3, |off| *off == 7),
+        0
+    );
+    // Tick 2 probes 3,4,5 -> none ready.
+    assert_eq!(
+        orch.unblock_missing_data_root_index_where(3, 3, |off| *off == 7),
+        0
+    );
+    // Tick 3 probes 6,7,8 -> unblocks offset 7!
+    assert_eq!(
+        orch.unblock_missing_data_root_index_where(3, 3, |off| *off == 7),
+        1
+    );
+    assert_eq!(
+        orch.chunk_requests[&PartitionChunkOffset::from(7_u32)].request_state,
+        ChunkRequestState::Pending
+    );
+
+    // Tick 4 wraps around from 9 -> 0 -> 1 and unblocks offset 1 once ready.
+    assert_eq!(
+        orch.unblock_missing_data_root_index_where(3, 3, |off| *off == 1),
+        1
+    );
+    assert_eq!(
+        orch.chunk_requests[&PartitionChunkOffset::from(1_u32)].request_state,
+        ChunkRequestState::Pending
+    );
+}
+
 #[test_log::test(tokio::test)]
 async fn failed_offset_returns_to_fifo_tail_after_other_ready_work() {
     let tmp = TempDirBuilder::new().with_tracing().build();
@@ -1004,7 +1074,8 @@ async fn not_found_rotates_peer_without_global_health_penalty() {
         .unwrap()
         .get_mut(&peer_a)
         .unwrap()
-        .on_chunk_request_started();
+        .stats
+        .record_request_started();
 
     orch.on_chunk_failed(
         offset,
@@ -1017,11 +1088,14 @@ async fn not_found_rotates_peer_without_global_health_penalty() {
     assert!(matches!(request.request_state, ChunkRequestState::Pending));
     assert!(request.excluded.contains(&peer_a));
     assert!(!request.excluded.contains(&peer_b));
-    assert_eq!(orch.find_best_peer(Some(&request.excluded)), Some(peer_b));
+    assert_eq!(
+        orch.find_best_peer(|p| !request.excluded.contains(p)),
+        Some(peer_b)
+    );
     let peers = orch.active_sync_peers.read().unwrap();
     let peer_a_stats = &peers[&peer_a];
-    assert_eq!(peer_a_stats.active_requests(), 0);
-    assert_eq!(peer_a_stats.total_failures(), 0);
+    assert_eq!(peer_a_stats.stats.active_requests, 0);
+    assert_eq!(peer_a_stats.stats.total_failures, 0);
 }
 
 #[test_log::test(tokio::test)]
@@ -1038,7 +1112,8 @@ async fn transport_failure_releases_concurrency_and_penalizes_peer() {
         .unwrap()
         .get_mut(&peer)
         .unwrap()
-        .on_chunk_request_started();
+        .stats
+        .record_request_started();
 
     orch.on_chunk_failed(
         offset,
@@ -1048,8 +1123,8 @@ async fn transport_failure_releases_concurrency_and_penalizes_peer() {
     .unwrap();
 
     let peers = orch.active_sync_peers.read().unwrap();
-    assert_eq!(peers[&peer].active_requests(), 0);
-    assert_eq!(peers[&peer].total_failures(), 1);
+    assert_eq!(peers[&peer].stats.active_requests, 0);
+    assert_eq!(peers[&peer].stats.total_failures, 1);
 }
 
 #[test_log::test(tokio::test)]
@@ -1118,6 +1193,7 @@ async fn delayed_retry_metadata_discards_soonest_deadline_within_bound() {
             ChunkRequest {
                 excluded: HashSet::new(),
                 local_cache_miss: false,
+                local_miss_retry_at: None,
                 body_in_ingress: false,
                 expected_placement: None,
                 request_state: ChunkRequestState::Delayed {
@@ -1467,50 +1543,6 @@ async fn term_ledger_hot_budget_queues_the_write_head_before_the_prefix() {
     );
 }
 
-/// Holds fill the discovery budget and are not hot rows. The frontier is
-/// Entropy and untracked. It must still be queued.
-#[test_log::test(tokio::test)]
-async fn term_ledger_write_head_is_queued_when_holds_fill_the_budget() {
-    let tmp = TempDirBuilder::new().with_tracing().build();
-    let budget = 2_u64;
-    let config = test_config_with_pending_limit(tmp.path().to_path_buf(), 8, budget);
-    let sm = packed_sm_for_ledger(&config, 8, DataLedger::Submit);
-    let mut orch = make_orchestrator_with_ledger_total(sm, &config, DataLedger::Submit, 8);
-    for value in 0..u32::try_from(budget).expect("budget") {
-        insert_request(
-            &mut orch,
-            PartitionChunkOffset::from(value),
-            ChunkRequestState::HeldByBodyWorker,
-            false,
-        );
-    }
-    let frontier = PartitionChunkOffset::from(7_u32);
-    assert!(
-        !orch.chunk_requests.contains_key(&frontier),
-        "the frontier starts untracked"
-    );
-    assert_eq!(
-        orch.storage_module.get_chunk_type(&frontier),
-        Some(ChunkType::Entropy)
-    );
-
-    orch.populate_request_queue();
-
-    assert!(
-        orch.chunk_requests.contains_key(&frontier),
-        "a full hold budget must not skip the term write head"
-    );
-    assert!(matches!(
-        orch.chunk_requests[&frontier].request_state,
-        ChunkRequestState::Pending
-    ));
-    assert_eq!(
-        count_state(&orch, &ChunkRequestState::HeldByBodyWorker),
-        usize::try_from(budget).expect("budget"),
-        "the holds stay holds"
-    );
-}
-
 #[test_log::test(tokio::test)]
 async fn publish_hot_budget_still_walks_from_the_slot_start() {
     let tmp = TempDirBuilder::new().with_tracing().build();
@@ -1603,9 +1635,9 @@ async fn term_ledger_reverse_scan_visits_the_prefix_after_the_frontier() {
 /// window must be empty.
 #[test]
 fn forward_scan_ranges_visit_offset_zero_once() {
-    assert_eq!(forward_scan_ranges(0, 7), [(0, 7), (1, 0)]);
-    assert_eq!(forward_scan_ranges(1, 7), [(1, 7), (0, 0)]);
-    assert_eq!(forward_scan_ranges(5, 7), [(5, 7), (0, 4)]);
+    assert_eq!(scan_ranges(0, 7, false), [(0, 7), (1, 0)]);
+    assert_eq!(scan_ranges(1, 7, false), [(1, 7), (0, 0)]);
+    assert_eq!(scan_ranges(5, 7, false), [(5, 7), (0, 4)]);
 }
 
 fn interval_count(sm: &StorageModule) -> usize {
@@ -1748,6 +1780,7 @@ async fn publish_entropy_scan_keeps_the_cursor_inside_a_clipped_entropy_run() {
     let mut orch = make_orchestrator_with_ledger_chunks(sm, &config, 24);
     let mut probes = 0_usize;
     let mut requests_to_add = 100_usize;
+    let mut found_entropy = false;
     let stop = orch.consume_entropy_scan(
         &[],
         0,
@@ -1759,6 +1792,7 @@ async fn publish_entropy_scan_keeps_the_cursor_inside_a_clipped_entropy_run() {
         &mut probes,
         100,
         &mut requests_to_add,
+        &mut found_entropy,
     );
     assert!(
         !stop,
@@ -1836,9 +1870,9 @@ async fn term_ledger_entropy_scan_bounds_high_fragments() {
     }
 }
 
-fn signed_tx(config: &Config, num_chunks: u64) -> (DataTransaction, Vec<u8>) {
+fn signed_tx_with_fill(config: &Config, num_chunks: u64, fill: u8) -> (DataTransaction, Vec<u8>) {
     let chunk_size = usize::try_from(config.consensus.chunk_size).expect("chunk size");
-    let data = vec![7_u8; chunk_size * usize::try_from(num_chunks).expect("chunk count")];
+    let data = vec![fill; chunk_size * usize::try_from(num_chunks).expect("chunk count")];
     let signer = IrysSigner::random_signer(&config.consensus);
     let tx = signer
         .create_transaction(data.clone(), H256::zero())
@@ -1847,28 +1881,34 @@ fn signed_tx(config: &Config, num_chunks: u64) -> (DataTransaction, Vec<u8>) {
     (tx, data)
 }
 
-/// Index the tx onto slot 0. Leaves the body-migration row the index write creates.
-fn index_tx(sm: &StorageModule, tx: &DataTransaction, last_inclusive: u64) {
+fn signed_tx(config: &Config, num_chunks: u64) -> (DataTransaction, Vec<u8>) {
+    signed_tx_with_fill(config, num_chunks, 7_u8)
+}
+
+fn index_tx_at(
+    sm: &StorageModule,
+    tx: &DataTransaction,
+    start_inclusive: u64,
+    last_inclusive: u64,
+) {
     let (_root, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
     sm.index_transaction_data(
         &tx.header,
         &proofs[0].proof,
-        LedgerChunkRange(ledger_chunk_offset_ii!(0, last_inclusive)),
+        LedgerChunkRange(ledger_chunk_offset_ii!(start_inclusive, last_inclusive)),
         0,
     )
     .expect("index tx");
 }
 
-/// Index the tx onto slot 0 and delete the body-migration row the index write
-/// creates. The row's absence is what lets data sync own the hole.
+/// Index the tx onto slot 0.
+fn index_tx(sm: &StorageModule, tx: &DataTransaction, last_inclusive: u64) {
+    index_tx_at(sm, tx, 0, last_inclusive);
+}
+
+/// Index the tx onto slot 0 so data sync owns the hole.
 fn index_and_settle(sm: &StorageModule, tx: &DataTransaction, last_inclusive: u64) {
     index_tx(sm, tx, last_inclusive);
-    for (key, job) in sm.pending_body_migrations().expect("pending rows") {
-        assert!(
-            sm.settle_pending_body_migration(key, job.data_commitment, job.block_height)
-                .expect("settle")
-        );
-    }
 }
 
 fn cache_bodies_at(db: &DatabaseProvider, tx: &DataTransaction, offsets: &[usize]) {
@@ -2283,443 +2323,638 @@ async fn local_cache_index_only_row_is_a_miss() {
     assert!(metrics::test_fetch_by_source_count("local_cache", "not_found") > before);
 }
 
-/// A retired body job clears the cache-miss memo and leaves the hole in its
-/// queue place. The next dispatch writes the cached body. An offset that is
-/// not entropy, and a fetch already in flight, are left alone.
-#[test_log::test(tokio::test)]
-async fn retired_holes_clear_the_cache_memo_and_are_written_locally() {
-    let tmp = TempDirBuilder::new().with_tracing().build();
-    let config = test_config(tmp.path().to_path_buf(), 4);
-    let sm = packed_sm(&config, 4);
-    let db = open_test_db(&config);
-    let (tx, _) = signed_tx(&config, 1);
-    index_and_settle(&sm, &tx, 0);
-    cache_bodies_at(&db, &tx, &[0]);
-    let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
-    let offset = PartitionChunkOffset::from(0);
-    let later = PartitionChunkOffset::from(2);
-    insert_pending(&mut orch, later);
-    insert_pending(&mut orch, offset);
-    orch.chunk_requests
-        .get_mut(&offset)
-        .unwrap()
-        .local_cache_miss = true;
-    orch.chunk_requests.get_mut(&later).unwrap().request_state =
-        ChunkRequestState::Requested(IrysAddress::ZERO, Instant::now());
-    orch.chunk_requests
-        .get_mut(&later)
-        .unwrap()
-        .local_cache_miss = true;
-
-    orch.queue_body_migration_holes(&[later, offset, PartitionChunkOffset::from(100)]);
-    assert!(!orch.chunk_requests[&offset].local_cache_miss);
-    assert!(matches!(
-        orch.chunk_requests[&offset].request_state,
-        ChunkRequestState::Pending
-    ));
-    assert_eq!(orch.ready_offsets.front(), Some(&later));
-    assert!(orch.ready_offsets.contains(&offset));
-    assert!(matches!(
-        orch.chunk_requests[&later].request_state,
-        ChunkRequestState::Requested(_, _)
-    ));
-    assert!(orch.chunk_requests[&later].local_cache_miss);
-    assert!(
-        !orch
-            .chunk_requests
-            .contains_key(&PartitionChunkOffset::from(100))
+fn make_real_entropy_submit_sm(config: &Config, num_chunks: u32) -> Arc<StorageModule> {
+    let partition_hash = H256::random();
+    let submit_sm = Arc::new(
+        StorageModule::new(
+            &StorageModuleInfo {
+                id: 1,
+                partition_assignment: Some(PartitionAssignment {
+                    ledger_id: Some(DataLedger::Submit.into()),
+                    slot_index: Some(0),
+                    miner_address: config.node_config.miner_address(),
+                    partition_hash,
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
+                }),
+                submodules: vec![(
+                    partition_chunk_offset_ie!(0, num_chunks),
+                    "submit_chunks".into(),
+                )],
+            },
+            config,
+        )
+        .expect("submit storage module"),
     );
-
-    assert!(orch.dispatch_next());
-    assert!(fetcher.request_log.read().unwrap().is_empty());
-    assert!(sm.is_data_write_pending_at(offset));
+    // Pack Submit with real entropy so `read_durable_bodies` unpacks to the original bytes.
+    let chunk_size = usize::try_from(config.consensus.chunk_size).expect("chunk size");
+    for offset in 0..num_chunks {
+        let mut entropy = Vec::with_capacity(chunk_size);
+        irys_packing::capacity_single::compute_entropy_chunk(
+            config.node_config.miner_address(),
+            u64::from(offset),
+            partition_hash.0,
+            config.consensus.entropy_packing_iterations,
+            chunk_size,
+            &mut entropy,
+            config.consensus.chain_id,
+        );
+        assert!(submit_sm.write_chunk(
+            PartitionChunkOffset::from(offset),
+            entropy,
+            ChunkType::Entropy
+        ));
+    }
+    submit_sm
+        .force_sync_pending_chunks()
+        .expect("sync submit entropy");
+    submit_sm
 }
 
-/// A live body-migration job covers every offset in its span, not only the
-/// row key. Data sync holds those offsets and still asks a peer for a hole
-/// the job does not own. After the job is settled, the held offsets are
-/// written from the cache.
+async fn recv_local_submit_read(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<irys_types::Traced<DataSyncServiceMessage>>,
+) -> (usize, H256, Option<usize>, Vec<LocalSubmitReadResult>) {
+    loop {
+        let (msg, _span) = rx
+            .recv()
+            .await
+            .expect("expected LocalSubmitReadCompleted message")
+            .into_inner();
+        if let DataSyncServiceMessage::LocalSubmitReadCompleted {
+            storage_module_id,
+            expected_partition_hash,
+            expected_slot_index,
+            results,
+        } = msg
+        {
+            return (
+                storage_module_id,
+                expected_partition_hash,
+                expected_slot_index,
+                results,
+            );
+        }
+    }
+}
+
+/// When a Publish module misses the main-DB chunk cache, it offloads durable
+/// Submit-replica reads to the blocking pool and applies the result via the
+/// DataSync mailbox without asking a peer.
 #[test_log::test(tokio::test)]
-async fn pending_body_offsets_are_skipped_until_the_job_settles() {
+async fn publish_local_cache_miss_falls_back_to_local_submit_replica() {
     let tmp = TempDirBuilder::new().with_tracing().build();
     let config = test_config(tmp.path().to_path_buf(), 4);
-    let sm = packed_sm(&config, 4);
+    let publish_sm = packed_sm_for_ledger(&config, 4, DataLedger::Publish);
+    let submit_sm = make_real_entropy_submit_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, _) = signed_tx(&config, 3);
-    index_tx(&sm, &tx, 2);
-    cache_bodies_at(&db, &tx, &[0, 1, 2]);
-    let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
-    add_assigned_peer(&mut orch, &config, 16, 9116);
-    for value in 0..4_u32 {
+    let (tx, _) = signed_tx(&config, 2);
+    index_tx(&submit_sm, &tx, 1);
+    index_tx(&publish_sm, &tx, 1);
+
+    // Store the tx chunks durably on Submit only (main-DB chunk cache is empty).
+    for chunk in tx.data_chunks().expect("chunks") {
+        submit_sm.deposit_data_chunk(&chunk).expect("deposit");
+    }
+    submit_sm
+        .force_sync_pending_chunks()
+        .expect("sync submit chunks");
+
+    let (mut orch, fetcher, mut data_sync_rx) =
+        make_orchestrator_with_db_and_rx(publish_sm.clone(), &config, db);
+    orch.storage_modules = Arc::new(RwLock::new(vec![publish_sm.clone(), submit_sm]));
+    add_assigned_peer(&mut orch, &config, 19, 9119);
+    for value in 0..2_u32 {
         insert_pending(&mut orch, PartitionChunkOffset::from(value));
     }
 
     assert!(orch.dispatch_next());
-    for value in 0..3_u32 {
+    for value in 0..2_u32 {
         let offset = PartitionChunkOffset::from(value);
-        assert!(
-            matches!(
-                orch.chunk_requests[&offset].request_state,
-                ChunkRequestState::HeldByBodyWorker
-            ),
-            "offset {value} is inside the live job"
-        );
-        assert_eq!(orch.chunk_requests[&offset].attempt_count, 0);
-        assert!(!orch.chunk_requests[&offset].local_cache_miss);
-        assert!(!sm.is_data_write_pending_at(offset));
+        assert!(matches!(
+            orch.chunk_requests[&offset].request_state,
+            ChunkRequestState::LocalSubmitRead(_)
+        ));
     }
-    assert_eq!(orch.holds_started, 3, "each covered offset is counted once");
-    wait_for_ledger_requests(&fetcher, 1).await;
-    {
-        let log = fetcher.request_log.read().unwrap();
-        assert_eq!(log.len(), 1);
-        assert_eq!(*log[0].0, 3, "only the uncovered hole asks a peer");
-    }
-    assert!(fetcher.commitment_request_log.read().unwrap().is_empty());
 
-    assert!(!orch.dispatch_next());
-    assert_eq!(orch.holds_started, 3);
-    assert_eq!(fetcher.request_log.read().unwrap().len(), 1);
+    let (sm_id, partition_hash, slot_index, results) =
+        recv_local_submit_read(&mut data_sync_rx).await;
+    assert_eq!(sm_id, publish_sm.id);
+    orch.on_local_submit_read_completed(partition_hash, slot_index, results);
 
-    for (key, job) in sm.pending_body_migrations().expect("pending rows") {
-        assert!(
-            sm.settle_pending_body_migration(key, job.data_commitment, job.block_height)
-                .expect("settle")
-        );
-    }
-    orch.prepare_tick();
-    for _ in 0..3 {
-        let waiting = (0..3_u32).all(|value| {
-            matches!(
-                orch.chunk_requests[&PartitionChunkOffset::from(value)].request_state,
-                ChunkRequestState::AwaitingDurability(_)
-            )
-        });
-        if waiting {
-            break;
-        }
-        assert!(orch.dispatch_next());
-    }
-    for value in 0..3_u32 {
+    assert!(
+        fetcher.request_log.read().unwrap().is_empty(),
+        "local Submit replica must satisfy Publish misses without peer requests"
+    );
+    for value in 0..2_u32 {
         let offset = PartitionChunkOffset::from(value);
-        assert!(sm.is_data_write_pending_at(offset));
+        assert!(publish_sm.is_data_write_pending_at(offset));
         assert!(matches!(
             orch.chunk_requests[&offset].request_state,
             ChunkRequestState::AwaitingDurability(_)
         ));
-        assert!(!orch.chunk_requests[&offset].local_cache_miss);
-    }
-    assert_eq!(fetcher.request_log.read().unwrap().len(), 1);
-    assert_eq!(orch.holds_started, 3);
-}
-
-/// A live body job covers far more entropy than the pending budget. Each tick
-/// turns the new rows into holds. The map stays within the budget.
-#[test_log::test(tokio::test)]
-async fn live_body_range_does_not_grow_chunk_requests() {
-    let tmp = TempDirBuilder::new().with_tracing().build();
-    let num_chunks: u64 = 200;
-    let budget: u64 = 10;
-    let ticks: usize = 15;
-    let config = test_config_with_pending_limit(tmp.path().to_path_buf(), num_chunks, budget);
-    let sm = unpacked_sm_for_ledger(&config, num_chunks, DataLedger::Publish);
-    let chunk_size = usize::try_from(config.consensus.chunk_size).expect("chunk size");
-    let zeros = vec![0_u8; chunk_size];
-    for offset in 0..u32::try_from(num_chunks).expect("chunk count") {
-        assert!(
-            sm.write_chunk(
-                PartitionChunkOffset::from(offset),
-                zeros.clone(),
-                ChunkType::Entropy,
-            ),
-            "queue entropy at {offset}"
-        );
-    }
-    sm.force_sync_pending_chunks().expect("sync entropy");
-    let (tx, _data) = signed_tx(&config, num_chunks);
-    index_tx(&sm, &tx, num_chunks - 1);
-    let mut orch = make_orchestrator_with_ledger_chunks(Arc::clone(&sm), &config, num_chunks);
-
-    for _ in 0..ticks {
-        orch.prepare_tick();
-        let mut dispatched = 0_u32;
-        while orch.dispatch_next() {
-            dispatched += 1;
-            assert!(
-                dispatched < 8,
-                "a fully covered range must not start peer fetches"
-            );
-        }
-    }
-
-    let tracked = orch.chunk_requests.len();
-    assert!(
-        tracked <= usize::try_from(budget).expect("budget"),
-        "chunk_requests grew to {tracked} across {ticks} ticks; budget is {budget}"
-    );
-    assert!(tracked > 0, "the scan must queue the covered range");
-    assert_eq!(
-        count_state(&orch, &ChunkRequestState::HeldByBodyWorker),
-        tracked,
-        "every tracked offset inside the live job is a hold"
-    );
-}
-
-/// A hold that sees no row-key movement is released to peers. The clock is
-/// the monotonic time since the hold started. One second inside the timeout
-/// stays held. Past the timeout, every covered offset is Pending and counted.
-#[test_log::test(tokio::test)]
-async fn pending_body_hold_expires_and_fetches_from_a_peer() {
-    let tmp = TempDirBuilder::new().with_tracing().build();
-    let config = test_config(tmp.path().to_path_buf(), 4);
-    let sm = packed_sm(&config, 4);
-    let (tx, _data) = signed_tx(&config, 3);
-    index_tx(&sm, &tx, 2);
-    let (mut orch, fetcher) = make_orchestrator_with_db(sm, &config, open_test_db(&config));
-    add_assigned_peer(&mut orch, &config, 17, 9117);
-    for value in 0..3_u32 {
-        insert_pending(&mut orch, PartitionChunkOffset::from(value));
-    }
-
-    assert!(!orch.dispatch_next());
-    for value in 0..3_u32 {
-        assert!(matches!(
-            orch.chunk_requests[&PartitionChunkOffset::from(value)].request_state,
-            ChunkRequestState::HeldByBodyWorker
-        ));
-    }
-
-    let timeout = config.node_config.data_sync.pending_body_hold_timeout;
-    // Subtract from the timeout, not from Instant. Clippy denies the latter.
-    orch.release_body_worker_holds(Instant::now() + timeout.saturating_sub(Duration::from_secs(1)));
-    assert_eq!(orch.hold_expired, 0);
-    for value in 0..3_u32 {
-        assert!(
-            matches!(
-                orch.chunk_requests[&PartitionChunkOffset::from(value)].request_state,
-                ChunkRequestState::HeldByBodyWorker
-            ),
-            "offset {value} is still inside the timeout"
-        );
-    }
-
-    orch.release_body_worker_holds(Instant::now() + timeout + Duration::from_secs(1));
-    assert_eq!(orch.hold_expired, 3);
-    for value in 0..3_u32 {
-        let offset = PartitionChunkOffset::from(value);
-        assert!(matches!(
-            orch.chunk_requests[&offset].request_state,
-            ChunkRequestState::Pending
-        ));
-        assert!(orch.body_holds[&offset].expired);
-    }
-
-    assert!(orch.dispatch_next());
-    wait_for_ledger_requests(&fetcher, 1).await;
-    assert!(
-        !orch
-            .chunk_requests
-            .values()
-            .any(|request| matches!(request.request_state, ChunkRequestState::HeldByBodyWorker)),
-        "an expired hold is not taken again for the same row key"
-    );
-}
-
-/// Moving the pending row key restarts the hold for the offsets that key
-/// still covers. The prefix the worker already left is fetched. The restart
-/// is the range start, not the job's attempt count.
-#[test_log::test(tokio::test)]
-async fn pending_body_hold_resets_when_the_row_key_advances() {
-    let tmp = TempDirBuilder::new().with_tracing().build();
-    let config = test_config(tmp.path().to_path_buf(), 4);
-    let sm = packed_sm(&config, 4);
-    let (tx, _data) = signed_tx(&config, 3);
-    index_tx(&sm, &tx, 2);
-    let (mut orch, _fetcher) =
-        make_orchestrator_with_db(sm.clone(), &config, open_test_db(&config));
-    for value in 0..3_u32 {
-        insert_pending(&mut orch, PartitionChunkOffset::from(value));
-    }
-    assert!(!orch.dispatch_next());
-
-    let jobs = sm.pending_body_migrations().expect("pending rows");
-    assert_eq!(jobs.len(), 1);
-    let (key, job) = &jobs[0];
-    assert_eq!(*key, PartitionChunkOffset::from(0));
-    let landed = sm
-        .advance_pending_body_migration(*key, PartitionChunkOffset::from(1), job)
-        .expect("advance");
-    assert_eq!(landed, PartitionChunkOffset::from(1));
-
-    orch.reload_pending_body_coverage();
-    assert_eq!(orch.pending_body_ranges, vec![(1, 2)]);
-    orch.release_body_worker_holds(Instant::now() + Duration::from_secs(60 * 60));
-
-    assert_eq!(orch.hold_expired, 0);
-    assert!(matches!(
-        orch.chunk_requests[&PartitionChunkOffset::from(0)].request_state,
-        ChunkRequestState::Pending
-    ));
-    assert!(!orch.body_holds.contains_key(&PartitionChunkOffset::from(0)));
-    for value in 1..3_u32 {
-        let offset = PartitionChunkOffset::from(value);
-        assert!(
-            matches!(
-                orch.chunk_requests[&offset].request_state,
-                ChunkRequestState::HeldByBodyWorker
-            ),
-            "offset {value} is still covered by the advanced key"
-        );
-        assert_eq!(orch.body_holds[&offset].anchor, 1);
-        assert!(!orch.body_holds[&offset].expired);
     }
 }
 
-/// A coverage read error is one attempt per tick. Dispatch does not read
-/// again, and the offsets are fetched instead of held.
+/// On a peerless node with a tight hot-request budget (`max_pending_chunk_requests = 1`),
+/// an unresolved Publish lookup that misses a Submit write still awaiting
+/// durability moves out of the hot budget into `Delayed` while cooling down so
+/// later locally available chunks are automatically discovered and written,
+/// and retries once Submit durability and the retry deadline elapse.
 #[test_log::test(tokio::test)]
-async fn pending_body_coverage_read_error_does_not_spin() {
-    let tmp = TempDirBuilder::new().with_tracing().build();
-    let config = test_config(tmp.path().to_path_buf(), 4);
-    let sm = packed_sm(&config, 4);
-    let (tx, _data) = signed_tx(&config, 3);
-    index_tx(&sm, &tx, 2);
-    let (mut orch, fetcher) = make_orchestrator_with_db(sm, &config, open_test_db(&config));
-    add_assigned_peer(&mut orch, &config, 18, 9118);
-    for value in 0..4_u32 {
-        insert_pending(&mut orch, PartitionChunkOffset::from(value));
-    }
-
-    orch.fail_coverage_read = true;
-    assert!(orch.dispatch_next());
-    assert_eq!(orch.coverage_reads, 1);
-    assert!(orch.pending_body_ranges.is_empty());
-    for value in 0..4_u32 {
-        assert!(
-            !matches!(
-                orch.chunk_requests[&PartitionChunkOffset::from(value)].request_state,
-                ChunkRequestState::HeldByBodyWorker
-            ),
-            "offset {value} is not held when coverage could not be read"
-        );
-    }
-    for _ in 0..5 {
-        let _ = orch.dispatch_next();
-    }
-    assert_eq!(orch.coverage_reads, 1);
-    wait_for_ledger_requests(&fetcher, 1).await;
-
-    orch.fail_coverage_read = false;
-    orch.prepare_tick();
-    assert_eq!(orch.coverage_reads, 2);
-}
-
-/// Retired holes join the tail and stop at the hot budget. The offset already
-/// at the front stays there. Offsets past the budget are not tracked.
-#[test_log::test(tokio::test)]
-async fn retired_holes_keep_the_write_head_and_the_hot_budget() {
-    let tmp = TempDirBuilder::new().with_tracing().build();
-    let config = test_config_with_pending_limit(tmp.path().to_path_buf(), 4, 2);
-    let sm = packed_sm_for_ledger(&config, 4, DataLedger::Submit);
-    let (mut orch, _fetcher) = make_orchestrator_with_db(sm, &config, open_test_db(&config));
-    let head = PartitionChunkOffset::from(3);
-    insert_pending(&mut orch, head);
-
-    orch.queue_body_migration_holes(&[
-        PartitionChunkOffset::from(0),
-        PartitionChunkOffset::from(1),
-        PartitionChunkOffset::from(2),
-    ]);
-
-    assert_eq!(orch.ready_offsets.front(), Some(&head));
-    assert_eq!(
-        orch.ready_offsets.back(),
-        Some(&PartitionChunkOffset::from(0))
-    );
-    assert_eq!(orch.ready_offsets.len(), 2);
-    assert!(
-        orch.chunk_requests
-            .contains_key(&PartitionChunkOffset::from(0))
-    );
-    assert!(
-        !orch
-            .chunk_requests
-            .contains_key(&PartitionChunkOffset::from(1))
-    );
-    assert!(
-        !orch
-            .chunk_requests
-            .contains_key(&PartitionChunkOffset::from(2))
-    );
-}
-
-/// A blocked offset keeps its reason. The handoff only clears the cache memo.
-#[test_log::test(tokio::test)]
-async fn retired_hole_does_not_unblock_a_missing_index() {
-    let tmp = TempDirBuilder::new().with_tracing().build();
-    let config = test_config(tmp.path().to_path_buf(), 4);
-    let sm = packed_sm(&config, 4);
-    let (mut orch, _fetcher) = make_orchestrator_with_db(sm, &config, open_test_db(&config));
-    let offset = PartitionChunkOffset::from(0);
-    insert_pending(&mut orch, offset);
-    orch.chunk_requests.get_mut(&offset).unwrap().request_state =
-        ChunkRequestState::Blocked(ChunkBlockReason::MissingDataRootIndex);
-    orch.chunk_requests
-        .get_mut(&offset)
-        .unwrap()
-        .local_cache_miss = true;
-    orch.ready_offsets.clear();
-
-    orch.queue_body_migration_holes(&[offset]);
-
-    assert!(matches!(
-        orch.chunk_requests[&offset].request_state,
-        ChunkRequestState::Blocked(ChunkBlockReason::MissingDataRootIndex)
-    ));
-    assert!(!orch.chunk_requests[&offset].local_cache_miss);
-    assert!(!orch.ready_offsets.contains(&offset));
-}
-
-/// After the job is gone, only as many held offsets as free hot slots become
-/// Pending. A later tick takes the next one once a slot is free.
-#[test_log::test(tokio::test)]
-async fn release_promotes_held_offsets_only_up_to_the_hot_budget() {
+async fn peerless_local_miss_frees_hot_slots_and_retries_after_submit_durability() {
     let tmp = TempDirBuilder::new().with_tracing().build();
     let config = test_config_with_pending_limit(tmp.path().to_path_buf(), 4, 1);
-    let sm = packed_sm(&config, 4);
-    let (tx, _data) = signed_tx(&config, 3);
-    index_tx(&sm, &tx, 2);
-    let (mut orch, _fetcher) =
-        make_orchestrator_with_db(sm.clone(), &config, open_test_db(&config));
-    for value in 0..3_u32 {
-        insert_pending(&mut orch, PartitionChunkOffset::from(value));
-    }
-    assert!(!orch.dispatch_next());
+    let publish_sm = packed_sm_for_ledger(&config, 4, DataLedger::Publish);
+    let submit_sm = make_real_entropy_submit_sm(&config, 4);
+    let db = open_test_db(&config);
 
-    for (key, job) in sm.pending_body_migrations().expect("pending rows") {
-        assert!(
-            sm.settle_pending_body_migration(key, job.data_commitment, job.block_height)
-                .expect("settle")
+    let (tx0, _) = signed_tx_with_fill(&config, 1, 0x11);
+    let (tx1, _) = signed_tx_with_fill(&config, 1, 0x22);
+    index_tx_at(&submit_sm, &tx0, 0, 0);
+    index_tx_at(&publish_sm, &tx0, 0, 0);
+    index_tx_at(&publish_sm, &tx1, 1, 1);
+
+    // Offset 0 is deposited to Submit but NOT yet fsynced; offset 1 is already in local cache.
+    for chunk in tx0.data_chunks().expect("tx0 chunks") {
+        submit_sm.deposit_data_chunk(&chunk).expect("deposit tx0");
+    }
+    cache_bodies_at(&db, &tx1, &[0]);
+
+    let mut genesis = irys_testing_utils::new_mock_signed_header();
+    genesis.data_ledgers[DataLedger::Publish].total_chunks = 2;
+    irys_testing_utils::IrysBlockHeaderTestExt::test_sign(&mut genesis);
+    let block_tree = BlockTree::new(&genesis, config.consensus.clone());
+    let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
+    let (service_senders, mut receivers) = build_test_service_senders();
+    let fetcher = Arc::new(MockChunkFetcher::new(DataLedger::Publish as usize));
+    let mut orch = ChunkOrchestrator::new(
+        publish_sm.clone(),
+        Arc::new(RwLock::new(HashMap::new())),
+        block_tree_guard,
+        &service_senders,
+        fetcher,
+        config.node_config.clone(),
+        tokio::runtime::Handle::current(),
+        db,
+    );
+    orch.storage_modules = Arc::new(RwLock::new(vec![publish_sm.clone(), submit_sm.clone()]));
+    let offset0 = PartitionChunkOffset::from(0);
+    let offset1 = PartitionChunkOffset::from(1);
+
+    // Tick 1: automatic discovery fills the single hot slot with offset 0.
+    let now = Instant::now();
+    orch.populate_request_queue_at(now);
+    assert_eq!(tracked_in(&orch, 0..=1), vec![0]);
+    assert_eq!(orch.free_hot_slots(), 0);
+
+    assert!(orch.dispatch_next());
+    let (_, partition_hash, slot_index, results) =
+        recv_local_submit_read(&mut receivers.data_sync).await;
+    orch.on_local_submit_read_completed(partition_hash, slot_index, results);
+
+    let retry_at = match orch.chunk_requests[&offset0].request_state {
+        ChunkRequestState::Delayed { retry_at } => retry_at,
+        ref other => {
+            panic!(
+                "peerless local miss must move to Delayed to release its hot slot, got {other:?}"
+            )
+        }
+    };
+    assert_eq!(orch.free_hot_slots(), 1);
+    assert!(!publish_sm.is_data_write_pending_at(offset0));
+
+    // Repeated `IndexesMigrated` notifications must NOT bypass offset 0's
+    // local-miss cooldown or consume the last free hot slot.
+    orch.on_indexes_migrated();
+    orch.on_indexes_migrated();
+    assert!(
+        matches!(
+            orch.chunk_requests[&offset0].request_state,
+            ChunkRequestState::Delayed { .. }
+        ),
+        "repeated IndexesMigrated must not reactivate a cooling peerless miss"
+    );
+    assert_eq!(orch.free_hot_slots(), 1);
+
+    // Tick 2 (still before offset 0's cooldown expires): automatic discovery
+    // must discover and serve offset 1 without manual insertion.
+    orch.populate_request_queue_at(now);
+    assert!(
+        orch.chunk_requests.contains_key(&offset1),
+        "later local chunk must be discovered automatically while peerless miss cools"
+    );
+    assert!(orch.dispatch_next());
+    assert!(
+        publish_sm.is_data_write_pending_at(offset1),
+        "later local cache work must not be starved behind a cooling peerless miss"
+    );
+    publish_sm
+        .force_sync_pending_chunks()
+        .expect("sync publish offset1");
+
+    // Flush Submit so offset 0 becomes durable, advance past the recorded
+    // `retry_at` deadline, and retry.
+    submit_sm
+        .force_sync_pending_chunks()
+        .expect("sync submit tx0");
+    let after_cooldown = retry_at + Duration::from_millis(1);
+    orch.populate_request_queue_at(after_cooldown);
+    assert!(matches!(
+        orch.chunk_requests[&offset0].request_state,
+        ChunkRequestState::Pending
+    ));
+    assert!(!orch.chunk_requests[&offset0].local_cache_miss);
+
+    assert!(orch.dispatch_next());
+    let (_, partition_hash, slot_index, results) =
+        recv_local_submit_read(&mut receivers.data_sync).await;
+    orch.on_local_submit_read_completed(partition_hash, slot_index, results);
+
+    assert!(
+        publish_sm.is_data_write_pending_at(offset0),
+        "peerless local miss must retry and succeed once Submit chunk becomes durable"
+    );
+    assert!(matches!(
+        orch.chunk_requests[&offset0].request_state,
+        ChunkRequestState::AwaitingDurability(_)
+    ));
+}
+
+/// When `block_tree` advances past migration depth before `storage_module_service`
+/// finishes writing the Publish index, a peerless node sees `placements[index] == None`.
+/// It must park the offset in `Blocked(MissingDataRootIndex)` (not `Delayed` with a
+/// 2s body-miss cooldown) so `on_indexes_migrated` wakes and serves it from the local
+/// cache immediately on the same tick even under a 1-slot hot budget.
+#[test_log::test(tokio::test)]
+async fn unindexed_peerless_offset_blocks_and_wakes_immediately_on_indexes_migrated() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config_with_pending_limit(tmp.path().to_path_buf(), 4, 1);
+    let publish_sm = packed_sm_for_ledger(&config, 4, DataLedger::Publish);
+    let db = open_test_db(&config);
+    let (tx, _) = signed_tx_with_fill(&config, 1, 0x77);
+    cache_bodies_at(&db, &tx, &[0]);
+
+    let mut orch = make_orchestrator_with_ledger_total_and_db(
+        publish_sm.clone(),
+        &config,
+        DataLedger::Publish,
+        1,
+        db,
+    );
+    let offset0 = PartitionChunkOffset::from(0);
+
+    // Tick 1: before Publish index is written (`placements[0] == None`).
+    orch.populate_request_queue_at(Instant::now());
+    assert!(orch.dispatch_next());
+    assert!(
+        matches!(
+            orch.chunk_requests[&offset0].request_state,
+            ChunkRequestState::Blocked(ChunkBlockReason::MissingDataRootIndex)
+        ),
+        "unindexed peerless offset must move to Blocked(MissingDataRootIndex), got {:?}",
+        orch.chunk_requests[&offset0].request_state
+    );
+    assert!(!orch.chunk_requests[&offset0].local_cache_miss);
+    assert!(orch.chunk_requests[&offset0].local_miss_retry_at.is_none());
+    assert_eq!(orch.free_hot_slots(), 1);
+
+    // Migration writes the index and notifies `on_indexes_migrated` immediately
+    // (well within LOCAL_MISS_RETRY_DELAY).
+    index_tx_at(&publish_sm, &tx, 0, 0);
+    orch.on_indexes_migrated();
+    assert!(
+        matches!(
+            orch.chunk_requests[&offset0].request_state,
+            ChunkRequestState::Pending
+        ),
+        "on_indexes_migrated must wake ready Blocked(MissingDataRootIndex) immediately"
+    );
+
+    // Same tick serves the body straight from the local cache without waiting 2s.
+    assert!(orch.dispatch_next());
+    assert!(publish_sm.is_data_write_pending_at(offset0));
+    assert!(matches!(
+        orch.chunk_requests[&offset0].request_state,
+        ChunkRequestState::AwaitingDurability(_)
+    ));
+}
+
+/// With a 1-slot hot budget and mixed-readiness `Blocked(MissingDataRootIndex)`
+/// entries (unready offset 0 followed by newly indexed offset 1),
+/// `on_indexes_migrated` must probe past the unready prefix and wake offset 1.
+#[test_log::test(tokio::test)]
+async fn on_indexes_migrated_probes_past_unready_blocked_prefix_with_one_free_slot() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config_with_pending_limit(tmp.path().to_path_buf(), 4, 1);
+    let publish_sm = packed_sm_for_ledger(&config, 4, DataLedger::Publish);
+    let db = open_test_db(&config);
+    let (tx1, _) = signed_tx_with_fill(&config, 1, 0x88);
+    cache_bodies_at(&db, &tx1, &[0]);
+
+    let mut orch = make_orchestrator_with_ledger_total_and_db(
+        publish_sm.clone(),
+        &config,
+        DataLedger::Publish,
+        2,
+        db,
+    );
+    let offset0 = PartitionChunkOffset::from(0);
+    let offset1 = PartitionChunkOffset::from(1);
+    for offset in [offset0, offset1] {
+        orch.chunk_requests.insert(
+            offset,
+            ChunkRequest {
+                excluded: HashSet::new(),
+                request_state: ChunkRequestState::Blocked(ChunkBlockReason::MissingDataRootIndex),
+                attempt_count: 0,
+                retry_round: 0,
+                ready_since: Instant::now(),
+                local_cache_miss: false,
+                local_miss_retry_at: None,
+                body_in_ingress: false,
+                expected_placement: None,
+            },
         );
     }
-    orch.prepare_tick();
-    assert_eq!(count_state(&orch, &ChunkRequestState::Pending), 1);
-    assert_eq!(count_state(&orch, &ChunkRequestState::HeldByBodyWorker), 2);
+    assert_eq!(orch.free_hot_slots(), 1);
 
-    orch.prepare_tick();
-    assert_eq!(count_state(&orch, &ChunkRequestState::Pending), 1);
-    assert_eq!(count_state(&orch, &ChunkRequestState::HeldByBodyWorker), 2);
+    // Only offset 1 becomes indexed; offset 0 remains unindexed.
+    index_tx_at(&publish_sm, &tx1, 1, 1);
+    orch.on_indexes_migrated();
 
-    let pending = orch
-        .chunk_requests
-        .iter()
-        .find(|(_, request)| matches!(request.request_state, ChunkRequestState::Pending))
-        .map(|(offset, _)| *offset)
-        .expect("one pending offset");
-    orch.chunk_requests.get_mut(&pending).unwrap().request_state = ChunkRequestState::Completed;
-    orch.prepare_tick();
-    assert_eq!(count_state(&orch, &ChunkRequestState::Pending), 1);
-    assert_eq!(count_state(&orch, &ChunkRequestState::HeldByBodyWorker), 1);
+    assert!(
+        matches!(
+            orch.chunk_requests[&offset0].request_state,
+            ChunkRequestState::Blocked(ChunkBlockReason::MissingDataRootIndex)
+        ),
+        "unready offset 0 must stay Blocked"
+    );
+    assert!(
+        matches!(
+            orch.chunk_requests[&offset1].request_state,
+            ChunkRequestState::Pending
+        ),
+        "ready offset 1 must wake even when unready offset 0 sits ahead of it with 1 free slot"
+    );
+    assert!(orch.dispatch_next());
+    assert!(publish_sm.is_data_write_pending_at(offset1));
+}
+
+/// Negative peer `Coverage::Unclaimed` hints suppress network peer fetching,
+/// but bounded local-source discovery still finds and writes bodies present
+/// in the main-DB chunk cache or a durable local Submit replica.
+#[test_log::test(tokio::test)]
+async fn unclaimed_peer_coverage_still_discovers_local_cache_and_submit() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 32);
+    let publish_sm = packed_sm_for_ledger(&config, 32, DataLedger::Publish);
+    let submit_sm = make_real_entropy_submit_sm(&config, 32);
+    let db = open_test_db(&config);
+
+    // Place tx_cache at offset 12 (in main-DB cache) and tx_submit at offset 13 (durable on Submit).
+    let (tx_cache, _) = signed_tx_with_fill(&config, 1, 0x33);
+    let (tx_submit, _) = signed_tx_with_fill(&config, 1, 0x44);
+    index_tx_at(&publish_sm, &tx_cache, 12, 12);
+    cache_bodies_at(&db, &tx_cache, &[0]);
+
+    index_tx_at(&submit_sm, &tx_submit, 13, 13);
+    index_tx_at(&publish_sm, &tx_submit, 13, 13);
+    for chunk in tx_submit.data_chunks().expect("submit chunks") {
+        submit_sm.deposit_data_chunk(&chunk).expect("deposit");
+    }
+    submit_sm
+        .force_sync_pending_chunks()
+        .expect("sync submit chunks");
+
+    let mut genesis = irys_testing_utils::new_mock_signed_header();
+    genesis.data_ledgers[DataLedger::Publish].total_chunks = 32;
+    irys_testing_utils::IrysBlockHeaderTestExt::test_sign(&mut genesis);
+    let block_tree = BlockTree::new(&genesis, config.consensus.clone());
+    let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
+    let (service_senders, mut receivers) = build_test_service_senders();
+    let fetcher = Arc::new(MockChunkFetcher::new(DataLedger::Publish as usize));
+    let mut orch = ChunkOrchestrator::new(
+        publish_sm.clone(),
+        Arc::new(RwLock::new(HashMap::new())),
+        block_tree_guard,
+        &service_senders,
+        fetcher.clone(),
+        config.node_config.clone(),
+        tokio::runtime::Handle::current(),
+        db,
+    );
+    orch.storage_modules = Arc::new(RwLock::new(vec![publish_sm.clone(), submit_sm]));
+    let assignee = add_assigned_peer(&mut orch, &config, 23, 9123);
+    // Assignee reports 0..=31 covered, holding only 0..=7; 8..=31 is Coverage::Unclaimed.
+    orch.assignee_intervals = AssigneeIntervals::new(0);
+    orch.assignee_intervals
+        .insert_known(assignee, (0, 31), vec![(0, 7)], Instant::now());
+
+    orch.populate_request_queue_at(Instant::now());
+
+    assert_eq!(tracked_in(&orch, 0..=7), (0..=7).collect::<Vec<_>>());
+    assert_eq!(
+        tracked_in(&orch, 8..=31),
+        vec![12, 13],
+        "only locally available unclaimed offsets should be enqueued"
+    );
+
+    // Drain offsets 12 and 13 directly from local sources without fetching from any peer.
+    // Remove 0..=7 so dispatch exercises only the unclaimed local-source hits.
+    for value in 0..=7_u32 {
+        orch.chunk_requests
+            .remove(&PartitionChunkOffset::from(value));
+    }
+    assert!(orch.dispatch_next());
+    let (_, partition_hash, slot_index, results) =
+        recv_local_submit_read(&mut receivers.data_sync).await;
+    orch.on_local_submit_read_completed(partition_hash, slot_index, results);
+
+    assert!(fetcher.request_log.read().unwrap().is_empty());
+    assert!(publish_sm.is_data_write_pending_at(PartitionChunkOffset::from(12)));
+    assert!(publish_sm.is_data_write_pending_at(PartitionChunkOffset::from(13)));
+}
+
+/// Even when competing peer-claimed work saturates the normal hot budget and
+/// repeated `IndexesMigrated` wakeups fire between ticks, `local_scan_cursor`
+/// keeps advancing across `Coverage::Unclaimed` spans and the reserved local
+/// discovery slice still discovers and writes distant locally cached bodies.
+#[test_log::test(tokio::test)]
+async fn unclaimed_local_discovery_progresses_with_competing_claimed_work_and_migrations() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    // Tight hot budget (4) while 16 peer-claimed offsets compete for slots.
+    let config = test_config_with_pending_limit(tmp.path().to_path_buf(), 32, 4);
+    let publish_sm = packed_sm_for_ledger(&config, 32, DataLedger::Publish);
+    let db = open_test_db(&config);
+
+    // Distant locally cached chunk at offset 29 inside Unclaimed 16..=31.
+    let (tx_cache, _) = signed_tx_with_fill(&config, 1, 0x55);
+    index_tx_at(&publish_sm, &tx_cache, 29, 29);
+    cache_bodies_at(&db, &tx_cache, &[0]);
+
+    let mut genesis = irys_testing_utils::new_mock_signed_header();
+    genesis.data_ledgers[DataLedger::Publish].total_chunks = 32;
+    irys_testing_utils::IrysBlockHeaderTestExt::test_sign(&mut genesis);
+    let block_tree = BlockTree::new(&genesis, config.consensus.clone());
+    let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
+    let (service_senders, _receivers) = build_test_service_senders();
+    let fetcher = Arc::new(MockChunkFetcher::new(DataLedger::Publish as usize));
+    let mut orch = ChunkOrchestrator::new(
+        publish_sm.clone(),
+        Arc::new(RwLock::new(HashMap::new())),
+        block_tree_guard,
+        &service_senders,
+        fetcher,
+        config.node_config.clone(),
+        tokio::runtime::Handle::current(),
+        db,
+    );
+    let assignee = add_assigned_peer(&mut orch, &config, 24, 9124);
+    // 0..=15 Claimed (far more than max_pending_chunk_requests=4), 16..=31 Unclaimed.
+    orch.assignee_intervals = AssigneeIntervals::new(0);
+    orch.assignee_intervals
+        .insert_known(assignee, (0, 31), vec![(0, 15)], Instant::now());
+
+    // Bounded probe per tick (4 unclaimed offsets per tick) + repeated
+    // `on_indexes_migrated` calls must still advance `local_scan_cursor` all
+    // the way to offset 29 instead of resetting to 0.
+    let target = PartitionChunkOffset::from(29);
+    let mut found = false;
+    for _tick in 0..8 {
+        // Free one competing slot each tick to simulate normal churn under load.
+        if orch.free_hot_slots() == 0
+            && let Some(&claimed_off) = orch.chunk_requests.keys().find(|off| off.0 <= 15)
+        {
+            orch.chunk_requests.remove(&claimed_off);
+        }
+        orch.populate_request_queue_at(Instant::now());
+        if orch.chunk_requests.contains_key(&target) {
+            found = true;
+            break;
+        }
+        // Repeated block migrations must NOT reset `local_scan_cursor`.
+        orch.on_indexes_migrated();
+    }
+    assert!(
+        found,
+        "distant locally cached chunk inside Coverage::Unclaimed must be discovered despite competing claimed work and repeated IndexesMigrated notifications (local_scan_cursor={}, requests={:?}, placement={:?})",
+        orch.local_scan_cursor,
+        orch.chunk_requests.keys().collect::<Vec<_>>(),
+        publish_sm.data_root_and_tx_offset_span(target, target),
+    );
+
+    // Clear competing claimed requests and confirm offset 29 writes directly from local cache.
+    orch.chunk_requests.retain(|off, _| *off == target);
+    assert!(orch.dispatch_next());
+    assert!(publish_sm.is_data_write_pending_at(target));
+}
+
+/// Persistent local Submit read errors apply bounded monotonic local-miss
+/// cooldown so the request immediately falls back to a healthy peer instead
+/// of looping on failing local Submit reads every tick.
+#[test_log::test(tokio::test)]
+async fn submit_read_error_cools_down_and_falls_back_to_healthy_peer() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let publish_sm = packed_sm_for_ledger(&config, 4, DataLedger::Publish);
+    let submit_sm = make_real_entropy_submit_sm(&config, 4);
+    let db = open_test_db(&config);
+    let (tx, _) = signed_tx_with_fill(&config, 1, 0x66);
+    index_tx_at(&submit_sm, &tx, 0, 0);
+    index_tx_at(&publish_sm, &tx, 0, 0);
+    for chunk in tx.data_chunks().expect("chunks") {
+        submit_sm.deposit_data_chunk(&chunk).expect("deposit");
+    }
+    submit_sm
+        .force_sync_pending_chunks()
+        .expect("sync submit chunks");
+
+    // Truncate Submit's chunk file so `read_durable_bodies` fails with an I/O error.
+    let chunks_file = tmp.path().join("submit_chunks").join("chunks.dat");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&chunks_file)
+        .expect("truncate submit chunks.dat");
+
+    let (mut orch, fetcher, mut data_sync_rx) =
+        make_orchestrator_with_db_and_rx(publish_sm.clone(), &config, db);
+    orch.storage_modules = Arc::new(RwLock::new(vec![publish_sm.clone(), submit_sm]));
+    add_assigned_peer(&mut orch, &config, 25, 9125);
+    let offset = PartitionChunkOffset::from(0);
+    insert_pending(&mut orch, offset);
+
+    // First dispatch offloads the local Submit read, which encounters the I/O error.
+    assert!(orch.dispatch_next());
+    let (_, partition_hash, slot_index, results) = recv_local_submit_read(&mut data_sync_rx).await;
+    assert!(results[0].chunk.is_none());
+    orch.on_local_submit_read_completed(partition_hash, slot_index, results);
+
+    assert!(orch.chunk_requests[&offset].local_cache_miss);
+    assert!(orch.chunk_requests[&offset].local_miss_retry_at.is_some());
+    assert!(matches!(
+        orch.chunk_requests[&offset].request_state,
+        ChunkRequestState::Pending
+    ));
+
+    // Next dispatch must NOT re-spawn a failing local Submit read; it must
+    // fall back immediately to the healthy peer.
+    assert!(orch.dispatch_next());
+    wait_for_ledger_requests(&fetcher, 1).await;
+    assert!(matches!(
+        orch.chunk_requests[&offset].request_state,
+        ChunkRequestState::Requested(..)
+    ));
+}
+
+/// Offloaded local Submit reads discard stale results if the Publish module's
+/// partition assignment or the offset's live placement changed while the
+/// blocking read was in flight.
+#[test_log::test(tokio::test)]
+async fn stale_local_submit_read_discarded_after_reassignment_or_reorg() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let publish_sm = packed_sm_for_ledger(&config, 4, DataLedger::Publish);
+    let submit_sm = make_real_entropy_submit_sm(&config, 4);
+    let db = open_test_db(&config);
+    let (tx, _) = signed_tx(&config, 1);
+    index_tx(&submit_sm, &tx, 0);
+    index_tx(&publish_sm, &tx, 0);
+    for chunk in tx.data_chunks().expect("chunks") {
+        submit_sm.deposit_data_chunk(&chunk).expect("deposit");
+    }
+    submit_sm
+        .force_sync_pending_chunks()
+        .expect("sync submit chunks");
+
+    let (mut orch, _fetcher, mut data_sync_rx) =
+        make_orchestrator_with_db_and_rx(publish_sm.clone(), &config, db);
+    orch.storage_modules = Arc::new(RwLock::new(vec![publish_sm.clone(), submit_sm]));
+    let offset = PartitionChunkOffset::from(0);
+    insert_pending(&mut orch, offset);
+
+    assert!(orch.dispatch_next());
+    let (_, partition_hash, slot_index, mut results) =
+        recv_local_submit_read(&mut data_sync_rx).await;
+
+    // 1. Mismatched partition assignment (reassigned while blocking read ran) -> ignored completely.
+    orch.on_local_submit_read_completed(H256::repeat_byte(0xFE), slot_index, results.clone());
+    assert!(!publish_sm.is_data_write_pending_at(offset));
+    assert!(matches!(
+        orch.chunk_requests[&offset].request_state,
+        ChunkRequestState::LocalSubmitRead(_)
+    ));
+
+    // 2. Live placement changed (reorg replaced tx at offset) -> discarded and requeued Pending.
+    results[0].expected_placement.0 = DataCommitment(H256::repeat_byte(0xAA));
+    orch.on_local_submit_read_completed(partition_hash, slot_index, results);
+    assert!(!publish_sm.is_data_write_pending_at(offset));
+    assert!(matches!(
+        orch.chunk_requests[&offset].request_state,
+        ChunkRequestState::Pending
+    ));
+    assert!(!orch.chunk_requests[&offset].local_cache_miss);
 }
 
 /// One tick does at most the configured number of cache lookups. The next
@@ -3063,7 +3298,7 @@ async fn cleared_assignment_requeues_a_ledger_fetch() {
     assert_eq!(orch.ready_offsets.front(), Some(&offset));
     let peers = orch.active_sync_peers.read().unwrap();
     assert_eq!(
-        peers.get(&peer).unwrap().active_requests(),
+        peers.get(&peer).unwrap().stats.active_requests,
         0,
         "a local addressing failure is not a peer request"
     );
@@ -3235,10 +3470,10 @@ fn peer_accounting(orch: &ChunkOrchestrator, peer: IrysAddress) -> (usize, u32, 
     let managers = orch.active_sync_peers.read().unwrap();
     let manager = managers.get(&peer).expect("peer manager");
     (
-        manager.active_requests(),
-        manager.available_concurrency(),
-        manager.consecutive_failures(),
-        manager.total_failures(),
+        manager.stats.active_requests,
+        manager.stats.available_concurrency(),
+        manager.stats.consecutive_failures,
+        manager.stats.total_failures,
     )
 }
 
@@ -3248,7 +3483,8 @@ fn start_request(orch: &ChunkOrchestrator, peer: IrysAddress) {
         .unwrap()
         .get_mut(&peer)
         .unwrap()
-        .on_chunk_request_started();
+        .stats
+        .record_request_started();
 }
 
 /// Releasing `Requested` slots makes the peer selectable again. Rows that do
@@ -3271,7 +3507,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
     }
     assert_eq!(peer_accounting(&orch, peer).1, 0, "the peer is saturated");
     assert!(
-        orch.find_best_peer(None).is_none(),
+        orch.find_best_peer(|_| true).is_none(),
         "a saturated peer is not selected"
     );
 
@@ -3281,6 +3517,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
         ChunkRequest {
             excluded: HashSet::new(),
             local_cache_miss: false,
+            local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
             request_state: ChunkRequestState::Completed,
@@ -3294,6 +3531,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
         ChunkRequest {
             excluded: HashSet::new(),
             local_cache_miss: false,
+            local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
             request_state: ChunkRequestState::AwaitingDurability(Instant::now()),
@@ -3307,6 +3545,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
         ChunkRequest {
             excluded: HashSet::new(),
             local_cache_miss: false,
+            local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
             request_state: ChunkRequestState::Delayed {
@@ -3322,22 +3561,10 @@ async fn release_in_flight_slots_restores_peer_selection() {
         ChunkRequest {
             excluded: HashSet::new(),
             local_cache_miss: false,
+            local_miss_retry_at: None,
             body_in_ingress: false,
             expected_placement: None,
             request_state: ChunkRequestState::Blocked(ChunkBlockReason::MissingDataRootIndex),
-            attempt_count: 1,
-            retry_round: 0,
-            ready_since: Instant::now(),
-        },
-    );
-    orch.chunk_requests.insert(
-        PartitionChunkOffset::from(1_005),
-        ChunkRequest {
-            excluded: HashSet::new(),
-            local_cache_miss: false,
-            body_in_ingress: false,
-            expected_placement: None,
-            request_state: ChunkRequestState::HeldByBodyWorker,
             attempt_count: 1,
             retry_round: 0,
             ready_since: Instant::now(),
@@ -3355,7 +3582,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
         "only Requested rows release, and the sibling slot stays"
     );
     assert_eq!(
-        orch.find_best_peer(None),
+        orch.find_best_peer(|_| true),
         Some(peer),
         "the peer is selectable after the slots are released"
     );
@@ -3379,7 +3606,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
         0,
         "releasing with no active request stays at zero"
     );
-    assert_eq!(fresh.find_best_peer(None), Some(fresh_peer));
+    assert_eq!(fresh.find_best_peer(|_| true), Some(fresh_peer));
 
     // A live failure penalizes. A later delivery releases once; only its
     // acceptance clears the streak. The drop then ignores the row that left
@@ -3432,7 +3659,9 @@ async fn release_in_flight_slots_restores_peer_selection() {
 }
 
 fn peer_active(orch: &ChunkOrchestrator, peer: IrysAddress) -> usize {
-    orch.active_sync_peers.read().unwrap()[&peer].active_requests()
+    orch.active_sync_peers.read().unwrap()[&peer]
+        .stats
+        .active_requests
 }
 
 fn start_slot(orch: &ChunkOrchestrator, peer: IrysAddress) {
@@ -3441,7 +3670,8 @@ fn start_slot(orch: &ChunkOrchestrator, peer: IrysAddress) {
         .unwrap()
         .get_mut(&peer)
         .unwrap()
-        .on_chunk_request_started();
+        .stats
+        .record_request_started();
 }
 
 /// A delivered body frees its slot once. It stays `Requested` with the body
@@ -3542,7 +3772,10 @@ async fn ingress_outcomes_do_not_release_the_slot_again() {
     let request = &orch.chunk_requests[&rejected];
     assert!(matches!(request.request_state, ChunkRequestState::Pending));
     assert!(request.excluded.contains(&peer_a));
-    assert_eq!(orch.find_best_peer(Some(&request.excluded)), Some(peer_b));
+    assert_eq!(
+        orch.find_best_peer(|p| !request.excluded.contains(p)),
+        Some(peer_b)
+    );
 
     orch.requeue_after_local_write_failure(requeued)
         .expect("requeued");
@@ -3552,12 +3785,11 @@ async fn ingress_outcomes_do_not_release_the_slot_again() {
 
     let peers = orch.active_sync_peers.read().unwrap();
     assert_eq!(
-        peers[&peer_a].active_requests(),
-        1,
+        peers[&peer_a].stats.active_requests, 1,
         "only the sibling holds a slot"
     );
-    assert_eq!(peers[&peer_a].consecutive_failures(), 1);
-    assert_eq!(peers[&peer_a].total_failures(), 1);
+    assert_eq!(peers[&peer_a].stats.consecutive_failures, 1);
+    assert_eq!(peers[&peer_a].stats.total_failures, 1);
 }
 
 /// A peer disconnect and an orchestrator drop leave a body in ingress alone.

@@ -1,8 +1,8 @@
+use actix_web::http::StatusCode;
 use actix_web::{
     HttpResponse, Result as ActixResult,
     web::{self, Path},
 };
-use awc::http::StatusCode;
 use irys_types::{
     CommitmentTransaction, DataLedger, IrysAddress, PledgeDataProvider as _, U256,
     serialization::string_u64,
@@ -74,161 +74,127 @@ pub async fn get_price(
         .checked_mul(chunk_size)
         .expect("accepted chunk count is within the validated admission cap");
 
-    match data_ledger {
-        DataLedger::Publish => {
-            // Get the latest EMA for pricing calculations from the canonical chain
-            let tree = state.block_tree.read();
-            let (canonical, _) = tree.get_canonical_chain();
-            let last_block_entry = canonical
-                .last()
-                .ok_or(("Empty canonical chain", StatusCode::BAD_REQUEST))?;
-            let ema = tree
-                .get_ema_snapshot(&last_block_entry.block_hash())
-                .ok_or(("EMA snapshot not available", StatusCode::BAD_REQUEST))?;
-            // Get the actual block to access its timestamp
-            // Convert block timestamp from millis to seconds for hardfork params
-            let latest_block_timestamp_secs = last_block_entry.header().timestamp_secs();
-            drop(tree);
-
-            let tip_height = last_block_entry.height();
-            let next_block_height = tip_height + 1;
-
-            // Determine pricing EMA for public quotes with special handling in
-            // the last quarter of the adjustment interval.
-            // - Not in last quarter: use stable public pricing (2 intervals ago)
-            // - In last quarter: use the LOWER of the last two EMAs (more conservative in IRYS)
-            //   Note: lower USD price -> higher IRYS required
-            let pricing_ema = ema.ema_for_public_quote_at(
-                tip_height,
-                latest_block_timestamp_secs,
-                &state.config.consensus,
-            );
-
-            // From Delta the term fee pays for the full term; before, for the epochs left in the cycle
-            let term_fee = state
-                .config
-                .required_term_fee_at(
-                    data_ledger,
-                    latest_block_timestamp_secs,
-                    next_block_height,
-                    bytes_to_store,
-                    pricing_ema,
-                )
-                .map_err(|e| {
-                    (
-                        format!("Failed to calculate term fee: {e:?}"),
-                        StatusCode::BAD_REQUEST,
-                    )
-                })?;
-
-            tracing::debug!(
-                "Fee calculation - bytes: {}, term_fee: {}, inclusion_reward_percent raw: {}",
-                bytes_to_store,
-                term_fee,
-                state
-                    .config
-                    .consensus
-                    .immediate_tx_inclusion_reward_percent
-                    .amount
-            );
-
-            // If the cost calculation fails, return 400 with the error text
-            // A quote has no tx of its own: the expected term fee is the term fee.
-            let total_perm_cost = state
-                .config
-                .required_publish_perm_fee_at(
-                    latest_block_timestamp_secs,
-                    bytes_to_store,
-                    pricing_ema,
-                    term_fee,
-                    term_fee,
-                )
-                .map_err(|e| (format!("{e:?}"), StatusCode::BAD_REQUEST))?;
-
-            Ok(HttpResponse::Ok().json(PriceInfo {
-                perm_fee: total_perm_cost.amount,
-                term_fee,
-                ledger,
-                bytes: bytes_to_store,
-            }))
+    let publish = match data_ledger {
+        DataLedger::Publish => true,
+        DataLedger::Submit => {
+            return Err((
+                "Submit ledger is not user-targetable",
+                StatusCode::BAD_REQUEST,
+            )
+                .into());
         }
-        DataLedger::Submit => Err((
-            "Submit ledger is not user-targetable",
-            StatusCode::BAD_REQUEST,
-        )
-            .into()),
-        DataLedger::OneYear | DataLedger::ThirtyDay => {
-            // Term ledger pricing — term-fee only, no perm_fee
-            // Single lock scope: cascade gating + fee/pricing inputs from same snapshot
-            let tree = state.block_tree.read();
-            let epoch_snapshot = tree.canonical_epoch_snapshot();
-            let cascade_active = state
-                .config
-                .consensus
-                .hardforks
-                .cascade_for_epoch(&epoch_snapshot)
-                .is_active();
-            if !cascade_active {
-                return Err((
-                    format!(
-                        "{:?} ledger not available: Cascade hardfork not active",
-                        data_ledger
-                    ),
-                    StatusCode::BAD_REQUEST,
-                )
-                    .into());
-            }
+        DataLedger::OneYear | DataLedger::ThirtyDay => false,
+    };
 
-            if state.config.consensus.hardforks.cascade.is_none() {
-                return Err((
-                    "Cascade hardfork not configured",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into());
-            }
+    // Cascade gating and fee inputs must come from the same snapshot.
+    let tree = state.block_tree.read();
+    if !publish {
+        let epoch_snapshot = tree.canonical_epoch_snapshot();
+        let cascade_active = state
+            .config
+            .consensus
+            .hardforks
+            .cascade_for_epoch(&epoch_snapshot)
+            .is_active();
+        if !cascade_active {
+            return Err((
+                format!(
+                    "{:?} ledger not available: Cascade hardfork not active",
+                    data_ledger
+                ),
+                StatusCode::BAD_REQUEST,
+            )
+                .into());
+        }
 
-            let (canonical, _) = tree.get_canonical_chain();
-            let last_block_entry = canonical
-                .last()
-                .ok_or(("Empty canonical chain", StatusCode::BAD_REQUEST))?;
-            let ema = tree
-                .get_ema_snapshot(&last_block_entry.block_hash())
-                .ok_or(("EMA snapshot not available", StatusCode::BAD_REQUEST))?;
-            let latest_block_timestamp_secs = last_block_entry.header().timestamp_secs();
-            let tip_height = last_block_entry.height();
-            drop(tree);
-
-            let next_block_height = tip_height + 1;
-            let pricing_ema = ema.ema_for_public_quote_at(
-                tip_height,
-                latest_block_timestamp_secs,
-                &state.config.consensus,
-            );
-
-            let term_fee = state
-                .config
-                .required_term_fee_at(
-                    data_ledger,
-                    latest_block_timestamp_secs,
-                    next_block_height,
-                    bytes_to_store,
-                    pricing_ema,
-                )
-                .map_err(|e| {
-                    (
-                        format!("Failed to calculate term fee: {e:?}"),
-                        StatusCode::BAD_REQUEST,
-                    )
-                })?;
-
-            Ok(HttpResponse::Ok().json(PriceInfo {
-                perm_fee: U256::from(0),
-                term_fee,
-                ledger,
-                bytes: bytes_to_store,
-            }))
+        if state.config.consensus.hardforks.cascade.is_none() {
+            return Err((
+                "Cascade hardfork not configured",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            )
+                .into());
         }
     }
+
+    // Get the latest EMA for pricing calculations from the canonical chain
+    let (canonical, _) = tree.get_canonical_chain();
+    let last_block_entry = canonical
+        .last()
+        .ok_or(("Empty canonical chain", StatusCode::BAD_REQUEST))?;
+    let ema = tree
+        .get_ema_snapshot(&last_block_entry.block_hash())
+        .ok_or(("EMA snapshot not available", StatusCode::BAD_REQUEST))?;
+    // Convert block timestamp from millis to seconds for hardfork params
+    let latest_block_timestamp_secs = last_block_entry.header().timestamp_secs();
+    let tip_height = last_block_entry.height();
+    drop(tree);
+
+    let next_block_height = tip_height + 1;
+
+    // Determine pricing EMA for public quotes with special handling in
+    // the last quarter of the adjustment interval.
+    // - Not in last quarter: use stable public pricing (2 intervals ago)
+    // - In last quarter: use the LOWER of the last two EMAs (more conservative in IRYS)
+    //   Note: lower USD price -> higher IRYS required
+    let pricing_ema = ema.ema_for_public_quote_at(
+        tip_height,
+        latest_block_timestamp_secs,
+        &state.config.consensus,
+    );
+
+    // From Delta the term fee pays for the full term; before, for the epochs left in the cycle
+    let term_fee = state
+        .config
+        .required_term_fee_at(
+            data_ledger,
+            latest_block_timestamp_secs,
+            next_block_height,
+            bytes_to_store,
+            pricing_ema,
+        )
+        .map_err(|e| {
+            (
+                format!("Failed to calculate term fee: {e:?}"),
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
+
+    let perm_fee = if publish {
+        tracing::debug!(
+            "Fee calculation - bytes: {}, term_fee: {}, inclusion_reward_percent raw: {}",
+            bytes_to_store,
+            term_fee,
+            state
+                .config
+                .consensus
+                .immediate_tx_inclusion_reward_percent
+                .amount
+        );
+
+        // If the cost calculation fails, return 400 with the error text
+        // A quote has no tx of its own: the expected term fee is the term fee.
+        state
+            .config
+            .required_publish_perm_fee_at(
+                latest_block_timestamp_secs,
+                bytes_to_store,
+                pricing_ema,
+                term_fee,
+                term_fee,
+            )
+            .map_err(|e| (format!("{e:?}"), StatusCode::BAD_REQUEST))?
+            .amount
+    } else {
+        // Term ledgers pay only the term fee.
+        U256::zero()
+    };
+
+    Ok(HttpResponse::Ok().json(PriceInfo {
+        perm_fee,
+        term_fee,
+        ledger,
+        bytes: bytes_to_store,
+    }))
 }
 
 pub async fn get_stake_price(state: web::Data<ApiState>) -> ActixResult<HttpResponse> {
@@ -243,73 +209,40 @@ pub async fn get_stake_price(state: web::Data<ApiState>) -> ActixResult<HttpResp
     }))
 }
 
-pub async fn get_unstake_price(state: web::Data<ApiState>) -> ActixResult<HttpResponse> {
-    let stake_value = state.config.consensus.stake_value;
-    let commitment_fee = state.config.consensus.mempool.commitment_fee;
-
-    Ok(HttpResponse::Ok().json(CommitmentPriceInfo {
-        value: stake_value.amount,
-        fee: U256::from(commitment_fee),
-        user_address: None,
-        pledge_count: None,
-    }))
-}
+pub use get_stake_price as get_unstake_price;
 
 pub async fn get_pledge_price(
     address: Path<IrysAddress>,
     state: web::Data<ApiState>,
 ) -> ActixResult<HttpResponse> {
-    let user_address = address.into_inner();
-
-    // Use the MempoolPledgeProvider to get accurate pledge count
-    let pledge_count = state
-        .mempool_pledge_provider
-        .pledge_count(user_address)
-        .await;
-
-    // Calculate the pledge value using the same logic as CommitmentTransaction
-    let pledge_value = CommitmentTransaction::calculate_pledge_value_at_count(
-        &state.config.consensus,
-        pledge_count,
-    );
-
-    let commitment_fee = state.config.consensus.mempool.commitment_fee;
-
-    Ok(HttpResponse::Ok().json(CommitmentPriceInfo {
-        value: pledge_value,
-        fee: U256::from(commitment_fee),
-        user_address: Some(user_address),
-        pledge_count: Some(pledge_count),
-    }))
+    pledge_price(address.into_inner(), &state, Some).await
 }
 
 pub async fn get_unpledge_price(
     address: Path<IrysAddress>,
     state: web::Data<ApiState>,
 ) -> ActixResult<HttpResponse> {
-    let user_address = address.into_inner();
+    // Refund the last pledge, or zero if there are none.
+    pledge_price(address.into_inner(), &state, |count| count.checked_sub(1)).await
+}
 
-    // Use the MempoolPledgeProvider to get accurate pledge count
+async fn pledge_price(
+    user_address: IrysAddress,
+    state: &ApiState,
+    value_index: impl FnOnce(u64) -> Option<u64>,
+) -> ActixResult<HttpResponse> {
+    // Include pending commitments when pricing the next pledge or refund.
     let pledge_count = state
         .mempool_pledge_provider
         .pledge_count(user_address)
         .await;
-
-    // Calculate refund amount using the same logic as CommitmentTransaction
-    let refund_amount = if pledge_count == 0 {
-        U256::zero()
-    } else {
-        CommitmentTransaction::calculate_pledge_value_at_count(
-            &state.config.consensus,
-            pledge_count.saturating_sub(1),
-        )
-    };
-
-    let commitment_fee = state.config.consensus.mempool.commitment_fee;
+    let value = value_index(pledge_count).map_or_else(U256::zero, |count| {
+        CommitmentTransaction::calculate_pledge_value_at_count(&state.config.consensus, count)
+    });
 
     Ok(HttpResponse::Ok().json(CommitmentPriceInfo {
-        value: refund_amount,
-        fee: U256::from(commitment_fee),
+        value,
+        fee: U256::from(state.config.consensus.mempool.commitment_fee),
         user_address: Some(user_address),
         pledge_count: Some(pledge_count),
     }))

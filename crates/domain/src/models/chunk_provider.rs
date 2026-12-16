@@ -555,21 +555,12 @@ impl ChunkProvider {
         let chunk_size = self.config.consensus.chunk_size;
         let geometry = self.config.data_tree_geometry();
         let mut found: Option<ChunkFormat> = None;
-        // map hashes to SMs
-        let binding = self.storage_modules_guard.read();
-        let sms = binding
-            .iter()
-            .filter(|sm| {
-                sm.partition_assignment()
-                    .and_then(|assignment| assignment.ledger_id)
-                    == Some(ledger as u32)
-            })
-            .collect::<Vec<_>>();
+        let sms = self.modules_for_ledger(ledger);
         // A real read error is not a hole. That includes an index read.
         // A hit still wins. With no hit, the last error is returned.
         let mut disk_error: Option<eyre::Report> = None;
 
-        'modules: for sm in sms {
+        'modules: for sm in &sms {
             // One read of this commitment's placements. `generate_full_chunk`
             // stamps `data_root`, `data_size` and `tx_offset` from the interval
             // that holds the partition offset; those values are checked below.
@@ -630,7 +621,7 @@ impl ChunkProvider {
                 }
             }
         }
-        drop(binding);
+        drop(sms);
 
         // Fall back to the node chunk cache. Non-assignees often never have an SM
         // for this ledger/slot, but may still hold the body after POST /chunk
@@ -668,6 +659,17 @@ impl ChunkProvider {
             .map(|maybe| maybe.map(ChunkFormat::Unpacked))
     }
 
+    fn modules_for_ledger(&self, ledger: DataLedger) -> Vec<std::sync::Arc<crate::StorageModule>> {
+        self.storage_modules_guard
+            .read()
+            .iter()
+            .filter(|sm| {
+                sm.partition_assignment().and_then(|pa| pa.ledger_id) == Some(ledger as u32)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Ledger start offsets of the placements of `data_commitment`, from the
     /// first local storage module that has one.
     pub fn get_ledger_offsets_for_commitment(
@@ -680,16 +682,7 @@ impl ChunkProvider {
             &ledger, &data_commitment
         );
 
-        // get all SMs for this ledger
-        let binding = self.storage_modules_guard.read();
-        let sms = binding
-            .iter()
-            .filter(|sm| {
-                sm.partition_assignment()
-                    .and_then(|assignment| assignment.ledger_id)
-                    == Some(ledger as u32)
-            })
-            .collect::<Vec<_>>();
+        let sms = self.modules_for_ledger(ledger);
 
         // The commitment binds the data size, so every placement found here has it.
 
@@ -698,7 +691,7 @@ impl ChunkProvider {
         // no ledger range cannot be translated, so it is skipped.
         let mut disk_error: Option<eyre::Report> = None;
         // find a SM that contains this commitment, return the start_offsets once we find it
-        for sm in sms {
+        for sm in &sms {
             let sm_range_start = match sm.get_storage_module_ledger_offsets() {
                 Ok(range) => range.start(),
                 Err(error) => {
@@ -1431,8 +1424,6 @@ mod tests {
         partition_offset: PartitionChunkOffset,
         data_path: &Vec<u8>,
     ) {
-        use irys_database::submodule::SubmoduleStore as _;
-
         let path_hash = UnpackedChunk::hash_data_path(data_path);
         let (_, submodule) = sm.get_submodule_for_offset(partition_offset).unwrap();
         submodule

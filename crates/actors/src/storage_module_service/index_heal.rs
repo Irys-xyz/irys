@@ -1,7 +1,7 @@
 //! Path-hash index heal for ledger-assigned storage modules.
 //!
 //! **Repair driver:** path-hash gap scan finds which placement blocks to
-//! re-migrate via `UpdateStorageModuleIndexes`.
+//! re-migrate directly via [`super::migration::index_block_by_hash`].
 //!
 //! **Completion** uses the same readiness predicate as data_sync re-arm —
 //! [`StorageModule::is_data_root_index_ready_at`] — not path-hash density alone.
@@ -14,13 +14,14 @@
 //! Data-sync liveness is **not** driven from here: orchestrators re-queue
 //! `Blocked` offsets by probing that same readiness predicate on their tick.
 
-use crate::{
-    DataSyncServiceMessage, chunk_migration_service::ChunkMigrationServiceMessage,
-    services::ServiceSenders,
-};
-use eyre::eyre;
+use super::migration::index_block_by_hash;
+use crate::{DataSyncServiceMessage, services::ServiceSenders};
 use futures::FutureExt as _;
-use irys_domain::{BlockBoundsError, BlockIndexReadGuard, BlockTreeReadGuard, StorageModule};
+use irys_database::DatabaseProvider;
+use irys_domain::{
+    BlockBoundsError, BlockIndexReadGuard, BlockTreeReadGuard, StorageModule,
+    StorageModulesReadGuard,
+};
 use irys_types::{
     BlockHash, Config, DataLedger, LedgerChunkOffset, PartitionChunkOffset, SendTraced as _,
 };
@@ -39,11 +40,10 @@ use tracing::{debug, error, warn};
 /// large hole of failed lookups cannot walk every offset in one pass.
 pub(super) const INDEX_HEAL_MAX_BLOCKS_PER_PASS: usize = 128;
 
-/// Per-block wait for `UpdateStorageModuleIndexes`.
-pub(super) const INDEX_HEAL_MIGRATE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Monotonic budget for one migrate pass. Stops 128×30s sequential waits from
-/// monopolizing the storage-module run loop; remaining blocks retry next pass.
+/// Monotonic budget for one migrate pass. Enforced between completed blocks so
+/// an in-progress block migration is never dropped after WAL sync before its
+/// post-sync notifications (`IndexesMigrated`, `OnBlockMigrated`) are sent;
+/// remaining blocks retry next pass.
 pub(super) const INDEX_HEAL_MIGRATE_PASS_BUDGET: Duration = Duration::from_secs(60);
 
 /// Steady-state heal poll when the last pass left unrepaired work.
@@ -62,6 +62,7 @@ pub(super) struct IndexHealCtx<'a> {
     pub storage_modules: &'a Arc<RwLock<Vec<Arc<StorageModule>>>>,
     pub block_index: &'a BlockIndexReadGuard,
     pub block_tree: &'a BlockTreeReadGuard,
+    pub db: &'a DatabaseProvider,
     pub service_senders: &'a ServiceSenders,
     pub config: &'a Config,
 }
@@ -71,11 +72,11 @@ pub(super) struct IndexHealCtx<'a> {
 /// Always refreshes data_sync membership via `SyncPartitions`. Does **not**
 /// push unblock signals — data_sync re-queues `Blocked` offsets via
 /// [`StorageModule::is_data_root_index_ready_at`] on its own tick.
-#[tracing::instrument(level = "debug", skip_all, err)]
+#[tracing::instrument(level = "debug", skip_all)]
 pub(super) async fn heal_ledger_data_indexes(
     ctx: &IndexHealCtx<'_>,
     cancel: &Shutdown,
-) -> eyre::Result<HealOutcome> {
+) -> HealOutcome {
     let (ledger_modules, mut needs_retry) = {
         let guard = ctx.storage_modules.read().unwrap();
         let mut modules = Vec::new();
@@ -109,6 +110,10 @@ pub(super) async fn heal_ledger_data_indexes(
     let mut recheck_after_migrate: Vec<RecheckTarget> = Vec::new();
 
     for sm in &ledger_modules {
+        if shutdown_requested(cancel) {
+            debug!("shutdown requested during index-heal planning; returning early");
+            return HealOutcome { needs_retry: true };
+        }
         match plan_index_repair(ctx, sm) {
             IndexRepairPlan::Complete => {}
             IndexRepairPlan::SoftSkipped => {
@@ -143,10 +148,15 @@ pub(super) async fn heal_ledger_data_indexes(
             "migrating blocks to repair storage-module data indexes"
         );
         let deferred_or_failed =
-            migrate_storage_module_indexes(ctx, blocks_to_migrate, cancel).await?;
+            migrate_storage_module_indexes(ctx, blocks_to_migrate, cancel).await;
         if deferred_or_failed {
             needs_retry = true;
         }
+    }
+
+    if shutdown_requested(cancel) {
+        debug!("shutdown requested after index-heal migration; skipping recheck");
+        return HealOutcome { needs_retry: true };
     }
 
     // Completeness = same readiness predicate data_sync re-arm uses.
@@ -168,7 +178,7 @@ pub(super) async fn heal_ledger_data_indexes(
         );
     }
 
-    Ok(HealOutcome { needs_retry })
+    HealOutcome { needs_retry }
 }
 
 /// SM that needed repair this pass — readiness re-checked after migrate.
@@ -586,7 +596,7 @@ async fn migrate_storage_module_indexes(
     ctx: &IndexHealCtx<'_>,
     blocks_to_migrate: BTreeMap<u64, BlockHash>,
     cancel: &Shutdown,
-) -> eyre::Result<bool> {
+) -> bool {
     let total_planned = blocks_to_migrate.len();
     let mut incomplete = false;
 
@@ -609,14 +619,15 @@ async fn migrate_storage_module_indexes(
         };
 
     let pass_started = Instant::now();
-    let migration_service = &ctx.service_senders.chunk_migration;
+    let storage_modules_guard = StorageModulesReadGuard::new(Arc::clone(ctx.storage_modules));
+    let block_index = ctx.block_index.read();
     for (block_height, block_hash) in blocks_this_pass {
         if shutdown_requested(cancel) {
             debug!(
                 block.height = block_height,
                 "shutdown requested during index-heal migration; returning early"
             );
-            return Ok(true);
+            return true;
         }
         if pass_started.elapsed() >= INDEX_HEAL_MIGRATE_PASS_BUDGET {
             warn!(
@@ -624,56 +635,33 @@ async fn migrate_storage_module_indexes(
                 index_heal.pass_budget_secs = INDEX_HEAL_MIGRATE_PASS_BUDGET.as_secs(),
                 "index-heal migrate pass budget exhausted; deferring remaining blocks"
             );
-            return Ok(true);
+            return true;
         }
-        let (tx, rx) = tokio::sync::oneshot::channel();
 
-        if let Err(e) = migration_service.send_traced(
-            ChunkMigrationServiceMessage::UpdateStorageModuleIndexes {
-                block_hash,
-                receiver: tx,
-            },
-        ) {
-            error!(
-                "Failed to send migration request for block {} (height {}): {}",
-                block_hash, block_height, e
+        // Run each block migration to completion (WAL sync + post-sync
+        // notifications) rather than wrapping it in a per-block timeout that
+        // could drop the future mid-sync and skip `IndexesMigrated` /
+        // `OnBlockMigrated`. Pass time budget is enforced between blocks above.
+        if let Err(e) = index_block_by_hash(
+            block_hash,
+            block_index,
+            &storage_modules_guard,
+            ctx.db,
+            ctx.service_senders,
+            ctx.config,
+        )
+        .await
+        {
+            warn!(
+                block.hash = %block_hash,
+                block.height = block_height,
+                error = %e,
+                "index-heal block indexing failed; soft-skipping block"
             );
-            return Err(eyre!(
-                "Unable to index storage module chunks due to mpsc send failure: {}",
-                e
-            ));
-        }
-
-        match tokio::time::timeout(INDEX_HEAL_MIGRATE_RESPONSE_TIMEOUT, rx).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(e))) => {
-                warn!(
-                    block.hash = %block_hash,
-                    block.height = block_height,
-                    error = %e,
-                    "UpdateStorageModuleIndexes failed; soft-skipping block"
-                );
-                incomplete = true;
-            }
-            Ok(Err(e)) => {
-                error!(
-                    "Failed to receive migration response for block {} (height {}): {}",
-                    block_hash, block_height, e
-                );
-                incomplete = true;
-            }
-            Err(_elapsed) => {
-                warn!(
-                    block.hash = %block_hash,
-                    block.height = block_height,
-                    timeout_secs = INDEX_HEAL_MIGRATE_RESPONSE_TIMEOUT.as_secs(),
-                    "UpdateStorageModuleIndexes response timed out; soft-skipping block"
-                );
-                incomplete = true;
-            }
+            incomplete = true;
         }
     }
-    Ok(incomplete)
+    incomplete
 }
 
 fn get_max_partition_offset(

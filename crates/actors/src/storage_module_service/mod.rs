@@ -13,11 +13,14 @@
 /// components accessing this information through read guards to ensure
 /// consistency throughout the system.
 mod index_heal;
+pub(crate) mod migration;
 
 use crate::{packing_service::PackingRequest, services::ServiceSenders};
 use index_heal::{HealOutcome, INDEX_HEAL_RETRY_INTERVAL, IndexHealCtx, heal_ledger_data_indexes};
+use irys_database::DatabaseProvider;
 use irys_domain::{
     BlockIndexReadGuard, BlockTreeReadGuard, DriveFault, EpochSnapshot, Held, StorageModule,
+    StorageModulesReadGuard,
     drive_verdict::{
         self, ChainIdentity, DriveAction, DriveDecision, DriveFile, DriveVerdict, Verdict,
         VerdictInputs, WaitReason,
@@ -25,8 +28,8 @@ use irys_domain::{
     stop_node_for_drive_fault,
 };
 use irys_types::{
-    Config, H256, IrysAddress, PartitionChunkRange, TokioServiceHandle, Traced,
-    partition::PartitionAssignment,
+    Config, DataLedger, DataTransactionHeader, H256, IrysAddress, IrysBlockHeader,
+    PartitionChunkRange, TokioServiceHandle, Traced, partition::PartitionAssignment,
 };
 use reth::tasks::shutdown::Shutdown;
 use std::{
@@ -71,11 +74,12 @@ pub enum StorageModuleServiceMessage {
         module_id: usize,
         range: PartitionChunkRange,
     },
-    /// A block migration failed while writing index rows. Set the heal retry
-    /// flag. The periodic heal replays the block against the current
-    /// assignments. The failed registration does not retry its own rows:
-    /// those rows can belong to an assignment a rollback already removed.
-    IndexHealRequested,
+    /// Index a newly migrated block's ledger transactions in all overlapping
+    /// storage modules and notify `CacheService` once durable.
+    BlockMigrated(
+        Arc<IrysBlockHeader>,
+        Arc<HashMap<DataLedger, Vec<DataTransactionHeader>>>,
+    ),
 }
 
 impl StorageModuleServiceMessage {
@@ -131,6 +135,7 @@ pub struct StorageModuleServiceInner {
     storage_modules: Arc<RwLock<Vec<Arc<StorageModule>>>>,
     block_index: BlockIndexReadGuard,
     block_tree: BlockTreeReadGuard,
+    db: DatabaseProvider,
     service_senders: ServiceSenders,
     config: Config,
     /// Same signal as the run loop — migrate aborts mid-heal when shutdown fires.
@@ -275,10 +280,15 @@ impl std::fmt::Debug for StorageModuleServiceInner {
 
 impl StorageModuleServiceInner {
     /// Create a new StorageModuleServiceInner instance
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "service constructor passes runtime dependencies directly"
+    )]
     pub fn new(
         storage_modules: Arc<RwLock<Vec<Arc<StorageModule>>>>,
         block_index: BlockIndexReadGuard,
         block_tree: BlockTreeReadGuard,
+        db: DatabaseProvider,
         service_senders: ServiceSenders,
         config: Config,
         identity: ChainIdentity,
@@ -288,6 +298,7 @@ impl StorageModuleServiceInner {
             storage_modules,
             block_index,
             block_tree,
+            db,
             service_senders,
             config,
             shutdown,
@@ -310,45 +321,54 @@ impl StorageModuleServiceInner {
             storage_modules: &self.storage_modules,
             block_index: &self.block_index,
             block_tree: &self.block_tree,
+            db: &self.db,
             service_senders: &self.service_senders,
             config: &self.config,
         }
     }
 
-    async fn run_index_heal(&mut self) -> eyre::Result<HealOutcome> {
-        let outcome = heal_ledger_data_indexes(&self.index_heal_ctx(), &self.shutdown).await?;
+    async fn run_index_heal(&mut self) -> HealOutcome {
+        let outcome = heal_ledger_data_indexes(&self.index_heal_ctx(), &self.shutdown).await;
         self.index_heal_needs_retry = outcome.needs_retry;
-        Ok(outcome)
-    }
-
-    /// The periodic heal runs only while this is set.
-    #[cfg(test)]
-    pub(crate) fn index_heal_needs_retry(&self) -> bool {
-        self.index_heal_needs_retry
-    }
-
-    /// One heal pass, the same one the periodic arm runs.
-    #[cfg(test)]
-    pub(crate) async fn run_index_heal_for_test(&mut self) -> eyre::Result<()> {
-        self.run_index_heal().await?;
-        Ok(())
-    }
-
-    /// Deliver one service message the way the run loop does.
-    #[cfg(test)]
-    pub(crate) async fn apply_storage_message_for_test(
-        &mut self,
-        msg: StorageModuleServiceMessage,
-    ) -> eyre::Result<()> {
-        self.on_message(msg).await
+        outcome
     }
 
     /// Assignment updates go through [`Self::apply_assignment`], which stops
-    /// the node on a drive fault. A repack only records its span.
+    /// the node on a drive fault. A repack only records its span. A migrated
+    /// block indexes transactions infallibly (errors are logged; index heal
+    /// repairs any skipped block).
     async fn on_message(&mut self, msg: StorageModuleServiceMessage) -> eyre::Result<()> {
         match msg {
             StorageModuleServiceMessage::RepackUninitialized { module_id, range } => {
                 self.defer_uninitialized_repack(module_id, range);
+                Ok(())
+            }
+            StorageModuleServiceMessage::BlockMigrated(block_header, all_txs) => {
+                let guard = StorageModulesReadGuard::new(Arc::clone(&self.storage_modules));
+                if let Err(error) = migration::on_block_migrated(
+                    Arc::clone(&block_header),
+                    all_txs,
+                    self.block_index.read(),
+                    &guard,
+                    &self.service_senders,
+                    &self.config,
+                    #[cfg(test)]
+                    None,
+                )
+                .await
+                {
+                    error!(
+                        block.height = block_header.height,
+                        block.hash = %block_header.block_hash,
+                        ?error,
+                        "chunk migration failed for block; continuing with later blocks"
+                    );
+                    // The failed registration does not retry its own rows.
+                    // Those rows can belong to an assignment a rollback already
+                    // removed. The heal replays the canonical block against
+                    // the assignments that are current when it runs.
+                    self.index_heal_needs_retry = true;
+                }
                 Ok(())
             }
             other => self.apply_assignment(other).await,
@@ -375,14 +395,9 @@ impl StorageModuleServiceInner {
                 )
                 .await?
             }
-            // `on_message` handles this. `apply_assignment` must not see it.
-            StorageModuleServiceMessage::RepackUninitialized { .. } => {}
-            // The periodic arm runs only while this flag is set. A failed
-            // registration leaves a hole and does not update the assignment,
-            // so nothing else starts that arm.
-            StorageModuleServiceMessage::IndexHealRequested => {
-                self.index_heal_needs_retry = true;
-            }
+            // `on_message` handles these. `apply_assignment` must not see them.
+            StorageModuleServiceMessage::RepackUninitialized { .. }
+            | StorageModuleServiceMessage::BlockMigrated(..) => {}
         }
         Ok(())
     }
@@ -647,22 +662,13 @@ impl StorageModuleServiceInner {
             .await?;
         }
         self.warn_if_assigned_without_mining(&modules);
-        let startup = applied.is_some();
         if let Some(applied) = applied {
             let _ = applied.send(());
         }
 
         // After assignments settle: gap-scan + index backfill for every local
-        // SM on a data ledger. Startup keeps hard errors fatal; later updates
-        // retry periodically.
-        if let Err(e) = self.run_index_heal().await {
-            if startup {
-                error!("startup data-index heal failed: {e:?}");
-                return Err(e);
-            }
-            error!("index heal after partition assignment failed: {e:?}");
-            self.index_heal_needs_retry = true;
-        }
+        // SM on a data ledger. Incomplete blocks soft-skip and retry periodically.
+        self.run_index_heal().await;
 
         Ok(())
     }
@@ -1116,12 +1122,17 @@ impl StorageModuleServiceInner {
 /// mpsc style service wrapper for the Storage Module Service
 impl StorageModuleService {
     /// Spawn a new StorageModule service
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "spawn_service passes runtime dependencies directly"
+    )]
     #[tracing::instrument(level = "trace", skip_all, name = "spawn_service_storage_module")]
     pub fn spawn_service(
         rx: UnboundedReceiver<Traced<StorageModuleServiceMessage>>,
         storage_modules: Arc<RwLock<Vec<Arc<StorageModule>>>>,
         block_index: BlockIndexReadGuard,
         block_tree: BlockTreeReadGuard,
+        db: DatabaseProvider,
         service_senders: ServiceSenders,
         config: &Config,
         identity: ChainIdentity,
@@ -1145,6 +1156,7 @@ impl StorageModuleService {
                         storage_modules,
                         block_index,
                         block_tree,
+                        db,
                         service_senders,
                         config,
                         identity,
@@ -1175,9 +1187,7 @@ impl StorageModuleService {
             self.inner.index_heal_needs_retry = true;
             return;
         }
-        if let Err(e) = self.inner.run_index_heal().await {
-            error!("periodic data-index heal failed: {e:?}");
-        }
+        self.inner.run_index_heal().await;
     }
 
     #[tracing::instrument(name = "storage_module_service_start", level = "trace", skip_all, err)]
@@ -1273,7 +1283,6 @@ impl Drop for DiskLaneSet {
 mod assignment_reset_tests {
     use super::*;
     use crate::services::ServiceSenders;
-    use irys_config::StorageSubmodulesConfig;
     use irys_database::DatabaseProvider;
     use irys_database::DatabaseProviderTestExt as _;
     use irys_domain::{
@@ -1283,6 +1292,7 @@ mod assignment_reset_tests {
     use irys_testing_utils::{
         IrysBlockHeaderTestExt as _, new_mock_signed_header, utils::TempDirBuilder,
     };
+    use irys_types::StorageSubmodulesConfig;
     use irys_types::{
         Config, ConsensusConfig, ConsensusOptions, DataLedger, H256, LedgerIndexItem, NodeConfig,
         NodeMode, PartitionChunkOffset, ii, partition::PartitionAssignment,
@@ -1409,7 +1419,8 @@ mod assignment_reset_tests {
             .expect("a free database directory");
         let db_env =
             DatabaseProvider::for_testing(&db_dir, &db_dir.join("cache")).expect("chain db");
-        let block_index_guard = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db_env));
+        let block_index_guard =
+            BlockIndexReadGuard::new(BlockIndex::new_for_testing(db_env.clone()));
         for height in INDEXED_HEIGHTS.chain([1500, 2000, 3000]) {
             index_epoch(&block_index_guard, height);
         }
@@ -1422,6 +1433,7 @@ mod assignment_reset_tests {
             Arc::new(RwLock::new(vec![Arc::clone(&module)])),
             block_index_guard,
             block_tree_guard,
+            db_env,
             service_senders,
             config,
             identity,
@@ -1749,7 +1761,6 @@ mod assignment_reset_tests {
     }
 
     fn reset_marker(module: &StorageModule) -> bool {
-        use irys_database::submodule::SubmoduleStore as _;
         let (_, submodule) = module
             .get_submodule_for_offset(PartitionChunkOffset::from(0))
             .expect("submodule");
@@ -1757,7 +1768,6 @@ mod assignment_reset_tests {
     }
 
     fn set_reset_marker(module: &StorageModule) {
-        use irys_database::submodule::SubmoduleStore as _;
         let (_, submodule) = module
             .get_submodule_for_offset(PartitionChunkOffset::from(0))
             .expect("submodule");
@@ -3731,7 +3741,8 @@ mod assignment_reset_tests {
     }
 
     #[tokio::test]
-    async fn startup_update_returns_error_when_index_heal_fails() {
+    async fn startup_update_acknowledges_applied_and_marks_retry_when_index_heal_skips_missing_block()
+     {
         let mut harness = open_harness(Some(DataLedger::Publish.into()), |config| {
             let ConsensusOptions::Custom(consensus) = &mut config.consensus else {
                 panic!("custom consensus")
@@ -3763,17 +3774,11 @@ mod assignment_reset_tests {
             )
             .expect("index item");
 
-        let (_migration_tx, migration_rx) = tokio::sync::mpsc::unbounded_channel();
-        drop(std::mem::replace(
-            &mut harness.receivers.chunk_migration,
-            migration_rx,
-        ));
-
         let assignments = Arc::new(vec![
             harness.module.partition_assignment().expect("assignment"),
         ]);
         let (applied, applied_rx) = tokio::sync::oneshot::channel();
-        let error = harness
+        harness
             .inner
             .handle_partition_assignments_update(
                 UnindexedUpdate {
@@ -3785,15 +3790,262 @@ mod assignment_reset_tests {
                 Some(applied),
             )
             .await
-            .expect_err("startup heal failure");
+            .expect("missing block in DB is soft-skipped rather than fatal");
 
         applied_rx.await.expect("startup update applied");
         assert!(
-            error
-                .to_string()
-                .contains("Unable to index storage module chunks"),
-            "{error:?}"
+            harness.inner.index_heal_needs_retry,
+            "soft-skipped missing block must schedule a periodic heal retry"
         );
+    }
+
+    /// A block whose chunk migration fails is logged and skipped; later blocks
+    /// continue to migrate on `StorageModuleService`.
+    #[tokio::test]
+    async fn failed_block_migration_does_not_stop_later_blocks() {
+        let mut harness = open_harness(Some(DataLedger::Submit.into()), |_| {});
+        let chunk_size = harness.inner.config.consensus.chunk_size;
+        let data = vec![7_u8; (chunk_size * 2) as usize];
+        let signer = irys_types::irys::IrysSigner::random_signer(&harness.inner.config.consensus);
+        let tx = signer
+            .sign_transaction(
+                signer
+                    .create_transaction(data, H256::zero())
+                    .expect("create tx"),
+            )
+            .expect("sign tx");
+        let (tx_root, _) =
+            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = 0;
+        {
+            let submit = &mut block.data_ledgers[DataLedger::Submit];
+            submit.tx_root = tx_root;
+            submit.total_chunks = 2;
+            submit.tx_ids = irys_types::H256List(vec![tx.header.id]);
+        }
+        let block = Arc::new(block);
+
+        let block_index = harness.inner.block_index.read();
+        block_index.truncate_to_height(0).expect("truncate");
+        block_index
+            .push_item(
+                &irys_types::BlockIndexItem {
+                    block_hash: block.block_hash,
+                    num_ledgers: 1,
+                    ledgers: vec![LedgerIndexItem {
+                        total_chunks: 2,
+                        tx_root,
+                        ledger: DataLedger::Submit,
+                    }],
+                },
+                0,
+            )
+            .expect("push block index item");
+
+        let mut txs_map = HashMap::new();
+        txs_map.insert(DataLedger::Submit, vec![tx.header.clone()]);
+        let txs_map = Arc::new(txs_map);
+
+        let mut bad = (*block).clone();
+        bad.data_ledgers[DataLedger::Submit].tx_root = H256::random();
+        harness
+            .inner
+            .on_message(StorageModuleServiceMessage::BlockMigrated(
+                Arc::new(bad),
+                Arc::clone(&txs_map),
+            ))
+            .await
+            .expect("failed block migration must not kill storage module service");
+        let commitment = tx
+            .header
+            .data_commitment(&harness.inner.config.data_tree_geometry());
+        assert!(
+            harness
+                .module
+                .partition_offsets_for_commitment_chunk(
+                    commitment,
+                    irys_types::TxChunkOffset::from(0)
+                )
+                .expect("lookup")
+                .is_none(),
+            "failed block must index nothing"
+        );
+
+        harness
+            .inner
+            .on_message(StorageModuleServiceMessage::BlockMigrated(
+                Arc::clone(&block),
+                txs_map,
+            ))
+            .await
+            .expect("subsequent block still migrates");
+        assert!(
+            harness
+                .module
+                .partition_offsets_for_commitment_chunk(
+                    commitment,
+                    irys_types::TxChunkOffset::from(0)
+                )
+                .expect("lookup")
+                .is_some(),
+            "later block must index normally"
+        );
+    }
+
+    /// A clean heal clears the retry flag. A registration cancelled by a
+    /// concurrent module width/assignment change must set the flag again.
+    /// The next heal, with no assignment update, writes the rows the
+    /// cancelled registration did not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_registration_schedules_index_heal() -> eyre::Result<()> {
+        use irys_database::{db::IrysDatabaseExt as _, insert_block_header, insert_tx_header};
+        use irys_domain::RegistrationPausePoint;
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+
+        let mut harness = open_harness(Some(DataLedger::Submit.into()), |_| {});
+        let chunk_size = harness.inner.config.consensus.chunk_size;
+        let data = vec![9_u8; (chunk_size * 2) as usize];
+        let signer = irys_types::irys::IrysSigner::random_signer(&harness.inner.config.consensus);
+        let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
+        let (tx_root, _) =
+            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let commitment = tx
+            .header
+            .data_commitment(&harness.inner.config.data_tree_geometry());
+
+        // Start with an empty block index so the first heal reports clean.
+        harness.inner.block_index.read().truncate_to_height(0)?;
+        assert!(
+            harness.inner.index_heal_needs_retry,
+            "a new service must heal until the first pass is clean"
+        );
+        let first = harness.inner.run_index_heal().await;
+        assert!(
+            !first.needs_retry && !harness.inner.index_heal_needs_retry,
+            "clean heal left the retry flag set"
+        );
+        assert!(
+            harness
+                .module
+                .partition_offsets_for_commitment_chunk(
+                    commitment,
+                    irys_types::TxChunkOffset::from(0)
+                )?
+                .is_none(),
+            "clean heal indexed a block that was not in the canonical window"
+        );
+
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.height = 0;
+        block.solution_hash = H256::random();
+        {
+            let submit = &mut block.data_ledgers[DataLedger::Submit];
+            submit.tx_root = tx_root;
+            submit.total_chunks = 2;
+            submit.tx_ids = irys_types::H256List(vec![tx.header.id]);
+        }
+        block.test_sign();
+        let block = Arc::new(block);
+
+        let mut counted = IrysBlockHeader::new_mock_header();
+        counted.height = 0;
+        counted.data_ledgers[DataLedger::Submit].total_chunks = 2;
+        counted.solution_hash = H256::random();
+        counted.test_sign();
+        *harness.inner.block_tree.write() =
+            BlockTree::new(&counted, harness.inner.config.consensus.clone());
+        harness.inner.db.update_eyre(|db_tx| {
+            insert_block_header(db_tx, &block)?;
+            insert_tx_header(db_tx, &tx.header)?;
+            Ok(())
+        })?;
+        harness.inner.block_index.read().push_item(
+            &irys_types::BlockIndexItem {
+                block_hash: block.block_hash,
+                num_ledgers: 1,
+                ledgers: vec![LedgerIndexItem {
+                    total_chunks: 2,
+                    tx_root,
+                    ledger: DataLedger::Submit,
+                }],
+            },
+            0,
+        )?;
+
+        let mut txs_map = HashMap::new();
+        txs_map.insert(DataLedger::Submit, vec![tx.header.clone()]);
+        let txs_map = Arc::new(txs_map);
+
+        let assignment = harness.module.partition_assignment();
+        harness
+            .module
+            .pause_next_registration_at(RegistrationPausePoint::AfterRowsComputed);
+        let module_for_bumper = Arc::clone(&harness.module);
+        let bumper = std::thread::spawn(move || -> eyre::Result<()> {
+            struct Release<'a>(&'a StorageModule);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.release_registration_pause();
+                }
+            }
+            let _release = Release(&module_for_bumper);
+            eyre::ensure!(
+                module_for_bumper.wait_for_registration_pause(Duration::from_secs(5)),
+                "registration did not pause after computing its rows"
+            );
+            module_for_bumper.set_partition_chunks(8)?;
+            Ok(())
+        });
+
+        harness
+            .inner
+            .on_message(StorageModuleServiceMessage::BlockMigrated(
+                Arc::clone(&block),
+                txs_map,
+            ))
+            .await?;
+        bumper
+            .join()
+            .map_err(|_| eyre::eyre!("bumper thread panicked"))??;
+
+        assert!(
+            harness
+                .module
+                .partition_offsets_for_commitment_chunk(
+                    commitment,
+                    irys_types::TxChunkOffset::from(0)
+                )?
+                .is_none(),
+            "cancelled registration committed rows"
+        );
+        assert!(
+            harness.inner.index_heal_needs_retry,
+            "index heal flag stayed clear after the cancelled registration"
+        );
+
+        let healed = harness.inner.run_index_heal().await;
+        assert!(
+            !healed.needs_retry && !harness.inner.index_heal_needs_retry,
+            "heal left the retry flag set after restoring the rows"
+        );
+        assert!(
+            harness
+                .module
+                .partition_offsets_for_commitment_chunk(
+                    commitment,
+                    irys_types::TxChunkOffset::from(0)
+                )?
+                .is_some(),
+            "heal did not restore the rows"
+        );
+        assert_eq!(
+            harness.module.partition_assignment(),
+            assignment,
+            "heal changed the assignment"
+        );
+        Ok(())
     }
 
     /// Drive `start` until two periodic heals have begun. Returns how many

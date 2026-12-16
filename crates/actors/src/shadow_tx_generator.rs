@@ -1,20 +1,27 @@
-use irys_domain::EpochSnapshot;
+use irys_database::DatabaseProvider;
+use irys_domain::{
+    BlockIndex, BlockTreeReadGuard, CommitmentSnapshot, EpochSnapshot, HardforkConfigExt as _,
+};
 use irys_reth::shadow_tx::{
     BalanceDecrement, BalanceIncrement, BlockRewardIncrement, ShadowTransaction, TransactionPacket,
     UnstakeDebit,
 };
 use irys_types::{
-    BoundedFee, CommitmentTransaction, ConsensusConfig, DataTransactionHeader,
-    DataTransactionLedger, H256, IngressProofsList, IrysAddress, U256, UnixTimestamp,
+    BoundedFee, CommitmentTransaction, Config, ConsensusConfig, DataLedger, DataTransactionHeader,
+    DataTransactionLedger, H256, IngressProofsList, IrysAddress, IrysBlockHeader, U256,
+    UnixTimestamp,
     hardfork_config::Activation,
     transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
 };
 use reth::revm::primitives::ruint::Uint;
 use std::collections::{BTreeMap, BTreeSet};
+use tracing::Instrument as _;
 
-use crate::block_producer::ledger_expiry::LedgerExpiryBalanceDelta;
+use crate::block_producer::ledger_expiry::{self, LedgerExpiryBalanceDelta, LedgerExpiryError};
 use crate::block_producer::{UnpledgeRefundEvent, UnstakeRefundEvent};
+use crate::commitment_refunds::{self, CommitmentRefundError};
 use crate::ingress_proof_coverage::coverage_rewards;
+use crate::mempool_guard::MempoolReadGuard;
 
 /// Typed error for shadow-transaction generation.
 ///
@@ -108,343 +115,713 @@ pub struct ShadowMetadata {
     pub transaction_fee: u128,
 }
 
-pub struct ShadowTxGenerator<'a> {
-    pub block_height: &'a u64,
-    pub reward_address: &'a IrysAddress,
-    pub reward_amount: &'a U256,
+/// Epoch-boundary inputs to shadow-tx generation (expired ledger fee payouts/refunds
+/// and commitment unpledge/unstake refunds), computed identically by block production
+/// and block validation.
+#[derive(Debug, Default)]
+pub struct EpochShadowPrep {
+    pub expired_ledger_fees: LedgerExpiryBalanceDelta,
+    pub commitment_refund_events: Vec<UnpledgeRefundEvent>,
+    pub unstake_refund_events: Vec<UnstakeRefundEvent>,
+}
+
+/// Typed error for [`prepare_epoch_shadow_inputs`], preserving distinct
+/// producer-side (`TxSelectorError`) and validator-side (`ValidationError`) routing.
+#[derive(Debug)]
+pub enum EpochShadowPrepError {
+    LedgerExpiry(LedgerExpiryError),
+    CommitmentRefund(CommitmentRefundError),
+}
+
+/// Prepares the epoch-only shadow-tx inputs (expired ledger fees and commitment
+/// refunds). For non-epoch blocks returns an empty [`EpochShadowPrep`].
+#[expect(clippy::too_many_arguments)]
+pub async fn prepare_epoch_shadow_inputs(
+    is_epoch_block: bool,
+    parent_epoch_snapshot: &EpochSnapshot,
+    parent_commitment_snapshot: &CommitmentSnapshot,
+    prev_block_header: &IrysBlockHeader,
+    block_height: u64,
+    block_timestamp_secs: UnixTimestamp,
+    config: &Config,
+    block_index: &BlockIndex,
+    block_tree_guard: &BlockTreeReadGuard,
+    mempool_guard: &MempoolReadGuard,
+    db: &DatabaseProvider,
+    ledger_total_chunks: impl Fn(DataLedger) -> u64,
+) -> std::result::Result<EpochShadowPrep, EpochShadowPrepError> {
+    if !is_epoch_block {
+        return Ok(EpochShadowPrep::default());
+    }
+
+    // Gate for the write-window exclusion: THIS block's own Cascade status —
+    // the same value `perform_epoch_tasks` reads to gate `touch_active_ledger_slots`.
+    // Must NOT be `cascade_for_epoch`, which lags by an epoch at activation.
+    let cascade_for_block = config
+        .consensus
+        .hardforks
+        .cascade_for_block(block_timestamp_secs);
+    let cascade_for_epoch = config
+        .consensus
+        .hardforks
+        .cascade_for_epoch(parent_epoch_snapshot);
+
+    let expired_ledger_fees = ledger_expiry::calculate_all_expired_ledger_fees(
+        parent_epoch_snapshot,
+        prev_block_header,
+        block_height,
+        config,
+        block_index,
+        block_tree_guard,
+        mempool_guard,
+        db,
+        cascade_for_block,
+        cascade_for_epoch,
+        ledger_total_chunks,
+    )
+    .in_current_span()
+    .await
+    .map_err(EpochShadowPrepError::LedgerExpiry)?;
+
+    let commitment_refund_events = commitment_refunds::derive_unpledge_refunds_from_snapshot(
+        parent_commitment_snapshot,
+        &config.consensus,
+    )
+    .map_err(EpochShadowPrepError::CommitmentRefund)?;
+
+    let unstake_refund_events = commitment_refunds::derive_unstake_refunds_from_snapshot(
+        parent_commitment_snapshot,
+        &config.consensus,
+    )
+    .map_err(EpochShadowPrepError::CommitmentRefund)?;
+
+    Ok(EpochShadowPrep {
+        expired_ledger_fees,
+        commitment_refund_events,
+        unstake_refund_events,
+    })
+}
+
+/// All inputs required to deterministically derive a block's shadow transactions
+/// and resulting treasury balance.
+pub struct ShadowTxInput<'a> {
+    pub block_height: u64,
+    pub reward_amount: U256,
     /// Part of the block's reward-curve amount that goes to the treasury
     /// instead of the miner.
     pub treasury_reward_share: U256,
-    pub solution_hash: &'a H256,
-    pub config: &'a ConsensusConfig,
     /// The block's own timestamp. The ingress proof reward pool of a Publish tx
     /// included in this block is taken at it, as block validation does.
-    block_timestamp_secs: UnixTimestamp,
-    /// True from Delta, at the block's own timestamp. The inclusion treasury credit
-    /// for a Publish tx is then the full `perm_fee`, because promotion pays the
-    /// ingress proof rewards out of the treasury and a refund pays back the full
-    /// `perm_fee`.
-    credit_full_perm_fee: bool,
-
-    // Transaction slices
-    commitment_txs: &'a [CommitmentTransaction],
-    submit_txs: &'a [DataTransactionHeader],
-    one_year_txs: &'a [DataTransactionHeader],
-    thirty_day_txs: &'a [DataTransactionHeader],
-
-    // Iterator state
-    treasury_balance: U256,
-    phase: Phase,
-    index: usize,
-    // Current publish ledger iterator
-    current_publish_iter: std::vec::IntoIter<Result<ShadowMetadata>>,
-    // Current expired ledger fees iterator
-    current_expired_ledger_iter: std::vec::IntoIter<Result<ShadowMetadata>>,
-    // Current commitment refunds iterator (epoch-only)
-    current_commitment_refunds_iter: std::vec::IntoIter<Result<ShadowMetadata>>,
+    pub block_timestamp_secs: UnixTimestamp,
+    pub solution_hash: H256,
+    pub config: &'a ConsensusConfig,
+    pub commitment_txs: &'a [CommitmentTransaction],
+    pub submit_txs: &'a [DataTransactionHeader],
+    pub one_year_txs: &'a [DataTransactionHeader],
+    pub thirty_day_txs: &'a [DataTransactionHeader],
+    pub publish_ledger: &'a PublishLedgerWithTxs,
+    pub initial_treasury_balance: U256,
+    pub ledger_expiry_balance_delta: &'a LedgerExpiryBalanceDelta,
+    pub refund_events: &'a [UnpledgeRefundEvent],
+    pub unstake_refund_events: &'a [UnstakeRefundEvent],
+    pub epoch_snapshot: &'a EpochSnapshot,
 }
 
-impl Iterator for ShadowTxGenerator<'_> {
-    type Item = Result<ShadowMetadata>;
+/// Deterministic output of [`generate_shadow_transactions`].
+pub struct GeneratedShadowTxs {
+    pub shadow_txs: Vec<ShadowMetadata>,
+    pub treasury_balance: U256,
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match self.phase {
-                Phase::Header => {
-                    self.phase = Phase::Commitments;
-                    self.index = 0;
-                    // The miner gets `reward_amount` through the EVM; the
-                    // treasury share stays on the CL treasury.
-                    if let Err(e) = self.add_treasury_reward_share() {
-                        return Some(Err(e));
-                    }
-                    return Some(Ok(ShadowMetadata {
-                        shadow_tx: ShadowTransaction::new_v1(
-                            TransactionPacket::BlockReward(BlockRewardIncrement {
-                                amount: (*self.reward_amount).into(),
-                            }),
-                            (*self.solution_hash).into(),
-                        ),
-                        transaction_fee: 0,
-                    }));
-                }
+/// Deterministically generates all shadow transactions for a block and computes
+/// the resulting treasury balance.
+///
+/// Phase order (consensus-pinned — DO NOT REORDER):
+/// 1. Header (`BlockReward` + `treasury_reward_share` credit)
+/// 2. Commitments (`Stake`/`Pledge`/`Unpledge`/`UnstakeDebit`/`UpdateRewardAddress`)
+/// 3. Submit ledger (`StorageFees` + term/perm treasury credits)
+/// 4. Term-only ledgers: `OneYear`, then `ThirtyDay` (`StorageFees` + term treasury credits)
+/// 5. Expired ledger fees: `TermFeeReward` (sorted by address), then `PermFeeRefund`
+/// 6. Publish ledger: `IngressProofReward` (aggregated and sorted by reward address)
+/// 7. Commitment refunds (epoch-only): `UnpledgeRefund`, then `UnstakeRefund`
+#[tracing::instrument(level = "trace", skip_all, err)]
+pub fn generate_shadow_transactions(input: &ShadowTxInput<'_>) -> Result<GeneratedShadowTxs> {
+    let aggregated_rewards = validate_and_prepare_publish_rewards(input)?;
+    generate_shadow_transactions_with_rewards(input, aggregated_rewards)
+}
 
-                Phase::Commitments => {
-                    // Check if we have more commitments to process
-                    if self.index < self.commitment_txs.len() {
-                        let result = self.try_process_commitment_at_index(self.index);
-                        self.index += 1;
-                        return Some(result);
-                    }
-                    // Move to next phase
-                    self.phase = Phase::SubmitLedger;
-                    self.index = 0;
-                }
-
-                Phase::SubmitLedger => {
-                    // Check if we have more submit transactions to process
-                    if self.index < self.submit_txs.len() {
-                        let result = self.try_process_submit_at_index(self.index);
-                        self.index += 1;
-                        return Some(result);
-                    }
-                    // Move to next phase
-                    self.phase = Phase::TermLedger;
-                    self.index = 0;
-                }
-
-                Phase::TermLedger => {
-                    // Process OneYear txs first, then ThirtyDay txs
-                    let combined_len = self.one_year_txs.len() + self.thirty_day_txs.len();
-                    if self.index < combined_len {
-                        let tx = if self.index < self.one_year_txs.len() {
-                            &self.one_year_txs[self.index]
-                        } else {
-                            &self.thirty_day_txs[self.index - self.one_year_txs.len()]
-                        };
-                        let result = self.try_process_term_only(tx);
-                        self.index += 1;
-                        return Some(result);
-                    }
-                    // Move to next phase
-                    self.phase = Phase::ExpiredLedgerFees;
-                    self.index = 0;
-                }
-
-                Phase::ExpiredLedgerFees => {
-                    // Process expired ledger fees with treasury updates
-                    if let Some(result) = self.try_process_expired_ledger().transpose() {
-                        return Some(result);
-                    }
-                    // Move to next phase
-                    self.phase = Phase::PublishLedger;
-                }
-
-                Phase::PublishLedger => {
-                    // Process publish ledger with treasury updates
-                    if let Some(result) = self.try_process_publish_ledger().transpose() {
-                        return Some(result);
-                    }
-                    // Move to commitment refunds phase (epoch only; otherwise empty)
-                    self.phase = Phase::CommitmentRefunds;
-                }
-
-                Phase::CommitmentRefunds => {
-                    if let Some(result) = self.try_process_commitment_refunds().transpose() {
-                        return Some(result);
-                    }
-                    // Move to done
-                    self.phase = Phase::Done;
-                }
-
-                Phase::Done => return None,
+/// Runs the pre-generation defence-in-depth refund/publish overlap check and
+/// aggregates publish-ledger ingress proof rewards.
+fn validate_and_prepare_publish_rewards(
+    input: &ShadowTxInput<'_>,
+) -> Result<BTreeMap<IrysAddress, (RewardAmount, RollingHash)>> {
+    // Defence-in-depth: no publish-ledger tx may also have a perm_fee refund
+    // scheduled (promoted transactions must not receive refunds). The canonical
+    // validator check lives in `block_validation.rs` (NC-0042 §4c); this guard
+    // protects non-validation callers and tests.
+    for tx in &input.publish_ledger.txs {
+        for (refund_tx_id, _, _) in &input.ledger_expiry_balance_delta.user_perm_fee_refunds {
+            if tx.id == *refund_tx_id {
+                return Err(ShadowTxGenError::SnapshotInvariant(format!(
+                    "Transaction {} is in publish ledger but also has a perm_fee refund scheduled. \
+                    Promoted transactions should not receive refunds.",
+                    tx.id
+                )));
             }
         }
     }
+
+    tracing::debug!(
+        "ShadowTxGenerator initialized with {} miner fee increments and {} user refund addresses",
+        input
+            .ledger_expiry_balance_delta
+            .reward_balance_increment
+            .len(),
+        input
+            .ledger_expiry_balance_delta
+            .user_perm_fee_refunds
+            .len()
+    );
+
+    accumulate_ingress_rewards(
+        input.publish_ledger,
+        input.config,
+        input.block_timestamp_secs,
+        input.epoch_snapshot,
+        &input.publish_ledger.recovered_signers,
+    )
 }
 
-impl<'a> ShadowTxGenerator<'a> {
-    #[tracing::instrument(level = "trace", skip_all, err)]
-    pub fn new(
-        block_height: &'a u64,
-        reward_address: &'a IrysAddress,
-        reward_amount: &'a U256,
+fn generate_shadow_transactions_with_rewards(
+    input: &ShadowTxInput<'_>,
+    aggregated_rewards: BTreeMap<IrysAddress, (RewardAmount, RollingHash)>,
+) -> Result<GeneratedShadowTxs> {
+    // True from Delta, at the block's own timestamp. The inclusion treasury credit
+    // for a Publish tx is then the full `perm_fee`, because promotion pays the
+    // ingress proof rewards out of the treasury and a refund pays back the full
+    // `perm_fee`.
+    let credit_full_perm_fee = matches!(
+        input
+            .config
+            .hardforks
+            .delta_for_block(input.block_timestamp_secs),
+        Activation::Active(_)
+    );
+    let solution_hash = input.solution_hash;
+    let mut treasury_balance = input.initial_treasury_balance;
+    let mut shadow_txs = Vec::with_capacity(
+        1 + input.commitment_txs.len()
+            + input.submit_txs.len()
+            + input.one_year_txs.len()
+            + input.thirty_day_txs.len()
+            + input
+                .ledger_expiry_balance_delta
+                .reward_balance_increment
+                .len()
+            + input
+                .ledger_expiry_balance_delta
+                .user_perm_fee_refunds
+                .len()
+            + aggregated_rewards.len()
+            + input.refund_events.len()
+            + input.unstake_refund_events.len(),
+    );
+
+    // Local helpers for checked treasury updates with exact error classification.
+    let add_treasury = |balance: &mut U256, amount: U256, msg: &str| -> Result<()> {
+        *balance = balance
+            .checked_add(amount)
+            .ok_or_else(|| ShadowTxGenError::TreasuryArithmetic(msg.to_string()))?;
+        Ok(())
+    };
+    // Snapshot-derived payouts (expired ledger rewards/refunds, commitment refunds):
+    // two honest nodes cannot disagree on treasury balance, so underflow is a node fault.
+    let deduct_snapshot_payout = |balance: &mut U256, amount: U256| -> Result<()> {
+        *balance = balance.checked_sub(amount).ok_or_else(|| {
+            ShadowTxGenError::SnapshotTreasuryUnderflow(format!(
+                "Treasury balance underflow: cannot pay {} from balance {}",
+                amount, *balance
+            ))
+        })?;
+        Ok(())
+    };
+
+    // 1. Header: miner gets `reward_amount` via EVM; treasury share stays on CL treasury.
+    add_treasury(
+        &mut treasury_balance,
+        input.treasury_reward_share,
+        "Treasury balance overflow when adding block reward treasury share",
+    )?;
+    shadow_txs.push(ShadowMetadata {
+        shadow_tx: ShadowTransaction::new_v1(
+            TransactionPacket::BlockReward(BlockRewardIncrement {
+                amount: input.reward_amount.into(),
+            }),
+            solution_hash.into(),
+        ),
+        transaction_fee: 0,
+    });
+
+    // 2. Commitments
+    for tx in input.commitment_txs {
+        let delta = tx.treasury_delta();
+        if !delta.is_zero() {
+            add_treasury(
+                &mut treasury_balance,
+                delta,
+                "Treasury balance overflow when adding commitment value",
+            )?;
+        }
+        shadow_txs.push(commitment_shadow_tx(tx, solution_hash));
+    }
+
+    // 3. Submit ledger
+    for tx in input.submit_txs {
+        let term_charges = TermFeeCharges::new(tx.term_fee, input.config)
+            .map_err(|e| ShadowTxGenError::Structural(e.to_string()))?;
+        let perm_charges = tx
+            .perm_fee
+            .map(|perm_fee| {
+                input
+                    .config
+                    .ingress_proof_reward_pool_at(input.block_timestamp_secs, tx.term_fee.get())
+                    .and_then(|pool| PublishFeeCharges::new(perm_fee, pool))
+                    .map_err(|e| ShadowTxGenError::Structural(e.to_string()))
+            })
+            .transpose()?;
+
+        shadow_txs.push(storage_fee_shadow_tx(tx, &term_charges, solution_hash)?);
+        add_treasury(
+            &mut treasury_balance,
+            term_charges.term_fee_treasury,
+            "Treasury balance overflow when adding term fee treasury",
+        )?;
+        if let Some(ref charges) = perm_charges {
+            let perm_fee_credit = if credit_full_perm_fee {
+                // Equals `tx.perm_fee`: `PublishFeeCharges` splits it into these two parts.
+                charges.perm_fee_treasury + charges.ingress_proof_reward
+            } else {
+                charges.perm_fee_treasury
+            };
+            add_treasury(
+                &mut treasury_balance,
+                perm_fee_credit,
+                "Treasury balance overflow when adding perm fee treasury",
+            )?;
+        }
+    }
+
+    // 4. Term-only ledgers (OneYear first, then ThirtyDay; no perm_fee)
+    for tx in input.one_year_txs.iter().chain(input.thirty_day_txs) {
+        let term_charges = TermFeeCharges::new(tx.term_fee, input.config)
+            .map_err(|e| ShadowTxGenError::Structural(e.to_string()))?;
+        shadow_txs.push(storage_fee_shadow_tx(tx, &term_charges, solution_hash)?);
+        add_treasury(
+            &mut treasury_balance,
+            term_charges.term_fee_treasury,
+            "Treasury balance overflow when adding term fee treasury",
+        )?;
+    }
+
+    // 5. Expired ledger fees: miner rewards first, then user perm_fee refunds
+    for (address, (amount, rolling_hash)) in
+        &input.ledger_expiry_balance_delta.reward_balance_increment
+    {
+        let u256_amount = U256::from(Uint::from_le_bytes(amount.to_le_bytes()));
+        deduct_snapshot_payout(&mut treasury_balance, u256_amount)?;
+        shadow_txs.push(balance_increment_shadow_tx(
+            TransactionPacket::TermFeeReward,
+            Uint::from_le_bytes(amount.to_le_bytes()),
+            *address,
+            H256::from(rolling_hash.to_bytes()),
+            solution_hash,
+        ));
+    }
+
+    tracing::debug!(
+        "Processing {} user perm fee refunds",
+        input
+            .ledger_expiry_balance_delta
+            .user_perm_fee_refunds
+            .len()
+    );
+    for (tx_id, refund_amount, user_address) in
+        &input.ledger_expiry_balance_delta.user_perm_fee_refunds
+    {
+        let u256_amount = U256::from(Uint::from_le_bytes(refund_amount.to_le_bytes()));
+        deduct_snapshot_payout(&mut treasury_balance, u256_amount)?;
+        shadow_txs.push(balance_increment_shadow_tx(
+            TransactionPacket::PermFeeRefund,
+            Uint::from_le_bytes(refund_amount.to_le_bytes()),
+            *user_address,
+            *tx_id,
+            solution_hash,
+        ));
+    }
+
+    // 6. Publish ledger: aggregated ingress proof rewards (BTreeMap order = sorted by address)
+    for (address, (reward_amount, rolling_hash)) in aggregated_rewards {
+        let total_amount = reward_amount.into_inner();
+        let irys_ref = H256::from(rolling_hash.to_bytes());
+        // Deduct ingress proof reward from treasury. The deduction amount is
+        // peer-derived (aggregated from publish-ledger tx fees), so an underflow
+        // here is peer-attributable (`TreasuryArithmetic`, consensus rejection)
+        // rather than a node fault — prevents a single crafted epoch block from
+        // crashing every validator simultaneously.
+        let prior_balance = treasury_balance;
+        treasury_balance = treasury_balance.checked_sub(total_amount).ok_or_else(|| {
+            ShadowTxGenError::TreasuryArithmetic(format!(
+                "ingress proof reward underflow at block_height {}: \
+                 cannot pay {} from balance {} (irys_ref {})",
+                input.block_height,
+                total_amount,
+                prior_balance,
+                reth::revm::primitives::FixedBytes::<32>::from(irys_ref),
+            ))
+        })?;
+        shadow_txs.push(balance_increment_shadow_tx(
+            TransactionPacket::IngressProofReward,
+            Uint::from_le_bytes(total_amount.to_le_bytes()),
+            address,
+            irys_ref,
+            solution_hash,
+        ));
+    }
+
+    // 7. Commitment refunds (epoch-only): unpledge refunds first, then unstake refunds
+    for event in input.refund_events.iter().copied() {
+        deduct_snapshot_payout(&mut treasury_balance, event.amount)?;
+        shadow_txs.push(balance_increment_shadow_tx(
+            TransactionPacket::UnpledgeRefund,
+            event.amount.into(),
+            event.account,
+            event.irys_ref_txid,
+            solution_hash,
+        ));
+    }
+    for event in input.unstake_refund_events.iter().copied() {
+        deduct_snapshot_payout(&mut treasury_balance, event.amount)?;
+        shadow_txs.push(balance_increment_shadow_tx(
+            TransactionPacket::UnstakeRefund,
+            event.amount.into(),
+            event.account,
+            event.irys_ref_txid,
+            solution_hash,
+        ));
+    }
+
+    Ok(GeneratedShadowTxs {
+        shadow_txs,
+        treasury_balance,
+    })
+}
+
+fn balance_increment_shadow_tx(
+    wrap: fn(BalanceIncrement) -> TransactionPacket,
+    amount: Uint<256, 4>,
+    target: IrysAddress,
+    irys_ref: H256,
+    solution_hash: H256,
+) -> ShadowMetadata {
+    ShadowMetadata {
+        shadow_tx: ShadowTransaction::new_v1(
+            wrap(BalanceIncrement {
+                amount,
+                target: target.into(),
+                irys_ref: irys_ref.into(),
+            }),
+            solution_hash.into(),
+        ),
+        transaction_fee: 0,
+    }
+}
+
+/// Processed on block inclusion (different fees applied immediately to the user for having the tx included).
+fn commitment_shadow_tx(tx: &CommitmentTransaction, solution_hash: H256) -> ShadowMetadata {
+    let packet = match tx.commitment_type() {
+        irys_types::CommitmentTypeV2::Stake => TransactionPacket::Stake(BalanceDecrement {
+            amount: tx.value().into(),
+            target: tx.signer().into(),
+            irys_ref: tx.id().into(),
+        }),
+        irys_types::CommitmentTypeV2::Pledge { .. } => {
+            TransactionPacket::Pledge(BalanceDecrement {
+                amount: tx.value().into(),
+                target: tx.signer().into(),
+                irys_ref: tx.id().into(),
+            })
+        }
+        // Inclusion-time behavior for unpledge/unstake/update-reward-address:
+        // fee-only via priority fee; no treasury movement here.
+        irys_types::CommitmentTypeV2::Unpledge { .. } => {
+            TransactionPacket::Unpledge(irys_reth::shadow_tx::UnpledgeDebit {
+                target: tx.signer().into(),
+                irys_ref: tx.id().into(),
+            })
+        }
+        irys_types::CommitmentTypeV2::Unstake => TransactionPacket::UnstakeDebit(UnstakeDebit {
+            target: tx.signer().into(),
+            irys_ref: tx.id().into(),
+        }),
+        irys_types::CommitmentTypeV2::UpdateRewardAddress { new_reward_address } => {
+            TransactionPacket::UpdateRewardAddress(irys_reth::shadow_tx::UpdateRewardAddressDebit {
+                target: tx.signer().into(),
+                irys_ref: tx.id().into(),
+                new_reward_address: new_reward_address.into(),
+            })
+        }
+    };
+    ShadowMetadata {
+        shadow_tx: ShadowTransaction::new_v1(packet, solution_hash.into()),
+        transaction_fee: tx.fee() as u128,
+    }
+}
+
+/// Creates a `StorageFees` shadow transaction for a Submit or term-only ledger tx.
+fn storage_fee_shadow_tx(
+    tx: &DataTransactionHeader,
+    term_charges: &TermFeeCharges,
+    solution_hash: H256,
+) -> Result<ShadowMetadata> {
+    // Amount deducted and sent to treasury: term_fee_treasury (95% of term_fee)
+    // plus perm_fee (if present). The block producer reward (5% of term_fee)
+    // is paid separately via transaction_fee (EVM priority fee).
+    let treasury_amount = term_charges
+        .term_fee_treasury
+        .saturating_add(tx.perm_fee.unwrap_or(BoundedFee::zero()).get());
+
+    Ok(ShadowMetadata {
+        shadow_tx: ShadowTransaction::new_v1(
+            TransactionPacket::StorageFees(BalanceDecrement {
+                amount: Uint::from_le_bytes(treasury_amount.to_le_bytes()),
+                target: tx.signer.into(),
+                irys_ref: tx.id.into(),
+            }),
+            solution_hash.into(),
+        ),
+        transaction_fee: term_charges.block_producer_reward.try_into().map_err(|_| {
+            ShadowTxGenError::TreasuryArithmetic(
+                "Block producer reward exceeds u128 max".to_string(),
+            )
+        })?,
+    })
+}
+
+fn accumulate_ingress_rewards(
+    publish_ledger: &PublishLedgerWithTxs,
+    config: &ConsensusConfig,
+    block_timestamp_secs: UnixTimestamp,
+    epoch_snapshot: &EpochSnapshot,
+    recovered_signers: &[Vec<IrysAddress>],
+) -> Result<BTreeMap<IrysAddress, (RewardAmount, RollingHash)>> {
+    if publish_ledger.submit_start_offsets.len() != publish_ledger.txs.len() {
+        return Err(ShadowTxGenError::Structural(format!(
+            "publish ledger has {} transactions but {} Submit start offsets",
+            publish_ledger.txs.len(),
+            publish_ledger.submit_start_offsets.len(),
+        )));
+    }
+
+    // Required ingress proofs per Publish tx, taken at the block's own
+    // timestamp and clamped to the parent epoch's active stakes.
+    let required_count = crate::block_validation::required_ingress_proofs_total(
+        &config.hardforks,
+        block_timestamp_secs,
+        epoch_snapshot,
+    );
+    let mut rewards_map: BTreeMap<IrysAddress, (RewardAmount, RollingHash)> = BTreeMap::new();
+
+    // The producer and validators must interpret the flat proof list in
+    // exactly the same way because the resulting shadow transactions are
+    // consensus bytes. Construct the ledger fields owned by the block
+    // header and use the validation decoder with the same parent snapshot
+    // geometry and block-timestamp limit.
+    let publish_data_ledger = DataTransactionLedger {
+        proofs: publish_ledger.proofs.clone(),
+        required_proof_count: Some(required_count),
+        ..Default::default()
+    };
+    let geometry = config
+        .data_tree_geometry()
+        .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+    let groups = crate::block_validation::decode_publish_ingress_proof_groups(
+        &publish_data_ledger,
+        &publish_ledger.txs,
+        &geometry,
+        config
+            .hardforks
+            .max_ingress_proofs_per_tx_at(block_timestamp_secs),
+    )
+    .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+    #[cfg(test)]
+    let recovered_signers_owned;
+    #[cfg(test)]
+    let recovered_signers = if recovered_signers.is_empty() && !groups.is_empty() {
+        recovered_signers_owned = groups
+            .iter()
+            .map(|group| {
+                group
+                    .proofs
+                    .iter()
+                    .map(|proof| {
+                        proof
+                            .recover_signer()
+                            .map_err(|error| ShadowTxGenError::Structural(error.to_string()))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        recovered_signers_owned.as_slice()
+    } else {
+        recovered_signers
+    };
+    if recovered_signers.len() != groups.len()
+        || recovered_signers
+            .iter()
+            .zip(&groups)
+            .any(|(signers, group)| signers.len() != group.proofs.len())
+    {
+        return Err(ShadowTxGenError::Structural(
+            "recovered ingress signer vector does not match proof groups".to_string(),
+        ));
+    }
+
+    for (group, signers) in groups.iter().zip(recovered_signers) {
+        let tx_index = group.tx_index;
+        let tx = &publish_ledger.txs[tx_index];
+        let perm_fee = tx.perm_fee.ok_or_else(|| {
+            ShadowTxGenError::Structural(format!("publish ledger tx missing perm_fee {}", tx.id))
+        })?;
+        let publish_charges = config
+            .ingress_proof_reward_pool_at(block_timestamp_secs, tx.term_fee.get())
+            .and_then(|pool| PublishFeeCharges::new(perm_fee, pool))
+            .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+        let credited_bytes = crate::block_validation::credit_ingress_proof_tx(
+            config,
+            block_timestamp_secs,
+            epoch_snapshot,
+            required_count,
+            tx,
+            publish_ledger.submit_start_offsets[tx_index],
+            group,
+            signers,
+        )
+        .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+        let amounts = coverage_rewards(
+            &credited_bytes,
+            usize::from(required_count),
+            tx.data_size,
+            publish_charges.ingress_proof_reward,
+        )
+        .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+        let signer_amounts = signers
+            .iter()
+            .copied()
+            .zip(credited_bytes)
+            .zip(amounts)
+            .filter_map(|((signer, credited_bytes), amount)| {
+                (credited_bytes > 0).then_some((signer, amount))
+            })
+            .collect::<Vec<_>>();
+        let fee_charges = publish_charges
+            .ingress_proof_rewards(&signer_amounts)
+            .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
+
+        let mut reward_addresses_hashed_for_tx = BTreeSet::new();
+
+        // Aggregate rewards by address and update rolling hash. Each
+        // charge is one proof credited for this tx.
+        for charge in fee_charges {
+            // Resolve to reward_address (falls back to miner address if no stake entry)
+            let reward_addr = epoch_snapshot.resolve_reward_address(charge.address);
+            let entry = rewards_map
+                .entry(reward_addr)
+                .or_insert((RewardAmount::zero(), RollingHash::zero()));
+            entry.0.checked_add_assign(charge.amount)?;
+            // XOR the tx id into the rolling hash once per (reward
+            // address, tx). One signer can hold several credited range
+            // proofs for one tx, and several signers can share a reward
+            // address; a per-charge XOR would cancel the tx id.
+            if reward_addresses_hashed_for_tx.insert(reward_addr) {
+                entry.1.xor_assign(U256::from_be_bytes(tx.id.0));
+            }
+        }
+    }
+
+    Ok(rewards_map)
+}
+
+#[cfg(test)]
+pub(crate) struct ShadowTxGenerator {
+    items: std::vec::IntoIter<Result<ShadowMetadata>>,
+    treasury_balance: U256,
+}
+
+#[cfg(test)]
+impl Iterator for ShadowTxGenerator {
+    type Item = Result<ShadowMetadata>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.items.next()
+    }
+}
+
+#[cfg(test)]
+impl ShadowTxGenerator {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        block_height: &u64,
+        _reward_address: &IrysAddress,
+        reward_amount: &U256,
         treasury_reward_share: U256,
         block_timestamp_secs: UnixTimestamp,
-        solution_hash: &'a H256,
-        config: &'a ConsensusConfig,
-        commitment_txs: &'a [CommitmentTransaction],
-        submit_txs: &'a [DataTransactionHeader],
-        one_year_txs: &'a [DataTransactionHeader],
-        thirty_day_txs: &'a [DataTransactionHeader],
-        publish_ledger: &'a PublishLedgerWithTxs,
+        solution_hash: &H256,
+        config: &ConsensusConfig,
+        commitment_txs: &[CommitmentTransaction],
+        submit_txs: &[DataTransactionHeader],
+        one_year_txs: &[DataTransactionHeader],
+        thirty_day_txs: &[DataTransactionHeader],
+        publish_ledger: &PublishLedgerWithTxs,
         initial_treasury_balance: U256,
-        ledger_expiry_balance_delta: &'a LedgerExpiryBalanceDelta,
+        ledger_expiry_balance_delta: &LedgerExpiryBalanceDelta,
         refund_events: &[UnpledgeRefundEvent],
         unstake_refund_events: &[UnstakeRefundEvent],
         epoch_snapshot: &EpochSnapshot,
     ) -> Result<Self> {
-        // Defence-in-depth: no publish-ledger tx may also have a perm_fee
-        // refund scheduled (promoted transactions must not receive refunds).
-        //
-        // The canonical validator check now lives at `generate_expected_shadow_transactions`
-        // in `block_validation.rs` (NC-0042 §4c). It rejects any publish-ledger tx
-        // whose Submit-ledger storage has expired as of the block, keyed on the
-        // *inclusive* all-expired Submit slot set (resolved per-candidate via
-        // `ledger_expiry::expired_submit_range` + `submit_tx_expired`). That set is a
-        // strict SUPERSET of the set the refund pipeline schedules — under Cascade the
-        // refund pipeline additionally drops slots written this epoch, which §4c still
-        // treats as expired. The containment is the load-bearing property: a refunded
-        // tx is always in this blocked set, so "refunded" ⇒ "non-promotable" and the
-        // double-pay cannot occur (the over-blocking is conservative and self-heals).
-        // The check covers both the same-block (`==`) and cross-block (`<`) double-pay
-        // cases and subsumes this guard's `==`-only same-block detection. Violations
-        // there surface as `ValidationError::ShadowTransactionInvalid`
-        // (peer-attributable rejection).
-        //
-        // This in-constructor guard is defence-in-depth for non-validation
-        // construction paths (tests, future callers).  If it fires from a
-        // production validation path, the call-site check failed to run —
-        // fix the call site, don't relax this guard.
-        for tx in &publish_ledger.txs {
-            for (refund_tx_id, _, _) in &ledger_expiry_balance_delta.user_perm_fee_refunds {
-                if tx.id == *refund_tx_id {
-                    return Err(ShadowTxGenError::SnapshotInvariant(format!(
-                        "Transaction {} is in publish ledger but also has a perm_fee refund scheduled. \
-                        Promoted transactions should not receive refunds.",
-                        tx.id
-                    )));
-                }
-            }
-        }
-
-        tracing::debug!(
-            "ShadowTxGenerator initialized with {} miner fee increments and {} user refund addresses",
-            ledger_expiry_balance_delta.reward_balance_increment.len(),
-            ledger_expiry_balance_delta.user_perm_fee_refunds.len()
-        );
-
-        let credit_full_perm_fee = matches!(
-            config.hardforks.delta_for_block(block_timestamp_secs),
-            Activation::Active(_)
-        );
-
-        // Create a temporary generator to initialize the iterators
-        let generator = Self {
-            block_height,
-            reward_address,
-            reward_amount,
+        let input = ShadowTxInput {
+            block_height: *block_height,
+            reward_amount: *reward_amount,
             treasury_reward_share,
-            solution_hash,
-            config,
             block_timestamp_secs,
-            credit_full_perm_fee,
+            solution_hash: *solution_hash,
+            config,
             commitment_txs,
             submit_txs,
             one_year_txs,
             thirty_day_txs,
-            treasury_balance: initial_treasury_balance,
-            phase: Phase::Header,
-            index: 0,
-            current_publish_iter: Vec::new().into_iter(),
-            current_expired_ledger_iter: Vec::new().into_iter(),
-            current_commitment_refunds_iter: Vec::new().into_iter(),
-        };
-
-        // Initialize expired ledger iterator with all fee rewards and refunds
-        let expired_ledger_txs = if !ledger_expiry_balance_delta
-            .reward_balance_increment
-            .is_empty()
-            || !ledger_expiry_balance_delta.user_perm_fee_refunds.is_empty()
-        {
-            generator.create_expired_ledger_shadow_txs(ledger_expiry_balance_delta)?
-        } else {
-            Vec::new()
-        };
-        let current_expired_ledger_iter = expired_ledger_txs
-            .into_iter()
-            .map(Ok)
-            .collect::<Vec<_>>()
-            .into_iter();
-
-        // Initialize publish ledger iterator with aggregated ingress proof rewards
-        let aggregated_rewards = Self::accumulate_ingress_rewards_for_init(
             publish_ledger,
-            config,
-            block_timestamp_secs,
+            initial_treasury_balance,
+            ledger_expiry_balance_delta,
+            refund_events,
+            unstake_refund_events,
             epoch_snapshot,
-            &publish_ledger.recovered_signers,
-        )?;
-        let publish_ledger_txs = if !aggregated_rewards.is_empty() {
-            generator.create_publish_shadow_txs(aggregated_rewards)?
-        } else {
-            Vec::new()
         };
-        let current_publish_iter = publish_ledger_txs
-            .into_iter()
-            .map(Ok)
-            .collect::<Vec<_>>()
-            .into_iter();
-
-        // Initialize commitment refunds iterator (epoch only -> may be empty)
-        let commitment_refund_txs =
-            generator.create_commitment_refund_shadow_txs(refund_events, unstake_refund_events)?;
-        let current_commitment_refunds_iter = commitment_refund_txs
-            .into_iter()
-            .map(Ok)
-            .collect::<Vec<_>>()
-            .into_iter();
-
-        Ok(Self {
-            block_height,
-            reward_address,
-            reward_amount,
-            treasury_reward_share,
-            solution_hash,
-            config,
-            block_timestamp_secs,
-            credit_full_perm_fee,
-            commitment_txs,
-            submit_txs,
-            one_year_txs,
-            thirty_day_txs,
-            treasury_balance: initial_treasury_balance,
-            phase: Phase::Header,
-            index: 0,
-            current_publish_iter,
-            current_expired_ledger_iter,
-            current_commitment_refunds_iter,
-        })
-    }
-
-    // Static helper methods for initialization
-    #[tracing::instrument(level = "trace", skip_all, err)]
-    fn create_expired_ledger_shadow_txs(
-        &self,
-        balance_delta: &LedgerExpiryBalanceDelta,
-    ) -> Result<Vec<ShadowMetadata>> {
-        let mut shadow_txs = Vec::new();
-
-        // First process miner rewards for storing the expired data
-        for (address, (amount, rolling_hash)) in balance_delta.reward_balance_increment.iter() {
-            // Convert the rolling hash to FixedBytes<32> for irys_ref
-            let hash_bytes = rolling_hash.to_bytes();
-            let h256 = irys_types::H256::from(hash_bytes);
-            let irys_ref = h256.into();
-
-            shadow_txs.push(ShadowMetadata {
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::TermFeeReward(BalanceIncrement {
-                        amount: Uint::from_le_bytes(amount.to_le_bytes()),
-                        target: (*address).into(),
-                        irys_ref,
-                    }),
-                    (*self.solution_hash).into(),
-                ),
-                transaction_fee: 0, // No block producer reward for term fee rewards
-            });
+        let aggregated_rewards = validate_and_prepare_publish_rewards(&input)?;
+        match generate_shadow_transactions_with_rewards(&input, aggregated_rewards) {
+            Ok(out) => Ok(Self {
+                items: out
+                    .shadow_txs
+                    .into_iter()
+                    .map(Ok)
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+                treasury_balance: out.treasury_balance,
+            }),
+            Err(err) => Ok(Self {
+                items: vec![Err(err)].into_iter(),
+                treasury_balance: initial_treasury_balance,
+            }),
         }
-
-        // Then process user refunds for non-promoted transactions (already sorted by tx_id)
-        tracing::debug!(
-            "Processing {} user perm fee refunds",
-            balance_delta.user_perm_fee_refunds.len()
-        );
-        for (tx_id, refund_amount, user_address) in balance_delta.user_perm_fee_refunds.iter() {
-            shadow_txs.push(ShadowMetadata {
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::PermFeeRefund(BalanceIncrement {
-                        amount: Uint::from_le_bytes(refund_amount.to_le_bytes()),
-                        target: (*user_address).into(),
-                        irys_ref: (*tx_id).into(),
-                    }),
-                    (*self.solution_hash).into(),
-                ),
-                transaction_fee: 0, // No block producer reward for refunds
-            });
-        }
-
-        Ok(shadow_txs)
     }
 
     fn accumulate_ingress_rewards_for_init(
@@ -454,614 +831,18 @@ impl<'a> ShadowTxGenerator<'a> {
         epoch_snapshot: &EpochSnapshot,
         recovered_signers: &[Vec<IrysAddress>],
     ) -> Result<BTreeMap<IrysAddress, (RewardAmount, RollingHash)>> {
-        if publish_ledger.submit_start_offsets.len() != publish_ledger.txs.len() {
-            return Err(ShadowTxGenError::Structural(format!(
-                "publish ledger has {} transactions but {} Submit start offsets",
-                publish_ledger.txs.len(),
-                publish_ledger.submit_start_offsets.len(),
-            )));
-        }
-
-        // Required ingress proofs per Publish tx, taken at the block's own
-        // timestamp and clamped to the parent epoch's active stakes.
-        let required_count = crate::block_validation::required_ingress_proofs_total(
-            &config.hardforks,
+        accumulate_ingress_rewards(
+            publish_ledger,
+            config,
             block_timestamp_secs,
             epoch_snapshot,
-        );
-        let mut rewards_map: BTreeMap<IrysAddress, (RewardAmount, RollingHash)> = BTreeMap::new();
-
-        // The producer and validators must interpret the flat proof list in
-        // exactly the same way because the resulting shadow transactions are
-        // consensus bytes. Construct the ledger fields owned by the block
-        // header and use the validation decoder with the same parent snapshot
-        // geometry and block-timestamp limit.
-        let publish_data_ledger = DataTransactionLedger {
-            proofs: publish_ledger.proofs.clone(),
-            required_proof_count: Some(required_count),
-            ..Default::default()
-        };
-        let geometry = config
-            .data_tree_geometry()
-            .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
-        let groups = crate::block_validation::decode_publish_ingress_proof_groups(
-            &publish_data_ledger,
-            &publish_ledger.txs,
-            &geometry,
-            config
-                .hardforks
-                .max_ingress_proofs_per_tx_at(block_timestamp_secs),
+            recovered_signers,
         )
-        .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
-        #[cfg(test)]
-        let recovered_signers_owned;
-        #[cfg(test)]
-        let recovered_signers = if recovered_signers.is_empty() && !groups.is_empty() {
-            recovered_signers_owned = groups
-                .iter()
-                .map(|group| {
-                    group
-                        .proofs
-                        .iter()
-                        .map(|proof| {
-                            proof
-                                .recover_signer()
-                                .map_err(|error| ShadowTxGenError::Structural(error.to_string()))
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .collect::<Result<Vec<_>>>()?;
-            recovered_signers_owned.as_slice()
-        } else {
-            recovered_signers
-        };
-        if recovered_signers.len() != groups.len()
-            || recovered_signers
-                .iter()
-                .zip(&groups)
-                .any(|(signers, group)| signers.len() != group.proofs.len())
-        {
-            return Err(ShadowTxGenError::Structural(
-                "recovered ingress signer vector does not match proof groups".to_string(),
-            ));
-        }
-
-        for (group, signers) in groups.iter().zip(recovered_signers) {
-            // Credit assumes a group that passed the group-order rules (sorted,
-            // no overlap per signer, per-signer cap). Block validation and the
-            // producer's selection both run that check before this point.
-            {
-                let tx_index = group.tx_index;
-                let tx = &publish_ledger.txs[tx_index];
-                let perm_fee = tx.perm_fee.ok_or_else(|| {
-                    ShadowTxGenError::Structural(format!(
-                        "publish ledger tx missing perm_fee {}",
-                        tx.id
-                    ))
-                })?;
-                let publish_charges = config
-                    .ingress_proof_reward_pool_at(block_timestamp_secs, tx.term_fee.get())
-                    .and_then(|pool| PublishFeeCharges::new(perm_fee, pool))
-                    .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
-                let credited_bytes = crate::block_validation::credit_ingress_proof_tx(
-                    config,
-                    block_timestamp_secs,
-                    epoch_snapshot,
-                    required_count,
-                    tx,
-                    publish_ledger.submit_start_offsets[tx_index],
-                    group,
-                    signers,
-                )
-                .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
-                let amounts = coverage_rewards(
-                    &credited_bytes,
-                    usize::from(required_count),
-                    tx.data_size,
-                    publish_charges.ingress_proof_reward,
-                )
-                .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
-                let signer_amounts = signers
-                    .iter()
-                    .copied()
-                    .zip(credited_bytes)
-                    .zip(amounts)
-                    .filter_map(|((signer, credited_bytes), amount)| {
-                        (credited_bytes > 0).then_some((signer, amount))
-                    })
-                    .collect::<Vec<_>>();
-                let fee_charges = publish_charges
-                    .ingress_proof_rewards(&signer_amounts)
-                    .map_err(|error| ShadowTxGenError::Structural(error.to_string()))?;
-
-                let mut reward_addresses_hashed_for_tx = BTreeSet::new();
-
-                // Aggregate rewards by address and update rolling hash. Each
-                // charge is one proof credited for this tx.
-                for charge in fee_charges {
-                    // Resolve to reward_address (falls back to miner address if no stake entry)
-                    let reward_addr = epoch_snapshot.resolve_reward_address(charge.address);
-                    let entry = rewards_map
-                        .entry(reward_addr)
-                        .or_insert((RewardAmount::zero(), RollingHash::zero()));
-                    entry.0.checked_add_assign(charge.amount)?;
-                    // XOR the tx id into the rolling hash once per (reward
-                    // address, tx). One signer can hold several credited range
-                    // proofs for one tx, and several signers can share a reward
-                    // address; a per-charge XOR would cancel the tx id.
-                    if reward_addresses_hashed_for_tx.insert(reward_addr) {
-                        entry.1.xor_assign(U256::from_be_bytes(tx.id.0));
-                    }
-                }
-            }
-        }
-
-        Ok(rewards_map)
     }
 
-    /// Get the current treasury balance
-    pub fn treasury_balance(&self) -> U256 {
+    pub(crate) fn treasury_balance(&self) -> U256 {
         self.treasury_balance
     }
-
-    /// Add the block reward's treasury share to the treasury.
-    ///
-    /// The share comes from the reward curve and the block's height,
-    /// timestamp and PoA kind, so every honest validator computes the same
-    /// value from the same block. An overflow is a fault of the block, not
-    /// of local state: `TreasuryArithmetic` (consensus rejection).
-    fn add_treasury_reward_share(&mut self) -> Result<()> {
-        self.treasury_balance = self
-            .treasury_balance
-            .checked_add(self.treasury_reward_share)
-            .ok_or_else(|| {
-                ShadowTxGenError::TreasuryArithmetic(
-                    "Treasury balance overflow when adding block reward treasury share".to_string(),
-                )
-            })?;
-        Ok(())
-    }
-
-    /// Update treasury balance for snapshot-derived payouts.
-    ///
-    /// All callers of this helper (`try_process_expired_ledger`,
-    /// `try_process_commitment_refunds`) derive `amount` from LOCAL
-    /// snapshots — not from peer-supplied data. Two honest nodes cannot
-    /// disagree on treasury balance, so an underflow here means our
-    /// snapshot disagrees with the inherited treasury: a node fault.
-    /// Classifying as `SnapshotTreasuryUnderflow` routes to a loud
-    /// supervisor restart instead of a silent canonical-fork.
-    fn deduct_from_treasury_for_payout(&mut self, amount: U256) -> Result<()> {
-        self.treasury_balance = self.treasury_balance.checked_sub(amount).ok_or_else(|| {
-            ShadowTxGenError::SnapshotTreasuryUnderflow(format!(
-                "Treasury balance underflow: cannot pay {} from balance {}",
-                amount, self.treasury_balance
-            ))
-        })?;
-        Ok(())
-    }
-
-    /// Processed on block inclusion (different fees applied immediately to the user for having the tx included)
-    fn process_commitment_transaction(&self, tx: &CommitmentTransaction) -> Result<ShadowMetadata> {
-        match tx.commitment_type() {
-            irys_types::CommitmentTypeV2::Stake => Ok(ShadowMetadata {
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::Stake(BalanceDecrement {
-                        amount: tx.value().into(),
-                        target: tx.signer().into(),
-                        irys_ref: tx.id().into(),
-                    }),
-                    (*self.solution_hash).into(),
-                ),
-                transaction_fee: tx.fee() as u128,
-            }),
-            irys_types::CommitmentTypeV2::Pledge { .. } => Ok(ShadowMetadata {
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::Pledge(BalanceDecrement {
-                        amount: tx.value().into(),
-                        target: tx.signer().into(),
-                        irys_ref: tx.id().into(),
-                    }),
-                    (*self.solution_hash).into(),
-                ),
-                transaction_fee: tx.fee() as u128,
-            }),
-            irys_types::CommitmentTypeV2::Unpledge { .. } => Ok(ShadowMetadata {
-                // Inclusion-time behavior: fee-only via priority fee; no treasury movement here
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::Unpledge(irys_reth::shadow_tx::UnpledgeDebit {
-                        target: tx.signer().into(),
-                        irys_ref: tx.id().into(),
-                    }),
-                    (*self.solution_hash).into(),
-                ),
-                transaction_fee: tx.fee() as u128,
-            }),
-            irys_types::CommitmentTypeV2::Unstake => Ok(ShadowMetadata {
-                // Inclusion-time behavior: fee-only via priority fee; no treasury movement here
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::UnstakeDebit(UnstakeDebit {
-                        target: tx.signer().into(),
-                        irys_ref: tx.id().into(),
-                    }),
-                    (*self.solution_hash).into(),
-                ),
-                transaction_fee: tx.fee() as u128,
-            }),
-            irys_types::CommitmentTypeV2::UpdateRewardAddress { new_reward_address } => {
-                Ok(ShadowMetadata {
-                    // Inclusion-time behavior: fee-only via priority fee; no treasury movement here
-                    shadow_tx: ShadowTransaction::new_v1(
-                        TransactionPacket::UpdateRewardAddress(
-                            irys_reth::shadow_tx::UpdateRewardAddressDebit {
-                                target: tx.signer().into(),
-                                irys_ref: tx.id().into(),
-                                new_reward_address: new_reward_address.into(),
-                            },
-                        ),
-                        (*self.solution_hash).into(),
-                    ),
-                    transaction_fee: tx.fee() as u128,
-                })
-            }
-        }
-    }
-
-    /// Creates shadow transactions from aggregated rewards
-    fn create_publish_shadow_txs(
-        &self,
-        rewards_map: BTreeMap<IrysAddress, (RewardAmount, RollingHash)>,
-    ) -> Result<Vec<ShadowMetadata>> {
-        // BTreeMap already maintains sorted order by address
-        let shadow_txs: Vec<ShadowMetadata> = rewards_map
-            .into_iter()
-            .map(|(address, (reward_amount, rolling_hash))| {
-                // Convert the rolling hash to FixedBytes<32> for irys_ref
-                let hash_bytes = rolling_hash.to_bytes();
-                let h256 = irys_types::H256::from(hash_bytes);
-                let irys_ref = h256.into();
-
-                // Extract the inner U256 from RewardAmount
-                let total_amount = reward_amount.into_inner();
-
-                ShadowMetadata {
-                    shadow_tx: ShadowTransaction::new_v1(
-                        TransactionPacket::IngressProofReward(BalanceIncrement {
-                            amount: Uint::from_le_bytes(total_amount.to_le_bytes()),
-                            target: address.into(),
-                            irys_ref,
-                        }),
-                        (*self.solution_hash).into(),
-                    ),
-                    transaction_fee: 0, // No block producer reward for ingress proofs
-                }
-            })
-            .collect();
-
-        Ok(shadow_txs)
-    }
-    /// Creates a shadow transaction for a submit ledger transaction
-    fn create_submit_shadow_tx(
-        &self,
-        tx: &DataTransactionHeader,
-        term_charges: &TermFeeCharges,
-    ) -> Result<ShadowMetadata> {
-        // Calculate the amount to be deducted and sent to treasury
-        // This includes:
-        // - term_fee_treasury (95% of term_fee)
-        // - perm_fee (if present, for permanent storage)
-        // The block producer reward (5% of term_fee) is paid separately via transaction_fee
-        let treasury_amount = term_charges
-            .term_fee_treasury
-            .saturating_add(tx.perm_fee.unwrap_or(BoundedFee::zero()).get());
-
-        Ok(ShadowMetadata {
-            shadow_tx: ShadowTransaction::new_v1(
-                TransactionPacket::StorageFees(BalanceDecrement {
-                    amount: Uint::from_le_bytes(treasury_amount.to_le_bytes()),
-                    target: tx.signer.into(),
-                    irys_ref: tx.id.into(),
-                }),
-                (*self.solution_hash).into(),
-            ),
-            // Block producer gets their reward (5% of term_fee) via transaction_fee
-            // This becomes a priority fee in the EVM layer
-            transaction_fee: term_charges.block_producer_reward.try_into().map_err(|_| {
-                ShadowTxGenError::TreasuryArithmetic(
-                    "Block producer reward exceeds u128 max".to_string(),
-                )
-            })?,
-        })
-    }
-
-    /// Process a submit ledger transaction at a specific index
-    #[tracing::instrument(skip_all, err)]
-    fn try_process_submit_at_index(&mut self, index: usize) -> Result<ShadowMetadata> {
-        let tx = &self.submit_txs[index];
-
-        // Construct term fee charges. Constructor errors reflect peer-supplied
-        // fee values out of valid range → structural / consensus rejection.
-        let term_charges = TermFeeCharges::new(tx.term_fee, self.config)
-            .map_err(|e| ShadowTxGenError::Structural(e.to_string()))?;
-
-        // Construct perm fee charges if applicable
-        let perm_charges = tx
-            .perm_fee
-            .map(|perm_fee| {
-                self.config
-                    .ingress_proof_reward_pool_at(self.block_timestamp_secs, tx.term_fee.get())
-                    .and_then(|pool| PublishFeeCharges::new(perm_fee, pool))
-                    .map_err(|e| ShadowTxGenError::Structural(e.to_string()))
-            })
-            .transpose()?;
-
-        // Create shadow transaction
-        let shadow_metadata = self.create_submit_shadow_tx(tx, &term_charges)?;
-
-        // Update treasury with checked arithmetic
-        self.treasury_balance = self
-            .treasury_balance
-            .checked_add(term_charges.term_fee_treasury)
-            .ok_or_else(|| {
-                ShadowTxGenError::TreasuryArithmetic(
-                    "Treasury balance overflow when adding term fee treasury".to_string(),
-                )
-            })?;
-
-        if let Some(ref charges) = perm_charges {
-            let perm_fee_credit = if self.credit_full_perm_fee {
-                // Equals `tx.perm_fee`: `PublishFeeCharges` splits it into these two parts.
-                charges.perm_fee_treasury + charges.ingress_proof_reward
-            } else {
-                charges.perm_fee_treasury
-            };
-            self.treasury_balance = self
-                .treasury_balance
-                .checked_add(perm_fee_credit)
-                .ok_or_else(|| {
-                    ShadowTxGenError::TreasuryArithmetic(
-                        "Treasury balance overflow when adding perm fee treasury".to_string(),
-                    )
-                })?;
-        }
-
-        Ok(shadow_metadata)
-    }
-
-    /// Process a term-only ledger transaction (OneYear/ThirtyDay).
-    /// These have term_fee only (no perm_fee), so no PublishFeeCharges needed.
-    #[tracing::instrument(skip_all, err)]
-    fn try_process_term_only(&mut self, tx: &DataTransactionHeader) -> Result<ShadowMetadata> {
-        // Constructor errors reflect peer-supplied fee values out of valid
-        // range → structural / consensus rejection.
-        let term_charges = TermFeeCharges::new(tx.term_fee, self.config)
-            .map_err(|e| ShadowTxGenError::Structural(e.to_string()))?;
-
-        // Reuse the same shadow tx creation — perm_fee is None for term-only txs
-        let shadow_metadata = self.create_submit_shadow_tx(tx, &term_charges)?;
-
-        // Update treasury with term fee (no perm_fee for term-only txs)
-        self.treasury_balance = self
-            .treasury_balance
-            .checked_add(term_charges.term_fee_treasury)
-            .ok_or_else(|| {
-                ShadowTxGenError::TreasuryArithmetic(
-                    "Treasury balance overflow when adding term fee treasury".to_string(),
-                )
-            })?;
-
-        Ok(shadow_metadata)
-    }
-
-    /// Process a commitment transaction at a specific index
-    #[tracing::instrument(skip_all, err)]
-    fn try_process_commitment_at_index(&mut self, index: usize) -> Result<ShadowMetadata> {
-        let tx = &self.commitment_txs[index];
-
-        // Process commitment transaction
-        let shadow_metadata = self.process_commitment_transaction(tx)?;
-
-        // Update treasury — treasury_delta() returns the canonical amount that
-        // this commitment type adds to the treasury (non-zero only for Stake/Pledge).
-        let delta = tx.treasury_delta();
-        if !delta.is_zero() {
-            self.treasury_balance = self.treasury_balance.checked_add(delta).ok_or_else(|| {
-                ShadowTxGenError::TreasuryArithmetic(
-                    "Treasury balance overflow when adding commitment value".to_string(),
-                )
-            })?;
-        }
-
-        Ok(shadow_metadata)
-    }
-
-    /// Process expired ledger fees - handles treasury updates and validation
-    #[tracing::instrument(skip_all, err)]
-    fn try_process_expired_ledger(&mut self) -> Result<Option<ShadowMetadata>> {
-        self.current_expired_ledger_iter
-            .next()
-            .map(|result| {
-                // Propagate any errors from the iterator
-                let metadata = result?;
-
-                // Validate this is the correct shadow tx type and update treasury
-                match &metadata.shadow_tx {
-                    ShadowTransaction::V1 {
-                        packet: TransactionPacket::TermFeeReward(increment),
-                        ..
-                    } => {
-                        // Deduct miner reward from treasury
-                        self.deduct_from_treasury_for_payout(U256::from(increment.amount))?;
-                    }
-                    ShadowTransaction::V1 {
-                        packet: TransactionPacket::PermFeeRefund(increment),
-                        ..
-                    } => {
-                        // Deduct user refund from treasury
-                        self.deduct_from_treasury_for_payout(U256::from(increment.amount))?;
-                    }
-                    _ => {
-                        return Err(ShadowTxGenError::SnapshotInvariant(format!(
-                            "Unexpected shadow transaction type in expired ledger phase: {:?}",
-                            metadata.shadow_tx
-                        )));
-                    }
-                }
-
-                Ok(metadata)
-            })
-            .transpose()
-    }
-
-    /// Process publish ledger - handles treasury updates and validation
-    #[tracing::instrument(skip_all, err)]
-    fn try_process_publish_ledger(&mut self) -> Result<Option<ShadowMetadata>> {
-        self.current_publish_iter
-            .next()
-            .map(|result| {
-                // Propagate any errors from the iterator
-                let metadata = result?;
-
-                // Validate this is the correct shadow tx type and update treasury
-                match &metadata.shadow_tx {
-                    ShadowTransaction::V1 {
-                        packet: TransactionPacket::IngressProofReward(increment),
-                        ..
-                    } => {
-                        // Deduct ingress proof reward from treasury.
-                        //
-                        // The deduction `amount` is peer-derived (aggregated
-                        // from `tx.perm_fee` / `tx.term_fee` of publish-ledger
-                        // txs). Prior phases (`try_process_expired_ledger`,
-                        // `try_process_commitment_refunds`) may have mutated
-                        // `treasury_balance` from local snapshot state, but
-                        // those inputs are deterministic from canonical:
-                        // every honest validator with the same parent
-                        // computes the same running balance at this point.
-                        // So if WE underflow, every honest validator with
-                        // the same snapshot underflows the same way — the
-                        // block is invalid, not our state. Classify as
-                        // `TreasuryArithmetic` (peer-attributable consensus
-                        // rejection); never as a node fault. Misclassifying
-                        // would let one crafted epoch block crash every
-                        // validator simultaneously (network-wide DoS).
-                        // Genuine snapshot drift surfaces via the per-block
-                        // `block.treasury != expected_treasury` comparison
-                        // downstream — but only when iteration completes
-                        // far enough to reach it. A snapshot-drifted balance
-                        // below the peer-supplied operand will underflow mid-
-                        // iteration and incorrectly discard the block as
-                        // Invalid on this node alone. That single-node self-DoS is
-                        // strictly preferable to network-wide loud-restart on
-                        // a crafted block, which is why the classification
-                        // stays peer-attributable here.
-                        let amount = U256::from(increment.amount);
-                        let prior_balance = self.treasury_balance;
-                        self.treasury_balance =
-                            self.treasury_balance.checked_sub(amount).ok_or_else(|| {
-                                ShadowTxGenError::TreasuryArithmetic(format!(
-                                    "ingress proof reward underflow at block_height {}: \
-                                     cannot pay {} from balance {} (irys_ref {})",
-                                    self.block_height, amount, prior_balance, increment.irys_ref,
-                                ))
-                            })?;
-                    }
-                    _ => {
-                        return Err(ShadowTxGenError::SnapshotInvariant(format!(
-                            "Unexpected shadow transaction type in publish ledger phase: {:?}",
-                            metadata.shadow_tx
-                        )));
-                    }
-                }
-
-                Ok(metadata)
-            })
-            .transpose()
-    }
-
-    /// Process commitment refunds (epoch-only) - handles treasury updates and validation
-    #[tracing::instrument(skip_all, err)]
-    fn try_process_commitment_refunds(&mut self) -> Result<Option<ShadowMetadata>> {
-        self.current_commitment_refunds_iter
-            .next()
-            .map(|result| {
-                let metadata = result?;
-                match &metadata.shadow_tx {
-                    ShadowTransaction::V1 { packet, .. } => match packet {
-                        TransactionPacket::UnpledgeRefund(increment) => {
-                            self.deduct_from_treasury_for_payout(U256::from(increment.amount))?;
-                        }
-                        TransactionPacket::UnstakeRefund(increment) => {
-                            self.deduct_from_treasury_for_payout(U256::from(increment.amount))?;
-                        }
-                        TransactionPacket::UnstakeDebit(_)
-                        | TransactionPacket::BlockReward(_)
-                        | TransactionPacket::Stake(_)
-                        | TransactionPacket::StorageFees(_)
-                        | TransactionPacket::Pledge(_)
-                        | TransactionPacket::Unpledge(_)
-                        | TransactionPacket::TermFeeReward(_)
-                        | TransactionPacket::IngressProofReward(_)
-                        | TransactionPacket::PermFeeRefund(_)
-                        | TransactionPacket::UpdateRewardAddress(_) => {
-                            unreachable!("commitment refund iterator contains only refund packets")
-                        }
-                    },
-                    _ => unreachable!("commitment refund iterator contains only refund packets"),
-                }
-                Ok(metadata)
-            })
-            .transpose()
-    }
-
-    fn create_commitment_refund_shadow_txs(
-        &self,
-        unpledge_events: &[UnpledgeRefundEvent],
-        unstake_events: &[UnstakeRefundEvent],
-    ) -> Result<Vec<ShadowMetadata>> {
-        let mut out = Vec::new();
-        // Unpledge refunds first (lower priority number in Ord)
-        for event in unpledge_events.iter().copied() {
-            out.push(ShadowMetadata {
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::UnpledgeRefund(BalanceIncrement {
-                        amount: event.amount.into(),
-                        target: event.account.into(),
-                        irys_ref: event.irys_ref_txid.into(),
-                    }),
-                    (*self.solution_hash).into(),
-                ),
-                transaction_fee: 0, // zero-priority fee for refunds
-            });
-        }
-        // Unstake refunds after
-        for event in unstake_events.iter().copied() {
-            out.push(ShadowMetadata {
-                shadow_tx: ShadowTransaction::new_v1(
-                    TransactionPacket::UnstakeRefund(BalanceIncrement {
-                        amount: event.amount.into(),
-                        target: event.account.into(),
-                        irys_ref: event.irys_ref_txid.into(),
-                    }),
-                    (*self.solution_hash).into(),
-                ),
-                transaction_fee: 0,
-            });
-        }
-        Ok(out)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Phase {
-    Header,
-    Commitments,
-    SubmitLedger,
-    TermLedger,
-    ExpiredLedgerFees,
-    PublishLedger,
-    CommitmentRefunds,
-    Done,
 }
 
 /// Newtype for reward amounts to prevent mixing with other U256 values

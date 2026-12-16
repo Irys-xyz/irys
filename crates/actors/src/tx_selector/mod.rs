@@ -3,7 +3,7 @@ pub(crate) mod helpers;
 use crate::block_discovery::{TxLookupResult, get_data_tx_in_parallel_inner};
 use crate::block_producer::ledger_expiry::LedgerExpiryError;
 use crate::chunk_ingress_service::ChunkIngressState;
-use crate::data_tx_validation::data_tx_structural_defect;
+use crate::data_tx_validation::{FeeCheckMode, data_tx_structural_defect, validate_data_tx_fees};
 use crate::mempool_guard::MempoolReadGuard;
 use crate::mempool_service::{AtomicMempoolState, MempoolTxs, validate_commitment_transaction};
 use crate::shadow_tx_generator::PublishLedgerWithTxs;
@@ -22,7 +22,6 @@ use irys_domain::{
 };
 use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_types::ingress::IngressProof;
-use irys_types::transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges};
 use irys_types::{
     BlockHash, BoundedFee, CommitmentTypeV2, DataLedger, DataTransactionHeader, IngressProofsList,
     IrysTransactionId,
@@ -595,98 +594,6 @@ pub async fn select_best_txs(
             continue;
         }
         match ledger {
-            irys_types::DataLedger::Publish => {
-                // For Publish ledger, validate both term and perm fees
-                // Calculate expected fees based on current EMA for the next block height
-                let Ok(expected_term_fee) = ctx.config.required_term_fee_at(
-                    ledger,
-                    current_timestamp,
-                    next_block_height,
-                    tx.data_size,
-                    parent_ema_snapshot.ema_for_public_pricing(),
-                ) else {
-                    debug!(
-                        tx.id = ?tx.id,
-                        tx.data_size = tx.data_size,
-                        "Failed to calculate term fee"
-                    );
-                    continue;
-                };
-
-                let Ok(expected_perm_fee) = ctx.config.required_publish_perm_fee_at(
-                    current_timestamp,
-                    tx.data_size,
-                    parent_ema_snapshot.ema_for_public_pricing(),
-                    tx.term_fee.get(),
-                    expected_term_fee,
-                ) else {
-                    debug!(
-                        tx.id = ?tx.id,
-                        tx.data_size = tx.data_size,
-                        "Failed to calculate perm fee"
-                    );
-                    continue;
-                };
-
-                // Validate term fee
-                if tx.term_fee < expected_term_fee {
-                    debug!(
-                        tx.id = ?tx.id,
-                        tx.actual_term_fee = ?tx.term_fee,
-                        tx.expected_term_fee = ?expected_term_fee,
-                        "Skipping Publish tx: insufficient term_fee"
-                    );
-                    continue;
-                }
-
-                // Validate perm fee must be present for Publish ledger
-                let Some(perm_fee) = tx.perm_fee else {
-                    // Missing perm_fee for Publish ledger transaction is invalid
-                    warn!(
-                        tx.id = ?tx.id,
-                        tx.signer = ?tx.signer,
-                        "Invalid Publish tx: missing perm_fee"
-                    );
-                    // todo: add to list of invalid txs because all publish txs must have perm fee present
-                    continue;
-                };
-                if perm_fee < expected_perm_fee.amount {
-                    debug!(
-                        tx.id = ?tx.id,
-                        tx.actual_perm_fee = ?perm_fee,
-                        tx.expected_perm_fee = ?expected_perm_fee.amount,
-                        "Skipping Publish tx: insufficient perm_fee"
-                    );
-                    continue;
-                }
-
-                // Mirror API-only structural checks to filter gossip txs that would fail API validation
-                if TermFeeCharges::new(tx.term_fee, &ctx.config.node_config.consensus_config())
-                    .is_err()
-                {
-                    debug!(
-                        tx.id = ?tx.id,
-                        tx.term_fee = ?tx.term_fee,
-                        "Skipping Publish tx: invalid term fee structure"
-                    );
-                    continue;
-                }
-
-                if ctx
-                    .config
-                    .ingress_proof_reward_pool_at(current_timestamp, tx.term_fee.get())
-                    .and_then(|pool| PublishFeeCharges::new(perm_fee, pool))
-                    .is_err()
-                {
-                    debug!(
-                        tx.id = ?tx.id,
-                        tx.perm_fee = ?perm_fee,
-                        tx.term_fee = ?tx.term_fee,
-                        "Skipping Publish tx: invalid perm fee structure"
-                    );
-                    continue;
-                }
-            }
             irys_types::DataLedger::Submit => {
                 // Ingress rejects `ledger_id == Submit`, and block validation rejects it in
                 // every ledger list (the Submit list requires `ledger_id == Publish`). Skip it,
@@ -698,67 +605,36 @@ pub async fn select_best_txs(
                 );
                 continue;
             }
-            DataLedger::OneYear | DataLedger::ThirtyDay => {
-                // Term-only ledgers: validate cascade is active, term fee, and fee structure
-                let consensus = ctx.config.node_config.consensus_config();
-                if !consensus
+            DataLedger::OneYear | DataLedger::ThirtyDay
+                if !ctx
+                    .config
+                    .consensus
                     .hardforks
                     .cascade_for_epoch(&parent_epoch_snapshot)
-                    .is_active()
-                {
-                    debug!(
-                        tx.id = ?tx.id,
-                        tx.ledger = ?ledger,
-                        "Skipping term ledger tx - Cascade hardfork not active"
-                    );
-                    continue;
-                }
-
-                // Term-only ledgers must not carry a perm_fee AT ALL. The validator
-                // (`block_validation` term-ledger prevalidation) and mempool ingress
-                // (`data_txs.rs`) both reject any `perm_fee.is_some()`, so a `Some(0)`
-                // accepted here would make the producer build a block every peer
-                // rejects (producer-more-permissive-than-validator). Match `is_some()`
-                // so the producer can never select such a tx. (NC-0042)
-                if tx.perm_fee.is_some() {
-                    debug!(
-                        tx.id = ?tx.id,
-                        tx.ledger = ?ledger,
-                        "Skipping term ledger tx: has perm_fee"
-                    );
-                    continue;
-                }
-
-                // Validate term fee structure
-                if TermFeeCharges::new(tx.term_fee, &consensus).is_err() {
-                    debug!(
-                        tx.id = ?tx.id,
-                        tx.term_fee = ?tx.term_fee,
-                        "Skipping term ledger tx: invalid term fee structure"
-                    );
-                    continue;
-                }
-
-                // Validate term fee amount against EMA pricing
-                let Ok(expected_term_fee) = ctx.config.required_term_fee_at(
+                    .is_active() =>
+            {
+                debug!(
+                    tx.id = ?tx.id,
+                    tx.ledger = ?ledger,
+                    "Skipping term ledger tx - Cascade hardfork not active"
+                );
+                continue;
+            }
+            DataLedger::Publish | DataLedger::OneYear | DataLedger::ThirtyDay => {
+                if let Err(defect) = validate_data_tx_fees(
+                    &tx,
                     ledger,
-                    current_timestamp,
                     next_block_height,
-                    tx.data_size,
+                    current_timestamp,
                     parent_ema_snapshot.ema_for_public_pricing(),
-                ) else {
+                    ctx.config,
+                    FeeCheckMode::Selector,
+                ) {
                     debug!(
                         tx.id = ?tx.id,
-                        "Skipping term ledger tx: failed to calculate expected term fee"
-                    );
-                    continue;
-                };
-                if tx.term_fee < expected_term_fee {
-                    debug!(
-                        tx.id = ?tx.id,
-                        tx.actual_term_fee = ?tx.term_fee,
-                        tx.expected_term_fee = ?expected_term_fee,
-                        "Skipping term ledger tx: insufficient term_fee"
+                        tx.ledger = ?ledger,
+                        ?defect,
+                        "Skipping data tx: fee validation failed"
                     );
                     continue;
                 }

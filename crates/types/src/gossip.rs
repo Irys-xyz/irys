@@ -8,169 +8,6 @@ use reth_primitives_traits::SealedBlock;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 
-pub mod v1 {
-    use crate::{
-        BlockHash, ChunkKey, CommitmentTransaction, DataTransactionHeader, GossipCacheKey, H256,
-        IngressProof, IrysBlockHeader, UnpackedChunk,
-    };
-    use alloy_primitives::B256;
-    use reth_ethereum_primitives::Block;
-    use reth_primitives_traits::SealedBlock;
-    use serde::{Deserialize, Serialize};
-    use std::fmt::Debug;
-    use std::sync::Arc;
-
-    #[derive(Clone, Debug)]
-    pub struct GossipBroadcastMessageV1 {
-        pub key: GossipCacheKey,
-        pub data: GossipDataV1,
-    }
-
-    impl GossipBroadcastMessageV1 {
-        pub fn new(key: GossipCacheKey, data: GossipDataV1) -> Self {
-            Self { key, data }
-        }
-
-        pub fn data_type_and_id(&self) -> String {
-            self.data.data_type_and_id()
-        }
-    }
-
-    impl From<SealedBlock<Block>> for GossipBroadcastMessageV1 {
-        fn from(sealed_block: SealedBlock<Block>) -> Self {
-            let key = GossipCacheKey::sealed_evm_block(&sealed_block);
-            let value = GossipDataV1::from(sealed_block);
-            Self::new(key, value)
-        }
-    }
-
-    impl From<DataTransactionHeader> for GossipBroadcastMessageV1 {
-        fn from(transaction: DataTransactionHeader) -> Self {
-            let key = GossipCacheKey::transaction(&transaction);
-            let value = GossipDataV1::Transaction(transaction);
-            Self::new(key, value)
-        }
-    }
-
-    impl From<CommitmentTransaction> for GossipBroadcastMessageV1 {
-        fn from(commitment_tx: CommitmentTransaction) -> Self {
-            let key = GossipCacheKey::commitment_transaction(&commitment_tx);
-            let value = GossipDataV1::CommitmentTransaction(commitment_tx);
-            Self::new(key, value)
-        }
-    }
-
-    impl From<IngressProof> for GossipBroadcastMessageV1 {
-        fn from(ingress_proof: IngressProof) -> Self {
-            let key = GossipCacheKey::ingress_proof(&ingress_proof);
-            let value = GossipDataV1::IngressProof(ingress_proof);
-            Self::new(key, value)
-        }
-    }
-
-    impl From<Arc<IrysBlockHeader>> for GossipBroadcastMessageV1 {
-        fn from(block: Arc<IrysBlockHeader>) -> Self {
-            let key = GossipCacheKey::irys_block(&block);
-            let value = GossipDataV1::Block(block);
-            Self::new(key, value)
-        }
-    }
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub enum GossipDataV1 {
-        Chunk(UnpackedChunk),
-        Transaction(DataTransactionHeader),
-        CommitmentTransaction(CommitmentTransaction),
-        Block(Arc<IrysBlockHeader>),
-        ExecutionPayload(Block),
-        IngressProof(IngressProof),
-    }
-
-    /// Compare two [`GossipDataV1`] values for equality.
-    ///
-    /// Uses [`DataTransactionHeader::eq_tx`] for the `Transaction` variant
-    /// (which intentionally excludes metadata fields that don't survive serialization roundtrips).
-    /// This is a standalone function rather than a `PartialEq` impl to avoid silently applying
-    /// these custom comparison semantics wherever `==` is used.
-    pub fn cmp_gossip_data_v1(a: &GossipDataV1, b: &GossipDataV1) -> bool {
-        match (a, b) {
-            (GossipDataV1::Chunk(a), GossipDataV1::Chunk(b)) => a == b,
-            (GossipDataV1::Transaction(a), GossipDataV1::Transaction(b)) => a.eq_tx(b),
-            (GossipDataV1::CommitmentTransaction(a), GossipDataV1::CommitmentTransaction(b)) => {
-                a == b
-            }
-            (GossipDataV1::Block(a), GossipDataV1::Block(b)) => a == b,
-            (GossipDataV1::ExecutionPayload(a), GossipDataV1::ExecutionPayload(b)) => a == b,
-            (GossipDataV1::IngressProof(a), GossipDataV1::IngressProof(b)) => a == b,
-            _ => false,
-        }
-    }
-
-    impl From<SealedBlock<Block>> for GossipDataV1 {
-        fn from(sealed_block: SealedBlock<Block>) -> Self {
-            Self::ExecutionPayload(sealed_block.into_block())
-        }
-    }
-
-    impl GossipDataV1 {
-        pub fn data_type_and_id(&self) -> String {
-            match self {
-                Self::Chunk(chunk) => {
-                    format!("chunk data root {}", chunk.data_root)
-                }
-                Self::Transaction(tx) => {
-                    format!("transaction {}", tx.id)
-                }
-                Self::CommitmentTransaction(commitment_tx) => {
-                    format!("commitment transaction {}", commitment_tx.id())
-                }
-                Self::Block(block) => {
-                    format!("block {} height: {}", block.block_hash, block.height)
-                }
-                Self::ExecutionPayload(execution_payload_data) => {
-                    format!(
-                        "execution payload for EVM block number {:?}",
-                        execution_payload_data.number
-                    )
-                }
-                Self::IngressProof(ingress_proof) => {
-                    format!(
-                        "ingress proof for data tree root: {:?}, size: {} from {:?}",
-                        ingress_proof.data_root,
-                        ingress_proof.data_size,
-                        ingress_proof.recover_signer()
-                    )
-                }
-            }
-        }
-    }
-
-    #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-    pub enum GossipDataRequestV1 {
-        ExecutionPayload(B256),
-        Block(BlockHash),
-        Chunk(ChunkKey),
-        Transaction(H256),
-    }
-
-    impl Debug for GossipDataRequestV1 {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            match self {
-                Self::Block(hash) => write!(f, "block header {hash:?}"),
-                Self::ExecutionPayload(block_hash) => {
-                    write!(f, "execution payload for block {block_hash:?}")
-                }
-                Self::Chunk(chunk_key) => {
-                    write!(f, "chunk {chunk_key:?}")
-                }
-                Self::Transaction(tx_id) => {
-                    write!(f, "transaction {tx_id:?}")
-                }
-            }
-        }
-    }
-}
-
 pub mod v2 {
     use crate::{
         BlockBody, BlockHash, ChunkKey, ChunkPathHash, CommitmentTransaction, DataRoot,
@@ -186,9 +23,12 @@ pub mod v2 {
 
     /// Metadata for announcing a cached chunk without loading its body.
     /// The proof hash prevents claims for different proofs from sharing one fetch.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    /// Also used directly on the V2 gossip wire for `/chunk_announce` and `/chunk_fetch`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct ChunkAnnouncement {
         pub data_root: DataRoot,
+        #[serde(with = "crate::string_u64")]
         pub data_size: u64,
         pub tx_offset: TxChunkOffset,
         pub chunk_path_hash: ChunkPathHash,
@@ -369,6 +209,7 @@ pub mod v2 {
     /// [`cmp_block_body`](crate::cmp_block_body) for the `BlockBody` variant.
     /// This is a standalone function rather than a `PartialEq` impl to avoid silently applying
     /// these custom comparison semantics wherever `==` is used.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn cmp_gossip_data_v2(a: &GossipDataV2, b: &GossipDataV2) -> bool {
         match (a, b) {
             (GossipDataV2::Chunk(a), GossipDataV2::Chunk(b)) => a == b,
@@ -390,42 +231,7 @@ pub mod v2 {
         }
     }
 
-    impl From<super::v1::GossipDataV1> for GossipDataV2 {
-        fn from(v1: super::v1::GossipDataV1) -> Self {
-            match v1 {
-                super::v1::GossipDataV1::Chunk(chunk) => Self::Chunk(Arc::new(chunk)),
-                super::v1::GossipDataV1::Transaction(tx) => Self::Transaction(tx),
-                super::v1::GossipDataV1::CommitmentTransaction(tx) => {
-                    Self::CommitmentTransaction(tx)
-                }
-                super::v1::GossipDataV1::Block(block) => Self::BlockHeader(block),
-                super::v1::GossipDataV1::ExecutionPayload(payload) => {
-                    Self::ExecutionPayload(payload)
-                }
-                super::v1::GossipDataV1::IngressProof(proof) => Self::IngressProof(proof),
-            }
-        }
-    }
-
     impl GossipDataV2 {
-        pub fn to_v1(&self) -> Option<super::v1::GossipDataV1> {
-            match self {
-                Self::Chunk(chunk) => {
-                    Some(super::v1::GossipDataV1::Chunk(UnpackedChunk::clone(chunk)))
-                }
-                Self::Transaction(tx) => Some(super::v1::GossipDataV1::Transaction(tx.clone())),
-                Self::CommitmentTransaction(commitment_tx) => Some(
-                    super::v1::GossipDataV1::CommitmentTransaction(commitment_tx.clone()),
-                ),
-                Self::BlockHeader(block) => Some(super::v1::GossipDataV1::Block(block.clone())),
-                Self::ExecutionPayload(execution_payload_data) => Some(
-                    super::v1::GossipDataV1::ExecutionPayload(execution_payload_data.clone()),
-                ),
-                Self::IngressProof(_) => None,
-                Self::BlockBody(_) => None, // BlockBody does not exist in v1
-            }
-        }
-
         pub fn data_type_and_id(&self) -> String {
             match self {
                 Self::Chunk(chunk) => {
@@ -470,37 +276,6 @@ pub mod v2 {
         /// Generic gossip pulls do not serve chunk bodies.
         Chunk(ChunkKey),
         Transaction(H256),
-    }
-
-    impl GossipDataRequestV2 {
-        pub fn to_v1(&self) -> Option<super::v1::GossipDataRequestV1> {
-            match self {
-                Self::ExecutionPayload(b256) => {
-                    Some(super::v1::GossipDataRequestV1::ExecutionPayload(*b256))
-                }
-                Self::BlockHeader(block_hash) => {
-                    Some(super::v1::GossipDataRequestV1::Block(*block_hash))
-                }
-                Self::Chunk(chunk_key) => Some(super::v1::GossipDataRequestV1::Chunk(*chunk_key)),
-                Self::Transaction(tx_id) => {
-                    Some(super::v1::GossipDataRequestV1::Transaction(*tx_id))
-                }
-                Self::BlockBody(_) => None, // BlockBody does not exist in v1
-            }
-        }
-    }
-
-    impl From<super::v1::GossipDataRequestV1> for GossipDataRequestV2 {
-        fn from(v1: super::v1::GossipDataRequestV1) -> Self {
-            match v1 {
-                super::v1::GossipDataRequestV1::ExecutionPayload(b256) => {
-                    Self::ExecutionPayload(b256)
-                }
-                super::v1::GossipDataRequestV1::Block(block_hash) => Self::BlockHeader(block_hash),
-                super::v1::GossipDataRequestV1::Chunk(chunk_key) => Self::Chunk(chunk_key),
-                super::v1::GossipDataRequestV1::Transaction(tx_id) => Self::Transaction(tx_id),
-            }
-        }
     }
 
     impl Debug for GossipDataRequestV2 {
@@ -560,13 +335,6 @@ impl GossipCacheKey {
     }
 }
 
-/// V1 GossipRequest - uses miner_address for identification (backward compatibility)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GossipRequestV1<T> {
-    pub miner_address: IrysAddress,
-    pub data: T,
-}
-
 /// V2 GossipRequest - uses peer_id for identification
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GossipRequestV2<T> {
@@ -574,29 +342,6 @@ pub struct GossipRequestV2<T> {
     /// Miner address still included for staking checks and verification
     pub miner_address: IrysAddress,
     pub data: T,
-}
-
-impl<T> GossipRequestV1<T> {
-    pub fn into_v2(self, peer_id: IrysPeerId) -> GossipRequestV2<T> {
-        GossipRequestV2 {
-            peer_id,
-            miner_address: self.miner_address,
-            data: self.data,
-        }
-    }
-}
-
-/// Legacy type alias for backward compatibility - maps to V1
-pub type GossipRequest<T> = GossipRequestV1<T>;
-
-/// Conversion from V2 to V1 (simple projection)
-impl<T> From<GossipRequestV2<T>> for GossipRequestV1<T> {
-    fn from(v2: GossipRequestV2<T>) -> Self {
-        Self {
-            miner_address: v2.miner_address,
-            data: v2.data,
-        }
-    }
 }
 
 #[cfg(test)]

@@ -20,8 +20,8 @@
 
 use crate::utils::IrysNodeTest;
 use alloy_genesis::GenesisAccount;
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_reth_node_bridge::irys_reth::shadow_tx::{ShadowTransaction, TransactionPacket};
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     DataLedger, IrysAddress, NodeConfig, U256, fee_distribution::TermFeeCharges, irys::IrysSigner,
 };

@@ -16,11 +16,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use eyre::Context as _;
-use irys_config::chain::chainspec::build_unsigned_irys_genesis_block;
 use irys_types::{
     CommitmentTransaction, CommitmentTypeV2, Config, ConsensusConfig, H256, IrysAddress,
     IrysBlockHeader, IrysTransactionCommon as _, U256, UnixTimestamp, UnixTimestampMs,
-    calculate_initial_difficulty, chainspec::irys_chain_spec, hardfork_config::Fission,
+    calculate_initial_difficulty,
+    chainspec::{build_unsigned_irys_genesis_block, irys_chain_spec},
+    hardfork_config::Fission,
     irys::IrysSigner,
 };
 use irys_vdf::vdf::run_vdf_for_genesis_block;
@@ -716,14 +717,217 @@ mod tests {
 
     #[test]
     fn genesis_commitment_with_wrong_value_is_rejected() {
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let mut node_config = NodeConfig::testing();
+        let config = Config::new_with_random_peer_id(node_config.clone());
         let signer = IrysSigner::random_signer(&config.consensus);
         let mut stake = CommitmentTransaction::new_stake(&config.consensus, H256::zero());
         stake.set_value(U256::zero());
         signer.sign_commitment(&mut stake).unwrap();
 
         let err = validate_genesis_commitments(&[stake], &config.consensus).unwrap_err();
-
         assert!(err.to_string().contains("invalid value"), "{err}");
+
+        // Invalid signature is rejected before any other check.
+        let unsigned_stake = CommitmentTransaction::new_stake(&config.consensus, H256::zero());
+        let sig_err =
+            validate_genesis_commitments(&[unsigned_stake], &config.consensus).unwrap_err();
+        assert!(
+            sig_err.to_string().contains("invalid signature"),
+            "{sig_err}"
+        );
+
+        // Non-Stake/Pledge commitment types (e.g. Unstake) are rejected in genesis.
+        let mut unstake = CommitmentTransaction::new_unstake(&config.consensus, H256::zero());
+        signer.sign_commitment(&mut unstake).unwrap();
+        let type_err = validate_genesis_commitments(&[unstake], &config.consensus).unwrap_err();
+        assert!(
+            type_err.to_string().contains("only Stake and Pledge"),
+            "{type_err}"
+        );
+
+        // A miner with a pledge but no matching stake is rejected.
+        let other_signer = IrysSigner::random_signer(&config.consensus);
+        let mut valid_stake = CommitmentTransaction::new_stake(&config.consensus, H256::zero());
+        signer.sign_commitment(&mut valid_stake).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let mut real_pledge = rt.block_on(CommitmentTransaction::new_pledge(
+            &config.consensus,
+            valid_stake.id(),
+            &0_u64,
+            other_signer.address(),
+        ));
+        other_signer.sign_commitment(&mut real_pledge).unwrap();
+        let no_stake_err = validate_genesis_commitments(
+            &[valid_stake.clone(), real_pledge.clone()],
+            &config.consensus,
+        )
+        .unwrap_err();
+        assert!(
+            no_stake_err
+                .to_string()
+                .contains("has pledge commitments but no stake commitment"),
+            "{no_stake_err}"
+        );
+
+        // GenesisMinerManifest Debug redacts raw private keys, and load() validates disk files.
+        let raw_key = hex::encode(signer.signer.to_bytes());
+        let manifest = GenesisMinerManifest {
+            miners: vec![GenesisMinerManifestEntry {
+                mining_key: raw_key.clone(),
+                pledge_count: 2,
+            }],
+        };
+        let debug_str = format!("{manifest:?}");
+        assert!(debug_str.contains("[REDACTED]"), "{debug_str}");
+        assert!(!debug_str.contains(&raw_key), "{debug_str}");
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("genesis-builder-unit")
+            .build();
+        let missing_manifest = tmp.path().join("does_not_exist.toml");
+        assert!(GenesisMinerManifest::load(&missing_manifest).is_err());
+
+        let bad_manifest = tmp.path().join("bad.toml");
+        std::fs::write(&bad_manifest, "not = = valid toml").unwrap();
+        assert!(GenesisMinerManifest::load(&bad_manifest).is_err());
+
+        let empty_manifest = tmp.path().join("empty.toml");
+        std::fs::write(&empty_manifest, "miners = []\n").unwrap();
+        let empty_err = GenesisMinerManifest::load(&empty_manifest).unwrap_err();
+        assert!(
+            empty_err
+                .to_string()
+                .contains("at least one [[miners]] entry"),
+            "{empty_err}"
+        );
+
+        let good_manifest = tmp.path().join("miners.toml");
+        std::fs::write(
+            &good_manifest,
+            format!("[[miners]]\nmining_key = \"{raw_key}\"\npledge_count = 2\n"),
+        )
+        .unwrap();
+        let loaded_manifest = GenesisMinerManifest::load(&good_manifest).unwrap();
+        assert_eq!(loaded_manifest.miners.len(), 1);
+        assert_eq!(loaded_manifest.miners[0].pledge_count, 2);
+
+        // initial_packed_partitions_from_config falls back to epoch.num_capacity_partitions
+        // and rejects 0.
+        node_config
+            .consensus
+            .get_mut()
+            .genesis
+            .initial_packed_partitions = None;
+        node_config
+            .consensus
+            .get_mut()
+            .epoch
+            .num_capacity_partitions = Some(7);
+        let cfg_cap = Config::new_with_random_peer_id(node_config.clone());
+        assert_eq!(
+            initial_packed_partitions_from_config(&cfg_cap, 3).unwrap(),
+            7.0
+        );
+
+        node_config
+            .consensus
+            .get_mut()
+            .epoch
+            .num_capacity_partitions = Some(0);
+        let cfg_zero_cap = Config::new_with_random_peer_id(node_config.clone());
+        let zero_cap_err = initial_packed_partitions_from_config(&cfg_zero_cap, 3).unwrap_err();
+        assert!(
+            zero_cap_err
+                .to_string()
+                .contains("num_capacity_partitions must be > 0"),
+            "{zero_cap_err}"
+        );
+
+        // prepare_unsigned_genesis applies explicit non-zero last_epoch_hash and rejects
+        // timestamp_millis overflowing u64 seconds.
+        node_config
+            .consensus
+            .get_mut()
+            .epoch
+            .num_capacity_partitions = None;
+        let expected_last_epoch_hash = H256::repeat_byte(0xAB);
+        node_config.consensus.get_mut().genesis.last_epoch_hash = expected_last_epoch_hash;
+        node_config.consensus.get_mut().genesis.timestamp_millis = 1_700_000_000_000;
+        let cfg_hash = Config::new_with_random_peer_id(node_config.clone());
+        let prelude = prepare_unsigned_genesis(&cfg_hash).unwrap();
+        assert_eq!(
+            prelude.genesis_block.last_epoch_hash,
+            expected_last_epoch_hash
+        );
+
+        node_config.consensus.get_mut().genesis.timestamp_millis = u128::MAX;
+        let cfg_overflow = Config::new_with_random_peer_id(node_config);
+        let overflow_err = prepare_unsigned_genesis(&cfg_overflow)
+            .err()
+            .expect("u128::MAX timestamp must overflow u64 seconds");
+        assert!(
+            overflow_err.to_string().contains("overflows u64"),
+            "{overflow_err}"
+        );
+
+        // Exercise genesis_utilities disk round-trips and error paths.
+        let genesis_dir = tmp.path().join("genesis_disk");
+        let saved_block = Arc::new(prelude.genesis_block);
+        crate::genesis_utilities::save_genesis_block_to_disk(
+            Arc::clone(&saved_block),
+            &genesis_dir,
+        )
+        .unwrap();
+        let loaded_block =
+            crate::genesis_utilities::load_genesis_block_from_disk(&genesis_dir).unwrap();
+        assert_eq!(loaded_block.last_epoch_hash, expected_last_epoch_hash);
+
+        let commitments = vec![valid_stake, real_pledge];
+        crate::genesis_utilities::save_genesis_commitments_to_disk(&commitments, &genesis_dir)
+            .unwrap();
+        let loaded_commitments =
+            crate::genesis_utilities::load_genesis_commitments_from_disk(&genesis_dir).unwrap();
+        assert_eq!(loaded_commitments.len(), 2);
+
+        // Corrupt JSON files produce parse errors; non-directory base path produces dir error.
+        std::fs::write(genesis_dir.join(".irys_genesis.json"), "{invalid json").unwrap();
+        assert!(
+            crate::genesis_utilities::load_genesis_block_from_disk(&genesis_dir)
+                .unwrap_err()
+                .to_string()
+                .contains("failed to parse")
+        );
+        std::fs::write(
+            genesis_dir.join(".irys_genesis_commitments.json"),
+            "{invalid json",
+        )
+        .unwrap();
+        assert!(
+            crate::genesis_utilities::load_genesis_commitments_from_disk(&genesis_dir)
+                .unwrap_err()
+                .to_string()
+                .contains("failed to parse")
+        );
+        let not_a_dir = tmp.path().join("not_a_dir");
+        std::fs::write(&not_a_dir, b"file").unwrap();
+        assert!(
+            crate::genesis_utilities::save_genesis_block_to_disk(saved_block, &not_a_dir).is_err()
+        );
+        assert!(
+            crate::genesis_utilities::save_genesis_commitments_to_disk(&commitments, &not_a_dir)
+                .is_err()
+        );
+        assert!(
+            crate::genesis_utilities::load_genesis_block_from_disk(&tmp.path().join("missing"))
+                .is_err()
+        );
+        assert!(
+            crate::genesis_utilities::load_genesis_commitments_from_disk(
+                &tmp.path().join("missing")
+            )
+            .is_err()
+        );
     }
 }

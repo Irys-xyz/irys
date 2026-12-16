@@ -1,37 +1,53 @@
 use crate::chunk_ingress_service::ingress_proofs::{
     IngressProofGenerationError, IngressProofGenerationLease, IngressProofGenerationState,
-    gossip_ingress_proof, latest_migrated_anchor, live_tip_height,
-    reanchor_and_store_held_ingress_proof, reject_if_stored_anchor_misses_live_signing_floor,
-    select_migrated_anchor,
+    OwnProofs, ProofContext, ProofTarget, reanchor_and_store_held_ingress_proof,
+    reanchor_signing_height,
 };
 use crate::ingress_proof_coverage::{
-    assigned_slot_ranges_to_prove, live_submit_module_intervals, live_submit_modules,
+    assigned_slot_ranges_to_prove, cached_bodies_unpersisted_in_range,
+    cached_ingress_chunk_roots_in_range, for_each_persisted_submit_range,
+    live_submit_module_intervals, live_submit_modules, merge_half_open_u32 as merge_half_open,
+    resolve_live_submit_placements_by_tx,
 };
 use crate::metrics::record_ingress_proof_sweep;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::CachedIngressChunkRootKey;
+#[cfg(test)]
+use irys_database::ingress_proofs_by_tx_signer;
 use irys_database::metadata::MetadataKey;
 use irys_database::tables::{
     CacheMetadata, CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots,
 };
-use irys_database::{DatabaseProvider, StoreOutcome, get_cache_size, ingress_proofs_by_tx_signer};
+use irys_database::{DatabaseProvider, StoreOutcome, get_cache_size};
 use irys_domain::{
     BlockIndexReadGuard, BlockTreeReadGuard, EpochSnapshot, StorageModule, StorageModulesReadGuard,
 };
-use irys_types::ingress::generate_ingress_proof_from_root;
+#[cfg(test)]
+use irys_types::IngressProof;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
-    Config, DataCommitment, H256, IngressProof, PartitionChunkOffset, TokioServiceHandle, Traced,
-    TxChunkOffset, generate_signer_chunk_root,
+    Config, DataCommitment, H256, PartitionChunkOffset, TokioServiceHandle, Traced, TxChunkOffset,
+    generate_signer_chunk_root,
 };
+#[cfg(test)]
 use nodit::interval::ii;
 use reth_db::cursor::{DbCursorRO as _, DbDupCursorRO as _};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
+
+async fn run_blocking<T: Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    f: impl FnOnce() -> eyre::Result<T> + Send + 'static,
+) -> eyre::Result<T> {
+    runtime
+        .spawn_blocking(f)
+        .await
+        .map_err(eyre::Report::from)?
+}
 
 const INGRESS_PROOF_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_INGRESS_PROOF_SWEEP_CHECKS_PER_TICK: usize = 256;
@@ -115,6 +131,30 @@ struct ProcessResult {
     unattempted_runs: bool,
 }
 
+/// Shared cloned handles passed into blocking sweep workers.
+#[derive(Clone)]
+struct SweepDeps {
+    db: DatabaseProvider,
+    block_tree: BlockTreeReadGuard,
+    block_index: BlockIndexReadGuard,
+    config: Config,
+    gossip: UnboundedSender<Traced<GossipBroadcastMessageV2>>,
+    module_guard: StorageModulesReadGuard,
+    generation_state: IngressProofGenerationState,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl SweepDeps {
+    fn proof_ctx(&self) -> ProofContext<'_> {
+        ProofContext {
+            block_tree: &self.block_tree,
+            block_index: &self.block_index,
+            db: &self.db,
+            config: &self.config,
+        }
+    }
+}
+
 /// Maintains usable local ingress proofs for cached live Submit placements.
 pub struct IngressProofSweepService {
     db: DatabaseProvider,
@@ -138,6 +178,16 @@ pub struct IngressProofSweepService {
 }
 
 impl IngressProofSweepService {
+    #[cfg(test)]
+    fn proof_ctx(&self) -> ProofContext<'_> {
+        ProofContext {
+            block_tree: &self.block_tree,
+            block_index: &self.block_index,
+            db: &self.db,
+            config: &self.config,
+        }
+    }
+
     pub fn spawn_service(
         db: DatabaseProvider,
         block_tree: BlockTreeReadGuard,
@@ -148,74 +198,70 @@ impl IngressProofSweepService {
         generation_state: IngressProofGenerationState,
         runtime: tokio::runtime::Handle,
     ) -> TokioServiceHandle {
-        let (shutdown_tx, mut shutdown_rx) = reth::tasks::shutdown::signal();
         let shutdown = Arc::new(AtomicBool::new(false));
         let task_shutdown = Arc::clone(&shutdown);
         let watcher_shutdown = Arc::clone(&shutdown);
         let (shutdown_watch_tx, mut shutdown_watch_rx) = tokio::sync::watch::channel(false);
         let task_runtime = runtime.clone();
-        let handle = runtime.spawn(async move {
-            let shutdown_watcher = task_runtime.spawn(async move {
-                let _ = (&mut shutdown_rx).await;
-                watcher_shutdown.store(true, Ordering::Release);
-                let _ = shutdown_watch_tx.send(true);
-            });
-            let cursor_db = db.clone();
-            let cursor = task_runtime
-                .spawn_blocking(move || read_cursor(&cursor_db))
-                .await
-                .unwrap_or_else(|error| Err(error.into()))
-                .unwrap_or_else(|error| {
-                    warn!(?error, "Failed to read ingress-proof sweep cursor");
-                    None
+        crate::services::spawn_service_task(
+            "ingress_proof_sweep_service",
+            &runtime,
+            |mut shutdown_rx| async move {
+                let shutdown_watcher = task_runtime.spawn(async move {
+                    let _ = (&mut shutdown_rx).await;
+                    watcher_shutdown.store(true, Ordering::Release);
+                    let _ = shutdown_watch_tx.send(true);
                 });
-            let mut service = Self {
-                db,
-                block_tree,
-                block_index,
-                config,
-                gossip,
-                modules,
-                generation_state,
-                runtime: task_runtime,
-                shutdown: task_shutdown,
-                cursor,
-                cursor_dirty: false,
-                active_build: None,
-                last_tick: Instant::now(),
-                #[cfg(test)]
-                build_batch_observer: None,
-                #[cfg(test)]
-                build_range_calls: Arc::new(AtomicU64::new(0)),
-            };
-            let mut interval = tokio::time::interval(INGRESS_PROOF_SWEEP_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            if shutdown_requested(&service.shutdown, &shutdown_watch_rx) {
-                service.finish_shutdown().await;
-                shutdown_watcher.abort();
-                return;
-            }
-            loop {
-                tokio::select! {
-                    changed = shutdown_watch_rx.changed() => {
-                        if changed.is_err() || *shutdown_watch_rx.borrow() {
-                            service.shutdown.store(true, Ordering::Release);
-                        }
-                    }
-                    _ = interval.tick() => service.tick().await,
-                }
-                if service.shutdown.load(Ordering::Acquire) {
+                let cursor_db = db.clone();
+                let cursor = run_blocking(&task_runtime, move || read_cursor(&cursor_db))
+                    .await
+                    .unwrap_or_else(|error| {
+                        warn!(?error, "Failed to read ingress-proof sweep cursor");
+                        None
+                    });
+                let mut service = Self {
+                    db,
+                    block_tree,
+                    block_index,
+                    config,
+                    gossip,
+                    modules,
+                    generation_state,
+                    runtime: task_runtime,
+                    shutdown: task_shutdown,
+                    cursor,
+                    cursor_dirty: false,
+                    active_build: None,
+                    last_tick: Instant::now(),
+                    #[cfg(test)]
+                    build_batch_observer: None,
+                    #[cfg(test)]
+                    build_range_calls: Arc::new(AtomicU64::new(0)),
+                };
+                let mut interval = tokio::time::interval(INGRESS_PROOF_SWEEP_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                if shutdown_requested(&service.shutdown, &shutdown_watch_rx) {
                     service.finish_shutdown().await;
-                    break;
+                    shutdown_watcher.abort();
+                    return;
                 }
-            }
-            shutdown_watcher.abort();
-        });
-        TokioServiceHandle {
-            name: "ingress_proof_sweep_service".to_string(),
-            handle,
-            shutdown_signal: shutdown_tx,
-        }
+                loop {
+                    tokio::select! {
+                        changed = shutdown_watch_rx.changed() => {
+                            if changed.is_err() || *shutdown_watch_rx.borrow() {
+                                service.shutdown.store(true, Ordering::Release);
+                            }
+                        }
+                        _ = interval.tick() => service.tick().await,
+                    }
+                    if service.shutdown.load(Ordering::Acquire) {
+                        service.finish_shutdown().await;
+                        break;
+                    }
+                }
+                shutdown_watcher.abort();
+            },
+        )
     }
 
     async fn finish_shutdown(&mut self) {
@@ -255,49 +301,42 @@ impl IngressProofSweepService {
         {
             let active = self.active_build.take().expect("active build exists");
             let pair = (active.data_commitment, active.tx_id);
-            match active.handle.await {
-                Ok(Ok(result)) => {
-                    let rejected_over_limit = matches!(
-                        &result.disposition,
-                        BuildDisposition::Stored(StoreOutcome::RejectedOverLimit)
-                    );
+            match active
+                .handle
+                .await
+                .map_err(eyre::Report::from)
+                .and_then(|r| r)
+            {
+                Ok(result) => {
                     stats.large_completed = 1;
                     stats.body_chunks += result.body_chunks;
-                    classify_build_disposition(result.disposition, &mut stats);
-                    if rejected_over_limit {
-                        self.set_cursor(cursor_after(pair));
+                    match result.disposition {
+                        BuildDisposition::Stored(outcome) => {
+                            classify_store_outcome(outcome, &mut stats);
+                            if outcome == StoreOutcome::RejectedOverLimit {
+                                self.set_cursor(cursor_after(pair));
+                            }
+                        }
+                        BuildDisposition::SkippedFresh | BuildDisposition::SkippedAnchorLag => {
+                            stats.skipped += 1;
+                        }
                     }
                 }
-                Ok(Err(error)) => {
-                    if self.shutdown.load(Ordering::Acquire) {
-                        stats.large_aborted = 1;
-                        self.cursor = active.resume_cursor;
-                        self.cursor_dirty = true;
-                    } else {
-                        stats.failed = 1;
-                        self.set_cursor(cursor_after(pair));
-                        warn!(proof.tx_id = ?active.tx_id, proof.data_commitment = ?active.data_commitment, ?error, "Large ingress-proof build failed");
-                    }
+                Err(error) if self.shutdown.load(Ordering::Acquire) => {
+                    let _ = error;
+                    stats.large_aborted = 1;
+                    self.cursor = active.resume_cursor;
+                    self.cursor_dirty = true;
                 }
                 Err(error) => {
-                    if self.shutdown.load(Ordering::Acquire) {
-                        stats.large_aborted = 1;
-                        self.cursor = active.resume_cursor;
-                        self.cursor_dirty = true;
-                    } else {
-                        stats.failed = 1;
-                        self.set_cursor(cursor_after(pair));
-                        warn!(proof.tx_id = ?active.tx_id, proof.data_commitment = ?active.data_commitment, ?error, "Large ingress-proof worker stopped");
-                    }
+                    stats.failed = 1;
+                    self.set_cursor(cursor_after(pair));
+                    warn!(proof.tx_id = ?active.tx_id, proof.data_commitment = ?active.data_commitment, ?error, "Large ingress-proof build failed");
                 }
             }
         }
 
-        if self.shutdown.load(Ordering::Acquire) {
-            self.finish_tick(stats, 0, started).await;
-            return;
-        }
-        if self.active_build.is_some() {
+        if self.shutdown.load(Ordering::Acquire) || self.active_build.is_some() {
             self.finish_tick(stats, 0, started).await;
             return;
         }
@@ -315,29 +354,21 @@ impl IngressProofSweepService {
         let db = self.db.clone();
         let chunk_size = self.config.consensus.chunk_size;
         let max_cache_size_bytes = self.config.node_config.cache.max_cache_size_bytes;
-        let (cached_commitments, at_capacity) = match self
-            .runtime
-            .spawn_blocking(move || {
-                db.view_cache_eyre(|tx| {
-                    let (_, bytes) = get_cache_size::<CachedChunks, _>(tx.inner(), chunk_size)?;
-                    Ok((
-                        u64::try_from(tx.entries::<CachedDataRoots>()?)?,
-                        bytes >= max_cache_size_bytes,
-                    ))
-                })
+        let (cached_commitments, at_capacity) = match run_blocking(&self.runtime, move || {
+            db.view_cache_eyre(|tx| {
+                let (_, bytes) = get_cache_size::<CachedChunks, _>(tx.inner(), chunk_size)?;
+                Ok((
+                    u64::try_from(tx.entries::<CachedDataRoots>()?)?,
+                    bytes >= max_cache_size_bytes,
+                ))
             })
-            .await
+        })
+        .await
         {
-            Ok(Ok(value)) => value,
-            Ok(Err(error)) => {
-                stats.failed += 1;
-                warn!(?error, "Ingress-proof sweep could not read cache size");
-                stats.record(0, self.active_remaining(), self.last_tick.elapsed());
-                return;
-            }
+            Ok(value) => value,
             Err(error) => {
                 stats.failed += 1;
-                warn!(?error, "Cache-size worker stopped");
+                warn!(?error, "Ingress-proof sweep could not read cache size");
                 stats.record(0, self.active_remaining(), self.last_tick.elapsed());
                 return;
             }
@@ -348,41 +379,46 @@ impl IngressProofSweepService {
         let mut leaf_hashes_left = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
         let db = self.db.clone();
         let cursor = self.cursor;
-        let page = match self
-            .runtime
-            .spawn_blocking(move || {
-                page_sweep_work(
-                    &db,
-                    cursor,
-                    MAX_INGRESS_PROOF_SWEEP_CHECKS_PER_TICK,
-                    MAX_INGRESS_PROOF_SWEEP_TXIDS_PER_TICK,
-                )
-            })
-            .await
+        let page = match run_blocking(&self.runtime, move || {
+            page_sweep_work(
+                &db,
+                cursor,
+                MAX_INGRESS_PROOF_SWEEP_CHECKS_PER_TICK,
+                MAX_INGRESS_PROOF_SWEEP_TXIDS_PER_TICK,
+            )
+        })
+        .await
         {
-            Ok(Ok(page)) => page,
-            Ok(Err(error)) => {
+            Ok(page) => page,
+            Err(error) => {
                 stats.failed += 1;
                 warn!(?error, "Ingress-proof sweep paging failed");
                 self.finish_tick(stats, cached_commitments, started).await;
                 return;
             }
-            Err(error) => {
-                stats.failed += 1;
-                warn!(?error, "Ingress-proof paging worker stopped");
-                self.finish_tick(stats, cached_commitments, started).await;
-                return;
-            }
         };
         stats.commitments_paged = page.commitments_paged;
-        let placements = match self
-            .resolve_tick_placements(
-                &page.units,
+        let tx_sizes = page
+            .units
+            .iter()
+            .map(|unit| (unit.tx_id, unit.cached.data_size))
+            .collect::<BTreeMap<_, _>>();
+        let deps = self.clone_deps();
+        let placement_snapshot = Arc::clone(&snapshot);
+        let placements = match run_blocking(&self.runtime, move || {
+            Ok(resolve_live_submit_placements_by_tx(
+                &tx_sizes,
                 latest_hash,
                 latest_height,
-                Arc::clone(&snapshot),
-            )
-            .await
+                &deps.config,
+                &deps.block_tree,
+                &deps.db,
+                &placement_snapshot,
+                false,
+            )?
+            .by_tx)
+        })
+        .await
         {
             Ok(placements) => placements,
             Err(error) => {
@@ -398,7 +434,9 @@ impl IngressProofSweepService {
             }
             stats.checked += 1;
             let pair = (unit.data_commitment, unit.tx_id);
-            let tx_placements = placements.get(&unit.tx_id).map_or(&[][..], Vec::as_slice);
+            let tx_placements = placements
+                .get(&unit.tx_id)
+                .map_or(&[][..], std::slice::from_ref);
             let result = self
                 .process_tx(
                     unit.tx_id,
@@ -416,12 +454,8 @@ impl IngressProofSweepService {
                     &mut stats,
                 )
                 .await;
-            if result.unattempted_runs {
-                self.advance_cursor(pair);
-                break;
-            }
-            if self.active_build.is_some() {
-                self.advance_cursor(pair);
+            if result.unattempted_runs || self.active_build.is_some() {
+                self.set_cursor(Some(pair));
                 break;
             }
             let next = page
@@ -440,74 +474,17 @@ impl IngressProofSweepService {
         self.finish_tick(stats, cached_commitments, started).await;
     }
 
-    async fn resolve_tick_placements(
-        &self,
-        units: &[SweepWorkUnit],
-        latest_hash: H256,
-        latest_height: u64,
-        snapshot: Arc<EpochSnapshot>,
-    ) -> eyre::Result<BTreeMap<H256, Vec<(u64, u32)>>> {
-        let tx_sizes = units
-            .iter()
-            .map(|unit| (unit.tx_id, unit.cached.data_size))
-            .collect::<BTreeMap<_, _>>();
-        let txids = tx_sizes.keys().copied().collect::<Vec<_>>();
-        let config = self.config.clone();
-        let block_tree = self.block_tree.clone();
-        let db = self.db.clone();
-        self.runtime
-            .spawn_blocking(move || {
-                let promoted =
-                    crate::block_producer::ledger_expiry::resolve_promotion_heights_on_branch(
-                        &txids,
-                        latest_hash,
-                        latest_height.saturating_add(1),
-                        &config,
-                        &block_tree,
-                        &db,
-                    )?;
-                let starts = crate::tx_inclusion::submit_start_offsets_on_branch(
-                    &txids,
-                    latest_hash,
-                    &[],
-                    &block_tree,
-                    &db,
-                    &config,
-                )?;
-                let mut placements = BTreeMap::new();
-                for tx_id in txids {
-                    if promoted.contains_key(&tx_id) {
-                        continue;
-                    }
-                    let (Some(&submit_start), Some(&data_size)) =
-                        (starts.get(&tx_id), tx_sizes.get(&tx_id))
-                    else {
-                        continue;
-                    };
-                    let chunk_count = config.data_tree_geometry().chunk_count(data_size)?;
-                    let all_slots_live = crate::ingress_proof_coverage::touched_slot_ranges(
-                        submit_start,
-                        chunk_count,
-                        snapshot.partition_chunks(),
-                    )
-                    .into_iter()
-                    .all(|slot_range| {
-                        usize::try_from(slot_range.slot_index)
-                            .ok()
-                            .and_then(|index| {
-                                snapshot.ledgers[irys_types::DataLedger::Submit]
-                                    .get_slots()
-                                    .get(index)
-                            })
-                            .is_none_or(|slot| !slot.is_expired)
-                    });
-                    if all_slots_live {
-                        placements.insert(tx_id, vec![(submit_start, chunk_count)]);
-                    }
-                }
-                Ok(placements)
-            })
-            .await?
+    fn clone_deps(&self) -> SweepDeps {
+        SweepDeps {
+            db: self.db.clone(),
+            block_tree: self.block_tree.clone(),
+            block_index: self.block_index.clone(),
+            config: self.config.clone(),
+            gossip: self.gossip.clone(),
+            module_guard: self.modules.clone(),
+            generation_state: self.generation_state.clone(),
+            shutdown: Arc::clone(&self.shutdown),
+        }
     }
 
     #[expect(
@@ -534,7 +511,6 @@ impl IngressProofSweepService {
             stats.skipped += 1;
             return ProcessResult::default();
         }
-        let local_address = self.config.irys_signer().address();
         let chunk_count = match self
             .config
             .data_tree_geometry()
@@ -551,205 +527,62 @@ impl IngressProofSweepService {
                 return ProcessResult::default();
             }
         };
-        let expiry = u64::from(
-            self.config
-                .consensus
-                .mempool
-                .ingress_proof_anchor_expiry_depth,
-        );
-        let margin = expiry / 2;
-        let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
-            latest_height.saturating_add(1),
-            &self.config,
-        );
-        let db = self.db.clone();
-        let block_tree = self.block_tree.clone();
-        let block_index = self.block_index.clone();
-        let own = match self
-            .runtime
-            .spawn_blocking(move || {
-                classify_own_proofs(
-                    &db,
-                    &block_tree,
-                    &block_index,
-                    tx_id,
-                    local_address,
-                    minimum,
-                    latest_height,
-                    margin,
-                )
-            })
-            .await
-        {
-            Ok(Ok(proofs)) => proofs,
-            Ok(Err(error)) => {
-                stats.failed += 1;
-                warn!(
-                    ?data_commitment,
-                    ?error,
-                    "Failed to load local ingress proofs"
-                );
-                return ProcessResult::default();
-            }
-            Err(error) => {
-                stats.failed += 1;
-                warn!(?data_commitment, ?error, "Local proof worker stopped");
-                return ProcessResult::default();
-            }
-        };
-        if own
-            .fresh
-            .iter()
-            .any(|proof| proof.chunk_start == 0 && proof.chunk_end >= chunk_count)
-        {
-            stats.skipped += 1;
-            return ProcessResult::default();
-        }
-
         let modules = live_submit_modules(&self.modules, snapshot);
-        let scan_modules = modules.clone();
-        let scan_placements = placements.to_vec();
-        let scan_shutdown = Arc::clone(&self.shutdown);
-        let mut intervals = match self
-            .runtime
-            .spawn_blocking(move || {
-                live_submit_module_intervals(
-                    &scan_modules,
-                    data_commitment,
-                    &scan_placements,
-                    0,
-                    chunk_count,
-                    Some(&scan_shutdown),
-                )
-            })
-            .await
-        {
-            Ok(Ok(intervals)) => intervals,
-            Ok(Err(error)) => {
-                if !self.shutdown.load(Ordering::Acquire) {
-                    stats.failed += 1;
-                    warn!(
-                        ?data_commitment,
-                        ?error,
-                        "Failed to read persisted ingress-proof ranges"
-                    );
-                }
-                return ProcessResult {
-                    unattempted_runs: self.shutdown.load(Ordering::Acquire),
-                };
-            }
-            Err(error) => {
-                stats.failed += 1;
-                warn!(?data_commitment, ?error, "Persisted-range worker stopped");
-                return ProcessResult::default();
-            }
-        };
-        let include_cache = if !at_capacity {
-            true
-        } else {
-            let db = self.db.clone();
-            let modules = self.modules.clone();
-            let shutdown = Arc::clone(&self.shutdown);
-            match self
-                .runtime
-                .spawn_blocking(move || {
-                    cached_body_still_unpersisted(&db, &modules, data_commitment, &shutdown)
-                })
-                .await
-            {
-                Ok(Ok(value)) => value,
-                Ok(Err(error)) => {
-                    if self.shutdown.load(Ordering::Acquire) {
-                        return ProcessResult {
-                            unattempted_runs: true,
-                        };
-                    }
-                    stats.failed += 1;
-                    warn!(
-                        ?data_commitment,
-                        ?error,
-                        "Failed to classify cached proof bodies"
-                    );
-                    return ProcessResult::default();
-                }
-                Err(error) => {
-                    if self.shutdown.load(Ordering::Acquire) {
-                        return ProcessResult {
-                            unattempted_runs: true,
-                        };
-                    }
-                    stats.failed += 1;
-                    warn!(?data_commitment, ?error, "Cached-body worker stopped");
-                    return ProcessResult::default();
-                }
-            }
-        };
-        let cache_runs = if include_cache {
-            let db = self.db.clone();
-            let shutdown = Arc::clone(&self.shutdown);
-            match self
-                .runtime
-                .spawn_blocking(move || {
-                    cached_leaf_runs(&db, data_commitment, local_address, chunk_count, &shutdown)
-                })
-                .await
-            {
-                Ok(Ok(runs)) => {
-                    intervals.extend(runs.iter().copied());
-                    runs
-                }
-                Ok(Err(error)) => {
-                    if self.shutdown.load(Ordering::Acquire) {
-                        return ProcessResult {
-                            unattempted_runs: true,
-                        };
-                    }
-                    stats.failed += 1;
-                    warn!(
-                        ?data_commitment,
-                        ?error,
-                        "Failed to read cached ingress chunk roots"
-                    );
-                    return ProcessResult::default();
-                }
-                Err(error) => {
-                    stats.failed += 1;
-                    warn!(?data_commitment, ?error, "Cached-leaf worker stopped");
-                    return ProcessResult::default();
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        let mut runs = merge_half_open(intervals);
         let assigned = assigned_slot_ranges_to_prove(
             &self.config,
             latest_timestamp,
             snapshot,
-            local_address,
+            self.config.irys_signer().address(),
             placements,
         );
-        runs.sort_by_key(|&(start, end)| {
-            let contains_assigned = assigned
-                .iter()
-                .any(|range| start <= range.chunk_start && end >= range.chunk_end);
-            (
-                std::cmp::Reverse(contains_assigned),
-                std::cmp::Reverse(end - start),
-                start,
+        let deps = self.clone_deps();
+        let plan_modules = modules.clone();
+        let plan_placements = placements.to_vec();
+        let TxSweepPlan::Runs {
+            own,
+            cache_runs,
+            runs,
+        } = (match run_blocking(&self.runtime, move || {
+            plan_tx_sweep(
+                &deps,
+                &plan_modules,
+                &plan_placements,
+                tx_id,
+                data_commitment,
+                chunk_count,
+                latest_height,
+                at_capacity,
+                &assigned,
             )
-        });
-        runs.truncate(usize::from(
-            irys_types::MAX_STORED_INGRESS_PROOFS_PER_SIGNER,
-        ));
-
-        for (start, end) in runs {
-            if self.shutdown.load(Ordering::Acquire) {
+        })
+        .await
+        {
+            Ok(TxSweepPlan::AlreadyFresh) => {
+                stats.skipped += 1;
+                return ProcessResult::default();
+            }
+            Ok(plan) => plan,
+            Err(error) => {
+                let stopping = self.shutdown.load(Ordering::Acquire);
+                if !stopping {
+                    stats.failed += 1;
+                    warn!(
+                        ?data_commitment,
+                        ?error,
+                        "Failed to plan ingress-proof sweep"
+                    );
+                }
                 return ProcessResult {
-                    unattempted_runs: true,
+                    unattempted_runs: stopping,
                 };
             }
-            if *signatures_left == 0 {
+        })
+        else {
+            unreachable!()
+        };
+
+        for (start, end) in runs {
+            if self.shutdown.load(Ordering::Acquire) || *signatures_left == 0 {
                 return ProcessResult {
                     unattempted_runs: true,
                 };
@@ -776,26 +609,17 @@ impl IngressProofSweepService {
                 .chain(&own.dead)
                 .find(|proof| proof.chunk_start == start && proof.chunk_end == end)
             {
-                let block_tree = self.block_tree.clone();
-                let block_index = self.block_index.clone();
-                let db = self.db.clone();
-                let config = self.config.clone();
+                let deps = self.clone_deps();
                 let proof = proof.clone();
-                let gossip = self.gossip.clone();
-                let generation_state = self.generation_state.clone();
-                let storage_modules = self.modules.clone();
                 match self
                     .runtime
                     .spawn_blocking(move || {
                         reanchor_and_store_held_ingress_proof(
-                            &block_tree,
-                            &block_index,
-                            &db,
-                            &config,
-                            &storage_modules,
+                            deps.proof_ctx(),
+                            &deps.module_guard,
                             &proof,
-                            &gossip,
-                            &generation_state,
+                            &deps.gossip,
+                            &deps.generation_state,
                         )
                     })
                     .await
@@ -805,27 +629,26 @@ impl IngressProofSweepService {
                         match outcome {
                             StoreOutcome::Stored | StoreOutcome::Replaced => {
                                 stats.reanchored += 1;
+                                info!(
+                                    ?data_commitment,
+                                    proof.chunk_start,
+                                    proof.chunk_end,
+                                    "Reanchored held ingress proof"
+                                );
                             }
                             StoreOutcome::DroppedAsDuplicate => stats.duplicate += 1,
                             StoreOutcome::RejectedOverLimit => stats.over_limit += 1,
                         }
-                        if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
-                            info!(
-                                ?data_commitment,
-                                proof.chunk_start, proof.chunk_end, "Reanchored held ingress proof"
-                            );
-                        }
                     }
-                    Ok(Ok(None)) => stats.skipped += 1,
+                    Ok(Ok(None) | Err(IngressProofGenerationError::NodeNotStaked)) => {
+                        stats.skipped += 1;
+                    }
                     Ok(Err(IngressProofGenerationError::MigratedAnchorTooOld { .. })) => {
                         // The same index lag applies to every later tx in this tick.
                         stats.skipped += 1;
                         return ProcessResult {
                             unattempted_runs: true,
                         };
-                    }
-                    Ok(Err(IngressProofGenerationError::NodeNotStaked)) => {
-                        stats.skipped += 1;
                     }
                     Ok(Err(error)) if error.is_benign() => stats.lease_deferred += 1,
                     Ok(Err(error)) => {
@@ -863,23 +686,19 @@ impl IngressProofSweepService {
                 continue;
             };
             let build = BuildRequest {
-                db: self.db.clone(),
-                block_tree: self.block_tree.clone(),
-                block_index: self.block_index.clone(),
-                config: self.config.clone(),
-                gossip: self.gossip.clone(),
+                deps: self.clone_deps(),
                 modules: modules.clone(),
-                module_guard: self.modules.clone(),
                 placements: placements.to_vec(),
                 resolved_tip_hash: latest_hash,
                 resolved_tip_height: latest_height,
-                tx_id,
-                data_commitment,
-                data_root: cached.data_root,
-                data_size: cached.data_size,
-                chunk_start: start,
-                chunk_end: end,
-                shutdown: Arc::clone(&self.shutdown),
+                target: ProofTarget {
+                    tx_id,
+                    data_commitment,
+                    data_root: cached.data_root,
+                    data_size: cached.data_size,
+                    chunk_start: start,
+                    chunk_end: end,
+                },
                 remaining: Arc::new(AtomicU64::new(u64::from(end - start))),
                 lease: Some(lease),
                 #[cfg(test)]
@@ -887,27 +706,20 @@ impl IngressProofSweepService {
                 #[cfg(test)]
                 build_range_calls: Arc::clone(&self.build_range_calls),
             };
-            let build = match self
-                .runtime
-                .spawn_blocking(move || {
-                    let fresh = fresh_covering_proof(&build)?;
-                    Ok::<_, eyre::Report>((build, fresh))
-                })
-                .await
+            let build = match run_blocking(&self.runtime, move || {
+                let fresh = fresh_covering_proof(&build)?;
+                Ok((build, fresh))
+            })
+            .await
             {
-                Ok(Ok((build, false))) => build,
-                Ok(Ok((_build, true))) => {
+                Ok((build, false)) => build,
+                Ok((_build, true)) => {
                     stats.skipped += 1;
-                    continue;
-                }
-                Ok(Err(error)) => {
-                    stats.failed += 1;
-                    warn!(?data_commitment, ?error, "Fresh-proof recheck failed");
                     continue;
                 }
                 Err(error) => {
                     stats.failed += 1;
-                    warn!(?data_commitment, ?error, "Fresh-proof worker stopped");
+                    warn!(?data_commitment, ?error, "Fresh-proof recheck failed");
                     continue;
                 }
             };
@@ -1024,16 +836,11 @@ impl IngressProofSweepService {
         .await
     }
 
-    fn advance_cursor(&mut self, pair: (DataCommitment, H256)) {
-        self.set_cursor(Some(pair));
-    }
-
     fn set_cursor(&mut self, cursor: Option<(DataCommitment, H256)>) {
-        if self.cursor == cursor {
-            return;
+        if self.cursor != cursor {
+            self.cursor = cursor;
+            self.cursor_dirty = true;
         }
-        self.cursor = cursor;
-        self.cursor_dirty = true;
     }
 
     fn active_remaining(&self) -> u64 {
@@ -1071,26 +878,23 @@ impl IngressProofSweepService {
         }
         let db = self.db.clone();
         let cursor = self.cursor;
-        let result = self
-            .runtime
-            .spawn_blocking(move || {
-                db.update_cache_eyre(|tx| {
-                    if let Some(cursor) = cursor {
-                        let mut bytes = Vec::with_capacity(64);
-                        bytes.extend_from_slice(cursor.0.0.0.as_slice());
-                        bytes.extend_from_slice(cursor.1.0.as_slice());
-                        tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, bytes)?;
-                    } else {
-                        tx.delete::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, None)?;
-                    }
-                    Ok(())
-                })
+        match run_blocking(&self.runtime, move || {
+            db.update_cache_eyre(|tx| {
+                if let Some(cursor) = cursor {
+                    let mut bytes = Vec::with_capacity(64);
+                    bytes.extend_from_slice(cursor.0.0.0.as_slice());
+                    bytes.extend_from_slice(cursor.1.0.as_slice());
+                    tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, bytes)?;
+                } else {
+                    tx.delete::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, None)?;
+                }
+                Ok(())
             })
-            .await;
-        match result {
-            Ok(Ok(())) => self.cursor_dirty = false,
-            Ok(Err(error)) => warn!(?error, "Failed to persist ingress-proof sweep cursor"),
-            Err(error) => warn!(?error, "Ingress-proof cursor worker stopped"),
+        })
+        .await
+        {
+            Ok(()) => self.cursor_dirty = false,
+            Err(error) => warn!(?error, "Failed to persist ingress-proof sweep cursor"),
         }
     }
 }
@@ -1111,57 +915,6 @@ struct SweepWorkPage {
     units: Vec<SweepWorkUnit>,
     after_last: Option<(DataCommitment, H256)>,
     commitments_paged: u64,
-}
-
-#[derive(Default)]
-struct OwnProofs {
-    fresh: Vec<IngressProof>,
-    live_stale: Vec<IngressProof>,
-    dead: Vec<IngressProof>,
-}
-
-/// Height a same-range re-anchor would sign.
-/// The canonical tip when the block index is empty or unreadable.
-fn reanchor_signing_height(block_index: &BlockIndexReadGuard, tip_height: u64) -> u64 {
-    match block_index.read().try_latest_item() {
-        Ok(Some((height, _item))) => height,
-        Ok(None) | Err(_) => tip_height,
-    }
-}
-
-fn classify_own_proofs(
-    db: &DatabaseProvider,
-    block_tree: &BlockTreeReadGuard,
-    block_index: &BlockIndexReadGuard,
-    tx_id: H256,
-    local_address: irys_types::IrysAddress,
-    minimum: u64,
-    tip_height: u64,
-    margin: u64,
-) -> eyre::Result<OwnProofs> {
-    let proofs = db.view_cache_eyre(|tx| ingress_proofs_by_tx_signer(tx, tx_id, local_address))?;
-    // `minimum` is the canonical expiry floor. Freshness uses the signing height.
-    let signing_height = reanchor_signing_height(block_index, tip_height);
-    let mut classified = OwnProofs::default();
-    for compact in proofs {
-        match crate::anchor_validation::get_anchor_height(
-            block_tree,
-            db,
-            compact.proof.anchor,
-            true,
-        )? {
-            Some(height)
-                if height >= minimum && signing_height <= height.saturating_add(margin) =>
-            {
-                classified.fresh.push(compact.proof.clone());
-            }
-            Some(height) if height >= minimum => {
-                classified.live_stale.push(compact.proof.clone());
-            }
-            Some(_) | None => classified.dead.push(compact.proof.clone()),
-        }
-    }
-    Ok(classified)
 }
 
 fn read_cursor(db: &DatabaseProvider) -> eyre::Result<Option<(DataCommitment, H256)>> {
@@ -1212,6 +965,9 @@ fn page_sweep_work(
     commitment_limit: usize,
     tx_limit: usize,
 ) -> eyre::Result<SweepWorkPage> {
+    let in_window = |pair: (DataCommitment, H256), wrapped: bool| {
+        !next.is_some_and(|start| (!wrapped && pair < start) || (wrapped && pair >= start))
+    };
     db.view_cache_eyre(|tx| {
         let mut cursor = tx.cursor_read::<CachedDataRoots>()?;
         let mut walker = cursor.walk(next.map(|pair| pair.0))?;
@@ -1223,18 +979,15 @@ fn page_sweep_work(
         let mut wrap_next_tick = false;
         'scan: loop {
             while let Some((key, value)) = walker.next().transpose()? {
+                let mut tx_ids = value.txid_set.clone();
+                tx_ids.sort_unstable();
+                tx_ids.dedup();
                 if commitments_paged >= commitment_limit {
-                    let mut tx_ids = value.txid_set;
-                    tx_ids.sort_unstable();
-                    tx_ids.dedup();
                     let empty = tx_ids.is_empty();
-                    after_limit = tx_ids.into_iter().find_map(|tx_id| {
-                        let pair = (key, tx_id);
-                        (!next.is_some_and(|next| {
-                            (!wrapped && pair < next) || (wrapped && pair >= next)
-                        }))
-                        .then_some(pair)
-                    });
+                    after_limit = tx_ids
+                        .into_iter()
+                        .map(|tx_id| (key, tx_id))
+                        .find(|&pair| in_window(pair, wrapped));
                     if after_limit.is_none()
                         && empty
                         && !next.is_some_and(|start| wrapped && key >= start.0)
@@ -1245,14 +998,8 @@ fn page_sweep_work(
                 }
                 commitments_paged += 1;
                 last_scanned = Some(key);
-                let mut tx_ids = value.txid_set.clone();
-                tx_ids.sort_unstable();
-                tx_ids.dedup();
                 for tx_id in tx_ids {
-                    let pair = (key, tx_id);
-                    if next
-                        .is_some_and(|next| (!wrapped && pair < next) || (wrapped && pair >= next))
-                    {
+                    if !in_window((key, tx_id), wrapped) {
                         continue;
                     }
                     units.push(SweepWorkUnit {
@@ -1261,23 +1008,15 @@ fn page_sweep_work(
                         cached: value.clone(),
                     });
                     if units.len() > tx_limit {
-                        break;
+                        break 'scan;
                     }
                 }
-                if units.len() > tx_limit {
-                    break;
-                }
             }
-            if units.len() > tx_limit
-                || commitments_paged >= commitment_limit
-                || wrapped
-                || next.is_none()
-            {
+            if commitments_paged >= commitment_limit || wrapped || next.is_none() {
                 wrap_next_tick = !wrapped
                     && next.is_some()
                     && commitments_paged >= commitment_limit
-                    && after_limit.is_none()
-                    && units.len() <= tx_limit;
+                    && after_limit.is_none();
                 break;
             }
             wrapped = true;
@@ -1290,11 +1029,7 @@ fn page_sweep_work(
             None
         } else {
             after_limit
-                .or_else(|| {
-                    units
-                        .first()
-                        .map(|first| (first.data_commitment, first.tx_id))
-                })
+                .or_else(|| units.first().map(|u| (u.data_commitment, u.tx_id)))
                 .or_else(|| last_scanned.map(|key| (key, H256::repeat_byte(0xff))))
         };
         Ok(SweepWorkPage {
@@ -1305,6 +1040,9 @@ fn page_sweep_work(
     })
 }
 
+/// Streams the intersection of `CachedIngressChunkRoots` and `CachedChunksIndex`
+/// directly into coalesced `[start, end)` runs in O(runs) memory without
+/// materializing chunk roots or offset sets.
 fn cached_leaf_runs(
     db: &DatabaseProvider,
     data_commitment: DataCommitment,
@@ -1313,162 +1051,160 @@ fn cached_leaf_runs(
     shutdown: &AtomicBool,
 ) -> eyre::Result<Vec<(u32, u32)>> {
     db.view_cache_eyre(|tx| {
-        let key = CachedIngressChunkRootKey {
+        let leaf_key = CachedIngressChunkRootKey {
             data_commitment,
             address,
         };
-        let mut cursor = tx.cursor_dup_read::<CachedIngressChunkRoots>()?;
-        let mut walker = cursor.walk_dup(Some(key), None)?;
-        let mut offsets = Vec::new();
-        while let Some((walked, leaf)) = walker.next().transpose()? {
-            if shutdown.load(Ordering::Acquire) {
-                eyre::bail!("ingress-proof scan interrupted by shutdown");
-            }
-            if walked != key || u32::from(leaf.tx_offset) >= chunk_count {
-                break;
-            }
-            offsets.push(u32::from(leaf.tx_offset));
-        }
-        let mut index_cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
-        let mut index_walker = index_cursor.walk_dup(Some(data_commitment), Some(0))?;
-        let mut held = BTreeSet::new();
-        while let Some((walked, entry)) = index_walker.next().transpose()? {
-            if shutdown.load(Ordering::Acquire) {
-                eyre::bail!("ingress-proof scan interrupted by shutdown");
-            }
-            if walked != data_commitment || u32::from(entry.index) >= chunk_count {
-                break;
-            }
-            held.insert(u32::from(entry.index));
-        }
-        Ok(offsets_to_runs(
-            offsets.into_iter().filter(|offset| held.contains(offset)),
-        ))
-    })
-}
+        let mut leaf_cursor = tx.cursor_dup_read::<CachedIngressChunkRoots>()?;
+        let mut leaf_walker = leaf_cursor.walk_dup(Some(leaf_key), None)?;
+        let mut chunk_cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
+        let mut chunk_walker = chunk_cursor.walk_dup(Some(data_commitment), None)?;
 
-fn cached_index_runs(
-    db: &DatabaseProvider,
-    data_commitment: DataCommitment,
-    chunk_start: u32,
-    chunk_end: u32,
-    shutdown: &AtomicBool,
-) -> eyre::Result<Vec<(u32, u32)>> {
-    db.view_cache_eyre(|tx| {
-        let mut cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
-        let mut walker = cursor.walk_dup(Some(data_commitment), Some(chunk_start))?;
-        let mut offsets = Vec::new();
-        while let Some((walked, entry)) = walker.next().transpose()? {
+        let mut next_leaf = || -> eyre::Result<Option<u32>> {
+            let Some((walked, leaf)) = leaf_walker.next().transpose()? else {
+                return Ok(None);
+            };
             if shutdown.load(Ordering::Acquire) {
                 eyre::bail!("ingress-proof scan interrupted by shutdown");
             }
-            if walked != data_commitment {
-                break;
+            let offset = u32::from(leaf.tx_offset);
+            Ok((walked == leaf_key && offset < chunk_count).then_some(offset))
+        };
+        let mut next_chunk = || -> eyre::Result<Option<u32>> {
+            let Some((walked, entry)) = chunk_walker.next().transpose()? else {
+                return Ok(None);
+            };
+            if shutdown.load(Ordering::Acquire) {
+                eyre::bail!("ingress-proof scan interrupted by shutdown");
             }
             let offset = u32::from(entry.index);
-            if offset >= chunk_end {
-                break;
+            Ok((walked == data_commitment && offset < chunk_count).then_some(offset))
+        };
+
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut leaf_off = next_leaf()?;
+        let mut chunk_off = next_chunk()?;
+        while let (Some(l), Some(c)) = (leaf_off, chunk_off) {
+            match l.cmp(&c) {
+                std::cmp::Ordering::Less => leaf_off = next_leaf()?,
+                std::cmp::Ordering::Greater => chunk_off = next_chunk()?,
+                std::cmp::Ordering::Equal => {
+                    if let Some(last) = runs.last_mut()
+                        && l <= last.1
+                    {
+                        last.1 = last.1.max(l + 1);
+                    } else {
+                        runs.push((l, l + 1));
+                    }
+                    leaf_off = next_leaf()?;
+                    chunk_off = next_chunk()?;
+                }
             }
-            offsets.push(offset);
         }
-        Ok(offsets_to_runs(offsets))
+        Ok(runs)
     })
 }
 
-fn offsets_to_runs(offsets: impl IntoIterator<Item = u32>) -> Vec<(u32, u32)> {
-    let mut runs = Vec::new();
-    let mut start = None;
-    let mut previous = None;
-    for offset in offsets {
-        if previous.is_some_and(|previous| offset != previous + 1) {
-            runs.push((
-                start.take().expect("run has a start"),
-                previous.expect("run has an end") + 1,
-            ));
-        }
-        start.get_or_insert(offset);
-        previous = Some(offset);
-    }
-    if let (Some(start), Some(end)) = (start, previous) {
-        runs.push((start, end + 1));
-    }
-    runs
+enum TxSweepPlan {
+    AlreadyFresh,
+    Runs {
+        own: OwnProofs,
+        cache_runs: Vec<(u32, u32)>,
+        runs: Vec<(u32, u32)>,
+    },
 }
 
-fn merge_half_open(mut intervals: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    intervals.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::new();
-    for (start, end) in intervals {
-        if start >= end {
-            continue;
-        }
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    merged
-}
-
-fn cached_body_still_unpersisted(
-    db: &DatabaseProvider,
-    modules: &StorageModulesReadGuard,
+#[expect(clippy::too_many_arguments)]
+fn plan_tx_sweep(
+    deps: &SweepDeps,
+    modules: &[Arc<StorageModule>],
+    placements: &[(u64, u32)],
+    tx_id: H256,
     data_commitment: DataCommitment,
-    shutdown: &AtomicBool,
-) -> eyre::Result<bool> {
-    let offsets = db.view_cache_eyre(|tx| {
-        let mut cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
-        let mut walker = cursor.walk_dup(Some(data_commitment), None)?;
-        let mut offsets = BTreeSet::new();
-        while let Some((key, entry)) = walker.next().transpose()? {
-            if shutdown.load(Ordering::Acquire) {
-                eyre::bail!("ingress-proof scan interrupted by shutdown");
-            }
-            if key != data_commitment {
-                break;
-            }
-            offsets.insert(entry.index);
-        }
-        Ok(offsets)
-    })?;
-    if offsets.is_empty() {
-        return Ok(false);
+    chunk_count: u32,
+    latest_height: u64,
+    at_capacity: bool,
+    assigned: &[crate::ingress_proof_coverage::SlotRange],
+) -> eyre::Result<TxSweepPlan> {
+    let local_address = deps.config.irys_signer().address();
+    let expiry = u64::from(
+        deps.config
+            .consensus
+            .mempool
+            .ingress_proof_anchor_expiry_depth,
+    );
+    let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
+        latest_height.saturating_add(1),
+        &deps.config,
+    );
+    let own = deps
+        .proof_ctx()
+        .classify_own_proofs(tx_id, minimum, latest_height, expiry / 2)?;
+    if own
+        .fresh
+        .iter()
+        .any(|proof| proof.chunk_start == 0 && proof.chunk_end >= chunk_count)
+    {
+        return Ok(TxSweepPlan::AlreadyFresh);
     }
-    let modules = modules.read().clone();
-    let mut placed = BTreeSet::new();
-    let mut unpersisted = BTreeSet::new();
-    for module in modules.iter() {
-        if shutdown.load(Ordering::Acquire) {
-            eyre::bail!("ingress-proof scan interrupted by shutdown");
-        }
-        let status = module.chunk_placement_status(data_commitment, &offsets)?;
-        placed.extend(status.placed);
-        unpersisted.extend(status.unpersisted);
-    }
-    Ok(!unpersisted.is_empty() || offsets.iter().any(|offset| !placed.contains(offset)))
+    let mut intervals = live_submit_module_intervals(
+        modules,
+        data_commitment,
+        placements,
+        0,
+        chunk_count,
+        Some(&deps.shutdown),
+    )?;
+    let include_cache = !at_capacity
+        || cached_bodies_unpersisted_in_range(
+            &deps.db,
+            &deps.module_guard,
+            data_commitment,
+            None,
+            None,
+            Some(&deps.shutdown),
+        )?;
+    let cache_runs = if include_cache {
+        let runs = cached_leaf_runs(
+            &deps.db,
+            data_commitment,
+            local_address,
+            chunk_count,
+            &deps.shutdown,
+        )?;
+        intervals.extend(runs.iter().copied());
+        runs
+    } else {
+        Vec::new()
+    };
+    let mut runs = merge_half_open(intervals);
+    runs.sort_by_key(|&(start, end)| {
+        let contains_assigned = assigned
+            .iter()
+            .any(|range| start <= range.chunk_start && end >= range.chunk_end);
+        (
+            std::cmp::Reverse(contains_assigned),
+            std::cmp::Reverse(end - start),
+            start,
+        )
+    });
+    runs.truncate(usize::from(
+        irys_types::MAX_STORED_INGRESS_PROOFS_PER_SIGNER,
+    ));
+    Ok(TxSweepPlan::Runs {
+        own,
+        cache_runs,
+        runs,
+    })
 }
 
 struct BuildRequest {
-    db: DatabaseProvider,
-    block_tree: BlockTreeReadGuard,
-    block_index: BlockIndexReadGuard,
-    config: Config,
-    gossip: UnboundedSender<Traced<GossipBroadcastMessageV2>>,
+    deps: SweepDeps,
     modules: Vec<Arc<StorageModule>>,
-    module_guard: StorageModulesReadGuard,
     placements: Vec<(u64, u32)>,
     resolved_tip_hash: H256,
     resolved_tip_height: u64,
-    tx_id: H256,
-    data_commitment: DataCommitment,
-    data_root: irys_types::DataRoot,
-    data_size: u64,
-    chunk_start: u32,
-    chunk_end: u32,
-    shutdown: Arc<AtomicBool>,
+    target: ProofTarget,
     remaining: Arc<AtomicU64>,
     lease: Option<IngressProofGenerationLease>,
     #[cfg(test)]
@@ -1491,8 +1227,10 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
             body_chunks: 0,
         });
     }
+    let ctx = request.deps.proof_ctx();
+    let target = request.target;
     // Index lag before the fold reads no leaves. The sign step reads the index again.
-    match latest_migrated_anchor(&request.block_tree, &request.block_index, &request.config) {
+    match ctx.latest_migrated_anchor() {
         Ok(_anchor) => {}
         Err(IngressProofGenerationError::MigratedAnchorTooOld { .. }) => {
             return Ok(BuildResult {
@@ -1501,209 +1239,110 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
             });
         }
         Err(error) => return Err(error.into()),
-    };
-    let geometry = request.config.data_tree_geometry();
+    }
+    let geometry = request.deps.config.data_tree_geometry();
     let mut body_chunks = 0_u64;
-    let root = if let Some(root) = reusable_ingress_root(&request, &generation_state)? {
+    let root = if let Some(root) = ctx.find_reusable_root(&generation_state, target)? {
         request.remaining.store(0, Ordering::Release);
         root
     } else {
         let mut builder = irys_data_tree::IngressTreeBuilder::new(
             geometry,
-            request.data_commitment.into(),
-            request.data_size,
-            request.config.irys_signer().address().0.0,
-            request.chunk_start,
-            request.chunk_end,
+            target.data_commitment.into(),
+            target.data_size,
+            request.deps.config.irys_signer().address().0.0,
+            target.chunk_start,
+            target.chunk_end,
         )?;
-        let shutdown = Arc::clone(&request.shutdown);
-        for_leaf_batches(
-            request.chunk_start,
-            request.chunk_end,
-            &shutdown,
-            |batch_start, batch_end| {
-                #[cfg(test)]
-                if let Some(observer) = &request.batch_observer {
-                    observer(batch_start, batch_end);
-                }
-                if request.shutdown.load(Ordering::Acquire) {
-                    eyre::bail!("ingress-proof build interrupted by shutdown");
-                }
-                let mut roots = load_cached_chunk_root_batch(&request, batch_start, batch_end)?;
-                fill_module_leaf_batch(
-                    &request,
+        let mut batch_start = target.chunk_start;
+        while batch_start < target.chunk_end {
+            if request.deps.shutdown.load(Ordering::Acquire) {
+                eyre::bail!("ingress-proof build interrupted by shutdown");
+            }
+            let batch_end = batch_start
+                .saturating_add(LARGE_BUILD_LEAF_BATCH)
+                .min(target.chunk_end);
+            #[cfg(test)]
+            if let Some(observer) = &request.batch_observer {
+                observer(batch_start, batch_end);
+            }
+            let mut roots = request.deps.db.view_cache_eyre(|tx| {
+                cached_ingress_chunk_roots_in_range(
+                    tx.inner(),
+                    target.data_commitment,
+                    request.deps.config.irys_signer().address(),
                     batch_start,
                     batch_end,
-                    &mut roots,
-                    &mut body_chunks,
+                    None,
+                )
+            })?;
+            fill_module_leaf_batch(
+                &request,
+                batch_start,
+                batch_end,
+                &mut roots,
+                &mut body_chunks,
+            )?;
+            for offset in batch_start..batch_end {
+                let root = roots.remove(&offset).ok_or_else(|| {
+                    eyre::eyre!("missing held ingress chunk root at offset {offset}")
+                })?;
+                builder.push_signer_chunk_root(
+                    root.0.into(),
+                    geometry.chunk_len(target.data_size, offset)?,
                 )?;
-                for offset in batch_start..batch_end {
-                    let root = roots.remove(&offset).ok_or_else(|| {
-                        eyre::eyre!("missing held ingress chunk root at offset {offset}")
-                    })?;
-                    builder.push_signer_chunk_root(
-                        root.0.into(),
-                        geometry.chunk_len(request.data_size, offset)?,
-                    )?;
-                }
-                request
-                    .remaining
-                    .store(u64::from(request.chunk_end - batch_end), Ordering::Release);
-                Ok(())
-            },
-        )?;
+            }
+            request
+                .remaining
+                .store(u64::from(target.chunk_end - batch_end), Ordering::Release);
+            batch_start = batch_end;
+        }
         builder.finish()?.into()
     };
-    if request.shutdown.load(Ordering::Acquire) {
+    if request.deps.shutdown.load(Ordering::Acquire) {
         eyre::bail!("ingress-proof build interrupted by shutdown");
     }
-    let readiness = revalidate_build_request(&mut request)?;
-    if readiness.fresh {
+    let revalidated = ctx.revalidate_held_range(
+        &request.deps.module_guard,
+        target,
+        Some((
+            request.resolved_tip_hash,
+            request.resolved_tip_height,
+            &request.placements,
+        )),
+        Some(&request.deps.shutdown),
+    )?;
+    if fresh_covering_proof_at_height(&request, revalidated.tip_height)? {
         return Ok(BuildResult {
             disposition: BuildDisposition::SkippedFresh,
             body_chunks,
         });
     }
-    let signer = request.config.irys_signer();
-    // The ingress root does not include the anchor. Sign with the index anchor from this read.
-    let (anchor_height, anchor) =
-        match latest_migrated_anchor(&request.block_tree, &request.block_index, &request.config) {
-            Ok(anchor) => anchor,
-            Err(IngressProofGenerationError::MigratedAnchorTooOld { .. }) => {
-                generation_state.remember_finished_ingress_root(
-                    request.tx_id,
-                    request.data_commitment,
-                    request.data_root,
-                    request.data_size,
-                    request.chunk_start,
-                    request.chunk_end,
-                    root,
-                );
-                return Ok(BuildResult {
-                    disposition: BuildDisposition::SkippedAnchorLag,
-                    body_chunks,
-                });
-            }
-            Err(error) => return Err(error.into()),
-        };
-    let proof = generate_ingress_proof_from_root(
-        &signer,
-        request.tx_id,
-        request.data_root,
-        request.data_size,
-        request.chunk_start,
-        request.chunk_end,
-        root,
-        request.config.consensus.chain_id,
-        anchor,
-    )?;
-    let expiry = u64::from(
-        request
-            .config
-            .consensus
-            .mempool
-            .ingress_proof_anchor_expiry_depth,
-    );
     let tip_height = request
+        .deps
         .block_tree
         .latest_canonical_block_height()
-        .unwrap_or(readiness.tip_height)
-        .max(readiness.tip_height);
-    let store_tip_height = std::cell::Cell::new(None);
-    let outcome = match crate::chunk_ingress_service::chunks::store_ingress_proof_with_pre_write(
-        &request.db,
-        request.tx_id,
-        signer.address(),
-        proof.anchor,
-        Some(anchor_height),
-        |anchor| {
-            crate::anchor_validation::get_anchor_height(
-                &request.block_tree,
-                &request.db,
-                anchor,
-                true,
-            )
-        },
-        || {
-            // Sample the tip before the cache write. The check below is arithmetic.
-            #[cfg(test)]
-            crate::chunk_ingress_service::ingress_proofs::invoke_store_tip_sample_hook();
-            store_tip_height.set(Some(live_tip_height(&request.block_tree)?));
-            Ok(())
-        },
-        |tx, anchor_heights| {
-            let sampled_tip = store_tip_height
-                .get()
-                .expect("signing tip is sampled before the cache write");
-            select_migrated_anchor(sampled_tip, anchor_height, proof.anchor, &request.config)
-                .map_err(eyre::Report::new)?;
-            let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
-                sampled_tip.max(tip_height).saturating_add(1),
-                &request.config,
-            );
-            irys_database::store_ingress_proof_checked(
-                tx,
-                &proof,
-                &signer,
-                &request.config.data_tree_geometry(),
-                Some(anchor_height),
-                minimum,
-                expiry / 2,
-                |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
-            )
-        },
+        .unwrap_or(revalidated.tip_height)
+        .max(revalidated.tip_height);
+    let (proof, outcome) = match ctx.sign_store_and_gossip(
+        &generation_state,
+        target,
+        root,
+        tip_height,
+        &request.deps.gossip,
+        |_| Ok(()),
     ) {
-        Ok(outcome) => {
-            generation_state.forget_finished_ingress_root(
-                request.tx_id,
-                request.chunk_start,
-                request.chunk_end,
-            );
-            outcome
-        }
-        Err(error) if is_migrated_anchor_lag(&error) => {
-            generation_state.remember_finished_ingress_root(
-                request.tx_id,
-                request.data_commitment,
-                request.data_root,
-                request.data_size,
-                request.chunk_start,
-                request.chunk_end,
-                proof.ingress_root,
-            );
+        Ok(res) => res,
+        Err(IngressProofGenerationError::MigratedAnchorTooOld { .. }) => {
             return Ok(BuildResult {
                 disposition: BuildDisposition::SkippedAnchorLag,
                 body_chunks,
             });
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
     if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
-        if let Err(error) = reject_if_stored_anchor_misses_live_signing_floor(
-            &request.block_tree,
-            &request.config,
-            anchor_height,
-            proof.anchor,
-        ) {
-            if matches!(
-                error,
-                IngressProofGenerationError::MigratedAnchorTooOld { .. }
-            ) {
-                return Ok(BuildResult {
-                    disposition: BuildDisposition::SkippedAnchorLag,
-                    body_chunks,
-                });
-            }
-            return Err(error.into());
-        }
-        gossip_ingress_proof(
-            &request.gossip,
-            &proof,
-            &request.block_tree,
-            &request.db,
-            &request.config,
-        );
-        info!(proof.data_commitment = ?request.data_commitment, proof.chunk_start, proof.chunk_end, "Stored swept ingress proof");
+        info!(proof.data_commitment = ?target.data_commitment, proof.chunk_start, proof.chunk_end, "Stored swept ingress proof");
     }
     Ok(BuildResult {
         disposition: BuildDisposition::Stored(outcome),
@@ -1711,36 +1350,9 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
     })
 }
 
-fn is_migrated_anchor_lag(error: &eyre::Report) -> bool {
-    error
-        .downcast_ref::<IngressProofGenerationError>()
-        .is_some_and(|error| {
-            matches!(
-                error,
-                IngressProofGenerationError::MigratedAnchorTooOld { .. }
-            )
-        })
-}
-
-fn for_leaf_batches(
-    mut start: u32,
-    end: u32,
-    shutdown: &AtomicBool,
-    mut process: impl FnMut(u32, u32) -> eyre::Result<()>,
-) -> eyre::Result<()> {
-    while start < end {
-        if shutdown.load(Ordering::Acquire) {
-            eyre::bail!("ingress-proof build interrupted by shutdown");
-        }
-        let batch_end = start.saturating_add(LARGE_BUILD_LEAF_BATCH).min(end);
-        process(start, batch_end)?;
-        start = batch_end;
-    }
-    Ok(())
-}
-
 fn fresh_covering_proof(request: &BuildRequest) -> eyre::Result<bool> {
     let latest = request
+        .deps
         .block_tree
         .read()
         .get_latest_canonical_entry()
@@ -1749,191 +1361,27 @@ fn fresh_covering_proof(request: &BuildRequest) -> eyre::Result<bool> {
 }
 
 fn fresh_covering_proof_at_height(request: &BuildRequest, latest: u64) -> eyre::Result<bool> {
-    let signer = request.config.irys_signer();
-    let proofs = request
-        .db
-        .view_cache_eyre(|tx| ingress_proofs_by_tx_signer(tx, request.tx_id, signer.address()))?;
     let expiry = u64::from(
         request
+            .deps
             .config
             .consensus
             .mempool
             .ingress_proof_anchor_expiry_depth,
     );
     // The next block includes an anchor at or above this height. The margin uses the signing height.
-    let signing_height = reanchor_signing_height(&request.block_index, latest);
+    let signing_height = reanchor_signing_height(&request.deps.block_index, latest);
     let floor = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
         latest.saturating_add(1),
-        &request.config,
+        &request.deps.config,
     );
-    for compact in proofs {
-        if compact.proof.chunk_start <= request.chunk_start
-            && compact.proof.chunk_end >= request.chunk_end
-        {
-            let height = crate::anchor_validation::get_anchor_height(
-                &request.block_tree,
-                &request.db,
-                compact.proof.anchor,
-                true,
-            )?;
-            if height.is_some_and(|height| {
-                height >= floor && signing_height <= height.saturating_add(expiry / 2)
-            }) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn reusable_ingress_root(
-    request: &BuildRequest,
-    generation_state: &IngressProofGenerationState,
-) -> eyre::Result<Option<irys_types::IngressRoot>> {
-    if let Some(root) = generation_state.finished_ingress_root(
-        request.tx_id,
-        request.data_commitment,
-        request.data_root,
-        request.data_size,
-        request.chunk_start,
-        request.chunk_end,
-    ) {
-        return Ok(Some(root));
-    }
-    let signer = request.config.irys_signer().address();
-    request.db.view_cache_eyre(|tx| {
-        let Some(cached) = tx.get::<CachedDataRoots>(request.data_commitment)? else {
-            return Ok(None);
-        };
-        if cached.data_root != request.data_root
-            || cached.data_size != request.data_size
-            || !cached.txid_set.contains(&request.tx_id)
-        {
-            return Ok(None);
-        }
-        let mut tx_ids = cached.txid_set;
-        tx_ids.sort_unstable();
-        tx_ids.dedup();
-        for tx_id in tx_ids {
-            if tx_id == request.tx_id {
-                continue;
-            }
-            for compact in ingress_proofs_by_tx_signer(tx, tx_id, signer)? {
-                let proof = compact.proof.clone();
-                if proof.data_root == request.data_root
-                    && proof.data_size == request.data_size
-                    && proof.chunk_start == request.chunk_start
-                    && proof.chunk_end == request.chunk_end
-                {
-                    return Ok(Some(proof.ingress_root));
-                }
-            }
-        }
-        Ok(None)
-    })
-}
-
-struct BuildReadiness {
-    /// Canonical tip height. Placement and the store expiry floor use this height.
-    tip_height: u64,
-    fresh: bool,
-}
-
-fn revalidate_build_request(request: &mut BuildRequest) -> eyre::Result<BuildReadiness> {
-    let cached = request
-        .db
-        .view_cache_eyre(|tx| Ok(tx.get::<CachedDataRoots>(request.data_commitment)?))?
-        .ok_or_else(|| eyre::eyre!("cached data root was removed"))?;
-    eyre::ensure!(
-        cached.txid_set.contains(&request.tx_id)
-            && cached.data_root == request.data_root
-            && cached.data_size == request.data_size,
-        "cached data root no longer matches the transaction"
-    );
-    let (latest_hash, latest_height, snapshot) = {
-        let tree = request.block_tree.read();
-        let latest = tree.get_latest_canonical_entry();
-        (
-            latest.block_hash(),
-            latest.height(),
-            tree.canonical_epoch_snapshot(),
-        )
-    };
-    eyre::ensure!(
-        snapshot.is_staked(request.config.irys_signer().address()),
-        "local signer is no longer staked"
-    );
-    let placements = if (latest_hash, latest_height)
-        == (request.resolved_tip_hash, request.resolved_tip_height)
-    {
-        request.placements.clone()
-    } else {
-        crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
-            &[request.tx_id],
-            request.data_size,
-            latest_hash,
-            latest_height,
-            &request.config,
-            &request.block_tree,
-            &request.db,
-            &snapshot,
-        )?
-    };
-    eyre::ensure!(
-        !placements.is_empty(),
-        "transaction has no live Submit placement"
-    );
-    let modules = live_submit_modules(&request.module_guard, &snapshot);
-    let mut intervals = live_submit_module_intervals(
-        &modules,
-        request.data_commitment,
-        &placements,
-        request.chunk_start,
-        request.chunk_end,
-        Some(&request.shutdown),
-    )?;
-    intervals.extend(cached_index_runs(
-        &request.db,
-        request.data_commitment,
-        request.chunk_start,
-        request.chunk_end,
-        &request.shutdown,
-    )?);
-    let intervals = merge_half_open(intervals);
-    eyre::ensure!(
-        intervals
-            .iter()
-            .any(|&(start, end)| { start <= request.chunk_start && end >= request.chunk_end }),
-        "ingress proof range is no longer held"
-    );
-    Ok(BuildReadiness {
-        tip_height: latest_height,
-        fresh: fresh_covering_proof_at_height(request, latest_height)?,
-    })
-}
-
-fn load_cached_chunk_root_batch(
-    request: &BuildRequest,
-    start: u32,
-    end: u32,
-) -> eyre::Result<BTreeMap<u32, H256>> {
-    request.db.view_cache_eyre(|tx| {
-        let key = CachedIngressChunkRootKey {
-            data_commitment: request.data_commitment,
-            address: request.config.irys_signer().address(),
-        };
-        let mut cursor = tx.cursor_dup_read::<CachedIngressChunkRoots>()?;
-        let mut walker = cursor.walk_dup(Some(key), Some(start))?;
-        let mut roots = BTreeMap::new();
-        while let Some((walked, cached)) = walker.next().transpose()? {
-            let offset = u32::from(cached.tx_offset);
-            if walked != key || offset >= end {
-                break;
-            }
-            roots.insert(offset, cached.signer_chunk_root);
-        }
-        Ok(roots)
-    })
+    request.deps.proof_ctx().has_covering_local_proof(
+        request.target.tx_id,
+        request.target.chunk_start,
+        request.target.chunk_end,
+        floor,
+        Some((signing_height, expiry / 2)),
+    )
 }
 
 fn fill_module_leaf_batch(
@@ -1943,131 +1391,91 @@ fn fill_module_leaf_batch(
     roots: &mut BTreeMap<u32, H256>,
     body_chunks: &mut u64,
 ) -> eyre::Result<()> {
-    for module in &request.modules {
-        let Some(assignment) = module.partition_assignment() else {
-            continue;
-        };
-        let Some(slot) = assignment
-            .slot_index
-            .and_then(|slot| u64::try_from(slot).ok())
-        else {
-            continue;
-        };
-        let width = module.partition_chunks();
-        let slot_start = slot
-            .checked_mul(width)
-            .ok_or_else(|| eyre::eyre!("slot offset overflow"))?;
-        let slot_end = slot_start
-            .checked_add(width)
-            .ok_or_else(|| eyre::eyre!("slot end overflow"))?;
-        let read_limit = u32::try_from(
-            (module.config.node_config.storage.entropy_sweep_max_bytes
-                / module.config.consensus.chunk_size.max(1))
-            .max(1)
-            .min(u64::from(MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK)),
-        )?;
-        for &(submit_start, placement_chunks) in &request.placements {
-            if end > placement_chunks {
-                continue;
-            }
-            let placement_start = submit_start
-                .checked_add(u64::from(start))
-                .ok_or_else(|| eyre::eyre!("Submit placement start overflow"))?;
-            let placement_end = submit_start
-                .checked_add(u64::from(end))
-                .ok_or_else(|| eyre::eyre!("Submit placement end overflow"))?;
-            let global_start = placement_start.max(slot_start);
-            let global_end = placement_end.min(slot_end);
-            if global_start >= global_end {
-                continue;
-            }
-            let partition_start = u32::try_from(global_start - slot_start)?;
-            let partition_end = u32::try_from(global_end - slot_start - 1)?;
-            for persisted in module.persisted_owned_ranges(
-                request.data_commitment,
-                irys_types::partition_chunk_offset_ii!(partition_start, partition_end),
-            )? {
-                let mut read_start = persisted.start().0;
-                while read_start <= persisted.end().0 {
-                    if request.shutdown.load(Ordering::Acquire) {
-                        eyre::bail!("ingress-proof build interrupted by shutdown");
-                    }
-                    while read_start <= persisted.end().0 {
-                        let tx_offset =
-                            u32::try_from(slot_start + u64::from(read_start) - submit_start)?;
-                        if !roots.contains_key(&tx_offset) {
-                            break;
-                        }
-                        if read_start == u32::MAX {
-                            break;
-                        }
-                        read_start += 1;
-                    }
-                    if read_start > persisted.end().0 {
-                        break;
-                    }
-                    let mut read_end = read_start;
-                    while read_end < persisted.end().0 && read_end - read_start + 1 < read_limit {
-                        let next = read_end + 1;
-                        let tx_offset = u32::try_from(slot_start + u64::from(next) - submit_start)?;
-                        if roots.contains_key(&tx_offset) {
-                            break;
-                        }
-                        read_end = next;
-                    }
-                    let loaded = module.read_durable_bodies(
-                        PartitionChunkOffset::from(read_start),
-                        PartitionChunkOffset::from(read_end),
-                    )?;
-                    for (index, body) in loaded.into_iter().enumerate() {
-                        let partition_offset = read_start + u32::try_from(index)?;
-                        let tx_offset =
-                            u32::try_from(slot_start + u64::from(partition_offset) - submit_start)?;
-                        let Some(body) = body else {
-                            continue;
-                        };
-                        if body.data_commitment(&request.config.data_tree_geometry())
-                            != request.data_commitment
-                            || body.tx_offset != TxChunkOffset::from(tx_offset)
-                        {
-                            continue;
-                        }
-                        if let Err(error) =
-                            crate::chunk_ingress_service::chunks::verify_anchored_chunk(
-                                &request.config.data_tree_geometry(),
-                                request.data_commitment,
-                                request.data_size,
-                                &body,
-                            )
-                        {
-                            warn!(
-                                ?error,
-                                ?request.data_commitment,
-                                tx_offset,
-                                partition_offset,
-                                "Skipping invalid durable body during ingress-proof sweep"
-                            );
-                            continue;
-                        }
-                        roots.insert(
-                            tx_offset,
-                            generate_signer_chunk_root(
-                                &request.config.data_tree_geometry(),
-                                &body.bytes.0,
-                                request.config.irys_signer().address(),
-                            )?,
-                        );
-                        *body_chunks += 1;
-                    }
-                    if read_end == u32::MAX {
-                        break;
-                    }
-                    read_start = read_end + 1;
+    let geometry = request.deps.config.data_tree_geometry();
+    let local_address = request.deps.config.irys_signer().address();
+    for_each_persisted_submit_range(
+        &request.modules,
+        request.target.data_commitment,
+        &request.placements,
+        start,
+        end,
+        Some(&request.deps.shutdown),
+        |module, slot_start, submit_start, persisted| {
+            let read_limit = u32::try_from(
+                (module.config.node_config.storage.entropy_sweep_max_bytes
+                    / module.config.consensus.chunk_size.max(1))
+                .max(1)
+                .min(u64::from(MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK)),
+            )?;
+            let tx_offset_for = |part: u32| -> eyre::Result<u32> {
+                Ok(u32::try_from(slot_start + u64::from(part) - submit_start)?)
+            };
+            let mut read_start = persisted.start().0;
+            while read_start <= persisted.end().0 {
+                if request.deps.shutdown.load(Ordering::Acquire) {
+                    eyre::bail!("ingress-proof build interrupted by shutdown");
                 }
+                while read_start <= persisted.end().0
+                    && roots.contains_key(&tx_offset_for(read_start)?)
+                {
+                    if read_start == u32::MAX {
+                        break;
+                    }
+                    read_start += 1;
+                }
+                if read_start > persisted.end().0 || roots.contains_key(&tx_offset_for(read_start)?)
+                {
+                    break;
+                }
+                let mut read_end = read_start;
+                while read_end < persisted.end().0
+                    && read_end - read_start + 1 < read_limit
+                    && !roots.contains_key(&tx_offset_for(read_end + 1)?)
+                {
+                    read_end += 1;
+                }
+                let loaded = module.read_durable_bodies(
+                    PartitionChunkOffset::from(read_start),
+                    PartitionChunkOffset::from(read_end),
+                )?;
+                for (index, body) in loaded.into_iter().enumerate() {
+                    let Some(body) = body else { continue };
+                    let partition_offset = read_start + u32::try_from(index)?;
+                    let tx_offset = tx_offset_for(partition_offset)?;
+                    if body.data_commitment(&geometry) != request.target.data_commitment
+                        || body.tx_offset != TxChunkOffset::from(tx_offset)
+                    {
+                        continue;
+                    }
+                    if let Err(error) = crate::chunk_ingress_service::chunks::verify_anchored_chunk(
+                        &geometry,
+                        request.target.data_commitment,
+                        request.target.data_size,
+                        &body,
+                    ) {
+                        warn!(
+                            ?error,
+                            ?request.target.data_commitment,
+                            tx_offset,
+                            partition_offset,
+                            "Skipping invalid durable body during ingress-proof sweep"
+                        );
+                        continue;
+                    }
+                    roots.insert(
+                        tx_offset,
+                        generate_signer_chunk_root(&geometry, &body.bytes.0, local_address)?,
+                    );
+                    *body_chunks += 1;
+                }
+                if read_end == u32::MAX {
+                    break;
+                }
+                read_start = read_end + 1;
             }
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 fn classify_store_outcome(outcome: StoreOutcome, stats: &mut SweepStats) {
@@ -2075,15 +1483,6 @@ fn classify_store_outcome(outcome: StoreOutcome, stats: &mut SweepStats) {
         StoreOutcome::Stored | StoreOutcome::Replaced => stats.stored += 1,
         StoreOutcome::DroppedAsDuplicate => stats.duplicate += 1,
         StoreOutcome::RejectedOverLimit => stats.over_limit += 1,
-    }
-}
-
-fn classify_build_disposition(disposition: BuildDisposition, stats: &mut SweepStats) {
-    match disposition {
-        BuildDisposition::Stored(outcome) => classify_store_outcome(outcome, stats),
-        BuildDisposition::SkippedFresh | BuildDisposition::SkippedAnchorLag => {
-            stats.skipped += 1;
-        }
     }
 }
 
@@ -2361,13 +1760,8 @@ mod tests {
                 (latest.block_hash(), latest.height())
             };
             BuildRequest {
-                db: self.service.db.clone(),
-                block_tree: self.service.block_tree.clone(),
-                block_index: self.service.block_index.clone(),
-                config: self.service.config.clone(),
-                gossip: self.service.gossip.clone(),
+                deps: self.service.clone_deps(),
                 modules: Vec::new(),
-                module_guard: self.service.modules.clone(),
                 placements: vec![(
                     0,
                     self.service
@@ -2378,13 +1772,14 @@ mod tests {
                 )],
                 resolved_tip_hash,
                 resolved_tip_height,
-                tx_id: cached.txid_set[0],
-                data_commitment,
-                data_root: cached.data_root,
-                data_size: cached.data_size,
-                chunk_start,
-                chunk_end,
-                shutdown: Arc::clone(&self.service.shutdown),
+                target: ProofTarget {
+                    tx_id: cached.txid_set[0],
+                    data_commitment,
+                    data_root: cached.data_root,
+                    data_size: cached.data_size,
+                    chunk_start,
+                    chunk_end,
+                },
                 remaining: Arc::new(AtomicU64::new(u64::from(chunk_end - chunk_start))),
                 lease: self.service.generation_state.try_acquire(
                     cached.txid_set[0],
@@ -3195,7 +2590,7 @@ mod tests {
         assert!(!result.unattempted_runs);
         fixture
             .service
-            .advance_cursor((commitment, cached.txid_set[0]));
+            .set_cursor(Some((commitment, cached.txid_set[0])));
         assert_eq!(
             fixture.service.cursor,
             Some((commitment, cached.txid_set[0]))
@@ -3960,12 +3355,12 @@ mod tests {
         fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
 
         let mut request = fixture.build_request(commitment, &cached, 0, 2);
-        request.tx_id = target_tx;
+        request.target.tx_id = target_tx;
         request.lease = fixture.service.generation_state.try_acquire(
             target_tx,
             commitment,
-            request.chunk_start,
-            request.chunk_end,
+            request.target.chunk_start,
+            request.target.chunk_end,
         );
         let error = match build_range(request) {
             Ok(_) => panic!("unheld bytes cannot authorize a root copy"),
@@ -4280,10 +3675,7 @@ mod tests {
         let (indexed_hash, _, tip_hash) = fixture.migrated_parent_under_tip(cached.txid_set[0], 2);
         let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
         let refreshed = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
+            fixture.service.proof_ctx(),
             &fixture.service.modules,
             &proof,
             &fixture.service.gossip,
@@ -4624,10 +4016,7 @@ mod tests {
         let tip = fixture.push_child(Some(cached.txid_set[0]), 2);
         let proof = fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
         let lagged = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
+            fixture.service.proof_ctx(),
             &fixture.service.modules,
             &proof,
             &fixture.service.gossip,
@@ -4644,10 +4033,7 @@ mod tests {
 
         fixture.index_block(parent, 5);
         let refreshed = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
+            fixture.service.proof_ctx(),
             &fixture.service.modules,
             &proof,
             &fixture.service.gossip,
@@ -4691,10 +4077,7 @@ mod tests {
         );
 
         let lagged = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
+            fixture.service.proof_ctx(),
             &fixture.service.modules,
             &proof,
             &fixture.service.gossip,
@@ -4732,10 +4115,7 @@ mod tests {
         promoted.tip_advance_hook(cached.txid_set[0], 2, true)(0, 2);
         assert!(
             reanchor_and_store_held_ingress_proof(
-                &promoted.service.block_tree,
-                &promoted.service.block_index,
-                &promoted.service.db,
-                &promoted.service.config,
+                promoted.service.proof_ctx(),
                 &promoted.service.modules,
                 &proof,
                 &promoted.service.gossip,
@@ -4755,10 +4135,7 @@ mod tests {
         })?;
         assert!(
             reanchor_and_store_held_ingress_proof(
-                &unheld.service.block_tree,
-                &unheld.service.block_index,
-                &unheld.service.db,
-                &unheld.service.config,
+                unheld.service.proof_ctx(),
                 &unheld.service.modules,
                 &proof,
                 &unheld.service.gossip,
@@ -4818,18 +4195,11 @@ mod tests {
             tip_height.saturating_sub(expiry) == 0,
             "the original anchor must stay inside the canonical expiry window"
         );
-        let address = fixture.service.config.irys_signer().address();
         let minimum = tip_height.saturating_sub(expiry);
-        let at_margin = classify_own_proofs(
-            &fixture.service.db,
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            tx_id,
-            address,
-            minimum,
-            tip_height,
-            margin,
-        )?;
+        let at_margin = fixture
+            .service
+            .proof_ctx()
+            .classify_own_proofs(tx_id, minimum, tip_height, margin)?;
         assert_eq!(
             (
                 at_margin.fresh.len(),
@@ -4840,10 +4210,7 @@ mod tests {
             "index tip at old + E/2 keeps the proof fresh"
         );
         let unsigned = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
+            fixture.service.proof_ctx(),
             &fixture.service.modules,
             &proof,
             &fixture.service.gossip,
@@ -4855,16 +4222,10 @@ mod tests {
         let next_height = margin + 1;
         let next_anchor = canonical[usize::try_from(next_height)?];
         fixture.index_block(next_anchor, next_height);
-        let past_margin = classify_own_proofs(
-            &fixture.service.db,
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            tx_id,
-            address,
-            minimum,
-            tip_height,
-            margin,
-        )?;
+        let past_margin = fixture
+            .service
+            .proof_ctx()
+            .classify_own_proofs(tx_id, minimum, tip_height, margin)?;
         assert_eq!(
             (
                 past_margin.fresh.len(),
@@ -4875,10 +4236,7 @@ mod tests {
             "index tip at old + E/2 + 1 is live_stale"
         );
         let (refreshed, outcome) = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
+            fixture.service.proof_ctx(),
             &fixture.service.modules,
             &proof,
             &fixture.service.gossip,
@@ -4902,35 +4260,23 @@ mod tests {
         let fixture = runtime.block_on(async { SweepFixture::new() })?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
-        let address = fixture.service.config.irys_signer().address();
         for height in 1_u64..=4 {
             fixture.index_block(H256::from_low_u64_be(height), height);
         }
 
-        let at_margin = classify_own_proofs(
-            &fixture.service.db,
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            commitment.0,
-            address,
-            0,
-            4,
-            4,
-        )?;
+        let at_margin = fixture
+            .service
+            .proof_ctx()
+            .classify_own_proofs(commitment.0, 0, 4, 4)?;
         assert_eq!(at_margin.fresh.len(), 1);
         assert!(at_margin.live_stale.is_empty());
 
         fixture.index_block(H256::from_low_u64_be(5), 5);
-        let after_margin = classify_own_proofs(
-            &fixture.service.db,
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            commitment.0,
-            address,
-            0,
-            5,
-            4,
-        )?;
+        let after_margin =
+            fixture
+                .service
+                .proof_ctx()
+                .classify_own_proofs(commitment.0, 0, 5, 4)?;
         assert!(after_margin.fresh.is_empty());
         assert_eq!(after_margin.live_stale.len(), 1);
         Ok(())
@@ -4976,10 +4322,7 @@ mod tests {
 
         let live_proof = fixture.store_local_proof(&cached, 0, 2, hashes[1])?;
         let kept = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
+            fixture.service.proof_ctx(),
             &fixture.service.modules,
             &live_proof,
             &fixture.service.gossip,
@@ -5025,10 +4368,7 @@ mod tests {
         let old = fixture.store_local_proof(&cached, 0, 2, hashes[5])?;
 
         let (refreshed, outcome) = reanchor_and_store_held_ingress_proof(
-            &fixture.service.block_tree,
-            &fixture.service.block_index,
-            &fixture.service.db,
-            &fixture.service.config,
+            fixture.service.proof_ctx(),
             &fixture.service.modules,
             &old,
             &fixture.service.gossip,
@@ -5388,6 +4728,38 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(batches.load(Ordering::SeqCst), 2);
         assert!(!state.is_generating(tx_id, 0, chunk_end));
+        Ok(())
+    }
+
+    #[test]
+    fn cached_leaf_runs_streams_sorted_intersection_within_chunk_count() -> eyre::Result<()> {
+        let (db, _temp) = test_db();
+        let commitment = DataCommitment(H256::repeat_byte(0x42));
+        let address = irys_types::IrysAddress::from([0x11; 20]);
+        db.update_cache_eyre(|tx| {
+            for offset in [0_u32, 1, 2, 4, 5, 7, 9, 10] {
+                irys_database::store_signer_chunk_root(
+                    tx,
+                    commitment,
+                    address,
+                    TxChunkOffset::from(offset),
+                    H256::from_low_u64_be(u64::from(offset) + 1),
+                )?;
+            }
+            for offset in [1_u32, 2, 3, 5, 6, 7, 8, 9, 10] {
+                tx.put::<CachedChunksIndex>(
+                    commitment,
+                    CachedChunkIndexEntry {
+                        index: TxChunkOffset::from(offset),
+                        meta: Default::default(),
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        let shutdown = AtomicBool::new(false);
+        let runs = cached_leaf_runs(&db, commitment, address, 10, &shutdown)?;
+        assert_eq!(runs, vec![(1, 3), (5, 6), (7, 8), (9, 10)]);
         Ok(())
     }
 }

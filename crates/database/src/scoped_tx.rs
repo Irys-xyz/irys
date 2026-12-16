@@ -23,7 +23,7 @@ use reth_db::{
 use tracing::info_span;
 
 use irys_utils::{
-    DB_SCOPE_IRYS_CACHE, DB_SCOPE_IRYS_CONSENSUS, DB_SCOPE_IRYS_SUBMODULE, DB_SCOPE_RETH_EVM,
+    DB_SCOPE_IRYS_CACHE, DB_SCOPE_IRYS_CONSENSUS, DB_SCOPE_RETH_EVM,
     DB_TX_MUT_ACQUIRE_DURATION_SECONDS, MDBX_RW_TX_SPAN,
 };
 
@@ -39,40 +39,12 @@ pub enum Consensus {}
 /// Zero-sized scope tag for the cache env.
 pub enum Cache {}
 
-/// Zero-sized scope tag for per-partition Irys submodule envs. Each storage
-/// submodule owns its own MDBX env; they all share the same `Submodule` scope
-/// tag since the stall counter's `scope` label is a fixed vocabulary, not a
-/// per-env identifier. Has no associated table-set marker — submodule writes
-/// use raw transactions through `Env<Submodule>::update_eyre`.
-///
-/// **Per-submodule granularity is a planned follow-up.** Right now every
-/// submodule shares one bucket (`scope="irys-submodule"`) — once submodule
-/// load is non-trivial we'll need per-partition labels for triage. Sketch:
-///
-/// 1. Add an optional `instance: Option<Arc<str>>` field to `Env<S>`
-///    carrying a stable short identifier (e.g. `partition_hash[..8]`).
-///    Bounds prometheus cardinality at partition count.
-/// 2. Plumb it through `begin_scoped_rw` / `enter_rw_tx_span` as a second
-///    span field `db_instance`. Extend `MdbxLockMetricsLayer` (in
-///    `irys-utils/src/mdbx_metrics.rs`) to read it and emit a parallel
-///    `submodule_id` label on `libmdbx_rw_tx_lock_stalls_total`.
-/// 3. The acquire-latency histogram cached per-scope (the `LazyLock<Histogram>`
-///    statics below) can't pre-resolve per-SM handles — dynamic cardinality.
-///    Either cache per-instance via `OnceLock<Histogram>` on each `Env<S>`,
-///    or fall back to inline `metrics::histogram!` calls (recorder
-///    amortises lookups; modest overhead).
-/// 4. `report_db_gauges::<Submodule>(env)` invoked per submodule in the
-///    storage-modules tick, with the instance label threaded through. The
-///    `IrysScope::ALL_TABLES` machinery already supports it; just needs
-///    the helper to accept an optional instance label.
-pub enum Submodule {}
-
 /// Zero-sized scope tag for the Reth EVM env. Has no associated table-set
 /// marker — Reth uses untyped transactions — but participates in `DbScope`
 /// so MDBX stall/latency attribution flows through the same machinery.
 pub enum Reth {}
 
-/// A database scope (consensus, cache, submodule, or the Reth EVM env).
+/// A database scope (consensus, cache, or the Reth EVM env).
 ///
 /// Each scope carries its canonical metrics label and a cached
 /// `db.tx_mut_acquire_duration_seconds` histogram handle so that rw-tx
@@ -89,57 +61,30 @@ pub trait DbScope: 'static + Send + Sync {
 // Thread-local recorders (e.g. `metrics::with_local_recorder` in tests) are
 // not visible to these statics; tests needing per-thread recorder isolation
 // must not exercise this path.
-static CONSENSUS_TX_MUT_ACQUIRE_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
-    metrics::histogram!(
-        DB_TX_MUT_ACQUIRE_DURATION_SECONDS,
-        "scope" => DB_SCOPE_IRYS_CONSENSUS,
-    )
-});
-static CACHE_TX_MUT_ACQUIRE_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
-    metrics::histogram!(
-        DB_TX_MUT_ACQUIRE_DURATION_SECONDS,
-        "scope" => DB_SCOPE_IRYS_CACHE,
-    )
-});
-static RETH_EVM_TX_MUT_ACQUIRE_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
-    metrics::histogram!(
-        DB_TX_MUT_ACQUIRE_DURATION_SECONDS,
-        "scope" => DB_SCOPE_RETH_EVM,
-    )
-});
-static SUBMODULE_TX_MUT_ACQUIRE_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
-    metrics::histogram!(
-        DB_TX_MUT_ACQUIRE_DURATION_SECONDS,
-        "scope" => DB_SCOPE_IRYS_SUBMODULE,
-    )
-});
+macro_rules! impl_db_scope {
+    ($( $scope:ty, $hist:ident => $label:expr; )*) => {
+        $(
+            static $hist: LazyLock<Histogram> = LazyLock::new(|| {
+                metrics::histogram!(
+                    DB_TX_MUT_ACQUIRE_DURATION_SECONDS,
+                    "scope" => $label,
+                )
+            });
 
-impl DbScope for Consensus {
-    const LABEL: &'static str = DB_SCOPE_IRYS_CONSENSUS;
-    fn acquire_histogram() -> &'static Histogram {
-        &CONSENSUS_TX_MUT_ACQUIRE_HISTOGRAM
-    }
+            impl DbScope for $scope {
+                const LABEL: &'static str = $label;
+                fn acquire_histogram() -> &'static Histogram {
+                    &$hist
+                }
+            }
+        )*
+    };
 }
 
-impl DbScope for Cache {
-    const LABEL: &'static str = DB_SCOPE_IRYS_CACHE;
-    fn acquire_histogram() -> &'static Histogram {
-        &CACHE_TX_MUT_ACQUIRE_HISTOGRAM
-    }
-}
-
-impl DbScope for Submodule {
-    const LABEL: &'static str = DB_SCOPE_IRYS_SUBMODULE;
-    fn acquire_histogram() -> &'static Histogram {
-        &SUBMODULE_TX_MUT_ACQUIRE_HISTOGRAM
-    }
-}
-
-impl DbScope for Reth {
-    const LABEL: &'static str = DB_SCOPE_RETH_EVM;
-    fn acquire_histogram() -> &'static Histogram {
-        &RETH_EVM_TX_MUT_ACQUIRE_HISTOGRAM
-    }
+impl_db_scope! {
+    Consensus, CONSENSUS_TX_MUT_ACQUIRE_HISTOGRAM => DB_SCOPE_IRYS_CONSENSUS;
+    Cache, CACHE_TX_MUT_ACQUIRE_HISTOGRAM => DB_SCOPE_IRYS_CACHE;
+    Reth, RETH_EVM_TX_MUT_ACQUIRE_HISTOGRAM => DB_SCOPE_RETH_EVM;
 }
 
 /// Extension trait for Irys-owned scopes that have an associated table set.
@@ -248,170 +193,94 @@ impl<S: DbScope> ScopedTxMut<S> {
     }
 }
 
-// ----- Consensus-scoped operations -----
-impl ScopedTx<Consensus> {
-    pub fn get<T: Table + ConsensusTable>(
-        &self,
-        key: T::Key,
-    ) -> Result<Option<T::Value>, DatabaseError> {
-        self.inner.get::<T>(key)
-    }
+macro_rules! impl_scoped_tx_ops {
+    ($scope:ty, $marker:ident) => {
+        impl ScopedTx<$scope> {
+            pub fn get<T: Table + $marker>(
+                &self,
+                key: T::Key,
+            ) -> Result<Option<T::Value>, DatabaseError> {
+                self.inner.get::<T>(key)
+            }
 
-    pub fn entries<T: Table + ConsensusTable>(&self) -> Result<usize, DatabaseError> {
-        self.inner.entries::<T>()
-    }
+            pub fn entries<T: Table + $marker>(&self) -> Result<usize, DatabaseError> {
+                self.inner.entries::<T>()
+            }
 
-    pub fn cursor_read<T: Table + ConsensusTable>(
-        &self,
-    ) -> Result<impl DbCursorRO<T>, DatabaseError> {
-        self.inner.cursor_read::<T>()
-    }
+            pub fn cursor_read<T: Table + $marker>(
+                &self,
+            ) -> Result<impl DbCursorRO<T>, DatabaseError> {
+                self.inner.cursor_read::<T>()
+            }
 
-    pub fn cursor_dup_read<T: DupSort + ConsensusTable>(
-        &self,
-    ) -> Result<impl DbDupCursorRO<T> + DbCursorRO<T>, DatabaseError> {
-        self.inner.cursor_dup_read::<T>()
-    }
+            pub fn cursor_dup_read<T: DupSort + $marker>(
+                &self,
+            ) -> Result<impl DbDupCursorRO<T> + DbCursorRO<T>, DatabaseError> {
+                self.inner.cursor_dup_read::<T>()
+            }
+        }
+
+        impl ScopedTxMut<$scope> {
+            pub fn get<T: Table + $marker>(
+                &self,
+                key: T::Key,
+            ) -> Result<Option<T::Value>, DatabaseError> {
+                self.inner.get::<T>(key)
+            }
+
+            pub fn put<T: Table + $marker>(
+                &self,
+                key: T::Key,
+                value: T::Value,
+            ) -> Result<(), DatabaseError> {
+                self.inner.put::<T>(key, value)
+            }
+
+            pub fn delete<T: Table + $marker>(
+                &self,
+                key: T::Key,
+                value: Option<T::Value>,
+            ) -> Result<bool, DatabaseError> {
+                self.inner.delete::<T>(key, value)
+            }
+
+            pub fn entries<T: Table + $marker>(&self) -> Result<usize, DatabaseError> {
+                self.inner.entries::<T>()
+            }
+
+            pub fn clear<T: Table + $marker>(&self) -> Result<(), DatabaseError> {
+                self.inner.clear::<T>()
+            }
+
+            pub fn cursor_read<T: Table + $marker>(
+                &self,
+            ) -> Result<impl DbCursorRO<T>, DatabaseError> {
+                self.inner.cursor_read::<T>()
+            }
+
+            pub fn cursor_write<T: Table + $marker>(
+                &self,
+            ) -> Result<impl DbCursorRW<T> + DbCursorRO<T>, DatabaseError> {
+                self.inner.cursor_write::<T>()
+            }
+
+            pub fn cursor_dup_read<T: DupSort + $marker>(
+                &self,
+            ) -> Result<impl DbDupCursorRO<T> + DbCursorRO<T>, DatabaseError> {
+                self.inner.cursor_dup_read::<T>()
+            }
+
+            pub fn cursor_dup_write<T: DupSort + $marker>(
+                &self,
+            ) -> Result<
+                impl DbDupCursorRW<T> + DbDupCursorRO<T> + DbCursorRW<T> + DbCursorRO<T>,
+                DatabaseError,
+            > {
+                self.inner.cursor_dup_write::<T>()
+            }
+        }
+    };
 }
 
-impl ScopedTxMut<Consensus> {
-    pub fn get<T: Table + ConsensusTable>(
-        &self,
-        key: T::Key,
-    ) -> Result<Option<T::Value>, DatabaseError> {
-        self.inner.get::<T>(key)
-    }
-
-    pub fn put<T: Table + ConsensusTable>(
-        &self,
-        key: T::Key,
-        value: T::Value,
-    ) -> Result<(), DatabaseError> {
-        self.inner.put::<T>(key, value)
-    }
-
-    pub fn delete<T: Table + ConsensusTable>(
-        &self,
-        key: T::Key,
-        value: Option<T::Value>,
-    ) -> Result<bool, DatabaseError> {
-        self.inner.delete::<T>(key, value)
-    }
-
-    pub fn entries<T: Table + ConsensusTable>(&self) -> Result<usize, DatabaseError> {
-        self.inner.entries::<T>()
-    }
-
-    pub fn clear<T: Table + ConsensusTable>(&self) -> Result<(), DatabaseError> {
-        self.inner.clear::<T>()
-    }
-
-    pub fn cursor_read<T: Table + ConsensusTable>(
-        &self,
-    ) -> Result<impl DbCursorRO<T>, DatabaseError> {
-        self.inner.cursor_read::<T>()
-    }
-
-    pub fn cursor_write<T: Table + ConsensusTable>(
-        &self,
-    ) -> Result<impl DbCursorRW<T> + DbCursorRO<T>, DatabaseError> {
-        self.inner.cursor_write::<T>()
-    }
-
-    pub fn cursor_dup_read<T: DupSort + ConsensusTable>(
-        &self,
-    ) -> Result<impl DbDupCursorRO<T> + DbCursorRO<T>, DatabaseError> {
-        self.inner.cursor_dup_read::<T>()
-    }
-
-    pub fn cursor_dup_write<T: DupSort + ConsensusTable>(
-        &self,
-    ) -> Result<
-        impl DbDupCursorRW<T> + DbDupCursorRO<T> + DbCursorRW<T> + DbCursorRO<T>,
-        DatabaseError,
-    > {
-        self.inner.cursor_dup_write::<T>()
-    }
-}
-
-// ----- Cache-scoped operations (same shape, CacheTable bound) -----
-impl ScopedTx<Cache> {
-    pub fn get<T: Table + CacheTable>(
-        &self,
-        key: T::Key,
-    ) -> Result<Option<T::Value>, DatabaseError> {
-        self.inner.get::<T>(key)
-    }
-
-    pub fn entries<T: Table + CacheTable>(&self) -> Result<usize, DatabaseError> {
-        self.inner.entries::<T>()
-    }
-
-    pub fn cursor_read<T: Table + CacheTable>(&self) -> Result<impl DbCursorRO<T>, DatabaseError> {
-        self.inner.cursor_read::<T>()
-    }
-
-    pub fn cursor_dup_read<T: DupSort + CacheTable>(
-        &self,
-    ) -> Result<impl DbDupCursorRO<T> + DbCursorRO<T>, DatabaseError> {
-        self.inner.cursor_dup_read::<T>()
-    }
-}
-
-impl ScopedTxMut<Cache> {
-    pub fn get<T: Table + CacheTable>(
-        &self,
-        key: T::Key,
-    ) -> Result<Option<T::Value>, DatabaseError> {
-        self.inner.get::<T>(key)
-    }
-
-    pub fn put<T: Table + CacheTable>(
-        &self,
-        key: T::Key,
-        value: T::Value,
-    ) -> Result<(), DatabaseError> {
-        self.inner.put::<T>(key, value)
-    }
-
-    pub fn delete<T: Table + CacheTable>(
-        &self,
-        key: T::Key,
-        value: Option<T::Value>,
-    ) -> Result<bool, DatabaseError> {
-        self.inner.delete::<T>(key, value)
-    }
-
-    pub fn entries<T: Table + CacheTable>(&self) -> Result<usize, DatabaseError> {
-        self.inner.entries::<T>()
-    }
-
-    pub fn clear<T: Table + CacheTable>(&self) -> Result<(), DatabaseError> {
-        self.inner.clear::<T>()
-    }
-
-    pub fn cursor_read<T: Table + CacheTable>(&self) -> Result<impl DbCursorRO<T>, DatabaseError> {
-        self.inner.cursor_read::<T>()
-    }
-
-    pub fn cursor_write<T: Table + CacheTable>(
-        &self,
-    ) -> Result<impl DbCursorRW<T> + DbCursorRO<T>, DatabaseError> {
-        self.inner.cursor_write::<T>()
-    }
-
-    pub fn cursor_dup_read<T: DupSort + CacheTable>(
-        &self,
-    ) -> Result<impl DbDupCursorRO<T> + DbCursorRO<T>, DatabaseError> {
-        self.inner.cursor_dup_read::<T>()
-    }
-
-    pub fn cursor_dup_write<T: DupSort + CacheTable>(
-        &self,
-    ) -> Result<
-        impl DbDupCursorRW<T> + DbDupCursorRO<T> + DbCursorRW<T> + DbCursorRO<T>,
-        DatabaseError,
-    > {
-        self.inner.cursor_dup_write::<T>()
-    }
-}
+impl_scoped_tx_ops!(Consensus, ConsensusTable);
+impl_scoped_tx_ops!(Cache, CacheTable);

@@ -114,6 +114,7 @@ pub struct Echo {
     pub activation_height: u64,
 }
 
+#[cfg(test)]
 impl Echo {
     /// Echo active from genesis (height 0).
     pub fn from_genesis() -> Option<Self> {

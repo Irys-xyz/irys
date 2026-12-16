@@ -9,7 +9,7 @@ use tracing::{info, trace};
 /// Returns the ShutdownReason that caused termination.
 pub async fn run_until_ctrl_c_or_channel_message<F>(
     fut: F,
-    mut channel: tokio::sync::mpsc::Receiver<irys_types::ShutdownReason>,
+    channel: tokio::sync::mpsc::Receiver<irys_types::ShutdownReason>,
     service_name: &str,
 ) -> eyre::Result<irys_types::ShutdownReason>
 where
@@ -20,65 +20,61 @@ where
     #[cfg(unix)]
     {
         let mut stream = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let sigterm = stream.recv();
-        let termination_message = channel.recv();
-        let sigterm = pin!(sigterm);
-        let ctrl_c = pin!(ctrl_c);
-        let fut = pin!(fut);
-
-        tokio::select! {
-            _ = ctrl_c => {
-                trace!("Received ctrl-c");
-                Ok(irys_types::ShutdownReason::CtrlC)
-            },
-            _ = sigterm => {
-                trace!("Received SIGTERM");
-                Ok(irys_types::ShutdownReason::SigTerm)
-            },
-            reason = termination_message => {
-                if let Some(reason) = reason {
-                    info!("Received termination message: {}", reason);
-                    Ok(reason)
-                } else {
-                    trace!("Received termination message (channel closed)");
-                    Ok(irys_types::ShutdownReason::ShutdownChannelClosed)
-                }
-            },
-            res = fut => {
-                match res {
-                    Ok(()) => Ok(irys_types::ShutdownReason::ServiceCompleted(service_name.to_string())),
-                    Err(e) => Ok(irys_types::ShutdownReason::FatalError(e.to_string())),
-                }
-            },
-        }
+        Ok(run_until_shutdown(fut, ctrl_c, stream.recv(), channel, service_name).await)
     }
 
     #[cfg(not(unix))]
     {
-        let ctrl_c = pin!(ctrl_c);
-        let fut = pin!(fut);
+        Ok(run_until_shutdown(
+            fut,
+            ctrl_c,
+            std::future::pending::<()>(),
+            channel,
+            service_name,
+        )
+        .await)
+    }
+}
 
-        tokio::select! {
-            _ = ctrl_c => {
-                trace!("Received ctrl-c");
-                return Ok(irys_types::ShutdownReason::CtrlC)
+pub(crate) async fn run_until_shutdown<F, C, T>(
+    fut: F,
+    ctrl_c: C,
+    sigterm: T,
+    mut channel: tokio::sync::mpsc::Receiver<irys_types::ShutdownReason>,
+    service_name: &str,
+) -> irys_types::ShutdownReason
+where
+    F: Future<Output = eyre::Result<()>>,
+    C: Future,
+    T: Future,
+{
+    let ctrl_c = pin!(ctrl_c);
+    let sigterm = pin!(sigterm);
+    let fut = pin!(fut);
 
-            },
-            reason = channel.recv() => {
-                if let Some(reason) = reason {
-                    info!("Received shutdown message: {}", reason);
-                    return Ok(reason)
-                } else {
-                    trace!("Received shutdown message (channel closed)");
-                    return Ok(irys_types::ShutdownReason::ShutdownChannelClosed)
-                }
-            },
-            res = fut =>  {
-                return match res {
-                    Ok(()) => Ok(irys_types::ShutdownReason::ServiceCompleted(service_name.to_string())),
-                    Err(e) => Ok(irys_types::ShutdownReason::FatalError(e.to_string())),
-                }
-            },
-        }
+    tokio::select! {
+        _ = ctrl_c => {
+            trace!("Received ctrl-c");
+            irys_types::ShutdownReason::CtrlC
+        },
+        _ = sigterm => {
+            trace!("Received SIGTERM");
+            irys_types::ShutdownReason::SigTerm
+        },
+        reason = channel.recv() => {
+            if let Some(reason) = reason {
+                info!("Received termination message: {}", reason);
+                reason
+            } else {
+                trace!("Received termination message (channel closed)");
+                irys_types::ShutdownReason::ShutdownChannelClosed
+            }
+        },
+        res = fut => {
+            match res {
+                Ok(()) => irys_types::ShutdownReason::ServiceCompleted(service_name.to_string()),
+                Err(e) => irys_types::ShutdownReason::FatalError(e.to_string()),
+            }
+        },
     }
 }

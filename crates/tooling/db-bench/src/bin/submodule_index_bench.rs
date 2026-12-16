@@ -1,10 +1,9 @@
-// MDBX-SUBMODULE-INDEX: delete the MDBX engine path in this bench. The RocksDB timings can stay.
-//! Write one synthetic submodule index on MDBX and on RocksDB.
+//! Write one synthetic RocksDB submodule index.
 //!
 //! Prints wall time and directory bytes. The path must contain an
 //! `index-bench` component and must be empty. This binary does not open a
-//! live node database. `--help` lists the workloads. After the writes, each
-//! engine drops its file cache with `posix_fadvise` and times lookups.
+//! live node database. `--help` lists the workloads. After the writes, the
+//! bench drops file cache with `posix_fadvise` and times lookups.
 //! It does not call `drop_caches`.
 
 use std::fs::{self, File};
@@ -16,18 +15,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use irys_database::IrysDatabaseArgs as _;
 use irys_database::submodule::tables::{
     CHUNK_META_BY_OFFSET_CF, ChunkPathHashes, DataRootInfo, OffsetMeta, PackedOffsetRow,
-    PendingBodyMigration, TxLeafBinding,
+    TxLeafBinding,
 };
-use irys_database::submodule::{
-    RocksTuning, SubmoduleIndex, SubmoduleStore as _, encode_offset_meta,
-};
-use irys_types::{
-    DataCommitment, DataRoot, DbSyncMode, H256, PartitionChunkOffset, RelativeChunkOffset, TERABYTE,
-};
-use reth_db::mdbx::DatabaseArguments;
+use irys_database::submodule::{RocksSubmoduleStore, RocksTuning, encode_offset_meta};
+use irys_types::{DataCommitment, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset};
 
 /// Mainnet partition size (`CHUNKS_PER_PARTITION_20TB`).
 const PARTITION_CHUNKS: u64 = 75_534_400;
@@ -46,17 +39,12 @@ const LEAF_SIZE: usize = HASH_SIZE + NOTE_SIZE;
 const LARGE_RAW_BYTES: u64 = 8 << 30;
 /// Filled run past a typical HDD cache. 4096-byte paths, about 4 GiB raw.
 const MID_CHUNKS: u32 = 1_000_000;
-/// Transactions per grouped commit. `--mid` uses this for MDBX. `--group-commit` uses it for both.
-// MDBX-SUBMODULE-INDEX: delete this constant and MID_MDBX_PATH_BATCH with the MDBX bench path.
-const MID_MDBX_TXS_PER_COMMIT: u32 = 8;
-/// Data-path rows per grouped commit. `--mid` uses this for MDBX. `--group-commit` uses it for both.
-/// Rocks without the flag stays at `--batch`.
-// MDBX-SUBMODULE-INDEX: delete this constant with the MDBX bench path.
-const MID_MDBX_PATH_BATCH: u32 = 2048;
+/// Transactions per grouped commit when `--group-commit` is set.
+const GROUP_TXS_PER_COMMIT: u32 = 8;
+/// Data-path rows per grouped commit when `--group-commit` is set.
+const GROUP_PATH_BATCH: u32 = 2048;
 /// First samples reported apart from the rest, in arrival order.
 const HEAD_SAMPLES: usize = 32;
-/// Filled runs at or below this stay inside an 8 GiB map. `--mid` is above it.
-const FILLED_MAP_CEILING: u64 = 8 << 30;
 
 /// How many times pairing reduces `n` leaves to one root.
 const fn pairing_layers(mut n: u64) -> usize {
@@ -152,34 +140,6 @@ struct TxPlace {
     leaves: u64,
 }
 
-/// Which engines to write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Engines {
-    Both,
-    // MDBX-SUBMODULE-INDEX: delete this variant. Keep Rocks.
-    Mdbx,
-    Rocks,
-}
-
-impl Engines {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Both => "both",
-            Self::Mdbx => "mdbx",
-            Self::Rocks => "rocks",
-        }
-    }
-
-    // MDBX-SUBMODULE-INDEX: delete this method with the MDBX bench path.
-    fn includes_mdbx(self) -> bool {
-        matches!(self, Self::Both | Self::Mdbx)
-    }
-
-    fn includes_rocks(self) -> bool {
-        matches!(self, Self::Both | Self::Rocks)
-    }
-}
-
 struct Args {
     /// Unrelated proof per chunk. Default worst-case proofs share tree nodes.
     uniform_proofs: bool,
@@ -190,16 +150,15 @@ struct Args {
     tx_chunks: u32,
     path_bytes: usize,
     workload: Workload,
-    engines: Engines,
     /// Random samples of each read shape. Zero skips the read phase.
     reads: u32,
     /// Inclusive offset window for one range lookup.
     range_len: u32,
-    /// RocksDB open. MDBX ignores this. Production open stays on the baseline.
+    /// RocksDB open preset. Production open stays on the baseline.
     rocks: RocksTuning,
     /// Databases kept open together. `mem-dbs` only.
     dbs: u32,
-    /// Both engines use the `--mid` MDBX commit sizes.
+    /// Group multiple transactions and data-path rows per commit.
     group_commit: bool,
     /// Chunks in each `--small-txs` transaction. Zero for other workloads.
     small_tx_chunks: u32,
@@ -222,14 +181,14 @@ struct Args {
 /// Private block cache per open. The process-wide cache survives a reopen, so a
 /// cold shape would hit blocks an earlier shape loaded. A preset that already
 /// chose a private cache keeps it.
-fn open_bench_rocks(path: &Path, args: &Args) -> eyre::Result<SubmoduleIndex> {
+fn open_bench_rocks(path: &Path, args: &Args) -> eyre::Result<RocksSubmoduleStore> {
     let tuning = if args.rocks.share_resources {
         args.rocks
             .with_block_cache(irys_types::DEFAULT_ROCKSDB_BLOCK_CACHE_BYTES as usize)
     } else {
         args.rocks
     };
-    SubmoduleIndex::open_rocks_bench(path, tuning)
+    RocksSubmoduleStore::open_bench(path, tuning)
 }
 
 fn main() -> eyre::Result<()> {
@@ -237,7 +196,7 @@ fn main() -> eyre::Result<()> {
     refuse_large_payload(&args)?;
     prepare_dir(&args.dir)?;
     println!(
-        "chunks={} tx_chunks={} batch={} path_bytes={} reads={} range_len={} profile={} engines={} dbs={} group_commit={} shuffle_run={} data_fraction={} data_chunks={} with_crc={} entropy_fill={} allocator=system jemalloc=off",
+        "chunks={} tx_chunks={} batch={} path_bytes={} reads={} range_len={} profile={} engines=rocks dbs={} group_commit={} shuffle_run={} data_fraction={} data_chunks={} with_crc={} entropy_fill={} allocator=system jemalloc=off",
         args.chunks,
         args.tx_chunks,
         args.batch,
@@ -245,7 +204,6 @@ fn main() -> eyre::Result<()> {
         args.reads,
         args.range_len,
         args.workload.name(),
-        args.engines.name(),
         args.dbs,
         u8::from(args.group_commit),
         args.shuffle_run.unwrap_or(0),
@@ -269,11 +227,10 @@ fn main() -> eyre::Result<()> {
         );
     } else if args.workload.is_mid() {
         let raw = u64::from(args.chunks) * args.path_bytes as u64;
-        let mdbx = commits_for(true, args.batch, true, args.group_commit);
-        let rocks = commits_for(true, args.batch, false, args.group_commit);
+        let rocks = commits_for(args.batch, args.group_commit);
         println!(
-            "mode=mid raw_data_path_bytes={raw} mdbx_txs_per_commit={} mdbx_path_batch={} rocks_txs_per_commit={} rocks_path_batch={}",
-            mdbx.txs_per_commit, mdbx.path_batch, rocks.txs_per_commit, rocks.path_batch
+            "mode=mid raw_data_path_bytes={raw} rocks_txs_per_commit={} rocks_path_batch={}",
+            rocks.txs_per_commit, rocks.path_batch
         );
     } else if args.workload.is_memory() {
         println!("mode={} {}", args.workload.name(), memory_predict(&args));
@@ -293,52 +250,26 @@ fn main() -> eyre::Result<()> {
         println!("mode=filled");
     }
 
-    // MDBX-SUBMODULE-INDEX: delete this block. It times the MDBX engine.
-    if args.engines.includes_mdbx() {
-        let mdbx_dir = args.dir.join("mdbx");
-        fs::create_dir_all(&mdbx_dir)?;
-        let map_bytes = engine_map_bytes(&args);
-        let mut mdbx_commits =
-            commits_for(args.workload.is_mid(), args.batch, true, args.group_commit);
-        if let Some(n) = args.txs_per_commit {
-            mdbx_commits.txs_per_commit = n;
-        }
-        println!(
-            "engine=mdbx schema=v2 sync=durable geometry_max_bytes={map_bytes} txs_per_commit={} path_batch={}",
-            mdbx_commits.txs_per_commit, mdbx_commits.path_batch
-        );
-        measure(&mdbx_dir, "mdbx", &args, mdbx_commits, |path| {
-            SubmoduleIndex::open_mdbx(
-                path,
-                DatabaseArguments::irys_default(DbSyncMode::Durable)?
-                    .with_geometry_max_size(Some(map_bytes)),
-            )
-        })?;
+    let rocks_dir = args.dir.join("rocks");
+    fs::create_dir_all(&rocks_dir)?;
+    let mut rocks_commits = commits_for(args.batch, args.group_commit);
+    if let Some(n) = args.txs_per_commit {
+        rocks_commits.txs_per_commit = n;
     }
-
-    if args.engines.includes_rocks() {
-        let rocks_dir = args.dir.join("rocks");
-        fs::create_dir_all(&rocks_dir)?;
-        let mut rocks_commits =
-            commits_for(args.workload.is_mid(), args.batch, false, args.group_commit);
-        if let Some(n) = args.txs_per_commit {
-            rocks_commits.txs_per_commit = n;
-        }
-        let tuning = args.rocks;
-        println!(
-            "engine=rocks schema=rocks-v1 sync=wal_fsync {} max_open_files=-1 file_opening_threads=16 txs_per_commit={} path_batch={}",
-            tuning.describe(),
-            rocks_commits.txs_per_commit,
-            rocks_commits.path_batch
-        );
-        measure(&rocks_dir, "rocks", &args, rocks_commits, |path| {
-            open_bench_rocks(path, &args)
-        })?;
-    }
+    let tuning = args.rocks;
+    println!(
+        "engine=rocks schema=rocks-v1 sync=wal_fsync {} max_open_files=-1 file_opening_threads=16 txs_per_commit={} path_batch={}",
+        tuning.describe(),
+        rocks_commits.txs_per_commit,
+        rocks_commits.path_batch
+    );
+    measure(&rocks_dir, &args, rocks_commits, |path| {
+        open_bench_rocks(path, &args)
+    })?;
     Ok(())
 }
 
-/// One durable `update`. `--mid` groups MDBX only. `--group-commit` groups both.
+/// One durable `update`.
 struct CommitGrouping {
     txs_per_commit: u32,
     path_batch: u32,
@@ -409,7 +340,7 @@ fn run_mem_dbs(args: &Args) -> eyre::Result<()> {
         fs::create_dir_all(&dir)?;
         let store = open_bench_rocks(&dir, args)?;
         let write_ms = timed(|| write_offset_rows(&store, args.chunks, args.batch))?;
-        let settle_ms = timed(|| store.settle_files())?;
+        let settle_ms = timed(|| store.flush_and_compact())?;
         let scan_ms = timed(|| read_every_offset(&store, args.chunks))?;
         let now = current_mem();
         watch.observe(now);
@@ -458,7 +389,7 @@ fn run_index_span(args: &Args) -> eyre::Result<()> {
     })?;
     note_mem("rocks", "after_update", &watch);
     println!("  update_ms={update_ms}");
-    let settle_ms = timed(|| store.settle_files())?;
+    let settle_ms = timed(|| store.flush_and_compact())?;
     note_mem("rocks", "after_settle", &watch);
     println!("  settle_ms={settle_ms}");
     drop(store);
@@ -480,7 +411,7 @@ fn run_offset_rows(args: &Args) -> eyre::Result<()> {
     let write_ms = timed(|| write_offset_rows(&store, args.chunks, args.batch))?;
     note_mem("rocks", "after_write", &watch);
     println!("  write_ms={write_ms}");
-    let settle_ms = timed(|| store.settle_files())?;
+    let settle_ms = timed(|| store.flush_and_compact())?;
     note_mem("rocks", "after_settle", &watch);
     println!("  settle_ms={settle_ms}");
     drop(store);
@@ -511,7 +442,7 @@ fn run_offset_rows(args: &Args) -> eyre::Result<()> {
     Ok(())
 }
 
-fn write_offset_rows(store: &SubmoduleIndex, chunks: u32, batch: u32) -> eyre::Result<()> {
+fn write_offset_rows(store: &RocksSubmoduleStore, chunks: u32, batch: u32) -> eyre::Result<()> {
     let mut offset = 0_u32;
     while offset < chunks {
         let end = offset.saturating_add(batch).min(chunks);
@@ -541,7 +472,7 @@ fn write_offset_rows(store: &SubmoduleIndex, chunks: u32, batch: u32) -> eyre::R
     Ok(())
 }
 
-fn read_every_offset(store: &SubmoduleIndex, chunks: u32) -> eyre::Result<()> {
+fn read_every_offset(store: &RocksSubmoduleStore, chunks: u32) -> eyre::Result<()> {
     store.view(|tx| {
         for raw in 0..chunks {
             let row = tx
@@ -553,11 +484,11 @@ fn read_every_offset(store: &SubmoduleIndex, chunks: u32) -> eyre::Result<()> {
     })
 }
 
-fn commits_for(mid: bool, batch: u32, mdbx: bool, group_commit: bool) -> CommitGrouping {
-    if group_commit || (mid && mdbx) {
+fn commits_for(batch: u32, group_commit: bool) -> CommitGrouping {
+    if group_commit {
         CommitGrouping {
-            txs_per_commit: MID_MDBX_TXS_PER_COMMIT,
-            path_batch: batch.max(MID_MDBX_PATH_BATCH),
+            txs_per_commit: GROUP_TXS_PER_COMMIT,
+            path_batch: batch.max(GROUP_PATH_BATCH),
         }
     } else {
         CommitGrouping {
@@ -569,13 +500,11 @@ fn commits_for(mid: bool, batch: u32, mdbx: bool, group_commit: bool) -> CommitG
 
 fn measure(
     dir: &Path,
-    engine: &str,
     args: &Args,
     commits: CommitGrouping,
-    open: impl Fn(&Path) -> eyre::Result<SubmoduleIndex>,
+    open: impl Fn(&Path) -> eyre::Result<RocksSubmoduleStore>,
 ) -> eyre::Result<()> {
-    // Peak covers this engine only. `before_open` is whatever the previous
-    // engine left resident. `file_kb` is mapped file pages. `anon_kb` is heap.
+    let engine = "rocks";
     let watch = MemWatch::start();
     note_mem(engine, "before_open", &watch);
     let store = open(dir)?;
@@ -591,13 +520,11 @@ fn measure(
     } else {
         0
     };
-    let settle_ms = timed(|| store.settle_files())?;
+    let settle_ms = timed(|| store.flush_and_compact())?;
     note_mem(engine, "after_settle", &watch);
-    if engine == "rocks" {
-        print_column_files(&store)?;
-        if args.entropy_fill {
-            print_entropy_fill_size(&entropy_fill_size(&store, args)?);
-        }
+    print_column_files(&store)?;
+    if args.entropy_fill {
+        print_entropy_fill_size(&entropy_fill_size(&store, args)?);
     }
     drop(store);
     note_mem(engine, "after_write_drop", &watch);
@@ -611,7 +538,7 @@ fn measure(
     );
     println!("  logical_bytes={logical} allocated_bytes={allocated}");
     drop(store);
-    read_phase(dir, engine, args, &open)?;
+    read_phase(dir, args, &open)?;
     note_mem(engine, "after_reads", &watch);
     print_mem(engine, "peak", watch.stop());
     Ok(())
@@ -740,12 +667,15 @@ struct IndexTx {
     end: PartitionChunkOffset,
     tx_hash: H256,
     data_root: H256,
-    tx_path: Vec<u8>,
     start_offset: RelativeChunkOffset,
     data_size: u64,
 }
 
-fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> eyre::Result<()> {
+fn write_tx_index(
+    store: &RocksSubmoduleStore,
+    args: &Args,
+    txs_per_commit: u32,
+) -> eyre::Result<()> {
     let mut offset = 0_u32;
     while offset < args.data_chunks {
         let mut group = Vec::new();
@@ -767,7 +697,6 @@ fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> e
                 end,
                 tx_hash: hash_at(u64::from(place.start)),
                 data_root: hash_at(u64::from(place.start) + 0x1000_0000),
-                tx_path: tx_path_bytes(args, place.start),
                 start_offset: RelativeChunkOffset(i32::try_from(place.start)?),
                 data_size: place.leaves.saturating_mul(CHUNK_SIZE),
             });
@@ -775,7 +704,6 @@ fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> e
         }
         store.update(|tx| {
             for piece in group {
-                tx.add_full_tx_path(piece.tx_hash, piece.tx_path)?;
                 tx.add_tx_leaf_binding(
                     piece.tx_hash,
                     &TxLeafBinding {
@@ -793,17 +721,6 @@ fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> e
                         data_root: DataRoot(piece.data_root),
                     },
                 )?;
-                tx.add_pending_body_migration(
-                    piece.start,
-                    &PendingBodyMigration {
-                        data_commitment: DataCommitment(piece.data_root),
-                        data_root: DataRoot(piece.data_root),
-                        data_size: piece.data_size,
-                        start_offset: piece.start_offset,
-                        block_height: 1,
-                        attempts: 0,
-                    },
-                )?;
             }
             Ok(())
         })?;
@@ -819,7 +736,7 @@ fn data_update(args: &Args, at: u32) -> (PartitionChunkOffset, H256, Vec<u8>) {
     )
 }
 
-fn write_data_paths(store: &SubmoduleIndex, args: &Args, path_batch: u32) -> eyre::Result<()> {
+fn write_data_paths(store: &RocksSubmoduleStore, args: &Args, path_batch: u32) -> eyre::Result<()> {
     if let Some(run) = args.shuffle_run {
         return write_shuffled_data_paths(store, args, path_batch, run);
     }
@@ -838,7 +755,7 @@ fn write_data_paths(store: &SubmoduleIndex, args: &Args, path_batch: u32) -> eyr
 
 /// Commits take `path_batch` chunks from runs visited in Fisher-Yates order.
 fn write_shuffled_data_paths(
-    store: &SubmoduleIndex,
+    store: &RocksSubmoduleStore,
     args: &Args,
     path_batch: u32,
     run: u32,
@@ -862,7 +779,7 @@ fn write_shuffled_data_paths(
 }
 
 fn write_data_batch(
-    store: &SubmoduleIndex,
+    store: &RocksSubmoduleStore,
     args: &Args,
     updates: Vec<(PartitionChunkOffset, H256, Vec<u8>)>,
 ) -> eyre::Result<()> {
@@ -895,7 +812,7 @@ fn bench_chunk_crc(offset: u32) -> u32 {
 
 /// Checksum-only rows past the data region. One `update` is the commit.
 /// There is no sync between batches.
-fn write_entropy_rows(store: &SubmoduleIndex, args: &Args, batch: u32) -> eyre::Result<()> {
+fn write_entropy_rows(store: &RocksSubmoduleStore, args: &Args, batch: u32) -> eyre::Result<()> {
     let mut offset = args.data_chunks;
     while offset < args.chunks {
         let count = batch.min(args.chunks - offset);
@@ -933,9 +850,8 @@ fn shuffled_runs(chunks: u32, run: u32) -> Vec<u32> {
 /// that block cache warm and leaves table files open.
 fn read_phase(
     dir: &Path,
-    engine: &str,
     args: &Args,
-    open: &impl Fn(&Path) -> eyre::Result<SubmoduleIndex>,
+    open: &impl Fn(&Path) -> eyre::Result<RocksSubmoduleStore>,
 ) -> eyre::Result<()> {
     if args.reads == 0 {
         println!("  reads=0");
@@ -946,8 +862,9 @@ fn read_phase(
     println!("  cold=fadvise disk={disk_name}");
     // Scattered chunk reads (recall, single-chunk serve). Data offsets only.
     let data = args.data_chunks;
-    let mut random =
-        |store: &SubmoduleIndex, i: u32| read_one_data_path(store, args, sample_offset(i, data));
+    let mut random = |store: &RocksSubmoduleStore, i: u32| {
+        read_one_data_path(store, args, sample_offset(i, data))
+    };
     let (store, files) = open_for_shape(dir, open)?;
     time_shape(
         disk.as_ref(),
@@ -960,11 +877,7 @@ fn read_phase(
     )?;
     // Same engine. Pages are dropped again. Tables stay open.
     let files = evict_cache(dir)?;
-    if engine == "rocks" {
-        println!("  note shape=data_path_random_open kept_open=1 page_cache=cold block_cache=warm");
-    } else {
-        println!("  note shape=data_path_random_open kept_open=1 page_cache=cold");
-    }
+    println!("  note shape=data_path_random_open kept_open=1 page_cache=cold block_cache=warm");
     time_shape(
         disk.as_ref(),
         "data_path_random_open",
@@ -986,7 +899,6 @@ fn read_phase(
     )?;
     time_reopen(dir, disk.as_ref(), "serve", args.reads, open, |store, i| {
         let at = sample_offset(i.wrapping_add(1), data);
-        let expected = hash_at(u64::from(at) + 0x2000_0000);
         store.view(|tx| {
             let hashes = tx
                 .get_path_hashes_by_offset(PartitionChunkOffset::from(at))?
@@ -1003,14 +915,7 @@ fn read_phase(
                 "serve path len at {at}: {} != {want_len}",
                 path.len()
             );
-            // MDBX stores the hash the writer passed. RocksDB v1 has no
-            // path-hash row, so the reported hash is sha256 of the bytes.
-            // MDBX-SUBMODULE-INDEX: delete this arm. Only MDBX stores the writer hash.
-            let expected = if store.stores_tx_paths() {
-                expected
-            } else {
-                H256(irys_types::hash_sha256(&path))
-            };
+            let expected = H256(irys_types::hash_sha256(&path));
             eyre::ensure!(hash == expected, "data path hash mismatch at {at}");
             Ok(())
         })
@@ -1060,7 +965,7 @@ fn read_phase(
         Ok(())
     })?;
     // Cold range reads of offset rows. Skipped when every offset is data.
-    if let Some(reason) = entropy_read_skip(engine, args) {
+    if let Some(reason) = entropy_read_skip(args) {
         println!("  read shape=entropy_range skipped: {reason}");
         println!("  read shape=recall_rows skipped: {reason}");
     } else {
@@ -1095,8 +1000,7 @@ fn read_phase(
         open,
         |store, i| {
             let at = sample_offset(i.wrapping_add(3), data);
-            // One changed byte. The same bytes let MDBX skip the flush while
-            // RocksDB still syncs the WAL.
+            // One changed byte so the WAL rewrite is non-trivial.
             let path = rewritten_data_path(args, at);
             store.update(|tx| {
                 tx.write_data_path_updates(vec![(
@@ -1108,35 +1012,13 @@ fn read_phase(
             })
         },
     )?;
-    if engine == "rocks" {
-        // Same reason as `rmw_root_sample`. Do not time empty samples.
-        println!("  read shape=rmw_root skipped: {ROCKS_RMW_ROOT_SKIP}");
-    } else {
-        time_reopen(
-            dir,
-            disk.as_ref(),
-            "rmw_root",
-            args.reads,
-            open,
-            |store, i| match rmw_root_sample(store, args, i)? {
-                RmwRoot::Wrote => Ok(()),
-                RmwRoot::Skipped(reason) => {
-                    eyre::bail!("rmw_root skipped during a timed shape: {reason}")
-                }
-            },
-        )?;
-    }
+    println!("  read shape=rmw_root skipped: {ROCKS_RMW_ROOT_SKIP}");
     let store = open(dir)?;
     let kept = store.view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?;
     let kept = kept.ok_or_else(|| eyre::eyre!("offset 0 missing after rmw"))?;
-    // MDBX keeps the stored tx-path hash. RocksDB v1 reports the
-    // placement data root. Offset 0 is the start of the first transaction.
-    // MDBX-SUBMODULE-INDEX: delete this arm. Only MDBX stores the tx-path hash.
-    let expected_tx = if store.stores_tx_paths() {
-        hash_at(0)
-    } else {
-        hash_at(0x1000_0000)
-    };
+    // RocksDB v1 reports the placement data root. Offset 0 is the start of the
+    // first transaction.
+    let expected_tx = hash_at(0x1000_0000);
     eyre::ensure!(
         kept.tx_path_hash == Some(expected_tx),
         "rmw_path dropped the tx path hash"
@@ -1153,36 +1035,11 @@ fn expected_path_len(args: &Args, at: u32) -> usize {
     }
 }
 
-enum RmwRoot {
-    Wrote,
-    Skipped(&'static str),
-}
-
 /// Printed when `rmw_root` does not write. The placement row is filled once,
 /// in the same commit as the interval, and cannot be replaced after that.
 const ROCKS_RMW_ROOT_SKIP: &str = "RocksDB v1 fills each placement's data-root row once, in the same commit as its interval. A later info append has no unfilled placement, and that row cannot be replaced while the interval exists. Production has no read-modify-write of this row.";
 
-/// MDBX appends one new data-root info. RocksDB v1 does not write.
-fn rmw_root_sample(store: &SubmoduleIndex, args: &Args, i: u32) -> eyre::Result<RmwRoot> {
-    // MDBX-SUBMODULE-INDEX: make this the only path. The append below is the MDBX write.
-    if !store.stores_tx_paths() {
-        return Ok(RmwRoot::Skipped(ROCKS_RMW_ROOT_SKIP));
-    }
-    let at = sample_offset(i.wrapping_add(4), args.data_chunks);
-    let tx_start = at / args.tx_chunks * args.tx_chunks;
-    let root = hash_at(u64::from(tx_start) + 0x1000_0000);
-    // Distinct from the indexed row and from every other sample, so
-    // the read-before-write always appends and both engines commit.
-    let info = DataRootInfo {
-        start_offset: RelativeChunkOffset(-1),
-        data_size: indexed_data_size(args, 1).saturating_add(u64::from(i) + 1),
-        data_root: DataRoot(root),
-    };
-    store.update(|tx| tx.add_data_root_info(DataCommitment(root), &info))?;
-    Ok(RmwRoot::Wrote)
-}
-
-fn read_one_data_path(store: &SubmoduleIndex, args: &Args, at: u32) -> eyre::Result<()> {
+fn read_one_data_path(store: &RocksSubmoduleStore, args: &Args, at: u32) -> eyre::Result<()> {
     let path = store.view(|tx| tx.get_data_path_by_offset(PartitionChunkOffset::from(at)))?;
     let path = path.ok_or_else(|| eyre::eyre!("missing data path at {at}"))?;
     let expected = expected_path_len(args, at);
@@ -1194,18 +1051,16 @@ fn read_one_data_path(store: &SubmoduleIndex, args: &Args, at: u32) -> eyre::Res
     Ok(())
 }
 
-fn entropy_read_skip(engine: &str, args: &Args) -> Option<&'static str> {
+fn entropy_read_skip(args: &Args) -> Option<&'static str> {
     if args.data_chunks == args.chunks {
         Some("no entropy region")
-    } else if engine != "rocks" {
-        Some("checksum rows are stored on RocksDB")
     } else {
         None
     }
 }
 
 /// `offset_metas_in_range` over checksum-only rows. Returns the row count.
-fn read_entropy_range(store: &SubmoduleIndex, args: &Args, i: u32) -> eyre::Result<usize> {
+fn read_entropy_range(store: &RocksSubmoduleStore, args: &Args, i: u32) -> eyre::Result<usize> {
     let entropy = args.chunks - args.data_chunks;
     eyre::ensure!(entropy > 0, "no entropy region");
     let window = args.range_len.min(entropy);
@@ -1241,7 +1096,7 @@ fn read_entropy_range(store: &SubmoduleIndex, args: &Args, i: u32) -> eyre::Resu
 }
 
 /// `offset_metas_in_range` at a random start over the whole partition.
-fn read_recall_rows(store: &SubmoduleIndex, args: &Args, i: u32) -> eyre::Result<usize> {
+fn read_recall_rows(store: &RocksSubmoduleStore, args: &Args, i: u32) -> eyre::Result<usize> {
     let window = args.range_len.min(args.chunks);
     let start = sample_offset(i, args.chunks - window + 1);
     let end = start + window - 1;
@@ -1272,8 +1127,8 @@ fn seq_offset(i: u32, chunks: u32) -> u32 {
 
 fn open_for_shape(
     dir: &Path,
-    open: &impl Fn(&Path) -> eyre::Result<SubmoduleIndex>,
-) -> eyre::Result<(SubmoduleIndex, u32)> {
+    open: &impl Fn(&Path) -> eyre::Result<RocksSubmoduleStore>,
+) -> eyre::Result<(RocksSubmoduleStore, u32)> {
     // Drop pages left by the previous shape, then open a new cache.
     evict_cache(dir)?;
     let store = open(dir)?;
@@ -1287,8 +1142,8 @@ fn time_reopen(
     disk: Option<&DiskId>,
     shape: &str,
     reads: u32,
-    open: &impl Fn(&Path) -> eyre::Result<SubmoduleIndex>,
-    mut one: impl FnMut(&SubmoduleIndex, u32) -> eyre::Result<()>,
+    open: &impl Fn(&Path) -> eyre::Result<RocksSubmoduleStore>,
+    mut one: impl FnMut(&RocksSubmoduleStore, u32) -> eyre::Result<()>,
 ) -> eyre::Result<()> {
     let (store, files) = open_for_shape(dir, open)?;
     time_shape(disk, shape, reads, &store, files, false, &mut one)?;
@@ -1300,10 +1155,10 @@ fn time_shape(
     disk: Option<&DiskId>,
     shape: &str,
     reads: u32,
-    store: &SubmoduleIndex,
+    store: &RocksSubmoduleStore,
     files: u32,
     kept_open: bool,
-    one: &mut impl FnMut(&SubmoduleIndex, u32) -> eyre::Result<()>,
+    one: &mut impl FnMut(&RocksSubmoduleStore, u32) -> eyre::Result<()>,
 ) -> eyre::Result<()> {
     let opens_before = print_rocks_bg(store, shape, false, None)?;
     let before = disk_counters(disk);
@@ -1357,14 +1212,12 @@ fn time_shape(
 }
 
 fn print_rocks_bg(
-    store: &SubmoduleIndex,
+    store: &RocksSubmoduleStore,
     shape: &str,
     after: bool,
     opens_before: Option<u64>,
 ) -> eyre::Result<Option<u64>> {
-    let Some(bg) = store.rocks_background()? else {
-        return Ok(None);
-    };
+    let bg = store.background()?;
     let when = if after { "after" } else { "before" };
     match (after, opens_before, bg.no_file_opens) {
         (true, Some(before), Some(now)) => println!(
@@ -1729,7 +1582,7 @@ struct EntropyFillSize {
 }
 
 /// `ChunkMetaByOffset` after settle. `sst_bytes` is the whole family.
-fn entropy_fill_size(store: &SubmoduleIndex, args: &Args) -> eyre::Result<EntropyFillSize> {
+fn entropy_fill_size(store: &RocksSubmoduleStore, args: &Args) -> eyre::Result<EntropyFillSize> {
     Ok(EntropyFillSize {
         data_rows: u64::from(args.data_chunks),
         entropy_rows: u64::from(args.chunks - args.data_chunks),
@@ -1765,7 +1618,7 @@ fn print_crc_size(shape: &str, layout: &str, chunks: u32, total_value: u64, sst:
     );
 }
 
-fn data_path_sst_bytes(store: &SubmoduleIndex) -> eyre::Result<u64> {
+fn data_path_sst_bytes(store: &RocksSubmoduleStore) -> eyre::Result<u64> {
     let files = store.column_file_usage()?;
     Ok(files
         .into_iter()
@@ -1829,7 +1682,7 @@ fn timed(f: impl FnOnce() -> eyre::Result<()>) -> eyre::Result<u128> {
     Ok(started.elapsed().as_millis())
 }
 
-fn print_column_files(store: &SubmoduleIndex) -> eyre::Result<()> {
+fn print_column_files(store: &RocksSubmoduleStore) -> eyre::Result<()> {
     let mut files = store.column_file_usage()?;
     files.sort_by(|left, right| left.name.cmp(&right.name));
     let mut sst_files = 0_u64;
@@ -1844,33 +1697,6 @@ fn print_column_files(store: &SubmoduleIndex) -> eyre::Result<()> {
     }
     println!("  files sst={sst_files} blob={blob_files}");
     Ok(())
-}
-
-fn mdbx_map_bytes(chunks: u32, path_bytes: usize, worst_case: bool) -> usize {
-    let estimate = u64::from(chunks)
-        .saturating_mul(path_bytes as u64)
-        .saturating_mul(4)
-        .saturating_add(512 * 1024 * 1024);
-    // The cap is a virtual map. Growth stays at the 10 MiB step. A small
-    // filled run stays inside 8 GiB. `--mid` and `--worst-case` may use the
-    // estimate, up to the production submodule cap of 2 TiB.
-    let ceiling = if worst_case || estimate > FILLED_MAP_CEILING {
-        2 * TERABYTE as u64
-    } else {
-        FILLED_MAP_CEILING
-    };
-    let cap = estimate.clamp(1 << 30, ceiling);
-    usize::try_from(cap).unwrap_or(usize::MAX)
-}
-
-/// [`mdbx_map_bytes`], plus tx-path bytes on many-root shapes.
-fn engine_map_bytes(args: &Args) -> usize {
-    let base = mdbx_map_bytes(args.chunks, args.path_bytes, args.workload.is_worst());
-    if !args.workload.is_many_tx() {
-        return base;
-    }
-    let extra = tx_count(args).saturating_mul((TX_PROOF_BYTES + 256) as u64);
-    base.saturating_add(usize::try_from(extra).unwrap_or(usize::MAX))
 }
 
 fn tx_count(args: &Args) -> u64 {
@@ -1935,17 +1761,6 @@ fn mid_spans(chunks: u32) -> Vec<(u32, u32)> {
     spans
 }
 
-fn indexed_data_size(args: &Args, count: u32) -> u64 {
-    // A short tail is still the start of a max transaction, so the row records
-    // the full transaction size. The filled mode records only the chunks written.
-    let chunks = if args.workload.is_worst() {
-        MAX_DATA_TX_CHUNKS
-    } else {
-        u64::from(count)
-    };
-    chunks * CHUNK_SIZE
-}
-
 fn rewritten_data_path(args: &Args, offset: u32) -> Vec<u8> {
     let mut path = data_path_bytes(args, offset);
     let last = path.len() - 1;
@@ -1969,62 +1784,6 @@ fn data_path_bytes(args: &Args, offset: u32) -> Vec<u8> {
         DATA_PROOF_BYTES,
         u64::from(offset).wrapping_add(0x2000_0000),
     )
-}
-
-fn tx_path_bytes(args: &Args, tx_start: u32) -> Vec<u8> {
-    if !args.workload.is_tree() {
-        return fill(args.path_bytes, u64::from(tx_start));
-    }
-    let leaf_end = if args.workload.is_worst() {
-        let ordinal = u64::from(tx_start) / MAX_DATA_TX_CHUNKS;
-        ordinal
-            .saturating_add(1)
-            .saturating_mul(MAX_DATA_TX_CHUNKS)
-            .saturating_mul(CHUNK_SIZE)
-    } else {
-        u64::from(tx_start)
-            .saturating_add(1)
-            .saturating_mul(CHUNK_SIZE)
-    };
-    shaped_proof(
-        TX_PROOF_LAYERS,
-        leaf_end,
-        u64::from(tx_start).wrapping_add(0x4000_0000),
-    )
-}
-
-/// Root-to-leaf. A note is 24 zero bytes and a big-endian offset, the layout
-/// `to_note_vec` writes. Ids are not hashes; they only have to be incompressible.
-fn shaped_proof(layers: usize, leaf_end: u64, seed: u64) -> Vec<u8> {
-    let mut out = vec![0_u8; proof_bytes(layers)];
-    let mut state = mix_seed(seed);
-    for level in 0..layers {
-        let at = level * BRANCH_SIZE;
-        fill_span(&mut out[at..at + HASH_SIZE], &mut state);
-        fill_span(&mut out[at + HASH_SIZE..at + HASH_SIZE * 2], &mut state);
-        write_note(
-            &mut out[at + HASH_SIZE * 2..at + BRANCH_SIZE],
-            branch_pivot(leaf_end, level, layers),
-        );
-    }
-    let leaf = layers * BRANCH_SIZE;
-    fill_span(&mut out[leaf..leaf + HASH_SIZE], &mut state);
-    write_note(&mut out[leaf + HASH_SIZE..leaf + LEAF_SIZE], leaf_end);
-    out
-}
-
-/// Left-child boundary. High bytes stay zero for a 5 TiB transaction.
-fn branch_pivot(leaf_end: u64, level: usize, layers: usize) -> u64 {
-    let shift = u32::try_from(layers - 1 - level).unwrap_or(40).min(40);
-    let span = CHUNK_SIZE.saturating_mul(1_u64 << shift);
-    let aligned = leaf_end.saturating_sub(1) / span * span;
-    aligned.max(CHUNK_SIZE).min(leaf_end.max(CHUNK_SIZE))
-}
-
-fn write_note(out: &mut [u8], value: u64) {
-    debug_assert_eq!(out.len(), NOTE_SIZE);
-    out[..NOTE_SIZE - 8].fill(0);
-    out[NOTE_SIZE - 8..].copy_from_slice(&value.to_be_bytes());
 }
 
 fn fill_span(out: &mut [u8], state: &mut u64) {
@@ -2365,12 +2124,9 @@ fn parse_arg_list(args: impl IntoIterator<Item = String>) -> eyre::Result<Args> 
     let mut chunks_set = false;
     let mut reads = 1024_u32;
     let mut range_len = 32_u32;
-    let mut engines = Engines::Both;
-    let mut engines_set = false;
     let mut dbs = 1_u32;
     let mut dbs_set = false;
     let mut rocks: Option<RocksTuning> = None;
-    let mut rocks_set = false;
     let mut block_cache: Option<usize> = None;
     let mut group_commit = false;
     let mut small_txs: Option<u32> = None;
@@ -2406,10 +2162,6 @@ fn parse_arg_list(args: impl IntoIterator<Item = String>) -> eyre::Result<Args> 
             "--profile" => {
                 profile = Some(parse_profile(&required(&mut it, &flag)?)?);
             }
-            "--engine" => {
-                engines = parse_engines(&required(&mut it, &flag)?)?;
-                engines_set = true;
-            }
             "--dbs" => {
                 dbs = required(&mut it, &flag)?.parse()?;
                 dbs_set = true;
@@ -2417,7 +2169,6 @@ fn parse_arg_list(args: impl IntoIterator<Item = String>) -> eyre::Result<Args> 
             "--rocks" => {
                 let name = required(&mut it, &flag)?;
                 rocks = Some(RocksTuning::preset(&name)?);
-                rocks_set = true;
             }
             "--worst-case" => worst_case = true,
             "--mid" => mid = true,
@@ -2447,20 +2198,10 @@ fn parse_arg_list(args: impl IntoIterator<Item = String>) -> eyre::Result<Args> 
             workload.name()
         );
     }
-    if workload == Workload::CrcRows {
-        if engines_set && engines != Engines::Rocks {
-            eyre::bail!("--profile crc-rows runs rocks only");
-        }
-        engines = Engines::Rocks;
-        if !chunks_set {
-            chunks = 262_144;
-        }
+    if workload == Workload::CrcRows && !chunks_set {
+        chunks = 262_144;
     }
     if workload.is_memory() {
-        if engines_set && engines != Engines::Rocks {
-            eyre::bail!("--profile {} runs rocks only", workload.name());
-        }
-        engines = Engines::Rocks;
         if workload == Workload::MemDbs && !chunks_set {
             chunks = 1_000_000;
         }
@@ -2506,9 +2247,6 @@ fn parse_arg_list(args: impl IntoIterator<Item = String>) -> eyre::Result<Args> 
     if mid && chunks_set {
         eyre::bail!("--chunks does not apply to --mid");
     }
-    if rocks_set && !engines.includes_rocks() {
-        eyre::bail!("--rocks applies only when the rocks engine runs");
-    }
     if mid {
         chunks = MID_CHUNKS;
     }
@@ -2521,10 +2259,6 @@ fn parse_arg_list(args: impl IntoIterator<Item = String>) -> eyre::Result<Args> 
             "--data-fraction, --with-crc, and --entropy-fill do not apply to --profile {}",
             workload.name()
         );
-    }
-    // MDBX-SUBMODULE-INDEX: delete this refusal with the MDBX bench path. Checksums run on RocksDB only.
-    if (with_crc || entropy_fill) && engines.includes_mdbx() {
-        eyre::bail!("--with-crc and --entropy-fill run on rocks only");
     }
     let small_tx_chunks = small_txs.unwrap_or(0);
     let tree_leaves = if worst_case {
@@ -2577,7 +2311,6 @@ fn parse_arg_list(args: impl IntoIterator<Item = String>) -> eyre::Result<Args> 
         tx_chunks,
         path_bytes,
         workload,
-        engines,
         reads,
         range_len,
         rocks,
@@ -2657,15 +2390,6 @@ fn parse_profile(value: &str) -> eyre::Result<Workload> {
     }
 }
 
-fn parse_engines(value: &str) -> eyre::Result<Engines> {
-    match value {
-        "both" => Ok(Engines::Both),
-        "mdbx" => Ok(Engines::Mdbx),
-        "rocks" => Ok(Engines::Rocks),
-        other => eyre::bail!("unknown engine {other}; use both, mdbx, or rocks"),
-    }
-}
-
 fn resolve_workload(
     profile: Option<Workload>,
     mid: bool,
@@ -2702,24 +2426,22 @@ fn print_rocks() {
     }
 }
 
-const ENTROPY_FILL_HELP: &str = "--entropy-fill writes checksum-only rows (crc set, no proof) for every offset outside that data region. Rows are written in offset order, one commit per data-path batch. It needs --engine rocks. After settle the run prints data_rows, entropy_rows, ChunkMetaByOffset sst_bytes, and sst_bytes_per_row. sst_bytes_per_row is sst_bytes divided by data_rows + entropy_rows, one mean for the whole family.";
+const ENTROPY_FILL_HELP: &str = "--entropy-fill writes checksum-only rows (crc set, no proof) for every offset outside that data region. Rows are written in offset order, one commit per data-path batch. After settle the run prints data_rows, entropy_rows, ChunkMetaByOffset sst_bytes, and sst_bytes_per_row. sst_bytes_per_row is sst_bytes divided by data_rows + entropy_rows, one mean for the whole family.";
 
 fn print_help() {
     let presets = RocksTuning::preset_names();
     eprintln!(
-        "submodule-index-bench --dir <path/index-bench> [--chunks N] [--batch N] [--tx-chunks N] [--path-bytes N] [--reads N] [--range-len N] [--rocks-block-cache N] [--profile filled|mid|worst] [--engine both|mdbx|rocks] [--rocks <preset>] [--mid] [--group-commit] [--worst-case] [--small-txs N] [--mid-txs] [--shuffle-paths RUN] [--txs-per-commit N] [--data-fraction F] [--with-crc] [--entropy-fill] [--list-rocks]\n\
-Writes the same synthetic submodule index on durable MDBX and on RocksDB, then times cold lookups.\n\
+        "submodule-index-bench --dir <path/index-bench> [--chunks N] [--batch N] [--tx-chunks N] [--path-bytes N] [--reads N] [--range-len N] [--rocks-block-cache N] [--profile filled|mid|worst] [--rocks <preset>] [--mid] [--group-commit] [--worst-case] [--small-txs N] [--mid-txs] [--shuffle-paths RUN] [--txs-per-commit N] [--data-fraction F] [--with-crc] [--entropy-fill] [--list-rocks]\n\
+Writes a synthetic RocksDB submodule index, then times cold lookups.\n\
 The directory must be empty and must contain an index-bench path component.\n\
 --profile selects the workload. filled is the default. mid is --mid. worst is --worst-case and still takes --chunks.\n\
-mem-dbs, index-span, and offset-rows measure RocksDB RSS. They run rocks only.\n\
+mem-dbs, index-span, and offset-rows measure RocksDB RSS.\n\
 mem-dbs keeps --dbs databases open (default 8) after writing --chunks offset rows in each (default 1000000) and scanning them.\n\
 index-span writes --chunks offsets in one update. A max transaction is --chunks 20971520.\n\
 offset-rows writes --chunks offset rows and no data paths, then does cold point reads. A full partition is --chunks 75534400.\n\
---engine both is the default. A preset sweep uses --engine rocks so MDBX is not repeated.\n\
-RocksDB is layout v1. Production rocks open writes one placement and an inline data proof and does not store a tx path. \
-MDBX stays schema v2.\n\
+RocksDB is layout v1. Production rocks open writes one placement and an inline data proof and does not store a tx path.\n\
 --rocks selects one RocksDB preset. The default is baseline, which is what production open uses. \
-Baseline stores data-path and tx-path values in SST blocks. The blobs preset writes values at or above the blob threshold into blob files. \
+Baseline stores data-path values in SST blocks. The blobs preset writes values at or above the blob threshold into blob files. \
 Baseline uses partitioned filters and a 10-bit bloom only on families whose point lookups miss. all-blooms keeps that shape and puts the bloom on every family. full-filters is one full filter per SST, one cache shard, and a 128 MiB cache. \
 Presets: {presets}. Each preset other than full-filters, fdatasync-wal-rotate, and fdatasync-wal-rotate-compact changes one setting. \
 --rocks-block-cache overrides that preset's cache size and does not change the shard count. A new block size or a switch between baseline and full-filters needs an empty directory.\n\
@@ -2729,19 +2451,19 @@ Presets: {presets}. Each preset other than full-filters, fdatasync-wal-rotate, a
 --txs-per-commit N overrides the transaction rows per durable commit. Production commits one block's transactions together, so --small-txs 1 should use the block's transaction count (100 at the expected cap).\n\
 --small-txs N stores one data root every N chunks. Chunks of one transaction share sibling hashes and the size witness. --mid-txs draws each transaction from 257 to 4096 chunks. Neither flag takes --path-bytes or --tx-chunks.\n\
 --data-fraction F (default 1, and 0 < F <= 1) writes transactions, placements, and data rows for the first F × --chunks offsets. The transaction shape is the shape of that prefix. The header prints data_fraction and data_chunks.\n\
---with-crc stores the proof plus the checksum trailer from encode_offset_meta. It needs --engine rocks.\n\
+--with-crc stores the proof plus the checksum trailer from encode_offset_meta.\n\
 {ENTROPY_FILL_HELP}\n\
 --reads N (default 1024) is the sample count for each shape: data_path_random, data_path_random_open, data_path_seq, serve, range, span (range plus every proof in it, as paths_in_tx does), entropy_range, recall_rows, rmw_path, rmw_root. The data shapes sample the data region only.\n\
-entropy_range is a cold offset_metas_in_range of --range-len consecutive entropy offsets, sampled over the entropy region. recall_rows is the same call for --range-len offsets at a uniform start over the whole partition, so the window can mix data and entropy rows. Both use the cold-cache reopen the other shapes use. Both are skipped, with a printed reason, when there is no entropy region or the engine is not RocksDB.\n\
+entropy_range is a cold offset_metas_in_range of --range-len consecutive entropy offsets, sampled over the entropy region. recall_rows is the same call for --range-len offsets at a uniform start over the whole partition, so the window can mix data and entropy rows. Both use the cold-cache reopen the other shapes use. Both are skipped, with a printed reason, when there is no entropy region.\n\
 data_path_random is scattered get_data_path_by_offset. data_path_random_open repeats it with the engine left open. data_path_seq is the same call on offsets 0, 1, 2, ...\n\
 Each read line also prints head_p50_us, head_p99_us, and head_max_us for the first 32 samples, and the same for the tail.\n\
 RocksDB prints rocks_bg before and after each shape: running compactions, running flushes, pending flags, and no_file_opens.\n\
 The RocksDB engine line shows max_open_files=-1 file_opening_threads=16. Production open uses the same table cache. The bench open also skips the table-property scan.\n\
-rmw_path rewrites the stored path with one byte changed. rmw_root appends a distinct placement on every sample. Both commit. RocksDB v1 skips rmw_root: a placement's data-root row is filled once, with the interval, and production does not read-modify-write that row.\n\
+rmw_path rewrites the stored path with one byte changed. RocksDB v1 skips rmw_root: a placement's data-root row is filled once, with the interval, and production does not read-modify-write that row.\n\
 Each shape calls posix_fadvise(DONTNEED) on the engine files. It does not drop the host page cache. data_path_random_open keeps the Rocks block cache.\n\
-Each engine prints mem lines. rss_kb is resident. anon_kb is heap. file_kb is mapped file pages. size_kb is virtual.\n\
---group-commit makes both engines commit {MID_MDBX_TXS_PER_COMMIT} transactions and {MID_MDBX_PATH_BATCH} data-path rows (or --batch, when that is larger). Without it, only --mid MDBX uses those sizes. RocksDB stays at one transaction and --batch rows.\n\
---mid writes {MID_CHUNKS} chunks of 4096-byte paths (about 4 GiB raw per engine). \
+The run prints mem lines. rss_kb is resident. anon_kb is heap. file_kb is mapped file pages. size_kb is virtual.\n\
+--group-commit commits {GROUP_TXS_PER_COMMIT} transactions and {GROUP_PATH_BATCH} data-path rows (or --batch, when that is larger). Without it, RocksDB stays at one transaction and --batch rows.\n\
+--mid writes {MID_CHUNKS} chunks of 4096-byte paths (about 4 GiB raw). \
 It needs IRYS_INDEX_BENCH_LARGE=1. Do not combine it with --chunks, --path-bytes, or --worst-case.\n\
 --worst-case stores a {DATA_PROOF_BYTES}-byte max data proof on every chunk \
 (tree nodes shared between chunks of one transaction, like a real proof; --uniform-proofs gives every chunk an unrelated random proof instead, the layout of runs before 2026-10-09) \
@@ -2755,15 +2477,14 @@ mod tests {
     use irys_database::submodule::BLOCK_CACHE_BYTES;
 
     use super::{
-        Args, CrcShape, DATA_PROOF_BYTES, DATA_PROOF_SIBLINGS, Engines, FILLED_MAP_CEILING,
-        HASH_SIZE, HEAD_SAMPLES, LEAF_SIZE, MAX_DATA_TX_CHUNKS, MID_CHUNKS, MID_MDBX_PATH_BATCH,
-        MID_MDBX_TXS_PER_COMMIT, NOTE_SIZE, PARTITION_CHUNKS, SubmoduleIndex, TX_PROOF_BYTES,
-        TX_PROOF_LAYERS, Workload, bloom_bytes, commits_for, crc_shape_proof, data_path_bytes,
-        hash_at, head_tail, mdbx_map_bytes, memory_predict, mid_spans, pairing_layers,
-        parse_arg_list, parse_diskstats, parse_mount_line, parse_proc_status, percentile, place_tx,
-        proof_bytes, ranks, rewritten_data_path, sample_offset, seq_offset, shaped_proof,
-        shared_data_proof, shuffled_runs, tx_count, tx_path_bytes, write_data_paths,
-        write_entropy_rows, write_tx_index,
+        Args, CrcShape, DATA_PROOF_BYTES, DATA_PROOF_SIBLINGS, GROUP_PATH_BATCH,
+        GROUP_TXS_PER_COMMIT, HASH_SIZE, HEAD_SAMPLES, LEAF_SIZE, MAX_DATA_TX_CHUNKS, MID_CHUNKS,
+        NOTE_SIZE, PARTITION_CHUNKS, RocksSubmoduleStore, TX_PROOF_BYTES, TX_PROOF_LAYERS,
+        Workload, bloom_bytes, commits_for, crc_shape_proof, data_path_bytes, hash_at, head_tail,
+        memory_predict, mid_spans, pairing_layers, parse_arg_list, parse_diskstats,
+        parse_mount_line, parse_proc_status, percentile, place_tx, proof_bytes, ranks,
+        rewritten_data_path, sample_offset, seq_offset, shared_data_proof, shuffled_runs, tx_count,
+        write_data_paths, write_entropy_rows, write_tx_index,
     };
 
     #[test]
@@ -2975,24 +2696,6 @@ mod tests {
     }
 
     #[test]
-    fn shaped_proof_keeps_zero_notes_and_changes_per_chunk() {
-        let first = shaped_proof(TX_PROOF_LAYERS, 262_144, 1);
-        let second = shaped_proof(TX_PROOF_LAYERS, 524_288, 2);
-        assert_eq!(first.len(), TX_PROOF_BYTES);
-        assert_ne!(first, second);
-        assert!(first[..HASH_SIZE].iter().any(|byte| *byte != 0));
-        let leaf = &first[first.len() - LEAF_SIZE..];
-        assert!(
-            leaf[HASH_SIZE..HASH_SIZE + NOTE_SIZE - 8]
-                .iter()
-                .all(|byte| *byte == 0)
-        );
-        assert_eq!(&leaf[leaf.len() - 8..], &262_144_u64.to_be_bytes());
-        let branch_note = &first[HASH_SIZE * 2..HASH_SIZE * 2 + NOTE_SIZE];
-        assert!(branch_note[..NOTE_SIZE - 8].iter().all(|byte| *byte == 0));
-    }
-
-    #[test]
     fn partition_is_three_max_transactions_and_a_prefix() {
         let max = u32::try_from(MAX_DATA_TX_CHUNKS).unwrap();
         let partition = u32::try_from(PARTITION_CHUNKS).unwrap();
@@ -3020,68 +2723,18 @@ VmHWM:\t   8600000 kB
     }
 
     #[test]
-    fn commit_grouping_matches_mid_and_group_commit() {
-        // (mid, batch, mdbx, group_commit, txs_per_commit, path_batch)
+    fn commit_grouping_matches_group_commit() {
+        // (batch, group_commit, txs_per_commit, path_batch)
         let cases = [
-            (
-                true,
-                512_u32,
-                true,
-                false,
-                MID_MDBX_TXS_PER_COMMIT,
-                MID_MDBX_PATH_BATCH,
-            ),
-            (true, 512, false, false, 1, 512),
-            (true, 4096, true, false, MID_MDBX_TXS_PER_COMMIT, 4096),
-            (false, 512, true, false, 1, 512),
-            (
-                true,
-                512,
-                true,
-                true,
-                MID_MDBX_TXS_PER_COMMIT,
-                MID_MDBX_PATH_BATCH,
-            ),
-            (
-                true,
-                512,
-                false,
-                true,
-                MID_MDBX_TXS_PER_COMMIT,
-                MID_MDBX_PATH_BATCH,
-            ),
-            (
-                false,
-                512,
-                false,
-                true,
-                MID_MDBX_TXS_PER_COMMIT,
-                MID_MDBX_PATH_BATCH,
-            ),
-            (false, 4096, true, true, MID_MDBX_TXS_PER_COMMIT, 4096),
+            (512_u32, false, 1, 512),
+            (512, true, GROUP_TXS_PER_COMMIT, GROUP_PATH_BATCH),
+            (4096, true, GROUP_TXS_PER_COMMIT, 4096),
         ];
-        for (mid, batch, mdbx, group, txs, paths) in cases {
-            let got = commits_for(mid, batch, mdbx, group);
-            assert_eq!(got.txs_per_commit, txs, "{mid} {batch} {mdbx} {group}");
-            assert_eq!(got.path_batch, paths, "{mid} {batch} {mdbx} {group}");
+        for (batch, group, txs, paths) in cases {
+            let got = commits_for(batch, group);
+            assert_eq!(got.txs_per_commit, txs, "{batch} {group}");
+            assert_eq!(got.path_batch, paths, "{batch} {group}");
         }
-    }
-
-    #[test]
-    fn comparison_map_stays_small_and_mid_uses_the_estimate() {
-        assert_eq!(mdbx_map_bytes(16_384, 4096, false), 1 << 30);
-        let estimate = u64::from(MID_CHUNKS) * 4096 * 4 + 512 * 1024 * 1024;
-        assert!(estimate > FILLED_MAP_CEILING);
-        assert_eq!(
-            mdbx_map_bytes(MID_CHUNKS, 4096, false),
-            usize::try_from(estimate).unwrap()
-        );
-        let worst = PARTITION_CHUNKS * DATA_PROOF_BYTES as u64 * 4 + 512 * 1024 * 1024;
-        let chunks = u32::try_from(PARTITION_CHUNKS).unwrap();
-        assert_eq!(
-            mdbx_map_bytes(chunks, DATA_PROOF_BYTES, true),
-            usize::try_from(worst).unwrap()
-        );
     }
 
     #[test]
@@ -3104,12 +2757,16 @@ VmHWM:\t   8600000 kB
     fn rocks_case(
         flags: &[&str],
         prefix: &str,
-    ) -> eyre::Result<(irys_testing_utils::tempfile::TempDir, Args, SubmoduleIndex)> {
+    ) -> eyre::Result<(
+        irys_testing_utils::tempfile::TempDir,
+        Args,
+        RocksSubmoduleStore,
+    )> {
         let args = parse(flags)?;
         let dir = irys_testing_utils::TempDirBuilder::new()
             .prefix(prefix)
             .build();
-        let store = SubmoduleIndex::open_rocks_bench(dir.path().join("rocks"), args.rocks)?;
+        let store = RocksSubmoduleStore::open_bench(dir.path().join("rocks"), args.rocks)?;
         Ok((dir, args, store))
     }
 
@@ -3120,8 +2777,6 @@ VmHWM:\t   8600000 kB
             "/tmp/x/index-bench",
             "--profile",
             "mid",
-            "--engine",
-            "rocks",
             "--rocks",
             "block-16k",
         ])
@@ -3129,7 +2784,6 @@ VmHWM:\t   8600000 kB
         assert_eq!(args.chunks, MID_CHUNKS);
         assert_eq!(args.path_bytes, 4096);
         assert_eq!(args.workload, Workload::Mid);
-        assert_eq!(args.engines, Engines::Rocks);
         assert_eq!(args.rocks.name, "block-16k");
         assert_eq!(args.rocks.block_bytes, 16 * 1024);
         assert_eq!(args.rocks.block_cache_bytes, BLOCK_CACHE_BYTES);
@@ -3147,11 +2801,9 @@ VmHWM:\t   8600000 kB
         assert_eq!(cache.rocks.name, "cache-1g");
         assert_eq!(cache.rocks.block_cache_bytes, 4096);
         assert!(!cache.rocks.share_resources);
-        assert_eq!(cache.engines, Engines::Both);
 
         let defaults = parse(&["--dir", "index-bench"]).unwrap();
         assert_eq!(defaults.workload, Workload::Filled);
-        assert_eq!(defaults.engines, Engines::Both);
         assert_eq!(defaults.rocks.name, "baseline");
         assert_eq!(defaults.rocks.block_cache_bytes, BLOCK_CACHE_BYTES);
         assert!(defaults.rocks.share_resources);
@@ -3212,17 +2864,6 @@ VmHWM:\t   8600000 kB
 
         assert!(parse(&["--dir", "index-bench", "--profile", "filled", "--mid"]).is_err());
         assert!(parse(&["--dir", "index-bench", "--profile", "mid", "--chunks", "10"]).is_err());
-        assert!(
-            parse(&[
-                "--dir",
-                "index-bench",
-                "--engine",
-                "mdbx",
-                "--rocks",
-                "baseline"
-            ])
-            .is_err()
-        );
         assert!(parse(&["--dir", "index-bench", "--rocks", "missing"]).is_err());
         assert!(parse(&["--dir", "index-bench", "--profile", "huge"]).is_err());
     }
@@ -3231,7 +2872,6 @@ VmHWM:\t   8600000 kB
     fn memory_profiles_select_rocks_and_the_step() {
         let dbs = parse(&["--dir", "index-bench", "--profile", "mem-dbs"]).unwrap();
         assert_eq!(dbs.workload, Workload::MemDbs);
-        assert_eq!(dbs.engines, Engines::Rocks);
         assert_eq!(dbs.dbs, 8);
         assert_eq!(dbs.chunks, 1_000_000);
         assert_eq!(bloom_bytes(u64::from(dbs.chunks)), 1_250_000);
@@ -3272,17 +2912,6 @@ VmHWM:\t   8600000 kB
         );
 
         assert!(parse(&["--dir", "index-bench", "--profile", "index-span"]).is_err());
-        assert!(
-            parse(&[
-                "--dir",
-                "index-bench",
-                "--profile",
-                "mem-dbs",
-                "--engine",
-                "mdbx"
-            ])
-            .is_err()
-        );
     }
 
     #[test]
@@ -3405,7 +3034,6 @@ VmHWM:\t   8600000 kB
             let place = place_tx(&small, at);
             assert_eq!(place.start, at);
             starts.push(place.start);
-            assert_eq!(tx_path_bytes(&small, at).len(), TX_PROOF_BYTES);
             at += place.stored;
         }
         assert_eq!(starts, vec![0, 3, 6, 9]);
@@ -3419,7 +3047,6 @@ VmHWM:\t   8600000 kB
         assert_ne!(left, right);
         let other = data_path_bytes(&small, 3);
         assert_ne!(&left[HASH_SIZE..], &other[HASH_SIZE..]);
-        assert_ne!(tx_path_bytes(&small, 0), tx_path_bytes(&small, 1));
 
         let spans = mid_spans(10_000);
         let mut covered = 0_u32;
@@ -3431,30 +3058,11 @@ VmHWM:\t   8600000 kB
             covered += stored;
         }
         assert_eq!(covered, 10_000);
-        let mid = parse(&[
-            "--dir",
-            "index-bench",
-            "--chunks",
-            "10000",
-            "--mid-txs",
-            "--engine",
-            "rocks",
-        ])
-        .unwrap();
+        let mid = parse(&["--dir", "index-bench", "--chunks", "10000", "--mid-txs"]).unwrap();
         assert_eq!(mid.mid_spans, spans);
         assert_eq!(tx_count(&mid), spans.len() as u64);
 
-        let worst = parse(&[
-            "--dir",
-            "index-bench",
-            "--worst-case",
-            "--chunks",
-            "8",
-            "--engine",
-            "rocks",
-        ])
-        .unwrap();
-        assert_eq!(worst.engines, Engines::Rocks);
+        let worst = parse(&["--dir", "index-bench", "--worst-case", "--chunks", "8"]).unwrap();
         assert_eq!(place_tx(&worst, 3).leaves, MAX_DATA_TX_CHUNKS);
         assert_eq!(data_path_bytes(&worst, 0).len(), DATA_PROOF_BYTES);
         assert_eq!(data_path_bytes(&worst, 1).len(), DATA_PROOF_BYTES);
@@ -3478,7 +3086,6 @@ VmHWM:\t   8600000 kB
 
     #[test]
     fn small_txs_store_a_placement_and_no_tx_path() -> eyre::Result<()> {
-        use irys_database::submodule::SubmoduleStore as _;
         use irys_types::PartitionChunkOffset;
 
         let (_dir, args, store) = rocks_case(
@@ -3489,8 +3096,6 @@ VmHWM:\t   8600000 kB
                 "5",
                 "--small-txs",
                 "2",
-                "--engine",
-                "rocks",
                 "--reads",
                 "0",
                 "--batch",
@@ -3504,11 +3109,8 @@ VmHWM:\t   8600000 kB
         let mut roots = Vec::new();
         while at < args.chunks {
             let place = place_tx(&args, at);
-            let tx_hash = hash_at(u64::from(place.start));
             let root = hash_at(u64::from(place.start) + 0x1000_0000);
             roots.push(root);
-            assert!(store.view(|tx| tx.get_full_tx_path(tx_hash))?.is_none());
-            assert!(store.view(|tx| tx.get_tx_leaf_binding(tx_hash))?.is_none());
             let got = store
                 .view(|tx| tx.placement_at(PartitionChunkOffset::from(place.start)))?
                 .expect("placement");
@@ -3542,49 +3144,6 @@ VmHWM:\t   8600000 kB
     }
 
     #[test]
-    fn rmw_root_on_a_tiny_rocks_index_keeps_the_placement() -> eyre::Result<()> {
-        // Breaks if the shape appends an info RocksDB v1 rejects, or if it
-        // changes the placement data_size that production stored.
-        use irys_database::submodule::SubmoduleStore as _;
-        use irys_types::PartitionChunkOffset;
-
-        let (_dir, args, store) = rocks_case(
-            &[
-                "--dir",
-                "index-bench",
-                "--chunks",
-                "4",
-                "--small-txs",
-                "2",
-                "--engine",
-                "rocks",
-                "--reads",
-                "1",
-                "--batch",
-                "4",
-            ],
-            "index_bench_rmw_root",
-        )?;
-        write_tx_index(&store, &args, 8)?;
-        let before = store
-            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
-            .expect("placement");
-        let outcome = super::rmw_root_sample(&store, &args, 0)?;
-        let super::RmwRoot::Skipped(reason) = outcome else {
-            panic!("rocks rmw_root wrote a data-root row");
-        };
-        assert!(reason.contains("RocksDB v1"), "{reason}");
-        assert!(reason.contains("read-modify-write"), "{reason}");
-        let after = store
-            .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
-            .expect("placement");
-        assert_eq!(after.data_size, before.data_size);
-        assert_eq!(after.data_root.0, before.data_root.0);
-        assert_eq!(after.tx_start_offset, before.tx_start_offset);
-        Ok(())
-    }
-
-    #[test]
     fn data_fraction_keeps_the_tx_shape_of_the_prefix() {
         // Breaks if the fraction is applied to the full span, or if 0.1 of a
         // partition is not an exact tenth.
@@ -3593,8 +3152,6 @@ VmHWM:\t   8600000 kB
             "index-bench",
             "--chunks",
             "75534400",
-            "--engine",
-            "rocks",
             "--data-fraction",
             "0.1",
         ])
@@ -3610,8 +3167,6 @@ VmHWM:\t   8600000 kB
             "10",
             "--small-txs",
             "3",
-            "--engine",
-            "rocks",
             "--data-fraction",
             "0.5",
         ])
@@ -3626,8 +3181,6 @@ VmHWM:\t   8600000 kB
             "--chunks",
             "10000",
             "--mid-txs",
-            "--engine",
-            "rocks",
             "--data-fraction",
             "0.5",
         ])
@@ -3639,9 +3192,8 @@ VmHWM:\t   8600000 kB
 
         assert!(parse(&["--dir", "index-bench", "--data-fraction", "0"]).is_err());
         assert!(parse(&["--dir", "index-bench", "--data-fraction", "1.1"]).is_err());
-        assert!(parse(&["--dir", "index-bench", "--entropy-fill"]).is_err());
-        assert!(parse(&["--dir", "index-bench", "--with-crc", "--engine", "both"]).is_err());
-        assert!(parse(&["--dir", "index-bench", "--with-crc", "--engine", "rocks"]).is_ok());
+        assert!(parse(&["--dir", "index-bench", "--entropy-fill"]).is_ok());
+        assert!(parse(&["--dir", "index-bench", "--with-crc"]).is_ok());
         let defaults = parse(&["--dir", "index-bench"]).unwrap();
         assert_eq!(defaults.data_chunks, defaults.chunks);
         assert!(!defaults.with_crc);
@@ -3652,7 +3204,6 @@ VmHWM:\t   8600000 kB
     fn with_crc_data_rows_decode_with_the_checksum() -> eyre::Result<()> {
         // Breaks if the data row stays a proof with no trailer, or if the
         // stored checksum is not the one encode_offset_meta writes.
-        use irys_database::submodule::SubmoduleStore as _;
         use irys_types::PartitionChunkOffset;
 
         let (_dir, args, store) = rocks_case(
@@ -3663,8 +3214,6 @@ VmHWM:\t   8600000 kB
                 "4",
                 "--small-txs",
                 "2",
-                "--engine",
-                "rocks",
                 "--with-crc",
                 "--reads",
                 "0",
@@ -3698,7 +3247,6 @@ VmHWM:\t   8600000 kB
     fn entropy_fill_half_is_checksum_only_and_the_new_reads_count_rows() -> eyre::Result<()> {
         // Breaks if the second half gets a proof, if the first half loses its
         // proof, or if the new shapes do not read those rows.
-        use irys_database::submodule::SubmoduleStore as _;
         use irys_types::PartitionChunkOffset;
 
         let (dir, args, store) = rocks_case(
@@ -3709,8 +3257,6 @@ VmHWM:\t   8600000 kB
                 "4",
                 "--small-txs",
                 "2",
-                "--engine",
-                "rocks",
                 "--data-fraction",
                 "0.5",
                 "--entropy-fill",
@@ -3757,7 +3303,7 @@ VmHWM:\t   8600000 kB
         }
         assert_eq!(super::read_entropy_range(&store, &args, 0)?, 2);
         assert_eq!(super::read_recall_rows(&store, &args, 0)?, 2);
-        store.settle_files()?;
+        store.flush_and_compact()?;
         let size = super::entropy_fill_size(&store, &args)?;
         assert_eq!(size.data_rows, 2);
         assert_eq!(size.entropy_rows, 2);
@@ -3775,8 +3321,8 @@ VmHWM:\t   8600000 kB
             size.sst_bytes
         );
         drop(store);
-        super::read_phase(&path, "rocks", &args, &|dir| {
-            SubmoduleIndex::open_rocks_bench(dir, args.rocks)
+        super::read_phase(&path, &args, &|dir| {
+            RocksSubmoduleStore::open_bench(dir, args.rocks)
         })?;
         Ok(())
     }

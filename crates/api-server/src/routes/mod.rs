@@ -29,7 +29,7 @@ pub(crate) fn parse_ledger_id(
     irys_types::DataLedger::try_from(ledger_id).map_err(|_| {
         (
             format!("Invalid ledger id: {ledger_id}"),
-            awc::http::StatusCode::BAD_REQUEST,
+            actix_web::http::StatusCode::BAD_REQUEST,
         )
             .into()
     })

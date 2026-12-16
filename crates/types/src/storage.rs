@@ -1,10 +1,9 @@
 use std::{
     fmt,
     ops::{Add, AddAssign, Deref, DerefMut, Rem},
-    path::PathBuf,
 };
 
-use crate::{ConsensusConfig, RelativeChunkOffset};
+use crate::RelativeChunkOffset;
 use derive_more::{Add, Div, From, Into, Mul, Sub};
 pub use nodit::{
     DiscreteFinite, InclusiveInterval, Interval,
@@ -114,11 +113,6 @@ impl DiscreteFinite for PartitionChunkOffset {
     }
     fn down(self) -> Option<Self> {
         self.0.checked_sub(1).map(PartitionChunkOffset)
-    }
-}
-impl PartitionChunkOffset {
-    pub fn from_be_bytes(bytes: [u8; 4]) -> Self {
-        Self(u32::from_be_bytes(bytes))
     }
 }
 impl Deref for PartitionChunkOffset {
@@ -272,11 +266,6 @@ impl Deref for LedgerChunkOffset {
         &self.0
     }
 }
-impl LedgerChunkOffset {
-    pub fn from_be_bytes(bytes: [u8; 8]) -> Self {
-        Self(u64::from_be_bytes(bytes))
-    }
-}
 
 impl Add<u32> for LedgerChunkOffset {
     type Output = Self;
@@ -410,281 +399,11 @@ impl InclusiveInterval<LedgerChunkOffset> for LedgerChunkRange {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-/// Storage provider config
-pub struct PartitionStorageProviderConfig {
-    /// vec of intervals to storage module configurations
-    pub sm_paths_offsets: Vec<(Interval<u32>, StorageModuleConfig)>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-
-pub struct StorageModuleConfig {
-    pub directory_path: PathBuf,
-    pub size_bytes: u64,
-}
-
-impl StorageModuleConfig {
-    pub fn new(config: &ConsensusConfig) -> Self {
-        Self {
-            directory_path: "/tmp".into(),
-            size_bytes: 100 * config.chunk_size,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IntervalState {
-    // common fields:
-    pub chunk_state: ChunkState,
-}
-
-impl IntervalState {
-    pub fn new(chunk_state: ChunkState) -> Self {
-        Self { chunk_state }
-    }
-
-    pub fn packed() -> Self {
-        Self {
-            chunk_state: ChunkState::Packed,
-        }
-    }
-}
-
-// wrapper struct so we can "contain" the custom Eq impl that works off the state enum
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IntervalStateWrapped {
-    pub inner: IntervalState,
-}
-
-impl Deref for IntervalStateWrapped {
-    type Target = IntervalState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for IntervalStateWrapped {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-impl IntervalStateWrapped {
-    pub fn new(state: IntervalState) -> Self {
-        Self { inner: state }
-    }
-}
-
-impl PartialEq for IntervalStateWrapped {
-    fn eq(&self, other: &Self) -> bool {
-        // compare the state enum variant, not inner state
-        std::mem::discriminant(&self.inner.chunk_state)
-            == std::mem::discriminant(&other.inner.chunk_state)
-    }
-}
-
-impl Eq for IntervalStateWrapped {}
-
-#[derive(Clone, Debug, Copy, Serialize, Deserialize)]
-pub enum ChunkState {
-    Unpacked,
-    Packed,
-    Data,
-    Writing,
-}
-
-/// Splits an interval into n equal-sized intervals
-///
-/// # Arguments
-/// * `interval` - The interval to split
-/// * `step` - Number of elements in each chunk
-///
-/// # Returns
-/// * `Result<Vec<Interval>, IntervalSplitError>` - Vector of split chunks
-///
-/// # Examples
-/// ```
-/// use nodit::interval::ii;
-/// use irys_types::storage::{PartitionChunkRange, PartitionChunkOffset, split_interval};
-/// let interval = PartitionChunkRange(ii(PartitionChunkOffset::from(0), PartitionChunkOffset::from(4)));
-/// let splits = split_interval(&interval, 3).unwrap();
-/// assert_eq!(splits.len(), 2);
-/// assert_eq!(splits[0], PartitionChunkRange(ii(PartitionChunkOffset::from(0), PartitionChunkOffset::from(2))));
-/// assert_eq!(splits[1], PartitionChunkRange(ii(PartitionChunkOffset::from(3), PartitionChunkOffset::from(4))));
-/// ```
-pub fn split_interval(
-    interval: &PartitionChunkRange,
-    step: u32,
-) -> eyre::Result<Vec<PartitionChunkRange>> {
-    if step == 0 {
-        return Err(eyre::eyre!("Invalid zero step for split interval"));
-    }
-
-    let start = interval.start();
-    let end = interval.end();
-
-    if start > end {
-        return Err(eyre::eyre!("Invalid interval bounds: [{}, {}]", start, end));
-    } else if start == end {
-        return Ok(vec![PartitionChunkRange(ii(start, end))]);
-    }
-
-    let n = if (end - start + 1) % step == PartitionChunkOffset(0) {
-        ((end - start + 1) / step).try_into().unwrap()
-    } else {
-        ((end - start + 1) / step + 1).try_into().unwrap()
-    };
-
-    let mut intervals = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let interval_start = start + i as u32 * step;
-        let interval_end = if i == n - 1 {
-            end + 1 // exclusive end, last chunk may not be full
-        } else {
-            start + (i as u32 + 1) * step
-        };
-
-        intervals.push(PartitionChunkRange(ie(interval_start, interval_end)));
-    }
-    Ok(intervals)
-}
-
 #[cfg(test)]
 mod tests {
     use nodit::interval::ii;
 
     use super::*;
-
-    #[test]
-    fn test_split_interval() {
-        // interval with just one element
-        let interval = PartitionChunkRange(partition_chunk_offset_ii!(3, 3));
-        let splits = split_interval(&interval, 3).unwrap();
-        assert_eq!(splits.len(), 1);
-        assert_eq!(
-            splits[0],
-            PartitionChunkRange(partition_chunk_offset_ii!(3, 3))
-        );
-
-        // even interval
-        let interval = PartitionChunkRange(partition_chunk_offset_ii!(0, 3));
-        let splits = split_interval(&interval, 3).unwrap();
-        assert_eq!(splits.len(), 2);
-        assert_eq!(
-            splits[0],
-            PartitionChunkRange(partition_chunk_offset_ii!(0, 2))
-        );
-        assert_eq!(
-            splits[1],
-            PartitionChunkRange(partition_chunk_offset_ii!(3, 3))
-        );
-
-        // odd interval
-        let interval = PartitionChunkRange(partition_chunk_offset_ii!(0, 4));
-        let splits = split_interval(&interval, 1).unwrap();
-        assert_eq!(splits.len(), 5);
-        assert_eq!(
-            splits[0],
-            PartitionChunkRange(partition_chunk_offset_ii!(0, 0))
-        );
-        assert_eq!(
-            splits[1],
-            PartitionChunkRange(partition_chunk_offset_ii!(1, 1))
-        );
-        assert_eq!(
-            splits[2],
-            PartitionChunkRange(partition_chunk_offset_ii!(2, 2))
-        );
-        assert_eq!(
-            splits[3],
-            PartitionChunkRange(partition_chunk_offset_ii!(3, 3))
-        );
-        assert_eq!(
-            splits[4],
-            PartitionChunkRange(partition_chunk_offset_ii!(4, 4))
-        );
-
-        // odd interval, with step size bigger than it
-        let interval = PartitionChunkRange(partition_chunk_offset_ie!(0, 4));
-        let splits = split_interval(&interval, 8).unwrap();
-        assert_eq!(splits.len(), 1);
-        assert_eq!(
-            splits[0],
-            PartitionChunkRange(partition_chunk_offset_ie!(0, 4))
-        );
-
-        // zero step error
-        let interval = PartitionChunkRange(partition_chunk_offset_ie!(0, 4));
-        let splits = split_interval(&interval, 0);
-        assert!(splits.is_err());
-
-        // even interval not starting in zero, all complete splits
-        let interval = PartitionChunkRange(partition_chunk_offset_ii!(2, 7));
-        let splits = split_interval(&interval, 3).unwrap();
-        assert_eq!(splits.len(), 2);
-        assert_eq!(
-            splits[0],
-            PartitionChunkRange(partition_chunk_offset_ii!(2, 4))
-        );
-        assert_eq!(
-            splits[1],
-            PartitionChunkRange(partition_chunk_offset_ii!(5, 7))
-        );
-
-        // odd interval not starting in zero, not all complete splits
-        let interval = PartitionChunkRange(partition_chunk_offset_ii!(3, 6));
-        let splits = split_interval(&interval, 1).unwrap();
-        assert_eq!(splits.len(), 4);
-        assert_eq!(
-            splits[0],
-            PartitionChunkRange(partition_chunk_offset_ii!(3, 3))
-        );
-        assert_eq!(
-            splits[1],
-            PartitionChunkRange(partition_chunk_offset_ii!(4, 4))
-        );
-        assert_eq!(
-            splits[2],
-            PartitionChunkRange(partition_chunk_offset_ii!(5, 5))
-        );
-        assert_eq!(
-            splits[3],
-            PartitionChunkRange(partition_chunk_offset_ii!(6, 6))
-        );
-
-        // odd interval not starting in zero not all complete
-        let interval = PartitionChunkRange(partition_chunk_offset_ii!(5, 8));
-        let splits = split_interval(&interval, 3).unwrap();
-        assert_eq!(splits.len(), 2);
-        assert_eq!(
-            splits[0],
-            PartitionChunkRange(partition_chunk_offset_ii!(5, 7))
-        );
-        assert_eq!(
-            splits[1],
-            PartitionChunkRange(partition_chunk_offset_ii!(8, 8))
-        );
-
-        // even interval not starting in zero, odd intervals, not all complete splits
-        let interval = PartitionChunkRange(partition_chunk_offset_ii!(3, 7));
-        let splits = split_interval(&interval, 2).unwrap();
-        assert_eq!(splits.len(), 3);
-        assert_eq!(
-            splits[0],
-            PartitionChunkRange(partition_chunk_offset_ii!(3, 4))
-        );
-        assert_eq!(
-            splits[1],
-            PartitionChunkRange(partition_chunk_offset_ii!(5, 6))
-        );
-        assert_eq!(
-            splits[2],
-            PartitionChunkRange(partition_chunk_offset_ii!(7, 7))
-        );
-    }
 
     #[test]
     // test macro ledger_chunk_offset_ie

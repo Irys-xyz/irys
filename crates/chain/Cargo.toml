@@ -12,17 +12,14 @@ telemetry = ["irys-utils/telemetry"]
 # Irys
 irys-database.workspace = true
 irys-domain.workspace = true
-irys-storage.workspace = true
 irys-reth-node-bridge.workspace = true
 irys-types.workspace = true
 irys-api-server.workspace = true
-irys-config.workspace = true
 irys-actors.workspace = true
 irys-packing.workspace = true
 irys-vdf.workspace = true
 irys-price-oracle.workspace = true
 irys-p2p.workspace = true
-irys-api-client.workspace = true
 irys-reward-curve.workspace = true
 irys-utils.workspace = true
 
@@ -40,7 +37,6 @@ tracing.workspace = true
 opentelemetry.workspace = true
 modular-bitfield.workspace = true
 futures.workspace = true
-test-fuzz.workspace = true
 k256 = { version = "0.13", default-features = false, features = [
     "ecdsa",
     "serde",
@@ -57,11 +53,8 @@ reqwest = { workspace = true, features = ["json"] }
 irys-types = { workspace = true, features = ["test-utils"] }
 workspace-hack.workspace = true
 irys-vdf = { workspace = true, features = ["test-utils"] }
-irys-storage = { workspace = true, features = ["test-utils"] }
 irys-domain = { workspace = true, features = ["bench", "test-utils"] }
 irys-database = { workspace = true, features = ["test-utils"] }
-irys-config = { workspace = true, features = ["test-utils"] }
-irys-api-client = { workspace = true, features = ["test-utils"] }
 irys-actors = { workspace = true, features = ["test-utils"] }
 irys-testing-utils.workspace = true
 proptest.workspace = true

@@ -1,16 +1,24 @@
 use crate::block_reward::{full_block_reward, split_block_reward};
 use crate::block_tree_service::BlockTreeServiceMessage;
-use crate::data_tx_validation::{DataTxStructuralDefect, data_tx_structural_defect};
+use crate::data_tx_validation::{
+    DataTxFeeDefect, DataTxStructuralDefect, FeeCheckMode, data_tx_structural_defect,
+    validate_data_tx_fees,
+};
 use crate::ingress_proof_coverage::{
     CoverageRuleError, IngressProofGroup, check_group_order, check_no_idle_proofs, credit_tx,
     required_coverage, split_into_groups, touched_slot_ranges as coverage_touched_slot_ranges,
 };
+#[cfg(test)]
+use crate::shadow_tx_generator::ShadowTxGenerator;
 use crate::{
     block_ancestry::walk_ancestors_tree_then_db,
     block_producer::{calculate_chunks_added, ledger_expiry},
     mempool_guard::MempoolReadGuard,
     services::ServiceSenders,
-    shadow_tx_generator::{PublishLedgerWithTxs, ShadowMetadata, ShadowTxGenerator},
+    shadow_tx_generator::{
+        EpochShadowPrepError, PublishLedgerWithTxs, ShadowMetadata, ShadowTxInput,
+        generate_shadow_transactions, prepare_epoch_shadow_inputs,
+    },
 };
 use alloy_consensus::Transaction as _;
 use alloy_consensus::transaction::SignerRecoverable as _;
@@ -34,7 +42,9 @@ use irys_packing::{compute_entropy, xor_vec_u8_arrays_in_place};
 use irys_reth::shadow_tx::{ShadowTransaction, ShadowTxError, detect_and_decode};
 use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_reward_curve::HalvingCurve;
-use irys_storage::{ie, ii};
+#[cfg(test)]
+use irys_types::BoundedFee;
+#[cfg(test)]
 use irys_types::storage_pricing::PRECISION_SCALE;
 #[cfg(test)]
 use irys_types::storage_pricing::ReplicaCount;
@@ -43,10 +53,12 @@ use irys_types::storage_pricing::{
     Amount, calculate_perm_fee_from_config,
     phantoms::{Irys, NetworkFee},
 };
+#[cfg(test)]
+use irys_types::transaction::fee_distribution::TermFeeCharges;
 use irys_types::{BlockHash, EvmBlockHash, H256List, LedgerChunkRange};
 use irys_types::{BlockTransactions, UnixTimestampMs};
 use irys_types::{
-    BoundedFee, CommitmentTransaction, Config, ConsensusConfig, DataLedger, DataTransactionHeader,
+    CommitmentTransaction, Config, ConsensusConfig, DataLedger, DataTransactionHeader,
     DataTransactionLedger, H256, IrysAddress, IrysBlockHeader, PoaData, SealedBlock,
     SendTraced as _, SystemLedger, TxChunkOffset, U256, UnixTimestamp,
     consensus_context::EpochConsensusContext,
@@ -55,7 +67,6 @@ use irys_types::{
     hardfork_config::{Activation, Cascade, ForEpoch, IrysHardforkConfig},
     partition_packing::PartitionPacking,
     partition_resize::PartitionGeometry,
-    transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
     validate_path,
 };
 use irys_types::{CommitmentTypeV2, IrysTransactionCommon, VersionDiscriminant as _};
@@ -65,7 +76,10 @@ use irys_types::{IrysTransactionId, u256_from_le_bytes as hash_to_number};
 use irys_vdf::last_step_checkpoints_is_valid;
 use irys_vdf::state::VdfStateReadonly;
 use itertools::*;
-use nodit::InclusiveInterval as _;
+use nodit::{
+    InclusiveInterval as _,
+    interval::{ie, ii},
+};
 use rayon::prelude::*;
 use reth::revm::primitives::{Address, FixedBytes};
 use reth::rpc::api::EngineApiClient as _;
@@ -80,7 +94,7 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
-use tracing::{Instrument as _, debug, error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Classification of an error variant's failure mode. Drives whether the
 /// block is removed from cache as a consensus rejection (`Consensus`),
@@ -107,21 +121,196 @@ pub enum ErrorClass {
 
 impl ErrorClass {
     pub fn is_node_fault(self) -> bool {
-        match self {
-            Self::NodeFault => true,
-            Self::SoftInternal => false,
-            Self::Consensus => false,
-        }
+        matches!(self, Self::NodeFault)
     }
     pub fn is_internal_failure(self) -> bool {
-        match self {
-            Self::NodeFault => true,
-            Self::SoftInternal => true,
-            Self::Consensus => false,
-        }
+        matches!(self, Self::NodeFault | Self::SoftInternal)
     }
 }
 
+/// Why our own block failed block discovery. It decides what the producer
+/// does with the attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnBlockRejectionCause {
+    /// Proven local fault: stop the node.
+    LocalFault,
+    /// A tx the producer selected, which a peer can supply: drop the attempt.
+    SelectedTx,
+    /// Local state that can change between attempts (stored chunk data,
+    /// partition assignments, the VDF state, the clock, the block tree): drop
+    /// the attempt.
+    ChangingLocalState,
+}
+
+macro_rules! define_pre_validation_errors {
+    (
+        $(#[$enum_meta:meta])*
+        pub enum PreValidationError {
+            $(
+                $(#[$v_meta:meta])*
+                $variant:ident $( ( $($t_ty:ty),* $(,)? ) )? $( { $($s_field:ident : $s_ty:ty),* $(,)? } )?
+                    => $spec:tt,
+            )*
+        }
+    ) => {
+        $(#[$enum_meta])*
+        pub enum PreValidationError {
+            $(
+                $(#[$v_meta])*
+                $variant $( ( $($t_ty),* ) )? $( { $($s_field : $s_ty),* } )?,
+            )*
+        }
+
+        impl PreValidationError {
+            /// Single source of truth for failure-mode classification. Drives both
+            /// `is_node_fault()` and `is_internal_failure()`.
+            ///
+            /// Node faults (`NodeFault`) are local failures whose retry will hit the
+            /// same fault (verifier panic, MDBX I/O, local arithmetic bug, poisoned
+            /// lock, internal channel dead, local cache mutation, OS clock).
+            /// Consensus-safe response: abort + supervisor restart.
+            ///
+            /// Soft-internal failures (`SoftInternal`) are local but peer-innocent
+            /// (pruning/eviction races); recovery is passive via depth-prune + fresh
+            /// gossip re-entering the prevalidate path.
+            ///
+            /// SAFETY: every variant declares its class inline above — no `_` wildcard.
+            pub fn classify(&self) -> ErrorClass {
+                match self {
+                    $(
+                        define_pre_validation_errors!(@pat $variant $( ( $($t_ty),* ) )? $( { $($s_field),* } )?)
+                            => define_pre_validation_errors!(@class $spec),
+                    )*
+                }
+            }
+
+            pub fn is_node_fault(&self) -> bool {
+                self.classify().is_node_fault()
+            }
+
+            pub fn is_internal_failure(&self) -> bool {
+                self.classify().is_internal_failure()
+            }
+
+            /// Per-variant snake_case label for the
+            /// `irys.block.pre_validation_failed_total{reason}` counter and used by
+            /// [`ValidationError::metric_label`] when delegating the `PreValidation`
+            /// arm. Bounded-cardinality (capped at enum size).
+            pub fn metric_reason(&self) -> &'static str {
+                match self {
+                    $(
+                        define_pre_validation_errors!(@pat $variant $( ( $($t_ty),* ) )? $( { $($s_field),* } )?)
+                            => define_pre_validation_errors!(@reason $spec),
+                    )*
+                }
+            }
+
+            /// Why a pre-validation failure of our own block happened.
+            /// `NodeFault` -> `LocalFault`, `SoftInternal` -> `ChangingLocalState`,
+            /// and `Consensus` variants carry their explicit producer-side cause.
+            pub(crate) fn own_block_rejection_cause(&self) -> OwnBlockRejectionCause {
+                match self {
+                    $(
+                        define_pre_validation_errors!(@pat $variant $( ( $($t_ty),* ) )? $( { $($s_field),* } )?)
+                            => define_pre_validation_errors!(@own $spec),
+                    )*
+                }
+            }
+        }
+    };
+    (@pat $variant:ident ( $($t_ty:ty),* )) => { Self::$variant(..) };
+    (@pat $variant:ident { $($s_field:ident),* }) => { Self::$variant { .. } };
+    (@pat $variant:ident) => { Self::$variant };
+    (@class (Consensus, $own:ident, $reason:literal)) => { ErrorClass::Consensus };
+    (@class ($class:ident, $reason:literal)) => { ErrorClass::$class };
+    (@reason (Consensus, $own:ident, $reason:literal)) => { $reason };
+    (@reason ($class:ident, $reason:literal)) => { $reason };
+    (@own (Consensus, $own:ident, $reason:literal)) => { OwnBlockRejectionCause::$own };
+    (@own (NodeFault, $reason:literal)) => { OwnBlockRejectionCause::LocalFault };
+    (@own (SoftInternal, $reason:literal)) => { OwnBlockRejectionCause::ChangingLocalState };
+}
+
+macro_rules! define_validation_errors {
+    (
+        $(#[$enum_meta:meta])*
+        pub enum ValidationError {
+            $(
+                $(#[$v_meta:meta])*
+                $variant:ident $( ( $( $(#[$t_meta:meta])* $t_ty:ty ),* $(,)? ) )? $( { $($s_field:ident : $s_ty:ty),* $(,)? } )?
+                    => $spec:tt,
+            )*
+        }
+    ) => {
+        $(#[$enum_meta])*
+        pub enum ValidationError {
+            $(
+                $(#[$v_meta])*
+                $variant $( ( $( $(#[$t_meta])* $t_ty ),* ) )? $( { $($s_field : $s_ty),* } )?,
+            )*
+        }
+
+        impl ValidationError {
+            /// Single source of truth for failure-mode classification. Drives both
+            /// `is_node_fault()` and `is_internal_failure()`. See
+            /// [`PreValidationError::classify`] for the rationale.
+            ///
+            /// SAFETY: every variant declares its class inline above — no `_` wildcard.
+            pub fn classify(&self) -> ErrorClass {
+                match self {
+                    $(
+                        define_validation_errors!(@pat $variant $spec inner $( ( $($t_ty),* ) )? $( { $($s_field),* } )?)
+                            => define_validation_errors!(@class $spec inner),
+                    )*
+                }
+            }
+
+            pub fn is_node_fault(&self) -> bool {
+                self.classify().is_node_fault()
+            }
+
+            pub fn is_internal_failure(&self) -> bool {
+                self.classify().is_internal_failure()
+            }
+
+            /// Most-specific label for per-stage metric recording. Distinguishes
+            /// `node_fault` (local-state corruption / EL transport failure → abort
+            /// + supervisor restart) from `internal_error` (soft-internal: block
+            /// parks in cache for retry) from `invalid` (peer-attributable
+            /// consensus rejection), so dashboards can isolate local-fault rates
+            /// from peer-fault rates.
+            pub fn metric_label(&self) -> &'static str {
+                match self {
+                    $(
+                        define_validation_errors!(@pat $variant $spec inner $( ( $($t_ty),* ) )? $( { $($s_field),* } )?)
+                            => define_validation_errors!(@label $spec inner),
+                    )*
+                }
+            }
+        }
+    };
+    (@pat $variant:ident delegate $inner:ident ( $t_ty:ty )) => { Self::$variant($inner) };
+    (@pat $variant:ident $spec:tt $inner:ident ( $($t_ty:ty),* )) => { Self::$variant(..) };
+    (@pat $variant:ident $spec:tt $inner:ident { $($s_field:ident),* }) => { Self::$variant { .. } };
+    (@pat $variant:ident $spec:tt $inner:ident) => { Self::$variant };
+    (@class delegate $inner:ident) => { $inner.classify() };
+    (@class cancel $inner:ident) => {
+        if ValidationCancelReason::IS_INTERNAL {
+            ErrorClass::SoftInternal
+        } else {
+            ErrorClass::Consensus
+        }
+    };
+    (@class ($class:ident, $label:literal) $inner:ident) => { ErrorClass::$class };
+    (@class $class:ident $inner:ident) => { ErrorClass::$class };
+    (@label delegate $inner:ident) => { $inner.metric_reason() };
+    (@label cancel $inner:ident) => { "cancelled" };
+    (@label ($class:ident, $label:literal) $inner:ident) => { $label };
+    (@label NodeFault $inner:ident) => { "node_fault" };
+    (@label SoftInternal $inner:ident) => { "internal_error" };
+    (@label Consensus $inner:ident) => { "invalid" };
+}
+
+define_pre_validation_errors! {
 /// SAFETY-CRITICAL: variants in this enum are returned from `prevalidate_block`
 /// and used by callers to decide whether a block is consensus-invalid. Local
 /// or runtime failures (I/O, task join errors, lock contention, transient
@@ -145,53 +334,53 @@ pub enum PreValidationError {
     /// should be present). Classified as `is_node_fault` — retry will hit
     /// the same broken state.
     #[error("Failed to get block bounds: {0}")]
-    BlockBoundsLookupError(String),
+    BlockBoundsLookupError(String) => (NodeFault, "block_bounds_lookup"),
 
     #[error("block signature is not valid")]
-    BlockSignatureInvalid,
+    BlockSignatureInvalid => (Consensus, LocalFault, "block_signature_invalid"),
     #[error("Cascade hardfork not configured but term ledger tx {tx_id} was found")]
-    CascadeNotConfigured { tx_id: H256 },
+    CascadeNotConfigured { tx_id: H256 } => (Consensus, SelectedTx, "cascade_not_configured"),
     #[error("Invalid cumulative_difficulty (expected {expected} got {got})")]
-    CumulativeDifficultyMismatch { expected: U256, got: U256 },
+    CumulativeDifficultyMismatch { expected: U256, got: U256 } => (Consensus, LocalFault, "cumulative_difficulty_mismatch"),
     #[error(
         "data ledgers must stay empty while the Fission activation is pending: ledger {ledger_id} holds {total_chunks} chunks"
     )]
-    DataLedgersNotEmptyWhilePendingResize { ledger_id: u32, total_chunks: u64 },
+    DataLedgersNotEmptyWhilePendingResize { ledger_id: u32, total_chunks: u64 } => (Consensus, LocalFault, "data_ledgers_not_empty_while_pending_resize"),
     #[error("Invalid difficulty (expected {expected} got {got})")]
-    DifficultyMismatch { expected: U256, got: U256 },
+    DifficultyMismatch { expected: U256, got: U256 } => (Consensus, LocalFault, "difficulty_mismatch"),
     #[error("Ema mismatch: recomputed EMA does not match Ema in block header")]
-    EmaMismatch,
+    EmaMismatch => (Consensus, LocalFault, "ema_mismatch"),
     #[error("EmaSnapshot creation error: {0}")]
-    EmaSnapshotError(String),
+    EmaSnapshotError(String) => (NodeFault, "ema_snapshot_error"),
     #[error("Ingress proofs missing")]
-    IngressProofsMissing,
+    IngressProofsMissing => (Consensus, SelectedTx, "ingress_proofs_missing"),
     #[error("Invalid ingress proof signature: {0}")]
-    IngressProofSignatureInvalid(String),
+    IngressProofSignatureInvalid(String) => (Consensus, SelectedTx, "ingress_proof_signature_invalid"),
     #[error("Transaction {tx_id} violates an ingress proof coverage rule: {rule}")]
     IngressProofCoverageRule {
         tx_id: H256,
         rule: CoverageRuleError,
-    },
+    } => (Consensus, SelectedTx, "ingress_proof_coverage_rule"),
     #[error("Invalid last_diff_timestamp (expected {expected} got {got})")]
     LastDiffTimestampMismatch {
         expected: UnixTimestampMs,
         got: UnixTimestampMs,
-    },
+    } => (Consensus, LocalFault, "last_diff_timestamp_mismatch"),
     #[error("Invalid ledger id {ledger_id}")]
-    LedgerIdInvalid { ledger_id: u32 },
+    LedgerIdInvalid { ledger_id: u32 } => (Consensus, ChangingLocalState, "ledger_id_invalid"),
     #[error("Invalid merkle proof: {0}")]
-    MerkleProofInvalid(String),
+    MerkleProofInvalid(String) => (Consensus, ChangingLocalState, "merkle_proof_invalid"),
     #[error("Non-Publish ledger {ledger_id} must not have ingress proof fields")]
-    NonPublishLedgerHasIngressProofFields { ledger_id: u32 },
+    NonPublishLedgerHasIngressProofFields { ledger_id: u32 } => (Consensus, LocalFault, "non_publish_ledger_has_ingress_proof_fields"),
     #[error("Oracle price invalid")]
-    OraclePriceInvalid,
+    OraclePriceInvalid => (Consensus, LocalFault, "oracle_price_invalid"),
     #[error("Unable to update cache for scheduled validation at block_hash: {0}")]
-    UpdateCacheForScheduledValidationError(H256),
+    UpdateCacheForScheduledValidationError(H256) => (NodeFault, "update_cache_scheduled_validation"),
     #[error("PoA capacity chunk mismatch entropy_first={entropy_first:?} poa_first={poa_first:?}")]
     PoACapacityChunkMismatch {
         entropy_first: Option<u8>,
         poa_first: Option<u8>,
-    },
+    } => (Consensus, ChangingLocalState, "poa_capacity_chunk_mismatch"),
     #[error(
         "PoA chunk hash mismatch: expected {expected:?}, got {got:?}, ledger_id={ledger_id:?}, ledger_chunk_offset={ledger_chunk_offset:?}"
     )]
@@ -200,18 +389,18 @@ pub enum PreValidationError {
         got: H256,
         ledger_id: Option<u32>,
         ledger_chunk_offset: Option<u64>,
-    },
+    } => (Consensus, ChangingLocalState, "poa_chunk_hash_mismatch"),
     #[error("Missing PoA chunk to be pre validated")]
-    PoAChunkMissing,
+    PoAChunkMissing => (Consensus, LocalFault, "poa_chunk_missing"),
     /// A PoA with `tx_path` or `data_path` set must name its ledger. The header
     /// signature cannot tell `ledger_id = None` from `Some(0)`.
     #[error("PoA carries a tx_path or data_path but no ledger_id")]
-    PoALedgerIdMissing,
+    PoALedgerIdMissing => (Consensus, LocalFault, "poa_ledger_id_missing"),
     /// A PoA carries `tx_path` and `data_path` both non-empty, or neither.
     /// PoA validation checks the paths of a data PoA only, so a path on any
     /// other PoA would be unchecked bytes in the signed header.
     #[error("PoA must carry tx_path and data_path both non-empty, or neither")]
-    PoAPathsNotCanonical,
+    PoAPathsNotCanonical => (Consensus, LocalFault, "poa_paths_not_canonical"),
     #[error(
         "PoA chunk length {got} exceeds packing limit {limit} (configured chunk size {chunk_size})"
     )]
@@ -219,25 +408,25 @@ pub enum PreValidationError {
         chunk_size: u64,
         limit: usize,
         got: usize,
-    },
+    } => (Consensus, ChangingLocalState, "poa_chunk_too_long"),
     #[error("PoA chunk length {got} is shorter than {expected}")]
-    PoAChunkTooShort { expected: usize, got: usize },
+    PoAChunkTooShort { expected: usize, got: usize } => (Consensus, ChangingLocalState, "poa_chunk_too_short"),
     /// Unpacked bytes after a short last chunk's data must be zero, as honest
     /// packing leaves them. Free padding would let a miner grind the solution
     /// hash, which covers the whole packed chunk.
     #[error("PoA chunk padding after byte {span} is not zero")]
-    PoAChunkPaddingNotZero { span: usize },
+    PoAChunkPaddingNotZero { span: usize } => (Consensus, ChangingLocalState, "poa_chunk_padding_not_zero"),
     #[error("PoA chunk offset out of tx's data chunks bounds")]
-    PoAChunkOffsetOutOfDataChunksBounds,
+    PoAChunkOffsetOutOfDataChunksBounds => (Consensus, ChangingLocalState, "poa_chunk_offset_out_of_data_bounds"),
     #[error("PoA chunk offset out of block bounds")]
-    PoAChunkOffsetOutOfBlockBounds,
+    PoAChunkOffsetOutOfBlockBounds => (Consensus, ChangingLocalState, "poa_chunk_offset_out_of_block_bounds"),
     /// Peer-supplied PoA references a ledger id that the local chain has
     /// no committed chunks for. Consensus-invalid (the chain hasn't
     /// activated that ledger yet, or the peer is on a different fork).
     /// Distinct from `BlockBoundsLookupError` so the latter only carries
     /// genuine local lookup failures.
     #[error("PoA ledger {ledger_id} inactive in local chain")]
-    PoALedgerInactive { ledger_id: u32 },
+    PoALedgerInactive { ledger_id: u32 } => (Consensus, ChangingLocalState, "poa_ledger_inactive"),
     /// Peer-supplied block's ancestor chain references `ancestor_hash` at
     /// `height` that is not the canonical block at that height. The
     /// canonical-index PoA-bounds walk in
@@ -249,24 +438,24 @@ pub enum PreValidationError {
     /// attributable Consensus: the local chain has nothing to validate
     /// against.
     #[error("PoA ancestor {ancestor_hash} at height {height} is off the local canonical chain")]
-    PoAOffCanonicalAncestor { ancestor_hash: H256, height: u64 },
+    PoAOffCanonicalAncestor { ancestor_hash: H256, height: u64 } => (Consensus, ChangingLocalState, "poa_off_canonical_ancestor"),
     #[error("PoA chunk offset out of tx bounds")]
-    PoAChunkOffsetOutOfTxBounds,
+    PoAChunkOffsetOutOfTxBounds => (Consensus, ChangingLocalState, "poa_chunk_offset_out_of_tx_bounds"),
     #[error("Missing partition assignment for partition hash {partition_hash}")]
-    PartitionAssignmentMissing { partition_hash: H256 },
+    PartitionAssignmentMissing { partition_hash: H256 } => (Consensus, ChangingLocalState, "partition_assignment_missing"),
     #[error("Partition assignment for partition hash {partition_hash} is missing slot index")]
-    PartitionAssignmentSlotIndexMissing { partition_hash: H256 },
+    PartitionAssignmentSlotIndexMissing { partition_hash: H256 } => (Consensus, ChangingLocalState, "partition_slot_index_missing"),
     #[error(
         "Partition assignment slot index too large for u64: {slot_index} (partition {partition_hash})"
     )]
     PartitionAssignmentSlotIndexTooLarge {
         partition_hash: H256,
         slot_index: usize,
-    },
+    } => (Consensus, ChangingLocalState, "partition_slot_index_too_large"),
     #[error(
         "Invalid data PoA, partition hash {partition_hash} is not a data partition, it may have expired"
     )]
-    PoADataPartitionExpired { partition_hash: H256 },
+    PoADataPartitionExpired { partition_hash: H256 } => (Consensus, ChangingLocalState, "poa_data_partition_expired"),
     /// The PoA partition is not assigned to the block's miner in the parent
     /// epoch snapshot. `owner` is `None` when no miner has the partition.
     #[error("PoA partition {partition_hash} is assigned to {owner:?}, not block miner {miner}")]
@@ -274,7 +463,7 @@ pub enum PreValidationError {
         partition_hash: H256,
         miner: IrysAddress,
         owner: Option<IrysAddress>,
-    },
+    } => (Consensus, LocalFault, "poa_partition_not_owned"),
     /// A data PoA's `ledger_id` must be the ledger its partition is assigned to;
     /// otherwise the assignment's `slot_index` would resolve offsets in a ledger
     /// the partition does not store.
@@ -285,15 +474,15 @@ pub enum PreValidationError {
         partition_hash: H256,
         poa_ledger_id: u32,
         assigned_ledger_id: Option<u32>,
-    },
+    } => (Consensus, LocalFault, "poa_ledger_mismatch"),
     #[error("Invalid previous_cumulative_diff (expected {expected} got {got})")]
-    PreviousCumulativeDifficultyMismatch { expected: U256, got: U256 },
+    PreviousCumulativeDifficultyMismatch { expected: U256, got: U256 } => (Consensus, LocalFault, "prev_cumulative_diff_mismatch"),
     #[error("Invalid previous_solution_hash - expected {expected} got {got}")]
-    PreviousSolutionHashMismatch { expected: H256, got: H256 },
+    PreviousSolutionHashMismatch { expected: H256, got: H256 } => (Consensus, LocalFault, "prev_solution_hash_mismatch"),
     #[error("Reward curve error: {0}")]
-    RewardCurveError(String),
+    RewardCurveError(String) => (NodeFault, "reward_curve_error"),
     #[error("Reward mismatch: got {got}, expected {expected}")]
-    RewardMismatch { got: U256, expected: U256 },
+    RewardMismatch { got: U256, expected: U256 } => (Consensus, LocalFault, "reward_mismatch"),
     /// Header `reward_address` must equal the registered payout for `miner_address`
     /// (stake entry via parent epoch snapshot, else the miner address itself).
     #[error(
@@ -303,50 +492,50 @@ pub enum PreValidationError {
         got: IrysAddress,
         expected: IrysAddress,
         miner: IrysAddress,
-    },
+    } => (Consensus, LocalFault, "reward_address_mismatch"),
     #[error("Invalid solution_hash - expected difficulty >={expected} got {got}")]
-    SolutionHashBelowDifficulty { expected: U256, got: U256 },
+    SolutionHashBelowDifficulty { expected: U256, got: U256 } => (Consensus, LocalFault, "solution_hash_below_difficulty"),
     #[error("Invalid solution_hash link - expected {expected} got {got}")]
-    SolutionHashLinkInvalid { expected: H256, got: H256 },
+    SolutionHashLinkInvalid { expected: H256, got: H256 } => (Consensus, ChangingLocalState, "solution_hash_link_invalid"),
     #[error("system time error: {0}")]
-    SystemTimeError(String),
+    SystemTimeError(String) => (NodeFault, "system_time_error"),
     #[error("Term ledger {ledger_id} expires mismatch: expected {expected:?}, got {actual:?}")]
     TermLedgerExpiryMismatch {
         ledger_id: u32,
         expected: Option<u64>,
         actual: Option<u64>,
-    },
+    } => (Consensus, LocalFault, "term_ledger_expiry_mismatch"),
     #[error("block timestamp {current} is older than parent block {parent}")]
-    TimestampOlderThanParent { current: u128, parent: u128 },
+    TimestampOlderThanParent { current: u128, parent: u128 } => (Consensus, LocalFault, "timestamp_older_than_parent"),
     #[error("block timestamp {current} too far in the future (now {now})")]
-    TimestampTooFarInFuture { current: u128, now: u128 },
+    TimestampTooFarInFuture { current: u128, now: u128 } => (Consensus, ChangingLocalState, "timestamp_too_far_in_future"),
     #[error("Validation service unreachable")]
-    ValidationServiceUnreachable,
+    ValidationServiceUnreachable => (NodeFault, "validation_service_unreachable"),
     #[error("Internal prevalidation task failed (likely panic): {0}")]
-    InternalTaskJoin(String),
+    InternalTaskJoin(String) => (NodeFault, "internal_task_join"),
     #[error("last_step_checkpoints validation failed: {0}")]
-    VDFCheckpointsInvalid(String),
+    VDFCheckpointsInvalid(String) => (Consensus, ChangingLocalState, "vdf_checkpoints_invalid"),
     #[error(
         "vdf_limiter.prev_output ({got}) does not match previous blocks vdf_limiter.output ({expected})"
     )]
-    VDFPreviousOutputMismatch { got: H256, expected: H256 },
+    VDFPreviousOutputMismatch { got: H256, expected: H256 } => (Consensus, LocalFault, "vdf_prev_output_mismatch"),
     #[error("Invalid block height (expected {expected} got {got})")]
-    HeightInvalid { expected: u64, got: u64 },
+    HeightInvalid { expected: u64, got: u64 } => (Consensus, LocalFault, "height_invalid"),
     #[error("Invalid last_epoch_hash - expected {expected} got {got}")]
-    LastEpochHashMismatch { expected: BlockHash, got: BlockHash },
+    LastEpochHashMismatch { expected: BlockHash, got: BlockHash } => (Consensus, LocalFault, "last_epoch_hash_mismatch"),
     #[error("Transaction {tx_id} in Publish ledger must have a prior Submit ledger inclusion")]
-    PublishTxMissingPriorSubmit { tx_id: H256 },
+    PublishTxMissingPriorSubmit { tx_id: H256 } => (Consensus, SelectedTx, "publish_tx_missing_prior_submit"),
 
     #[error(
         "Transaction {tx_id} already included in previous Publish ledger in block {block_hash:?}"
     )]
-    PublishTxAlreadyIncluded { tx_id: H256, block_hash: BlockHash },
+    PublishTxAlreadyIncluded { tx_id: H256, block_hash: BlockHash } => (Consensus, SelectedTx, "publish_tx_already_included"),
     #[error("Transaction {tx_id} cannot be promoted from {from:?} to {to:?}")]
     InvalidPromotionPath {
         tx_id: H256,
         from: DataLedger,
         to: DataLedger,
-    },
+    } => (Consensus, SelectedTx, "invalid_promotion_path"),
 
     #[error(
         "Transaction {tx_id} in Submit ledger was already included in past {ledger:?} ledger in block {block_hash:?}"
@@ -355,7 +544,7 @@ pub enum PreValidationError {
         tx_id: H256,
         ledger: DataLedger,
         block_hash: BlockHash,
-    },
+    } => (Consensus, SelectedTx, "submit_tx_already_included"),
 
     #[error(
         "Transaction {tx_id} found in multiple previous blocks. First occurrence in {ledger:?} ledger at block {block_hash}"
@@ -364,31 +553,31 @@ pub enum PreValidationError {
         tx_id: H256,
         ledger: DataLedger,
         block_hash: BlockHash,
-    },
+    } => (Consensus, SelectedTx, "tx_in_multiple_blocks"),
     #[error("Transaction {tx_id} appears in multiple ledgers within the same block")]
-    TxInMultipleLedgers { tx_id: H256 },
+    TxInMultipleLedgers { tx_id: H256 } => (Consensus, SelectedTx, "tx_in_multiple_ledgers"),
     #[error(
         "Publish transaction and ingress proof length mismatch, cannot validate publish ledger transaction proofs"
     )]
-    PublishTxProofLengthMismatch,
+    PublishTxProofLengthMismatch => (Consensus, SelectedTx, "publish_tx_proof_length_mismatch"),
     #[error("Block EMA snapshot not found for block {block_hash}")]
-    BlockEmaSnapshotNotFound { block_hash: BlockHash },
+    BlockEmaSnapshotNotFound { block_hash: BlockHash } => (SoftInternal, "block_ema_snapshot_not_found"),
     #[error("Parent epoch snapshot not found for block {block_hash}")]
-    ParentEpochSnapshotNotFound { block_hash: BlockHash },
+    ParentEpochSnapshotNotFound { block_hash: BlockHash } => (SoftInternal, "parent_epoch_snapshot_not_found"),
     #[error("Failed to extract data ledgers: {0}")]
-    DataLedgerExtractionFailed(String),
+    DataLedgerExtractionFailed(String) => (Consensus, ChangingLocalState, "data_ledger_extraction_failed"),
     #[error("Failed to get previous transaction inclusions: {0}")]
-    PreviousTxInclusionsFailed(String),
+    PreviousTxInclusionsFailed(String) => (NodeFault, "prev_tx_inclusions_failed"),
     #[error("Transaction {tx_id} has invalid ledger_id. Expected: {expected}, Actual: {actual}")]
     InvalidLedgerIdForTx {
         tx_id: H256,
         expected: u32,
         actual: u32,
-    },
+    } => (Consensus, SelectedTx, "invalid_ledger_id_for_tx"),
     #[error("Ledger id :{ledger_id} is invalid at block height: {block_height}")]
-    InvalidLedgerId { ledger_id: u32, block_height: u64 },
+    InvalidLedgerId { ledger_id: u32, block_height: u64 } => (Consensus, LocalFault, "invalid_ledger_id"),
     #[error("Failed to calculate fees: {0}")]
-    FeeCalculationFailed(String),
+    FeeCalculationFailed(String) => (NodeFault, "fee_calculation_failed"),
     #[error(
         "Transaction {tx_id} has insufficient perm_fee. Expected at least: {expected}, Actual: {actual}"
     )]
@@ -396,7 +585,7 @@ pub enum PreValidationError {
         tx_id: H256,
         expected: U256,
         actual: U256,
-    },
+    } => (Consensus, SelectedTx, "insufficient_perm_fee"),
     #[error(
         "Transaction {tx_id} has insufficient term_fee. Expected at least: {expected}, Actual: {actual}"
     )]
@@ -404,47 +593,47 @@ pub enum PreValidationError {
         tx_id: H256,
         expected: U256,
         actual: U256,
-    },
+    } => (Consensus, SelectedTx, "insufficient_term_fee"),
     #[error("Transaction {tx_id} has invalid term fee structure: {reason}")]
-    InvalidTermFeeStructure { tx_id: H256, reason: String },
+    InvalidTermFeeStructure { tx_id: H256, reason: String } => (Consensus, SelectedTx, "invalid_term_fee_structure"),
     #[error("Transaction {tx_id} has invalid perm fee structure: {reason}")]
-    InvalidPermFeeStructure { tx_id: H256, reason: String },
+    InvalidPermFeeStructure { tx_id: H256, reason: String } => (Consensus, SelectedTx, "invalid_perm_fee_structure"),
     #[error("Transaction {tx_id} in Submit ledger must not have a promoted_height")]
-    SubmitTxHasPromotedHeight { tx_id: H256 },
+    SubmitTxHasPromotedHeight { tx_id: H256 } => (Consensus, SelectedTx, "submit_tx_has_promoted_height"),
     #[error("Transaction {tx_id} in term-only ledger must not have a perm_fee")]
-    TermLedgerTxHasPermFee { tx_id: H256 },
+    TermLedgerTxHasPermFee { tx_id: H256 } => (Consensus, SelectedTx, "term_ledger_tx_has_perm_fee"),
     #[error(
         "Publish ledger proof count ({proof_count}) does not match transaction count ({tx_count})"
     )]
-    PublishLedgerProofCountMismatch { proof_count: usize, tx_count: usize },
+    PublishLedgerProofCountMismatch { proof_count: usize, tx_count: usize } => (Consensus, SelectedTx, "publish_ledger_proof_count_mismatch"),
     #[error(
         "Incorrect Ingress proof count to publish a transaction. Expected: {expected}, Actual: {actual}"
     )]
-    IngressProofCountMismatch { expected: usize, actual: usize },
+    IngressProofCountMismatch { expected: usize, actual: usize } => (Consensus, SelectedTx, "ingress_proof_count_mismatch"),
     #[error("Too many ingress proofs in block: max {max}, got {got}")]
-    TooManyIngressProofs { max: u16, got: usize },
+    TooManyIngressProofs { max: u16, got: usize } => (Consensus, SelectedTx, "too_many_ingress_proofs"),
     #[error(
         "Incorrect number of ingress proofs from assigned owners. Expected {expected}, Actual: {actual}"
     )]
-    AssignedProofCountMismatch { expected: usize, actual: usize },
+    AssignedProofCountMismatch { expected: usize, actual: usize } => (Consensus, SelectedTx, "assigned_proof_count_mismatch"),
     #[error("Transaction {tx_id} has invalid ingress proof: {reason}")]
-    InvalidIngressProof { tx_id: H256, reason: String },
+    InvalidIngressProof { tx_id: H256, reason: String } => (Consensus, SelectedTx, "invalid_ingress_proof"),
     #[error("Ingress proof mismatch for transaction {tx_id}")]
-    IngressProofMismatch { tx_id: H256 },
+    IngressProofMismatch { tx_id: H256 } => (Consensus, SelectedTx, "ingress_proof_mismatch"),
     #[error("Ingress proof signer {signer} is not staked for transaction {tx_id}")]
-    UnstakedIngressProofSigner { tx_id: H256, signer: IrysAddress },
+    UnstakedIngressProofSigner { tx_id: H256, signer: IrysAddress } => (Consensus, SelectedTx, "unstaked_ingress_proof_signer"),
     #[error("Database Error {error}")]
-    DatabaseError { error: String },
+    DatabaseError { error: String } => (NodeFault, "database_error"),
     #[error("Invalid Epoch snapshot {error}")]
-    InvalidEpochSnapshot { error: String },
+    InvalidEpochSnapshot { error: String } => (Consensus, ChangingLocalState, "invalid_epoch_snapshot"),
 
     /// Too many data transactions in submit ledger
     #[error("Too many data transactions in submit ledger: max {max}, got {got}")]
-    TooManyDataTxs { max: u64, got: usize },
+    TooManyDataTxs { max: u64, got: usize } => (Consensus, SelectedTx, "too_many_data_txs"),
 
     /// The Publish ledger holds more transactions than `max_publish_txs_per_block`.
     #[error("Too many publish transactions: max {max}, got {got}")]
-    TooManyPublishTxs { max: u64, got: usize },
+    TooManyPublishTxs { max: u64, got: usize } => (Consensus, SelectedTx, "too_many_publish_txs"),
 
     /// The ledger's `tx_root` does not match the merkle root recomputed from the
     /// included transactions' folded `(data_root, prefix_hash)` leaves. Any tampering
@@ -455,7 +644,7 @@ pub enum PreValidationError {
         ledger_id: u32,
         expected: H256,
         recomputed: H256,
-    },
+    } => (Consensus, LocalFault, "tx_root_mismatch"),
 
     /// The ledger's cumulative `total_chunks` does not equal
     /// `parent.total_chunks + chunks_added(included txs)`. Producers write this field
@@ -468,21 +657,21 @@ pub enum PreValidationError {
         ledger_id: u32,
         expected: u64,
         recomputed: u64,
-    },
+    } => (Consensus, LocalFault, "total_chunks_mismatch"),
 
     /// The PoA tx_path leaf does not equal the folded `(data_root, prefix_hash)` value of
     /// the recall chunk's owning transaction. The tx_path proof validated against the
     /// block's signed `tx_root`, so this means the owning tx's `data_root`/`prefix_hash`
     /// were tampered with relative to what the `tx_root` commits to.
     #[error("PoA tx_path leaf mismatch: expected folded leaf {expected}, got {got}")]
-    PoaTxRootLeafMismatch { expected: H256, got: H256 },
+    PoaTxRootLeafMismatch { expected: H256, got: H256 } => (Consensus, ChangingLocalState, "poa_tx_root_leaf_mismatch"),
 
     /// A data transaction with `data_size == 0` was included in a ledger. A zero-size
     /// tx stores no data and would inject a zero-width leaf into the ledger `tx_root`
     /// tree, colliding start offsets with the following tx and breaking PoA owning-tx
     /// recovery (which keys the owner off the tx_path leaf's cumulative start byte).
     #[error("zero-size data tx {txid} in ledger {ledger_id}")]
-    ZeroSizeDataTx { ledger_id: u32, txid: H256 },
+    ZeroSizeDataTx { ledger_id: u32, txid: H256 } => (Consensus, SelectedTx, "zero_size_data_tx"),
 
     /// A data transaction's committed `prefix_size` exceeds its `data_size`. `prefix_hash`
     /// commits to the first `prefix_size` data bytes, so `prefix_size > data_size` is a
@@ -495,7 +684,7 @@ pub enum PreValidationError {
         txid: H256,
         prefix_size: u64,
         data_size: u64,
-    },
+    } => (Consensus, SelectedTx, "prefix_size_exceeds_data_size"),
 
     /// A data transaction carries a `chain_id` that differs from this node's. `chain_id` is
     /// a signed field, so a mismatch means the tx was signed for another chain; rejected at
@@ -506,7 +695,7 @@ pub enum PreValidationError {
         txid: H256,
         expected: u64,
         actual: u64,
-    },
+    } => (Consensus, SelectedTx, "data_tx_chain_id_mismatch"),
 
     /// A data transaction's size exceeds the consensus-enforced maximum. The tx spans
     /// `chunks = ceil(data_size / chunk_size)` chunks, more than `max_chunks`
@@ -520,7 +709,7 @@ pub enum PreValidationError {
         txid: H256,
         chunks: u64,
         max_chunks: u64,
-    },
+    } => (Consensus, SelectedTx, "data_size_exceeds_max"),
 
     /// A commitment transaction carries a `chain_id` that differs from this node's.
     /// `chain_id` is a signed field, so a mismatch means the tx was signed for another
@@ -533,26 +722,26 @@ pub enum PreValidationError {
         position: usize,
         expected: u64,
         actual: u64,
-    },
+    } => (Consensus, SelectedTx, "commitment_chain_id_mismatch"),
 
     /// Too many commitment transactions
     #[error("Too many commitment transactions: max {max}, got {got}")]
-    TooManyCommitmentTxs { max: u64, got: usize },
+    TooManyCommitmentTxs { max: u64, got: usize } => (Consensus, SelectedTx, "too_many_commitment_txs"),
 
     /// Missing transactions that were expected in block header
     #[error("Missing transactions: {0:?}")]
-    MissingTransactions(Vec<IrysTransactionId>),
+    MissingTransactions(Vec<IrysTransactionId>) => (Consensus, LocalFault, "missing_transactions"),
 
     /// Transaction ID mismatch between provided tx and block header
     #[error("Transaction ID mismatch: expected {expected}, got {actual}")]
     TransactionIdMismatch {
         expected: IrysTransactionId,
         actual: IrysTransactionId,
-    },
+    } => (Consensus, LocalFault, "tx_id_mismatch"),
 
     /// Invalid transaction signature
     #[error("Invalid signature for transaction {0}")]
-    InvalidTransactionSignature(IrysTransactionId),
+    InvalidTransactionSignature(IrysTransactionId) => (Consensus, LocalFault, "invalid_tx_signature"),
 
     /// Commitment transaction version is below minimum required after hardfork activation
     #[error(
@@ -563,25 +752,25 @@ pub enum PreValidationError {
         position: usize,
         version: u8,
         minimum: u8,
-    },
+    } => (Consensus, SelectedTx, "commitment_version_invalid"),
 
     /// Commitment transactions provided but no commitment ledger in block header
     #[error("Commitment transactions provided but no commitment ledger in block header")]
-    UnexpectedCommitmentTransactions,
+    UnexpectedCommitmentTransactions => (Consensus, ChangingLocalState, "unexpected_commitment_txs"),
 
     /// Invalid data ledgers length
     #[error("Invalid data ledgers length: expected {expected} ledgers, got {got}")]
-    InvalidDataLedgersLength { expected: u32, got: usize },
+    InvalidDataLedgersLength { expected: u32, got: usize } => (Consensus, LocalFault, "invalid_data_ledgers_length"),
 
     /// Failed to add block to block tree
     #[error("Failed to add block {block_hash} to block tree: {reason}")]
-    AddBlockFailed { block_hash: H256, reason: String },
+    AddBlockFailed { block_hash: H256, reason: String } => (NodeFault, "add_block_failed"),
 
     /// The block tree cache RwLock was poisoned by a prior caller's panic.
     /// Surfaces here so the caller can decide whether to retry, drop, or
     /// escalate — instead of re-panicking at `expect("cache lock poisoned")`.
     #[error("block tree cache lock poisoned at: {at}")]
-    CachePoisoned { at: &'static str },
+    CachePoisoned { at: &'static str } => (NodeFault, "cache_poisoned"),
 
     /// Parent block referenced by an incoming pre-validated block was not
     /// present in the cache. A reorg prune can remove it before this path runs.
@@ -589,302 +778,8 @@ pub enum PreValidationError {
     ParentNotInCache {
         parent_hash: H256,
         expected_height: u64,
-    },
+    } => (SoftInternal, "parent_not_in_cache"),
 }
-
-impl PreValidationError {
-    /// Single source of truth for failure-mode classification. Drives both
-    /// `is_node_fault()` and `is_internal_failure()`.
-    ///
-    /// Node faults (`NodeFault`) are local failures whose retry will hit the
-    /// same fault (verifier panic, MDBX I/O, local arithmetic bug, poisoned
-    /// lock, internal channel dead, local cache mutation, OS clock).
-    /// Consensus-safe response: abort + supervisor restart — running on with
-    /// an undefined-state local failure risks forking off the network with
-    /// silent data-level errors.
-    ///
-    /// Soft-internal failures (`SoftInternal`) are local but peer-innocent
-    /// (pruning/eviction races); recovery is passive via depth-prune + fresh
-    /// gossip re-entering the prevalidate path.
-    ///
-    /// SAFETY: every variant MUST appear explicitly in the match below — no
-    /// `_` wildcard. Adding a new variant without classifying it here is a
-    /// compile error by design: silently defaulting to `Consensus` would
-    /// peer-attribute a local fault (or vice versa) and corrupt consensus.
-    pub fn classify(&self) -> ErrorClass {
-        match self {
-            // === Node faults (must abort + restart) ===
-            // Verifier-thread panic captured by spawn_blocking.
-            Self::InternalTaskJoin(_)
-            // Local MDBX I/O failure during prevalidation lookups.
-            | Self::DatabaseError { .. }
-            // Local channel/actor failure when querying historical inclusions.
-            | Self::PreviousTxInclusionsFailed(_)
-            // Local in-memory block-tree cache mutation failure.
-            | Self::AddBlockFailed { .. }
-            | Self::UpdateCacheForScheduledValidationError(_)
-            // Local validation-service channel is dead.
-            | Self::ValidationServiceUnreachable
-            // OS clock failure.
-            | Self::SystemTimeError(_)
-            // Local arithmetic on locally-derived inputs (height * block_time,
-            // curve from config). The Delta split also consumes the
-            // peer-supplied timestamp and PoA kind, but cannot fail on them:
-            // the miner-share subtraction underflows only if
-            // `capacity_chunk_reward_percent > 1.0`, which `Config::validate`
-            // rejects at node startup, and the percent multiplication cannot
-            // overflow because the full reward is bounded by the inflation cap.
-            // The peer-supplied reward is checked separately via RewardMismatch.
-            | Self::RewardCurveError(_)
-            // Local arithmetic with local config inputs; per-tx fee comparisons
-            // use the separate Insufficient*Fee variants.
-            | Self::FeeCalculationFailed(_)
-            // Local snapshot computation; has no real failure path today, but
-            // if it ever fires it's a local bug, not a consensus failure.
-            | Self::EmaSnapshotError(_)
-            // PoA-anchored block-bounds lookup failure: caller pre-checks
-            // peer-supplied offsets against the chain max
-            // (`PoAChunkOffsetOutOfBlockBounds`) and peer-supplied ledger ids
-            // against the parent's indexed item (`PoALedgerInactive`), so by
-            // the time this variant is constructed the failure is a local
-            // index inconsistency (empty index, DB I/O, missing predecessor).
-            | Self::BlockBoundsLookupError(_)
-            // Block-tree RwLock poisoned by a prior panic. Local corruption —
-            // callers short-circuit this variant ahead of the generic
-            // node-fault panic so it routes to the graceful shutdown path
-            // (see `block_pool::process_block`'s dispatch table).
-            | Self::CachePoisoned { .. } => ErrorClass::NodeFault,
-
-            // === Soft internal (peer innocent, retry via passive prune+re-gossip) ===
-            // Parent missing from the in-memory block-tree cache due to a
-            // local prune/reorg race. Peer is innocent.
-            Self::ParentNotInCache { .. }
-            // Local snapshot store missing the requested block's EMA / parent's
-            // epoch snapshot — eviction-race against a parent depth-prune.
-            // Peer-innocent; fresh gossip re-entry resolves once the snapshot
-            // window catches up.
-            | Self::BlockEmaSnapshotNotFound { .. }
-            | Self::ParentEpochSnapshotNotFound { .. } => ErrorClass::SoftInternal,
-
-            // === Consensus rejections (peer's block is bad) ===
-            Self::AssignedProofCountMismatch { .. }
-            | Self::BlockSignatureInvalid
-            | Self::CascadeNotConfigured { .. }
-            | Self::CommitmentVersionInvalid { .. }
-            | Self::CumulativeDifficultyMismatch { .. }
-            | Self::DataLedgersNotEmptyWhilePendingResize { .. }
-            | Self::DataLedgerExtractionFailed(_)
-            | Self::DifficultyMismatch { .. }
-            | Self::EmaMismatch
-            | Self::HeightInvalid { .. }
-            | Self::IngressProofCountMismatch { .. }
-            | Self::TooManyIngressProofs { .. }
-            | Self::IngressProofCoverageRule { .. }
-            | Self::IngressProofMismatch { .. }
-            | Self::IngressProofSignatureInvalid(_)
-            | Self::IngressProofsMissing
-            | Self::InsufficientPermFee { .. }
-            | Self::InsufficientTermFee { .. }
-            | Self::InvalidDataLedgersLength { .. }
-            | Self::InvalidEpochSnapshot { .. }
-            | Self::InvalidIngressProof { .. }
-            | Self::InvalidLedgerId { .. }
-            | Self::InvalidLedgerIdForTx { .. }
-            | Self::InvalidPermFeeStructure { .. }
-            | Self::InvalidPromotionPath { .. }
-            | Self::InvalidTermFeeStructure { .. }
-            | Self::InvalidTransactionSignature(_)
-            | Self::LastDiffTimestampMismatch { .. }
-            | Self::LastEpochHashMismatch { .. }
-            | Self::LedgerIdInvalid { .. }
-            | Self::MerkleProofInvalid(_)
-            | Self::MissingTransactions(_)
-            | Self::NonPublishLedgerHasIngressProofFields { .. }
-            | Self::OraclePriceInvalid
-            | Self::PartitionAssignmentMissing { .. }
-            | Self::PartitionAssignmentSlotIndexMissing { .. }
-            | Self::PartitionAssignmentSlotIndexTooLarge { .. }
-            | Self::PoACapacityChunkMismatch { .. }
-            | Self::PoAChunkHashMismatch { .. }
-            | Self::PoAChunkMissing
-            | Self::PoALedgerIdMissing
-            | Self::PoAPathsNotCanonical
-            | Self::PoAChunkTooLong { .. }
-            | Self::PoAChunkTooShort { .. }
-            | Self::PoAChunkPaddingNotZero { .. }
-            | Self::PoAChunkOffsetOutOfBlockBounds
-            | Self::PoAChunkOffsetOutOfDataChunksBounds
-            | Self::PoAChunkOffsetOutOfTxBounds
-            | Self::PoADataPartitionExpired { .. }
-            | Self::PoALedgerInactive { .. }
-            | Self::PoALedgerMismatch { .. }
-            | Self::PoAPartitionNotOwned { .. }
-            | Self::PoAOffCanonicalAncestor { .. }
-            | Self::PreviousCumulativeDifficultyMismatch { .. }
-            | Self::PreviousSolutionHashMismatch { .. }
-            | Self::PublishLedgerProofCountMismatch { .. }
-            | Self::PublishTxAlreadyIncluded { .. }
-            | Self::PublishTxMissingPriorSubmit { .. }
-            | Self::PublishTxProofLengthMismatch
-            | Self::RewardMismatch { .. }
-            | Self::RewardAddressMismatch { .. }
-            | Self::SolutionHashBelowDifficulty { .. }
-            | Self::SolutionHashLinkInvalid { .. }
-            | Self::SubmitTxAlreadyIncluded { .. }
-            | Self::SubmitTxHasPromotedHeight { .. }
-            | Self::TermLedgerExpiryMismatch { .. }
-            | Self::TermLedgerTxHasPermFee { .. }
-            | Self::TimestampOlderThanParent { .. }
-            | Self::TimestampTooFarInFuture { .. }
-            | Self::TooManyCommitmentTxs { .. }
-            | Self::TooManyDataTxs { .. }
-            | Self::TooManyPublishTxs { .. }
-            | Self::TxRootMismatch { .. }
-            | Self::TotalChunksMismatch { .. }
-            | Self::PoaTxRootLeafMismatch { .. }
-            | Self::ZeroSizeDataTx { .. }
-            | Self::PrefixSizeExceedsDataSize { .. }
-            | Self::DataTxChainIdMismatch { .. }
-            | Self::DataSizeExceedsMax { .. }
-            | Self::CommitmentChainIdMismatch { .. }
-            | Self::TransactionIdMismatch { .. }
-            | Self::TxFoundInMultipleBlocks { .. }
-            | Self::TxInMultipleLedgers { .. }
-            | Self::UnexpectedCommitmentTransactions
-            | Self::UnstakedIngressProofSigner { .. }
-            | Self::VDFCheckpointsInvalid(_)
-            | Self::VDFPreviousOutputMismatch { .. } => ErrorClass::Consensus,
-        }
-    }
-
-    pub fn is_node_fault(&self) -> bool {
-        self.classify().is_node_fault()
-    }
-
-    pub fn is_internal_failure(&self) -> bool {
-        self.classify().is_internal_failure()
-    }
-
-    /// Per-variant snake_case label for the
-    /// `irys.block.pre_validation_failed_total{reason}` counter and used by
-    /// [`ValidationError::metric_label`] when delegating the `PreValidation`
-    /// arm. Bounded-cardinality (capped at enum size).
-    ///
-    /// SAFETY: every variant MUST appear explicitly in the match below — no
-    /// `_` wildcard. Adding a new variant without labelling it here is a
-    /// compile error by design: silently routing through a generic
-    /// `"invalid"` would mask per-stage node-fault rates. Mirrors the
-    /// SAFETY pattern documented on [`PreValidationError::classify`].
-    pub fn metric_reason(&self) -> &'static str {
-        match self {
-            Self::BlockBoundsLookupError(_) => "block_bounds_lookup",
-            Self::BlockSignatureInvalid => "block_signature_invalid",
-            Self::CascadeNotConfigured { .. } => "cascade_not_configured",
-            Self::CumulativeDifficultyMismatch { .. } => "cumulative_difficulty_mismatch",
-            Self::DifficultyMismatch { .. } => "difficulty_mismatch",
-            Self::EmaMismatch => "ema_mismatch",
-            Self::EmaSnapshotError(_) => "ema_snapshot_error",
-            Self::IngressProofsMissing => "ingress_proofs_missing",
-            Self::IngressProofSignatureInvalid(_) => "ingress_proof_signature_invalid",
-            Self::LastDiffTimestampMismatch { .. } => "last_diff_timestamp_mismatch",
-            Self::LedgerIdInvalid { .. } => "ledger_id_invalid",
-            Self::MerkleProofInvalid(_) => "merkle_proof_invalid",
-            Self::NonPublishLedgerHasIngressProofFields { .. } => {
-                "non_publish_ledger_has_ingress_proof_fields"
-            }
-            Self::OraclePriceInvalid => "oracle_price_invalid",
-            Self::UpdateCacheForScheduledValidationError(_) => "update_cache_scheduled_validation",
-            Self::PoACapacityChunkMismatch { .. } => "poa_capacity_chunk_mismatch",
-            Self::PoAChunkHashMismatch { .. } => "poa_chunk_hash_mismatch",
-            Self::PoAChunkMissing => "poa_chunk_missing",
-            Self::PoALedgerIdMissing => "poa_ledger_id_missing",
-            Self::PoAPathsNotCanonical => "poa_paths_not_canonical",
-            Self::PoAChunkTooLong { .. } => "poa_chunk_too_long",
-            Self::PoAChunkTooShort { .. } => "poa_chunk_too_short",
-            Self::PoAChunkPaddingNotZero { .. } => "poa_chunk_padding_not_zero",
-            Self::PoAChunkOffsetOutOfDataChunksBounds => "poa_chunk_offset_out_of_data_bounds",
-            Self::PoAChunkOffsetOutOfBlockBounds => "poa_chunk_offset_out_of_block_bounds",
-            Self::PoALedgerInactive { .. } => "poa_ledger_inactive",
-            Self::PoAOffCanonicalAncestor { .. } => "poa_off_canonical_ancestor",
-            Self::PoAChunkOffsetOutOfTxBounds => "poa_chunk_offset_out_of_tx_bounds",
-            Self::PartitionAssignmentMissing { .. } => "partition_assignment_missing",
-            Self::PartitionAssignmentSlotIndexMissing { .. } => "partition_slot_index_missing",
-            Self::PartitionAssignmentSlotIndexTooLarge { .. } => "partition_slot_index_too_large",
-            Self::PoADataPartitionExpired { .. } => "poa_data_partition_expired",
-            Self::PoAPartitionNotOwned { .. } => "poa_partition_not_owned",
-            Self::PoALedgerMismatch { .. } => "poa_ledger_mismatch",
-            Self::PreviousCumulativeDifficultyMismatch { .. } => "prev_cumulative_diff_mismatch",
-            Self::PreviousSolutionHashMismatch { .. } => "prev_solution_hash_mismatch",
-            Self::RewardCurveError(_) => "reward_curve_error",
-            Self::RewardMismatch { .. } => "reward_mismatch",
-            Self::RewardAddressMismatch { .. } => "reward_address_mismatch",
-            Self::SolutionHashBelowDifficulty { .. } => "solution_hash_below_difficulty",
-            Self::SolutionHashLinkInvalid { .. } => "solution_hash_link_invalid",
-            Self::SystemTimeError(_) => "system_time_error",
-            Self::TermLedgerExpiryMismatch { .. } => "term_ledger_expiry_mismatch",
-            Self::TimestampOlderThanParent { .. } => "timestamp_older_than_parent",
-            Self::TimestampTooFarInFuture { .. } => "timestamp_too_far_in_future",
-            Self::ValidationServiceUnreachable => "validation_service_unreachable",
-            Self::InternalTaskJoin(_) => "internal_task_join",
-            Self::VDFCheckpointsInvalid(_) => "vdf_checkpoints_invalid",
-            Self::VDFPreviousOutputMismatch { .. } => "vdf_prev_output_mismatch",
-            Self::HeightInvalid { .. } => "height_invalid",
-            Self::LastEpochHashMismatch { .. } => "last_epoch_hash_mismatch",
-            Self::PublishTxMissingPriorSubmit { .. } => "publish_tx_missing_prior_submit",
-            Self::PublishTxAlreadyIncluded { .. } => "publish_tx_already_included",
-            Self::InvalidPromotionPath { .. } => "invalid_promotion_path",
-            Self::SubmitTxAlreadyIncluded { .. } => "submit_tx_already_included",
-            Self::TxFoundInMultipleBlocks { .. } => "tx_in_multiple_blocks",
-            Self::TxInMultipleLedgers { .. } => "tx_in_multiple_ledgers",
-            Self::PublishTxProofLengthMismatch => "publish_tx_proof_length_mismatch",
-            Self::BlockEmaSnapshotNotFound { .. } => "block_ema_snapshot_not_found",
-            Self::ParentEpochSnapshotNotFound { .. } => "parent_epoch_snapshot_not_found",
-            Self::DataLedgerExtractionFailed(_) => "data_ledger_extraction_failed",
-            Self::PreviousTxInclusionsFailed(_) => "prev_tx_inclusions_failed",
-            Self::InvalidLedgerIdForTx { .. } => "invalid_ledger_id_for_tx",
-            Self::InvalidLedgerId { .. } => "invalid_ledger_id",
-            Self::FeeCalculationFailed(_) => "fee_calculation_failed",
-            Self::InsufficientPermFee { .. } => "insufficient_perm_fee",
-            Self::InsufficientTermFee { .. } => "insufficient_term_fee",
-            Self::InvalidTermFeeStructure { .. } => "invalid_term_fee_structure",
-            Self::InvalidPermFeeStructure { .. } => "invalid_perm_fee_structure",
-            Self::SubmitTxHasPromotedHeight { .. } => "submit_tx_has_promoted_height",
-            Self::TermLedgerTxHasPermFee { .. } => "term_ledger_tx_has_perm_fee",
-            Self::PublishLedgerProofCountMismatch { .. } => "publish_ledger_proof_count_mismatch",
-            Self::IngressProofCountMismatch { .. } => "ingress_proof_count_mismatch",
-            Self::TooManyIngressProofs { .. } => "too_many_ingress_proofs",
-            Self::IngressProofCoverageRule { .. } => "ingress_proof_coverage_rule",
-            Self::AssignedProofCountMismatch { .. } => "assigned_proof_count_mismatch",
-            Self::InvalidIngressProof { .. } => "invalid_ingress_proof",
-            Self::IngressProofMismatch { .. } => "ingress_proof_mismatch",
-            Self::UnstakedIngressProofSigner { .. } => "unstaked_ingress_proof_signer",
-            Self::DatabaseError { .. } => "database_error",
-            Self::InvalidEpochSnapshot { .. } => "invalid_epoch_snapshot",
-            Self::TooManyDataTxs { .. } => "too_many_data_txs",
-            Self::TooManyPublishTxs { .. } => "too_many_publish_txs",
-            Self::TxRootMismatch { .. } => "tx_root_mismatch",
-            Self::TotalChunksMismatch { .. } => "total_chunks_mismatch",
-            Self::DataLedgersNotEmptyWhilePendingResize { .. } => {
-                "data_ledgers_not_empty_while_pending_resize"
-            }
-            Self::PoaTxRootLeafMismatch { .. } => "poa_tx_root_leaf_mismatch",
-            Self::ZeroSizeDataTx { .. } => "zero_size_data_tx",
-            Self::PrefixSizeExceedsDataSize { .. } => "prefix_size_exceeds_data_size",
-            Self::DataTxChainIdMismatch { .. } => "data_tx_chain_id_mismatch",
-            Self::DataSizeExceedsMax { .. } => "data_size_exceeds_max",
-            Self::CommitmentChainIdMismatch { .. } => "commitment_chain_id_mismatch",
-            Self::TooManyCommitmentTxs { .. } => "too_many_commitment_txs",
-            Self::MissingTransactions(_) => "missing_transactions",
-            Self::TransactionIdMismatch { .. } => "tx_id_mismatch",
-            Self::InvalidTransactionSignature(_) => "invalid_tx_signature",
-            Self::CommitmentVersionInvalid { .. } => "commitment_version_invalid",
-            Self::UnexpectedCommitmentTransactions => "unexpected_commitment_txs",
-            Self::InvalidDataLedgersLength { .. } => "invalid_data_ledgers_length",
-            Self::AddBlockFailed { .. } => "add_block_failed",
-            Self::CachePoisoned { .. } => "cache_poisoned",
-            Self::ParentNotInCache { .. } => "parent_not_in_cache",
-        }
-    }
 }
 
 /// Why a block validation task was cancelled before producing a verdict.
@@ -1003,12 +898,13 @@ impl std::fmt::Display for ValidationCancelReason {
     }
 }
 
+define_validation_errors! {
 /// Validation error type that covers all block validation failures.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ValidationError {
     /// Pre-validation error (consensus parameter validation)
     #[error("Pre-validation failed: {0}")]
-    PreValidation(#[from] PreValidationError),
+    PreValidation(#[from] PreValidationError) => delegate,
 
     /// Validation was cancelled before producing a verdict.
     ///
@@ -1017,19 +913,19 @@ pub enum ValidationError {
     /// plausible) or as a "give up and discard" outcome — see
     /// [`ValidationCancelReason::IS_INTERNAL`].
     #[error("Validation cancelled: {reason}")]
-    ValidationCancelled { reason: ValidationCancelReason },
+    ValidationCancelled { reason: ValidationCancelReason } => cancel,
 
     /// A validation task panicked unexpectedly
     #[error("Validation task panicked: {task}: {details}")]
-    TaskPanicked { task: String, details: String },
+    TaskPanicked { task: String, details: String } => (NodeFault, "panicked"),
 
     /// VDF validation failed
     #[error("VDF validation failed: {0}")]
-    VdfValidationFailed(String),
+    VdfValidationFailed(String) => Consensus,
 
     /// Seed data validation failed
     #[error("Seed data invalid: {0}")]
-    SeedDataInvalid(String),
+    SeedDataInvalid(String) => Consensus,
 
     /// Execution layer (Reth) rejected the payload — consensus rejection
     /// (the block's payload is genuinely invalid: bad state root, structure
@@ -1037,7 +933,7 @@ pub enum ValidationError {
     /// Distinct from [`Self::ExecutionLayerTransportFailed`], which is a
     /// local-EL transport hiccup and must NOT be peer-attributed.
     #[error("Execution layer validation failed: {0}")]
-    ExecutionLayerFailed(String),
+    ExecutionLayerFailed(String) => Consensus,
 
     /// Local reth engine RPC transport failure during payload submission
     /// (engine HTTP client unreachable, request error, etc.). This is a
@@ -1045,18 +941,18 @@ pub enum ValidationError {
     /// block. Classified as `is_node_fault()` so the handler aborts and
     /// the supervisor restarts the node clean.
     #[error("Execution layer transport failure: {0}")]
-    ExecutionLayerTransportFailed(String),
+    ExecutionLayerTransportFailed(String) => NodeFault,
 
     /// Recall range validation failed (consensus mismatch — peer-attributable).
     #[error("Recall range validation failed: {0}")]
-    RecallRangeInvalid(String),
+    RecallRangeInvalid(String) => Consensus,
 
     /// Local VDF state did not yet contain the steps required for recall-range
     /// validation. The block's validity is unknown — the node simply hasn't
     /// caught up to the block's VDF position yet. Classified as SoftInternal
     /// (block parks in cache; re-validate once VDF state advances).
     #[error("Recall range VDF steps unavailable: {0}")]
-    RecallRangeStepsUnavailable(String),
+    RecallRangeStepsUnavailable(String) => SoftInternal,
 
     /// Shadow transaction validation failed (consensus rejection — the
     /// peer's payload doesn't match the expected shadow transactions, has
@@ -1065,7 +961,7 @@ pub enum ValidationError {
     /// snapshot failures during shadow-tx *generation* route through
     /// `ShadowTxNodeFault` (hard faults) or early-return typed errors.
     #[error("Shadow transaction validation failed: {0}")]
-    ShadowTransactionInvalid(String),
+    ShadowTransactionInvalid(String) => Consensus,
 
     /// A hard local I/O failure inside the shadow-tx generation pipeline
     /// (block-header DB read, MDBX corruption, lock poisoning, etc.).
@@ -1074,7 +970,7 @@ pub enum ValidationError {
     /// + supervisor-restart rather than accumulating known-bad blocks
     /// in cache.
     #[error("Shadow transaction generation node fault: {0}")]
-    ShadowTxNodeFault(String),
+    ShadowTxNodeFault(String) => NodeFault,
 
     /// The local `ExecutionPayloadCache` could not deliver the payload
     /// for this block's `evm_block_hash` before the wait completed.
@@ -1102,7 +998,7 @@ pub enum ValidationError {
     /// `ExecutionLayerTransportFailed`, which covers genuine local-EL
     /// RPC transport failures (those remain a node fault).
     #[error("Execution payload wait disrupted by local cache (evm_block_hash {evm_block_hash})")]
-    ExecutionPayloadCacheEvicted { evm_block_hash: EvmBlockHash },
+    ExecutionPayloadCacheEvicted { evm_block_hash: EvmBlockHash } => SoftInternal,
 
     /// Commitment transaction has invalid value (stake/pledge/unpledge amount)
     #[error("Commitment transaction {tx_id} at position {position} has invalid value: {reason}")]
@@ -1110,7 +1006,7 @@ pub enum ValidationError {
         tx_id: H256,
         position: usize,
         reason: String,
-    },
+    } => Consensus,
 
     /// Commitment transaction fee is below the minimum commitment fee
     #[error("Commitment transaction {tx_id} at position {position} has insufficient fee: {reason}")]
@@ -1118,7 +1014,7 @@ pub enum ValidationError {
         tx_id: H256,
         position: usize,
         reason: String,
-    },
+    } => Consensus,
 
     /// Commitment transaction version is below minimum required after hardfork activation
     #[error(
@@ -1129,7 +1025,7 @@ pub enum ValidationError {
         position: usize,
         version: u8,
         minimum: u8,
-    },
+    } => Consensus,
 
     /// Commitment type not allowed before hardfork activation (e.g., UpdateRewardAddress before Borealis)
     #[error(
@@ -1139,18 +1035,18 @@ pub enum ValidationError {
         tx_id: H256,
         position: usize,
         commitment_type: String,
-    },
+    } => Consensus,
 
     /// Commitment ordering validation failed
     #[error("Commitment ordering validation failed: {0}")]
-    CommitmentOrderingFailed(String),
+    CommitmentOrderingFailed(String) => Consensus,
 
     /// Commitment snapshot validation rejected the commitment
     #[error("Commitment {tx_id} rejected by snapshot validation with status {status:?}")]
     CommitmentSnapshotRejected {
         tx_id: H256,
         status: CommitmentSnapshotStatus,
-    },
+    } => Consensus,
 
     /// A commitment tx_id was already included in a canonical ancestor (reorg
     /// window, resolved by-hash) or in a finalized block below the reorg floor
@@ -1159,7 +1055,7 @@ pub enum ValidationError {
     /// DB-backed reject. Consensus rejection: the block is invalid and not
     /// re-requestable.
     #[error("Commitment {tx_id} is a replay of an already-included commitment")]
-    DuplicateCommitmentTransaction { tx_id: H256 },
+    DuplicateCommitmentTransaction { tx_id: H256 } => Consensus,
 
     /// Unpledge commitment targets partition not owned by signer
     #[error(
@@ -1169,7 +1065,7 @@ pub enum ValidationError {
         tx_id: H256,
         partition_hash: H256,
         signer: IrysAddress,
-    },
+    } => Consensus,
 
     /// Parent commitment snapshot not found at validation entry.
     ///
@@ -1179,21 +1075,21 @@ pub enum ValidationError {
     /// is no automatic re-scheduler today — recovery is passive (depth-prune
     /// → fresh gossip re-enters the prevalidate path).
     #[error("Parent commitment snapshot missing for block {block_hash}")]
-    ParentCommitmentSnapshotMissing { block_hash: H256 },
+    ParentCommitmentSnapshotMissing { block_hash: H256 } => SoftInternal,
 
     /// Parent epoch snapshot not found at validation entry.
     ///
     /// Classified as internal for the same reason as
     /// [`Self::ParentCommitmentSnapshotMissing`].
     #[error("Parent epoch snapshot missing for block {block_hash}")]
-    ParentEpochSnapshotMissing { block_hash: H256 },
+    ParentEpochSnapshotMissing { block_hash: H256 } => SoftInternal,
 
     /// Parent EMA snapshot not found at validation entry.
     ///
     /// Classified as internal for the same reason as
     /// [`Self::ParentCommitmentSnapshotMissing`].
     #[error("Parent EMA snapshot missing for block {block_hash}")]
-    ParentEmaSnapshotMissing { block_hash: H256 },
+    ParentEmaSnapshotMissing { block_hash: H256 } => SoftInternal,
 
     /// A DB read backing the durable commitment-replay dedup failed
     /// (ancestor tx_id collection or the finalized-inclusion lookup).
@@ -1205,7 +1101,7 @@ pub enum ValidationError {
     /// would be a consensus/liveness hazard. A genuine duplicate is a separate
     /// path and still reports [`Self::DuplicateCommitmentTransaction`].
     #[error("Commitment replay dedup lookup failed: {0}")]
-    CommitmentDedupLookupFailed(String),
+    CommitmentDedupLookupFailed(String) => SoftInternal,
 
     /// Parent block not found in block tree at validation entry (looked up
     /// during seed-data validation, before the parent-wait stage).
@@ -1221,171 +1117,24 @@ pub enum ValidationError {
     /// the parent-wait stage; both classify as internal because neither
     /// "parent absent from cache" condition is peer-attributable.
     #[error("Parent block {block_hash} not found in block tree")]
-    ParentBlockMissing { block_hash: H256 },
+    ParentBlockMissing { block_hash: H256 } => SoftInternal,
 
     /// Epoch block commitment mismatch
     #[error("Epoch block commitment mismatch at position {position}")]
-    EpochCommitmentMismatch { position: usize },
+    EpochCommitmentMismatch { position: usize } => Consensus,
 
     /// Epoch block contains extra commitment
     #[error("Epoch block contains extra commitment at position {position}")]
-    EpochExtraCommitment { position: usize },
+    EpochExtraCommitment { position: usize } => Consensus,
 
     /// Epoch block missing expected commitment
     #[error("Epoch block missing expected commitment at position {position}")]
-    EpochMissingCommitment { position: usize },
+    EpochMissingCommitment { position: usize } => Consensus,
 
     /// Commitment transaction in wrong order
     #[error("Commitment transaction at position {position} in wrong order")]
-    CommitmentWrongOrder { position: usize },
+    CommitmentWrongOrder { position: usize } => Consensus,
 }
-
-impl ValidationError {
-    /// Single source of truth for failure-mode classification. Drives both
-    /// `is_node_fault()` and `is_internal_failure()`. See
-    /// [`PreValidationError::classify`] for the rationale.
-    ///
-    /// SAFETY: every variant MUST appear explicitly in the match below — no
-    /// `_` wildcard. Adding a new variant without classifying it here is a
-    /// compile error by design: silently defaulting would peer-attribute a
-    /// local fault (or vice versa) and corrupt consensus.
-    pub fn classify(&self) -> ErrorClass {
-        match self {
-            // Delegate to PreValidationError's classifier.
-            Self::PreValidation(e) => e.classify(),
-            // Task panic is always a node fault: a verifier thread crashed.
-            Self::TaskPanicked { .. } => ErrorClass::NodeFault,
-            // Local reth engine RPC transport failure — the EL is broken
-            // on this node, not the peer's block. Abort + supervisor restart.
-            Self::ExecutionLayerTransportFailed(_) => ErrorClass::NodeFault,
-            // Hard local I/O failure inside shadow-tx generation (block-header
-            // DB read, MDBX corruption, etc.) — retry cannot help, the DB is
-            // broken on this node.
-            Self::ShadowTxNodeFault(_) => ErrorClass::NodeFault,
-
-            // Cancellation classification is sub-variant-dependent; delegate
-            // so a future retry-plausible reason doesn't silently become a
-            // node fault — that decision should be explicit at the reason
-            // site. All current cancellation reasons (`HeightDifference`,
-            // `ParentMissing`, `ChannelClosed`, `RepeatedCancellation`,
-            // `PoAAborted`, `BlockMissing`) are local-side outcomes and route to
-            // `SoftInternal` — the `IS_INTERNAL` const documents the
-            // invariant and the compile-time tripwire enforces it. No
-            // cancellation reason ever peer-attributes the child block.
-            Self::ValidationCancelled { .. } => {
-                if ValidationCancelReason::IS_INTERNAL {
-                    ErrorClass::SoftInternal
-                } else {
-                    ErrorClass::Consensus
-                }
-            }
-            // Prevalidation-time parent/snapshot lookups: eviction races, not
-            // node faults. Recovery is passive via depth-prune + re-gossip.
-            // The cancellation-time `ValidationCancelReason::ParentMissing`
-            // routes via `ValidationCancelled` above — see the doc on
-            // `Self::ParentBlockMissing` for the distinction.
-            Self::ParentCommitmentSnapshotMissing { .. }
-            | Self::ParentEpochSnapshotMissing { .. }
-            | Self::ParentEmaSnapshotMissing { .. }
-            | Self::CommitmentDedupLookupFailed(_)
-            | Self::ParentBlockMissing { .. } => ErrorClass::SoftInternal,
-            // Local `ExecutionPayloadCache` tore down the wait receiver
-            // (LRU eviction under sync load, or explicit cache removal).
-            // The node is healthy and the EL is fine — cache is just
-            // saturated. Block parks in cache for retry. See the variant
-            // doc for the full rationale.
-            Self::ExecutionPayloadCacheEvicted { .. } => ErrorClass::SoftInternal,
-            // Local VDF state hasn't caught up to the block's step position.
-            // Not peer-attributable — the block may be valid once VDF catches
-            // up. Block parks in cache for passive retry.
-            Self::RecallRangeStepsUnavailable(_) => ErrorClass::SoftInternal,
-
-            // Consensus rejections — peer's block is genuinely bad.
-            Self::VdfValidationFailed(_)
-            | Self::SeedDataInvalid(_)
-            | Self::ExecutionLayerFailed(_)
-            | Self::RecallRangeInvalid(_)
-            | Self::ShadowTransactionInvalid(_)
-            | Self::CommitmentValueInvalid { .. }
-            | Self::CommitmentFeeInsufficient { .. }
-            | Self::CommitmentVersionInvalid { .. }
-            | Self::CommitmentTypeNotAllowed { .. }
-            | Self::CommitmentOrderingFailed(_)
-            | Self::CommitmentSnapshotRejected { .. }
-            | Self::DuplicateCommitmentTransaction { .. }
-            | Self::UnpledgePartitionNotOwned { .. }
-            | Self::EpochCommitmentMismatch { .. }
-            | Self::EpochExtraCommitment { .. }
-            | Self::EpochMissingCommitment { .. }
-            | Self::CommitmentWrongOrder { .. } => ErrorClass::Consensus,
-        }
-    }
-
-    pub fn is_node_fault(&self) -> bool {
-        self.classify().is_node_fault()
-    }
-
-    pub fn is_internal_failure(&self) -> bool {
-        self.classify().is_internal_failure()
-    }
-
-    /// Most-specific label for per-stage metric recording. Distinguishes
-    /// `node_fault` (local-state corruption / EL transport failure → abort
-    /// + supervisor restart) from `internal_error` (soft-internal: block
-    /// parks in cache for retry) from `invalid` (peer-attributable
-    /// consensus rejection), so dashboards can isolate local-fault rates
-    /// from peer-fault rates.
-    ///
-    /// The overall-result `label_for` closure at the dispatch site in
-    /// `block_validation_task.rs` collapses `node_fault` and
-    /// `internal_error` back to its default (`"invalid"` for
-    /// `Invalid` / `"internal_error"` for `InternalFailure`) so the
-    /// production-dashboard labels for the overall metric do not change.
-    ///
-    /// SAFETY: every variant MUST appear explicitly in the match below —
-    /// no `_` wildcard. Adding a new variant without labelling it here is
-    /// a compile error by design.
-    pub fn metric_label(&self) -> &'static str {
-        match self {
-            Self::ValidationCancelled { .. } => "cancelled",
-            Self::TaskPanicked { .. } => "panicked",
-            // node-fault variants — distinct from generic "invalid" so
-            // dashboards can isolate local-state corruption from
-            // peer-attributable rejections.
-            Self::ShadowTxNodeFault(_) | Self::ExecutionLayerTransportFailed(_) => "node_fault",
-            // soft-internal — block parks for retry, not a peer fault.
-            Self::ExecutionPayloadCacheEvicted { .. }
-            | Self::ParentBlockMissing { .. }
-            | Self::ParentCommitmentSnapshotMissing { .. }
-            | Self::ParentEpochSnapshotMissing { .. }
-            | Self::ParentEmaSnapshotMissing { .. }
-            | Self::CommitmentDedupLookupFailed(_)
-            | Self::RecallRangeStepsUnavailable(_) => "internal_error",
-            // Per-variant snake_case tag — pre-validation may surface
-            // node-fault, soft-internal, or peer-attributable rejections;
-            // the generic `"invalid"` would undercount local-state corruption
-            // at this stage.
-            Self::PreValidation(e) => e.metric_reason(),
-            // consensus rejections — all remaining variants.
-            Self::VdfValidationFailed(_)
-            | Self::SeedDataInvalid(_)
-            | Self::ExecutionLayerFailed(_)
-            | Self::RecallRangeInvalid(_)
-            | Self::ShadowTransactionInvalid(_)
-            | Self::CommitmentValueInvalid { .. }
-            | Self::CommitmentFeeInsufficient { .. }
-            | Self::CommitmentVersionInvalid { .. }
-            | Self::CommitmentTypeNotAllowed { .. }
-            | Self::CommitmentOrderingFailed(_)
-            | Self::CommitmentSnapshotRejected { .. }
-            | Self::DuplicateCommitmentTransaction { .. }
-            | Self::UnpledgePartitionNotOwned { .. }
-            | Self::EpochCommitmentMismatch { .. }
-            | Self::EpochExtraCommitment { .. }
-            | Self::EpochMissingCommitment { .. }
-            | Self::CommitmentWrongOrder { .. } => "invalid",
-        }
-    }
 }
 
 #[cfg(test)]
@@ -4503,6 +4252,78 @@ mod perm_fee_threshold_tests {
         let actual = Some(BoundedFee::new(U256::from(1_u64)));
         assert!(check_perm_fee_sufficient(tx_id(), actual, expected).is_err());
     }
+
+    /// A promoted Submit tx must fail with `SubmitTxHasPromotedHeight` before
+    /// inspecting subsequent Submit transactions or later ledgers that carry an
+    /// invalid `ledger_id`.
+    #[tokio::test]
+    async fn promoted_submit_tx_precedes_later_invalid_ledger_id() {
+        use irys_database::DatabaseProviderTestExt as _;
+        use irys_domain::{BlockTree, BlockTreeReadGuard, EpochSnapshot, StorageModulesReadGuard};
+        use irys_types::NodeConfig;
+        use std::sync::RwLock;
+
+        let dir = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let db =
+            DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache")).expect("test db");
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        irys_types::irys::IrysSigner::random_signer(&config.consensus)
+            .sign_block_header(&mut genesis)
+            .expect("sign genesis");
+        let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &genesis,
+            config.consensus.clone(),
+        ))));
+        let (service_senders, _receivers) = crate::test_helpers::build_test_service_senders();
+        let modules = StorageModulesReadGuard::new(Arc::new(RwLock::new(Vec::new())));
+
+        let mut promoted_submit = DataTransactionHeader::new(&config.consensus);
+        promoted_submit.id = H256::repeat_byte(0x11);
+        promoted_submit.ledger_id = DataLedger::Publish as u32;
+        promoted_submit.set_promoted_height(Some(42));
+
+        let mut bad_ledger_tx = DataTransactionHeader::new(&config.consensus);
+        bad_ledger_tx.id = H256::repeat_byte(0x22);
+        bad_ledger_tx.ledger_id = DataLedger::Submit as u32;
+
+        for (submit_txs, publish_txs) in [
+            (vec![promoted_submit.clone(), bad_ledger_tx.clone()], vec![]),
+            (vec![promoted_submit.clone()], vec![bad_ledger_tx.clone()]),
+        ] {
+            let mut transactions = BlockTransactions::default();
+            transactions.data_txs.insert(DataLedger::Submit, submit_txs);
+            transactions
+                .data_txs
+                .insert(DataLedger::Publish, publish_txs);
+
+            let err = data_txs_are_valid(
+                &config,
+                &service_senders,
+                &genesis,
+                &db,
+                &block_tree,
+                &transactions,
+                Arc::new(EpochSnapshot::default()),
+                EmaSnapshot::genesis(&genesis),
+                &modules,
+                Arc::new(ValidatedIngressSigners {
+                    block_hash: genesis.block_hash,
+                    proof_ids: Vec::new(),
+                    signers: Vec::new(),
+                }),
+            )
+            .await
+            .expect_err("promoted Submit tx must be rejected");
+
+            assert_eq!(
+                err,
+                PreValidationError::SubmitTxHasPromotedHeight {
+                    tx_id: promoted_submit.id,
+                }
+            );
+        }
+    }
 }
 
 /// Inner error type for [`recall_recall_range_is_valid`], distinguishing a
@@ -6380,91 +6201,28 @@ async fn generate_expected_shadow_transactions(
     // Get treasury balance from previous block
     let initial_treasury_balance = prev_block.treasury;
 
-    // Calculate expired ledger fees for epoch blocks. Most inputs are locally
-    // derived (parent epoch snapshot, validator-computed block height, local
-    // block index, local mempool, local DB); the only candidate-header values
-    // that flow in are the block's own timestamp (the Cascade gate) and each
-    // ledger's `total_chunks` (the write-window bound). `total_chunks` is
-    // prevalidated against parent + included txs, so here it merely SELECTs
-    // which slots the fee calc settles — it cannot make the calc itself fail.
-    // The function produces what the validator EXPECTS the peer's shadow txs
-    // to look like; the peer-vs-expected comparison (where a divergence is
-    // attributed to the peer) happens downstream in
-    // `generate_expected_shadow_transactions`.
-    //
-    // Consequence: every failure path here is a node-side fault.
-    //   - MDBX I/O failure (block-header / data-tx reads) → NodeFault.
-    //   - Local snapshot / index inconsistency (e.g. expired partition
-    //     hash with no matching assignment in `parent_epoch_snapshot`)
-    //     → still NodeFault: two honest nodes cannot disagree on local
-    //     snapshot state, and retry cannot heal it. Same rationale as
-    //     `ShadowTxGenError::SnapshotInvariant`.
-    //   - Internal arithmetic in `aggregate_balance_deltas` over local
-    //     data → NodeFault (a bug in our own code, not the peer's block).
-    //
-    // There is no peer-attributable failure mode here, so the blanket
-    // `node_fault` mapping is the correct classification.
-    let expired_ledger_fees = if is_epoch_block {
-        // `block.ledger_total_chunks(..)` is each ledger's cumulative total_chunks
-        // at this block, read from the header after prevalidation confirmed it
-        // equals parent + chunks_added. Lets the fee calc exclude slots written
-        // this epoch — rescued by the last_height touch — so the settled set
-        // matches what actually recycles.
-        //
-        // Gate for the write-window exclusion: THIS block's own Cascade status —
-        // the same value `perform_epoch_tasks` reads to gate the
-        // `touch_active_ledger_slots` that rescues these slots. Must match the
-        // producer (which uses the produced block's timestamp), and must NOT be
-        // the parent-snapshot helper (`cascade_for_epoch`), which lags
-        // by an epoch at the activation boundary.
-        let cascade_for_block = config
-            .consensus
-            .hardforks
-            .cascade_for_block(block.timestamp_secs());
-        // Each ledger's cumulative `total_chunks` is read from the prevalidated
-        // header so producer and validator settle the identical expiring set.
-        ledger_expiry::calculate_all_expired_ledger_fees(
-            &parent_epoch_snapshot,
-            &prev_block,
-            block.height,
-            config,
-            &block_index,
-            block_tree_guard,
-            mempool_guard,
-            db,
-            cascade_for_block,
-            cascade_for_epoch,
-            |ledger| block.ledger_total_chunks(ledger),
-        )
-        .in_current_span()
-        .await
-        .map_err(node_fault)?
-    } else {
-        ledger_expiry::LedgerExpiryBalanceDelta::default()
-    };
-
-    // Compute commitment refund events for epoch blocks from parent's commitment snapshot.
-    // Failures here are snapshot-invariant violations — local state is
-    // internally inconsistent and retry can't heal it → node fault.
-    let commitment_refund_events: Vec<crate::block_producer::UnpledgeRefundEvent> =
-        if is_epoch_block {
-            crate::commitment_refunds::derive_unpledge_refunds_from_snapshot(
-                &parent_commitment_snapshot,
-                &config.consensus,
-            )
-            .map_err(classify_commitment_refund_err)?
-        } else {
-            Vec::new()
-        };
-    let unstake_refund_events: Vec<crate::block_producer::UnstakeRefundEvent> = if is_epoch_block {
-        crate::commitment_refunds::derive_unstake_refunds_from_snapshot(
-            &parent_commitment_snapshot,
-            &config.consensus,
-        )
-        .map_err(classify_commitment_refund_err)?
-    } else {
-        Vec::new()
-    };
+    // Calculate expired ledger fees and commitment refunds for epoch blocks
+    // (shared with block production). All failure paths here are node-local
+    // faults (DB I/O or snapshot invariant violation), never peer-attributable.
+    let epoch_prep = prepare_epoch_shadow_inputs(
+        is_epoch_block,
+        &parent_epoch_snapshot,
+        &parent_commitment_snapshot,
+        &prev_block,
+        block.height,
+        block.timestamp_secs(),
+        config,
+        &block_index,
+        block_tree_guard,
+        mempool_guard,
+        db,
+        |ledger| block.ledger_total_chunks(ledger),
+    )
+    .await
+    .map_err(|e| match e {
+        EpochShadowPrepError::LedgerExpiry(e) => node_fault(e),
+        EpochShadowPrepError::CommitmentRefund(e) => classify_commitment_refund_err(e),
+    })?;
 
     // NC-0042: peer-attributable consensus rule — no Publish-ledger tx may have
     // its Submit-ledger storage already expired as of this block.
@@ -6590,37 +6348,28 @@ async fn generate_expected_shadow_transactions(
     .map_err(|e| PreValidationError::RewardCurveError(e.to_string()))?;
 
     // Classification rationale: see `classify_shadow_tx_gen_err` doc.
-    let mut shadow_tx_generator = ShadowTxGenerator::new(
-        &block.height,
-        &block.reward_address,
-        &block.reward_amount,
-        block_reward.treasury.amount,
-        block.timestamp_secs(),
-        &block.solution_hash,
-        &config.consensus,
+    let generated = generate_shadow_transactions(&ShadowTxInput {
+        block_height: block.height,
+        reward_amount: block.reward_amount,
+        treasury_reward_share: block_reward.treasury.amount,
+        block_timestamp_secs: block.timestamp_secs(),
+        solution_hash: block.solution_hash,
+        config: &config.consensus,
         commitment_txs,
-        &data_txs,
-        &one_year_txs,
-        &thirty_day_txs,
-        &publish_ledger_with_txs,
+        submit_txs: &data_txs,
+        one_year_txs: &one_year_txs,
+        thirty_day_txs: &thirty_day_txs,
+        publish_ledger: &publish_ledger_with_txs,
         initial_treasury_balance,
-        &expired_ledger_fees,
-        &commitment_refund_events,
-        &unstake_refund_events,
-        &parent_epoch_snapshot,
-    )
+        ledger_expiry_balance_delta: &epoch_prep.expired_ledger_fees,
+        refund_events: &epoch_prep.commitment_refund_events,
+        unstake_refund_events: &epoch_prep.unstake_refund_events,
+        epoch_snapshot: &parent_epoch_snapshot,
+    })
     .map_err(classify_shadow_tx_gen_err)?;
 
-    let mut shadow_txs_vec = Vec::new();
-    for result in shadow_tx_generator.by_ref() {
-        let metadata = result.map_err(classify_shadow_tx_gen_err)?;
-        // Keep full metadata: `transaction_fee` is the consensus tip the
-        // producer must place on the EIP-1559 envelope (see match step).
-        shadow_txs_vec.push(metadata);
-    }
-
     // Get final treasury balance after processing all transactions
-    let expected_treasury = shadow_tx_generator.treasury_balance();
+    let expected_treasury = generated.treasury_balance;
 
     // Treasury mismatch is a peer-attributable consensus rejection — the
     // peer's block claims a treasury value we can prove wrong.
@@ -6631,7 +6380,7 @@ async fn generate_expected_shadow_transactions(
         )));
     }
 
-    Ok(shadow_txs_vec)
+    Ok(generated.shadow_txs)
 }
 
 /// Actual shadow tx as observed in the EVM payload: borsh packet plus the
@@ -7255,24 +7004,62 @@ fn calculate_term_storage_base_network_fee(
 
 /// Validates that a transaction's `perm_fee` meets the minimum expected amount.
 ///
-/// Extracted from `validate_publish_price` so the threshold comparison can be
-/// unit-tested directly. Behaviour is byte-identical to the inlined check:
-/// a missing `perm_fee` is treated as zero, and the comparison is strict
-/// less-than (so `actual == expected` is accepted as sufficient).
+/// Thin adapter over the production [`crate::data_tx_validation::check_perm_fee_sufficient`]
+/// helper and [`map_fee_defect_to_prevalidation`] so threshold unit tests exercise the live
+/// production comparison and error mapping directly.
+#[cfg(test)]
 pub(crate) fn check_perm_fee_sufficient(
     tx_id: H256,
     actual_perm_fee: Option<BoundedFee>,
     expected: U256,
 ) -> Result<(), PreValidationError> {
-    let actual = actual_perm_fee.unwrap_or(BoundedFee::zero());
-    if actual < expected {
-        return Err(PreValidationError::InsufficientPermFee {
+    crate::data_tx_validation::check_perm_fee_sufficient(actual_perm_fee, expected)
+        .map_err(|defect| map_fee_defect_to_prevalidation(tx_id, 0, defect))
+}
+
+fn map_fee_defect_to_prevalidation(
+    tx_id: H256,
+    block_height: u64,
+    defect: DataTxFeeDefect,
+) -> PreValidationError {
+    match defect {
+        DataTxFeeDefect::InvalidLedger(ledger_id) => PreValidationError::InvalidLedgerId {
+            ledger_id,
+            block_height,
+        },
+        DataTxFeeDefect::TermLedgerHasPermFee => {
+            PreValidationError::TermLedgerTxHasPermFee { tx_id }
+        }
+        DataTxFeeDefect::CascadeNotConfigured => PreValidationError::CascadeNotConfigured { tx_id },
+        DataTxFeeDefect::FeeCalculationFailed { reason, .. } => {
+            PreValidationError::FeeCalculationFailed(reason)
+        }
+        DataTxFeeDefect::MissingPermFee => PreValidationError::InsufficientPermFee {
             tx_id,
-            expected,
-            actual: actual.get(),
-        });
+            expected: U256::zero(),
+            actual: U256::zero(),
+        },
+        DataTxFeeDefect::InsufficientPermFee { expected, actual } => {
+            PreValidationError::InsufficientPermFee {
+                tx_id,
+                expected,
+                actual,
+            }
+        }
+        DataTxFeeDefect::InsufficientTermFee { expected, actual } => {
+            PreValidationError::InsufficientTermFee {
+                tx_id,
+                expected,
+                actual,
+            }
+        }
+        DataTxFeeDefect::InvalidTermFeeStructure(reason) => {
+            PreValidationError::InvalidTermFeeStructure { tx_id, reason }
+        }
+        DataTxFeeDefect::InvalidPermFeeStructure(reason) => {
+            PreValidationError::InvalidPermFeeStructure { tx_id, reason }
+        }
     }
-    Ok(())
 }
 
 /// Validates pricing for a transaction targeting the Publish ledger (Submit→Publish promotion path).
@@ -7284,67 +7071,16 @@ fn validate_publish_price(
     block_ema: &EmaSnapshot,
     config: &Config,
 ) -> Result<(), PreValidationError> {
-    let expected_term_fee = config
-        .required_term_fee_at(
-            DataLedger::Publish,
-            timestamp_secs,
-            block_height,
-            tx.data_size,
-            block_ema.ema_for_public_pricing(),
-        )
-        .map_err(|e| PreValidationError::FeeCalculationFailed(e.to_string()))?;
-    // From Delta the proof reward pool is priced on the tx's own term fee. This bound keeps that
-    // arithmetic in range for any pool percent <= 1, so the perm fee errors have local inputs only.
-    if matches!(
-        config.consensus.hardforks.delta_for_block(timestamp_secs),
-        Activation::Active(_)
-    ) && tx.term_fee.get() > U256::MAX / PRECISION_SCALE
-    {
-        return Err(PreValidationError::InvalidTermFeeStructure {
-            tx_id: tx.id,
-            reason: "term_fee is too large to price the ingress proof reward pool".to_string(),
-        });
-    }
-    let expected_perm_fee = config
-        .required_publish_perm_fee_at(
-            timestamp_secs,
-            tx.data_size,
-            block_ema.ema_for_public_pricing(),
-            tx.term_fee.get(),
-            expected_term_fee,
-        )
-        .map_err(|e| PreValidationError::FeeCalculationFailed(e.to_string()))?;
-
-    // Validate perm_fee is at least the expected amount
-    check_perm_fee_sufficient(tx.id, tx.perm_fee, expected_perm_fee.amount)?;
-    let actual_perm_fee = tx.perm_fee.unwrap_or(BoundedFee::zero());
-
-    // Validate term_fee is at least the expected amount
-    let actual_term_fee = tx.term_fee;
-    if actual_term_fee < expected_term_fee {
-        return Err(PreValidationError::InsufficientTermFee {
-            tx_id: tx.id,
-            expected: expected_term_fee,
-            actual: actual_term_fee.get(),
-        });
-    }
-
-    // Validate fee distribution structures can be created successfully
-    TermFeeCharges::new(actual_term_fee, &config.consensus).map_err(|e| {
-        PreValidationError::InvalidTermFeeStructure {
-            tx_id: tx.id,
-            reason: e.to_string(),
-        }
-    })?;
-
-    config
-        .ingress_proof_reward_pool_at(timestamp_secs, actual_term_fee.get())
-        .and_then(|pool| PublishFeeCharges::new(actual_perm_fee, pool))
-        .map_err(|e| PreValidationError::InvalidPermFeeStructure {
-            tx_id: tx.id,
-            reason: e.to_string(),
-        })?;
-    Ok(())
+    validate_data_tx_fees(
+        tx,
+        DataLedger::Publish,
+        block_height,
+        timestamp_secs,
+        block_ema.ema_for_public_pricing(),
+        config,
+        FeeCheckMode::Consensus,
+    )
+    .map_err(|defect| map_fee_defect_to_prevalidation(tx.id, block_height, defect))
 }
 
 /// Validates pricing for a term-only ledger transaction (OneYear/ThirtyDay).
@@ -7357,41 +7093,16 @@ fn validate_term_only_price(
     block_ema: &EmaSnapshot,
     config: &Config,
 ) -> Result<(), PreValidationError> {
-    if tx.perm_fee.is_some() {
-        return Err(PreValidationError::TermLedgerTxHasPermFee { tx_id: tx.id });
-    }
-
-    // The helper fails on a missing Cascade config too; check first to keep the typed error.
-    if config.consensus.hardforks.cascade.is_none() {
-        return Err(PreValidationError::CascadeNotConfigured { tx_id: tx.id });
-    }
-
-    let expected_term_fee = config
-        .required_term_fee_at(
-            ledger,
-            timestamp_secs,
-            block_height,
-            tx.data_size,
-            block_ema.ema_for_public_pricing(),
-        )
-        .map_err(|e| PreValidationError::FeeCalculationFailed(e.to_string()))?;
-
-    let actual_term_fee = tx.term_fee;
-    if actual_term_fee < expected_term_fee {
-        return Err(PreValidationError::InsufficientTermFee {
-            tx_id: tx.id,
-            expected: expected_term_fee,
-            actual: actual_term_fee.get(),
-        });
-    }
-
-    TermFeeCharges::new(actual_term_fee, &config.consensus).map_err(|e| {
-        PreValidationError::InvalidTermFeeStructure {
-            tx_id: tx.id,
-            reason: e.to_string(),
-        }
-    })?;
-    Ok(())
+    validate_data_tx_fees(
+        tx,
+        ledger,
+        block_height,
+        timestamp_secs,
+        block_ema.ema_for_public_pricing(),
+        config,
+        FeeCheckMode::Consensus,
+    )
+    .map_err(|defect| map_fee_defect_to_prevalidation(tx.id, block_height, defect))
 }
 
 /// Validates the `expires` field on each data ledger in the block.
@@ -7619,7 +7330,7 @@ async fn ingress_proof_chunk_bytes_from_local(
             {
                 continue;
             }
-            match crate::chunk_migration_service::validate_chunk_parts_for_migration(
+            match crate::storage_module_service::migration::validate_chunk_parts_for_migration(
                 unpacked.data_path,
                 unpacked.bytes,
                 data_root,
@@ -7695,54 +7406,29 @@ pub async fn data_txs_are_valid(
     let one_year_txs = transactions.get_ledger_txs(DataLedger::OneYear);
     let thirty_day_txs = transactions.get_ledger_txs(DataLedger::ThirtyDay);
 
-    // Structural pre-pass: validate all Submit txs unconditionally
-    for tx in submit_txs {
-        if tx.ledger_id != DataLedger::Publish as u32 {
-            return Err(PreValidationError::InvalidLedgerIdForTx {
-                tx_id: tx.id,
-                expected: DataLedger::Publish as u32,
-                actual: tx.ledger_id,
-            });
-        }
-        if tx.promoted_height().is_some() {
-            return Err(PreValidationError::SubmitTxHasPromotedHeight { tx_id: tx.id });
-        }
-    }
-
-    // Structural pre-pass: validate Publish txs have correct ledger_id
-    for tx in publish_txs {
-        if tx.ledger_id != DataLedger::Publish as u32 {
-            return Err(PreValidationError::InvalidLedgerIdForTx {
-                tx_id: tx.id,
-                expected: DataLedger::Publish as u32,
-                actual: tx.ledger_id,
-            });
-        }
-    }
-
-    // Structural pre-pass: validate term-only ledger txs have correct ledger_id and no perm_fee
-    for tx in one_year_txs {
-        if tx.ledger_id != DataLedger::OneYear as u32 {
-            return Err(PreValidationError::InvalidLedgerIdForTx {
-                tx_id: tx.id,
-                expected: DataLedger::OneYear as u32,
-                actual: tx.ledger_id,
-            });
-        }
-        if tx.perm_fee.is_some() {
-            return Err(PreValidationError::TermLedgerTxHasPermFee { tx_id: tx.id });
-        }
-    }
-    for tx in thirty_day_txs {
-        if tx.ledger_id != DataLedger::ThirtyDay as u32 {
-            return Err(PreValidationError::InvalidLedgerIdForTx {
-                tx_id: tx.id,
-                expected: DataLedger::ThirtyDay as u32,
-                actual: tx.ledger_id,
-            });
-        }
-        if tx.perm_fee.is_some() {
-            return Err(PreValidationError::TermLedgerTxHasPermFee { tx_id: tx.id });
+    // Structural pre-pass: validate ledger_id, Submit promoted_height (checked per-tx before
+    // moving to subsequent txs/ledgers), and no perm_fee on term-only ledgers.
+    for (txs, expected_ledger, is_submit) in [
+        (submit_txs, DataLedger::Publish, true),
+        (publish_txs, DataLedger::Publish, false),
+        (one_year_txs, DataLedger::OneYear, false),
+        (thirty_day_txs, DataLedger::ThirtyDay, false),
+    ] {
+        let expected = expected_ledger as u32;
+        for tx in txs {
+            if tx.ledger_id != expected {
+                return Err(PreValidationError::InvalidLedgerIdForTx {
+                    tx_id: tx.id,
+                    expected,
+                    actual: tx.ledger_id,
+                });
+            }
+            if is_submit && tx.promoted_height().is_some() {
+                return Err(PreValidationError::SubmitTxHasPromotedHeight { tx_id: tx.id });
+            }
+            if expected_ledger != DataLedger::Publish && tx.perm_fee.is_some() {
+                return Err(PreValidationError::TermLedgerTxHasPermFee { tx_id: tx.id });
+            }
         }
     }
 
@@ -8037,16 +7723,8 @@ pub async fn data_txs_are_valid(
                             }
                         }
                     }
-                    DataLedger::Submit => {
-                        // Submit tx should not have any past inclusion
-                        return Err(PreValidationError::SubmitTxAlreadyIncluded {
-                            tx_id: tx.id,
-                            ledger: *ledger_historical,
-                            block_hash: *historical_block_hash,
-                        });
-                    }
-                    DataLedger::OneYear | DataLedger::ThirtyDay => {
-                        // Term-only ledger tx should not have any past inclusion
+                    DataLedger::Submit | DataLedger::OneYear | DataLedger::ThirtyDay => {
+                        // Submit and term-only ledger txs must not have any past inclusion
                         return Err(PreValidationError::SubmitTxAlreadyIncluded {
                             tx_id: tx.id,
                             ledger: *ledger_historical,
@@ -14475,8 +14153,6 @@ mod ingress_proof_local_bytes_tests {
 
     /// Name the chunk in the offset index without writing its bytes.
     fn remember_data_path(sm: &StorageModule, tx: &DataTransaction) {
-        use irys_database::submodule::SubmoduleStore as _;
-
         let path = tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap().0;
         let path_hash = UnpackedChunk::hash_data_path(&path);
         let offset = PartitionChunkOffset::from(0_u32);

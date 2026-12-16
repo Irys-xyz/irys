@@ -4,16 +4,15 @@
 //! chunk rows. Puts are idempotent. The counter in `bench-prepop.json` advances
 //! only after a commit. One data commitment keeps one data size: a count that ends
 //! inside a tx is final, and a batch that would write a different size for a
-//! stored root is refused. No `PendingBodyMigrationsByOffset` rows are written:
-//! those are a work backlog, not index bulk.
+//! stored root is refused.
 
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::Path;
 
 use eyre::{WrapErr as _, eyre};
+use irys_database::submodule::RocksWrite;
 use irys_database::submodule::tables::{DataRootInfo, TxLeafBinding};
-use irys_database::submodule::{SubmoduleStore as _, SubmoduleWrite};
 use irys_domain::StorageModule;
 use irys_types::{
     DataCommitment, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset, hash_sha256,
@@ -94,7 +93,7 @@ pub(crate) fn prepopulate(
     Ok(done)
 }
 
-fn write_batch(tx: &mut dyn SubmoduleWrite, from: u64, to: u64) -> eyre::Result<()> {
+fn write_batch(tx: &mut RocksWrite<'_>, from: u64, to: u64) -> eyre::Result<()> {
     let mut updates = Vec::new();
     let mut offset = from;
     while offset < to {
@@ -110,7 +109,6 @@ fn write_batch(tx: &mut dyn SubmoduleWrite, from: u64, to: u64) -> eyre::Result<
             bytes
         };
         let tx_path_hash = H256::from(hash_sha256(&tx_path));
-        tx.add_full_tx_path(tx_path_hash, tx_path)?;
         tx.add_tx_leaf_binding(
             tx_path_hash,
             &TxLeafBinding {
@@ -254,9 +252,8 @@ mod tests {
         file.sync_all().unwrap();
     }
 
-    // MDBX-SUBMODULE-INDEX: this helper opens only MDBX. Retarget it at BenchIndex::Rocks.
     fn open_at(dir: &Path, chunks: u32) -> crate::module::OpenedModule {
-        open_index(dir, chunks, BenchIndex::Mdbx)
+        open_index(dir, chunks, BenchIndex::Rocks(RocksTuning::baseline()))
     }
 
     fn open_index(dir: &Path, chunks: u32, index: BenchIndex) -> crate::module::OpenedModule {

@@ -34,7 +34,7 @@ use reth::tasks::shutdown::Shutdown;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, error::TryRecvError};
-use tracing::{Instrument as _, error, info, warn};
+use tracing::{error, info, warn};
 
 /// Count-based retention: keep at most this many events; older ones are pruned. Sized to comfortably
 /// exceed the maximum expected follower downtime (the follower only ever resumes from a recent
@@ -298,24 +298,17 @@ impl BlockStreamService {
         runtime_handle: tokio::runtime::Handle,
     ) -> (TokioServiceHandle, Arc<BlockStreamHandle>) {
         info!("Spawning block-stream service");
-        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
         let handle = Arc::new(BlockStreamHandle::new(db));
         let producer_handle = Arc::clone(&handle); // clone: producer and API share the service handle
-
-        let join = runtime_handle.spawn(
-            async move {
-                Producer::new(producer_handle, chunk_size, shutdown_rx, signal_rx)
+        let service_handle = crate::services::spawn_service_task(
+            "block_stream_service",
+            &runtime_handle,
+            |shutdown| async move {
+                Producer::new(producer_handle, chunk_size, shutdown, signal_rx)
                     .run()
                     .await;
-            }
-            .in_current_span(),
+            },
         );
-
-        let service_handle = TokioServiceHandle {
-            name: "block_stream_service".to_string(),
-            handle: join,
-            shutdown_signal: shutdown_tx,
-        };
         (service_handle, handle)
     }
 }

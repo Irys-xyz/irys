@@ -666,33 +666,36 @@ where
         }))
     }
 
-    #[tracing::instrument(level = "trace", skip_all, err)]
-    pub(crate) async fn handle_transaction(
+    async fn handle_mempool_tx<F, FutKnown, FutIngest, EKnown, EIngest>(
         &self,
-        transaction_request: GossipRequestV2<DataTransactionHeader>,
-    ) -> GossipResult<()> {
-        let source_peer_id = transaction_request.peer_id;
-        let source_miner_address = transaction_request.miner_address;
+        label: &str,
+        source_peer_id: IrysPeerId,
+        source_miner_address: IrysAddress,
+        tx_id: H256,
+        is_known: FutKnown,
+        ingest: F,
+    ) -> GossipResult<()>
+    where
+        FutKnown: std::future::Future<Output = Result<irys_types::TxKnownStatus, EKnown>>,
+        EKnown: std::fmt::Debug,
+        F: FnOnce() -> FutIngest,
+        FutIngest: std::future::Future<Output = Result<(), EIngest>>,
+        GossipError: From<EIngest>,
+    {
         debug!(
-            "Node {}: Gossip transaction received from peer {}: {:?}",
-            self.gossip_client.mining_address, source_miner_address, transaction_request.data.id
+            "Node {}: Gossip {} received from peer {}: {:?}",
+            self.gossip_client.mining_address, label, source_miner_address, tx_id
         );
-        let tx = transaction_request.data;
-        let tx_id = tx.id;
 
-        let already_seen = self.cache.seen_transaction_from_any_peer(&tx_id)?;
-
-        if already_seen {
+        if self.cache.seen_transaction_from_any_peer(&tx_id)? {
             debug!(
-                "Node {}: Transaction {} is already recorded in the cache, skipping",
-                self.gossip_client.mining_address, tx_id
+                "Node {}: {} {} is already recorded in the cache, skipping",
+                self.gossip_client.mining_address, label, tx_id
             );
             return Ok(());
         }
 
-        if self
-            .mempool
-            .is_known_data_transaction(tx_id)
+        if is_known
             .await
             .map_err(|e| {
                 GossipError::Internal(InternalGossipError::Unknown(format!(
@@ -703,30 +706,43 @@ where
             .is_known()
         {
             debug!(
-                "Node {}: Transaction has already been handled, skipping",
-                self.gossip_client.mining_address
+                "Node {}: {} has already been handled, skipping",
+                self.gossip_client.mining_address, label
             );
             return Ok(());
         }
 
-        match self
-            .mempool
-            .handle_data_transaction_ingress_gossip(tx)
-            .await
-            .map_err(GossipError::from)
-        {
+        match ingest().await.map_err(GossipError::from) {
             Ok(()) | Err(GossipError::TransactionIsAlreadyHandled) => {
-                debug!("Transaction sent to mempool");
+                debug!("{label} sent to mempool");
                 // Only record as seen after successful validation
                 self.cache
                     .record_seen(source_peer_id, GossipCacheKey::Transaction(tx_id))?;
                 Ok(())
             }
             Err(error) => {
-                error!("Error when sending transaction to mempool: {}", error);
+                error!("Error when sending {label} to mempool: {error}");
                 Err(error)
             }
         }
+    }
+
+    #[tracing::instrument(level = "trace", skip_all, err)]
+    pub(crate) async fn handle_transaction(
+        &self,
+        transaction_request: GossipRequestV2<DataTransactionHeader>,
+    ) -> GossipResult<()> {
+        let tx = transaction_request.data;
+        let tx_id = tx.id;
+        self.handle_mempool_tx(
+            "transaction",
+            transaction_request.peer_id,
+            transaction_request.miner_address,
+            tx_id,
+            self.mempool.is_known_data_transaction(tx_id),
+            || self.mempool.handle_data_transaction_ingress_gossip(tx),
+        )
+        .await
     }
 
     #[tracing::instrument(level = "trace", skip_all, err)]
@@ -790,88 +806,33 @@ where
         &self,
         transaction_request: GossipRequestV2<CommitmentTransaction>,
     ) -> GossipResult<()> {
-        let source_peer_id = transaction_request.peer_id;
-        let source_miner_address = transaction_request.miner_address;
-        debug!(
-            "Node {}: Gossip commitment transaction received from peer {}: {:?}",
-            self.gossip_client.mining_address,
-            source_miner_address,
-            transaction_request.data.id()
-        );
         let tx = transaction_request.data;
         let tx_id = tx.id();
-
-        let already_seen = self.cache.seen_transaction_from_any_peer(&tx_id)?;
-
-        if already_seen {
-            debug!(
-                "Node {}: Commitment Transaction {} is already recorded in the cache, skipping",
-                self.gossip_client.mining_address, tx_id
-            );
-            return Ok(());
-        }
-
-        if self
-            .mempool
-            .is_known_commitment_transaction(tx_id)
-            .await
-            .map_err(|e| {
-                GossipError::Internal(InternalGossipError::Unknown(format!(
-                    "is_known_transaction() errored: {:?}",
-                    e
-                )))
-            })?
-            .is_known()
-        {
-            debug!(
-                "Node {}: Commitment Transaction has already been handled, skipping",
-                self.gossip_client.mining_address
-            );
-            return Ok(());
-        }
-
-        match self
-            .mempool
-            .handle_commitment_transaction_ingress_gossip(tx)
-            .await
-            .map_err(GossipError::from)
-        {
-            Ok(()) | Err(GossipError::TransactionIsAlreadyHandled) => {
-                debug!("Commitment Transaction sent to mempool");
-                // Only record as seen after successful validation
-                self.cache
-                    .record_seen(source_peer_id, GossipCacheKey::Transaction(tx_id))?;
-                Ok(())
-            }
-            Err(error) => {
-                error!(
-                    "Error when sending commitment transaction to mempool: {}",
-                    error
-                );
-                Err(error)
-            }
-        }
+        self.handle_mempool_tx(
+            "commitment transaction",
+            transaction_request.peer_id,
+            transaction_request.miner_address,
+            tx_id,
+            self.mempool.is_known_commitment_transaction(tx_id),
+            || {
+                self.mempool
+                    .handle_commitment_transaction_ingress_gossip(tx)
+            },
+        )
+        .await
     }
 
-    /// Pulls a block from the network and sends it to the BlockPool for processing
-    #[tracing::instrument(level = "trace", skip_all, err)]
-    pub async fn pull_and_process_block(
+    fn resolve_pulled_header(
         &self,
+        op_name: &str,
         block_hash: BlockHash,
-        use_trusted_peers_only: bool,
-    ) -> GossipResult<()> {
-        debug!("Pulling block {} from the network", block_hash);
-        let (source_peer_id, irys_block) = match self
-            .gossip_client
-            .pull_block_header_from_network(block_hash, use_trusted_peers_only, &self.peer_list)
-            .await
-        {
+        pull_result: Result<(IrysPeerId, Arc<IrysBlockHeader>), PeerNetworkError>,
+    ) -> GossipResult<(IrysPeerId, PeerListItem, Arc<IrysBlockHeader>)> {
+        let (source_peer_id, header) = match pull_result {
             Ok(result) => result,
             Err(e) => {
-                self.sync_state.record_data_pull_error(format!(
-                    "pull_block_header_from_network failed for {}: {:?}",
-                    block_hash, e
-                ));
+                self.sync_state
+                    .record_data_pull_error(format!("{op_name} failed for {block_hash}: {e:?}"));
                 return Err(e.into());
             }
         };
@@ -887,14 +848,31 @@ where
             return Err(GossipError::InvalidPeer(error_msg));
         };
 
+        Ok((source_peer_id, peer_info, header))
+    }
+
+    /// Pulls a block from the network and sends it to the BlockPool for processing
+    #[tracing::instrument(level = "trace", skip_all, err)]
+    pub async fn pull_and_process_block(
+        &self,
+        block_hash: BlockHash,
+        use_trusted_peers_only: bool,
+    ) -> GossipResult<()> {
+        debug!("Pulling block {} from the network", block_hash);
+        let pull = self
+            .gossip_client
+            .pull_block_header_from_network(block_hash, use_trusted_peers_only, &self.peer_list)
+            .await;
+        let (source_peer_id, peer_info, irys_block) =
+            self.resolve_pulled_header("pull_block_header_from_network", block_hash, pull)?;
+
         debug!(
             "Pulled block {} from peer {}, sending for processing",
             block_hash, source_peer_id
         );
-        let miner_address = peer_info.mining_address;
         self.handle_block_header(
             source_peer_id,
-            miner_address,
+            peer_info.mining_address,
             irys_block,
             peer_info.address.gossip,
         )
@@ -909,35 +887,16 @@ where
         block_hash: BlockHash,
         peer: &(irys_types::IrysPeerId, PeerListItem),
     ) -> GossipResult<()> {
-        let (source_peer_id, irys_block) = match self
+        let pull = self
             .gossip_client
             .pull_block_header_from_peer(block_hash, peer, &self.peer_list)
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                self.sync_state.record_data_pull_error(format!(
-                    "pull_block_header_from_peer failed for {}: {:?}",
-                    block_hash, e
-                ));
-                return Err(e.into());
-            }
-        };
+            .await;
+        let (source_peer_id, peer_info, irys_block) =
+            self.resolve_pulled_header("pull_block_header_from_peer", block_hash, pull)?;
 
-        let Some(peer_info) = self.peer_list.get_peer(&source_peer_id) else {
-            let error_msg = format!(
-                "Peer with peer_id {} is not found in the peer list, which should never happen, as we just fetched the data from it (block {})",
-                source_peer_id, block_hash
-            );
-            error!("Sync task: {}", error_msg);
-            self.sync_state.record_data_pull_error(error_msg.clone());
-            return Err(GossipError::InvalidPeer(error_msg));
-        };
-
-        let miner_address = peer_info.mining_address;
         self.handle_block_header(
             source_peer_id,
-            miner_address,
+            peer_info.mining_address,
             irys_block,
             peer_info.address.gossip,
         )
@@ -977,6 +936,118 @@ where
         Ok(())
     }
 
+    /// Returns `true` when the node is syncing and the block is ahead of the
+    /// allowed sync range (`sync_target + 1`).
+    fn is_block_above_sync_range(&self, block_hash: BlockHash, height: u64) -> bool {
+        let sync_target = self.sync_state.sync_target_height();
+        if self.sync_state.is_syncing() && height > (sync_target + 1) as u64 {
+            debug!(
+                "Node {}: Block {} height {} is out of the sync range (target: {}, highest processed: {}), skipping",
+                self.gossip_client.mining_address,
+                block_hash,
+                height,
+                &sync_target,
+                &self.sync_state.highest_processed_block()
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Validates a block header's signature and canonical fields (and optionally
+    /// data ledger IDs), penalizing the sender on failure.
+    fn validate_incoming_block_header(
+        &self,
+        source_peer_id: &IrysPeerId,
+        header: &IrysBlockHeader,
+        check_data_ledgers: bool,
+    ) -> GossipResult<()> {
+        // Checks that the signature recovers over the header's RLP encoding. A valid
+        // signature does not by itself prove the header is well formed, so structural
+        // checks (`block_header_fields_are_canonical`) and full validation still apply.
+        if !header.is_signature_valid() {
+            warn!(
+                "Node: {}: Block {} from {} has an invalid signature",
+                self.gossip_client.mining_address, header.block_hash, source_peer_id
+            );
+
+            debug!(
+                target = "invalid_block_header_json",
+                "Invalid block: {:#}",
+                &serde_json::to_string(header).unwrap_or_else(|e| format!(
+                    // fallback to debug printing the header
+                    "error serializing block header: {}\n{:#}",
+                    e, header
+                ))
+            );
+
+            self.peer_list.decrease_peer_score_by_peer_id(
+                source_peer_id,
+                ScoreDecreaseReason::BogusData("Invalid block signature".into()),
+            );
+
+            return Err(GossipError::InvalidData(
+                InvalidDataError::InvalidBlockSignature,
+            ));
+        }
+
+        if let Err(error) = block_header_fields_are_canonical(header) {
+            warn!(
+                "Node: {}: Block {} from {} has non-canonical header fields: {}",
+                self.gossip_client.mining_address, header.block_hash, source_peer_id, error
+            );
+            self.peer_list.decrease_peer_score_by_peer_id(
+                source_peer_id,
+                ScoreDecreaseReason::BogusData("Non-canonical block header fields".into()),
+            );
+            return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
+                error.to_string(),
+            )));
+        }
+
+        // The body pull reads the header's data ledgers, so a header with an
+        // unknown or repeated ledger id is rejected before any pull starts.
+        if check_data_ledgers && let Err(err) = header.get_data_ledger_tx_ids() {
+            warn!(
+                "Node: {}: Block {} has invalid data ledgers: {}",
+                self.gossip_client.mining_address, header.block_hash, err
+            );
+            self.peer_list.decrease_peer_score_by_peer_id(
+                source_peer_id,
+                ScoreDecreaseReason::BogusData("Invalid block data ledgers".into()),
+            );
+            return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
+                err.to_string(),
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Dedup against a block the pool has already seen. Also re-emits
+    /// `AttemptReprocessingBlock` for a parked block whose cooldown has elapsed.
+    /// `skip_seen_block` does not swallow a parked entry, so a re-gossip or a
+    /// sync pull reaches this helper; the cooldown bounds the retry rate.
+    async fn is_block_already_processed(&self, header: &IrysBlockHeader) -> bool {
+        let already_processed = self
+            .block_pool
+            .dedup_and_maybe_emit_reprocess(&header.block_hash, header.height)
+            .await;
+
+        if already_processed {
+            debug!(
+                "Node {}: Block {} height {} has already been processed, skipping",
+                self.gossip_client.mining_address, header.block_hash, header.height
+            );
+        } else {
+            debug!(
+                "Node {}: Block {} height {} has not been processed yet, starting processing",
+                self.gossip_client.mining_address, header.block_hash, header.height
+            );
+        }
+        already_processed
+    }
+
     #[tracing::instrument(skip_all, fields(block.hash = ?block_header.block_hash))]
     pub(crate) async fn handle_block_header(
         &self,
@@ -997,16 +1068,7 @@ where
             block_header.height
         );
 
-        let sync_target = self.sync_state.sync_target_height();
-        if self.sync_state.is_syncing() && block_header.height > (sync_target + 1) as u64 {
-            debug!(
-                "Node {}: Block {} height {} is out of the sync range (target: {}, highest processed: {}), skipping",
-                self.gossip_client.mining_address,
-                block_hash,
-                block_header.height,
-                &sync_target,
-                &self.sync_state.highest_processed_block()
-            );
+        if self.is_block_above_sync_range(block_hash, block_header.height) {
             return Ok(());
         }
 
@@ -1018,91 +1080,15 @@ where
             return Ok(());
         }
 
-        // Checks that the signature recovers over the header's RLP encoding. A valid
-        // signature does not by itself prove the header is well formed, so structural
-        // checks (`block_header_fields_are_canonical`) and full validation still apply.
-        if !block_header.is_signature_valid() {
-            warn!(
-                "Node: {}: Block {} has an invalid signature",
-                self.gossip_client.mining_address, block_header.block_hash
-            );
-
-            debug!(
-                target = "invalid_block_header_json",
-                "Invalid block: {:#}",
-                &serde_json::to_string(&block_header).unwrap_or_else(|e| format!(
-                    // fallback to debug printing the header
-                    "error serializing block header: {}\n{:#}",
-                    e, block_header
-                ))
-            );
-
-            self.peer_list.decrease_peer_score_by_peer_id(
-                &source_peer_id,
-                ScoreDecreaseReason::BogusData("Invalid block signature".into()),
-            );
-
-            return Err(GossipError::InvalidData(
-                InvalidDataError::InvalidBlockSignature,
-            ));
-        }
-
-        if let Err(error) = block_header_fields_are_canonical(&block_header) {
-            warn!(
-                "Node: {}: Block {} has non-canonical header fields: {}",
-                self.gossip_client.mining_address, block_header.block_hash, error
-            );
-            self.peer_list.decrease_peer_score_by_peer_id(
-                &source_peer_id,
-                ScoreDecreaseReason::BogusData("Non-canonical block header fields".into()),
-            );
-            return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
-                error.to_string(),
-            )));
-        }
-
-        // The body pull reads the header's data ledgers, so a header with an
-        // unknown or repeated ledger id is rejected before any pull starts.
-        if let Err(err) = block_header.get_data_ledger_tx_ids() {
-            warn!(
-                "Node: {}: Block {} has invalid data ledgers: {}",
-                self.gossip_client.mining_address, block_header.block_hash, err
-            );
-            self.peer_list.decrease_peer_score_by_peer_id(
-                &source_peer_id,
-                ScoreDecreaseReason::BogusData("Invalid block data ledgers".into()),
-            );
-            return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
-                err.to_string(),
-            )));
-        }
+        self.validate_incoming_block_header(&source_peer_id, &block_header, true)?;
 
         // Record block in cache
         self.cache
             .record_seen(source_peer_id, GossipCacheKey::Block(block_hash))?;
 
-        // Dedup against a block the pool has already seen. The helper also
-        // re-emits `AttemptReprocessingBlock` for a parked block whose
-        // cooldown has elapsed. `skip_seen_block` does not swallow a parked
-        // entry, so a re-gossip or a sync pull reaches this helper. The
-        // cooldown is what bounds the retry rate.
-        let has_block_already_been_processed = self
-            .block_pool
-            .dedup_and_maybe_emit_reprocess(&block_header.block_hash, block_header.height)
-            .await;
-
-        if has_block_already_been_processed {
-            debug!(
-                "Node {}: Block {} height {} has already been processed, skipping",
-                self.gossip_client.mining_address, block_header.block_hash, block_header.height
-            );
+        if self.is_block_already_processed(&block_header).await {
             return Ok(());
         }
-
-        debug!(
-            "Node {}: Block {} height {} has not been processed yet, starting processing",
-            self.gossip_client.mining_address, block_header.block_hash, block_header.height
-        );
 
         // In trusted sync mode, this flag serves two purposes:
         // 1. Restricts peer selection for fetching block bodies to trusted peers only
@@ -1186,38 +1172,13 @@ where
             }
         };
 
-        // Check sync range
-        let sync_target = self.sync_state.sync_target_height();
-        if self.sync_state.is_syncing() && block_header.height > (sync_target + 1) as u64 {
-            debug!(
-                "Node {}: Block {} height {} is out of the sync range (target: {}, highest processed: {}), skipping",
-                self.gossip_client.mining_address,
-                block_hash,
-                block_header.height,
-                &sync_target,
-                &self.sync_state.highest_processed_block()
-            );
+        if self.is_block_above_sync_range(block_hash, block_header.height) {
             return Ok(());
         }
 
-        // Same dedup call as `handle_block_header`. See that comment.
-        let has_block_already_been_processed = self
-            .block_pool
-            .dedup_and_maybe_emit_reprocess(&block_header.block_hash, block_header.height)
-            .await;
-
-        if has_block_already_been_processed {
-            debug!(
-                "Node {}: Block {} height {} has already been processed, skipping",
-                self.gossip_client.mining_address, block_header.block_hash, block_header.height
-            );
+        if self.is_block_already_processed(&block_header).await {
             return Ok(());
         }
-
-        debug!(
-            "Node {}: Block {} height {} has not been processed yet, starting processing",
-            self.gossip_client.mining_address, block_header.block_hash, block_header.height
-        );
 
         let skip_block_validation = self.should_skip_block_validation(
             block_header.height,
@@ -1258,30 +1219,12 @@ where
             block_hash
         );
 
-        let (source_peer_id, irys_block_header) = match self
+        let pull = self
             .gossip_client
             .pull_block_header_from_network(block_hash, use_trusted_peers_only, &self.peer_list)
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                self.sync_state.record_data_pull_error(format!(
-                    "pull_block_header_from_network failed for {}: {:?}",
-                    block_hash, e
-                ));
-                return Err(e.into());
-            }
-        };
-
-        let Some(_peer_info) = self.peer_list.get_peer(&source_peer_id) else {
-            let error_msg = format!(
-                "Peer with peer_id {} is not found in the peer list, which should never happen, as we just fetched the data from that peer (block {})",
-                source_peer_id, block_hash
-            );
-            error!("Sync task: {}", error_msg);
-            self.sync_state.record_data_pull_error(error_msg.clone());
-            return Err(GossipError::InvalidPeer(error_msg));
-        };
+            .await;
+        let (source_peer_id, _peer_info, irys_block_header) =
+            self.resolve_pulled_header("pull_block_header_from_network", block_hash, pull)?;
 
         debug!(
             "Fetched block header for block {} from peer {}",
@@ -1424,6 +1367,32 @@ where
         Ok(())
     }
 
+    async fn admit_and_resolve_data_request(
+        &self,
+        request: &GossipRequestV2<GossipDataRequestV2>,
+        duplicate_request_window: Duration,
+        label: &str,
+    ) -> GossipResult<(Option<GossipDataV2>, RequestCheckResult)> {
+        // Check rate limiting and score cap
+        let check_result = self
+            .data_request_tracker
+            .check_request(&request.peer_id, duplicate_request_window);
+
+        if !check_result.should_serve() {
+            debug!(
+                "Node {}: Rate limiting peer {:?} for {}",
+                self.gossip_client.mining_address, request.miner_address, label
+            );
+            return Err(GossipError::RateLimited);
+        }
+
+        let _permit = self.acquire_block_body_permit(&request.data)?;
+        let resolved = self
+            .resolve_data_request(&request.data, request.miner_address)
+            .await?;
+        Ok((resolved, check_result))
+    }
+
     #[tracing::instrument(level = "trace", skip_all, err)]
     pub(crate) async fn handle_get_data(
         &self,
@@ -1431,25 +1400,9 @@ where
         request: GossipRequestV2<GossipDataRequestV2>,
         duplicate_request_window: Duration,
     ) -> GossipResult<bool> {
-        // Check rate limiting and score cap
-        let check_result = self
-            .data_request_tracker
-            .check_request(&request.peer_id, duplicate_request_window);
-
-        // If rate limited, don't serve data
-        if !check_result.should_serve() {
-            debug!(
-                "Node {}: Rate limiting peer {:?} for data request",
-                self.gossip_client.mining_address, request.miner_address
-            );
-            return Err(GossipError::RateLimited);
-        }
-
-        let resolved = {
-            let _permit = self.acquire_block_body_permit(&request.data)?;
-            self.resolve_data_request(&request.data, request.miner_address)
-                .await?
-        };
+        let (resolved, check_result) = self
+            .admit_and_resolve_data_request(&request, duplicate_request_window, "data request")
+            .await?;
         match resolved {
             Some(data) => {
                 self.send_gossip_data((&request.peer_id, peer_info), Arc::new(data), &check_result);
@@ -1459,7 +1412,7 @@ where
         }
     }
 
-    /// Synchronous PullData path used by `handle_pull_data` / `handle_pull_data_v1`.
+    /// Synchronous PullData path used by `handle_pull_data`.
     /// Consults the rate limiter before resolving so PullData honours the same
     /// `RateLimited` contract as the gossip POST path; without this gate,
     /// PullData would be unthrottled even though the HTTP layer advertises
@@ -1470,19 +1423,10 @@ where
         request: GossipRequestV2<GossipDataRequestV2>,
         duplicate_request_window: Duration,
     ) -> GossipResult<Option<GossipDataV2>> {
-        let check_result = self
-            .data_request_tracker
-            .check_request(&request.peer_id, duplicate_request_window);
-        if !check_result.should_serve() {
-            debug!(
-                "Node {}: Rate limiting peer {:?} for pull-data request",
-                self.gossip_client.mining_address, request.miner_address
-            );
-            return Err(GossipError::RateLimited);
-        }
-        let _permit = self.acquire_block_body_permit(&request.data)?;
-        self.resolve_data_request(&request.data, request.miner_address)
-            .await
+        let (resolved, _check_result) = self
+            .admit_and_resolve_data_request(&request, duplicate_request_window, "pull-data request")
+            .await?;
+        Ok(resolved)
     }
 
     pub(crate) fn acquire_block_body_permit(
@@ -1674,46 +1618,10 @@ where
                 .await
             {
                 Ok((source_peer_id, header)) => {
-                    if !header.is_signature_valid() {
-                        warn!(
-                            "Node: {}: Block {} fetched from {} has an invalid signature (attempt {}/{})",
-                            self.gossip_client.mining_address,
-                            header.block_hash,
-                            source_peer_id,
-                            attempt,
-                            HEADER_AND_BODY_RETRIES
-                        );
-                        let error =
-                            GossipError::InvalidData(InvalidDataError::InvalidBlockSignature);
-                        self.peer_list.decrease_peer_score_by_peer_id(
-                            &source_peer_id,
-                            ScoreDecreaseReason::BogusData("Invalid block signature".into()),
-                        );
+                    if let Err(error) =
+                        self.validate_incoming_block_header(&source_peer_id, &header, false)
+                    {
                         failed_attempts.push((Some(source_peer_id), error));
-                        continue;
-                    }
-                    if let Err(error) = block_header_fields_are_canonical(&header) {
-                        warn!(
-                            "Node: {}: Block {} fetched from {} has non-canonical header fields: {} (attempt {}/{})",
-                            self.gossip_client.mining_address,
-                            header.block_hash,
-                            source_peer_id,
-                            error,
-                            attempt,
-                            HEADER_AND_BODY_RETRIES
-                        );
-                        self.peer_list.decrease_peer_score_by_peer_id(
-                            &source_peer_id,
-                            ScoreDecreaseReason::BogusData(
-                                "Non-canonical block header fields".into(),
-                            ),
-                        );
-                        failed_attempts.push((
-                            Some(source_peer_id),
-                            GossipError::InvalidData(InvalidDataError::InvalidBlock(
-                                error.to_string(),
-                            )),
-                        ));
                         continue;
                     }
                     fetched_header = Some(header);

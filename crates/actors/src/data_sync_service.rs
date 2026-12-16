@@ -8,7 +8,8 @@ use crate::{
     chunk_fetcher::ChunkFetcherFactory,
     chunk_ingress_service::{
         AdvisoryChunkIngressError, ChunkIngressError, ChunkIngressSource,
-        CriticalChunkIngressError, facade::ChunkIngressFacadeImpl,
+        CriticalChunkIngressError, FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG,
+        facade::ChunkIngressFacadeImpl,
     },
     metrics,
     services::ServiceSenders,
@@ -135,24 +136,29 @@ const INGRESS_OVERLOADED_BACKOFF: Duration = Duration::from_millis(50);
 const INGRESS_OVERLOADED_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
 /// Why a delivered body was not accepted.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum DeliveryError {
     /// The peer's bytes are wrong for this chunk. The peer is penalized.
+    #[error("invalid peer chunk: {0}")]
     InvalidBody(String),
     /// Ingress rejected the body. [`ingress_error_is_invalid_peer_data`]
     /// decides whether the peer is at fault.
+    #[error("chunk ingress rejected the body: {0}")]
     Ingress(ChunkIngressError),
     /// The node failed, not the peer: an unpack panic or a timeout. The
     /// offset is requeued without blaming the peer.
+    #[error("{0}")]
     Local(String),
     /// The packing check failed while the node is syncing. The canonical
     /// snapshot can lag the chain, so the peer is not at fault. The body is
     /// dropped and the offset is retried.
+    #[error("peer chunk packing is unconfirmed while syncing: {0}")]
     UnconfirmedPacking(String),
     /// Direct route: the body names a different data root, tx offset, or data
     /// size than the placement captured when the request was dispatched. The peer is at fault
     /// only if that placement is still current; a rollback in between means
     /// the peer may have served the new chunk correctly.
+    #[error("invalid peer chunk: {detail}")]
     PlacementMismatch {
         expected: (DataRoot, TxChunkOffset, u64),
         detail: String,
@@ -169,23 +175,6 @@ impl DeliveryError {
     }
 }
 
-impl std::fmt::Display for DeliveryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidBody(error) => write!(f, "invalid peer chunk: {error}"),
-            Self::Ingress(error) => write!(f, "chunk ingress rejected the body: {error}"),
-            Self::Local(error) => write!(f, "{error}"),
-            Self::UnconfirmedPacking(error) => {
-                write!(
-                    f,
-                    "peer chunk packing is unconfirmed while syncing: {error}"
-                )
-            }
-            Self::PlacementMismatch { detail, .. } => write!(f, "invalid peer chunk: {detail}"),
-        }
-    }
-}
-
 /// How a delivered body reaches the storage-module write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeliveryRoute {
@@ -194,29 +183,17 @@ enum DeliveryRoute {
     /// make the offset durable. Submit data needs that leaf: this node may
     /// sign an ingress proof to promote it. With no cache row (it was pruned)
     /// but a storage placement, ingress checks the body against the placement
-    /// and writes it to the modules only. It caches no body and writes no
-    /// leaf: those belong to the cache row.
-    Ingress {
-        /// The placement captured before delivery, when the local index had
-        /// one. Checking it before ingress prevents a valid chunk for another
-        /// placement from being stored and credited for this offset.
-        expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
-    },
+    /// and writes it to the modules only.
+    Ingress,
     /// Straight to the storage-module write, skipping the ingress lane, the
     /// chunk cache, gossip, and the ingress-proof attempt. No ingress proof
     /// can be needed: term-ledger data never takes one, and Publish data is
     /// already promoted. The body must match this offset's local placement.
-    Direct {
-        data_root: DataRoot,
-        tx_offset: TxChunkOffset,
-        data_size: u64,
-    },
+    Direct,
 }
 
-/// Check a body for the direct route: it must be the chunk indexed at the
-/// requested offset, and its bytes must match its data path. With the
-/// placement fields equal, the data-path check runs against the requested data
-/// root, tx offset, and data size.
+/// Check a body against a captured placement: it must be the chunk indexed at
+/// the requested offset, and its bytes must match its data path.
 fn check_against_placement(
     unpacked: UnpackedChunk,
     data_root: DataRoot,
@@ -263,17 +240,18 @@ struct DeliveryPipeline {
     timeout: Duration,
 }
 
-/// Counts one held body until dropped, including when its task is dropped.
-struct HeldBody(Arc<AtomicUsize>);
+/// RAII increment/decrement guard for an in-flight counter (held bodies,
+/// offloaded Submit reads), releasing even if the task is dropped or panics.
+pub(crate) struct ActiveCounterGuard(Arc<AtomicUsize>);
 
-impl HeldBody {
-    fn new(count: &Arc<AtomicUsize>) -> Self {
+impl ActiveCounterGuard {
+    pub(crate) fn new(count: &Arc<AtomicUsize>) -> Self {
         count.fetch_add(1, Ordering::SeqCst);
         Self(Arc::clone(count))
     }
 }
 
-impl Drop for HeldBody {
+impl Drop for ActiveCounterGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -346,40 +324,27 @@ async fn unpack_off_loop(
 async fn process_delivered_body(
     chunk: ChunkFormat,
     route: DeliveryRoute,
+    expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
     pipeline: &DeliveryPipeline,
 ) -> Result<UnpackedChunk, DeliveryError> {
     let unpacked = unpack_off_loop(chunk, pipeline).await?;
-    let unpacked = match route {
-        DeliveryRoute::Direct {
-            data_root,
-            tx_offset,
-            data_size,
-        } => {
-            return check_against_placement(
-                unpacked,
-                data_root,
-                tx_offset,
-                data_size,
-                &pipeline.data_tree_geometry,
-            );
-        }
-        DeliveryRoute::Ingress {
-            expected_placement: Some((data_root, tx_offset, data_size)),
-        } => check_against_placement(
+    let unpacked = match expected_placement {
+        Some((data_root, tx_offset, data_size)) => check_against_placement(
             unpacked,
             data_root,
             tx_offset,
             data_size,
             &pipeline.data_tree_geometry,
         )?,
-        DeliveryRoute::Ingress {
-            expected_placement: None,
-        } => {
+        None => {
             irys_types::validate_unpacked_chunk(&unpacked, &pipeline.data_tree_geometry)
                 .map_err(|error| DeliveryError::InvalidBody(error.to_string()))?;
             unpacked
         }
     };
+    if route == DeliveryRoute::Direct {
+        return Ok(unpacked);
+    }
     let _permit = Arc::clone(&pipeline.ingress_permits)
         .acquire_owned()
         .await
@@ -505,7 +470,7 @@ const REARM_EVERY_N_TICKS: u64 = 4;
 /// Stops a large still-unindexed Blocked map from becoming a full index walk
 /// every second while still searching a few candidates past free-slot budget
 /// for holes that are not at the lowest offsets.
-const REARM_PROBE_MULTIPLIER: usize = 4;
+pub(crate) const REARM_PROBE_MULTIPLIER: usize = 4;
 
 /// After a zero-yield re-arm that actually probed Blocked offsets, skip this
 /// many subsequent re-arm passes (then grow up to [`REARM_BACKOFF_MAX_SKIPS`]).
@@ -533,6 +498,14 @@ fn sync_test_node_config(base: &std::path::Path, num_chunks: u64) -> irys_types:
     }
 }
 
+fn rotate_with_cursor<T>(slice: &mut [T], cursor: usize) -> usize {
+    if slice.is_empty() {
+        return 0;
+    }
+    slice.rotate_left(cursor % slice.len());
+    (cursor + 1) % slice.len()
+}
+
 /// Term-ledger SMs (Submit / OneYear / ThirtyDay) take one turn before Publish
 /// in each pass, and the pass repeats while any module dispatched. One start
 /// per module per pass: a run of starts on every term module can fill the
@@ -548,32 +521,13 @@ fn dispatch_term_then_publish<T: Copy>(
     publish_cursor: usize,
     mut dispatch: impl FnMut(T) -> bool,
 ) -> (usize, usize) {
-    let next_term = if term_ids.is_empty() {
-        0
-    } else {
-        let start = term_cursor % term_ids.len();
-        term_ids.rotate_left(start);
-        (term_cursor + 1) % term_ids.len()
-    };
-    let next_publish = if publish_ids.is_empty() {
-        0
-    } else {
-        let start = publish_cursor % publish_ids.len();
-        publish_ids.rotate_left(start);
-        (publish_cursor + 1) % publish_ids.len()
-    };
+    let next_term = rotate_with_cursor(term_ids, term_cursor);
+    let next_publish = rotate_with_cursor(publish_ids, publish_cursor);
 
     loop {
         let mut dispatched = false;
-        for id in term_ids.iter().copied() {
-            if dispatch(id) {
-                dispatched = true;
-            }
-        }
-        for id in publish_ids.iter().copied() {
-            if dispatch(id) {
-                dispatched = true;
-            }
+        for id in term_ids.iter().chain(publish_ids.iter()).copied() {
+            dispatched |= dispatch(id);
         }
         if !dispatched {
             break;
@@ -598,14 +552,9 @@ fn dispatch_refill<T: Copy>(
     } else {
         [(term_ids, true), (publish_ids, false)]
     };
-    for (ids, is_term) in groups {
-        for id in ids.iter().copied() {
-            if dispatch(id) {
-                return Some(is_term);
-            }
-        }
-    }
-    None
+    groups
+        .into_iter()
+        .find_map(|(ids, is_term)| ids.iter().copied().any(&mut dispatch).then_some(is_term))
 }
 
 pub(crate) fn classify_synced_chunk(
@@ -798,12 +747,18 @@ pub enum DataSyncServiceMessage {
         failure_kind: ChunkFetchFailureKind,
     },
     GetActivePeersList(oneshot::Sender<Arc<RwLock<HashMap<IrysAddress, PeerBandwidthManager>>>>),
-    /// Entropy offsets a retired body-migration job left behind. The local-cache
-    /// miss memo is cleared. Holes join the tail of the ready queue, and only
-    /// while a hot slot is free. A blocked offset stays blocked.
-    BodyMigrationHoles {
+    /// Newly migrated block indexes are durable on these storage modules.
+    /// Clears stale pre-migration local-cache miss memos and ticks immediately.
+    IndexesMigrated {
+        storage_module_ids: Vec<usize>,
+    },
+    /// Results of an offloaded blocking read from local durable Submit replicas
+    /// for Publish cache misses.
+    LocalSubmitReadCompleted {
         storage_module_id: usize,
-        chunk_offsets: Vec<PartitionChunkOffset>,
+        expected_partition_hash: irys_types::H256,
+        expected_slot_index: Option<usize>,
+        results: Vec<chunk_orchestrator::LocalSubmitReadResult>,
     },
     /// An assignee's Data intervals for one window, fetched so the scan can
     /// skip local Entropy no assignee holds. `head` is the write head when the
@@ -923,16 +878,37 @@ impl DataSyncServiceInner {
             } => {
                 metrics::record_data_sync_chunk_failure();
                 // A failure that matched a live request released its slot.
-                match self.on_chunk_failed(storage_module_id, chunk_offset, peer_addr, failure_kind)
-                {
-                    Ok(()) => self.dispatch_after_release(),
-                    Err(e) => error!(
-                        "Failed to handle chunk failure for storage_module {} chunk_offset {} from peer {}: {e:?}",
-                        storage_module_id, chunk_offset, peer_addr
-                    ),
+                if let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) {
+                    match orchestrator.on_chunk_failed(chunk_offset, peer_addr, failure_kind) {
+                        Ok(()) => {
+                            if failure_kind != ChunkFetchFailureKind::NotFound
+                                && let Some(pa) = orchestrator.storage_module.partition_assignment()
+                            {
+                                debug!(
+                                    "chunk failed: ledger:{:?}, slot_index:{:?} chunk_offset:{} peer:{} kind:{:?}",
+                                    pa.ledger_id,
+                                    pa.slot_index,
+                                    chunk_offset,
+                                    peer_addr,
+                                    failure_kind
+                                );
+                            }
+                            self.dispatch_after_release();
+                        }
+                        Err(e) => error!(
+                            "Failed to handle chunk failure for storage_module {} chunk_offset {} from peer {}: {e:?}",
+                            storage_module_id, chunk_offset, peer_addr
+                        ),
+                    }
+                } else {
+                    self.dispatch_after_release();
                 }
             }
-            DataSyncServiceMessage::GetActivePeersList(tx) => self.handle_get_active_peers_list(tx),
+            DataSyncServiceMessage::GetActivePeersList(tx) => {
+                if let Err(e) = tx.send(self.active_peer_bandwidth_managers.clone()) {
+                    error!("handle_get_active_peers_list() tx.send() error: {:?}", e);
+                }
+            }
             DataSyncServiceMessage::AssigneeIntervalsFetched {
                 storage_module_id,
                 fetch,
@@ -943,22 +919,45 @@ impl DataSyncServiceInner {
                     orchestrator.on_assignee_intervals(fetch, head, result);
                 }
             }
-            DataSyncServiceMessage::BodyMigrationHoles {
+            DataSyncServiceMessage::IndexesMigrated { storage_module_ids } => {
+                if !storage_module_ids.is_empty() {
+                    self.reset_rearm_backoff();
+                }
+                for sm_id in storage_module_ids {
+                    if let Some(orchestrator) = self.chunk_orchestrators.get_mut(&sm_id) {
+                        orchestrator.on_indexes_migrated();
+                    }
+                }
+                self.tick()?;
+            }
+            DataSyncServiceMessage::LocalSubmitReadCompleted {
                 storage_module_id,
-                chunk_offsets,
+                expected_partition_hash,
+                expected_slot_index,
+                results,
             } => {
                 if let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) {
-                    orchestrator.queue_body_migration_holes(&chunk_offsets);
-                } else {
-                    debug!(
-                        storage_module.id = storage_module_id,
-                        holes = chunk_offsets.len(),
-                        "retired body holes have no data sync orchestrator"
+                    orchestrator.on_local_submit_read_completed(
+                        expected_partition_hash,
+                        expected_slot_index,
+                        results,
                     );
                 }
+                self.dispatch_after_release();
             }
         }
         Ok(())
+    }
+
+    fn partitioned_orchestrator_ids(
+        &self,
+        ids: &[StorageModuleId],
+    ) -> (Vec<StorageModuleId>, Vec<StorageModuleId>) {
+        ids.iter().copied().partition(|id| {
+            self.chunk_orchestrators
+                .get(id)
+                .is_some_and(ChunkOrchestrator::prioritizes_write_frontier)
+        })
     }
 
     /// A finished request released one peer slot. Use it now: waiting for
@@ -980,25 +979,14 @@ impl DataSyncServiceInner {
         }
         let mut ids: Vec<_> = self.chunk_orchestrators.keys().copied().collect();
         ids.sort_unstable();
-        let (mut term, mut publish): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| {
-            self.chunk_orchestrators
-                .get(id)
-                .is_some_and(ChunkOrchestrator::prioritizes_write_frontier)
-        });
-        if !term.is_empty() {
-            let start = self.term_dispatch_cursor % term.len();
-            term.rotate_left(start);
-        }
-        if !publish.is_empty() {
-            let start = self.publish_dispatch_cursor % publish.len();
-            publish.rotate_left(start);
-        }
-        let started_on_term = dispatch_refill(&term, &publish, self.last_refill_was_term, |id| {
+        let (mut term, mut publish) = self.partitioned_orchestrator_ids(&ids);
+        let _ = rotate_with_cursor(&mut term, self.term_dispatch_cursor);
+        let _ = rotate_with_cursor(&mut publish, self.publish_dispatch_cursor);
+        if let Some(was_term) = dispatch_refill(&term, &publish, self.last_refill_was_term, |id| {
             self.chunk_orchestrators
                 .get_mut(&id)
                 .is_some_and(ChunkOrchestrator::dispatch_next)
-        });
-        if let Some(was_term) = started_on_term {
+        }) {
             self.last_refill_was_term = was_term;
         }
     }
@@ -1029,19 +1017,8 @@ impl DataSyncServiceInner {
             // Submit data; that path is healthy when Submit replicas are on
             // the frontier. Within each group, rotate so two Submit SMs still
             // share fairly.
-            let mut term_ids = Vec::new();
-            let mut publish_ids = Vec::new();
-            for id in orchestrator_ids.iter().copied() {
-                if self
-                    .chunk_orchestrators
-                    .get(&id)
-                    .is_some_and(ChunkOrchestrator::prioritizes_write_frontier)
-                {
-                    term_ids.push(id);
-                } else {
-                    publish_ids.push(id);
-                }
-            }
+            let (mut term_ids, mut publish_ids) =
+                self.partitioned_orchestrator_ids(&orchestrator_ids);
             // Bodies only join the held set in `handle_message`, so one
             // check covers the whole pass.
             let held = self.delivery.held_bodies.load(Ordering::SeqCst);
@@ -1122,35 +1099,22 @@ impl DataSyncServiceInner {
     /// Zero-yield passes that actually saw Blocked offsets grow a skip backoff
     /// (reset on unblock success or [`DataSyncServiceMessage::SyncPartitions`]).
     fn rearm_index_ready_blocked(&mut self) {
-        let max_pending = self.config.node_config.data_sync.max_pending_chunk_requests as usize;
+        let storage_modules = self.storage_modules.read().unwrap().clone();
         let mut total = 0_usize;
         // True if we ran readiness probes against at least one Blocked map entry.
         let mut probed_blocked = false;
-        // Collect ids first so we can probe each SM without holding orchestrator mut.
-        let sm_ids: Vec<StorageModuleId> = self.chunk_orchestrators.keys().copied().collect();
-        for id in sm_ids {
-            let Some(sm) = storage_module_by_id(&self.storage_modules.read().unwrap(), id) else {
+        for (&id, orchestrator) in &mut self.chunk_orchestrators {
+            let Some(sm) = storage_module_by_id(&storage_modules, id) else {
                 continue;
             };
-            let Some(orchestrator) = self.chunk_orchestrators.get_mut(&id) else {
-                continue;
-            };
-            let pending = orchestrator
-                .chunk_requests
-                .values()
-                .filter(|r| matches!(r.request_state, ChunkRequestState::Pending))
-                .count();
-            let free_slots = max_pending.saturating_sub(pending);
-            if free_slots == 0 {
-                continue;
-            }
+            let free_slots = orchestrator.free_hot_slots();
             let has_blocked = orchestrator.chunk_requests.values().any(|r| {
                 matches!(
                     r.request_state,
                     ChunkRequestState::Blocked(ChunkBlockReason::MissingDataRootIndex)
                 )
             });
-            if !has_blocked {
+            if free_slots == 0 || !has_blocked {
                 continue;
             }
             let max_probes = free_slots.saturating_mul(REARM_PROBE_MULTIPLIER);
@@ -1181,50 +1145,27 @@ impl DataSyncServiceInner {
 
     #[tracing::instrument(level = "trace", skip_all)]
     fn optimize_peer_concurrency(&mut self) {
-        // Get a write lock on the peer bandwidth managers list
         let Ok(mut peers) = self.active_peer_bandwidth_managers.write() else {
             return;
         };
-
-        // Build a list of score tuples for the peer bandwidth managers (Address, health_score, active_requests, max_concurrency)
-        let mut peer_scores: Vec<_> = peers
-            .iter()
-            .map(|(&addr, pm)| {
-                (
-                    addr,
-                    pm.health_score(),
-                    pm.active_requests(),
-                    pm.max_concurrency(),
-                )
-            })
-            .collect();
-
-        peer_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        for (peer_addr, health_score, active_requests, current_max) in peer_scores {
-            // Only optimize healthy peers
+        for (&peer_addr, peer_manager) in peers.iter_mut() {
+            let health_score = peer_manager.stats.health_score();
             if health_score < 0.7 {
                 continue;
             }
-
-            // Calculate utilization ratio of max concurrency and active requests for the peer
+            let current_max = peer_manager.stats.max_concurrency as usize;
             let utilization_ratio = if current_max > 0 {
-                active_requests as f32 / current_max as f32
+                peer_manager.stats.active_requests as f32 / current_max as f32
             } else {
                 0.0
             };
-
-            // Only increase concurrency if peer is highly utilized
-            if utilization_ratio >= 0.8
-                && let Some(peer_manager) = peers.get_mut(&peer_addr)
-            {
-                // Peers below 0.7 already continued. 0.9 and above get the larger step.
-                // The step stops at the ceiling from peer construction. That ceiling
-                // is the bandwidth scale or the 10 MiB sweep span, whichever is larger.
+            // Only increase concurrency if peer is highly utilized. 0.9+ gets the
+            // larger step, clamped to the construction ceiling (bandwidth scale or
+            // 10 MiB sweep span, whichever is larger).
+            if utilization_ratio >= 0.8 {
                 let increase = if health_score >= 0.9 { 5 } else { 3 };
-                let next = current_max
-                    .saturating_add(increase)
-                    .min(peer_manager.concurrency_ceiling());
+                let ceiling = peer_manager.stats.concurrency_ceiling as usize;
+                let next = current_max.saturating_add(increase).min(ceiling);
                 if next == current_max {
                     continue;
                 }
@@ -1287,23 +1228,24 @@ impl DataSyncServiceInner {
 
         // A body no request waits for still goes to ingress, which writes it
         // wherever it belongs. Nothing here would write a direct-route body.
-        let route = if let Some((_, expected_placement)) = tracked_request {
-            self.delivery_route(storage_module_id, expected_placement)
+        let (route, expected_placement) = if let Some((_, expected_placement)) = tracked_request {
+            (
+                self.delivery_route(storage_module_id, expected_placement.is_some()),
+                expected_placement,
+            )
         } else {
-            DeliveryRoute::Ingress {
-                expected_placement: None,
-            }
+            (DeliveryRoute::Ingress, None)
         };
         metrics::record_data_sync_delivery_route(match route {
-            DeliveryRoute::Ingress { .. } => "ingress",
-            DeliveryRoute::Direct { .. } => "direct",
+            DeliveryRoute::Ingress => "ingress",
+            DeliveryRoute::Direct => "direct",
         });
         let pipeline = self.delivery.clone();
-        let held = HeldBody::new(&pipeline.held_bodies);
+        let held = ActiveCounterGuard::new(&pipeline.held_bodies);
         self.runtime_handle.spawn(
             async move {
                 let result = settle_delivery(
-                    process_delivered_body(chunk, route, &pipeline),
+                    process_delivered_body(chunk, route, expected_placement, &pipeline),
                     pipeline.timeout,
                 )
                 .await;
@@ -1335,40 +1277,30 @@ impl DataSyncServiceInner {
     /// Direct for Publish and the term ledgers when the request captured a
     /// placement. Submit, an unknown ledger, and a missing placement use
     /// ingress, which keeps the missing-index handling.
-    fn delivery_route(
-        &self,
-        storage_module_id: usize,
-        expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
-    ) -> DeliveryRoute {
-        let Some(orchestrator) = self.chunk_orchestrators.get(&storage_module_id) else {
-            return DeliveryRoute::Ingress { expected_placement };
-        };
-        match DataLedger::try_from(orchestrator.ledger_id()) {
-            Ok(DataLedger::Publish | DataLedger::OneYear | DataLedger::ThirtyDay) => {}
-            Ok(DataLedger::Submit) | Err(_) => {
-                return DeliveryRoute::Ingress { expected_placement };
-            }
-        }
-        match expected_placement {
-            Some((data_root, tx_offset, data_size)) => DeliveryRoute::Direct {
-                data_root,
-                tx_offset,
-                data_size,
-            },
-            None => DeliveryRoute::Ingress {
-                expected_placement: None,
-            },
+    fn delivery_route(&self, storage_module_id: usize, has_placement: bool) -> DeliveryRoute {
+        if has_placement
+            && self
+                .chunk_orchestrators
+                .get(&storage_module_id)
+                .is_some_and(|o| {
+                    matches!(
+                        DataLedger::try_from(o.ledger_id()),
+                        Ok(DataLedger::Publish | DataLedger::OneYear | DataLedger::ThirtyDay)
+                    )
+                })
+        {
+            DeliveryRoute::Direct
+        } else {
+            DeliveryRoute::Ingress
         }
     }
 
     /// Data root, tx offset, and data size indexed at `chunk_offset`. `None`
     /// when nothing is placed there or the index cannot be read.
-    fn local_placement(
-        &self,
-        storage_module_id: usize,
+    fn local_placement_in(
+        sm: &StorageModule,
         chunk_offset: PartitionChunkOffset,
     ) -> Option<(DataRoot, TxChunkOffset, u64)> {
-        let sm = storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id)?;
         let placement = irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
             sm.data_root_and_tx_offset_span(chunk_offset, chunk_offset)
         });
@@ -1412,7 +1344,7 @@ impl DataSyncServiceInner {
         requested_at: Instant,
         result: Result<UnpackedChunk, DeliveryError>,
     ) -> eyre::Result<()> {
-        let Some(orchestrator) = self.chunk_orchestrators.get(&storage_module_id) else {
+        let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) else {
             debug!(
                 storage_module.id = storage_module_id,
                 chunk.offset = %chunk_offset,
@@ -1435,13 +1367,14 @@ impl DataSyncServiceInner {
             .chunk_requests
             .get(&chunk_offset)
             .and_then(|request| request.expected_placement);
+        let sm = storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id);
         if expected_placement.is_some()
-            && self.local_placement(storage_module_id, chunk_offset) != expected_placement
+            && sm
+                .as_deref()
+                .and_then(|m| Self::local_placement_in(m, chunk_offset))
+                != expected_placement
         {
-            self.chunk_orchestrators
-                .get_mut(&storage_module_id)
-                .expect("orchestrator checked above")
-                .requeue_after_local_write_failure(chunk_offset)?;
+            orchestrator.requeue_after_local_write_failure(chunk_offset)?;
             return Err(eyre::eyre!(
                 "the placement at offset {chunk_offset} changed while its body was in delivery; retrying without blaming the peer"
             ));
@@ -1450,17 +1383,33 @@ impl DataSyncServiceInner {
         let unpacked_chunk = match result {
             Ok(unpacked) => unpacked,
             Err(error) => {
+                let missing_local_placement = matches!(
+                    &error,
+                    DeliveryError::Ingress(ChunkIngressError::Advisory(
+                        AdvisoryChunkIngressError::Other(msg),
+                    )) if msg == FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG
+                ) && sm
+                    .as_deref()
+                    .is_some_and(|m| !m.is_data_root_index_ready_at(chunk_offset));
                 if error.is_peer_fault() {
                     self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
+                } else if missing_local_placement {
+                    // Ingress rejected a fetched body because this module still
+                    // has no local index for the offset. Park it in Blocked so
+                    // `dispatch_after_release` cannot spin on the same offset
+                    // and starve later work; `on_indexes_migrated` / periodic
+                    // re-arm wakes it once the local index is written.
+                    metrics::record_data_sync_chunk_blocked(
+                        ChunkBlockReason::MissingDataRootIndex.as_metric_label(),
+                    );
+                    orchestrator
+                        .mark_chunk_blocked(chunk_offset, ChunkBlockReason::MissingDataRootIndex)?;
                 } else if matches!(error, DeliveryError::UnconfirmedPacking(_)) {
                     // A packing miss while syncing is a deferred judgment, not
                     // a node failure. Every honest chunk can miss during
                     // catch-up, so this is not an error. The peer is not
                     // asked again for this offset until the retry backs off.
-                    self.chunk_orchestrators
-                        .get_mut(&storage_module_id)
-                        .expect("orchestrator checked above")
-                        .on_ingressed_chunk_unconfirmed(chunk_offset, peer_addr)?;
+                    orchestrator.on_ingressed_chunk_unconfirmed(chunk_offset, peer_addr)?;
                     debug!(
                         storage_module.id = storage_module_id,
                         chunk.offset = %chunk_offset,
@@ -1472,10 +1421,7 @@ impl DataSyncServiceInner {
                     // The peer delivered valid bytes as far as the network is
                     // concerned; local ingress/database pressure must not
                     // penalize that peer, but the offset remains unresolved.
-                    self.chunk_orchestrators
-                        .get_mut(&storage_module_id)
-                        .expect("orchestrator checked above")
-                        .requeue_after_local_write_failure(chunk_offset)?;
+                    orchestrator.requeue_after_local_write_failure(chunk_offset)?;
                 }
                 return Err(eyre::eyre!(
                     "data sync did not accept the peer body before durable write: {error}"
@@ -1483,57 +1429,46 @@ impl DataSyncServiceInner {
             }
         };
 
-        if let Some((data_root, tx_offset, data_size)) = expected_placement
-            && (unpacked_chunk.data_root != data_root
-                || unpacked_chunk.tx_offset != tx_offset
-                || unpacked_chunk.data_size != data_size)
-        {
-            self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
-            return Err(eyre::eyre!(
-                "data sync rejected peer chunk at offset {chunk_offset}: fetched data_root {} tx_offset {} data_size {} does not match the requested data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
+        if let Some((data_root, tx_offset, data_size)) = expected_placement {
+            if (
                 unpacked_chunk.data_root,
                 unpacked_chunk.tx_offset,
                 unpacked_chunk.data_size,
-            ));
-        }
-
-        // The body matches its own data path. It still has to be the chunk
-        // indexed at the offset we asked for. A self-consistent chunk for
-        // another data commitment (another root, or the same root under
-        // another data_size) would otherwise be written at that commitment's
-        // placement, and the requested offset would be blocked or re-queued
-        // with the peer still eligible. A missing local index is not a
-        // mismatch: the enqueue path still classifies that write.
-        let mismatched_placement = if expected_placement.is_some() {
-            None
-        } else {
-            storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id).and_then(
-                |sm| {
-                    let delivered_commitment =
-                        unpacked_chunk.data_commitment(&sm.config.data_tree_geometry());
-                    irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
-                        sm.data_root_and_tx_offset_at(chunk_offset)
-                    })
-                    .ok()
-                    .flatten()
-                    .filter(|(placed_commitment, _, tx_offset)| {
-                        *placed_commitment != delivered_commitment
-                            || *tx_offset != unpacked_chunk.tx_offset
-                    })
-                    .map(|(placed_commitment, _, tx_offset)| {
-                        (delivered_commitment, placed_commitment, tx_offset)
-                    })
-                },
-            )
-        };
-        if let Some((delivered_commitment, placed_commitment, local_tx_offset)) =
-            mismatched_placement
-        {
-            self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
-            return Err(eyre::eyre!(
-                "data sync rejected peer chunk at offset {chunk_offset}: fetched data commitment {delivered_commitment} tx_offset {} does not match the local data commitment {placed_commitment} tx_offset {local_tx_offset}",
-                unpacked_chunk.tx_offset,
-            ));
+            ) != (data_root, tx_offset, data_size)
+            {
+                self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
+                return Err(eyre::eyre!(
+                    "data sync rejected peer chunk at offset {chunk_offset}: fetched data_root {} tx_offset {} data_size {} does not match the requested data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
+                    unpacked_chunk.data_root,
+                    unpacked_chunk.tx_offset,
+                    unpacked_chunk.data_size,
+                ));
+            }
+        } else if let Some(sm_ref) = sm.as_deref() {
+            // The body matches its own data path. It still has to be the chunk
+            // indexed at the offset we asked for. A self-consistent chunk for
+            // another data commitment (another root, or the same root under
+            // another data_size) would otherwise be written at that commitment's
+            // placement, and the requested offset would be blocked or re-queued
+            // with the peer still eligible. A missing local index is not a
+            // mismatch: the enqueue path still classifies that write.
+            let delivered_commitment =
+                unpacked_chunk.data_commitment(&sm_ref.config.data_tree_geometry());
+            if let Some((placed_commitment, _, local_tx_offset)) =
+                irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
+                    sm_ref.data_root_and_tx_offset_at(chunk_offset)
+                })
+                .ok()
+                .flatten()
+                && (placed_commitment, local_tx_offset)
+                    != (delivered_commitment, unpacked_chunk.tx_offset)
+            {
+                self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
+                return Err(eyre::eyre!(
+                    "data sync rejected peer chunk at offset {chunk_offset}: fetched data commitment {delivered_commitment} tx_offset {} does not match the local data commitment {placed_commitment} tx_offset {local_tx_offset}",
+                    unpacked_chunk.tx_offset,
+                ));
+            }
         }
 
         // The body is accepted. Now the peer earns the success credit: its
@@ -1543,76 +1478,33 @@ impl DataSyncServiceInner {
             orchestrator.credit_accepted_delivery(peer_addr);
         }
 
-        let sm = storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id)
-            .ok_or_else(|| eyre::eyre!("storage_module_id {storage_module_id} not found"))?;
-
-        let pa = sm.partition_assignment();
-        let ledger_id = pa.and_then(|p| p.ledger_id);
-        let slot_index = pa.and_then(|p| p.slot_index);
-        let partition_hash = pa.map(|p| p.partition_hash);
-
-        if sm.is_data_chunk_durable_at(chunk_offset) {
-            return self.apply_sync_outcome(
-                storage_module_id,
-                chunk_offset,
-                &unpacked_chunk,
-                peer_addr,
-                ledger_id,
-                slot_index,
-                partition_hash,
-                DataSyncWriteOutcome::AlreadyDurable,
-            );
-        }
-        if sm.is_data_write_pending_at(chunk_offset)
+        let sm =
+            sm.ok_or_else(|| eyre::eyre!("storage_module_id {storage_module_id} not found"))?;
+        let outcome = if sm.is_data_chunk_durable_at(chunk_offset) {
+            DataSyncWriteOutcome::AlreadyDurable
+        } else if sm.is_data_write_pending_at(chunk_offset)
             || matches!(sm.get_chunk_type(&chunk_offset), Some(ChunkType::Data))
         {
-            return self.apply_sync_outcome(
-                storage_module_id,
-                chunk_offset,
-                &unpacked_chunk,
-                peer_addr,
-                ledger_id,
-                slot_index,
-                partition_hash,
-                DataSyncWriteOutcome::AwaitingDurability,
-            );
-        }
-        let enqueued = match sm.enqueue_ingress_batch(std::slice::from_ref(&unpacked_chunk)) {
-            Ok(items) => items,
-            Err(error) => {
-                return self.apply_sync_outcome(
-                    storage_module_id,
-                    chunk_offset,
-                    &unpacked_chunk,
-                    peer_addr,
-                    ledger_id,
-                    slot_index,
-                    partition_hash,
-                    DataSyncWriteOutcome::Other(error.to_string()),
-                );
+            DataSyncWriteOutcome::AwaitingDurability
+        } else {
+            match sm.enqueue_ingress_batch(std::slice::from_ref(&unpacked_chunk)) {
+                Ok(items) => items.first().map_or_else(
+                    || {
+                        DataSyncWriteOutcome::Other(
+                            "data sync enqueue returned no item".to_string(),
+                        )
+                    },
+                    |item| classify_synced_chunk(&sm, &unpacked_chunk, chunk_offset, item),
+                ),
+                Err(error) => DataSyncWriteOutcome::Other(error.to_string()),
             }
         };
-        let Some(item) = enqueued.into_iter().next() else {
-            return self.apply_sync_outcome(
-                storage_module_id,
-                chunk_offset,
-                &unpacked_chunk,
-                peer_addr,
-                ledger_id,
-                slot_index,
-                partition_hash,
-                DataSyncWriteOutcome::Other("data sync enqueue returned no item".to_string()),
-            );
-        };
-        let outcome = classify_synced_chunk(&sm, &unpacked_chunk, chunk_offset, &item);
         self.apply_sync_outcome(
             storage_module_id,
             chunk_offset,
             &unpacked_chunk,
             peer_addr,
-            ledger_id,
-            slot_index,
-            partition_hash,
+            sm.partition_assignment(),
             outcome,
         )
     }
@@ -1623,16 +1515,23 @@ impl DataSyncServiceInner {
         chunk_offset: PartitionChunkOffset,
         unpacked_chunk: &UnpackedChunk,
         peer_addr: IrysAddress,
-        ledger_id: Option<u32>,
-        slot_index: Option<usize>,
-        partition_hash: Option<irys_types::H256>,
+        pa: Option<irys_types::partition::PartitionAssignment>,
         write_outcome: DataSyncWriteOutcome,
     ) -> eyre::Result<()> {
-        match write_outcome {
-            DataSyncWriteOutcome::AlreadyDurable => {
-                metrics::record_data_sync_chunk_stored();
-                if let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) {
-                    orchestrator.mark_chunk_already_durable(chunk_offset)?;
+        let ledger_id = pa.and_then(|p| p.ledger_id);
+        let slot_index = pa.and_then(|p| p.slot_index);
+        let partition_hash = pa.map(|p| p.partition_hash);
+        let orchestrator = self.chunk_orchestrators.get_mut(&storage_module_id);
+        let (reason, error_detail) = match &write_outcome {
+            DataSyncWriteOutcome::AlreadyDurable | DataSyncWriteOutcome::AwaitingDurability => {
+                let already_durable = matches!(write_outcome, DataSyncWriteOutcome::AlreadyDurable);
+                if already_durable {
+                    metrics::record_data_sync_chunk_stored();
+                    if let Some(o) = orchestrator {
+                        o.mark_chunk_already_durable(chunk_offset)?;
+                    }
+                } else if let Some(o) = orchestrator {
+                    o.note_body_buffered(chunk_offset)?;
                 }
                 debug!(
                     storage_module.id = storage_module_id,
@@ -1642,124 +1541,51 @@ impl DataSyncServiceInner {
                     ?slot_index,
                     ?partition_hash,
                     peer.address = %peer_addr,
-                    "data_sync chunk was already durably stored"
+                    already_durable,
+                    "data_sync chunk accepted locally"
                 );
-            }
-            DataSyncWriteOutcome::AwaitingDurability => {
-                if let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) {
-                    orchestrator.note_body_buffered(chunk_offset)?;
-                }
-                debug!(
-                    storage_module.id = storage_module_id,
-                    chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_root,
-                    ?ledger_id,
-                    ?slot_index,
-                    ?partition_hash,
-                    peer.address = %peer_addr,
-                    "data_sync chunk buffered awaiting durable batch"
-                );
+                return Ok(());
             }
             DataSyncWriteOutcome::MissingDataRootIndex => {
-                let reason = ChunkBlockReason::MissingDataRootIndex.as_metric_label();
-                metrics::record_data_sync_chunk_write_failed(reason);
-                metrics::record_data_sync_chunk_blocked(reason);
-                warn!(
-                    storage_module.id = storage_module_id,
-                    chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_root,
-                    chunk.tx_offset = %unpacked_chunk.tx_offset,
-                    ?ledger_id,
-                    ?slot_index,
-                    ?partition_hash,
-                    peer.address = %peer_addr,
-                    reason,
-                    "data_sync write blocked: data_root not indexed in storage module; \
-                     will re-queue when local index resolves this offset"
-                );
-                if let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) {
-                    orchestrator
-                        .mark_chunk_blocked(chunk_offset, ChunkBlockReason::MissingDataRootIndex)?;
+                let label = ChunkBlockReason::MissingDataRootIndex.as_metric_label();
+                metrics::record_data_sync_chunk_blocked(label);
+                if let Some(o) = orchestrator {
+                    o.mark_chunk_blocked(chunk_offset, ChunkBlockReason::MissingDataRootIndex)?;
+                }
+                (label, "")
+            }
+            DataSyncWriteOutcome::NoWriteableOffset | DataSyncWriteOutcome::Other(_) => {
+                if let Some(o) = orchestrator
+                    && matches!(
+                        o.chunk_requests
+                            .get(&chunk_offset)
+                            .map(|r| &r.request_state),
+                        Some(ChunkRequestState::Requested(..))
+                    )
+                {
+                    o.requeue_after_local_write_failure(chunk_offset)?;
+                }
+                match &write_outcome {
+                    DataSyncWriteOutcome::NoWriteableOffset => ("no_writeable_offset", ""),
+                    DataSyncWriteOutcome::Other(err) => ("other", err.as_str()),
+                    _ => unreachable!(),
                 }
             }
-            DataSyncWriteOutcome::NoWriteableOffset => {
-                metrics::record_data_sync_chunk_write_failed("no_writeable_offset");
-                warn!(
-                    storage_module.id = storage_module_id,
-                    chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_root,
-                    chunk.tx_offset = %unpacked_chunk.tx_offset,
-                    ?ledger_id,
-                    ?slot_index,
-                    ?partition_hash,
-                    peer.address = %peer_addr,
-                    reason = "no_writeable_offset",
-                    "data_sync write had no Entropy target at expected offsets; re-queueing"
-                );
-                self.requeue_requested(storage_module_id, chunk_offset)?;
-            }
-            DataSyncWriteOutcome::Other(err) => {
-                metrics::record_data_sync_chunk_write_failed("other");
-                warn!(
-                    storage_module.id = storage_module_id,
-                    chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_root,
-                    chunk.tx_offset = %unpacked_chunk.tx_offset,
-                    ?ledger_id,
-                    ?slot_index,
-                    ?partition_hash,
-                    peer.address = %peer_addr,
-                    reason = "other",
-                    error = %err,
-                    "data_sync write failed; re-queueing"
-                );
-                self.requeue_requested(storage_module_id, chunk_offset)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn requeue_requested(
-        &mut self,
-        storage_module_id: usize,
-        chunk_offset: PartitionChunkOffset,
-    ) -> eyre::Result<()> {
-        let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) else {
-            return Ok(());
         };
-        let requested = matches!(
-            orchestrator
-                .chunk_requests
-                .get(&chunk_offset)
-                .map(|request| &request.request_state),
-            Some(ChunkRequestState::Requested(..))
+        metrics::record_data_sync_chunk_write_failed(reason);
+        warn!(
+            storage_module.id = storage_module_id,
+            chunk.offset = %chunk_offset,
+            chunk.data_root = %unpacked_chunk.data_root,
+            chunk.tx_offset = %unpacked_chunk.tx_offset,
+            ?ledger_id,
+            ?slot_index,
+            ?partition_hash,
+            peer.address = %peer_addr,
+            reason,
+            error = error_detail,
+            "data_sync local write did not land"
         );
-        if requested {
-            orchestrator.requeue_after_local_write_failure(chunk_offset)?;
-        }
-        Ok(())
-    }
-
-    #[tracing::instrument(level = "trace", skip_all, err)]
-    fn on_chunk_failed(
-        &mut self,
-        storage_module_id: usize,
-        chunk_offset: PartitionChunkOffset,
-        peer_addr: IrysAddress,
-        failure_kind: ChunkFetchFailureKind,
-    ) -> eyre::Result<()> {
-        if let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) {
-            orchestrator.on_chunk_failed(chunk_offset, peer_addr, failure_kind)?;
-
-            if failure_kind != ChunkFetchFailureKind::NotFound
-                && let Some(pa) = orchestrator.storage_module.partition_assignment()
-            {
-                debug!(
-                    "chunk failed: ledger:{:?}, slot_index:{:?} chunk_offset:{} peer:{} kind:{:?}",
-                    pa.ledger_id, pa.slot_index, chunk_offset, peer_addr, failure_kind
-                );
-            }
-        }
         Ok(())
     }
 
@@ -1776,16 +1602,6 @@ impl DataSyncServiceInner {
             .remove(&peer_addr);
     }
 
-    #[tracing::instrument(level = "trace", skip_all)]
-    fn handle_get_active_peers_list(
-        &self,
-        tx: oneshot::Sender<Arc<RwLock<HashMap<IrysAddress, PeerBandwidthManager>>>>,
-    ) {
-        if let Err(e) = tx.send(self.active_peer_bandwidth_managers.clone()) {
-            tracing::error!("handle_get_active_peers_list() tx.send() error: {:?}", e);
-        };
-    }
-
     fn synchronize_peers_and_orchestrators(&mut self) {
         self.sync_peer_partition_assignments();
         self.create_chunk_orchestrators();
@@ -1798,105 +1614,67 @@ impl DataSyncServiceInner {
     /// Synchronizes peer bandwidth managers with current network peers and local
     /// storage module assignments.
     ///
-    /// For each local storage module assigned to a data ledger slot:
-    /// - Checks if the module has entropy chunks requiring data
-    /// - Ensures PeerBandwidthManagers exist for all peers storing relevant partition data
-    ///
-    /// This maintains an up-to-date mapping between peers and bandwidth managers
-    /// for efficient chunk downloading across the network.
+    /// For each local storage module assigned to a data ledger slot with entropy
+    /// chunks requiring data, ensures PeerBandwidthManagers exist for all peers
+    /// storing that slot, then refreshes every live manager's partition list
+    /// from the canonical epoch. The epoch read is dropped before the peer map
+    /// is locked.
     #[tracing::instrument(level = "trace", skip_all)]
     fn sync_peer_partition_assignments(&mut self) {
-        let storage_modules = self.storage_modules.read().unwrap().clone();
-
-        // Loop though all the storage modules managed by the local node
-        for storage_module in storage_modules {
-            // Skip any storage modules not assigned to a data ledger
-            let Some(pa) = storage_module.partition_assignment() else {
-                continue;
-            };
-
-            let Some(ledger_id) = pa.ledger_id else {
-                continue;
-            };
-
-            let Some(slot_index) = pa.slot_index else {
-                continue;
-            };
-
-            // Check to see if the storage module has any entropy (packed) chunks that need data.
-            // The live interval map is enough: rebuilding every span is the cost that
-            // stalls a fragmented module, and pending-only entropy appears after the next sync.
-            if !storage_module_has_entropy(&storage_module) {
-                debug!("StorageModule has no entropy chunks\n{:?}", pa);
-                continue;
-            }
-
-            // If it does, ensure there's a bandwidth manager for any peer storing the data for this storage module
-            self.ensure_bandwidth_managers_for_peers(ledger_id, slot_index);
-        }
-
-        // Managers outlive a single slot. Replace each list with the epoch's
-        // current data partitions for that miner, so a slot the peer left
-        // does not stay preferred.
-        self.replace_peer_assignments_from_epoch();
-    }
-
-    /// Updates the active_peers list and ensures there are PeerBandwidthManagers for
-    /// any peers assigned to store the same slot data.
-    #[tracing::instrument(level = "trace", skip_all)]
-    fn ensure_bandwidth_managers_for_peers(&mut self, ledger_id: u32, slot_index: usize) {
-        // Get the slot assignments for all partition hashes in this slot
-        let epoch_snapshot = self.block_tree.read().canonical_epoch_snapshot();
-        let slot_assignments: Vec<_> = epoch_snapshot
-            .partition_assignments
-            .data_partitions
-            .values()
-            .filter(|a| a.ledger_id == Some(ledger_id) && a.slot_index == Some(slot_index))
-            .copied()
+        let needed_slots: HashSet<(u32, usize)> = self
+            .storage_modules
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|sm| {
+                let pa = sm.partition_assignment()?;
+                let (ledger_id, slot_index) = (pa.ledger_id?, pa.slot_index?);
+                // The live interval map is enough: rebuilding every span is the cost that
+                // stalls a fragmented module, and pending-only entropy appears after the next sync.
+                if !storage_module_has_entropy(sm) {
+                    debug!("StorageModule has no entropy chunks\n{:?}", pa);
+                    return None;
+                }
+                Some((ledger_id, slot_index))
+            })
             .collect();
 
-        // Loop though all of this slots assigned partition_hashes
-        for pa in slot_assignments {
-            // Use the mining address in the assignment to retrieve a peer from the global peer_list
-            let Some(peer) = self.peer_list.peer_by_mining_address(&pa.miner_address) else {
-                continue;
-            };
-
-            // Create the manager when this peer is new. Its partition list is
-            // replaced from the epoch snapshot after every local slot is visited.
-            let mut active_peers = self.active_peer_bandwidth_managers.write().unwrap();
-            active_peers
-                .entry(pa.miner_address)
-                .or_insert(PeerBandwidthManager::new(
-                    &pa.miner_address,
-                    &peer,
-                    &self.config,
-                ));
-        }
-    }
-
-    /// Set every live manager's partition list from the canonical epoch.
-    ///
-    /// The epoch read is dropped before the peer map is locked. The same
-    /// order is used when a manager is created.
-    fn replace_peer_assignments_from_epoch(&mut self) {
-        let by_miner = {
+        // Read epoch once and drop the block_tree guard before locking active peers.
+        let (by_miner, needed_peers) = {
             let epoch = self.block_tree.read().canonical_epoch_snapshot();
             let mut by_miner: HashMap<IrysAddress, Vec<_>> = HashMap::new();
-            for assignment in epoch
-                .partition_assignments
-                .data_partitions
-                .values()
-                .copied()
-            {
+            let mut needed_miners = HashSet::new();
+            for &assignment in epoch.partition_assignments.data_partitions.values() {
                 by_miner
                     .entry(assignment.miner_address)
                     .or_default()
                     .push(assignment);
+                if let (Some(l), Some(s)) = (assignment.ledger_id, assignment.slot_index)
+                    && needed_slots.contains(&(l, s))
+                {
+                    needed_miners.insert(assignment.miner_address);
+                }
             }
-            by_miner
+            let needed_peers: Vec<_> = needed_miners
+                .into_iter()
+                .filter_map(|miner| {
+                    self.peer_list
+                        .peer_by_mining_address(&miner)
+                        .map(|peer| (miner, peer))
+                })
+                .collect();
+            (by_miner, needed_peers)
         };
+
         let mut active = self.active_peer_bandwidth_managers.write().unwrap();
+        for (miner, peer) in needed_peers {
+            active
+                .entry(miner)
+                .or_insert_with(|| PeerBandwidthManager::new(&miner, &peer, &self.config));
+        }
+        // Managers outlive a single slot. Replace each list with the epoch's
+        // current data partitions for that miner, so a slot the peer left
+        // does not stay preferred.
         for manager in active.values_mut() {
             manager.partition_assignments = by_miner
                 .get(&manager.miner_address)
@@ -1907,16 +1685,17 @@ impl DataSyncServiceInner {
 
     /// Ensure a PeerBandwidthManager exists for an online peer that is only a
     /// residual-hole fetch hint (ingress-proof signer), with no new partition
-    /// assignment attached. Such peers are fetched via data_commitment + tx_offset.
-    fn ensure_bandwidth_manager_for_peer(&mut self, miner_address: IrysAddress) -> bool {
+    /// assignment attached. Such peers are fetched via data_root + tx_offset.
+    fn ensure_bandwidth_manager_for_peer(&self, miner_address: IrysAddress) -> bool {
         let Some(peer) = self.peer_list.peer_by_mining_address(&miner_address) else {
             return false;
         };
         if !peer.is_online {
             return false;
         }
-        let mut active_peers = self.active_peer_bandwidth_managers.write().unwrap();
-        active_peers
+        self.active_peer_bandwidth_managers
+            .write()
+            .unwrap()
             .entry(miner_address)
             .or_insert_with(|| PeerBandwidthManager::new(&miner_address, &peer, &self.config));
         true
@@ -1928,30 +1707,31 @@ impl DataSyncServiceInner {
         storage_module: &StorageModule,
     ) -> Vec<(DataCommitment, u32)> {
         irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
-            Self::residual_data_commitments_in_caller(storage_module)
+            // Sample a bounded prefix of each entropy span. Walking a packing tail
+            // offset by offset is one iteration per chunk in the partition.
+            let (low, high) = sample_residual_entropy_offsets(storage_module);
+            let collect = |offsets: Vec<u32>| {
+                let mut roots = Vec::new();
+                let mut seen = HashSet::new();
+                for offset in offsets {
+                    if let Ok(Some((data_commitment, _, tx_offset))) = storage_module
+                        .data_root_and_tx_offset_at(PartitionChunkOffset::from(offset))
+                        && seen.insert((data_commitment, tx_offset.0))
+                    {
+                        roots.push((data_commitment, tx_offset.0));
+                    }
+                }
+                roots
+            };
+            let roots = collect(low);
+            // High samples exist only to fill the cap when the low holes produced
+            // no indexed root. A root from the low holes ends the scan.
+            if roots.is_empty() {
+                collect(high)
+            } else {
+                roots
+            }
         })
-    }
-
-    fn residual_data_commitments_in_caller(
-        storage_module: &StorageModule,
-    ) -> Vec<(DataCommitment, u32)> {
-        // Sample a bounded prefix of each entropy span. Walking a packing tail
-        // offset by offset is one iteration per chunk in the partition.
-        let (low, high) = sample_residual_entropy_offsets(storage_module);
-        let mut roots = Vec::new();
-        let mut seen = HashSet::new();
-        for offset in low {
-            push_residual_root(storage_module, offset, &mut roots, &mut seen);
-        }
-        // High samples exist only to fill the cap when the low holes produced
-        // no indexed root. A root from the low holes ends the scan.
-        if !roots.is_empty() {
-            return roots;
-        }
-        for offset in high {
-            push_residual_root(storage_module, offset, &mut roots, &mut seen);
-        }
-        roots
     }
 
     /// Online peers whose accepted ingress proofs cover sampled residual chunks.
@@ -1960,7 +1740,7 @@ impl DataSyncServiceInner {
     /// hints for data_sync dual-fetch (data-commitment path). Cap at
     /// [`MAX_INGRESS_PROOF_SIGNER_PEERS`].
     fn collect_ingress_proof_signer_peers(
-        &mut self,
+        &self,
         storage_module: &StorageModule,
     ) -> Vec<IrysAddress> {
         let data_commitments = Self::residual_data_commitments_for_proof_lookup(storage_module);
@@ -1974,15 +1754,8 @@ impl DataSyncServiceInner {
 
         for (data_commitment, tx_offset) in data_commitments {
             let proofs = match self.db.view_cache_eyre(|tx| {
-                let Some(cdr) = irys_database::cached_data_root_by_commitment(tx, data_commitment)?
-                else {
-                    return Ok(Vec::new());
-                };
-                let mut tx_ids = cdr.txid_set;
-                tx_ids.sort_unstable();
-                tx_ids.dedup();
                 let mut proofs = Vec::new();
-                for tx_id in tx_ids {
+                for tx_id in unique_cached_tx_ids(tx, data_commitment)? {
                     proofs.extend(ingress_proofs_by_tx(tx, tx_id)?);
                 }
                 Ok(proofs)
@@ -2003,10 +1776,10 @@ impl DataSyncServiceInner {
                     continue;
                 }
                 let address = compact.0.address;
-                if address == local_miner || !seen.insert(address) {
-                    continue;
-                }
-                if !self.ensure_bandwidth_manager_for_peer(address) {
+                if address == local_miner
+                    || !seen.insert(address)
+                    || !self.ensure_bandwidth_manager_for_peer(address)
+                {
                     continue;
                 }
                 debug!(
@@ -2024,16 +1797,7 @@ impl DataSyncServiceInner {
     }
 
     fn create_chunk_orchestrators(&mut self) {
-        // Clone the storage modules list to avoid holding the read lock during iteration
-        // This is lightweight since we're cloning Arc references, not the actual modules
-        let storage_modules: Vec<Arc<StorageModule>> = {
-            self.storage_modules
-                .read()
-                .unwrap()
-                .iter()
-                .cloned()
-                .collect()
-        };
+        let storage_modules = self.storage_modules.read().unwrap().clone();
 
         // Drop an orchestrator whose ledger is gone or has changed. The loop
         // below builds a new one with a fetcher for the live ledger. A
@@ -2057,29 +1821,20 @@ impl DataSyncServiceInner {
 
         for sm in storage_modules {
             let sm_id = sm.id;
-
-            // Skip if we already have a chunk orchestrator for this storage module
             if self.chunk_orchestrators.contains_key(&sm_id) {
                 continue;
             }
-
-            // Skip unused storage modules without partition assignments (not yet capacity or data)
-            let Some(pa) = sm.partition_assignment() else {
+            // Skip unassigned and capacity partitions (only data ledgers sync chunks).
+            let Some(ledger_id) = sm.partition_assignment().and_then(|pa| pa.ledger_id) else {
                 continue;
             };
 
-            // Skip capacity partitions - they store entropy, not data chunks that need syncing
-            if pa.ledger_id.is_none() {
-                continue;
-            }
-
             // The fetcher is bound to this ledger. A second read inside the
             // constructor must still see the same ledger, or the build aborts.
-            let ledger_id = pa.ledger_id.unwrap();
             let chunk_fetcher = (self.chunk_fetcher_factory)(ledger_id);
-
-            let Some(orchestrator) = ChunkOrchestrator::try_new_for_ledger(
-                sm.clone(),
+            if let Some(orchestrator) = ChunkOrchestrator::try_new_for_ledger(
+                sm,
+                self.storage_modules.clone(),
                 self.active_peer_bandwidth_managers.clone(),
                 self.block_tree.clone(),
                 &self.service_senders,
@@ -2088,28 +1843,20 @@ impl DataSyncServiceInner {
                 self.runtime_handle.clone(),
                 self.db.clone(),
                 ledger_id,
-            ) else {
-                continue;
-            };
-
-            self.chunk_orchestrators.insert(sm_id, orchestrator);
+            ) {
+                self.chunk_orchestrators.insert(sm_id, orchestrator);
+            }
         }
     }
 
     fn update_orchestrator_peers(&mut self) {
         let storage_modules = self.storage_modules.read().unwrap().clone();
-
-        // Collect storage_module IDs first to avoid borrowing conflicts
         let sm_ids: Vec<StorageModuleId> = self.chunk_orchestrators.keys().copied().collect();
-
-        // Get a list of the best peers (by mining address) for each storage module
-        let mut peer_updates: Vec<(StorageModuleId, Vec<IrysAddress>)> = Vec::new();
 
         for sm_id in sm_ids {
             let Some(storage_module) = storage_module_by_id(&storage_modules, sm_id) else {
                 continue;
             };
-
             let best_peers = self.get_best_available_peers(&storage_module, 4);
 
             // data_sync_probe: a data-assigned SM with entropy still to sync but
@@ -2128,11 +1875,7 @@ impl DataSyncServiceInner {
                 let managers = self.active_peer_bandwidth_managers.read().unwrap();
                 let matching = managers
                     .values()
-                    .filter(|m| {
-                        m.partition_assignments.iter().any(|a| {
-                            a.ledger_id == Some(ledger_id) && a.slot_index == pa.slot_index
-                        })
-                    })
+                    .filter(|m| m.is_assigned_to(ledger_id, pa.slot_index))
                     .count();
                 tracing::trace!(
                     "data_sync_probe empty_peers sm_id={} ledger={:?} slot={:?} managers={} matching_assignments={}",
@@ -2144,71 +1887,49 @@ impl DataSyncServiceInner {
                 );
             }
 
-            peer_updates.push((sm_id, best_peers));
-        }
-
-        // Add the peers to the orchestrators
-        for (sm_id, best_peers) in peer_updates {
-            // Skip ff we don't have an orchestrator for this storage_module
-            let Some(orchestrator) = self.chunk_orchestrators.get_mut(&sm_id) else {
-                warn!(
-                    "Storage module with id: {sm_id} does not have a chunk_orchestrator and it should."
-                );
-                continue;
-            };
-
-            // Skip the add_peer() orchestrator fn and update current_peers directly
-            orchestrator.current_peers = best_peers.clone();
+            if let Some(orchestrator) = self.chunk_orchestrators.get_mut(&sm_id) {
+                orchestrator.current_peers = best_peers;
+            }
         }
     }
 
     pub fn get_best_available_peers(
-        &mut self,
+        &self,
         storage_module: &StorageModule,
         desired_count: usize,
     ) -> Vec<IrysAddress> {
-        // Only return peers for storage modules that have active chunk orchestrators
-        // This ensures we don't waste time finding peers for modules that aren't syncing
+        // Only return peers for storage modules that have active chunk orchestrators,
+        // and only while still assigned to a data ledger (not capacity/unassigned).
         if !self.chunk_orchestrators.contains_key(&storage_module.id) {
             return Vec::new();
         }
-
-        // An epoch update can clear the assignment before SyncPartitions drops
-        // this orchestrator.
         let Some(pa) = storage_module.partition_assignment() else {
             return Vec::new();
         };
-
-        // Check to see that the partition hash hasn't been re-assigned to capacity and no longer
-        // has any data to sync
-        if pa.ledger_id.is_none() {
-            // Capacity stores entropy, not ledger bodies. Membership sync drops
-            // this orchestrator; until then there is nothing to fetch.
+        let Some(ledger_id) = pa.ledger_id else {
             return Vec::new();
-        }
-
-        let ledger_id = pa.ledger_id.unwrap();
+        };
         let slot_index = pa.slot_index;
 
         // Find all peers that are assigned to store data for the same ledger slot
-        let assigned: Vec<IrysAddress> = {
+        let mut peers: Vec<IrysAddress> = {
             let active_peers = self.active_peer_bandwidth_managers.read().unwrap();
             let mut candidates: Vec<&PeerBandwidthManager> = active_peers
                 .values()
-                .filter(|peer_manager| peer_manager.is_assigned_to(ledger_id, slot_index))
+                .filter(|pm| pm.is_assigned_to(ledger_id, slot_index))
                 .collect();
 
             // Prioritize healthy peers with available bandwidth capacity
             candidates.sort_by(|a, b| {
-                (b.health_score(), b.available_concurrency())
-                    .partial_cmp(&(a.health_score(), a.available_concurrency()))
+                (b.stats.health_score(), b.stats.available_concurrency())
+                    .partial_cmp(&(a.stats.health_score(), a.stats.available_concurrency()))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
 
             candidates
                 .into_iter()
                 .take(desired_count)
-                .map(|peer_manager| peer_manager.miner_address)
+                .map(|pm| pm.miner_address)
                 .collect()
         };
 
@@ -2218,9 +1939,7 @@ impl DataSyncServiceInner {
         //
         // Without this, empty×empty assignee loops never consult the upload/proof
         // node that still holds the body in cache (proof gossip ≠ chunk replication).
-        let mut peers = assigned;
-        let proof_signers = self.collect_ingress_proof_signer_peers(storage_module);
-        for addr in proof_signers {
+        for addr in self.collect_ingress_proof_signer_peers(storage_module) {
             if !peers.contains(&addr) {
                 peers.push(addr);
             }
@@ -2229,13 +1948,21 @@ impl DataSyncServiceInner {
     }
 }
 
+pub(crate) fn unique_cached_tx_ids(
+    tx: &irys_database::ScopedTx<irys_database::Cache>,
+    data_commitment: DataCommitment,
+) -> eyre::Result<Vec<irys_types::IrysTransactionId>> {
+    let Some(cdr) = irys_database::cached_data_root_by_commitment(tx, data_commitment)? else {
+        return Ok(Vec::new());
+    };
+    let mut tx_ids = cdr.txid_set;
+    tx_ids.sort_unstable();
+    tx_ids.dedup();
+    Ok(tx_ids)
+}
+
 fn storage_module_has_entropy(storage_module: &StorageModule) -> bool {
-    let limit = storage_module.partition_chunks();
-    storage_module
-        .label_runs()
-        .iter()
-        .take_while(|(interval, _)| u64::from(*interval.start()) < limit)
-        .any(|(_, chunk_type)| *chunk_type == ChunkType::Entropy)
+    storage_module_has_entropy_at_or_below(storage_module, PartitionChunkOffset::from(u32::MAX))
 }
 
 fn storage_module_has_entropy_at_or_below(
@@ -2252,21 +1979,6 @@ fn storage_module_has_entropy_at_or_below(
         })
 }
 
-fn push_residual_root(
-    storage_module: &StorageModule,
-    offset: u32,
-    roots: &mut Vec<(DataCommitment, u32)>,
-    seen: &mut HashSet<(DataCommitment, u32)>,
-) {
-    let part_off = PartitionChunkOffset::from(offset);
-    if let Ok(Some((data_commitment, _, tx_offset))) =
-        storage_module.data_root_and_tx_offset_at(part_off)
-        && seen.insert((data_commitment, tx_offset.0))
-    {
-        roots.push((data_commitment, tx_offset.0));
-    }
-}
-
 /// At most [`MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN`] entropy offsets. Low offsets
 /// come first. A span wider than the remaining budget contributes only its
 /// prefix, never one step per chunk.
@@ -2278,12 +1990,19 @@ fn sample_residual_entropy_offsets(storage_module: &StorageModule) -> (Vec<u32>,
     else {
         return (Vec::new(), Vec::new());
     };
-    let intervals = storage_module.label_runs();
     let mut low = Vec::new();
     let mut high = Vec::new();
     let mut sampled = 0_usize;
     let threshold = chunk_orchestrator::LOW_OFFSET_PROBE_THRESHOLD;
-    for (interval, chunk_type) in intervals.iter() {
+    let take_prefix = |start: u32, end: u32, sampled: &mut usize, out: &mut Vec<u32>| {
+        if start <= end {
+            let take = MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN.saturating_sub(*sampled);
+            let before = out.len();
+            out.extend((start..=end).take(take));
+            *sampled += out.len() - before;
+        }
+    };
+    for (interval, chunk_type) in storage_module.label_runs().iter() {
         if sampled >= MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN {
             break;
         }
@@ -2296,34 +2015,13 @@ fn sample_residual_entropy_offsets(storage_module: &StorageModule) -> (Vec<u32>,
         }
         let end = (*interval.end()).min(last_valid);
         if start < threshold {
-            let low_end = end.min(threshold - 1);
-            sampled = take_offset_prefix(start, low_end, sampled, &mut low);
+            take_prefix(start, end.min(threshold - 1), &mut sampled, &mut low);
         }
-        if sampled >= MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN || end < threshold {
-            continue;
-        }
-        let high_start = start.max(threshold);
-        if high_start <= end {
-            sampled = take_offset_prefix(high_start, end, sampled, &mut high);
+        if sampled < MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN && end >= threshold {
+            take_prefix(start.max(threshold), end, &mut sampled, &mut high);
         }
     }
     (low, high)
-}
-
-fn take_offset_prefix(start: u32, end: u32, mut sampled: usize, out: &mut Vec<u32>) -> usize {
-    if start > end {
-        return sampled;
-    }
-    let mut offset = start;
-    while sampled < MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN {
-        out.push(offset);
-        sampled += 1;
-        if offset == end {
-            break;
-        }
-        offset += 1;
-    }
-    sampled
 }
 
 /// A failed peer-event receive. `Closed` stays ready on every `select`.
@@ -2360,13 +2058,14 @@ impl DataSyncService {
     ) -> TokioServiceHandle {
         let config = config.clone();
         let service_senders = service_senders.clone();
-        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
         let runtime_handle_clone = runtime_handle.clone();
 
-        let handle = runtime_handle.spawn(
-            async move {
-                let data_sync_service = Self {
-                    shutdown: shutdown_rx,
+        crate::services::spawn_service_task(
+            "data_sync_service",
+            &runtime_handle,
+            |shutdown| async move {
+                Self {
+                    shutdown,
                     msg_rx: rx,
                     inner: DataSyncServiceInner::new(
                         block_tree,
@@ -2379,20 +2078,12 @@ impl DataSyncService {
                         runtime_handle_clone,
                         chain_sync_state,
                     ),
-                };
-                data_sync_service
-                    .start()
-                    .await
-                    .expect("DataSync Service encountered an irrecoverable error")
-            }
-            .instrument(tracing::Span::current()),
-        );
-
-        TokioServiceHandle {
-            name: "data_sync_service".to_string(),
-            handle,
-            shutdown_signal: shutdown_tx,
-        }
+                }
+                .start()
+                .await
+                .expect("DataSync Service encountered an irrecoverable error")
+            },
+        )
     }
 
     #[tracing::instrument(name = "data_sync_service_start", level = "trace", skip_all)]
@@ -2445,13 +2136,10 @@ impl DataSyncService {
 
                 evt = peer_events_rx.recv() => {
                     match evt {
-                        Ok(irys_domain::PeerEvent::BecameActive { .. }) => {
-                            // New active peer available; resync orchestrators/managers
-                            self.inner.synchronize_peers_and_orchestrators();
-                        }
-                        Ok(irys_domain::PeerEvent::BecameInactive { mining_addr, .. }) => {
-                            // Peer no longer active; resync
-                            debug!("Peer became inactive: {}", mining_addr);
+                        Ok(
+                            irys_domain::PeerEvent::BecameActive { .. }
+                            | irys_domain::PeerEvent::BecameInactive { .. },
+                        ) => {
                             self.inner.synchronize_peers_and_orchestrators();
                         }
                         Ok(irys_domain::PeerEvent::PeerUpdated { .. }) => {
@@ -3114,7 +2802,7 @@ mod ingress_proof_peer_tests {
         let factory: crate::chunk_fetcher::ChunkFetcherFactory =
             Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize)));
 
-        let mut inner = DataSyncServiceInner::new(
+        let inner = DataSyncServiceInner::new(
             block_tree_guard,
             storage_modules,
             peer_list,
@@ -3326,119 +3014,6 @@ mod write_outcome_tests {
 }
 
 #[cfg(test)]
-mod body_migration_holes_routing_tests {
-    use super::chunk_orchestrator::ChunkRequestState;
-    use super::{DataSyncServiceInner, DataSyncServiceMessage};
-    use crate::chunk_fetcher::MockChunkFetcher;
-    use crate::services::ServiceSenders;
-    use irys_database::DatabaseProvider;
-    use irys_database::DatabaseProviderTestExt as _;
-    use irys_domain::{BlockTree, PeerList, StorageModule, StorageModuleInfo};
-    use irys_testing_utils::TempDirBuilder;
-    use irys_types::{
-        Config, DataLedger, H256, IrysAddress, IrysBlockHeader, PartitionChunkOffset,
-        partition::PartitionAssignment, partition_chunk_offset_ie,
-    };
-    use std::sync::{Arc, RwLock};
-
-    /// The service message reaches the orchestrator for that storage-module id.
-    /// An unknown id is ignored.
-    #[tokio::test]
-    async fn body_migration_holes_message_queues_on_that_storage_module() {
-        let tmp = TempDirBuilder::new().with_tracing().build();
-        let config = Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
-        let sm = Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 3,
-                    partition_assignment: Some(PartitionAssignment {
-                        ledger_id: Some(DataLedger::Publish.into()),
-                        slot_index: Some(0),
-                        miner_address: IrysAddress::from([1_u8; 20]),
-                        partition_hash: H256::random(),
-                        packing: irys_types::partition_packing::PartitionPacking::legacy(
-                            &config.consensus,
-                        ),
-                    }),
-                    submodules: vec![(partition_chunk_offset_ie!(0, 4), "chunks".into())],
-                },
-                &config,
-            )
-            .expect("storage module"),
-        );
-        sm.pack_with_zeros();
-
-        let db = DatabaseProvider::for_testing(
-            &(tmp.path().join("db")),
-            &(tmp.path().join("db")).join("cache"),
-        )
-        .expect("db");
-        let (service_senders, _receivers) = ServiceSenders::new();
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        {
-            use irys_testing_utils::IrysBlockHeaderTestExt as _;
-            genesis.test_sign();
-        }
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-        let peer_list = PeerList::from_peers(
-            Vec::new(),
-            service_senders.peer_network.clone(),
-            &config,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .expect("peer list");
-        let factory: crate::chunk_fetcher::ChunkFetcherFactory =
-            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize)));
-        let mut inner = DataSyncServiceInner::new(
-            block_tree_guard,
-            Arc::new(RwLock::new(vec![sm.clone()])),
-            peer_list,
-            db,
-            factory,
-            service_senders,
-            config,
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
-        );
-
-        let orchestrator = inner
-            .chunk_orchestrators
-            .get(&sm.id)
-            .expect("orchestrator for the assigned module");
-        assert!(orchestrator.chunk_requests.is_empty());
-
-        inner
-            .handle_message(DataSyncServiceMessage::BodyMigrationHoles {
-                storage_module_id: 99,
-                chunk_offsets: vec![PartitionChunkOffset::from(0)],
-            })
-            .await
-            .expect("unknown storage module is ignored");
-        assert!(!inner.chunk_orchestrators.contains_key(&99));
-        assert!(inner.chunk_orchestrators[&sm.id].chunk_requests.is_empty());
-
-        inner
-            .handle_message(DataSyncServiceMessage::BodyMigrationHoles {
-                storage_module_id: sm.id,
-                chunk_offsets: vec![PartitionChunkOffset::from(0), PartitionChunkOffset::from(1)],
-            })
-            .await
-            .expect("holes are routed");
-        let orchestrator = &inner.chunk_orchestrators[&sm.id];
-        assert!(matches!(
-            orchestrator.chunk_requests[&PartitionChunkOffset::from(0)].request_state,
-            ChunkRequestState::Pending
-        ));
-        assert!(matches!(
-            orchestrator.chunk_requests[&PartitionChunkOffset::from(1)].request_state,
-            ChunkRequestState::Pending
-        ));
-    }
-}
-
-#[cfg(test)]
 mod peer_chunk_validation_tests {
     use super::chunk_orchestrator::{ChunkRequest, ChunkRequestState};
     use super::peer_bandwidth_manager::PeerBandwidthManager;
@@ -3539,7 +3114,9 @@ mod peer_chunk_validation_tests {
         offset: PartitionChunkOffset,
         peer: IrysAddress,
     ) {
-        let expected_placement = inner.local_placement(storage_module_id, offset);
+        let expected_placement =
+            super::storage_module_by_id(&inner.storage_modules.read().unwrap(), storage_module_id)
+                .and_then(|sm| DataSyncServiceInner::local_placement_in(&sm, offset));
         let orchestrator = inner
             .chunk_orchestrators
             .get_mut(&storage_module_id)
@@ -3553,6 +3130,7 @@ mod peer_chunk_validation_tests {
                 retry_round: 0,
                 ready_since: Instant::now(),
                 local_cache_miss: false,
+                local_miss_retry_at: None,
                 body_in_ingress: false,
                 expected_placement,
             },
@@ -4084,7 +3662,7 @@ mod peer_chunk_validation_tests {
                     let result = if reject.load(Ordering::SeqCst) {
                         Err(ChunkIngressError::Advisory(
                             AdvisoryChunkIngressError::Other(
-                                "fetched chunk has no local storage placement".to_string(),
+                                super::FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG.to_string(),
                             ),
                         ))
                     } else {
@@ -4140,36 +3718,42 @@ mod peer_chunk_validation_tests {
             DataLedger::ThirtyDay,
         ] {
             let (h, _tmp) = route_harness(ledger, true);
-            let expected = h.inner.local_placement(h.sm.id, offset);
+            let expected = DataSyncServiceInner::local_placement_in(&h.sm, offset);
             assert_eq!(
-                h.inner.delivery_route(h.sm.id, expected),
-                super::DeliveryRoute::Direct {
-                    data_root: DataRoot(h.chunk.data_root.0),
-                    tx_offset: h.chunk.tx_offset,
-                    data_size: h.chunk.data_size,
-                },
+                expected,
+                Some((
+                    DataRoot(h.chunk.data_root.0),
+                    h.chunk.tx_offset,
+                    h.chunk.data_size,
+                ))
+            );
+            assert_eq!(
+                h.inner.delivery_route(h.sm.id, expected.is_some()),
+                super::DeliveryRoute::Direct,
                 "{ledger:?} with a placement writes directly"
             );
         }
         let (submit, _tmp_submit) = route_harness(DataLedger::Submit, true);
-        let expected = submit.inner.local_placement(submit.sm.id, offset);
+        let expected = DataSyncServiceInner::local_placement_in(&submit.sm, offset);
         assert_eq!(
-            submit.inner.delivery_route(submit.sm.id, expected),
-            super::DeliveryRoute::Ingress {
-                expected_placement: Some((
-                    DataRoot(submit.chunk.data_root.0),
-                    submit.chunk.tx_offset,
-                    submit.chunk.data_size,
-                )),
-            },
+            expected,
+            Some((
+                DataRoot(submit.chunk.data_root.0),
+                submit.chunk.tx_offset,
+                submit.chunk.data_size,
+            ))
+        );
+        assert_eq!(
+            submit
+                .inner
+                .delivery_route(submit.sm.id, expected.is_some()),
+            super::DeliveryRoute::Ingress,
             "Submit keeps the compact-leaf fence"
         );
         let (unplaced, _tmp_unplaced) = route_harness(DataLedger::ThirtyDay, false);
         assert_eq!(
-            unplaced.inner.delivery_route(unplaced.sm.id, None),
-            super::DeliveryRoute::Ingress {
-                expected_placement: None,
-            },
+            unplaced.inner.delivery_route(unplaced.sm.id, false),
+            super::DeliveryRoute::Ingress,
             "no placement: ingress keeps the missing-index handling"
         );
     }
@@ -4209,8 +3793,9 @@ mod peer_chunk_validation_tests {
     }
 
     /// Ingress can reject a fetched body because this node has no placement
-    /// for it. Data sync requeues the offset as a local failure: it neither
-    /// marks the requested offset stored nor gives the peer success credit.
+    /// for it. Data sync parks the offset in `Blocked(MissingDataRootIndex)`
+    /// without blaming or crediting the peer so immediate slot refill cannot
+    /// spin on an unindexed offset.
     #[tokio::test]
     async fn a_fetched_body_without_a_local_placement_is_not_stored_or_credited() {
         use std::sync::atomic::Ordering;
@@ -4245,11 +3830,18 @@ mod peer_chunk_validation_tests {
         .await
         .expect_err("ingress did not store the fetched body");
 
-        assert!(error.to_string().contains("no local storage placement"));
+        assert!(
+            error
+                .to_string()
+                .contains(super::FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG)
+        );
         assert_eq!(h.ingested.load(Ordering::SeqCst), 1);
         assert!(!h.sm.is_data_write_pending_at(offset));
         let request = &h.inner.chunk_orchestrators[&h.sm.id].chunk_requests[&offset];
-        assert!(matches!(request.request_state, ChunkRequestState::Pending));
+        assert!(matches!(
+            request.request_state,
+            ChunkRequestState::Blocked(super::ChunkBlockReason::MissingDataRootIndex)
+        ));
         assert!(
             !request.excluded.contains(&peer),
             "a missing local placement is not the peer's fault"
@@ -4257,11 +3849,92 @@ mod peer_chunk_validation_tests {
         let peers = h.inner.active_peer_bandwidth_managers.read().unwrap();
         let manager = &peers[&peer];
         assert_eq!(
-            manager.current_bandwidth_bps(),
+            manager.stats.short_term_bandwidth_bps(),
             0,
             "a body ingress did not store earns no byte credit"
         );
-        assert_eq!(manager.consecutive_failures(), 0);
+        assert_eq!(manager.stats.consecutive_failures, 0);
+    }
+
+    /// With `refill_on_release` enabled on a 1-slot peered orchestrator, an
+    /// ingress missing-placement rejection on unindexed offset 0 must park
+    /// offset 0 in `Blocked(MissingDataRootIndex)` so immediate refill advances
+    /// to offset 1 instead of spinning on offset 0.
+    #[tokio::test]
+    async fn peered_missing_placement_blocks_instead_of_spinning_refill() {
+        use std::sync::atomic::Ordering;
+
+        let offset0 = PartitionChunkOffset::from(0_u32);
+        let offset1 = PartitionChunkOffset::from(1_u32);
+        let peer = IrysAddress::from([10_u8; 20]);
+        let (mut h, _tmp) = route_harness(DataLedger::Submit, false);
+        h.inner.refill_on_release = true;
+
+        let mut manager = super::peer_bandwidth_manager::PeerBandwidthManager::new(
+            &peer,
+            &PeerListItem {
+                mining_address: peer,
+                ..Default::default()
+            },
+            &h.inner.config,
+        );
+        manager.set_max_concurrency(1);
+        manager.partition_assignments = h.sm.partition_assignment().into_iter().collect();
+        h.inner
+            .active_peer_bandwidth_managers
+            .write()
+            .unwrap()
+            .insert(peer, manager);
+        let orch = h.inner.chunk_orchestrators.get_mut(&h.sm.id).unwrap();
+        orch.add_peer(peer);
+        orch.queue_pending_for_test(offset1);
+        mark_requested(&mut h.inner, h.sm.id, offset0, peer);
+        h.inner
+            .active_peer_bandwidth_managers
+            .write()
+            .unwrap()
+            .get_mut(&peer)
+            .unwrap()
+            .stats
+            .record_request_started();
+
+        h.reject_ingress.store(true, Ordering::SeqCst);
+        h.inner
+            .on_chunk_completed(
+                h.sm.id,
+                offset0,
+                peer,
+                ChunkFormat::Unpacked(h.chunk.clone()),
+            )
+            .expect("on_chunk_completed");
+        let (msg, _span) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), h.data_sync_rx.recv())
+                .await
+                .expect("ChunkIngressed arrives")
+                .expect("channel open")
+                .into_parts();
+        h.inner
+            .handle_message(msg)
+            .await
+            .expect("handle_message logs error and refills");
+
+        let orch = &h.inner.chunk_orchestrators[&h.sm.id];
+        assert!(
+            matches!(
+                orch.chunk_requests[&offset0].request_state,
+                ChunkRequestState::Blocked(super::ChunkBlockReason::MissingDataRootIndex)
+            ),
+            "unindexed offset 0 must block instead of spinning on refill, got {:?}",
+            orch.chunk_requests[&offset0].request_state
+        );
+        assert!(
+            matches!(
+                orch.chunk_requests[&offset1].request_state,
+                ChunkRequestState::Requested(addr, _) if addr == peer
+            ),
+            "refill must advance to offset 1 instead of starving behind offset 0, got {:?}",
+            orch.chunk_requests[&offset1].request_state
+        );
     }
 
     /// Chunk ingress answers `Ok` to a duplicate while another write occupies
@@ -4341,7 +4014,7 @@ mod peer_chunk_validation_tests {
             &peer_item,
             &h.inner.config,
         );
-        manager.on_chunk_request_started();
+        manager.stats.record_request_started();
         h.inner
             .active_peer_bandwidth_managers
             .write()
@@ -4349,7 +4022,7 @@ mod peer_chunk_validation_tests {
             .insert(peer, manager);
 
         mark_requested(&mut h.inner, h.sm.id, offset, peer);
-        let requested_placement = h.inner.local_placement(h.sm.id, offset);
+        let requested_placement = DataSyncServiceInner::local_placement_in(&h.sm, offset);
         assert_eq!(
             requested_placement,
             Some((h.chunk.data_root, h.chunk.tx_offset, h.chunk.data_size))
@@ -4380,7 +4053,7 @@ mod peer_chunk_validation_tests {
         )
         .expect("index replacement placement");
         assert_ne!(
-            h.inner.local_placement(h.sm.id, offset),
+            DataSyncServiceInner::local_placement_in(&h.sm, offset),
             requested_placement,
             "the response arrives after the placement moved"
         );
@@ -4424,8 +4097,8 @@ mod peer_chunk_validation_tests {
         assert!(matches!(request.request_state, ChunkRequestState::Pending));
         let managers = h.inner.active_peer_bandwidth_managers.read().unwrap();
         let manager = managers.get(&peer).expect("peer manager");
-        assert_eq!(manager.consecutive_failures(), 0, "no peer score cut");
-        assert_eq!(manager.total_failures(), 0, "no peer failure recorded");
+        assert_eq!(manager.stats.consecutive_failures, 0, "no peer score cut");
+        assert_eq!(manager.stats.total_failures, 0, "no peer failure recorded");
     }
 
     /// Submit uses ingress for its compact-leaf fence, but a body still has
@@ -4657,9 +4330,9 @@ mod peer_chunk_validation_tests {
         let managers = inner.active_peer_bandwidth_managers.read().unwrap();
         let manager = &managers[&peer];
         (
-            manager.consecutive_failures(),
-            manager.total_failures(),
-            manager.health_score(),
+            manager.stats.consecutive_failures,
+            manager.stats.total_failures,
+            manager.stats.health_score(),
         )
     }
 
@@ -5112,7 +4785,7 @@ mod residual_scan_tests {
         }
 
         let started = Instant::now();
-        let roots = DataSyncServiceInner::residual_data_commitments_in_caller(&sm);
+        let roots = DataSyncServiceInner::residual_data_commitments_for_proof_lookup(&sm);
         let elapsed = started.elapsed();
         eprintln!("scale_residual roots={} elapsed={elapsed:?}", roots.len());
         assert!(
@@ -5268,6 +4941,7 @@ mod assignment_follow_tests {
                     retry_round: 1,
                     ready_since: Instant::now(),
                     local_cache_miss: false,
+                    local_miss_retry_at: None,
                     body_in_ingress: false,
                     expected_placement: None,
                 },
@@ -5462,10 +5136,10 @@ mod assignment_follow_tests {
             .get(&peer)
             .expect("the connected peer keeps its bandwidth manager");
         (
-            manager.active_requests(),
-            manager.available_concurrency(),
-            manager.consecutive_failures(),
-            manager.total_failures(),
+            manager.stats.active_requests,
+            manager.stats.available_concurrency(),
+            manager.stats.consecutive_failures,
+            manager.stats.total_failures,
         )
     }
 
@@ -5489,6 +5163,7 @@ mod assignment_follow_tests {
                     retry_round: 0,
                     ready_since: Instant::now(),
                     local_cache_miss: false,
+                    local_miss_retry_at: None,
                     body_in_ingress: false,
                     expected_placement: None,
                 },
@@ -5571,7 +5246,8 @@ mod assignment_follow_tests {
             .unwrap()
             .get_mut(&assignee)
             .unwrap()
-            .on_chunk_request_started();
+            .stats
+            .record_request_started();
         inner
             .chunk_orchestrators
             .get_mut(&sm_id)
@@ -5615,7 +5291,8 @@ mod assignment_follow_tests {
                 .unwrap()
                 .get_mut(&assignee)
                 .unwrap()
-                .on_chunk_request_started();
+                .stats
+                .record_request_started();
         }
         // Another module on this node holds one slot. This orchestrator must
         // not release it.
@@ -5625,7 +5302,8 @@ mod assignment_follow_tests {
             .unwrap()
             .get_mut(&assignee)
             .unwrap()
-            .on_chunk_request_started();
+            .stats
+            .record_request_started();
         let saturated = usize::try_from(allowance).expect("allowance fits usize") + 1;
         assert_eq!(
             peer_slot_counts(&inner, assignee),
@@ -5678,12 +5356,6 @@ mod assignment_follow_tests {
             sm_id,
             1_003,
             ChunkRequestState::Blocked(crate::data_sync_service::chunk_orchestrator::ChunkBlockReason::MissingDataRootIndex),
-        );
-        insert_request(
-            &mut inner,
-            sm_id,
-            1_004,
-            ChunkRequestState::HeldByBodyWorker,
         );
 
         let publish_slot = PartitionAssignment {
@@ -5753,7 +5425,8 @@ mod assignment_follow_tests {
             .unwrap()
             .get_mut(&assignee)
             .unwrap()
-            .on_chunk_request_started();
+            .stats
+            .record_request_started();
         assert_eq!(peer_slot_counts(&inner, assignee).0, 2);
         set_live_assignment(&sm, None, None);
         inner

@@ -6,7 +6,7 @@ use irys_actors::{
     block_validation::{PreValidationError, ValidationError},
     shadow_tx_generator::PublishLedgerWithTxs,
 };
-use irys_config::submodules::StorageSubmodulesConfig;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     BoundedFee, DataLedger, DataTransactionHeader, IrysBlockHeader, NodeConfig, U256,
     UnixTimestamp, hardfork_config::Cascade,

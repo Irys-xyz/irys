@@ -22,17 +22,18 @@ use crate::{
 use crate::{CommitmentTransaction, IrysAddress, SystemLedger};
 use crate::{IrysTransactionCommon as _, decode_rlp_version, encode_rlp_version};
 
+use crate::versioning::impl_integer_tagged;
 use alloy_primitives::map::foldhash::HashSet;
 use alloy_primitives::{B256, TxHash, keccak256};
-use alloy_rlp::{Encodable, RlpDecodable, RlpEncodable};
+use alloy_rlp::{Encodable as _, RlpDecodable, RlpEncodable};
 use derive_more::Display;
-use irys_macros_integer_tagged::IntegerTagged;
 
 #[cfg(feature = "db")]
 use reth_db::DatabaseError;
 #[cfg(feature = "db")]
 use reth_db::table::{Decode, Encode};
 use reth_primitives_traits::Header;
+#[cfg(any(test, feature = "test-utils"))]
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -182,13 +183,15 @@ impl VDFLimiterInfo {
     }
 }
 
-#[derive(Clone, Debug, Eq, IntegerTagged, PartialEq, Display)]
+#[derive(Clone, Debug, Eq, PartialEq, Display)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[integer_tagged(tag = "version")]
 pub enum IrysBlockHeader {
-    #[integer_tagged(version = 1)]
     V1(IrysBlockHeaderV1),
 }
+
+impl_integer_tagged!(IrysBlockHeader, tag = "version", {
+    1 => V1(IrysBlockHeaderV1),
+});
 
 impl Default for IrysBlockHeader {
     fn default() -> Self {
@@ -277,6 +280,7 @@ impl alloy_rlp::Decodable for IrysBlockHeader {
 
 impl IrysBlockHeader {
     /// Create a new mock header wrapped in the versioned wrapper
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new_mock_header() -> Self {
         Self::V1(IrysBlockHeaderV1::new_mock_header())
     }
@@ -307,16 +311,6 @@ impl IrysBlockHeader {
                 signature_valid && block_hash_valid
             }
         }
-    }
-
-    /// Get the chunk hash (convenience method)
-    pub fn chunk_hash(&self) -> H256 {
-        self.chunk_hash
-    }
-
-    /// Get the timestamp (convenience method)
-    pub fn timestamp(&self) -> UnixTimestampMs {
-        self.timestamp
     }
 
     /// Get the timestamp as seconds (convenience for hardfork comparisons)
@@ -534,14 +528,6 @@ impl IrysBlockHeaderV1 {
         self.height == 0
     }
 
-    /// Proxy method for `Encodable::encode`
-    ///
-    /// Packs all the header data into a byte buffer, using RLP encoding.
-    pub fn digest_for_signing(&self, buf: &mut dyn alloy_rlp::BufMut) {
-        // Using trait directly because `reth_db_api` also has an `encode` method.
-        Encodable::encode(&self, buf);
-    }
-
     /// Returns a borrowed slice of commitment ledger transaction IDs.
     pub fn commitment_tx_ids(&self) -> &[H256] {
         self.system_ledgers
@@ -616,8 +602,6 @@ impl PoaData {
         self.data_path.is_some() && self.tx_path.is_some() && self.ledger_id.is_some()
     }
 }
-
-pub type TxRoot = H256;
 
 #[derive(
     Default,
@@ -842,6 +826,7 @@ pub fn compute_solution_hash(
 }
 
 impl IrysBlockHeaderV1 {
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new_mock_header() -> Self {
         use std::str::FromStr as _;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1043,16 +1028,6 @@ impl DataLedger {
         matches!(self, Self::Publish | Self::OneYear | Self::ThirtyDay)
     }
 
-    /// Term ledgers share expiry/lifecycle mechanics.
-    pub fn is_term_ledger(&self) -> bool {
-        matches!(self, Self::Submit | Self::OneYear | Self::ThirtyDay)
-    }
-
-    /// Submit is the internal staging ledger for Publish.
-    pub fn is_staging_submit(&self) -> bool {
-        matches!(self, Self::Submit)
-    }
-
     fn from_u32(value: u32) -> Option<Self> {
         match value {
             0 => Some(Self::Publish),
@@ -1154,6 +1129,7 @@ pub struct LedgerIndexItem {
 
 // Used exclusively for reading to and from the block_index file, can be removed
 // after all nodes have mdbx based block_index's
+#[cfg(any(test, feature = "test-utils"))]
 impl LedgerIndexItem {
     fn to_bytes(&self) -> [u8; 40] {
         // Fixed size of 40 bytes
@@ -1161,20 +1137,6 @@ impl LedgerIndexItem {
         bytes[0..8].copy_from_slice(&self.total_chunks.to_le_bytes()); // First 8 bytes
         bytes[8..40].copy_from_slice(self.tx_root.as_bytes()); // Next 32 bytes
         bytes
-    }
-
-    fn from_bytes(bytes: &[u8]) -> Self {
-        let mut item = Self::default();
-
-        // Read ledger size (first 8 bytes)
-        let mut size_bytes = [0_u8; 8];
-        size_bytes.copy_from_slice(&bytes[0..8]);
-        item.total_chunks = u64::from_le_bytes(size_bytes);
-
-        // Read tx root (next 32 bytes)
-        item.tx_root = H256::from_slice(&bytes[8..40]);
-
-        item
     }
 }
 
@@ -1198,6 +1160,7 @@ impl IndexMut<DataLedger> for Vec<LedgerIndexItem> {
 
 impl BlockIndexItem {
     // Serialize the BlockIndexItem to bytes
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(33 + self.ledgers.len() * 40);
 
@@ -1211,27 +1174,6 @@ impl BlockIndexItem {
         }
 
         bytes
-    }
-
-    // Deserialize bytes to BlockIndexItem
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        let mut item = Self {
-            block_hash: H256::from_slice(&bytes[0..32]),
-            num_ledgers: bytes[32],
-            ..Default::default()
-        };
-
-        // Read ledger items
-        let num_ledgers = item.num_ledgers as usize;
-        item.ledgers = Vec::with_capacity(num_ledgers);
-
-        for i in 0..num_ledgers {
-            let start = 33 + (i * 40);
-            let ledger_bytes = &bytes[start..start + 40];
-            item.ledgers.push(LedgerIndexItem::from_bytes(ledger_bytes));
-        }
-
-        item
     }
 }
 
@@ -1291,6 +1233,7 @@ pub struct BlockBody {
 /// because `BlockBody` vecs may be flattened from a `HashMap` with nondeterministic
 /// iteration order.
 /// Note: expensive due to the above, but this is only used in fixture testing
+#[cfg(any(test, feature = "test-utils"))]
 pub fn cmp_block_body(a: &BlockBody, b: &BlockBody) -> bool {
     if a.block_hash != b.block_hash
         || a.data_transactions.len() != b.data_transactions.len()
@@ -1330,35 +1273,6 @@ impl BlockBody {
         }
 
         true
-    }
-    pub fn tx_ids_match_the_header(&self, header: &IrysBlockHeader) -> eyre::Result<bool> {
-        let res = self.verify_tx_signatures();
-
-        if !res {
-            return Ok(false);
-        }
-
-        let expected_commitment_tx_ids: HashSet<H256> =
-            header.commitment_tx_ids().iter().copied().collect();
-        let expected_data_tx_ids: HashSet<H256> = header
-            .data_ledgers
-            .iter()
-            .flat_map(|ledger| ledger.tx_ids.0.iter().copied())
-            .collect();
-
-        let actual_commitment_tx_ids: HashSet<H256> = self
-            .commitment_transactions
-            .iter()
-            .map(super::transaction::IrysTransactionCommon::id)
-            .collect();
-        let actual_data_tx_ids: HashSet<H256> = self
-            .data_transactions
-            .iter()
-            .map(super::transaction::IrysTransactionCommon::id)
-            .collect();
-
-        Ok(expected_commitment_tx_ids == actual_commitment_tx_ids
-            && expected_data_tx_ids == actual_data_tx_ids)
     }
 }
 
@@ -1726,7 +1640,7 @@ mod tests {
 
         // action
         let mut buffer = vec![];
-        Encodable::encode(&data, &mut buffer);
+        alloy_rlp::Encodable::encode(&data, &mut buffer);
         let decoded = Decodable::decode(&mut buffer.as_slice()).unwrap();
 
         // Assert
@@ -2345,73 +2259,6 @@ mod tests {
             },
         ];
         let _ = &items[DataLedger::OneYear];
-    }
-
-    #[test]
-    fn test_block_index_item_roundtrip_with_four_ledgers() {
-        let item = BlockIndexItem {
-            block_hash: H256::random(),
-            num_ledgers: 4,
-            ledgers: vec![
-                LedgerIndexItem {
-                    total_chunks: 100,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::Publish,
-                },
-                LedgerIndexItem {
-                    total_chunks: 200,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::Submit,
-                },
-                LedgerIndexItem {
-                    total_chunks: 300,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::OneYear,
-                },
-                LedgerIndexItem {
-                    total_chunks: 400,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::ThirtyDay,
-                },
-            ],
-        };
-        let bytes = item.to_bytes();
-        let restored = BlockIndexItem::from_bytes(&bytes);
-        assert_eq!(restored.num_ledgers, 4);
-        assert_eq!(restored.block_hash, item.block_hash);
-        assert_eq!(restored.ledgers.len(), 4);
-        assert_eq!(restored.ledgers[0].total_chunks, 100);
-        assert_eq!(restored.ledgers[0].tx_root, item.ledgers[0].tx_root);
-        assert_eq!(restored.ledgers[1].total_chunks, 200);
-        assert_eq!(restored.ledgers[2].total_chunks, 300);
-        assert_eq!(restored.ledgers[3].total_chunks, 400);
-        assert_eq!(restored.ledgers[3].tx_root, item.ledgers[3].tx_root);
-    }
-
-    #[test]
-    fn test_block_index_item_roundtrip_with_two_ledgers() {
-        let item = BlockIndexItem {
-            block_hash: H256::random(),
-            num_ledgers: 2,
-            ledgers: vec![
-                LedgerIndexItem {
-                    total_chunks: 100,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::Publish,
-                },
-                LedgerIndexItem {
-                    total_chunks: 200,
-                    tx_root: H256::random(),
-                    ledger: DataLedger::Submit,
-                },
-            ],
-        };
-        let bytes = item.to_bytes();
-        let restored = BlockIndexItem::from_bytes(&bytes);
-        assert_eq!(restored.num_ledgers, 2);
-        assert_eq!(restored.ledgers.len(), 2);
-        assert_eq!(restored.ledgers[0].total_chunks, 100);
-        assert_eq!(restored.ledgers[1].total_chunks, 200);
     }
 
     #[test]

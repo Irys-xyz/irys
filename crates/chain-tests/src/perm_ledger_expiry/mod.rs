@@ -1,8 +1,8 @@
 use crate::utils::IrysNodeTest;
 use alloy_genesis::GenesisAccount;
 use alloy_rpc_types_eth::TransactionTrait as _;
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_reth_node_bridge::irys_reth::shadow_tx::{ShadowTransaction, TransactionPacket};
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     DataLedger, NodeConfig, U256, UnixTimestamp, hardfork_config::Cascade, irys::IrysSigner,
 };

@@ -1,0 +1,30 @@
+[package]
+name = "irys-db-bench"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "submodule-index-bench"
+path = "src/bin/submodule_index_bench.rs"
+
+[[bin]]
+name = "tx-path-derive-bench"
+path = "src/bin/tx_path_derive_bench.rs"
+
+[dependencies]
+eyre.workspace = true
+irys-database = { workspace = true, features = ["bench"] }
+irys-types = { workspace = true, features = ["test-utils"] }
+rayon.workspace = true
+
+[dev-dependencies]
+workspace-hack.workspace = true
+irys-database = { workspace = true, features = ["test-utils"] }
+irys-types = { workspace = true, features = ["test-utils"] }
+irys-data-tree.workspace = true
+irys-testing-utils.workspace = true
+
+[lints]
+workspace = true

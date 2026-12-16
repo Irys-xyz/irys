@@ -297,7 +297,20 @@ impl Inner {
     ///   winding-down mempool.
     #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?txid))]
     async fn mark_unpromoted_in_mempool(&self, txid: H256) -> Result<(), MempoolError> {
-        match self.mempool_state.clear_promoted_height(txid).await {
+        match self
+            .mempool_state
+            .try_write(|state| {
+                if let Some(wrapped_header) = state.valid_submit_ledger_tx.get_mut(&txid) {
+                    wrapped_header.metadata_mut().promoted_height = None;
+                    state.recent_valid_tx.put(txid, ());
+                    tracing::debug!(tx.id = %txid, "Cleared promoted_height in mempool");
+                    true
+                } else {
+                    false
+                }
+            })
+            .await
+        {
             Ok(true) => Ok(()),
             Ok(false) => {
                 tracing::debug!(tx.id = %txid, "Tx not in mempool; leaving unchanged");
@@ -409,7 +422,12 @@ impl Inner {
 
         // Phase 1: Snapshot all txs under a single read lock each
         let data_txs = self.mempool_state.all_valid_submit_ledgers_cloned().await;
-        let commitment_txs_by_addr = self.mempool_state.all_valid_commitment_txs_cloned().await;
+        let commitment_txs_by_addr = self
+            .mempool_state
+            .read_or("all_valid_commitment_txs_cloned", HashMap::new, |g| {
+                g.valid_commitment_tx.clone()
+            })
+            .await;
 
         // Phase 2: Evaluate expiry
         let mut expired_data: Vec<(H256, H256)> = Vec::new();
@@ -580,7 +598,12 @@ impl Inner {
         for id in orphaned_commitment_tx_ids.iter() {
             match self
                 .mempool_state
-                .clear_commitment_tx_included_height(*id)
+                .try_write(|state| {
+                    state
+                        .find_commitment_mut(id)
+                        .map(|tx| tx.metadata_mut().included_height = None)
+                        .is_some()
+                })
                 .await
             {
                 Ok(true) => {
@@ -672,10 +695,16 @@ impl Inner {
         // Clear included_height for orphaned term transactions. On contention,
         // abort: signal_fatal_shutdown is in flight and continuing would queue
         // more contended writes.
-        for tx_id in orphaned_term_txs.iter().copied() {
+        for tx_id in &orphaned_term_txs {
             match self
                 .mempool_state
-                .clear_data_tx_included_height(tx_id)
+                .try_write(|state| {
+                    state
+                        .valid_submit_ledger_tx
+                        .get_mut(tx_id)
+                        .map(|wrapped_tx| wrapped_tx.metadata_mut().included_height = None)
+                        .is_some()
+                })
                 .await
             {
                 Ok(true) => {
@@ -837,7 +866,20 @@ impl Inner {
                 // update entry — propagate LockContention so the lifecycle
                 // shutdown signal is observed; signal_fatal_shutdown is
                 // already triggered by the wrapper, just stop iterating.
-                if let Err(e) = self.mempool_state.update_submit_transaction(tx).await {
+                if let Err(e) = self
+                    .mempool_state
+                    .try_write(|guard| {
+                        guard
+                            .valid_submit_ledger_tx
+                            .entry(tx.id)
+                            .and_modify(|existing| {
+                                let merged_metadata = existing.metadata().merge(tx.metadata());
+                                *existing = tx;
+                                existing.set_metadata(merged_metadata);
+                            });
+                    })
+                    .await
+                {
                     warn!(
                         ?e,
                         ?txid,

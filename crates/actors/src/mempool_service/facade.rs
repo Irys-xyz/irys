@@ -65,6 +65,30 @@ impl MempoolServiceFacadeImpl {
     pub fn new(service: UnboundedSender<Traced<MempoolServiceMessage>>) -> Self {
         Self { service }
     }
+
+    async fn send_request<T, E>(
+        &self,
+        make_msg: impl FnOnce(tokio::sync::oneshot::Sender<Result<T, E>>) -> MempoolServiceMessage,
+        on_send_err: impl FnOnce() -> E,
+        on_recv_err: impl FnOnce() -> E,
+    ) -> Result<T, E> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.service
+            .send_traced(make_msg(tx))
+            .map_err(|_| on_send_err())?;
+        rx.await.map_err(|_| on_recv_err())?
+    }
+
+    async fn send_eyre<T>(
+        &self,
+        make_msg: impl FnOnce(tokio::sync::oneshot::Sender<T>) -> MempoolServiceMessage,
+    ) -> eyre::Result<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.service
+            .send_traced(make_msg(tx))
+            .map_err(|send_error| eyre!("{send_error:?}"))?;
+        rx.await.map_err(|recv_error| eyre!("{recv_error:?}"))
+    }
 }
 
 impl From<&ServiceSenders> for MempoolServiceFacadeImpl {
@@ -75,171 +99,113 @@ impl From<&ServiceSenders> for MempoolServiceFacadeImpl {
     }
 }
 
+const MEMPOOL_CHANNEL_CLOSED: &str = "Mempool service dropped the request (channel closed)";
+
 #[async_trait::async_trait]
 impl MempoolFacade for MempoolServiceFacadeImpl {
     async fn handle_data_transaction_ingress_api(
         &self,
         tx_header: DataTransactionHeader,
     ) -> Result<(), TxIngressError> {
-        let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
         let tx_id = tx_header.id;
-        self.service
-            .send_traced(MempoolServiceMessage::IngestDataTxFromApi(
-                tx_header, oneshot_tx,
-            ))
-            .map_err(|_| {
-                TxIngressError::Other(format!("Error sending TxIngressMessage for tx {}", tx_id))
-            })?;
-
-        oneshot_rx.await.map_err(|_| {
-            TxIngressError::Other(
-                "Mempool service dropped the request (channel closed)".to_string(),
-            )
-        })?
+        self.send_request(
+            |tx| MempoolServiceMessage::IngestDataTxFromApi(tx_header, tx),
+            || TxIngressError::Other(format!("Error sending TxIngressMessage for tx {tx_id}")),
+            || TxIngressError::Other(MEMPOOL_CHANNEL_CLOSED.to_string()),
+        )
+        .await
     }
 
     async fn handle_data_transaction_ingress_gossip(
         &self,
         tx_header: DataTransactionHeader,
     ) -> Result<(), TxIngressError> {
-        let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
         let tx_id = tx_header.id;
-        self.service
-            .send_traced(MempoolServiceMessage::IngestDataTxFromGossip(
-                tx_header, oneshot_tx,
-            ))
-            .map_err(|_| {
-                TxIngressError::Other(format!("Error sending TxIngressMessage for tx {}", tx_id))
-            })?;
-
-        oneshot_rx.await.map_err(|_| {
-            TxIngressError::Other(
-                "Mempool service dropped the request (channel closed)".to_string(),
-            )
-        })?
+        self.send_request(
+            |tx| MempoolServiceMessage::IngestDataTxFromGossip(tx_header, tx),
+            || TxIngressError::Other(format!("Error sending TxIngressMessage for tx {tx_id}")),
+            || TxIngressError::Other(MEMPOOL_CHANNEL_CLOSED.to_string()),
+        )
+        .await
     }
 
     async fn handle_commitment_transaction_ingress_api(
         &self,
         commitment_tx: CommitmentTransaction,
     ) -> Result<(), TxIngressError> {
-        let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
         let tx_id = commitment_tx.id();
-        self.service
-            .send_traced(MempoolServiceMessage::IngestCommitmentTxFromApi(
-                commitment_tx,
-                oneshot_tx,
-            ))
-            .map_err(|_| {
+        self.send_request(
+            |tx| MempoolServiceMessage::IngestCommitmentTxFromApi(commitment_tx, tx),
+            || {
                 TxIngressError::Other(format!(
-                    "Error sending CommitmentTxIngressMessage for tx {}",
-                    tx_id
+                    "Error sending CommitmentTxIngressMessage for tx {tx_id}"
                 ))
-            })?;
-
-        oneshot_rx.await.map_err(|_| {
-            TxIngressError::Other(
-                "Mempool service dropped the request (channel closed)".to_string(),
-            )
-        })?
+            },
+            || TxIngressError::Other(MEMPOOL_CHANNEL_CLOSED.to_string()),
+        )
+        .await
     }
 
     async fn handle_commitment_transaction_ingress_gossip(
         &self,
         commitment_tx: CommitmentTransaction,
     ) -> Result<(), TxIngressError> {
-        let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
         let tx_id = commitment_tx.id();
-        self.service
-            .send_traced(MempoolServiceMessage::IngestCommitmentTxFromGossip(
-                commitment_tx,
-                oneshot_tx,
-            ))
-            .map_err(|_| {
+        self.send_request(
+            |tx| MempoolServiceMessage::IngestCommitmentTxFromGossip(commitment_tx, tx),
+            || {
                 TxIngressError::Other(format!(
-                    "Error sending CommitmentTxIngressMessage for tx {}",
-                    tx_id
+                    "Error sending CommitmentTxIngressMessage for tx {tx_id}"
                 ))
-            })?;
-
-        oneshot_rx.await.map_err(|_| {
-            TxIngressError::Other(
-                "Mempool service dropped the request (channel closed)".to_string(),
-            )
-        })?
+            },
+            || TxIngressError::Other(MEMPOOL_CHANNEL_CLOSED.to_string()),
+        )
+        .await
     }
 
     async fn is_known_data_transaction(&self, tx_id: H256) -> Result<TxKnownStatus, TxReadError> {
-        let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
-        self.service
-            .send_traced(MempoolServiceMessage::DataTxExists(tx_id, oneshot_tx))
-            .map_err(|_| {
-                TxReadError::Other(format!("Error sending TxExistenceQuery for tx {}", tx_id))
-            })?;
-
-        oneshot_rx.await.map_err(|_| {
-            TxReadError::Other("Mempool service dropped the request (channel closed)".to_string())
-        })?
+        self.send_request(
+            |tx| MempoolServiceMessage::DataTxExists(tx_id, tx),
+            || TxReadError::Other(format!("Error sending TxExistenceQuery for tx {tx_id}")),
+            || TxReadError::Other(MEMPOOL_CHANNEL_CLOSED.to_string()),
+        )
+        .await
     }
 
     async fn is_known_commitment_transaction(
         &self,
         tx_id: H256,
     ) -> Result<TxKnownStatus, TxReadError> {
-        let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
-        self.service
-            .send_traced(MempoolServiceMessage::CommitmentTxExists(tx_id, oneshot_tx))
-            .map_err(|_| {
-                TxReadError::Other(format!("Error sending TxExistenceQuery for tx {}", tx_id))
-            })?;
-
-        oneshot_rx.await.map_err(|_| {
-            TxReadError::Other("Mempool service dropped the request (channel closed)".to_string())
-        })?
+        self.send_request(
+            |tx| MempoolServiceMessage::CommitmentTxExists(tx_id, tx),
+            || TxReadError::Other(format!("Error sending TxExistenceQuery for tx {tx_id}")),
+            || TxReadError::Other(MEMPOOL_CHANNEL_CLOSED.to_string()),
+        )
+        .await
     }
 
     async fn remove_from_blacklist(&self, tx_ids: Vec<H256>) -> eyre::Result<()> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.service
-            .send_traced(MempoolServiceMessage::RemoveFromBlacklist(tx_ids, tx))
-            .map_err(|send_error| eyre!("{send_error:?}"))?;
-
-        rx.await.map_err(|recv_error| eyre!("{recv_error:?}"))
+        self.send_eyre(|tx| MempoolServiceMessage::RemoveFromBlacklist(tx_ids, tx))
+            .await
     }
 
     async fn get_stake_and_pledge_whitelist(&self) -> eyre::Result<HashSet<IrysAddress>> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.service
-            .send_traced(MempoolServiceMessage::CloneStakeAndPledgeWhitelist(tx))
-            .map_err(|send_error| eyre!("{send_error:?}"))?;
-
-        rx.await.map_err(|recv_error| eyre!("{recv_error:?}"))
+        self.send_eyre(MempoolServiceMessage::CloneStakeAndPledgeWhitelist)
+            .await
     }
 
     async fn update_stake_and_pledge_whitelist(
         &self,
         new_whitelist: HashSet<IrysAddress>,
     ) -> eyre::Result<()> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.service
-            .send_traced(MempoolServiceMessage::UpdateStakeAndPledgeWhitelist(
-                new_whitelist,
-                tx,
-            ))
-            .map_err(|send_error| eyre!("{send_error:?}"))?;
-
-        rx.await.map_err(|recv_error| eyre!("{recv_error:?}"))
+        self.send_eyre(|tx| MempoolServiceMessage::UpdateStakeAndPledgeWhitelist(new_whitelist, tx))
+            .await
     }
 
     async fn get_internal_read_guard(&self) -> eyre::Result<MempoolReadGuard> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.service
-            .send_traced(MempoolServiceMessage::GetReadGuard(tx))
-            .map_err(|send_error| eyre!("{send_error:?}"))?;
-
         // Channel closure here means the mempool service has stopped; this lightweight
         // message doesn't go through the semaphore so timeout is not expected.
-        rx.await.map_err(|recv_error| eyre!("{recv_error:?}"))
+        self.send_eyre(MempoolServiceMessage::GetReadGuard).await
     }
 }
 

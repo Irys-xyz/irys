@@ -488,20 +488,20 @@ impl ValidationService {
     ) -> (TokioServiceHandle, Arc<AtomicBool>) {
         info!("Spawning validation service");
 
-        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-
         let config = config.clone();
         let service_senders = service_senders.clone();
         let reorg_rx = service_senders.subscribe_reorgs();
         let block_state_rx = service_senders.subscribe_block_state_updates();
         let validation_enabled = Arc::new(AtomicBool::new(true));
         let validation_enabled_clone = validation_enabled.clone();
-
         let rt_handle = runtime_handle.clone();
-        let handle = runtime_handle.spawn(
-            async move {
+
+        let service_handle = crate::services::spawn_service_task(
+            "validation_service",
+            &runtime_handle,
+            |shutdown| async move {
                 let validation_service = Self {
-                    shutdown: shutdown_rx,
+                    shutdown,
                     msg_rx: rx,
                     reorg_rx,
                     block_state_rx,
@@ -530,15 +530,8 @@ impl ValidationService {
                     .in_current_span()
                     .await
                     .expect("validation service encountered an irrecoverable error")
-            }
-            .in_current_span(),
+            },
         );
-
-        let service_handle = TokioServiceHandle {
-            name: "validation_service".to_string(),
-            handle,
-            shutdown_signal: shutdown_tx,
-        };
 
         (service_handle, validation_enabled)
     }

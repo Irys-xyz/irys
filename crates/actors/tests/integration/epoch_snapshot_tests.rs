@@ -1,4 +1,3 @@
-use irys_config::StorageSubmodulesConfig;
 use irys_database::{
     DatabaseProviderTestExt as _, add_genesis_commitments, add_test_commitments,
     add_test_commitments_for_signer, db::IrysDatabaseExt as _,
@@ -9,6 +8,7 @@ use irys_domain::{
 };
 use irys_testing_utils::utils::TempDirBuilder;
 use irys_types::Config;
+use irys_types::StorageSubmodulesConfig;
 use irys_types::UnixTimestampMs;
 use irys_types::irys::IrysSigner;
 use irys_types::{

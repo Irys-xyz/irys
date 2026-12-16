@@ -32,9 +32,3 @@ impl From<IrysPrecompileOffsets> for Address {
         val.to_address()
     }
 }
-
-pub const PD_PRECOMPILE_ADDRESS: Address = IrysPrecompileOffsets::ProgrammableData.to_address();
-
-pub const PD_COST_PER_CHUNK: u64 = 5_000;
-
-pub const ACCESS_KEY_NOP: u64 = 16 * 32; // 16 gas per byte, 32 bytes - same pricing as calldata (as it bloats the block about as much)

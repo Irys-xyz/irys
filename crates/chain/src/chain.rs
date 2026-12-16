@@ -7,10 +7,7 @@ use eyre::{Context as _, OptionExt as _};
 use futures::FutureExt as _;
 use irys_actors::{
     BlockValidationTracker, DataSyncService, StorageModuleService, StorageModuleServiceMessage,
-    block_discovery::{
-        BlockDiscoveryFacadeImpl, BlockDiscoveryMessage, BlockDiscoveryService,
-        BlockDiscoveryServiceInner,
-    },
+    block_discovery::{BlockDiscoveryFacadeImpl, BlockDiscoveryServiceInner},
     block_migration_service::BlockMigrationService,
     block_producer::BlockProducerCommand,
     block_tree_service::{BlockTreeLifecycleTimestamps, BlockTreeService, BlockTreeServiceMessage},
@@ -21,7 +18,6 @@ use irys_actors::{
         },
     },
     chunk_fetcher::{ChunkFetcherFactory, HttpChunkFetcher},
-    chunk_migration_service::ChunkMigrationService,
     mempool_guard::MempoolReadGuard,
     mempool_service::{MempoolService, MempoolServiceFacadeImpl},
     mining_bus::{MiningBus, MiningBusBroadcaster},
@@ -34,10 +30,12 @@ use irys_actors::{
     validation_service::ValidationService,
 };
 use irys_api_server::{API_VERSION, ApiState, create_listener, run_server};
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_database::DatabaseProvider;
 use irys_database::database;
 use irys_database::db::{IrysDatabaseExt as _, RethDbWrapper};
+use irys_database::irys_consensus_data_db::{
+    open_or_create_irys_cache_data_db_with_args, open_or_create_irys_consensus_data_db_with_args,
+};
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_domain::forkchoice_markers::ForkChoiceMarkers;
 use irys_domain::{
@@ -57,12 +55,10 @@ use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_reth_node_bridge::node::{NodeProvider, RethNode, RethNodeHandle};
 pub use irys_reth_node_bridge::node::{RethNodeAddOns, RethNodeProvider};
 use irys_reward_curve::HalvingCurve;
-use irys_storage::irys_consensus_data_db::{
-    open_or_create_irys_cache_data_db_with_args, open_or_create_irys_consensus_data_db_with_args,
-};
 use irys_types::BlockHash;
 use irys_types::ToBase58 as _;
 use irys_types::chainspec::irys_chain_spec;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     BlockBody, CommitmentTransaction, Config, ConsensusOptions, CorePinning, H256, IrysBlockHeader,
     IrysPeerId, NodeConfig, NodeMode, OracleConfig, PeerNetworkSender, PeerNetworkServiceMessage,
@@ -296,10 +292,6 @@ impl IrysNodeCtx {
         drop(self);
     }
 
-    pub fn get_http_port(&self) -> u16 {
-        self.config.node_config.http.bind_port
-    }
-
     /// Stop the VDF thread and send a message to all known partition actors to ignore any received VDF steps
     pub fn stop_mining(&self) -> eyre::Result<()> {
         // stop the VDF thread
@@ -460,12 +452,14 @@ const API_SERVER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const FORCED_API_SERVER_STOP_TIMEOUT: Duration = Duration::from_millis(250);
 /// Timeout for waiting on the actix server task to exit after stop is requested.
 const ACTIX_TASK_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Timeout for draining in-flight block discovery tasks during graceful shutdown.
+const BLOCK_DISCOVERY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for stopping the gossip service during graceful shutdown.
 const GOSSIP_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for the VDF thread to finish during graceful shutdown.
 const VDF_THREAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for the lifecycle task to complete its full shutdown sequence.
-/// Budget: API(5s) + gossip(5s) + VDF(10s) + service_set(~10 services × 10s) + reth tasks(10s).
+/// Budget: API(5s) + block_discovery(5s) + gossip(5s) + VDF(10s) + service_set(~10 services × 10s) + reth tasks(10s).
 /// Using 60s to cover typical case with margin; worst-case depends on service count.
 const RETH_THREAD_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -1509,6 +1503,8 @@ impl IrysNode {
         let api_server_handle = actix_server.handle();
         let mut actix_task = runtime_handle.spawn(actix_server);
 
+        let block_discovery = irys_node_ctx.service_senders.block_discovery.clone();
+
         // Send IrysNodeCtx back to start()
         let early_shutdown = match irys_node_ctx_tx.send(Ok(irys_node_ctx)) {
             Ok(()) => None,
@@ -1624,6 +1620,23 @@ impl IrysNode {
                     Err(e) => error!("API server task failed after abort: {:?}", e),
                 }
             }
+        }
+
+        // Drain any in-flight block discovery task and reject new discoveries
+        // BEFORE stopping gossip or downstream actor services so an accepted
+        // block finishes `BlockPreValidated` and broadcasts while gossip is
+        // still alive.
+        info!(
+            shutdown.phase = "block_discovery_drain",
+            "Lifecycle shutdown phase"
+        );
+        match tokio::time::timeout(BLOCK_DISCOVERY_SHUTDOWN_TIMEOUT, block_discovery.shutdown())
+            .await
+        {
+            Ok(()) => debug!("Block discovery shutdown completed"),
+            Err(_) => warn!(
+                "Block discovery shutdown timed out after {BLOCK_DISCOVERY_SHUTDOWN_TIMEOUT:?}; proceeding with shutdown"
+            ),
         }
 
         // Stop gossip
@@ -1871,7 +1884,6 @@ impl IrysNode {
             config.consensus.block_tree_depth,
             u64::from(config.consensus.block_migration_depth),
             Arc::clone(&block_tree_cache),
-            service_senders.chunk_migration.clone(),
             service_senders.packing_sender(),
             service_senders.storage_modules.clone(),
             // Same gate as `/internal/*` and the durable producer: skip the
@@ -2122,17 +2134,6 @@ impl IrysNode {
             block_tree_guard.clone(),
         ));
 
-        // spawn the chunk migration service
-        let chunk_migration_handle = ChunkMigrationService::spawn_service(
-            receivers.chunk_migration,
-            block_index.clone(),
-            &storage_modules_guard,
-            irys_db.clone(),
-            service_senders.clone(),
-            &config,
-            runtime_handle.clone(),
-        );
-
         // Spawn the validation service (the VDF state it reads was created
         // above, before the block tree service)
         let (validation_handle, validation_enabled) = ValidationService::spawn_service(
@@ -2152,8 +2153,8 @@ impl IrysNode {
             Arc::clone(&reward_curve),
         );
 
-        // spawn block discovery
-        let block_discovery_handle = Self::init_block_discovery_service(
+        // Initialize the direct block discovery handle (no background actor task).
+        Self::init_block_discovery(
             &config,
             &irys_db,
             &service_senders,
@@ -2162,8 +2163,6 @@ impl IrysNode {
             &mempool_guard,
             &vdf_state_readonly,
             Arc::clone(&reward_curve),
-            receivers.block_discovery,
-            runtime_handle.clone(),
         );
 
         let block_discovery_facade =
@@ -2188,6 +2187,7 @@ impl IrysNode {
             storage_modules.clone(),
             block_index_guard.clone(),
             block_tree_guard.clone(),
+            irys_db.clone(),
             service_senders.clone(),
             &config,
             chain_identity,
@@ -2449,17 +2449,18 @@ impl IrysNode {
 
             // 2. Block production flow
             services.push(block_producer_handle);
-            services.push(block_discovery_handle);
 
             // 3. Validation
             services.push(validation_handle);
 
             // 4. Storage operations
+            // StorageModuleService runs block migration and delivers
+            // `OnBlockMigrated` to CacheService and `IndexesMigrated` to
+            // DataSyncService, so shut it down before both consumers.
             services.push(ingress_proof_sweep_handle);
-            services.push(chunk_cache_handle);
             services.push(storage_module_handle);
+            services.push(chunk_cache_handle);
             services.push(data_sync_handle);
-            services.push(chunk_migration_handle);
 
             // 5. Sync operations
             services.push(sync_service_handle);
@@ -2594,38 +2595,7 @@ impl IrysNode {
 
                 let _span = span.enter();
 
-                match core_pinning {
-                    CorePinning::Disabled => {
-                        info!("VDF core pinning disabled");
-                    }
-                    CorePinning::Auto => {
-                        if let Some(core_ids) = core_affinity::get_core_ids() {
-                            let pinned = core_ids.into_iter().any(|core| {
-                                if core_affinity::set_for_current(core) {
-                                    info!("VDF thread pinned to core {:?}", core);
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                            if !pinned {
-                                warn!(
-                                    "VDF core pinning failed: no core could be set, running unpinned"
-                                );
-                            }
-                        } else {
-                            warn!("VDF core pinning skipped: could not enumerate core IDs");
-                        }
-                    }
-                    CorePinning::Core(id) => {
-                        let core = core_affinity::CoreId { id };
-                        if core_affinity::set_for_current(core) {
-                            info!("VDF thread pinned to core {:?}", core);
-                        } else {
-                            warn!("Failed to pin VDF thread to core {}", id);
-                        }
-                    }
-                }
+                apply_vdf_core_pinning(core_pinning);
 
                 run_vdf(
                     &vdf_config,
@@ -2816,7 +2786,7 @@ impl IrysNode {
         (IrysPriceOracle::new(instances), handles)
     }
 
-    fn init_block_discovery_service(
+    fn init_block_discovery(
         config: &Config,
         irys_db: &DatabaseProvider,
         service_senders: &ServiceSenders,
@@ -2825,9 +2795,7 @@ impl IrysNode {
         mempool_guard: &MempoolReadGuard,
         vdf_steps_guard: &VdfStateReadonly,
         reward_curve: Arc<HalvingCurve>,
-        block_discovery_rx: UnboundedReceiver<Traced<BlockDiscoveryMessage>>,
-        runtime_handle: Handle,
-    ) -> TokioServiceHandle {
+    ) {
         let block_discovery_inner = BlockDiscoveryServiceInner {
             block_index_guard: block_index_guard.clone(),
             block_tree_guard: block_tree_guard.clone(),
@@ -2843,14 +2811,14 @@ impl IrysNode {
             // `vdf.parallel_verification_thread_limit` threads.
             pool: Arc::new(irys_vdf::build_verification_pool(&config.vdf)),
             vdf_steps_guard: vdf_steps_guard.clone(),
-            service_senders: service_senders.clone(),
+            block_tree_sender: service_senders.block_tree.clone(),
+            gossip_broadcast_sender: service_senders.gossip_broadcast.clone(),
+            validation_service_sender: service_senders.validation_service.clone(),
             reward_curve,
         };
-        BlockDiscoveryService::spawn_service(
-            Arc::new(block_discovery_inner),
-            block_discovery_rx,
-            runtime_handle,
-        )
+        service_senders
+            .block_discovery
+            .init(Arc::new(block_discovery_inner));
     }
 
     /// [`drive_verdict::read_startup_drives`] with the genesis hash from the
@@ -3024,6 +2992,51 @@ fn init_reth_db(
     let reth_node = RethNodeProvider(Arc::new(reth_node));
     let reth_db = reth_node.provider.database.db.clone();
     Ok((reth_node, reth_db))
+}
+
+fn apply_vdf_core_pinning(core_pinning: CorePinning) {
+    apply_vdf_core_pinning_with(
+        core_pinning,
+        core_affinity::get_core_ids,
+        core_affinity::set_for_current,
+    );
+}
+
+fn apply_vdf_core_pinning_with(
+    core_pinning: CorePinning,
+    get_core_ids: impl FnOnce() -> Option<Vec<core_affinity::CoreId>>,
+    mut set_for_current: impl FnMut(core_affinity::CoreId) -> bool,
+) {
+    match core_pinning {
+        CorePinning::Disabled => {
+            info!("VDF core pinning disabled");
+        }
+        CorePinning::Auto => {
+            if let Some(core_ids) = get_core_ids() {
+                let pinned = core_ids.into_iter().any(|core| {
+                    if set_for_current(core) {
+                        info!("VDF thread pinned to core {:?}", core);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !pinned {
+                    warn!("VDF core pinning failed: no core could be set, running unpinned");
+                }
+            } else {
+                warn!("VDF core pinning skipped: could not enumerate core IDs");
+            }
+        }
+        CorePinning::Core(id) => {
+            let core = core_affinity::CoreId { id };
+            if set_for_current(core) {
+                info!("VDF thread pinned to core {:?}", core);
+            } else {
+                warn!("Failed to pin VDF thread to core {}", id);
+            }
+        }
+    }
 }
 
 #[tracing::instrument(level = "trace", skip_all)]
@@ -3423,6 +3436,33 @@ mod tests {
             || chain.contains("lifecycle exited during init")
             || chain.contains("sender dropped before send");
         assert!(acceptable, "expected informative error, got: {chain}");
+
+        // Lifecycle exits cleanly with a ShutdownReason while sender is still alive.
+        let (_tx_alive, mut rx_alive) = oneshot::channel::<eyre::Result<u32>>();
+        let mut handle_exit = Handle::current()
+            .spawn(async move { ShutdownReason::FatalError("early shutdown".into()) });
+        let exit_err = await_lifecycle_init(&mut rx_alive, &mut handle_exit)
+            .await
+            .expect_err("expected error when lifecycle exits during init");
+        assert!(
+            exit_err
+                .to_string()
+                .contains("lifecycle exited during init with reason"),
+            "{exit_err}"
+        );
+
+        // Lifecycle task is aborted while sender is still alive.
+        let (_tx_abort, mut rx_abort) = oneshot::channel::<eyre::Result<u32>>();
+        let mut handle_abort: tokio::task::JoinHandle<ShutdownReason> =
+            Handle::current().spawn(std::future::pending());
+        handle_abort.abort();
+        let abort_err = await_lifecycle_init(&mut rx_abort, &mut handle_abort)
+            .await
+            .expect_err("expected error when lifecycle is aborted");
+        assert!(
+            abort_err.to_string().contains("lifecycle task aborted"),
+            "{abort_err}"
+        );
     }
 
     /// A panic inside the lifecycle task is rethrown with its original payload so the
@@ -3454,6 +3494,150 @@ mod tests {
             .expect("expected success");
         assert_eq!(value, 42);
         handle.abort();
+
+        // Exercise StopGuard clone and both stopped and unstopped drop paths.
+        {
+            let guard = StopGuard::new();
+            let cloned = guard.clone();
+            drop(cloned);
+            assert!(!guard.is_stopped());
+        }
+        {
+            let guard = StopGuard::new();
+            guard.mark_stopped();
+            assert!(guard.is_stopped());
+        }
+
+        // Exercise apply_vdf_core_pinning and every branch of apply_vdf_core_pinning_with.
+        apply_vdf_core_pinning(CorePinning::Disabled);
+        apply_vdf_core_pinning_with(CorePinning::Disabled, || None, |_| true);
+        apply_vdf_core_pinning_with(CorePinning::Auto, || None, |_| true);
+        apply_vdf_core_pinning_with(
+            CorePinning::Auto,
+            || {
+                Some(vec![
+                    core_affinity::CoreId { id: 0 },
+                    core_affinity::CoreId { id: 1 },
+                ])
+            },
+            |core| core.id == 1,
+        );
+        apply_vdf_core_pinning_with(
+            CorePinning::Auto,
+            || Some(vec![core_affinity::CoreId { id: 0 }]),
+            |_| false,
+        );
+        apply_vdf_core_pinning_with(CorePinning::Core(0), || None, |_| true);
+        apply_vdf_core_pinning_with(CorePinning::Core(0), || None, |_| false);
+
+        // Exercise IrysNode::api_probe_addr across IPv4 unspecified, IPv6 unspecified, explicit, and invalid IPs.
+        let mut probe_cfg = NodeConfig::testing();
+        probe_cfg.http.bind_port = 18080;
+        probe_cfg.http.bind_ip = Some("0.0.0.0".to_owned());
+        assert_eq!(
+            IrysNode::api_probe_addr(&probe_cfg).unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18080)
+        );
+        probe_cfg.http.bind_ip = Some("::".to_owned());
+        assert_eq!(
+            IrysNode::api_probe_addr(&probe_cfg).unwrap(),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 18080)
+        );
+        probe_cfg.http.bind_ip = Some("127.0.0.2".to_owned());
+        assert_eq!(
+            IrysNode::api_probe_addr(&probe_cfg).unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 18080)
+        );
+        probe_cfg.http.bind_ip = Some("not-an-ip".to_owned());
+        assert!(IrysNode::api_probe_addr(&probe_cfg).is_err());
+
+        // Exercise IrysNode::wait_for_api_ready across 200 OK, non-2xx timeout, and connection error timeout.
+        use std::io::{Read as _, Write as _};
+        let ok_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let ok_addr = ok_listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = ok_listener.accept() {
+                let mut req = [0_u8; 512];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        IrysNode::wait_for_api_ready(ok_addr, Duration::from_secs(2))
+            .await
+            .expect("200 OK should pass readiness check");
+
+        let unready_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let unready_addr = unready_listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((mut stream, _)) = unready_listener.accept() {
+                    let mut req = [0_u8; 512];
+                    let _ = stream.read(&mut req);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                    );
+                }
+            }
+        });
+        let status_err = IrysNode::wait_for_api_ready(unready_addr, Duration::from_millis(60))
+            .await
+            .expect_err("503 must time out");
+        assert!(
+            status_err.to_string().contains("unexpected status 503"),
+            "{status_err}"
+        );
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+        let conn_err = IrysNode::wait_for_api_ready(closed_addr, Duration::from_millis(60))
+            .await
+            .expect_err("closed port must time out");
+        assert!(
+            conn_err.to_string().contains("did not become ready"),
+            "{conn_err}"
+        );
+
+        // Exercise get_or_create_peer_id create, reload, invalid key, directory-at-key, and unwritable-parent paths.
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("peer-id-unit")
+            .build();
+        let mut peer_cfg = NodeConfig::testing();
+        peer_cfg.base_directory = tmp.path().join("node1");
+        let created = get_or_create_peer_id(&peer_cfg).expect("create peer id");
+        let reloaded = get_or_create_peer_id(&peer_cfg).expect("reload peer id");
+        assert_eq!(created, reloaded);
+
+        let key_path = peer_cfg.peer_info_dir().join("peer_key.bin");
+        std::fs::write(&key_path, b"bad").unwrap();
+        assert!(get_or_create_peer_id(&peer_cfg).is_err());
+
+        std::fs::remove_file(&key_path).unwrap();
+        std::fs::create_dir_all(&key_path).unwrap();
+        let read_err = get_or_create_peer_id(&peer_cfg).unwrap_err();
+        assert!(
+            read_err.to_string().contains("Failed to read peer key"),
+            "{read_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let readonly_base = tmp.path().join("readonly_base");
+            std::fs::create_dir_all(&readonly_base).unwrap();
+            std::fs::set_permissions(&readonly_base, std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+            peer_cfg.base_directory = readonly_base.clone();
+            let dir_err = get_or_create_peer_id(&peer_cfg).unwrap_err();
+            std::fs::set_permissions(&readonly_base, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert!(
+                dir_err
+                    .to_string()
+                    .contains("Failed to create peer info directory"),
+                "{dir_err}"
+            );
+        }
     }
 
     /// Regression: when the lifecycle's early-return path fires both

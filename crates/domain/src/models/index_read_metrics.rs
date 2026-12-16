@@ -71,28 +71,122 @@ pub(crate) fn caller() -> &'static str {
     current()
 }
 
-static READS: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.index_reads_total")
-        .with_description(
-            "Submodule index lookups by caller and kind. data_path, tx_path, tx_leaf, and data_commitment are individual gets. offset_walk is one cursor, not one row.",
-        )
-        .build()
-});
+macro_rules! u64_counters {
+    ($( $ident:ident => ($name:literal, $desc:literal); )*) => {
+        $(
+            static $ident: LazyLock<Counter<u64>> = LazyLock::new(|| {
+                global::meter("irys-domain")
+                    .u64_counter($name)
+                    .with_description($desc)
+                    .build()
+            });
+        )*
+    };
+}
 
-static VIEWS: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.index_views_total")
-        .with_description("Submodule read views opened for an offset span, by caller")
-        .build()
-});
+macro_rules! test_mirrored_counter {
+    (
+        $counter:ident, $test_counter:ident,
+        $note_vis:vis fn $note_fn:ident($($arg:ident : $arg_ty:ty)?) => $delta:expr,
+        $(#[$read_meta:meta])*
+        $read_vis:vis fn $read_fn:ident()
+    ) => {
+        #[cfg(test)]
+        static $test_counter: AtomicU64 = AtomicU64::new(0);
 
-static SPAN_OFFSETS: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.index_span_offsets_total")
-        .with_description("Partition offsets covered by submodule index views, by caller")
-        .build()
-});
+        $note_vis fn $note_fn($($arg: $arg_ty)?) {
+            let delta = $delta;
+            $counter.add(delta, &[]);
+            #[cfg(test)]
+            $test_counter.fetch_add(delta, Ordering::Relaxed);
+        }
+
+        $(#[$read_meta])*
+        #[cfg(test)]
+        $read_vis fn $read_fn() -> u64 {
+            $test_counter.load(Ordering::Relaxed)
+        }
+    };
+}
+
+u64_counters! {
+    READS => (
+        "irys.storage.index_reads_total",
+        "Submodule index lookups by caller and kind. data_path, tx_path, tx_leaf, and data_commitment are individual gets. offset_walk is one cursor, not one row."
+    );
+    VIEWS => (
+        "irys.storage.index_views_total",
+        "Submodule read views opened for an offset span, by caller"
+    );
+    SPAN_OFFSETS => (
+        "irys.storage.index_span_offsets_total",
+        "Partition offsets covered by submodule index views, by caller"
+    );
+    PRESENCE_RECONCILED => (
+        "irys.storage.presence_rows_reconciled_total",
+        "Presence rows removed at open because their offset interval is not Data"
+    );
+    UNCOVERED_DATA_PATH => (
+        "irys.storage.uncovered_data_path_total",
+        "Data-path proofs not stored because no interval covers the offset"
+    );
+    DURABLE_POINTS => (
+        "irys.storage.durable_points_total",
+        "Lane durable points by timing and cause. immediate did not wait out min_durable_interval_ms. deferred waited for that interval. cause is forced, ceiling, headroom, or interval."
+    );
+    CHUNK_FSYNC_FAILURES => (
+        "irys.storage.chunk_fsync_failures_total",
+        "chunks.dat fdatasync failures. Parked bytes are queued for another pwrite before the next durable point."
+    );
+    RECALL_IO => (
+        "irys.storage.recall_reads_total",
+        "Mining recall preads of chunks.dat by mode. direct uses the O_DIRECT descriptor. buffered is the normal descriptor when storage.recall_direct_io is false. fallback asked for O_DIRECT and used the buffered descriptor because the open failed or the range was not 4096-byte aligned. One count is one pread."
+    );
+    RECALL_PREAD_US => (
+        "irys.storage.recall_pread_us_total",
+        "Wall time of mining recall pread batches, in microseconds. One sample is one parallel batch, not one pread. Subtract from disk_idle_us_total{reason=recall_hold}: that sleep covers the preads and the gaps between them."
+    );
+    ENTROPY_SPANS => (
+        "irys.storage.entropy_spans_total",
+        "Entropy preads issued. One count is one span."
+    );
+    ENTROPY_SPAN_BYTES => (
+        "irys.storage.entropy_span_bytes_total",
+        "Bytes of entropy preads issued, holes included. Divide by entropy_spans_total for the mean span."
+    );
+    ENTROPY_SPAN_SLOTS => (
+        "irys.storage.entropy_span_slots_total",
+        "Queued chunks served by entropy preads. A hole is not a slot. Divide by entropy_spans_total for the mean."
+    );
+    ENTROPY_SPAN_READS => (
+        "irys.storage.entropy_span_reads_total",
+        "Entropy preads by pread size. bytes is 256KiB, 512KiB, 1MiB, 2MiB, 4MiB, 8MiB, or 16MiB+."
+    );
+    ENTROPY_SPAN_SLOT_READS => (
+        "irys.storage.entropy_span_slot_reads_total",
+        "Entropy preads by queued chunks served. slots is 1, 2, 3-4, 5-8, 9-16, 17-32, or 33+."
+    );
+    READAHEAD_STORES => (
+        "irys.storage.entropy_readahead_stores_total",
+        "Entropy pads stored after a pread that read past its queued chunks. One count is one chunk."
+    );
+    READAHEAD_HITS => (
+        "irys.storage.entropy_readahead_hits_total",
+        "Sweep slots packed from the entropy read-ahead cache. One count is one chunk that did not read chunks.dat."
+    );
+    DISK_IDLE => (
+        "irys.storage.disk_idle_total",
+        "Lane sleeps with no chunk command in the kernel. reason is nothing_queued, read_grace, recall_hold, packed_write_hold, exclusive_io, inflight_budget, sync_in_progress, or durable_point. recall_hold includes mining pread time; see recall_pread_us_total."
+    );
+    DISK_IDLE_US => (
+        "irys.storage.disk_idle_us_total",
+        "Microseconds of irys.storage.disk_idle_total. durable_point also counts the presence-commit slice after fdatasync, while the lane holds no chunk command."
+    );
+}
+
+fn duration_us(elapsed: std::time::Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
 
 pub(crate) fn note(kind: &'static str) {
     READS.add(
@@ -105,55 +199,23 @@ pub(crate) fn note(kind: &'static str) {
 }
 
 pub(crate) fn note_view(offsets: u64) {
-    let caller = current();
-    VIEWS.add(1, &[KeyValue::new("caller", caller)]);
-    SPAN_OFFSETS.add(offsets, &[KeyValue::new("caller", caller)]);
+    let labels = [KeyValue::new("caller", current())];
+    VIEWS.add(1, &labels);
+    SPAN_OFFSETS.add(offsets, &labels);
 }
-
-static PRESENCE_RECONCILED: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.presence_rows_reconciled_total")
-        .with_description("Presence rows removed at open because their offset interval is not Data")
-        .build()
-});
 
 pub(crate) fn note_presence_reconciled(rows: u64) {
     PRESENCE_RECONCILED.add(rows, &[]);
 }
 
-static UNCOVERED_DATA_PATH: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.uncovered_data_path_total")
-        .with_description("Data-path proofs not stored because no interval covers the offset")
-        .build()
-});
-
-#[cfg(test)]
-static UNCOVERED_DATA_PATH_TEST: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn note_uncovered_data_path(rows: u64) {
-    UNCOVERED_DATA_PATH.add(rows, &[]);
-    #[cfg(test)]
-    {
-        UNCOVERED_DATA_PATH_TEST.fetch_add(rows, Ordering::Relaxed);
-    }
+test_mirrored_counter! {
+    UNCOVERED_DATA_PATH,
+    UNCOVERED_DATA_PATH_TEST,
+    pub(crate) fn note_uncovered_data_path(rows: u64) => rows,
+    /// Proofs dropped since process start. Tests assert a delta. Parallel tests
+    /// can add to the same counter.
+    pub(crate) fn uncovered_data_path_for_test()
 }
-
-/// Proofs dropped since process start. Tests assert a delta. Parallel tests
-/// can add to the same counter.
-#[cfg(test)]
-pub(crate) fn uncovered_data_path_for_test() -> u64 {
-    UNCOVERED_DATA_PATH_TEST.load(Ordering::Relaxed)
-}
-
-static DURABLE_POINTS: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.durable_points_total")
-        .with_description(
-            "Lane durable points by timing and cause. immediate did not wait out min_durable_interval_ms. deferred waited for that interval. cause is forced, ceiling, headroom, or interval.",
-        )
-        .build()
-});
 
 pub(super) fn note_durable_point(timing: &'static str, cause: &'static str) {
     DURABLE_POINTS.add(
@@ -165,120 +227,22 @@ pub(super) fn note_durable_point(timing: &'static str, cause: &'static str) {
     );
 }
 
-static CHUNK_FSYNC_FAILURES: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.chunk_fsync_failures_total")
-        .with_description(
-            "chunks.dat fdatasync failures. Parked bytes are queued for another pwrite before the next durable point.",
-        )
-        .build()
-});
-
-#[cfg(test)]
-static CHUNK_FSYNC_FAILURES_TEST: AtomicU64 = AtomicU64::new(0);
-
-pub(super) fn note_chunk_fsync_failure() {
-    CHUNK_FSYNC_FAILURES.add(1, &[]);
-    #[cfg(test)]
-    {
-        CHUNK_FSYNC_FAILURES_TEST.fetch_add(1, Ordering::Relaxed);
-    }
+test_mirrored_counter! {
+    CHUNK_FSYNC_FAILURES,
+    CHUNK_FSYNC_FAILURES_TEST,
+    pub(super) fn note_chunk_fsync_failure() => 1,
+    /// `chunks.dat` fdatasync failures since process start. Tests assert a delta.
+    pub(crate) fn chunk_fsync_failures_for_test()
 }
-
-/// `chunks.dat` fdatasync failures since process start. Tests assert a delta.
-#[cfg(test)]
-pub(crate) fn chunk_fsync_failures_for_test() -> u64 {
-    CHUNK_FSYNC_FAILURES_TEST.load(Ordering::Relaxed)
-}
-
-static RECALL_IO: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.recall_reads_total")
-        .with_description(
-            "Mining recall preads of chunks.dat by mode. direct uses the O_DIRECT descriptor. buffered is the normal descriptor when storage.recall_direct_io is false. fallback asked for O_DIRECT and used the buffered descriptor because the open failed or the range was not 4096-byte aligned. One count is one pread.",
-        )
-        .build()
-});
 
 pub(super) fn note_recall_io(mode: &'static str) {
     RECALL_IO.add(1, &[KeyValue::new("mode", mode)]);
 }
 
-static RECALL_PREAD_US: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.recall_pread_us_total")
-        .with_description(
-            "Wall time of mining recall pread batches, in microseconds. One sample is one parallel batch, not one pread. Subtract from disk_idle_us_total{reason=recall_hold}: that sleep covers the preads and the gaps between them.",
-        )
-        .build()
-});
-
 /// Wall time of one parallel recall-pread batch.
 pub(super) fn note_recall_pread(elapsed: std::time::Duration) {
-    let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-    RECALL_PREAD_US.add(us, &[]);
+    RECALL_PREAD_US.add(duration_us(elapsed), &[]);
 }
-
-static ENTROPY_SPANS: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.entropy_spans_total")
-        .with_description("Entropy preads issued. One count is one span.")
-        .build()
-});
-
-static ENTROPY_SPAN_BYTES: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.entropy_span_bytes_total")
-        .with_description(
-            "Bytes of entropy preads issued, holes included. Divide by entropy_spans_total for the mean span.",
-        )
-        .build()
-});
-
-static ENTROPY_SPAN_SLOTS: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.entropy_span_slots_total")
-        .with_description(
-            "Queued chunks served by entropy preads. A hole is not a slot. Divide by entropy_spans_total for the mean.",
-        )
-        .build()
-});
-
-static ENTROPY_SPAN_READS: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.entropy_span_reads_total")
-        .with_description(
-            "Entropy preads by pread size. bytes is 256KiB, 512KiB, 1MiB, 2MiB, 4MiB, 8MiB, or 16MiB+.",
-        )
-        .build()
-});
-
-static ENTROPY_SPAN_SLOT_READS: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.entropy_span_slot_reads_total")
-        .with_description(
-            "Entropy preads by queued chunks served. slots is 1, 2, 3-4, 5-8, 9-16, 17-32, or 33+.",
-        )
-        .build()
-});
-
-static READAHEAD_STORES: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.entropy_readahead_stores_total")
-        .with_description(
-            "Entropy pads stored after a pread that read past its queued chunks. One count is one chunk.",
-        )
-        .build()
-});
-
-static READAHEAD_HITS: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.entropy_readahead_hits_total")
-        .with_description(
-            "Sweep slots packed from the entropy read-ahead cache. One count is one chunk that did not read chunks.dat.",
-        )
-        .build()
-});
 
 /// One pad kept from a read-ahead pread.
 pub(super) fn note_readahead_store() {
@@ -303,21 +267,18 @@ pub(super) fn note_entropy_pread(slots: u64, bytes: u64) {
 fn span_bytes_bucket(bytes: u64) -> &'static str {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
-    if bytes <= 256 * KIB {
-        "256KiB"
-    } else if bytes <= 512 * KIB {
-        "512KiB"
-    } else if bytes <= MIB {
-        "1MiB"
-    } else if bytes <= 2 * MIB {
-        "2MiB"
-    } else if bytes <= 4 * MIB {
-        "4MiB"
-    } else if bytes <= 8 * MIB {
-        "8MiB"
-    } else {
-        "16MiB+"
-    }
+    const BUCKETS: &[(u64, &str)] = &[
+        (256 * KIB, "256KiB"),
+        (512 * KIB, "512KiB"),
+        (MIB, "1MiB"),
+        (2 * MIB, "2MiB"),
+        (4 * MIB, "4MiB"),
+        (8 * MIB, "8MiB"),
+    ];
+    BUCKETS
+        .iter()
+        .find_map(|&(max, label)| (bytes <= max).then_some(label))
+        .unwrap_or("16MiB+")
 }
 
 fn span_slots_bucket(slots: u64) -> &'static str {
@@ -332,31 +293,12 @@ fn span_slots_bucket(slots: u64) -> &'static str {
     }
 }
 
-static DISK_IDLE: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.disk_idle_total")
-        .with_description(
-            "Lane sleeps with no chunk command in the kernel. reason is nothing_queued, read_grace, recall_hold, packed_write_hold, exclusive_io, inflight_budget, sync_in_progress, or durable_point. recall_hold includes mining pread time; see recall_pread_us_total.",
-        )
-        .build()
-});
-
-static DISK_IDLE_US: LazyLock<Counter<u64>> = LazyLock::new(|| {
-    global::meter("irys-domain")
-        .u64_counter("irys.storage.disk_idle_us_total")
-        .with_description(
-            "Microseconds of irys.storage.disk_idle_total. durable_point also counts the presence-commit slice after fdatasync, while the lane holds no chunk command.",
-        )
-        .build()
-});
-
 /// One stretch where the lane issued no chunk command and the chunk file was
 /// not held for a syscall.
 pub(super) fn note_disk_idle(reason: &'static str, elapsed: std::time::Duration) {
-    let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
     let labels = [KeyValue::new("reason", reason)];
     DISK_IDLE.add(1, &labels);
-    DISK_IDLE_US.add(us, &labels);
+    DISK_IDLE_US.add(duration_us(elapsed), &labels);
 }
 
 static INGEST_STAGE_MS: LazyLock<opentelemetry::metrics::Histogram<f64>> = LazyLock::new(|| {

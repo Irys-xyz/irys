@@ -10,8 +10,6 @@ members = [
   "crates/packing",
   "crates/database",
   "crates/data-tree",
-  "crates/storage",
-  "crates/config",
   "crates/efficient-sampling",
   "crates/workspace-hack",
   "xtask",
@@ -27,11 +25,11 @@ members = [
   "crates/utils/nextest-monitor",
   "crates/packing-worker",
   "crates/tui",
-  "crates/macros/integer-tagged",
   "crates/macros/diag-slow",
   "crates/chain-tests",
   "crates/tooling/multiversion-tests",
   "crates/tooling/sm-bench",
+  "crates/tooling/db-bench",
 ]
 # Every member but workspace-hack. A command without `-p` or `--workspace` (e.g. `cargo run --bin
 # irys`) then does not resolve the hack's test-only features into its binary.
@@ -49,8 +47,6 @@ default-members = [
   "crates/packing",
   "crates/database",
   "crates/data-tree",
-  "crates/storage",
-  "crates/config",
   "crates/efficient-sampling",
   "xtask",
   "crates/price-oracle",
@@ -65,11 +61,11 @@ default-members = [
   "crates/utils/nextest-monitor",
   "crates/packing-worker",
   "crates/tui",
-  "crates/macros/integer-tagged",
   "crates/macros/diag-slow",
   "crates/chain-tests",
   "crates/tooling/multiversion-tests",
   "crates/tooling/sm-bench",
+  "crates/tooling/db-bench",
 ]
 resolver = "2"
 
@@ -92,10 +88,8 @@ irys-actors = { path = "./crates/actors" }
 irys-api-server = { path = "./crates/api-server" }
 irys-api-client = { path = "./crates/api-client" }
 irys-c = { path = "./crates/c" }
-irys-config = { path = "./crates/config" }
 irys-reth-node-bridge = { path = "./crates/reth-node-bridge" }
 irys-types = { path = "./crates/types" }
-irys-storage = { path = "./crates/storage" }
 irys-testing-utils = { path = "./crates/utils/testing-utils" }
 irys-packing = { path = "./crates/packing" }
 irys-chain = { path = "./crates/chain" }
@@ -108,12 +102,10 @@ irys-reth = { path = "./crates/irys-reth" }
 irys-utils = { path = "./crates/utils/utils" }
 irys-packing-worker = { path = "./crates/packing-worker" }
 irys-tui = { path = "./crates/tui" }
-irys-macros-integer-tagged = { path = "./crates/macros/integer-tagged" }
 irys-macros-diag-slow = { path = "./crates/macros/diag-slow" }
 ruint = { version = "1.12.3", features = ["alloc"] }
 actix-web = "4.9.0"
 actix-http = "3.9.0"
-awc = "3.5.1"
 bs58 = "0.5.1"
 tokio-util = "0.7"
 rand = { version = "0.8", features = ["small_rng"] }
@@ -154,7 +146,6 @@ serde_json = "1"
 jsonrpsee-core = { version = "0.26", default-features = false, features = ["client"] }
 jsonrpsee-http-client = { version = "0.26", default-features = false }
 tar = "0.4"
-test-fuzz = "6"
 thiserror = "1"
 zstd = "0.13"
 tokio = { version = "1", features = ["rt", "macros"] }
@@ -574,7 +565,7 @@ use_self = "deny"
 # ignored_unit_patterns = "deny" # unnecessary & no findings
 
 [workspace.metadata.cargo-machete]
-ignored = ["modular-bitfield", "test-fuzz"]
+ignored = ["modular-bitfield"]
 
 # https://github.com/crate-ci/typos/blob/master/docs/reference.md
 [workspace.metadata.typos]

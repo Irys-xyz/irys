@@ -235,9 +235,7 @@ async fn open_pull_breaker(
     let peer_list = &genesis.node_ctx.peer_list;
     let deadline = Instant::now() + PROBE_DEADLINE;
     loop {
-        let result = client
-            .check_health(&peer_id, unreachable, peer.protocol_version, peer_list)
-            .await;
+        let result = client.check_health(&peer_id, unreachable, peer_list).await;
         if pull_breaker_is_open(genesis, peer_id) {
             info!("pull breaker is open for the peer");
             return Ok(());
@@ -517,12 +515,7 @@ async fn slow_heavy_gossip_disabled_and_restarted_peer_converges() -> eyre::Resu
     let peer_list = &genesis.node_ctx.peer_list;
     for _ in 0..FAILURES_TO_OPEN {
         let result = client
-            .check_health(
-                &peer_id,
-                peer_entry.address,
-                peer_entry.protocol_version,
-                peer_list,
-            )
+            .check_health(&peer_id, peer_entry.address, peer_list)
             .await;
         ensure!(
             result.is_ok(),

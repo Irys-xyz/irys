@@ -3,12 +3,12 @@ use crate::{
     error::ApiError,
     metrics::{record_chunk_error, record_chunk_processing_duration, record_chunk_received},
 };
+use actix_web::http::StatusCode;
 use actix_web::{
     HttpResponse,
     http::header::ContentType,
     web::{self, Json},
 };
-use awc::http::StatusCode;
 use irys_actors::{HttpChunkEnqueueError, enqueue_http_chunk};
 use irys_types::UnpackedChunk;
 use irys_utils::ElapsedMs as _;

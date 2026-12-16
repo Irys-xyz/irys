@@ -12,10 +12,10 @@ use irys_database::{delete_peer_list_item, insert_peer_list_item};
 use irys_domain::{PeerEvent, PeerList, ScoreDecreaseReason, ScoreIncreaseReason};
 use irys_types::v2::GossipDataRequestV2;
 use irys_types::{
-    AnnouncementFinishedMessage, Config, HandshakeMessage, HandshakeRequest, HandshakeRequestV2,
-    IrysPeerId, NetworkConfigWithDefaults as _, PeerAddress, PeerFilterMode, PeerListItem,
-    PeerNetworkError, PeerNetworkSender, PeerNetworkServiceMessage, PeerResponse, ProtocolVersion,
-    RejectedResponse, RethPeerInfo, TokioServiceHandle, build_user_agent, get_version,
+    AnnouncementFinishedMessage, Config, HandshakeMessage, HandshakeRequestV2, IrysPeerId,
+    PeerAddress, PeerFilterMode, PeerListItem, PeerNetworkError, PeerNetworkSender,
+    PeerNetworkServiceMessage, PeerResponse, ProtocolVersion, RejectedResponse, RethPeerInfo,
+    TokioServiceHandle, build_user_agent, get_version,
 };
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use moka::sync::Cache;
@@ -49,6 +49,22 @@ fn send_message_and_log_error(sender: &PeerNetworkSender, message: PeerNetworkSe
             error
         );
     }
+}
+
+fn send_handshake_message(
+    sender: &PeerNetworkSender,
+    api_address: SocketAddr,
+    gossip_address: SocketAddr,
+    force: bool,
+) {
+    send_message_and_log_error(
+        sender,
+        PeerNetworkServiceMessage::Handshake(HandshakeMessage {
+            api_address,
+            gossip_address,
+            force,
+        }),
+    );
 }
 
 /// Report the outcome of an announcement attempt for `api_address`.
@@ -111,26 +127,22 @@ struct PeerNetworkServiceState {
     handshake_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
-struct HandshakeTask {
+struct AnnounceTask {
     api_address: SocketAddr,
     gossip_address: SocketAddr,
     inner: Arc<PeerNetworkServiceInner>,
+    sender: PeerNetworkSender,
     is_trusted_peer: bool,
     peer_filter_mode: PeerFilterMode,
-    peer_list: PeerList,
     gossip_client: GossipClient,
-    sender: PeerNetworkSender,
-    semaphore: Arc<tokio::sync::Semaphore>,
     peers_limit: usize,
 }
 #[derive(Debug, Clone)]
 pub enum PeerListServiceError {
-    DatabaseNotConnected,
     Database(DatabaseError),
     PostVersionError(String),
     PeerHandshakeRejected(RejectedResponse),
     NoPeersAvailable,
-    InternalSendError(String),
     FailedToRequestData(String),
 }
 impl From<DatabaseError> for PeerListServiceError {
@@ -144,58 +156,23 @@ impl From<Report> for PeerListServiceError {
         Self::Database(DatabaseError::Other(err.to_string()))
     }
 }
-fn build_peer_address(config: &Config) -> PeerAddress {
-    PeerAddress {
-        gossip: format!(
-            "{}:{}",
-            config
-                .node_config
-                .gossip
-                .public_ip(&config.node_config.network_defaults),
-            config.node_config.gossip.public_port
-        )
-        .parse()
-        .expect("valid SocketAddr expected"),
-        api: format!(
-            "{}:{}",
-            config
-                .node_config
-                .http
-                .public_ip(&config.node_config.network_defaults),
-            config.node_config.http.public_port
-        )
-        .parse()
-        .expect("valid SocketAddr expected"),
-        execution: RethPeerInfo {
-            peering_tcp_addr: format!(
-                "{}:{}",
-                config
-                    .node_config
-                    .reth
-                    .network
-                    .public_ip(&config.node_config.network_defaults),
-                config.node_config.reth.network.public_port
-            )
-            .parse()
-            .expect("valid SocketAddr expected"),
-            peer_id: config.node_config.reth.network.peer_id,
-        },
-    }
-}
 impl PeerNetworkServiceState {
-    fn create_handshake_request_v1(&self) -> HandshakeRequest {
-        let mut handshake_request = HandshakeRequest {
-            address: self.peer_address,
-            chain_id: self.chain_id,
-            protocol_version: ProtocolVersion::V1,
-            user_agent: Some(build_user_agent("irys", &get_version().to_string())),
-            ..HandshakeRequest::default()
-        };
-        self.config
-            .irys_signer()
-            .sign_p2p_handshake_v1(&mut handshake_request)
-            .expect("Failed to sign handshake request");
-        handshake_request
+    fn build_announce_task(
+        &self,
+        inner: &Arc<PeerNetworkServiceInner>,
+        api_address: SocketAddr,
+        gossip_address: SocketAddr,
+    ) -> AnnounceTask {
+        AnnounceTask {
+            api_address,
+            gossip_address,
+            inner: Arc::clone(inner),
+            sender: inner.sender(),
+            is_trusted_peer: inner.peer_list.is_trusted_peer(&api_address),
+            peer_filter_mode: self.config.node_config.peer_filter_mode,
+            gossip_client: self.gossip_client.clone(),
+            peers_limit: self.peers_limit,
+        }
     }
 
     fn create_handshake_request_v2(&self) -> HandshakeRequestV2 {
@@ -227,7 +204,7 @@ impl PeerNetworkServiceInner {
         runtime_handle: tokio::runtime::Handle,
         circuit_breaker: CircuitBreakerManager<IrysPeerId>,
     ) -> Self {
-        let peer_address = build_peer_address(&config);
+        let peer_address = config.node_config.peer_address();
         let peers_limit = config.node_config.p2p_handshake.max_peers_per_response;
         let handshake_semaphore = Arc::new(tokio::sync::Semaphore::new(
             config.node_config.p2p_handshake.max_concurrent_handshakes,
@@ -325,11 +302,6 @@ impl PeerNetworkServiceInner {
     fn decrease_peer_score(&self, peer_id: &IrysPeerId, reason: ScoreDecreaseReason) {
         self.peer_list
             .decrease_peer_score_by_peer_id(peer_id, reason);
-    }
-
-    async fn create_handshake_request_v1(&self) -> HandshakeRequest {
-        let state = self.state.lock().await;
-        state.create_handshake_request_v1()
     }
 
     async fn create_handshake_request_v2(&self) -> HandshakeRequestV2 {
@@ -462,7 +434,7 @@ impl PeerNetworkService {
                     let inner_clone = sender_inner.clone();
                     async move {
                         match client
-                            .check_health(&peer_id, peer.address, peer.protocol_version, &peer_list)
+                            .check_health(&peer_id, peer.address, &peer_list)
                             .await
                         {
                             Ok(PeerHealth::Healthy) => {
@@ -534,42 +506,15 @@ impl PeerNetworkService {
         let peer_gossip_addr = peer.address.gossip;
         let reth_peer_info = peer.address.execution;
 
-        let is_trusted_peer = self.inner.peer_list().is_trusted_peer(&peer_api_addr);
-        let (
-            gossip_client,
-            peer_filter_mode,
-            peer_list,
-            sender,
-            reth_peer_sender,
-            peers_limit,
-            inner,
-        ) = {
+        let (task, reth_peer_sender) = {
             let state = self.inner.state.lock().await;
             (
-                state.gossip_client.clone(),
-                state.config.node_config.peer_filter_mode,
-                self.inner.peer_list(),
-                self.inner.sender(),
+                state.build_announce_task(&self.inner, peer_api_addr, peer_gossip_addr),
                 state.reth_peer_sender.clone(),
-                state.peers_limit,
-                self.inner.clone(),
             )
         };
 
-        self.inner
-            .runtime_handle
-            .spawn(Self::announce_yourself_to_address_task(
-                gossip_client,
-                peer_api_addr,
-                peer_gossip_addr,
-                inner,
-                sender,
-                is_trusted_peer,
-                peer_filter_mode,
-                peer_list,
-                peers_limit,
-            ));
-
+        self.inner.runtime_handle.spawn(task.run());
         self.inner.runtime_handle.spawn(async move {
             (reth_peer_sender)(reth_peer_info).await;
         });
@@ -577,7 +522,7 @@ impl PeerNetworkService {
 
     #[instrument(skip_all, fields(peer.api_address = ?handshake.api_address))]
     async fn handle_handshake_request(&self, handshake: HandshakeMessage) {
-        let task = {
+        let (task, semaphore) = {
             let mut state = self.inner.state.lock().await;
             let api_address = handshake.api_address;
             let force_announce = handshake.force;
@@ -631,41 +576,15 @@ impl PeerNetworkService {
             debug!("Need to announce yourself to peer {:?}", api_address);
             state.currently_running_announcements.insert(api_address);
 
-            let gossip_address = handshake.gossip_address;
-
-            HandshakeTask {
-                api_address,
-                gossip_address,
-                inner: self.inner.clone(),
-                is_trusted_peer: self.inner.peer_list().is_trusted_peer(&api_address),
-                peer_filter_mode: state.config.node_config.peer_filter_mode,
-                peer_list: self.inner.peer_list(),
-                gossip_client: state.gossip_client.clone(),
-                sender: self.inner.sender(),
-                semaphore: state.handshake_semaphore.clone(),
-                peers_limit: state.peers_limit,
-            }
+            (
+                state.build_announce_task(&self.inner, api_address, handshake.gossip_address),
+                state.handshake_semaphore.clone(),
+            )
         };
 
-        self.spawn_handshake_task(task);
-    }
-
-    fn spawn_handshake_task(&self, task: HandshakeTask) {
-        let semaphore = task.semaphore.clone();
         self.inner.runtime_handle.spawn(async move {
             let _permit = semaphore.acquire().await.expect("semaphore closed");
-            Self::announce_yourself_to_address_task(
-                task.gossip_client,
-                task.api_address,
-                task.gossip_address,
-                task.inner,
-                task.sender,
-                task.is_trusted_peer,
-                task.peer_filter_mode,
-                task.peer_list,
-                task.peers_limit,
-            )
-            .await;
+            task.run().await;
         });
     }
     async fn handle_announcement_finished(&self, msg: AnnouncementFinishedMessage) {
@@ -732,14 +651,7 @@ impl PeerNetworkService {
             let sender = self.inner.sender();
             self.inner.runtime_handle.spawn(async move {
                 sleep(delay).await;
-                send_message_and_log_error(
-                    &sender,
-                    PeerNetworkServiceMessage::Handshake(HandshakeMessage {
-                        api_address,
-                        gossip_address: msg.peer_gossip_address,
-                        force: false,
-                    }),
-                );
+                send_handshake_message(&sender, api_address, msg.peer_gossip_address, false);
             });
         }
     }
@@ -858,85 +770,26 @@ impl PeerNetworkService {
                             "Peer {} rejected data request {:?}: {:?}",
                             peer_id, data_request, reason
                         );
-                        match reason {
-                            RejectionReason::HandshakeRequired(reason) => {
+                        let error_msg =
+                            if let RejectionReason::HandshakeRequired(handshake_reason) = &reason {
                                 warn!(
                                     "Peer {} requires a handshake before requesting data: {:?}",
-                                    peer_id, reason
+                                    peer_id, handshake_reason
                                 );
-                                last_error = Some(GossipError::PeerNetwork(
-                                    PeerNetworkError::FailedToRequestData(
-                                        "Peer requires a handshake".to_string(),
-                                    ),
-                                ));
-                                send_message_and_log_error(
+                                send_handshake_message(
                                     &sender,
-                                    PeerNetworkServiceMessage::Handshake(HandshakeMessage {
-                                        api_address: peer.1.address.api,
-                                        gossip_address: peer.1.address.gossip,
-                                        force: true,
-                                    }),
+                                    peer.1.address.api,
+                                    peer.1.address.gossip,
+                                    true,
                                 );
-                            }
-                            RejectionReason::GossipDisabled => {
-                                last_error = Some(GossipError::PeerNetwork(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Peer {:?} has gossip disabled",
-                                        peer_id
-                                    )),
-                                ));
-                            }
-                            RejectionReason::InvalidData => {
-                                last_error = Some(GossipError::PeerNetwork(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Peer {:?} reported invalid data for request {:?}",
-                                        peer_id, data_request
-                                    )),
-                                ));
-                            }
-                            RejectionReason::RateLimited => {
-                                last_error = Some(GossipError::PeerNetwork(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Peer {:?} rate limited the request {:?}",
-                                        peer_id, data_request
-                                    )),
-                                ));
-                            }
-                            RejectionReason::UnableToVerifyOrigin => {
-                                last_error = Some(GossipError::PeerNetwork(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Peer {:?} unable to verify our origin of request {:?}",
-                                        peer_id, data_request
-                                    )),
-                                ));
-                            }
-                            RejectionReason::InvalidCredentials
-                            | RejectionReason::ProtocolMismatch
-                            | RejectionReason::ChainIdMismatch => {
-                                last_error = Some(GossipError::PeerNetwork(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Peer {:?} rejected data request {:?} with {:?}",
-                                        peer_id, data_request, reason
-                                    )),
-                                ));
-                            }
-                            RejectionReason::UnsupportedProtocolVersion(unsupported_version) => {
-                                last_error = Some(GossipError::PeerNetwork(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Peer {:?} has unsupported protocol version {}",
-                                        peer_id, unsupported_version
-                                    )),
-                                ));
-                            }
-                            RejectionReason::UnsupportedFeature => {
-                                last_error = Some(GossipError::PeerNetwork(
-                                    PeerNetworkError::FailedToRequestData(format!(
-                                        "Peer {:?} does not support requested feature for {:?}",
-                                        peer_id, data_request
-                                    )),
-                                ));
-                            }
-                        }
+                                "Peer requires a handshake".to_string()
+                            } else {
+                                let detail = crate::gossip_client::rejection_detail(&reason, "");
+                                format!("Peer {peer_id:?} {detail} for request {data_request:?}")
+                            };
+                        last_error = Some(GossipError::PeerNetwork(
+                            PeerNetworkError::FailedToRequestData(error_msg),
+                        ));
                     }
                     Err(err) => {
                         last_error = Some(err);
@@ -970,14 +823,7 @@ impl PeerNetworkService {
         trusted_peers_api_to_gossip_addresses: HashMap<SocketAddr, SocketAddr>,
     ) {
         for (api_address, gossip_address) in trusted_peers_api_to_gossip_addresses {
-            send_message_and_log_error(
-                &sender,
-                PeerNetworkServiceMessage::Handshake(HandshakeMessage {
-                    api_address,
-                    gossip_address,
-                    force: true,
-                }),
-            );
+            send_handshake_message(&sender, api_address, gossip_address, true);
         }
     }
 
@@ -992,31 +838,13 @@ impl PeerNetworkService {
             );
         }
     }
-    #[instrument(level = "info", skip_all, fields(%api_address, %gossip_address))]
-    async fn announce_yourself_to_address_task(
-        gossip_client: GossipClient,
-        api_address: SocketAddr,
-        gossip_address: SocketAddr,
-        inner: Arc<PeerNetworkServiceInner>,
-        sender: PeerNetworkSender,
-        is_trusted_peer: bool,
-        peer_filter_mode: PeerFilterMode,
-        peer_list: PeerList,
-        peers_limit: usize,
-    ) {
-        match Self::announce_yourself_to_address(
-            gossip_client,
-            api_address,
-            gossip_address,
-            inner,
-            sender.clone(),
-            is_trusted_peer,
-            peer_filter_mode,
-            peer_list,
-            peers_limit,
-        )
-        .await
-        {
+}
+
+impl AnnounceTask {
+    #[instrument(level = "info", skip_all, fields(api_address = %self.api_address, gossip_address = %self.gossip_address))]
+    async fn run(self) {
+        let api_address = self.api_address;
+        match self.execute().await {
             Ok(()) => {
                 debug!("Successfully announced yourself to address {}", api_address);
             }
@@ -1029,17 +857,18 @@ impl PeerNetworkService {
         }
     }
 
-    async fn announce_yourself_to_address(
-        gossip_client: GossipClient,
-        api_address: SocketAddr,
-        gossip_address: SocketAddr,
-        inner: Arc<PeerNetworkServiceInner>,
-        sender: PeerNetworkSender,
-        is_trusted_peer: bool,
-        peer_filter_mode: PeerFilterMode,
-        peer_list: PeerList,
-        peers_limit: usize,
-    ) -> Result<(), PeerListServiceError> {
+    async fn execute(self) -> Result<(), PeerListServiceError> {
+        let Self {
+            api_address,
+            gossip_address,
+            inner,
+            sender,
+            is_trusted_peer,
+            peer_filter_mode,
+            gossip_client,
+            peers_limit,
+        } = self;
+        let peer_list = inner.peer_list();
         // Every terminal path below must report through `AnnouncementFinished`.
         // `handle_announcement_finished` owns both the retry/backoff decision and
         // the `currently_running_announcements` release, so a path that returns
@@ -1105,7 +934,7 @@ impl PeerNetworkService {
             our_supported_versions
         );
 
-        let protocol_version: irys_types::ProtocolVersion = match negotiated_protocol_version
+        let _protocol_version: irys_types::ProtocolVersion = match negotiated_protocol_version
             .try_into()
         {
             Ok(version) => version,
@@ -1120,28 +949,17 @@ impl PeerNetworkService {
             }
         };
 
-        // Create the appropriate handshake based on a negotiated version
-        let peer_response_result = match protocol_version {
-            ProtocolVersion::V1 => {
-                let handshake_request = inner.create_handshake_request_v1().await;
-                gossip_client
-                    .post_handshake_v1(gossip_address, handshake_request)
-                    .await
-            }
-            ProtocolVersion::V2 => {
-                let handshake_request = inner.create_handshake_request_v2().await;
-                gossip_client
-                    .post_handshake_v2(gossip_address, handshake_request)
-                    .await
-            }
-        }
-        .map_err(|e| {
-            warn!(
-                "Failed to announce yourself to gossip address {}: {}",
-                gossip_address, e
-            );
-            PeerListServiceError::PostVersionError(e.to_string())
-        });
+        let handshake_request = inner.create_handshake_request_v2().await;
+        let peer_response_result = gossip_client
+            .post_handshake_v2(gossip_address, handshake_request)
+            .await
+            .map_err(|e| {
+                warn!(
+                    "Failed to announce yourself to gossip address {}: {}",
+                    gossip_address, e
+                );
+                PeerListServiceError::PostVersionError(e.to_string())
+            });
 
         // A transport-level Ok still carries either an Accepted or a Rejected
         // handshake; only an Accepted is a real success. Defer the
@@ -1165,28 +983,19 @@ impl PeerNetworkService {
                 // An accepted handshake is the only real success.
                 report_announcement_finished(&sender, api_address, gossip_address, true, false);
 
-                let observed_hash = if protocol_version == ProtocolVersion::V1 {
-                    None
-                } else {
-                    Some(accepted_peers.consensus_config_hash)
-                };
                 peer_list.observe_handshake(
                     api_address,
                     Some(accepted_peers.version.clone()),
-                    observed_hash,
+                    Some(accepted_peers.consensus_config_hash),
                 );
 
-                // The consensus-config hash is advisory: for V2
-                // peers, log a mismatch but keep the accepted handshake. V1 peers
-                // do not carry the hash and use zero as a compatibility value.
-                if protocol_version != ProtocolVersion::V1 {
-                    let our_hash = inner.state.lock().await.config.consensus.keccak256_hash();
-                    if accepted_peers.consensus_config_hash != our_hash {
-                        error!(
-                            "Consensus config mismatch with peer at {}! ours={} theirs={}",
-                            gossip_address, our_hash, accepted_peers.consensus_config_hash,
-                        );
-                    }
+                // The consensus-config hash is advisory: log a mismatch but keep the accepted handshake.
+                let our_hash = inner.state.lock().await.config.consensus.keccak256_hash();
+                if accepted_peers.consensus_config_hash != our_hash {
+                    error!(
+                        "Consensus config mismatch with peer at {}! ours={} theirs={}",
+                        gossip_address, our_hash, accepted_peers.consensus_config_hash,
+                    );
                 }
 
                 if is_trusted_peer && peer_filter_mode == PeerFilterMode::TrustedAndHandshake {
@@ -1206,14 +1015,7 @@ impl PeerNetworkService {
                     accepted_peers.peers.truncate(limit);
                 }
                 for peer in accepted_peers.peers {
-                    send_message_and_log_error(
-                        &sender,
-                        PeerNetworkServiceMessage::Handshake(HandshakeMessage {
-                            api_address: peer.api,
-                            gossip_address: peer.gossip,
-                            force: false,
-                        }),
-                    );
+                    send_handshake_message(&sender, peer.api, peer.gossip, false);
                 }
                 Ok(())
             }
@@ -1878,17 +1680,17 @@ mod tests {
             )
         };
 
-        let result = PeerNetworkService::announce_yourself_to_address(
-            gossip_client,
+        let result = AnnounceTask {
             api_address,
             gossip_address,
-            Arc::clone(&harness.inner),
+            inner: Arc::clone(&harness.inner),
             sender,
-            false,
+            is_trusted_peer: false,
             peer_filter_mode,
-            harness.peer_list(),
+            gossip_client,
             peers_limit,
-        )
+        }
+        .execute()
         .await;
         assert!(result.is_err(), "the announcement must fail");
 

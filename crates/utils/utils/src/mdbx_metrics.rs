@@ -237,6 +237,12 @@ mod tests {
         let subscriber = Registry::default().with(mdbx_lock_metrics_layer());
 
         metrics::with_local_recorder(&recorder, || {
+            describe_mdbx_metrics();
+            metrics::counter!("unrelated.counter").increment(1);
+            metrics::describe_gauge!("unrelated.gauge", "desc");
+            metrics::gauge!("unrelated.gauge").set(1.0);
+            metrics::histogram!(DB_TX_MUT_ACQUIRE_DURATION_SECONDS).record(0.01);
+
             tracing::subscriber::with_default(subscriber, || {
                 tracing::warn!(
                     target: "libmdbx",
@@ -255,6 +261,22 @@ mod tests {
                     target: "libmdbx",
                     "Process stalled, awaiting read-write transaction lock (retry 1)"
                 );
+                // Debug-formatted &str exercises quoted Debug stripping in debug_message_matches.
+                tracing::warn!(
+                    target: "libmdbx",
+                    message = ?"Process stalled, awaiting read-write transaction lock."
+                );
+                // Explicit &str `message` fields exercise Visit::record_str.
+                tracing::warn!(
+                    target: "libmdbx",
+                    message = "Process stalled, awaiting read-write transaction lock."
+                );
+                tracing::warn!(
+                    target: "libmdbx",
+                    other = "ignored",
+                    message = "Process stalled, awaiting read-write transaction lock"
+                );
+                tracing::warn!(target: "libmdbx", message = "unrelated");
                 tracing::warn!(target: "libmdbx", "unrelated warning");
                 tracing::info!(
                     target: "libmdbx",
@@ -267,8 +289,23 @@ mod tests {
             });
         });
 
+        assert_eq!(
+            recorder.described_counters.lock().unwrap().as_slice(),
+            &[MDBX_RW_TX_LOCK_STALLS_TOTAL]
+        );
+        assert_eq!(
+            recorder.described_histograms.lock().unwrap().as_slice(),
+            &[
+                (
+                    DB_TX_MUT_ACQUIRE_DURATION_SECONDS.to_string(),
+                    Some(Unit::Seconds)
+                ),
+                (DB_WRITER_GATE_WAIT_SECONDS.to_string(), Some(Unit::Seconds)),
+            ]
+        );
+
         // No parent span carries db_scope → counter increments under "unknown".
-        assert_eq!(recorder.scope_count(DB_SCOPE_UNKNOWN), 4);
+        assert_eq!(recorder.scope_count(DB_SCOPE_UNKNOWN), 7);
         assert_eq!(recorder.scope_count(DB_SCOPE_IRYS_CONSENSUS), 0);
         assert_eq!(recorder.scope_count(DB_SCOPE_RETH_EVM), 0);
     }
@@ -286,10 +323,29 @@ mod tests {
                     target: "libmdbx",
                     "Process stalled, awaiting read-write transaction lock."
                 );
+                drop(_enter);
+
+                // Debug-formatted (&str with quotes) and non-db_scope field exercise Visit::record_debug.
+                let debug_span =
+                    info_span!("op_dbg", db_scope = ?DB_SCOPE_IRYS_CONSENSUS, extra = ?42_u32);
+                let _enter_dbg = debug_span.enter();
+                tracing::warn!(
+                    target: "libmdbx",
+                    "Process stalled, awaiting read-write transaction lock."
+                );
+                drop(_enter_dbg);
+
+                // Display-formatted (unquoted) also routes through Visit::record_debug.
+                let display_span = info_span!("op_disp", db_scope = %DB_SCOPE_IRYS_CONSENSUS);
+                let _enter_disp = display_span.enter();
+                tracing::warn!(
+                    target: "libmdbx",
+                    "Process stalled, awaiting read-write transaction lock."
+                );
             });
         });
 
-        assert_eq!(recorder.scope_count(DB_SCOPE_IRYS_CONSENSUS), 1);
+        assert_eq!(recorder.scope_count(DB_SCOPE_IRYS_CONSENSUS), 3);
         assert_eq!(recorder.scope_count(DB_SCOPE_UNKNOWN), 0);
     }
 
@@ -373,6 +429,36 @@ mod tests {
 
         assert_eq!(recorder.scope_count(DB_SCOPE_RETH_EVM), 1);
         assert_eq!(recorder.scope_count(DB_SCOPE_IRYS_CONSENSUS), 0);
+
+        // Exercise shutdown helpers cleanly without aborting the process.
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let timestamp = crate::shutdown::format_panic_timestamp();
+        assert!(timestamp.ends_with('Z'));
+
+        let sink_subscriber =
+            Registry::default().with(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
+        tracing::subscriber::with_default(sink_subscriber, || {
+            crate::shutdown::log_panic_details(
+                &timestamp,
+                "boom\nline 2",
+                Some(("src/lib.rs", 12, 3)),
+            );
+            crate::shutdown::log_panic_details(&timestamp, "no location panic", None);
+
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let timed_out_clone = Arc::clone(&timed_out);
+            let handle = crate::shutdown::spawn_shutdown_watchdog_with(
+                Duration::from_millis(1),
+                irys_types::ShutdownReason::ServiceExited,
+                move || {
+                    timed_out_clone.store(true, Ordering::SeqCst);
+                },
+            );
+            handle.join().expect("watchdog thread should complete");
+            assert!(timed_out.load(Ordering::SeqCst));
+        });
     }
 
     #[test]
@@ -393,11 +479,39 @@ mod tests {
 
         // Unknown scope values are not stored, so the event falls back to UNKNOWN.
         assert_eq!(recorder.scope_count(DB_SCOPE_UNKNOWN), 1);
+
+        // Exercise crate-root and listener helpers.
+        use crate::ElapsedMs as _;
+
+        crate::install_metrics_recorder();
+        crate::install_metrics_recorder();
+
+        let started = std::time::Instant::now();
+        assert!(started.elapsed_ms() >= 0.0);
+
+        let _default_layer = Registry::default().with(crate::make_fmt_layer());
+        let _json_layer = Registry::default().with(crate::make_fmt_layer_for(Some("json")));
+        let _json_upper = Registry::default().with(crate::make_fmt_layer_for(Some("JSON")));
+        let _text_layer = Registry::default().with(crate::make_fmt_layer_for(Some("text")));
+        let _none_layer = Registry::default().with(crate::make_fmt_layer_for(None));
+
+        #[cfg(not(feature = "telemetry"))]
+        {
+            crate::init_telemetry().expect("telemetry stub init should succeed");
+            crate::flush_telemetry().expect("telemetry stub flush should succeed");
+        }
+
+        let listener =
+            crate::listener::create_listener("127.0.0.1:0".parse().expect("valid loopback addr"))
+                .expect("ephemeral loopback listener should bind");
+        assert!(listener.local_addr().expect("local addr").port() > 0);
     }
 
     #[derive(Default, Clone)]
     struct StallCounterRecorder {
         counters: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
+        described_counters: Arc<Mutex<Vec<String>>>,
+        described_histograms: Arc<Mutex<Vec<(String, Option<Unit>)>>>,
     }
 
     impl StallCounterRecorder {
@@ -421,17 +535,20 @@ mod tests {
     }
 
     impl Recorder for StallCounterRecorder {
-        fn describe_counter(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {
+        fn describe_counter(&self, key: KeyName, _unit: Option<Unit>, _description: SharedString) {
+            self.described_counters
+                .lock()
+                .expect("described_counters mutex poisoned")
+                .push(key.as_str().to_string());
         }
 
         fn describe_gauge(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
 
-        fn describe_histogram(
-            &self,
-            _key: KeyName,
-            _unit: Option<Unit>,
-            _description: SharedString,
-        ) {
+        fn describe_histogram(&self, key: KeyName, unit: Option<Unit>, _description: SharedString) {
+            self.described_histograms
+                .lock()
+                .expect("described_histograms mutex poisoned")
+                .push((key.as_str().to_string(), unit));
         }
 
         fn register_counter(&self, key: &Key, _metadata: &Metadata<'_>) -> Counter {

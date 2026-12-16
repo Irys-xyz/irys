@@ -32,7 +32,22 @@ impl MempoolPledgeProvider {
         seen_ids: &mut HashSet<H256>,
     ) -> u64 {
         self.mempool_state
-            .count_mempool_commitments(user_address, commitment_type_filter, seen_ids)
+            .read_or(
+                "count_mempool_commitments",
+                || 0,
+                |mempool| {
+                    mempool
+                        .valid_commitment_tx
+                        .get(user_address)
+                        .map(|txs| {
+                            txs.iter()
+                                .filter(|tx| commitment_type_filter(tx.commitment_type()))
+                                .filter(|tx| seen_ids.insert(tx.id()))
+                                .count() as u64
+                        })
+                        .unwrap_or(0)
+                },
+            )
             .await
     }
 }

@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use irys_database::{
     DatabaseProvider,
@@ -12,11 +13,10 @@ use irys_domain::{BlockTreeReadGuard, EpochSnapshot, StorageModule, StorageModul
 use irys_types::data_tree::Geometry;
 use irys_types::{
     Config, DataCommitment, DataLedger, DataRoot, H256, IngressProof, IrysAddress,
-    PartitionChunkOffset, U256, UnixTimestamp,
+    PartitionChunkOffset, TxChunkOffset, U256, UnixTimestamp,
 };
 use nodit::interval::ii;
 use reth_db::cursor::DbDupCursorRO as _;
-use reth_db::transaction::DbTx as _;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +130,100 @@ pub(crate) fn assigned_slot_ranges_to_prove(
     selected
 }
 
+#[derive(Default)]
+pub(crate) struct ResolvedSubmitPlacements {
+    pub(crate) promoted: BTreeMap<H256, u64>,
+    pub(crate) by_tx: BTreeMap<H256, (u64, u32)>,
+    pub(crate) invalid_geometry: BTreeSet<H256>,
+}
+
+fn all_submit_slots_live(
+    submit_start: u64,
+    chunk_count: u32,
+    epoch_snapshot: &EpochSnapshot,
+) -> bool {
+    touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks())
+        .into_iter()
+        .all(|slot_range| {
+            usize::try_from(slot_range.slot_index)
+                .ok()
+                .and_then(|index| {
+                    epoch_snapshot.ledgers[DataLedger::Submit]
+                        .get_slots()
+                        .get(index)
+                })
+                .is_none_or(|slot| !slot.is_expired)
+        })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared canonical Submit placement resolver across ingress, sweep, and cache pruning"
+)]
+pub(crate) fn resolve_live_submit_placements_by_tx(
+    tx_sizes: &BTreeMap<H256, u64>,
+    latest_hash: H256,
+    latest_height: u64,
+    config: &Config,
+    block_tree: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    epoch_snapshot: &EpochSnapshot,
+    allow_invalid_geometry: bool,
+) -> eyre::Result<ResolvedSubmitPlacements> {
+    if tx_sizes.is_empty() {
+        return Ok(ResolvedSubmitPlacements::default());
+    }
+    let txids: Vec<H256> = tx_sizes.keys().copied().collect();
+    let promoted = crate::block_producer::ledger_expiry::resolve_promotion_heights_on_branch(
+        &txids,
+        latest_hash,
+        latest_height.saturating_add(1),
+        config,
+        block_tree,
+        db,
+    )?;
+    let submit_starts = crate::tx_inclusion::submit_start_offsets_on_branch(
+        &txids,
+        latest_hash,
+        &[],
+        block_tree,
+        db,
+        config,
+    )?;
+    let geometry = config.data_tree_geometry();
+    let mut by_tx = BTreeMap::new();
+    let mut invalid_geometry = BTreeSet::new();
+    for (&txid, &data_size) in tx_sizes {
+        if promoted.contains_key(&txid) {
+            continue;
+        }
+        let Some(&submit_start) = submit_starts.get(&txid) else {
+            continue;
+        };
+        let chunk_count = match geometry.chunk_count(data_size) {
+            Ok(count) => count,
+            Err(error) if allow_invalid_geometry => {
+                tracing::warn!(
+                    ?txid,
+                    ?error,
+                    "Keeping local ingress proof with invalid geometry"
+                );
+                invalid_geometry.insert(txid);
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if all_submit_slots_live(submit_start, chunk_count, epoch_snapshot) {
+            by_tx.insert(txid, (submit_start, chunk_count));
+        }
+    }
+    Ok(ResolvedSubmitPlacements {
+        promoted,
+        by_tx,
+        invalid_geometry,
+    })
+}
+
 pub(crate) fn resolve_live_canonical_submit_placements(
     txids: &[H256],
     data_size: u64,
@@ -140,49 +234,94 @@ pub(crate) fn resolve_live_canonical_submit_placements(
     db: &DatabaseProvider,
     epoch_snapshot: &EpochSnapshot,
 ) -> eyre::Result<Vec<(u64, u32)>> {
-    let chunk_count = config.data_tree_geometry().chunk_count(data_size)?;
-    let promoted = crate::block_producer::ledger_expiry::resolve_promotion_heights_on_branch(
-        txids,
+    let _ = config.data_tree_geometry().chunk_count(data_size)?;
+    let tx_sizes = txids.iter().map(|&txid| (txid, data_size)).collect();
+    let resolved = resolve_live_submit_placements_by_tx(
+        &tx_sizes,
         latest_hash,
-        latest_height.saturating_add(1),
+        latest_height,
         config,
         block_tree,
         db,
+        epoch_snapshot,
+        false,
     )?;
-    let submit_starts = crate::tx_inclusion::submit_start_offsets_on_branch(
-        txids,
-        latest_hash,
-        &[],
-        block_tree,
-        db,
-        config,
-    )?;
-    let mut placements = BTreeSet::new();
-    for txid in txids {
-        if promoted.contains_key(txid) {
+    Ok(resolved
+        .by_tx
+        .into_values()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+pub(crate) fn merge_half_open_u32(mut intervals: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in intervals {
+        if start >= end {
             continue;
         }
-        let Some(&submit_start) = submit_starts.get(txid) else {
-            continue;
-        };
-        let all_slots_live =
-            touched_slot_ranges(submit_start, chunk_count, epoch_snapshot.partition_chunks())
-                .into_iter()
-                .all(|slot_range| {
-                    usize::try_from(slot_range.slot_index)
-                        .ok()
-                        .and_then(|index| {
-                            epoch_snapshot.ledgers[DataLedger::Submit]
-                                .get_slots()
-                                .get(index)
-                        })
-                        .is_none_or(|slot| !slot.is_expired)
-                });
-        if all_slots_live {
-            placements.insert((submit_start, chunk_count));
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
         }
     }
-    Ok(placements.into_iter().collect())
+    merged
+}
+
+pub(crate) fn offsets_to_runs(offsets: impl IntoIterator<Item = u32>) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    let mut start = None;
+    let mut previous = None;
+    for offset in offsets {
+        if previous.is_some_and(|previous| offset != previous + 1) {
+            runs.push((
+                start.take().expect("run has a start"),
+                previous.expect("run has an end") + 1,
+            ));
+        }
+        start.get_or_insert(offset);
+        previous = Some(offset);
+    }
+    if let (Some(start), Some(end)) = (start, previous) {
+        runs.push((start, end + 1));
+    }
+    runs
+}
+
+pub(crate) fn range_is_held(intervals: &[(u32, u32)], chunk_start: u32, chunk_end: u32) -> bool {
+    intervals
+        .iter()
+        .any(|&(start, end)| start <= chunk_start && end >= chunk_end)
+}
+
+pub(crate) fn cached_chunk_index_offsets<T: reth_db::transaction::DbTx>(
+    tx: &T,
+    data_commitment: DataCommitment,
+    chunk_start: Option<u32>,
+    chunk_end: Option<u32>,
+    shutdown: Option<&AtomicBool>,
+) -> eyre::Result<Vec<u32>> {
+    let mut cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
+    let mut walker = cursor.walk_dup(Some(data_commitment), chunk_start)?;
+    let mut offsets = Vec::new();
+    while let Some((walked, entry)) = walker.next().transpose()? {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            eyre::bail!("ingress-proof scan interrupted by shutdown");
+        }
+        if walked != data_commitment {
+            break;
+        }
+        let offset = u32::from(entry.index);
+        if chunk_end.is_some_and(|end| offset >= end) {
+            break;
+        }
+        offsets.push(offset);
+    }
+    Ok(offsets)
 }
 
 pub(crate) fn live_submit_modules(
@@ -207,17 +346,24 @@ pub(crate) fn live_submit_modules(
         .collect()
 }
 
-pub(crate) fn live_submit_module_intervals(
+/// Visits every persisted Submit-module chunk range intersecting `[chunk_start, chunk_end)`
+/// across `modules` and `live_placements`.
+pub(crate) fn for_each_persisted_submit_range(
     modules: &[Arc<StorageModule>],
     data_commitment: DataCommitment,
     live_placements: &[(u64, u32)],
     chunk_start: u32,
     chunk_end: u32,
-    shutdown: Option<&std::sync::atomic::AtomicBool>,
-) -> eyre::Result<Vec<(u32, u32)>> {
-    let mut intervals = Vec::new();
+    shutdown: Option<&AtomicBool>,
+    mut visit: impl FnMut(
+        &Arc<StorageModule>,
+        u64,
+        u64,
+        nodit::Interval<PartitionChunkOffset>,
+    ) -> eyre::Result<()>,
+) -> eyre::Result<()> {
     for module in modules {
-        if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             eyre::bail!("ingress-proof scan interrupted by shutdown");
         }
         let Some(assignment) = module.partition_assignment() else {
@@ -240,7 +386,7 @@ pub(crate) fn live_submit_module_intervals(
             .checked_add(partition_chunks)
             .ok_or_else(|| eyre::eyre!("Submit slot end overflow"))?;
         for &(submit_start, placement_chunks) in live_placements {
-            if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 eyre::bail!("ingress-proof scan interrupted by shutdown");
             }
             if chunk_end > placement_chunks {
@@ -263,27 +409,110 @@ pub(crate) fn live_submit_module_intervals(
                 data_commitment,
                 irys_types::partition_chunk_offset_ii!(partition_start, partition_end),
             )? {
-                let global_start = slot_start + u64::from(persisted.start().0);
-                let global_end = slot_start + u64::from(persisted.end().0) + 1;
-                intervals.push((
-                    u32::try_from(global_start - submit_start)?,
-                    u32::try_from(global_end - submit_start)?,
-                ));
+                visit(module, slot_start, submit_start, persisted)?;
             }
         }
     }
-    intervals.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::new();
-    for (start, end) in intervals {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
+    Ok(())
+}
+
+pub(crate) fn live_submit_module_intervals(
+    modules: &[Arc<StorageModule>],
+    data_commitment: DataCommitment,
+    live_placements: &[(u64, u32)],
+    chunk_start: u32,
+    chunk_end: u32,
+    shutdown: Option<&AtomicBool>,
+) -> eyre::Result<Vec<(u32, u32)>> {
+    let mut intervals = Vec::new();
+    for_each_persisted_submit_range(
+        modules,
+        data_commitment,
+        live_placements,
+        chunk_start,
+        chunk_end,
+        shutdown,
+        |_module, slot_start, submit_start, persisted| {
+            let global_start = slot_start + u64::from(persisted.start().0);
+            let global_end = slot_start + u64::from(persisted.end().0) + 1;
+            intervals.push((
+                u32::try_from(global_start - submit_start)?,
+                u32::try_from(global_end - submit_start)?,
+            ));
+            Ok(())
+        },
+    )?;
+    Ok(merge_half_open_u32(intervals))
+}
+
+pub(crate) fn held_upload_intervals(
+    db: &DatabaseProvider,
+    modules: &[Arc<StorageModule>],
+    data_commitment: DataCommitment,
+    placements: &[(u64, u32)],
+    chunk_start: u32,
+    chunk_end: u32,
+    shutdown: Option<&AtomicBool>,
+) -> eyre::Result<Vec<(u32, u32)>> {
+    let mut intervals = live_submit_module_intervals(
+        modules,
+        data_commitment,
+        placements,
+        chunk_start,
+        chunk_end,
+        shutdown,
+    )?;
+    let offsets = db.view_cache_eyre(|tx| {
+        cached_chunk_index_offsets(
+            tx.inner(),
+            data_commitment,
+            Some(chunk_start),
+            Some(chunk_end),
+            shutdown,
+        )
+    })?;
+    intervals.extend(offsets_to_runs(offsets));
+    Ok(merge_half_open_u32(intervals))
+}
+
+/// True when some cached body in `[chunk_start, chunk_end)` is not yet durable in a storage module.
+pub(crate) fn cached_bodies_unpersisted_in_range(
+    db: &DatabaseProvider,
+    modules: &StorageModulesReadGuard,
+    data_commitment: DataCommitment,
+    chunk_start: Option<u32>,
+    chunk_end: Option<u32>,
+    shutdown: Option<&AtomicBool>,
+) -> eyre::Result<bool> {
+    let offsets: BTreeSet<TxChunkOffset> = db
+        .view_cache_eyre(|tx| {
+            cached_chunk_index_offsets(
+                tx.inner(),
+                data_commitment,
+                chunk_start,
+                chunk_end,
+                shutdown,
+            )
+        })?
+        .into_iter()
+        .map(TxChunkOffset::from)
+        .collect();
+    if offsets.is_empty() {
+        return Ok(false);
     }
-    Ok(merged)
+    // clone: do not hold the module-list lock while reading storage metadata.
+    let modules = modules.read().clone();
+    let mut placed = BTreeSet::new();
+    let mut unpersisted = BTreeSet::new();
+    for module in &modules {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            eyre::bail!("ingress-proof scan interrupted by shutdown");
+        }
+        let status = module.chunk_placement_status(data_commitment, &offsets)?;
+        placed.extend(status.placed);
+        unpersisted.extend(status.unpersisted);
+    }
+    Ok(!unpersisted.is_empty() || offsets.iter().any(|offset| !placed.contains(offset)))
 }
 
 pub(crate) fn live_submit_modules_hold_proof_range(
@@ -311,10 +540,38 @@ pub(crate) fn live_submit_modules_hold_proof_range(
         chunk_end,
         None,
     )?;
-    Ok(intervals
-        .iter()
-        .any(|&(start, end)| start <= chunk_start && end >= chunk_end))
+    Ok(range_is_held(&intervals, chunk_start, chunk_end))
 }
+
+/// Walks `CachedIngressChunkRoots` for `(data_commitment, address)` over `[start, end)`.
+pub(crate) fn cached_ingress_chunk_roots_in_range<T: reth_db::transaction::DbTx>(
+    tx: &T,
+    data_commitment: DataCommitment,
+    address: IrysAddress,
+    start: u32,
+    end: u32,
+    shutdown: Option<&AtomicBool>,
+) -> eyre::Result<BTreeMap<u32, H256>> {
+    let key = CachedIngressChunkRootKey {
+        data_commitment,
+        address,
+    };
+    let mut cursor = tx.cursor_dup_read::<CachedIngressChunkRoots>()?;
+    let mut walker = cursor.walk_dup(Some(key), Some(start))?;
+    let mut leaves = BTreeMap::new();
+    while let Some((walked_key, cached_leaf)) = walker.next().transpose()? {
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            eyre::bail!("ingress-proof scan interrupted by shutdown");
+        }
+        let offset = u32::from(cached_leaf.tx_offset);
+        if walked_key != key || offset >= end {
+            break;
+        }
+        leaves.insert(offset, cached_leaf.signer_chunk_root);
+    }
+    Ok(leaves)
+}
+
 pub(super) fn held_ingress_chunk_roots(
     db: &DatabaseProvider,
     modules: &[Arc<StorageModule>],
@@ -345,42 +602,32 @@ pub(super) fn held_ingress_chunk_roots(
             persisted.extend(held_start..held_end);
         }
     }
-    let leaves = db.view_cache_eyre(|tx| {
+    db.view_cache_eyre(|tx| {
         let mut held = persisted;
-        let mut index_cursor = tx.inner().cursor_dup_read::<CachedChunksIndex>()?;
-        for &(start, end) in load_ranges {
-            eyre::ensure!(start < end && end <= chunk_count, "invalid held-leaf range");
-            let mut walker = index_cursor.walk_dup(Some(data_commitment), Some(start))?;
-            while let Some((walked_key, entry)) = walker.next().transpose()? {
-                let offset = u32::from(entry.index);
-                if walked_key != data_commitment || offset >= end {
-                    break;
-                }
-                held.insert(offset);
-            }
-        }
-        let key = CachedIngressChunkRootKey {
-            data_commitment,
-            address: local_address,
-        };
-        let mut cursor = tx.inner().cursor_dup_read::<CachedIngressChunkRoots>()?;
         let mut leaves = BTreeMap::new();
         for &(start, end) in load_ranges {
-            eyre::ensure!(start < end && end <= chunk_count, "invalid held-leaf range");
-            let mut walker = cursor.walk_dup(Some(key), Some(start))?;
-            while let Some((walked_key, cached_leaf)) = walker.next().transpose()? {
-                let offset = u32::from(cached_leaf.tx_offset);
-                if walked_key != key || offset >= end {
-                    break;
-                }
-                if held.contains(&offset) {
-                    leaves.insert(offset, cached_leaf.signer_chunk_root);
-                }
-            }
+            held.extend(cached_chunk_index_offsets(
+                tx.inner(),
+                data_commitment,
+                Some(start),
+                Some(end),
+                None,
+            )?);
+            leaves.extend(
+                cached_ingress_chunk_roots_in_range(
+                    tx.inner(),
+                    data_commitment,
+                    local_address,
+                    start,
+                    end,
+                    None,
+                )?
+                .into_iter()
+                .filter(|(offset, _)| held.contains(offset)),
+            );
         }
         Ok(leaves)
-    })?;
-    Ok(leaves)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

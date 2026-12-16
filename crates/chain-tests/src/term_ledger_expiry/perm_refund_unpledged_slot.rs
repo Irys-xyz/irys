@@ -13,8 +13,8 @@
 
 use crate::utils::{IrysNodeTest, gossip_commitment_to_node};
 use alloy_genesis::GenesisAccount;
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_reth_node_bridge::irys_reth::shadow_tx::{ShadowTransaction, TransactionPacket};
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{CommitmentTransaction, DataLedger, NodeConfig, U256, irys::IrysSigner};
 use reth::rpc::types::TransactionTrait as _;
 use tracing::info;

@@ -1,5 +1,5 @@
+use crate::NodeMode;
 use eyre::bail;
-use irys_types::NodeMode;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,

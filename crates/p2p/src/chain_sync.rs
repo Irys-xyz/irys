@@ -1,4 +1,4 @@
-use crate::block_pool::{BlockRemovalReason, CriticalBlockPoolError, FailureReason};
+use crate::block_pool::CriticalBlockPoolError;
 use crate::gossip_data_handler::GossipDataHandler;
 use crate::types::AdvisoryGossipError;
 use crate::{BlockPool, GossipClient, GossipError, GossipResult};
@@ -46,6 +46,45 @@ const SYNCED_PEER_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Fewer retries for the best-effort block index fetch inside queue-slot recovery.
 const QUEUE_SLOT_RETRY_BLOCK_INDEX_RETRIES: usize = 3;
+
+fn send_oneshot_response<T: std::fmt::Debug>(sender: oneshot::Sender<T>, value: T) {
+    if let Err(e) = sender.send(value) {
+        error!("Failed to send response: {:?}", e);
+    }
+}
+
+/// Selects online candidate peers: either all online trusted peers, or the top
+/// active peers (optionally capped at `top_n`).
+fn select_candidate_peers(
+    peer_list: &PeerList,
+    trusted_peers_only: bool,
+    top_n: Option<usize>,
+) -> Vec<(IrysPeerId, PeerListItem)> {
+    if trusted_peers_only {
+        peer_list.online_trusted_peers()
+    } else {
+        peer_list.top_active_peers(top_n, None)
+    }
+}
+
+/// Queries `/info` concurrently across all given peers, preserving their order.
+async fn fetch_peer_infos(
+    peers: Vec<(IrysPeerId, PeerListItem)>,
+    gossip_client: &GossipClient,
+) -> Vec<(
+    IrysPeerId,
+    PeerListItem,
+    Result<NodeInfo, crate::gossip_client::GossipClientError>,
+)> {
+    futures::future::join_all(peers.into_iter().map(|(peer_id, peer)| {
+        let gossip_client = gossip_client.clone();
+        async move {
+            let info = gossip_client.get_info(peer.address).await;
+            (peer_id, peer, info)
+        }
+    }))
+    .await
+}
 
 /// Sync service errors
 #[derive(Debug, thiserror::Error)]
@@ -137,7 +176,6 @@ impl From<GossipError> for ChainSyncError {
                 Self::Network(format!("Circuit breaker open for peer {}", peer_id))
             }
             GossipError::InvalidPeer(msg) => Self::Network(format!("Invalid peer: {}", msg)),
-            GossipError::Cache(msg) => Self::Internal(format!("Cache error: {}", msg)),
             GossipError::Internal(internal_err) => {
                 Self::Internal(format!("Internal gossip error: {}", internal_err))
             }
@@ -479,12 +517,13 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
 
         if !has_claimed_spawn_slot {
             debug!("Sync task: Sync already in progress, skipping the new sync request");
-            if let Some(response_sender) = response
-                && let Err(e) = response_sender.send(Err(ChainSyncError::Internal(
-                    "Sync already in progress".to_string(),
-                )))
-            {
-                error!("Failed to send the sync response: {:?}", e);
+            if let Some(response_sender) = response {
+                send_oneshot_response(
+                    response_sender,
+                    Err(ChainSyncError::Internal(
+                        "Sync already in progress".to_string(),
+                    )),
+                );
             }
             return;
         }
@@ -574,10 +613,8 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
                     }
                 }
 
-                if let Some(response_sender) = response
-                    && let Err(e) = response_sender.send(res)
-                {
-                    error!("Failed to send the sync response: {:?}", e);
+                if let Some(response_sender) = response {
+                    send_oneshot_response(response_sender, res);
                 }
             }
             .in_current_span(),
@@ -733,7 +770,6 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
                 GossipError::Network(_)
                 | GossipError::CircuitBreakerOpen(_)
                 | GossipError::InvalidPeer(_)
-                | GossipError::Cache(_)
                 | GossipError::Internal(_)
                 | GossipError::InvalidData(_)
                 | GossipError::TransactionIsAlreadyHandled
@@ -753,21 +789,10 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
             );
 
             if !err.is_advisory() {
-                self.block_pool.remove_requested_block(&block_hash).await;
-                // Test seam before the removal decision. Production does
-                // not pause. A block stored here is visible to that decision.
+                // Only clear the request. Another path may have stored the block during the pull.
                 #[cfg(test)]
                 parent_pull_cleanup_window().await;
-                // One cache lock covers the known-locally check and the
-                // remove, so a block stored in that window stays.
-                self.block_pool
-                    .remove_block_from_cache_unless_known_locally(
-                        &block_hash,
-                        BlockRemovalReason::FailedToProcess(FailureReason::FailedToPull(
-                            err.clone(),
-                        )),
-                    )
-                    .await;
+                self.block_pool.remove_requested_block(&block_hash).await;
             }
 
             Err(ChainSyncError::Internal(format!(
@@ -780,7 +805,7 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncServiceInner<B, M> {
     }
 }
 
-/// Pauses a test after a failed pull and before the removal decision, so
+/// Pauses a test after a failed pull and before clearing the request, so
 /// the test can store a block another path just delivered. No-op unless
 /// that test set the window.
 #[cfg(test)]
@@ -925,10 +950,8 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncService<B, M> {
                 self.inner.runtime_handle.spawn(
                     async move {
                         let result = inner.process_orphaned_ancestors(block_hash).await;
-                        if let Some(sender) = response
-                            && let Err(e) = sender.send(result)
-                        {
-                            tracing::error!("Failed to send response: {:?}", e);
+                        if let Some(sender) = response {
+                            send_oneshot_response(sender, result);
                         }
                     }
                     .instrument(tracing::info_span!("process_orphaned_ancestors")),
@@ -946,10 +969,8 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncService<B, M> {
                 self.inner.runtime_handle.spawn(
                     async move {
                         let result = inner.request_parent_block(parent_block_hash).await;
-                        if let Some(sender) = response
-                            && let Err(e) = sender.send(result)
-                        {
-                            tracing::error!("Failed to send response: {:?}", e);
+                        if let Some(sender) = response {
+                            send_oneshot_response(sender, result);
                         }
                     }
                     .instrument(tracing::info_span!("request_parent_block")),
@@ -974,9 +995,7 @@ impl<B: BlockDiscoveryFacade, M: MempoolFacade> ChainSyncService<B, M> {
                                 use_trusted_peers_only,
                             )
                             .await;
-                        if let Err(e) = response.send(result) {
-                            tracing::error!("Failed to send response: {:?}", e);
-                        }
+                        send_oneshot_response(response, result);
                     }
                     .instrument(tracing::info_span!("pull_execution_payload")),
                 );
@@ -1665,17 +1684,8 @@ async fn pull_highest_blocks(
     top_n: Option<usize>,
 ) -> ChainSyncResult<HashMap<BlockHash, (u64, Vec<(IrysPeerId, PeerListItem)>)>> {
     // Pick peers: trusted or top N active
-    let peers: Vec<(IrysPeerId, irys_types::PeerListItem)> = if use_trusted_peers_only {
-        debug!("Post-sync: Collecting the highest blocks from trusted peers");
-        peer_list.online_trusted_peers()
-    } else {
-        let limit = top_n.unwrap_or(10);
-        debug!(
-            "Post-sync: Collecting the highest blocks from top {} active peers",
-            limit
-        );
-        peer_list.top_active_peers(Some(limit), None)
-    };
+    let peers =
+        select_candidate_peers(peer_list, use_trusted_peers_only, Some(top_n.unwrap_or(10)));
 
     if peers.is_empty() {
         warn!("Post-sync: No peers available to pull the highest blocks from");
@@ -1687,8 +1697,8 @@ async fn pull_highest_blocks(
     let mut peers_by_top_block_hash: HashMap<BlockHash, (u64, Vec<(IrysPeerId, PeerListItem)>)> =
         HashMap::new();
 
-    for (miner_address, peer) in peers {
-        match gossip_client.get_info(peer.address).await {
+    for (miner_address, peer, res) in fetch_peer_infos(peers, gossip_client).await {
+        match res {
             Ok(info) => {
                 let hash = info.block_hash;
                 let height = info.height;
@@ -2291,30 +2301,7 @@ async fn is_local_index_is_behind_trusted_peers(
         ));
     }
 
-    let futures = trusted_peers.iter().map(|(peer_id, peer)| {
-        debug!("Sync task: Trusted peer: {:?}", peer);
-        let gossip_client = gossip_client.clone();
-        let peer_id = *peer_id;
-        let gossip_address = peer.address.gossip;
-        let address = peer.address;
-        async move {
-            match gossip_client.get_info(address).await {
-                Ok(info) => Some((
-                    peer_id,
-                    gossip_address,
-                    info.block_index_height,
-                    info.is_syncing,
-                )),
-                Err(err) => {
-                    // Queries run together, so a miss does not select another peer.
-                    warn!("Sync task: Trusted peer {gossip_address} did not answer: {err}");
-                    None
-                }
-            }
-        }
-    });
-
-    let answers = futures::future::join_all(futures).await;
+    let answers = fetch_peer_infos(trusted_peers, gossip_client).await;
 
     // Migrated blocks land while `/info` is in flight. `behind` and the
     // sync-source set use the height after those calls return, so a node
@@ -2329,12 +2316,22 @@ async fn is_local_index_is_behind_trusted_peers(
     let mut best_syncing_height = None;
     let mut best_syncing_peer_address = None;
     let mut sync_source_peer_ids = Vec::new();
-    for (peer_id, gossip_address, height, is_syncing) in answers.into_iter().flatten() {
+    for (peer_id, peer, res) in answers {
+        let gossip_address = peer.address.gossip;
+        let info = match res {
+            Ok(info) => info,
+            Err(err) => {
+                // Queries run together, so a miss does not select another peer.
+                warn!("Sync task: Trusted peer {gossip_address} did not answer: {err}");
+                continue;
+            }
+        };
+        let height = info.block_index_height;
         any_answer = true;
         // The peer's index can be ahead of blocks it is willing to serve.
         // Keep the height for the warn. Do not let it set `behind`:
         // `sync_chain` refuses a syncing peer after the VDF is paused.
-        if is_syncing {
+        if info.is_syncing {
             if best_syncing_height.is_none_or(|current| height > current) {
                 best_syncing_height = Some(height);
                 best_syncing_peer_address = Some(gossip_address);
@@ -2388,31 +2385,26 @@ async fn estimate_canonical_height(
         return highest_trusted_peer_height;
     }
 
-    let futures = trusted_peers.iter().map(|(_, peer)| {
-        debug!("Sync task: Trusted peer: {:?}", peer);
-        let gossip_client = gossip_client.clone();
-        async move {
-            match gossip_client.get_info(peer.address).await {
-                Ok(info) => Some((info.block_index_height, info.cumulative_difficulty)),
-                Err(err) => {
-                    warn!("Sync task: Failed to fetch node info from trusted peer {}: {}, trying another peer", peer.address.gossip, err);
-                    None
+    for (_, peer, res) in fetch_peer_infos(trusted_peers, gossip_client).await {
+        match res {
+            Ok(info) => {
+                if info.cumulative_difficulty > highest_difficulty {
+                    debug!(
+                        "Sync task: Updating the highest trusted peer height from {} to the value from Info ({}, {})",
+                        highest_trusted_peer_height,
+                        info.block_index_height,
+                        info.cumulative_difficulty
+                    );
+                    highest_difficulty = info.cumulative_difficulty;
+                    highest_trusted_peer_height = info.block_index_height;
                 }
             }
-        }
-    });
-
-    let infos = futures::future::join_all(futures).await;
-
-    for info in infos.into_iter().flatten() {
-        let difficulty = info.1;
-        if difficulty > highest_difficulty {
-            debug!(
-                "Sync task: Updating the highest trusted peer height from {} to the value from Info {:?}",
-                highest_trusted_peer_height, info
-            );
-            highest_difficulty = difficulty;
-            highest_trusted_peer_height = info.0;
+            Err(err) => {
+                warn!(
+                    "Sync task: Failed to fetch node info from trusted peer {}: {}, trying another peer",
+                    peer.address.gossip, err
+                );
+            }
         }
     }
 
@@ -2447,11 +2439,7 @@ async fn synced_peers_sorted_by_cumulative_diff_with_timeouts(
     let mut seen_candidate = false;
 
     loop {
-        let peers = if trusted_peers_only {
-            peer_list.online_trusted_peers()
-        } else {
-            peer_list.top_active_peers(None, None)
-        };
+        let peers = select_candidate_peers(peer_list, trusted_peers_only, None);
         if peers.is_empty() {
             // Only retry when a candidate has *previously* been observed —
             // a transient hydrate failure (probe racing peer.stop() during a
@@ -2460,12 +2448,7 @@ async fn synced_peers_sorted_by_cumulative_diff_with_timeouts(
             // startup without peers, exceeding the caller's
             // `peer_wait_timeout_millis` budget and undermining the
             // hybrid-peer-wait contract.
-            if !seen_candidate {
-                return Err(ChainSyncError::Network(
-                    "No online peers available".to_string(),
-                ));
-            }
-            if tokio::time::Instant::now() >= deadline {
+            if !seen_candidate || tokio::time::Instant::now() >= deadline {
                 return Err(ChainSyncError::Network(
                     "No online peers available".to_string(),
                 ));
@@ -2482,42 +2465,22 @@ async fn synced_peers_sorted_by_cumulative_diff_with_timeouts(
         let mut had_syncing_peers = false;
         let mut had_non_syncing_errors = false;
 
-        let peers_and_diffs_futures = peers.into_iter().map(|(addr, peer)| {
-            let gossip_client = gossip_client.clone();
-            async move {
-                match gossip_client.get_info(peer.address).await {
-                    Ok(info) => {
-                        if !info.is_syncing {
-                            Ok((addr, peer, info))
-                        } else {
-                            Err(ChainSyncError::PeerSyncing(addr))
-                        }
-                    }
-                    Err(err) => Err(ChainSyncError::Network(format!(
-                        "Failed to fetch node info from peer {:?}: {}",
-                        addr, err
-                    ))),
-                }
-            }
-        });
-
         let mut peers_and_diffs = BTreeMap::new();
-        for res in futures::future::join_all(peers_and_diffs_futures).await {
+        for (addr, peer, res) in fetch_peer_infos(peers, gossip_client).await {
             match res {
-                Ok((addr, peer, info)) => {
+                Ok(info) if !info.is_syncing => {
                     peers_and_diffs
                         .entry(info.cumulative_difficulty)
                         .or_insert_with(Vec::new)
                         .push((addr, peer, info));
                 }
-                Err(ref err) => {
-                    if matches!(err, ChainSyncError::PeerSyncing(_)) {
-                        had_syncing_peers = true;
-                        trace!("{}", err);
-                    } else {
-                        had_non_syncing_errors = true;
-                        warn!("{}", err);
-                    }
+                Ok(_) => {
+                    had_syncing_peers = true;
+                    trace!("{}", ChainSyncError::PeerSyncing(addr));
+                }
+                Err(err) => {
+                    had_non_syncing_errors = true;
+                    warn!("Failed to fetch node info from peer {:?}: {}", addr, err);
                 }
             }
         }
@@ -5032,7 +4995,7 @@ mod tests {
         );
     }
 
-    /// A block stored after the pull fails and before the cache cleanup
+    /// A block stored after the pull fails and before request cleanup
     /// stays in the cache. The store is injected at the cleanup window,
     /// not with a sleep.
     #[tokio::test]
@@ -5124,7 +5087,7 @@ mod tests {
         );
         assert!(
             handler.block_pool.contains_block(&block_hash).await,
-            "a block stored before the cache removal stays in the cache"
+            "request cleanup must leave a concurrently stored block in the cache"
         );
     }
 }

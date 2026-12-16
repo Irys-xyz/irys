@@ -15,9 +15,11 @@ pub mod db;
 /// Data in the indexes is confirmed data
 pub mod db_index;
 pub mod db_metrics;
+pub mod irys_consensus_data_db;
 pub mod metadata;
 pub mod migration;
 pub mod provider;
+pub mod recovered_mempool_state;
 /// Extension traits for custom tables
 pub mod reth_ext;
 pub mod scoped_tx;
@@ -36,8 +38,9 @@ pub use database::*;
 pub use db::{DatabaseProviderCacheExt, DatabaseProviderTestExt};
 pub use db_index::*;
 pub use provider::{DatabaseProvider, Env, RethDatabaseProvider};
+pub use recovered_mempool_state::*;
 pub use scoped_tx::{
-    Cache, CacheTable, Consensus, ConsensusTable, DbScope, Reth, ScopedTx, ScopedTxMut, Submodule,
+    Cache, CacheTable, Consensus, ConsensusTable, DbScope, Reth, ScopedTx, ScopedTxMut,
 };
 pub use system_ledger::*;
 

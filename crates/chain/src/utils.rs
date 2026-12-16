@@ -19,8 +19,14 @@ pub fn parse_config(contents: &str, path: &Path) -> eyre::Result<NodeConfig> {
 
 #[tracing::instrument(level = "trace", skip_all)]
 pub fn load_config() -> eyre::Result<NodeConfig> {
+    load_config_with(|var| std::env::var(var))
+}
+
+fn load_config_with(
+    get_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> eyre::Result<NodeConfig> {
     // load the config
-    let config_path = std::env::var("CONFIG")
+    let config_path = get_env("CONFIG")
         .unwrap_or_else(|_| "config.toml".to_owned())
         .parse::<PathBuf>()
         .expect("file path to be valid");
@@ -30,7 +36,7 @@ pub fn load_config() -> eyre::Result<NodeConfig> {
         Ok(contents) => contents,
         Err(err) => {
             let generate_config =
-                std::env::var("GENERATE_CONFIG").unwrap_or_else(|_| "false".to_owned()) == "true";
+                get_env("GENERATE_CONFIG").unwrap_or_else(|_| "false".to_owned()) == "true";
             if generate_config {
                 let mut config = NodeConfig::testnet();
                 let signer = config.new_random_signer();
@@ -49,7 +55,7 @@ pub fn load_config() -> eyre::Result<NodeConfig> {
 
     let mut config = parse_config(&contents, &config_path)?;
 
-    let is_genesis = std::env::var("GENESIS")
+    let is_genesis = get_env("GENESIS")
         .map(|_| true)
         .unwrap_or(matches!(config.node_mode, NodeMode::Genesis));
 
@@ -121,5 +127,54 @@ mod tests {
         let template = include_str!("../../config/templates/testnet_config.toml");
         parse_config(template, Path::new("testnet_config.toml"))
             .expect("the shipped testnet template must parse");
+
+        // Exercise load_config_with across missing, generated, standard, and GENESIS-override paths.
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("load-config-test")
+            .build();
+        let config_path = tmp.path().join("node_config.toml");
+        let config_path_str = config_path.to_string_lossy().into_owned();
+
+        let load_with_env = |pairs: &[(&str, &str)]| {
+            load_config_with(|var| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == var)
+                    .map(|(_, v)| (*v).to_owned())
+                    .ok_or(std::env::VarError::NotPresent)
+            })
+        };
+
+        let missing_err = load_with_env(&[("CONFIG", &config_path_str)])
+            .expect_err("missing config file must fail when GENERATE_CONFIG is not true");
+        assert!(
+            missing_err
+                .to_string()
+                .contains("Unable to read config file")
+                && missing_err.to_string().contains("SETUP.md"),
+            "{missing_err}"
+        );
+
+        let gen_err = load_with_env(&[("CONFIG", &config_path_str), ("GENERATE_CONFIG", "true")])
+            .expect_err("GENERATE_CONFIG=true creates the file and bails for operator review");
+        assert!(
+            gen_err.to_string().contains("Config file created"),
+            "{gen_err}"
+        );
+        assert!(config_path.is_file());
+
+        let loaded = load_with_env(&[("CONFIG", &config_path_str)])
+            .expect("generated config must load cleanly");
+        assert_ne!(loaded.node_mode, NodeMode::Genesis);
+
+        let genesis_loaded = load_with_env(&[("CONFIG", &config_path_str), ("GENESIS", "1")])
+            .expect("GENESIS env var must override node_mode");
+        assert_eq!(genesis_loaded.node_mode, NodeMode::Genesis);
+
+        // Exercise the default "config.toml" fallback and the public load_config() wrapper
+        // without mutating process-global environment variables.
+        if std::env::var_os("GENERATE_CONFIG").is_none() {
+            let _ = load_config();
+        }
     }
 }
