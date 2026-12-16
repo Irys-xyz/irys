@@ -12,32 +12,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, error, info, instrument, warn};
 
+/// The number of proofs `txid` carries, or every proof in the ledger when the
+/// groups do not match the transactions.
 fn best_effort_reorg_tx_proof_count(
     ledger: &DataTransactionLedger,
     txs: &[DataTransactionHeader],
     txid: H256,
-    geometry: &irys_data_tree::Geometry,
-    max_ingress_proofs_per_tx: u16,
 ) -> usize {
-    crate::block_validation::decode_publish_ingress_proof_groups(
-        ledger,
-        txs,
-        geometry,
-        max_ingress_proofs_per_tx,
-    )
-    .ok()
-    .and_then(|groups| {
-        groups
-            .into_iter()
-            .find(|group| group.tx_id == txid)
-            .map(|group| group.proofs.len())
-    })
-    .unwrap_or_else(|| {
-        ledger
-            .proofs
-            .as_ref()
-            .map_or(0, |proofs| proofs.iter().map(Vec::len).sum())
-    })
+    let Some(proofs) = &ledger.proofs else {
+        return 0;
+    };
+    txs.iter()
+        .position(|tx| tx.id == txid)
+        .filter(|_| proofs.len() == txs.len())
+        .map_or_else(|| proofs.total_proof_count(), |index| proofs[index].len())
 }
 
 fn wake_confirmed_submit_pending_proofs(
@@ -815,18 +803,8 @@ impl Inner {
                 let publish_txs = promoted_in_block
                     .transactions()
                     .get_ledger_txs(DataLedger::Publish);
-                let max_ingress_proofs_per_tx = self
-                    .config
-                    .consensus
-                    .hardforks
-                    .max_ingress_proofs_per_tx_at(header.timestamp_secs());
-                let tx_proof_count = best_effort_reorg_tx_proof_count(
-                    publish_ledger,
-                    publish_txs,
-                    *txid,
-                    &self.config.data_tree_geometry(),
-                    max_ingress_proofs_per_tx,
-                );
+                let tx_proof_count =
+                    best_effort_reorg_tx_proof_count(publish_ledger, publish_txs, *txid);
 
                 // Set promoted_height in metadata (in-memory only)
                 tx.metadata_mut().promoted_height = Some(header.height);
@@ -871,22 +849,9 @@ mod tests {
         let txid = H256::repeat_byte(3);
         let mut tx = DataTransactionHeader::default();
         tx.id = txid;
-        tx.data_root = DataRoot(H256::repeat_byte(4));
-        tx.data_size = 10;
-        let proofs = [IngressProof::V2(IngressProofV2 {
-            signature: Default::default(),
-            tx_id: txid,
-            data_root: DataRoot(H256::repeat_byte(7)),
-            data_size: 10,
-            chunk_start: 0,
-            chunk_end: 1,
-            ingress_root: irys_types::IngressRoot(H256::repeat_byte(5)),
-            chain_id: 1,
-            anchor: H256::repeat_byte(6),
-        })];
-        // Two proof groups for one Publish tx: the decoder rejects the extra group,
+        // Two proof groups for one Publish tx: the groups do not match the txs,
         // so the count falls back to every proof in the ledger.
-        let block_proof = proofs[0].to_block_proof();
+        let block_proof = IngressProof::default().to_block_proof();
         let ledger = DataTransactionLedger {
             proofs: Some(IngressProofsList(vec![
                 vec![block_proof.clone()],
@@ -894,21 +859,8 @@ mod tests {
             ])),
             ..Default::default()
         };
-        let geometry = irys_types::data_tree::Geometry::new(1, 1).unwrap();
-        assert!(
-            crate::block_validation::decode_publish_ingress_proof_groups(
-                &ledger,
-                std::slice::from_ref(&tx),
-                &geometry,
-                80,
-            )
-            .is_err()
-        );
 
-        assert_eq!(
-            best_effort_reorg_tx_proof_count(&ledger, &[tx], txid, &geometry, 80),
-            3
-        );
+        assert_eq!(best_effort_reorg_tx_proof_count(&ledger, &[tx], txid), 3);
     }
 
     #[test]
@@ -955,23 +907,11 @@ mod tests {
         };
 
         assert_eq!(
-            best_effort_reorg_tx_proof_count(
-                &ledger,
-                &tx_headers,
-                first_txid,
-                &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
-                80
-            ),
+            best_effort_reorg_tx_proof_count(&ledger, &tx_headers, first_txid),
             2
         );
         assert_eq!(
-            best_effort_reorg_tx_proof_count(
-                &ledger,
-                &tx_headers,
-                second_txid,
-                &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
-                80
-            ),
+            best_effort_reorg_tx_proof_count(&ledger, &tx_headers, second_txid),
             1
         );
     }

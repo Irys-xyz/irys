@@ -916,7 +916,10 @@ mod tests {
             2_200,
         )
         .expect("two-slot publish selection");
-        assert_eq!((two_slot.txs.len(), two_slot.proofs.len()), (110, 2_200));
+        let proof_group_sizes =
+            |proofs: &[Vec<IngressProof>]| proofs.iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(two_slot.txs.len(), 110);
+        assert_eq!(proof_group_sizes(&two_slot.proofs), [20; 110]);
 
         let mut groups = (1..=74)
             .map(|marker| n10_publish_group(marker, 3))
@@ -924,7 +927,11 @@ mod tests {
         groups.push(n10_publish_group(100, 1));
         let three_slot = select_publish_coverage_groups(groups, CHUNK_SIZE, usize::MAX, 2_200)
             .expect("three-slot publish selection");
-        assert_eq!((three_slot.txs.len(), three_slot.proofs.len()), (74, 2_200));
+        assert_eq!(three_slot.txs.len(), 74);
+        // The last tx has one slot, so its group has another size.
+        let mut expected_sizes = vec![30; 73];
+        expected_sizes.push(10);
+        assert_eq!(proof_group_sizes(&three_slot.proofs), expected_sizes);
         assert!(
             !three_slot
                 .txs
@@ -941,6 +948,7 @@ mod tests {
             three_slot
                 .proofs
                 .iter()
+                .flatten()
                 .filter(|proof| proof.tx_id == H256::repeat_byte(100))
                 .count(),
             10

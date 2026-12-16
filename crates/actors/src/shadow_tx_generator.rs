@@ -487,6 +487,7 @@ impl<'a> ShadowTxGenerator<'a> {
         let groups = crate::block_validation::decode_publish_ingress_proof_groups(
             &publish_data_ledger,
             &publish_ledger.txs,
+            config.chain_id,
             &geometry,
             config
                 .hardforks
@@ -1121,20 +1122,6 @@ mod tests {
         ConsensusConfig, H256, IrysSignature, Signature, ingress::IngressProof, irys::IrysSigner,
     };
     use itertools::Itertools as _;
-
-    fn block_proof_list(groups: Vec<Vec<IngressProof>>) -> IngressProofsList {
-        IngressProofsList(
-            groups
-                .into_iter()
-                .map(|group| {
-                    group
-                        .into_iter()
-                        .map(|proof| proof.to_block_proof())
-                        .collect()
-                })
-                .collect(),
-        )
-    }
 
     fn test_epoch_snapshot() -> EpochSnapshot {
         EpochSnapshot::default()
@@ -1792,13 +1779,15 @@ mod tests {
             let proof_signer = IrysSigner::random_signer(&config);
             PublishLedgerWithTxs {
                 txs: submit_txs.clone(),
-                proofs: Some(block_proof_list(vec![vec![create_test_ingress_proof(
-                    &proof_signer,
-                    &publish_tx,
-                    0,
-                    1,
-                    H256::from([14_u8; 32]),
-                )]])),
+                proofs: Some(IngressProofsList::from_full_proofs(&[vec![
+                    create_test_ingress_proof(
+                        &proof_signer,
+                        &publish_tx,
+                        0,
+                        1,
+                        H256::from([14_u8; 32]),
+                    ),
+                ]])),
                 submit_start_offsets: vec![0],
                 recovered_signers: Vec::new(),
             }
@@ -1919,7 +1908,7 @@ mod tests {
             .collect();
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
-            proofs: Some(block_proof_list(vec![proofs])),
+            proofs: Some(IngressProofsList::from_full_proofs(&[proofs])),
             submit_start_offsets: vec![0],
             recovered_signers: Vec::new(),
         };
@@ -2064,7 +2053,7 @@ mod tests {
         let initial_treasury = U256::from(20000000);
         let publish_ledger = PublishLedgerWithTxs {
             txs: submit_txs.clone(),
-            proofs: Some(block_proof_list(vec![proofs])),
+            proofs: Some(IngressProofsList::from_full_proofs(&[proofs])),
             submit_start_offsets: vec![0],
             recovered_signers: vec![proof_signers.clone()],
         };
@@ -2567,7 +2556,7 @@ mod tests {
 
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
-            proofs: Some(block_proof_list(vec![vec![proof]])),
+            proofs: Some(IngressProofsList::from_full_proofs(&[vec![proof]])),
             submit_start_offsets: vec![0],
             recovered_signers: Vec::new(),
         };
@@ -2689,7 +2678,7 @@ mod tests {
 
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
-            proofs: Some(block_proof_list(vec![vec![proof]])),
+            proofs: Some(IngressProofsList::from_full_proofs(&[vec![proof]])),
             submit_start_offsets: vec![0],
             recovered_signers: Vec::new(),
         };
@@ -2774,7 +2763,7 @@ mod tests {
         let second_signer = IrysSigner::random_signer(&config);
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx.clone()],
-            proofs: Some(block_proof_list(vec![vec![
+            proofs: Some(IngressProofsList::from_full_proofs(&[vec![
                 create_test_ingress_proof(
                     &first_signer,
                     &publish_tx,
@@ -2858,7 +2847,7 @@ mod tests {
         ];
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![first_tx.clone(), second_tx.clone()],
-            proofs: Some(block_proof_list(vec![
+            proofs: Some(IngressProofsList::from_full_proofs(&[
                 vec![proofs[0].clone()],
                 proofs[1..].to_vec(),
             ])),
@@ -2973,7 +2962,7 @@ mod tests {
         let proof_signer = IrysSigner::random_signer(&config);
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx.clone()],
-            proofs: Some(block_proof_list(vec![vec![
+            proofs: Some(IngressProofsList::from_full_proofs(&[vec![
                 create_test_ingress_proof(
                     &proof_signer,
                     &publish_tx,
@@ -3050,7 +3039,7 @@ mod tests {
             .collect::<Vec<_>>();
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx.clone()],
-            proofs: Some(block_proof_list(vec![proofs])),
+            proofs: Some(IngressProofsList::from_full_proofs(&[proofs])),
             submit_start_offsets: vec![0],
             recovered_signers: Vec::new(),
         };
@@ -3100,13 +3089,15 @@ mod tests {
         let proof_signer = IrysSigner::random_signer(&config);
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx.clone()],
-            proofs: Some(block_proof_list(vec![vec![create_test_ingress_proof(
-                &proof_signer,
-                &publish_tx,
-                0,
-                1,
-                H256::from([65_u8; 32]),
-            )]])),
+            proofs: Some(IngressProofsList::from_full_proofs(&[vec![
+                create_test_ingress_proof(
+                    &proof_signer,
+                    &publish_tx,
+                    0,
+                    1,
+                    H256::from([65_u8; 32]),
+                ),
+            ]])),
             submit_start_offsets: vec![],
             recovered_signers: Vec::new(),
         };
@@ -3140,7 +3131,7 @@ mod tests {
         let second_signer = IrysSigner::random_signer(&config);
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx.clone()],
-            proofs: Some(block_proof_list(vec![vec![
+            proofs: Some(IngressProofsList::from_full_proofs(&[vec![
                 create_test_ingress_proof(
                     &first_signer,
                     &publish_tx,
@@ -3208,7 +3199,7 @@ mod tests {
         let reward_address = IrysAddress::random();
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx.clone()],
-            proofs: Some(block_proof_list(vec![vec![
+            proofs: Some(IngressProofsList::from_full_proofs(&[vec![
                 create_test_ingress_proof(
                     &first_signer,
                     &publish_tx,
@@ -3275,7 +3266,7 @@ mod tests {
         let proof_signer = IrysSigner::random_signer(&config);
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![first_tx.clone(), second_tx.clone()],
-            proofs: Some(block_proof_list(vec![
+            proofs: Some(IngressProofsList::from_full_proofs(&[
                 vec![create_test_ingress_proof(
                     &proof_signer,
                     &first_tx,
@@ -3378,8 +3369,11 @@ mod tests {
         ];
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![first_a.clone(), b.clone(), second_a.clone(), c.clone()],
-            proofs: Some(block_proof_list(
-                proofs.into_iter().map(|proof| vec![proof]).collect(),
+            proofs: Some(IngressProofsList::from_full_proofs(
+                &proofs
+                    .into_iter()
+                    .map(|proof| vec![proof])
+                    .collect::<Vec<_>>(),
             )),
             submit_start_offsets: vec![0, 0, 0, 0],
             recovered_signers: Vec::new(),
@@ -3443,7 +3437,7 @@ mod tests {
         // One tx, one proof — needs 3, has 1.
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
-            proofs: Some(block_proof_list(vec![vec![proof]])),
+            proofs: Some(IngressProofsList::from_full_proofs(&[vec![proof]])),
             submit_start_offsets: vec![0],
             recovered_signers: Vec::new(),
         };
@@ -3518,7 +3512,7 @@ mod tests {
             create_test_ingress_proof(&proof_signer, &publish_tx, 0, 1, H256::from([32_u8; 32]));
         let publish_ledger = PublishLedgerWithTxs {
             txs: vec![publish_tx],
-            proofs: Some(block_proof_list(vec![vec![proof]])),
+            proofs: Some(IngressProofsList::from_full_proofs(&[vec![proof]])),
             submit_start_offsets: vec![0],
             recovered_signers: Vec::new(),
         };
@@ -3625,7 +3619,7 @@ mod tests {
             .collect::<Vec<_>>();
         let publish_ledger = PublishLedgerWithTxs {
             txs: txs.clone(),
-            proofs: Some(block_proof_list(proof_groups)),
+            proofs: Some(IngressProofsList::from_full_proofs(&proof_groups)),
             submit_start_offsets: (0..txs.len())
                 .map(|index| u64::try_from(index).expect("few txs") * u64::from(chunk_count))
                 .collect(),

@@ -1,6 +1,6 @@
 #![allow(clippy::manual_div_ceil, clippy::assign_op_pattern)]
 
-use crate::ingress::BlockIngressProof;
+use crate::ingress::{BlockIngressProof, IngressProof};
 use alloy_primitives::{FixedBytes, bytes};
 use alloy_rlp::{Decodable, Encodable, RlpDecodable, RlpEncodable};
 #[cfg(feature = "arbitrary")]
@@ -329,11 +329,29 @@ impl Decodable for H256 {
     }
 }
 
+/// The ingress proofs of a Publish ledger. Group `i` holds the proofs of the
+/// ledger's `tx_ids[i]`. The proofs do not repeat the fields of that transaction.
 #[derive(
     Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, RlpDecodable, RlpEncodable, Deref,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct IngressProofsList(pub Vec<Vec<BlockIngressProof>>);
+
+impl IngressProofsList {
+    pub fn from_full_proofs(groups: &[Vec<IngressProof>]) -> Self {
+        Self(
+            groups
+                .iter()
+                .map(|group| group.iter().map(IngressProof::to_block_proof).collect())
+                .collect(),
+        )
+    }
+
+    /// The number of proofs in all groups.
+    pub fn total_proof_count(&self) -> usize {
+        self.0.iter().map(Vec::len).sum()
+    }
+}
 
 #[derive(Compact)]
 struct CompactBlockIngressProofGroup(Vec<BlockIngressProof>);
