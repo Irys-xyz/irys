@@ -57,8 +57,13 @@ actual.max_priority_fee_per_gas.unwrap_or(0) == expected.transaction_fee
 - Dual channel remains: CL must keep checking the tip until this hardfork.
 
 **Risk if interim is removed:** skim re-opens. Any refactor of shadow validation
-must preserve the tip equality check until this hardfork activates. Code anchors
-link back here under "Hardfork follow-up / INTERIM".
+must preserve the tip equality check until this hardfork activates.
+
+**Current rule.** After the tip comparison, `validate_shadow_transactions_match`
+requires an EIP-1559 envelope that equals the unsigned transaction from
+`ShadowTransaction::compose`. The tip comparison stays first only to give a
+specific error. A legacy envelope with a `None` tip passes the tip comparison for
+a zero fee, and then fails the envelope rule.
 
 ## Hardfork goal
 
@@ -93,7 +98,7 @@ When implementing (see also authoring hardforks guide):
 - [ ] EL after activation: charge packet fee; reject mismatched envelope if kept as mirror
 - [ ] CL: packet equality covers fee; optional defense-in-depth envelope == packet fee
 - [ ] BlockReward: fee must be 0 (EL + generator)
-- [ ] Pre-activation tests: V1 + CL tip check still works (`shadow_tx_priority_fee_match` suite)
+- [ ] Pre-activation tests: V1 + CL tip check still works (`shadow_tx_envelope_tests` suite)
 - [ ] Post-activation tests: inflate envelope with correct packet fee fails if packet is SSOT; wrong packet fee fails
 - [ ] Config: hardfork struct + activation timestamp; defaults for test/main
 - [ ] Update this doc status to **Implemented** and link the HF PR
@@ -112,9 +117,8 @@ When implementing (see also authoring hardforks guide):
 - Ban all nonzero priority fees (breaks honest stake/storage BP paths).
 - Change commitment or term fee *schedules* (only *where* the fee is encoded).
 - Soft-fork-only forever (acceptable interim; not structural end state).
-- Pinning unread envelope fields (`max_fee_per_gas`, `gas_limit`) for skim
-  safety — they do not affect the EL transfer today; the hardfork SSOT is the
-  packet fee, not a fuller EIP-1559 field set.
+- Using the envelope as the fee source. CL validation pins every envelope field,
+  but the hardfork SSOT is the packet fee.
 
 ## Code anchors (interim dual channel)
 
@@ -124,7 +128,8 @@ Until the hardfork lands, these sites document the dual channel:
 - EL charge: `process_shadow_tx` priority fee in `evm.rs`
 - Producer compose: `ShadowTransaction::compose` in `shadow_tx.rs`
 - Unit coverage: `shadow_tx_envelope_tests` in `block_validation.rs`
-  (skim regression, zero-expected, packet-mismatch order, legacy `None` tip)
+  (skim regression, zero-expected, packet mismatch, non-canonical envelope fields
+  and types)
 
 ## References
 
