@@ -34,6 +34,7 @@ async fn multi_slot_poa_test() -> eyre::Result<()> {
         consensus.num_chunks_in_recall_range = 2;
         consensus.entropy_packing_iterations = 1_000;
         consensus.block_migration_depth = 1;
+        consensus.match_fission_geometry();
     });
 
     // 5 submodules: Publish, OneYear, ThirtyDay and two Submit slots.
@@ -285,6 +286,7 @@ async fn data_poa_at_tip_validates_via_block_tree_fallback() -> eyre::Result<()>
         consensus.num_chunks_in_recall_range = 2;
         consensus.entropy_packing_iterations = 1_000;
         consensus.block_migration_depth = 6;
+        consensus.match_fission_geometry();
     });
 
     let genesis_node = IrysNodeTest::new_genesis(node_config.clone())

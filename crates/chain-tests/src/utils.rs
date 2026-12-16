@@ -63,6 +63,7 @@ use irys_types::{
 };
 use irys_types::{
     HandshakeRequest, HandshakeRequestV2, Interval, PartitionChunkOffset, ProtocolVersion,
+    partition_resize::PartitionGeometry,
 };
 use irys_vdf::compute_step_checkpoints;
 use irys_vdf::state::VdfStateReadonly;
@@ -228,6 +229,7 @@ pub async fn capacity_chunk_solution(
     partition_hash: H256,
     vdf_steps_guard: VdfStateReadonly,
     config: &Config,
+    geometry: PartitionGeometry,
     difficulty: U256,
     reset_seed: H256,
 ) -> SolutionContext {
@@ -268,16 +270,15 @@ pub async fn capacity_chunk_solution(
         // Determine recall range for this step
         let recall_range_idx = block_validation::get_recall_range(
             current_step,
-            &config.consensus,
+            geometry,
             &vdf_steps_guard,
             &partition_hash,
         )
         .expect("valid recall range");
 
         // Try each chunk within the recall range window
-        for local_idx in 0..config.consensus.num_chunks_in_recall_range {
-            let offset_u64 =
-                (recall_range_idx as u64) * config.consensus.num_chunks_in_recall_range + local_idx;
+        for local_idx in 0..geometry.recall_chunks {
+            let offset_u64 = (recall_range_idx as u64) * geometry.recall_chunks + local_idx;
             let partition_chunk_offset: u32 = offset_u64 as u32;
 
             // Compute the PoA chunk for this offset
@@ -340,12 +341,12 @@ pub async fn capacity_chunk_solution(
         .expect("steps available for fallback");
     let recall_range_idx = block_validation::get_recall_range(
         current_step,
-        &config.consensus,
+        geometry,
         &vdf_steps_guard,
         &partition_hash,
     )
     .expect("valid recall range");
-    let offset_u64 = (recall_range_idx as u64) * config.consensus.num_chunks_in_recall_range;
+    let offset_u64 = (recall_range_idx as u64) * geometry.recall_chunks;
     let partition_chunk_offset: u32 = offset_u64 as u32;
 
     let mut entropy_chunk = Vec::<u8>::with_capacity(config.consensus.chunk_size as usize);
@@ -4304,6 +4305,13 @@ pub async fn solution_context_for_miner_partition(
     partition_hash: H256,
 ) -> Result<SolutionContext, eyre::Error> {
     let prev_block = max_difficulty_block(node_ctx)?;
+    // The producer checks the recall range against the parent's epoch geometry.
+    let geometry = node_ctx
+        .block_tree_guard
+        .read()
+        .get_epoch_snapshot(&prev_block.block_hash)
+        .ok_or_else(|| eyre!("Parent epoch snapshot not found in block tree"))?
+        .geometry();
     let vdf_steps_guard = node_ctx.vdf_steps_guard.clone();
     let was_vdf_enabled = node_ctx.vdf_controller.is_enabled();
     if !was_vdf_enabled {
@@ -4314,6 +4322,7 @@ pub async fn solution_context_for_miner_partition(
         partition_hash,
         vdf_steps_guard.clone(),
         &node_ctx.config,
+        geometry,
         prev_block.diff,
         prev_block.vdf_limiter_info.next_seed,
     )

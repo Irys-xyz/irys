@@ -156,6 +156,8 @@ impl LedgerExpiryTestContext {
         // Configure node. Pre-Cascade expiry: a partly written slot expires by age.
         let mut config = NodeConfig::testing();
         config.consensus.get_mut().hardforks.cascade = None;
+        // Legacy expiry geometry: Fission replaces slot allocation.
+        config.consensus.get_mut().hardforks.fission = None;
         config.consensus.get_mut().num_chunks_in_recall_range = 1;
         config.consensus.get_mut().block_migration_depth = 1;
         config.consensus.get_mut().chunk_size = chunk_size;

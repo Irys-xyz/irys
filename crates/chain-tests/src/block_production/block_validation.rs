@@ -180,13 +180,19 @@ async fn publish_ledger_proof_fields_have_one_canonical_form() -> Result<()> {
         .expect("the producer writes N on an empty Publish ledger");
     ctx.prevalidate(&ctx.block).await?;
 
-    // An empty Publish ledger does not pin the count: released producers wrote
-    // the configured N there without the stake clamp.
+    // Fission pins even an empty Publish ledger to exactly Some(N), so there is
+    // only one canonical encoding of the stake-clamped count.
     for count in [None, Some(required_proof_count + 1)] {
         let mut header = (**ctx.block.header()).clone();
         header.data_ledgers[DataLedger::Publish].required_proof_count = count;
         let block = ctx.reseal_header(header)?;
-        ctx.prevalidate(&block).await?;
+        assert_eq!(
+            ctx.prevalidate(&block).await,
+            Err(PreValidationError::IngressProofCountMismatch {
+                expected: usize::from(required_proof_count),
+                actual: count.map_or(0, usize::from),
+            })
+        );
     }
 
     let mut header = (**ctx.block.header()).clone();

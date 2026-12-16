@@ -26,6 +26,8 @@ async fn perm_partition_recycle_and_reuse() -> eyre::Result<()> {
     let mut config = NodeConfig::testing();
     // Pre-Cascade expiry: the fixture never fills slot 0.
     config.consensus.get_mut().hardforks.cascade = None;
+    // Legacy expiry layout: Fission reserve allocation replaces it.
+    config.consensus.get_mut().hardforks.fission = None;
     config.consensus.get_mut().block_migration_depth = 1;
     config.consensus.get_mut().chunk_size = CHUNK_SIZE;
     config.consensus.get_mut().num_chunks_in_partition = 4;
@@ -359,6 +361,8 @@ async fn perm_and_term_expiry_same_epoch() -> eyre::Result<()> {
     let mut config = NodeConfig::testing();
     // Pre-Cascade expiry: the fixture never fills slot 0.
     config.consensus.get_mut().hardforks.cascade = None;
+    // Legacy expiry layout: Fission reserve allocation replaces it.
+    config.consensus.get_mut().hardforks.fission = None;
     config.consensus.get_mut().block_migration_depth = 1;
     config.consensus.get_mut().chunk_size = CHUNK_SIZE;
     config.consensus.get_mut().num_chunks_in_partition = 4;
@@ -620,6 +624,8 @@ async fn perm_last_slot_never_expires() -> eyre::Result<()> {
     const INITIAL_BALANCE: u128 = 10_000_000_000_000_000_000;
 
     let mut config = NodeConfig::testing();
+    // Legacy last-slot fixture: Fission changes slot allocation.
+    config.consensus.get_mut().hardforks.fission = None;
     config.consensus.get_mut().block_migration_depth = 1;
     config.consensus.get_mut().chunk_size = CHUNK_SIZE;
     config.consensus.get_mut().num_chunks_in_partition = 4;
@@ -763,6 +769,8 @@ async fn perm_expiry_disabled_nothing_expires() -> eyre::Result<()> {
     const INITIAL_BALANCE: u128 = 10_000_000_000_000_000_000;
 
     let mut config = NodeConfig::testing();
+    // Legacy expiry-disabled fixture: Fission changes slot allocation.
+    config.consensus.get_mut().hardforks.fission = None;
     config.consensus.get_mut().block_migration_depth = 1;
     config.consensus.get_mut().chunk_size = CHUNK_SIZE;
     config.consensus.get_mut().num_chunks_in_partition = 4;
@@ -941,6 +949,8 @@ async fn perm_partial_frontier_survives_cascade() -> eyre::Result<()> {
             thirty_day_epoch_length: 2,
             annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
         });
+        // Legacy partial-frontier layout: Fission changes slot allocation.
+        c.hardforks.fission = None;
     });
 
     let signer = config.new_random_signer();
