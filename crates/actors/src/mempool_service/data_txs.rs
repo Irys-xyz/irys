@@ -130,7 +130,7 @@ impl Inner {
         Ok((ledger, expiry_height))
     }
 
-    // Shared post-processing: insert into mempool, cache data_root with expiry,
+    // Shared post-processing: insert into mempool, cache data_commitment with expiry,
     // process any pending chunks, and gossip the transaction.
     #[inline]
     #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_root, expiry_height = expiry_height))]
@@ -144,15 +144,17 @@ impl Inner {
             .insert_tx_and_mark_valid_with_funding(tx, funding_verified)
             .await?;
         self.cache_data_root_with_expiry(tx, expiry_height);
-        // Notify the ChunkIngressService to process any pending chunks for this data root
+        // Notify the ChunkIngressService to process any pending chunks for this data commitment
+        // Drain only the chunks parked under this header's own commitment.
+        let data_commitment = tx.data_commitment(&self.config.data_tree_geometry());
         if let Err(e) = self
             .service_senders
             .chunk_ingress
-            .send_traced(ChunkIngressMessage::ProcessPendingChunks(tx.data_root))
+            .send_traced(ChunkIngressMessage::ProcessPendingChunks(data_commitment))
         {
             tracing::warn!(
-                "Failed to send ProcessPendingChunks for data_root {:?}: {:?}",
-                tx.data_root,
+                "Failed to send ProcessPendingChunks for data_commitment {:?}: {:?}",
+                data_commitment,
                 e
             );
         }
@@ -484,12 +486,13 @@ impl Inner {
             .map_err(|_err| TxIngressError::InvalidLedger(tx.ledger_id))
     }
 
-    /// Caches data_root with expiry, logging success/failure.
+    /// Caches data_commitment with expiry, logging success/failure.
     #[tracing::instrument(level = "trace", skip_all, fields(tx.id = ?tx.id, tx.data_root = ?tx.data_root, expiry_height = expiry_height))]
     fn cache_data_root_with_expiry(&self, tx: &DataTransactionHeader, expiry_height: u64) {
+        let geometry = self.config.data_tree_geometry();
         match self
             .irys_db
-            .update_cache_eyre(|db_tx| record_data_root_expiry(db_tx, tx, expiry_height))
+            .update_cache_eyre(|db_tx| record_data_root_expiry(db_tx, tx, expiry_height, &geometry))
         {
             Ok(()) => {
                 info!(
@@ -499,6 +502,13 @@ impl Inner {
                     expiry_height,
                     "cached_data_root.write"
                 );
+                if let Err(error) = self
+                    .service_senders
+                    .chunk_ingress
+                    .send_traced(ChunkIngressMessage::ProcessPendingIngressProofsForTx(tx.id))
+                {
+                    warn!(tx.id = %tx.id, ?error, "Failed to wake pending ingress proofs");
+                }
             }
             Err(db_error) => {
                 error!(
@@ -593,21 +603,22 @@ impl Inner {
     }
 }
 
-/// Caches the data root of `tx` and raises its pre-confirmation expiry to `expiry_height`.
-/// A root outlives every tx that references it, so the cache prune cannot evict a root
-/// while one of its txs is included but not migrated.
+/// Caches the data commitment of `tx` and raises its pre-confirmation expiry to
+/// `expiry_height`. A commitment outlives every tx that references it, so the cache
+/// prune cannot evict a commitment while one of its txs is included but not migrated.
 fn record_data_root_expiry(
     db_tx: &irys_database::ScopedTxMut<irys_database::Cache>,
     tx: &DataTransactionHeader,
     expiry_height: u64,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> eyre::Result<()> {
-    let mut cdr = irys_database::cache_data_root(db_tx, tx, None)?
+    let mut cdr = irys_database::cache_data_root(db_tx, tx, None, geometry)?
         .ok_or_else(|| eyre!("failed to cache data_root"))?;
     cdr.expiry_height = Some(
         cdr.expiry_height
             .map_or(expiry_height, |existing| existing.max(expiry_height)),
     );
-    db_tx.put::<CachedDataRoots>(tx.data_root, cdr)?;
+    db_tx.put::<CachedDataRoots>(tx.data_commitment(geometry), cdr)?;
     Ok(())
 }
 
@@ -615,27 +626,30 @@ fn record_data_root_expiry(
 mod tests {
     use super::*;
     use irys_database::DatabaseProviderTestExt as _;
-    use irys_types::{ConsensusConfig, H256};
+    use irys_types::{ConsensusConfig, DataRoot, H256};
 
-    /// A later tx on a shared data root with an older anchor must not lower the root's expiry.
+    /// A later tx on a shared data commitment with an older anchor must not lower its expiry.
     #[test]
     fn shared_data_root_keeps_latest_expiry() -> eyre::Result<()> {
         let dir = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db =
             irys_database::DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache"))?;
         let consensus = ConsensusConfig::testing();
-        let data_root = H256::random();
+        let geometry = consensus.data_tree_geometry()?;
+        let data_root = DataRoot(H256::random());
         let make_tx = || {
             let mut tx = DataTransactionHeader::new(&consensus);
             tx.id = H256::random();
             tx.data_root = data_root;
             tx
         };
+        let data_commitment = make_tx().data_commitment(&geometry);
 
-        db.update_cache_eyre(|db_tx| record_data_root_expiry(db_tx, &make_tx(), 119))?;
-        db.update_cache_eyre(|db_tx| record_data_root_expiry(db_tx, &make_tx(), 101))?;
+        db.update_cache_eyre(|db_tx| record_data_root_expiry(db_tx, &make_tx(), 119, &geometry))?;
+        db.update_cache_eyre(|db_tx| record_data_root_expiry(db_tx, &make_tx(), 101, &geometry))?;
 
-        let cdr = db.update_cache_eyre(|db_tx| Ok(db_tx.get::<CachedDataRoots>(data_root)?))?;
+        let cdr =
+            db.update_cache_eyre(|db_tx| Ok(db_tx.get::<CachedDataRoots>(data_commitment)?))?;
         assert_eq!(cdr.expect("root cached").expiry_height, Some(119));
         Ok(())
     }

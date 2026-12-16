@@ -24,13 +24,14 @@ use irys_database::submodule::{
 };
 use irys_packing::unpack;
 use irys_types::{
-    Base64, ChunkBytes, ChunkDataPath, ChunkPathHash, Config, DataLedger, DataRoot,
+    Base64, ChunkBytes, ChunkDataPath, ChunkPathHash, Config, DataCommitment, DataLedger, DataRoot,
     DataTransactionHeader, DataTransactionLedger, DatabaseConfig, H256, IrysAddress,
     LedgerChunkOffset, LedgerChunkRange, PackedChunk, PartitionChunkOffset, PartitionChunkRange,
     ProofDeserialize as _, RelativeChunkOffset, TxChunkOffset, TxPath, UnpackedChunk,
     get_leaf_proof, ledger_chunk_offset_ie, max_chunk_offset,
     partition::{PartitionAssignment, PartitionHash},
     partition_chunk_offset_ii,
+    partition_packing::PartitionPacking,
 };
 use nodit::{
     DiscreteFinite as _, InclusiveInterval as _, Interval, NoditMap, NoditSet, interval::ii,
@@ -56,7 +57,7 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     drive_verdict::DriveAction,
-    index_read_metrics::{self, METADATA, MIGRATION, RECALL},
+    index_read_metrics::{self, MIGRATION, RECALL},
 };
 use crate::{CircularBuffer, StorageModulesReadGuard};
 
@@ -103,14 +104,31 @@ fn data_runs_cover(map: &StorageIntervals, span: Interval<PartitionChunkOffset>)
     false
 }
 
-/// Real `data_root` for a stored tx path, checked against the proof leaf.
+fn intersect_data_runs(ranges: Vec<(u32, u32)>, map: &StorageIntervals) -> Vec<(u32, u32)> {
+    let mut intersections = Vec::new();
+    for (start, end) in ranges {
+        let span = ii(
+            PartitionChunkOffset::from(start),
+            PartitionChunkOffset::from(end),
+        );
+        for (run, chunk_type) in map.overlapping(span) {
+            if *chunk_type == ChunkType::Data {
+                intersections.push((run.start().0.max(start), run.end().0.min(end)));
+            }
+        }
+    }
+    merge_inclusive_ranges(intersections)
+}
+
+/// Real data tree root and data commitment for a stored tx path, checked
+/// against the proof leaf.
 ///
 /// `Ok(None)` when the tx-path bytes are absent. A missing binding, or a leaf
 /// that does not match the stored fold, is corruption.
 fn data_root_for_tx_path_hash(
     tx: &dyn SubmoduleRead,
     tx_path_hash: irys_types::TxPathHash,
-) -> eyre::Result<Option<DataRoot>> {
+) -> eyre::Result<Option<(DataRoot, DataCommitment)>> {
     index_read_metrics::note("tx_path");
     let Some(tx_path) = tx.get_full_tx_path(tx_path_hash)? else {
         return Ok(None);
@@ -136,7 +154,7 @@ fn data_root_for_tx_path_hash(
         binding.prefix_hash,
     );
 
-    Ok(Some(binding.data_root))
+    Ok(Some((DataRoot(binding.data_root), binding.data_commitment)))
 }
 
 /// Placement covering `offset`. Advances `index` past rows that already ended.
@@ -155,7 +173,7 @@ fn covering_placement<'a>(
 
 /// Index rows for `[start, end]` resolved inside the caller's read transaction.
 ///
-/// A tx path, a data-root placement list, and a data path that several offsets
+/// A tx path, a data-commitment placement list, and a data path that several offsets
 /// share are loaded once. An offset with no tx path, no data path, or no
 /// stored path bytes is omitted.
 fn metas_in_tx(
@@ -163,21 +181,21 @@ fn metas_in_tx(
     start: PartitionChunkOffset,
     end: PartitionChunkOffset,
     chunk_size: u64,
-) -> eyre::Result<BTreeMap<PartitionChunkOffset, (DataRoot, u64, Base64, TxChunkOffset, Option<u32>)>>
-{
+) -> eyre::Result<BTreeMap<PartitionChunkOffset, ChunkIndexMeta>> {
     index_read_metrics::note("offset_walk");
     let rows = tx.path_hashes_in_inclusive_range(start, end)?;
     let placements = tx.placements_in_range(start, end)?;
-    let mut noted_roots: HashMap<DataRoot, ()> = HashMap::new();
+    let mut noted_roots: HashMap<DataCommitment, ()> = HashMap::new();
     for placement in &placements {
         index_read_metrics::note("tx_path");
         index_read_metrics::note("tx_leaf");
-        if noted_roots.insert(placement.data_root, ()).is_none() {
-            index_read_metrics::note("data_root");
+        if noted_roots.insert(placement.data_commitment, ()).is_none() {
+            index_read_metrics::note("data_commitment");
         }
     }
-    let mut tx_roots: HashMap<irys_types::TxPathHash, Option<DataRoot>> = HashMap::new();
-    let mut infos: HashMap<DataRoot, DataRootInfos> = HashMap::new();
+    let mut tx_roots: HashMap<irys_types::TxPathHash, Option<(DataRoot, DataCommitment)>> =
+        HashMap::new();
+    let mut infos: HashMap<DataCommitment, DataRootInfos> = HashMap::new();
     let mut data_paths: HashMap<ChunkPathHash, Option<Base64>> = HashMap::new();
     let mut out = BTreeMap::new();
     let mut placement_index = 0;
@@ -186,23 +204,27 @@ fn metas_in_tx(
             continue;
         };
         let covered = covering_placement(&placements, &mut placement_index, offset);
-        let (data_root, data_size) = if let Some(placement) = covered {
-            (placement.data_root, placement.data_size)
+        let (data_root, data_size, tx_start_offset) = if let Some(placement) = covered {
+            (
+                placement.data_root,
+                placement.data_size,
+                placement.tx_start_offset,
+            )
         } else {
             // No placement: missing path bytes are skipped. A data root with
             // no info is an error.
-            let data_root = if let Some(cached) = tx_roots.get(&tx_path_hash) {
+            let bound = if let Some(cached) = tx_roots.get(&tx_path_hash) {
                 *cached
             } else {
                 let loaded = data_root_for_tx_path_hash(tx, tx_path_hash)?;
                 tx_roots.insert(tx_path_hash, loaded);
                 loaded
             };
-            let Some(data_root) = data_root else {
+            let Some((data_root, data_commitment)) = bound else {
                 continue;
             };
-            let data_size = data_size_for_offset(tx, data_root, offset, &mut infos)?;
-            (data_root, data_size)
+            let info = data_root_info_for_offset(tx, data_commitment, offset, &mut infos)?;
+            (data_root, info.data_size, info.start_offset)
         };
         let Some(data_path_hash) = hashes.data_path_hash else {
             continue;
@@ -233,22 +255,20 @@ fn metas_in_tx(
         let Some(path_buff) = path_buff else {
             continue;
         };
-        let proof = get_leaf_proof(&path_buff)?;
-        let tx_offset = match tx_chunk_offset_from_leaf(proof.offset(), chunk_size) {
-            Ok(tx_offset) => tx_offset,
-            Err(error) => {
-                // A zero leaf underflows the chunk index. A leaf past
-                // `u32::MAX` chunks does not fit `TxChunkOffset`. Skip it
-                // instead of failing the span.
-                warn!(
-                    partition.offset = offset.0,
-                    error = %error,
-                    "skipping stored data path with an unusable leaf offset"
-                );
-                index_read_metrics::note_bad_leaf_offset();
-                continue;
-            }
-        };
+        // The placement gives the chunk index. The proof bytes never do.
+        let tx_offset =
+            match chunk_index_in_placement(tx_start_offset, data_size, offset, chunk_size) {
+                Ok(Some(tx_offset)) => tx_offset,
+                outside => {
+                    // Skip it instead of failing the span.
+                    warn!(
+                        partition.offset = offset.0,
+                        ?outside,
+                        "skipping stored data path outside its placement"
+                    );
+                    continue;
+                }
+            };
         out.insert(
             offset,
             (data_root, data_size, path_buff, tx_offset, checksum),
@@ -257,45 +277,75 @@ fn metas_in_tx(
     Ok(out)
 }
 
-fn data_size_for_offset(
+/// Where a placement puts one chunk: the data commitment, the data tree root,
+/// the tx chunk offset, and the placement's `data_size`.
+pub type PlacedChunk = (DataCommitment, DataRoot, TxChunkOffset, u64);
+
+/// Index metadata of one stored data chunk: the data tree root, `data_size`,
+/// the data path, the tx chunk offset, and the offset checksum.
+type ChunkIndexMeta = (DataRoot, u64, Base64, TxChunkOffset, Option<u32>);
+
+/// The `DataRootInfo` of `data_commitment` that covers `partition_offset`.
+fn data_root_info_for_offset(
     tx: &dyn SubmoduleRead,
-    data_root: DataRoot,
+    data_commitment: DataCommitment,
     partition_offset: PartitionChunkOffset,
-    cache: &mut HashMap<DataRoot, DataRootInfos>,
-) -> eyre::Result<u64> {
-    if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(data_root) {
-        index_read_metrics::note("data_root");
+    cache: &mut HashMap<DataCommitment, DataRootInfos>,
+) -> eyre::Result<DataRootInfo> {
+    if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(data_commitment) {
+        index_read_metrics::note("data_commitment");
         let mut loaded = tx
-            .get_data_root_infos_for_data_root(data_root)?
+            .get_data_root_infos_for_commitment(data_commitment)?
             .unwrap_or_default();
         loaded.0.sort_unstable();
         entry.insert(loaded);
     }
-    let infos = &cache[&data_root];
+    let infos = &cache[&data_commitment];
     let index = infos
         .0
         .partition_point(|info| info.start_offset <= partition_offset.into())
         .saturating_sub(1);
     if index < infos.0.len() {
-        Ok(infos.0[index].data_size)
+        Ok(infos.0[index].clone())
     } else {
         Err(eyre!("could not find DataRootInfo for partition_offset"))
     }
 }
 
-/// Chunk index of a data-path leaf, or an error when the leaf note is 0 or
-/// the index does not fit in `u32`.
-fn tx_chunk_offset_from_leaf(
-    leaf_byte_offset: usize,
+/// Chunk index of `partition_offset` in a placement that starts at
+/// `tx_start_offset`: `partition_offset - tx_start_offset`.
+///
+/// `None` when the offset is before the start or the chunk is past
+/// `data_size`. The start can be negative when the tx begins before this
+/// module. A partition offset that does not fit in `i32` is an error.
+fn chunk_index_in_placement(
+    tx_start_offset: RelativeChunkOffset,
+    data_size: u64,
+    partition_offset: PartitionChunkOffset,
     chunk_size: u64,
-) -> eyre::Result<TxChunkOffset> {
-    let bytes = u64::try_from(leaf_byte_offset)
-        .map_err(|_| eyre!("data path leaf offset does not fit in u64"))?;
-    let index =
-        max_chunk_offset(bytes, chunk_size).ok_or_else(|| eyre!("data path leaf offset is 0"))?;
-    u32::try_from(index)
-        .map(TxChunkOffset::from)
-        .map_err(|_| eyre!("data path leaf offset exceeds u32::MAX chunks"))
+) -> eyre::Result<Option<TxChunkOffset>> {
+    let partition_rel = RelativeChunkOffset(i32::try_from(partition_offset.0).map_err(|_| {
+        eyre!(
+            "partition offset {} does not fit in i32",
+            partition_offset.0
+        )
+    })?);
+    if tx_start_offset > partition_rel {
+        return Ok(None);
+    }
+    let tx_offset_i32 = partition_rel
+        .checked_sub(*tx_start_offset)
+        .ok_or_else(|| eyre!("tx offset subtraction overflow"))?;
+    if tx_offset_i32 < 0 {
+        return Ok(None);
+    }
+    let tx_offset_u32 = u32::try_from(tx_offset_i32)
+        .map_err(|_| eyre!("tx offset {tx_offset_i32} does not fit in u32"))?;
+    let chunk_byte_offset = u64::from(tx_offset_u32).saturating_mul(chunk_size);
+    if chunk_byte_offset >= data_size {
+        return Ok(None);
+    }
+    Ok(Some(TxChunkOffset::from(tx_offset_u32)))
 }
 
 fn paths_in_tx(
@@ -589,7 +639,7 @@ enum SyncFailurePoint {
     clippy::enum_variant_names,
     reason = "the prefix is the pause moment, after a named step"
 )]
-enum SyncPausePoint {
+pub(crate) enum SyncPausePoint {
     /// Proofs are copied out of `pending`. The index write has not started.
     AfterPresenceCopy,
     /// The interval map is copied. `intervals.json` is not locked yet.
@@ -611,20 +661,48 @@ enum SyncPausePoint {
     /// Placements for one unpacked chunk are resolved. The occupy has not
     /// read the interval map or taken `pending_writes`.
     AfterOccupyResolved,
+    /// The occupy has read the interval map. It has not taken
+    /// `pending_writes`.
+    AfterOccupyIntervalRead,
     /// `generate_full_chunks` has copied the bodies. It has not classified
     /// them against the checksum loaded before that read.
     AfterServeBodyRead,
+    /// `generate_full_chunks` has accepted the assignment it captured.
+    /// A checksum reload has not inserted a chunk yet.
+    AfterServeAssignmentCheck,
+    /// `read_durable_bodies` has copied the packed bytes. It has not
+    /// unpacked them.
+    AfterDurableBodiesRead,
+    /// `read_durable_bodies` has accepted the copied assignment. The index
+    /// read and the unpack have not run. A reset here clears the metadata.
+    /// `Ok(None)` would tell migration the replica does not hold the chunk.
+    AfterDurableBodiesCheck,
+    /// A ledger span is translated to partition offsets. The body read
+    /// has not started. A slot move in this gap must not label the new
+    /// slot's bytes with the old ledger offsets.
+    AfterLedgerTranslation,
+    /// The span accepted this offset's assignment. The cache lookup has
+    /// not run. The lookup reads the live index, so a slot move here must
+    /// not label the new slot's cached body with the old ledger offset.
+    AfterSpanPreCacheCheck,
+    /// A serve route has selected this module for the requested ledger.
+    /// The assignment snapshot has not been captured. A ledger change here
+    /// must not serve the new ledger's bytes at the requested offset.
+    AfterServeModuleSelected,
     /// The chunk-file barrier is free. `fdatasync` has not started, so a
     /// recall can pass the barrier without waiting for that syscall.
     AfterChunkFileBarrier,
 }
 
-/// Test barrier in a registration, after the rows are computed and before
-/// they are committed. The registration does not hold `sync_in_progress`
-/// or the assignment lock while it waits.
-#[cfg(test)]
+/// Test barrier in a registration. The wait holds neither `sync_in_progress`
+/// nor the assignment lock, except `DuringCommit`, which holds the assignment
+/// read lock.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RegistrationPausePoint {
+pub enum RegistrationPausePoint {
+    /// Before the assignment snapshot is read. The caller already selected this
+    /// module for a ledger. A reassignment here is what the capture sees.
+    BeforeAssignmentSnapshot,
     AfterRowsComputed,
     /// The assignment read lock is held. The index transaction has not started.
     DuringCommit,
@@ -895,25 +973,126 @@ pub struct ChunkPlacementStatus {
     pub unpersisted: BTreeSet<TxChunkOffset>,
 }
 
+/// Assignment, the packing file this module records, and the assignment generation.
+///
+/// The generation counts changes to what the offsets hold. It is not
+/// `index_write_generation`: that counter cancels a data write, including a
+/// pause that leaves the bytes in place.
+#[derive(Debug)]
+struct ModuleAssignmentState {
+    assignment: Option<PartitionAssignment>,
+    assignment_generation: u64,
+    recorded: PackingParams,
+}
+
+impl ModuleAssignmentState {
+    /// The only write of [`Self::assignment`]. Bumps when the value changes.
+    /// An equal value is still the assignment a reader captured.
+    fn set_assignment(&mut self, next: Option<PartitionAssignment>) {
+        if self.assignment != next {
+            self.assignment = next;
+            self.bump();
+        }
+    }
+
+    fn bump(&mut self) {
+        self.assignment_generation = self.assignment_generation.wrapping_add(1);
+    }
+}
+
+/// Assignment, assignment generation, and partition widths at one moment.
+///
+/// A caller keeps this across a read and passes it to
+/// [`StorageModule::assignment_unchanged`]. The generation moves when the
+/// offsets no longer hold what this assignment described. The widths are
+/// private: a resize changes which ledger offsets those partition offsets
+/// are, and a reader must use the widths it captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssignmentSnapshot {
+    pub assignment: Option<PartitionAssignment>,
+    pub assignment_generation: u64,
+    partition_chunks: u64,
+    canonical_partition_chunks: u64,
+}
+
+impl AssignmentSnapshot {
+    /// Ledger range of the captured slot and widths.
+    ///
+    /// Does not read the live assignment. A resize or a slot move after
+    /// this snapshot was taken stays out of the translation.
+    pub(crate) fn ledger_range(&self) -> eyre::Result<LedgerChunkRange> {
+        let Some(assignment) = self.assignment else {
+            return Err(eyre::eyre!("Partition not assigned!"));
+        };
+        let Some(slot_index) = assignment.slot_index else {
+            return Err(eyre::eyre!("Ledger slot not assigned!"));
+        };
+        eyre::ensure!(
+            self.partition_chunks == self.canonical_partition_chunks,
+            "ledger mapping refused: retained width {} differs from canonical width {}",
+            self.partition_chunks,
+            self.canonical_partition_chunks
+        );
+        let chunks = self.partition_chunks;
+        let start = u64::try_from(slot_index)
+            .wrap_err("ledger slot index does not fit in u64")?
+            .checked_mul(chunks)
+            .ok_or_else(|| eyre!("ledger slot base overflow"))?;
+        let end = start
+            .checked_add(chunks)
+            .ok_or_else(|| eyre!("ledger slot end overflow"))?;
+        Ok(LedgerChunkRange(ledger_chunk_offset_ie!(start, end)))
+    }
+
+    /// `chunk_range` as partition offsets, using the captured ledger range.
+    pub(crate) fn partition_range(
+        &self,
+        chunk_range: LedgerChunkRange,
+    ) -> eyre::Result<PartitionChunkRange> {
+        let storage_module_range = self.ledger_range()?;
+        eyre::ensure!(
+            storage_module_range.contains_interval(&chunk_range),
+            "chunk_range {:?} is not contained in the storage module's ledger range {:?}; intersect it with the module range first",
+            chunk_range,
+            storage_module_range
+        );
+        let start = *(chunk_range.start() - storage_module_range.start());
+        let end = *(chunk_range.end() - storage_module_range.start());
+        Ok(PartitionChunkRange(ii(
+            PartitionChunkOffset(
+                u32::try_from(start).wrap_err("partition start does not fit in u32")?,
+            ),
+            PartitionChunkOffset(u32::try_from(end).wrap_err("partition end does not fit in u32")?),
+        )))
+    }
+
+    /// One ledger offset as a partition offset, using the captured range.
+    /// Fails when the offset is below this slot.
+    pub(crate) fn partition_offset(
+        &self,
+        ledger_offset: LedgerChunkOffset,
+    ) -> eyre::Result<PartitionChunkOffset> {
+        let storage_module_range = self.ledger_range()?;
+        let start = (*ledger_offset)
+            .checked_sub(*storage_module_range.start())
+            .ok_or_else(|| eyre!("chunk offset not in storage module"))?;
+        Ok(PartitionChunkOffset(u32::try_from(start)?))
+    }
+}
+
 /// Maps a logical partition (fixed size) to physical storage across multiple drives
 #[derive(Debug)]
 pub struct StorageModule {
     /// an integer uniquely identifying the module
     pub id: usize,
-    /// The (Optional) info about a partition assigned to this storage module
-    pub partition_assignment: RwLock<Option<PartitionAssignment>>,
-    /// In-memory copy of the first submodule's `packing_params.toml`. Set at
-    /// open and by every write path.
-    recorded_params: RwLock<PackingParams>,
+    /// Assignment, recorded packing params, and [`ModuleAssignmentState::assignment_generation`].
+    /// One lock, so a reader cannot observe a new assignment at an old generation.
+    assignment_state: RwLock<ModuleAssignmentState>,
     /// Genesis hash stamped into v2 params. Set once after open.
     genesis_hash: RwLock<Option<H256>>,
-    /// Bumped under the assignment write lock at the start of
-    /// [`Self::rollback_unassigned_range`], before the index clear.
-    /// A registration captured at the previous value does not commit.
-    rollback_generation: AtomicU64,
     /// Shared across one index commit. Exclusive from the start of partition
     /// recovery until the block-index truncate returns. Lock order: this
-    /// gate, then `partition_assignment`.
+    /// gate, then the assignment lock.
     index_recovery: RwLock<()>,
     /// In-memory chunk buffer awaiting disk write. Occupancy (index ops in
     /// flight) lives under this same lock.
@@ -931,10 +1110,10 @@ pub struct StorageModule {
     reset_incomplete: AtomicBool,
     #[cfg(any(test, feature = "test-utils"))]
     reset_fail_next: AtomicBool,
-    /// Return a drive transition fault instead of aborting. Tests opt in.
+    /// Return a drive transition fault to tests instead of stopping the process.
     #[cfg(any(test, feature = "test-utils"))]
     return_drive_faults: AtomicBool,
-    /// `partition_offsets_for_data_root_chunk` fails while this is set.
+    /// Make `partition_offsets_for_commitment_chunk` fail in tests.
     #[cfg(any(test, feature = "test-utils"))]
     fail_data_root_index_read: AtomicBool,
     #[cfg(test)]
@@ -985,7 +1164,7 @@ pub struct StorageModule {
     #[cfg(test)]
     interval_image_pause: PauseGate<SyncPausePoint>,
     /// Pauses one registration after its rows are computed and before commit.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     registration_pause: PauseGate<RegistrationPausePoint>,
     /// Registrations dropped because the assignment changed. Tests read this.
     /// The production counter is `irys.storage.registration_dropped_total`.
@@ -1154,20 +1333,31 @@ pub struct PackingParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
     /// Chain this module was assigned on. Written by v2.
+    ///
+    /// With `genesis_hash`, this proves an unassigned partition was released
+    /// on this chain and may be wiped. The partition hash cannot: a drive from
+    /// another chain is also unassigned. The chain id is an entropy input, so
+    /// it also separates chains that share history and genesis. Checked at
+    /// open, before the genesis hash is known. See
+    /// `docs/60-indexes/06-storage-module-indexes.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_id: Option<u64>,
-    /// Genesis block hash of the chain this module was assigned on.
+    /// Genesis block hash of the chain this module was assigned on. Separates
+    /// a chain reset that keeps the same chain id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_hash: Option<H256>,
     /// Epoch height at which the current assignment was installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_height: Option<u64>,
     /// Iterations this module was packed with. Absent on a file written
-    /// before the field existed. Open fills it from the current consensus
-    /// and writes the file back.
+    /// before the field existed. A parked open (no assignment) fills it from
+    /// the current consensus and writes the file back. An assigned open
+    /// refuses a file with no iteration count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entropy_packing_iterations: Option<u32>,
-    /// Chunk size this module was packed with. Same backfill as iterations.
+    /// Chunk size this module was packed with. Open fills a missing value
+    /// from the current consensus and writes the file back, also with an
+    /// assignment when the rest of the file matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_size: Option<u64>,
 }
@@ -1221,14 +1411,18 @@ impl PackingParams {
         }
     }
 
-    /// The file records exactly `assignment`'s partition, ledger and slot.
+    /// The file records exactly `assignment`'s partition, ledger, slot and packing.
+    /// Absent iterations do not match. Open fills them before the module is
+    /// used. `startup_storage_module_infos` judges the raw file, so a file
+    /// with no iterations stays parked.
     pub fn records(&self, assignment: &PartitionAssignment) -> bool {
-        (self.partition_hash, self.ledger, self.slot)
-            == (
-                Some(assignment.partition_hash),
-                assignment.ledger_id,
-                assignment.slot_index,
-            )
+        self.recorded_packing() == Some(assignment.packing)
+            && (self.partition_hash, self.ledger, self.slot)
+                == (
+                    Some(assignment.partition_hash),
+                    assignment.ledger_id,
+                    assignment.slot_index,
+                )
     }
 
     /// The file records a ledger slot that `assignment` does not keep (another
@@ -1300,6 +1494,13 @@ impl PackingParams {
         }
         filled
     }
+
+    /// Packing the file records. Absent iterations are not a packing: the
+    /// bytes are not known to match any assignment.
+    pub fn recorded_packing(&self) -> Option<PartitionPacking> {
+        self.entropy_packing_iterations
+            .map(|iterations| PartitionPacking::Sha256Matrix { iterations })
+    }
 }
 
 pub static PACKING_PARAMS_FILE_NAME: &str = "packing_params.toml";
@@ -1344,10 +1545,10 @@ fn packing_record_from_params(
     })
 }
 
-fn expected_packing_record(config: &Config) -> PackingRecord {
+fn expected_packing_record(config: &Config, iterations: u32) -> PackingRecord {
     PackingRecord {
         packing_address: config.node_config.miner_address().into(),
-        iterations: config.consensus.entropy_packing_iterations,
+        iterations,
         chunk_size: config.consensus.chunk_size,
         chain_id: config.consensus.chain_id,
     }
@@ -1398,9 +1599,13 @@ fn refuse_labels_without_packing_params(params_path: &Path) -> eyre::Result<()> 
 /// caller writes it. A file that omits iterations or chunk size is filled in
 /// memory from consensus so the identity check can run. The caller writes
 /// that fill only after this returns. A mismatch leaves the directory unchanged.
+///
+/// With an assignment, the packing must be that assignment's. Without one
+/// (a parked module), the packing must be the count the file records.
 fn validate_existing_packing_params(
     params_path: &Path,
     config: &Config,
+    assignment: Option<&PartitionAssignment>,
 ) -> eyre::Result<Option<PackingParams>> {
     match fs::symlink_metadata(params_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1428,7 +1633,15 @@ fn validate_existing_packing_params(
     let mut filled = params;
     filled.backfill_recorded_packing(&config.consensus);
     let recorded = packing_record_from_params(&filled, config.consensus.chain_id)?;
-    let expected = expected_packing_record(config);
+    // An installed assignment's bytes are valid only for its packing. A
+    // parked module has no assignment: the file's own count is the record.
+    // `backfill_recorded_packing` filled a missing count in memory above.
+    // An assigned open refuses that file later in `StorageModule::new`,
+    // at `params.records(&pa)`.
+    let iterations = assignment.map_or(recorded.iterations, |assignment| {
+        assignment.packing.iterations()
+    });
+    let expected = expected_packing_record(config, iterations);
     if let Err(err) = packing_params_valid_for_module(&recorded, &expected) {
         return Err(eyre!("{err} at {}", params_path.display()));
     }
@@ -1643,7 +1856,7 @@ enum CrcConfirm {
 /// Errors from [`StorageModule::write_data_chunk`].
 #[derive(Debug, thiserror::Error)]
 pub enum WriteDataChunkError {
-    /// No `DataRootInfos` entry for this chunk's data_root (needs index rebuild).
+    /// No `DataRootInfos` entry for this chunk's data_commitment (needs index rebuild).
     #[error("Chunks data_root not found in storage module")]
     DataRootNotFound,
     /// Network-partition recovery is rewriting this module's ranges; the write
@@ -1677,7 +1890,7 @@ pub enum BatchEnqueueItem {
     Queued(Vec<PartitionChunkOffset>),
     /// No entropy target accepted this body.
     NotQueued,
-    /// No index entry for this data root.
+    /// No index entry for this data commitment.
     DataRootNotFound,
 }
 
@@ -2440,10 +2653,11 @@ fn recover_read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 impl StorageModule {
     /// Initializes a new StorageModule. The submodule index is RocksDB v1.
     ///
-    /// Open never changes what a drive holds. An assignment is accepted for
+    /// Open never changes a drive's assignment. An assignment is accepted for
     /// a drive whose file is missing (a fresh drive) or already records
     /// exactly that assignment; any other is refused. Startup opens every
     /// drive parked, and the storage module service applies the verdict.
+    /// A partition resize journal on the drive still truncates it during open.
     pub fn new(storage_module_info: &StorageModuleInfo, config: &Config) -> eyre::Result<Self> {
         Self::new_with_finalized_resize(storage_module_info, config, None)
     }
@@ -2453,6 +2667,8 @@ impl StorageModule {
     /// Fresh submodule directories added after Fission finality do not yet have a
     /// `partition_resize.json` journal; passing the finalized state clamps file
     /// allocation to the resized prefix rather than reserving the legacy partition size.
+    /// When genesis is the activation block, a drive packed under the legacy size
+    /// with no journal also gets the journal here and is cut to the resized prefix.
     pub fn new_with_finalized_resize(
         storage_module_info: &StorageModuleInfo,
         config: &Config,
@@ -2510,16 +2726,21 @@ impl StorageModule {
     }
 
     /// Every submodule file of a module must record the same partition,
-    /// ledger, slot, genesis and trusted assigned height: open never
-    /// reconciles files that disagree, and a file that records nothing (or
-    /// is missing) beside one that records a partition disagrees too. Files
-    /// that record no partition and missing files are alike: a module whose
-    /// files are all of those is fresh, and the missing ones are written at
-    /// open. The error names each file and what it records. Production
-    /// modules have one submodule; a split store needs the operator.
+    /// ledger, slot, genesis, trusted assigned height and packing
+    /// iterations: open never reconciles files that disagree, and a file
+    /// that records nothing (or is missing) beside one that records a
+    /// partition disagrees too. A missing iteration count is the consensus
+    /// count, the same value [`PackingParams::backfill_recorded_packing`]
+    /// writes, so it agrees with a file that already records that count.
+    /// The params here stay as read: the caller writes the backfill.
+    /// Files that record no partition and missing files are alike: a module
+    /// whose files are all of those is fresh, and the missing ones are
+    /// written at open. The error names each file and what it records.
+    /// Production modules have one submodule; a split store needs the operator.
     fn refuse_disagreeing_files(
         module_id: usize,
         files: &[(PathBuf, Option<PackingParams>)],
+        consensus: &irys_types::ConsensusConfig,
     ) -> eyre::Result<()> {
         let record = |params: &Option<PackingParams>| {
             params.and_then(|p| {
@@ -2530,22 +2751,40 @@ impl StorageModule {
                         p.slot,
                         p.genesis_hash,
                         p.trusted_assigned_height(),
+                        p.entropy_packing_iterations,
                     )
                 })
             })
         };
-        let first = files.first().map(|(_, params)| record(params));
+        // Compare the count open will store, not the raw `Option`. A crash
+        // between the two backfill writes leaves one file filled and one
+        // still empty. Those files name one packing.
+        let effective = |params: &Option<PackingParams>| {
+            let p = params.as_ref()?;
+            let hash = p.partition_hash?;
+            let mut filled = *p;
+            filled.backfill_recorded_packing(consensus);
+            Some((
+                hash,
+                p.ledger,
+                p.slot,
+                p.genesis_hash,
+                p.trusted_assigned_height(),
+                filled.entropy_packing_iterations,
+            ))
+        };
+        let first = files.first().map(|(_, params)| effective(params));
         if files
             .iter()
-            .all(|(_, params)| Some(record(params)) == first)
+            .all(|(_, params)| Some(effective(params)) == first)
         {
             return Ok(());
         }
         let listed: Vec<String> = files
             .iter()
             .map(|(path, params)| match record(params) {
-                Some((hash, ledger, slot, genesis, height)) => format!(
-                    "{} records partition {hash:?} ledger {ledger:?} slot {slot:?} genesis {genesis:?} trusted height {height:?}",
+                Some((hash, ledger, slot, genesis, height, iterations)) => format!(
+                    "{} records partition {hash:?} ledger {ledger:?} slot {slot:?} genesis {genesis:?} trusted height {height:?} iterations {iterations:?}",
                     path.display()
                 ),
                 None if params.is_some() => format!("{} records no partition", path.display()),
@@ -2597,8 +2836,9 @@ impl StorageModule {
         });
         let mut submodule_map = NoditMap::new();
         let mut global_intervals = StorageIntervals::new();
-        // Bind after a pending reset clears the old partition hash. Binding
-        // first refuses a new partition, or the reset clear drops the new one.
+        // The packing record is bound before a pending reset clears, while
+        // the marker is set. The partition hash is bound after that clear,
+        // or the clear drops the new hash.
         let mut pack_binds = Vec::new();
         let index_write_generation = Arc::new(AtomicU64::new(0));
         let index_commit_fail_next = Arc::new(AtomicBool::new(false));
@@ -2611,11 +2851,15 @@ impl StorageModule {
             .iter()
             .map(|(_, dir)| {
                 let path = submodule_dir(config, dir).join(PACKING_PARAMS_FILE_NAME);
-                let params = validate_existing_packing_params(&path, config)?;
+                let params = validate_existing_packing_params(
+                    &path,
+                    config,
+                    storage_module_info.partition_assignment.as_ref(),
+                )?;
                 Ok((path, params))
             })
             .collect::<eyre::Result<Vec<_>>>()?;
-        Self::refuse_disagreeing_files(storage_module_info.id, &files)?;
+        Self::refuse_disagreeing_files(storage_module_info.id, &files, &config.consensus)?;
         // A bench split writes its own labels before the first open.
         #[cfg(feature = "bench")]
         let check_labels = split.is_none();
@@ -2630,6 +2874,32 @@ impl StorageModule {
                 }
             }
         }
+        // Open never changes what a drive holds: the storage module
+        // service applies every transition. An assignment must be the one
+        // the file records. Judge every file before any submodule directory
+        // is created, indexed, or opened. A missing iteration count does not
+        // match an assignment.
+        if let Some(pa) = storage_module_info.partition_assignment {
+            for (params_path, existing_params) in &files {
+                let Some(params) = existing_params else {
+                    continue;
+                };
+                ensure!(
+                    params.records(&pa),
+                    "storage module {}: packing params at {} record partition {:?} ledger {:?} slot {:?} iterations {:?}, not the assignment to open with ({} ledger {:?} slot {:?} iterations {}); open does not change what a drive holds",
+                    storage_module_info.id,
+                    params_path.display(),
+                    params.partition_hash,
+                    params.ledger,
+                    params.slot,
+                    params.entropy_packing_iterations,
+                    pa.partition_hash,
+                    pa.ledger_id,
+                    pa.slot_index,
+                    pa.packing.iterations()
+                );
+            }
+        }
         let mut initial_recorded = None;
 
         // Initialize the submodules from the StorageModuleInfo
@@ -2640,25 +2910,6 @@ impl StorageModule {
             .zip(files)
         {
             let sub_base_path = submodule_dir(config, &dir);
-            // Open never changes what a drive holds: the storage module
-            // service applies every transition. An assignment must be the one
-            // the file records.
-            if let (Some(params), Some(pa)) =
-                (&existing_params, storage_module_info.partition_assignment)
-            {
-                ensure!(
-                    params.records(&pa),
-                    "storage module {}: packing params at {} record partition {:?} ledger {:?} slot {:?}, not the assignment to open with ({} ledger {:?} slot {:?}); open does not change what a drive holds",
-                    storage_module_info.id,
-                    params_path.display(),
-                    params.partition_hash,
-                    params.ledger,
-                    params.slot,
-                    pa.partition_hash,
-                    pa.ledger_id,
-                    pa.slot_index
-                );
-            }
 
             tracing::info!(custom.sub_base_path = ?sub_base_path);
             fs::create_dir_all(&sub_base_path)?; // Ensure the directory exists (for component tests)
@@ -2709,20 +2960,23 @@ impl StorageModule {
             let chunks_file = opened.file;
 
             // A missing file is a fresh module. The identity check above did
-            // not refuse it. Write the current miner and consensus. An
-            // existing file stays as it is: open never changes what a drive
-            // holds.
+            // not refuse it. Write the current miner. An installed assignment
+            // records that assignment's packing. With no assignment, record
+            // the consensus count. An existing file stays as it is: open
+            // never changes what a drive holds.
             let params = match existing_params {
                 Some(params) => {
                     ensure_recorded_packing_params(&params_path, params, &config.consensus)
                         .wrap_err_with(|| format!("packing params at {}", params_path.display()))?
                 }
                 None => {
+                    let iterations = storage_module_info
+                        .partition_assignment
+                        .map(|assignment| assignment.packing.iterations())
+                        .unwrap_or(PartitionPacking::legacy(&config.consensus).iterations());
                     let mut params = PackingParams {
                         packing_address: config.node_config.miner_address(),
-                        entropy_packing_iterations: Some(
-                            config.consensus.entropy_packing_iterations,
-                        ),
+                        entropy_packing_iterations: Some(iterations),
                         chunk_size: Some(config.consensus.chunk_size),
                         ..Default::default()
                     };
@@ -2792,13 +3046,14 @@ impl StorageModule {
         // any wipe. `None` does not bind a partition: the reset clear would
         // drop one bound here, and a different partition must refuse only
         // after that clear. MDBX ignores this call.
+        // The first bind must run while the reset marker is set: it replaces
+        // the record of an unfinished packing reset.
         for (index, _partition, packing) in &pack_binds {
             index.bind_packing_identity(None, packing)?;
         }
         // A crash during reset leaves the marker set. Finish the clear and
         // rewrite that submodule's intervals before the file is loaded.
-        // The packing bind runs after that clear, so a new partition hash is
-        // the one that stays.
+        // The partition hash is bound after that clear, so the new hash stays.
         Self::finish_pending_resets(&submodule_map)?;
         for (index, partition, packing) in pack_binds {
             index.bind_packing_identity(partition, &packing)?;
@@ -2881,10 +3136,13 @@ impl StorageModule {
 
         let module = Self {
             id: storage_module_info.id,
-            partition_assignment: RwLock::new(storage_module_info.partition_assignment),
-            recorded_params: RwLock::new(initial_recorded),
+            assignment_state: RwLock::new(ModuleAssignmentState {
+                assignment: storage_module_info.partition_assignment,
+                // Open is the first value. No reader exists yet, so this is not a bump.
+                assignment_generation: 0,
+                recorded: initial_recorded,
+            }),
             genesis_hash: RwLock::new(None),
-            rollback_generation: AtomicU64::new(0),
             index_recovery: RwLock::new(()),
             pending_writes: RwLock::new(PendingWrites::default()),
             entropy_cache: Mutex::new(disk_lane::EntropyPadCache::default()),
@@ -2918,7 +3176,7 @@ impl StorageModule {
             crc_check_pause: PauseGate::new(),
             #[cfg(test)]
             interval_image_pause: PauseGate::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             registration_pause: PauseGate::new(),
             #[cfg(test)]
             registration_drops: AtomicU64::new(0),
@@ -3154,42 +3412,47 @@ impl StorageModule {
         ))
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn assign_partition(
         &self,
         partition_assignment: PartitionAssignment,
         update_height: u64,
     ) -> eyre::Result<()> {
-        let mut pa = self.partition_assignment.write().unwrap();
-        self.store_assignment(&mut pa, Some(partition_assignment), update_height, true)
+        let mut state = self.assignment_state.write().unwrap();
+        self.store_assignment(&mut state, Some(partition_assignment), update_height, true)
     }
 
     /// In-memory copy of this module's `packing_params.toml`.
     pub fn recorded_params(&self) -> PackingParams {
-        *self.recorded_params.read().unwrap()
+        self.assignment_state.read().unwrap().recorded
     }
 
     /// Drop the in-memory assignment and leave the file, labels and index as
     /// they are: the module is idle (not mined, not synced into) until a
     /// verdict gives it a partition again. Returns the assignment it held.
     pub fn park_assignment(&self) -> Option<PartitionAssignment> {
-        self.partition_assignment.write().unwrap().take()
+        let mut state = self.assignment_state.write().unwrap();
+        let previous = state.assignment;
+        state.set_assignment(None);
+        previous
     }
 
     /// Take back the partition this module's file records, in memory only.
     /// Applies when the module holds no assignment in memory and its file
-    /// records `assignment`'s hash, ledger and slot (open refuses submodule
-    /// files that disagree); no file is rewritten. Returns whether the
-    /// assignment was installed.
+    /// records `assignment`'s hash, ledger, slot and packing (open refuses
+    /// submodule files that disagree); no file is rewritten. Returns whether
+    /// the assignment was installed.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn adopt_recorded(&self, assignment: PartitionAssignment) -> bool {
-        let mut current = self.partition_assignment.write().unwrap();
-        if current.is_some() {
+        let mut state = self.assignment_state.write().unwrap();
+        if state.assignment.is_some() {
             return false;
         }
-        let matches = self.recorded_params.read().unwrap().records(&assignment);
-        if matches {
-            *current = Some(assignment);
+        if !state.recorded.records(&assignment) {
+            return false;
         }
-        matches
+        state.set_assignment(Some(assignment));
+        true
     }
 
     /// Set the genesis hash that later assignment writes stamp into the file.
@@ -3202,9 +3465,10 @@ impl StorageModule {
     ///
     /// Writes `packing_params.toml` with `partition_hash = None`, `ledger = None`,
     /// `slot = None`, and updates `last_updated_height`. In-memory assignment is set to `None`.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn clear_assignment(&self, update_height: u64) -> eyre::Result<()> {
-        let mut pa = self.partition_assignment.write().unwrap();
-        self.store_assignment(&mut pa, None, update_height, true)
+        let mut state = self.assignment_state.write().unwrap();
+        self.store_assignment(&mut state, None, update_height, true)
     }
 
     /// Store `next` and write each submodule's `packing_params.toml`.
@@ -3229,15 +3493,19 @@ impl StorageModule {
     /// epoch the node has not verified never vouches for that legacy content.
     fn store_assignment(
         &self,
-        assignment: &mut Option<PartitionAssignment>,
+        state: &mut ModuleAssignmentState,
         next: Option<PartitionAssignment>,
         update_height: u64,
         may_stamp: bool,
     ) -> eyre::Result<()> {
         #[cfg(test)]
         self.inject_sync_failure(SyncFailurePoint::AssignmentStore)?;
-        let old_hash = assignment.as_ref().map(|current| current.partition_hash);
-        let new_hash = next.map(|current| current.partition_hash);
+        // Pads are a function of the entropy identity. A ledger or slot
+        // change keeps them. A new hash, miner or packing must drop them.
+        let old_identity = state
+            .assignment
+            .map(|assignment| assignment.entropy_identity());
+        let new_identity = next.map(|assignment| assignment.entropy_identity());
         let genesis_hash = *self.genesis_hash.read().unwrap();
         let mut updated = Vec::new();
         for (_, submodule) in self.submodules.iter() {
@@ -3267,8 +3535,12 @@ impl StorageModule {
                 Some(_) => params.last_updated_height = Some(update_height),
                 None => params.record_height(update_height),
             }
-            // Keep the iterations this module was packed with. Fill them only
-            // when the file never recorded them.
+            // An installed assignment records its own packing. A release keeps
+            // the count the bytes were packed with. Fill only when the file
+            // never recorded a count.
+            if let Some(assignment) = next {
+                params.entropy_packing_iterations = Some(assignment.packing.iterations());
+            }
             params.backfill_recorded_packing(&self.config.consensus);
             updated.push((params_path, params));
         }
@@ -3276,10 +3548,10 @@ impl StorageModule {
             self.write_params_file(path, params)?;
         }
         if let Some((_, params)) = updated.first() {
-            *self.recorded_params.write().unwrap() = *params;
+            state.recorded = *params;
         }
-        *assignment = next;
-        if old_hash != new_hash {
+        state.set_assignment(next);
+        if old_identity != new_identity {
             self.entropy_cache.lock().unwrap().clear();
         }
         Ok(())
@@ -3333,13 +3605,66 @@ impl StorageModule {
 
     /// Returns the StorageModules partition_hash if assigned
     pub fn partition_hash(&self) -> Option<PartitionHash> {
-        let pa = self.partition_assignment.read().unwrap();
-        (*pa).map(|part_assign| part_assign.partition_hash)
+        self.assignment_state
+            .read()
+            .unwrap()
+            .assignment
+            .map(|part_assign| part_assign.partition_hash)
+    }
+
+    /// Assignment packing. `None` when this module has no partition.
+    pub fn packing(&self) -> Option<PartitionPacking> {
+        self.partition_assignment()
+            .map(|assignment| assignment.packing)
     }
 
     pub fn partition_assignment(&self) -> Option<PartitionAssignment> {
-        let pa = self.partition_assignment.read().unwrap();
-        *pa
+        self.assignment_state.read().unwrap().assignment
+    }
+
+    /// Assignment, generation, and partition widths, taken under one lock.
+    ///
+    /// The widths are loaded while the assignment lock is held, so they match
+    /// the generation. A logical width change takes that write lock and bumps.
+    /// Physical truncation does not take the lock. It runs only after the
+    /// widths already equal its target, and it refuses otherwise.
+    pub fn assignment_snapshot(&self) -> AssignmentSnapshot {
+        let state = self.assignment_state.read().unwrap();
+        AssignmentSnapshot {
+            assignment: state.assignment,
+            assignment_generation: state.assignment_generation,
+            partition_chunks: self.partition_chunks.load(Ordering::Acquire),
+            canonical_partition_chunks: self.canonical_partition_chunks.load(Ordering::Acquire),
+        }
+    }
+
+    /// `true` when `snapshot` is still this module's assignment, generation, and widths.
+    pub fn assignment_unchanged(&self, snapshot: &AssignmentSnapshot) -> bool {
+        let state = self.assignment_state.read().unwrap();
+        self.assignment_matches(&state, snapshot)
+    }
+
+    /// [`Self::assignment_unchanged`] for a caller that already holds the read lock.
+    /// The lock must be held: the width loads have to observe the same
+    /// generation as `state`.
+    fn assignment_matches(
+        &self,
+        state: &ModuleAssignmentState,
+        snapshot: &AssignmentSnapshot,
+    ) -> bool {
+        state.assignment_generation == snapshot.assignment_generation
+            && state.assignment == snapshot.assignment
+            && self.partition_chunks.load(Ordering::Acquire) == snapshot.partition_chunks
+            && self.canonical_partition_chunks.load(Ordering::Acquire)
+                == snapshot.canonical_partition_chunks
+    }
+
+    /// In-memory assignment for a test whose submodule path is not a directory
+    /// `assign_partition` can write. Production writes go through
+    /// [`Self::store_assignment`].
+    #[cfg(test)]
+    pub(crate) fn set_memory_assignment(&self, next: Option<PartitionAssignment>) {
+        self.assignment_state.write().unwrap().set_assignment(next);
     }
 
     /// Shared gate for one index commit. A poisoned lock is recovered.
@@ -3656,14 +3981,14 @@ impl StorageModule {
         self.reset_fail_next.store(true, Ordering::SeqCst);
     }
 
-    /// Let tests inspect a drive fault instead of aborting the process. This
-    /// switch is off by default.
+    /// Let tests inspect a drive fault instead of stopping the process.
+    /// This switch is off by default.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn return_drive_faults_for_test(&self, enabled: bool) {
         self.return_drive_faults.store(enabled, Ordering::SeqCst);
     }
 
-    /// `partition_offsets_for_data_root_chunk` returns an error while `fail` is set.
+    /// Make `partition_offsets_for_commitment_chunk` return an error in tests.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn fail_data_root_index_reads(&self, fail: bool) {
         self.fail_data_root_index_read.store(fail, Ordering::SeqCst);
@@ -3741,24 +4066,24 @@ impl StorageModule {
 
     /// The next durable point waits at `point` until [`Self::release_sync_pause`].
     #[cfg(test)]
-    fn pause_next_sync_at(&self, point: SyncPausePoint) {
+    pub(crate) fn pause_next_sync_at(&self, point: SyncPausePoint) {
         self.sync_pause.arm(point);
     }
 
     /// `true` when the armed point was reached before `timeout`.
     #[cfg(test)]
-    fn wait_for_sync_pause(&self, timeout: Duration) -> bool {
+    pub(crate) fn wait_for_sync_pause(&self, timeout: Duration) -> bool {
         self.sync_pause.wait_arrived(timeout)
     }
 
     /// Let a paused durable point continue.
     #[cfg(test)]
-    fn release_sync_pause(&self) {
+    pub(crate) fn release_sync_pause(&self) {
         self.sync_pause.release();
     }
 
     #[cfg(test)]
-    fn wait_if_sync_paused(&self, point: SyncPausePoint) {
+    pub(crate) fn wait_if_sync_paused(&self, point: SyncPausePoint) {
         self.sync_pause.wait_if(point);
     }
 
@@ -3835,24 +4160,24 @@ impl StorageModule {
     }
 
     /// The next registration waits after its rows are computed.
-    #[cfg(test)]
-    fn pause_next_registration_at(&self, point: RegistrationPausePoint) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn pause_next_registration_at(&self, point: RegistrationPausePoint) {
         self.registration_pause.arm(point);
     }
 
     /// `true` when the armed registration pause was reached before `timeout`.
-    #[cfg(test)]
-    fn wait_for_registration_pause(&self, timeout: Duration) -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn wait_for_registration_pause(&self, timeout: Duration) -> bool {
         self.registration_pause.wait_arrived(timeout)
     }
 
     /// Let a paused registration continue.
-    #[cfg(test)]
-    fn release_registration_pause(&self) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn release_registration_pause(&self) {
         self.registration_pause.release();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn wait_if_registration_paused(&self, point: RegistrationPausePoint) {
         self.registration_pause.wait_if(point);
     }
@@ -3861,19 +4186,19 @@ impl StorageModule {
     /// chunk. This is the canonical forward mapping used by ingress writes,
     /// migration, and durability queries.
     ///
-    /// `None` means this storage module has no index entry for `data_root`.
-    /// `Some([])` means the root is indexed, but this transaction-relative
+    /// `None` means this storage module has no entry for `data_commitment`.
+    /// `Some([])` means the commitment is indexed, but this transaction-relative
     /// offset is not funded inside this partition.
-    pub fn partition_offsets_for_data_root_chunk(
+    pub fn partition_offsets_for_commitment_chunk(
         &self,
-        data_root: DataRoot,
+        data_commitment: DataCommitment,
         tx_offset: TxChunkOffset,
     ) -> eyre::Result<Option<Vec<PartitionChunkOffset>>> {
         #[cfg(any(test, feature = "test-utils"))]
         if self.fail_data_root_index_read.load(Ordering::SeqCst) {
             return Err(eyre::eyre!("data root index read failed"));
         }
-        let infos = self.collect_data_root_infos(data_root)?;
+        let infos = self.collect_data_root_infos(data_commitment)?;
         if infos.0.is_empty() {
             return Ok(None);
         }
@@ -3887,11 +4212,11 @@ impl StorageModule {
         for info in infos.0 {
             if chunk_byte_offset >= info.data_size {
                 warn!(
-                    %data_root,
+                    %data_commitment,
                     %tx_offset,
                     start_offset = %info.start_offset,
                     data_size = info.data_size,
-                    "Skipping storage-module placement past the data root's declared size"
+                    "Skipping storage-module placement past the data commitment's declared size"
                 );
                 continue;
             }
@@ -3903,8 +4228,8 @@ impl StorageModule {
                 .map_err(|_| eyre::eyre!("partition-relative chunk offset exceeds u32"))?;
             let offset = PartitionChunkOffset::from(relative_offset);
             if self
-                .interval_data_root_at(offset)?
-                .is_none_or(|root| root == data_root)
+                .interval_data_commitment_at(offset)?
+                .is_none_or(|commitment| commitment == data_commitment)
             {
                 offsets.push(offset);
             }
@@ -3915,14 +4240,25 @@ impl StorageModule {
     }
 
     /// A missing interval is a placement hole; a foreign interval owns the offset.
-    fn interval_data_root_at(
-        &self,
-        offset: PartitionChunkOffset,
-    ) -> eyre::Result<Option<DataRoot>> {
+    #[cfg(test)]
+    fn interval_data_root_at(&self, offset: PartitionChunkOffset) -> eyre::Result<Option<H256>> {
         let (_, submodule) = self.get_submodule_for_offset(offset)?;
         submodule.db.view(|tx| {
             tx.tx_interval_at(offset)?
                 .map(|interval| tx.interval_data_root(&interval))
+                .transpose()
+        })
+    }
+
+    /// Commitment of the live interval at `offset`. `None` is a placement hole.
+    fn interval_data_commitment_at(
+        &self,
+        offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<DataCommitment>> {
+        let (_, submodule) = self.get_submodule_for_offset(offset)?;
+        submodule.db.view(|tx| {
+            tx.tx_interval_at(offset)?
+                .map(|interval| tx.interval_data_commitment(&interval))
                 .transpose()
         })
     }
@@ -4006,12 +4342,12 @@ impl StorageModule {
     /// Transaction offsets whose every indexed local placement is fsynced
     /// and stored as `Data` in `intervals.json`.
     #[cfg(test)]
-    fn durable_tx_offsets_for_data_root(
+    fn durable_tx_offsets_for_data_commitment(
         &self,
-        data_root: DataRoot,
+        data_commitment: DataCommitment,
         candidates: &BTreeSet<TxChunkOffset>,
     ) -> eyre::Result<BTreeSet<TxChunkOffset>> {
-        let mut status = self.chunk_placement_status(data_root, candidates)?;
+        let mut status = self.chunk_placement_status(data_commitment, candidates)?;
         status
             .placed
             .retain(|offset| !status.unpersisted.contains(offset));
@@ -4031,44 +4367,160 @@ impl StorageModule {
     /// Returns index-read errors or an offset overflow.
     pub fn chunk_placement_status(
         &self,
-        data_root: DataRoot,
+        data_commitment: DataCommitment,
         candidates: &BTreeSet<TxChunkOffset>,
     ) -> eyre::Result<ChunkPlacementStatus> {
         // One short lock acquisition per offset rather than holding
         // pending/intervals across the whole loop: this runs on the
         // background prune path and must not stall chunk writes.
-        self.classify_tx_offset_placements(data_root, candidates, |offset| {
+        self.classify_tx_offset_placements(data_commitment, candidates, |offset| {
             self.is_data_chunk_persisted_at(offset)
         })
     }
 
-    /// True when one placement of `data_root` is `data_size` bytes, lies
+    /// True when one placement of `data_commitment` is `data_size` bytes, lies
     /// entirely inside this partition, and every chunk of that placement is
     /// persisted `Data`.
     ///
     /// Ingress-proof refresh uses this. A miner that has finished storing the
     /// body can re-sign from its compact leaves without keeping the body in
     /// the chunk cache.
-    pub fn holds_full_persisted_data_root(
+    pub fn holds_full_persisted_data_commitment(
         &self,
-        data_root: DataRoot,
+        data_commitment: DataCommitment,
         data_size: u64,
     ) -> eyre::Result<bool> {
-        let infos = self.collect_data_root_infos(data_root)?;
+        let Ok(chunk_count) = self.config.data_tree_geometry().chunk_count(data_size) else {
+            return Ok(false);
+        };
+        self.holds_persisted_range(data_commitment, data_size, 0, chunk_count)
+    }
+
+    /// True when one placement of `data_commitment` maps the complete requested
+    /// transaction-relative range into this partition and every mapped chunk
+    /// is persisted `Data`.
+    pub fn holds_persisted_range(
+        &self,
+        data_commitment: DataCommitment,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+    ) -> eyre::Result<bool> {
+        let chunk_count = self.config.data_tree_geometry().chunk_count(data_size)?;
+        if chunk_start >= chunk_end || chunk_end > chunk_count {
+            return Ok(false);
+        }
+        let partition_chunks = self.partition_chunks();
+        let infos = self.collect_data_root_infos(data_commitment)?;
         for info in &infos.0 {
-            if info.data_size == data_size && self.is_placement_persisted(data_root, info)? {
+            if info.data_size != data_size {
+                continue;
+            }
+            let range_start = i64::from(info.start_offset.0) + i64::from(chunk_start);
+            let range_end = i64::from(info.start_offset.0) + i64::from(chunk_end);
+            if range_start < 0
+                || range_end <= range_start
+                || u64::try_from(range_end).map_or(true, |end| end > partition_chunks)
+            {
+                continue;
+            }
+            let (Ok(range_start), Ok(range_end)) =
+                (u32::try_from(range_start), u32::try_from(range_end - 1))
+            else {
+                continue;
+            };
+            if self.is_owned_span_persisted(
+                data_commitment,
+                ii(
+                    PartitionChunkOffset::from(range_start),
+                    PartitionChunkOffset::from(range_end),
+                ),
+            )? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
+    /// Returns crash-persisted owned `Data` runs inside `span`.
+    pub fn persisted_owned_ranges(
+        &self,
+        data_commitment: DataCommitment,
+        span: Interval<PartitionChunkOffset>,
+    ) -> eyre::Result<Vec<Interval<PartitionChunkOffset>>> {
+        let mut owned = Vec::new();
+        for (range, submodule) in self.submodules.overlapping(span) {
+            let start = range.start().max(span.start());
+            let end = range.end().min(span.end());
+            submodule.db.view(|tx| {
+                for row in tx.tx_intervals_in_range(start, end)? {
+                    if tx.interval_data_commitment(&row)? == data_commitment {
+                        owned.push((row.start.0.max(start.0), row.end.0.min(end.0)));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let live = self
+            .intervals
+            .read()
+            .map_err(|_| eyre!("intervals lock poisoned"))?;
+        let owned = intersect_data_runs(merge_inclusive_ranges(owned), &live);
+        drop(live);
+        let pending = self
+            .pending_writes
+            .read()
+            .map_err(|_| eyre!("pending_writes lock poisoned"))?;
+        let mut unavailable = pending
+            .keys()
+            .chain(pending.written_ahead.keys())
+            .map(|offset| (offset.0, offset.0))
+            .collect::<Vec<_>>();
+        drop(pending);
+        let disk = self.lock_interval_disk();
+        let owned = intersect_data_runs(owned, &disk.written);
+        unavailable.extend(
+            disk.mid_write
+                .values()
+                .flat_map(mid_write_intervals::MidWriteLog::spans)
+                .map(|span| (span.start().0, span.end().0)),
+        );
+        drop(disk);
+        let owned = subtract_inclusive_ranges(owned, merge_inclusive_ranges(unavailable));
+
+        let mut persisted = Vec::new();
+        let mut pending = owned;
+        while let Some((start, end)) = pending.pop() {
+            let range = ii(
+                PartitionChunkOffset::from(start),
+                PartitionChunkOffset::from(end),
+            );
+            if self.is_owned_span_persisted(data_commitment, range)? {
+                persisted.push((start, end));
+            } else if start < end {
+                let middle = start + (end - start) / 2;
+                pending.push((start, middle));
+                pending.push((middle + 1, end));
+            }
+        }
+        Ok(merge_inclusive_ranges(persisted)
+            .into_iter()
+            .map(|(start, end)| {
+                ii(
+                    PartitionChunkOffset::from(start),
+                    PartitionChunkOffset::from(end),
+                )
+            })
+            .collect())
+    }
+
     /// True when `info` lies entirely inside this partition and every chunk
     /// of its `data_size` is persisted `Data`. A placement that starts before
     /// the partition or runs past its end is not a full copy here.
+    #[cfg(test)]
     fn is_placement_persisted(
         &self,
-        data_root: DataRoot,
+        data_commitment: DataCommitment,
         info: &DataRootInfo,
     ) -> eyre::Result<bool> {
         let chunk_size = self.config.consensus.chunk_size;
@@ -4087,10 +4539,24 @@ impl StorageModule {
         let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) else {
             return Ok(false);
         };
-        let span = ii(
-            PartitionChunkOffset::from(start),
-            PartitionChunkOffset::from(end),
-        );
+        self.is_owned_span_persisted(
+            data_commitment,
+            ii(
+                PartitionChunkOffset::from(start),
+                PartitionChunkOffset::from(end),
+            ),
+        )
+    }
+
+    /// True when live intervals of `data_commitment` cover every offset of
+    /// `span` without a hole, and every offset is persisted `Data`.
+    fn is_owned_span_persisted(
+        &self,
+        data_commitment: DataCommitment,
+        span: Interval<PartitionChunkOffset>,
+    ) -> eyre::Result<bool> {
+        let start = span.start().0;
+        let end = span.end().0;
         // Labels alone cannot prove ownership, and holes still need index heal.
         let mut covered_until = u64::from(start);
         for (range, submodule) in self.submodules.overlapping(span) {
@@ -4100,7 +4566,9 @@ impl StorageModule {
                     range.start().max(span.start()),
                     range.end().min(span.end()),
                 )? {
-                    if u64::from(row.start.0) > next || tx.interval_data_root(&row)? != data_root {
+                    if u64::from(row.start.0) > next
+                        || tx.interval_data_commitment(&row)? != data_commitment
+                    {
                         return Ok(None);
                     }
                     next = u64::from(row.end.0.min(end)) + 1;
@@ -4168,21 +4636,21 @@ impl StorageModule {
         Ok(true)
     }
 
-    /// Candidate offsets of `data_root` that this module is assigned to
+    /// Candidate offsets of `data_commitment` that this module is assigned to
     /// store: a local placement covers them, durable or not.
-    pub fn placed_tx_offsets_for_data_root(
+    pub fn placed_tx_offsets_for_data_commitment(
         &self,
-        data_root: DataRoot,
+        data_commitment: DataCommitment,
         candidates: &BTreeSet<TxChunkOffset>,
     ) -> eyre::Result<BTreeSet<TxChunkOffset>> {
         Ok(self
-            .classify_tx_offset_placements(data_root, candidates, |_| true)?
+            .classify_tx_offset_placements(data_commitment, candidates, |_| true)?
             .placed)
     }
 
     fn classify_tx_offset_placements(
         &self,
-        data_root: DataRoot,
+        data_commitment: DataCommitment,
         candidates: &BTreeSet<TxChunkOffset>,
         persisted: impl Fn(PartitionChunkOffset) -> bool,
     ) -> eyre::Result<ChunkPlacementStatus> {
@@ -4190,7 +4658,7 @@ impl StorageModule {
         if candidates.is_empty() {
             return Ok(status);
         }
-        let infos = self.collect_data_root_infos(data_root)?;
+        let infos = self.collect_data_root_infos(data_commitment)?;
         let chunk_size = self.config.consensus.chunk_size;
         let num_chunks_in_partition = self.partition_chunks();
         // A placement that spans submodules has one info row in each.
@@ -4221,7 +4689,7 @@ impl StorageModule {
                             for row in tx.tx_intervals_in_range(start, end)? {
                                 owners.insert(
                                     row.start.max(start),
-                                    (row.end.min(end), tx.interval_data_root(&row)?),
+                                    (row.end.min(end), tx.interval_data_commitment(&row)?),
                                 );
                             }
                             Ok(())
@@ -4252,8 +4720,8 @@ impl StorageModule {
                     .range(..=offset)
                     .next_back()
                     .filter(|(_, (end, _))| offset <= *end)
-                    .map(|(_, (_, root))| *root);
-                if owner.is_some_and(|root| root != data_root) {
+                    .map(|(_, (_, commitment))| *commitment);
+                if owner.is_some_and(|commitment| commitment != data_commitment) {
                     continue;
                 }
                 status.placed.insert(*tx_offset);
@@ -4345,6 +4813,7 @@ impl StorageModule {
     /// assignment changes must use [`Self::reset_with_assignment`], which
     /// stores the new assignment before it releases the assignment lock.
     /// After `reset` alone, the previous assignment is still visible.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn reset(&self) -> eyre::Result<Interval<PartitionChunkOffset>> {
         self.wipe_for_reset(true)
     }
@@ -4353,19 +4822,28 @@ impl StorageModule {
     /// store an assignment: the marker stays until that store succeeds, so a
     /// failed store leaves the wipe unfinished and a later matching assignment
     /// can pack it.
+    #[cfg(any(test, feature = "test-utils"))]
     fn wipe_for_reset(&self, drop_marker: bool) -> eyre::Result<Interval<PartitionChunkOffset>> {
+        // Assignment before sync. `reset_in_sync` already holds the assignment
+        // lock and then takes sync; taking sync first here would deadlock
+        // that caller, and a reader must see the bump with the wipe.
+        let mut state = self.assignment_state.write().unwrap();
         #[cfg(test)]
         self.note_sync_lock_probe();
         let _sync_guard = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        self.wipe_for_reset_in_sync(drop_marker)
+        self.wipe_for_reset_in_sync(&mut state, drop_marker)
     }
 
-    /// Wipe while the caller holds `sync_in_progress`.
+    /// Wipe while the caller holds the assignment write lock and `sync_in_progress`.
     fn wipe_for_reset_in_sync(
         &self,
+        state: &mut ModuleAssignmentState,
         drop_marker: bool,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
+        // The bytes are no longer this assignment's data, even when the
+        // assignment value stays. Readers that already copied them must stop.
+        state.bump();
         #[cfg(any(test, feature = "test-utils"))]
         if self.reset_fail_next.swap(false, Ordering::SeqCst) {
             self.reset_incomplete.store(true, Ordering::SeqCst);
@@ -4490,13 +4968,13 @@ impl StorageModule {
     /// Reset the index and install `next` before a registration can see the
     /// cleared module under the old assignment.
     ///
-    /// Lock order, outer to inner: `partition_assignment` write, then
+    /// Lock order, outer to inner: assignment write, then
     /// `sync_in_progress` (held across the wipe, the store and the marker
     /// clear), then `pending_writes`
     /// and the interval map. A registration holds the assignment read lock
     /// only across its equality check and commit, and it does not take
     /// `sync_in_progress`. No holder of `sync_in_progress` takes
-    /// `partition_assignment`. Readers drop the assignment read lock before
+    /// the assignment lock. Readers drop the assignment read lock before
     /// `pending_writes`, `intervals`, or `sync_in_progress`.
     /// `write_entropy_chunk` holds the assignment read lock, then the
     /// interval read lock, across its pending insert, so reset cannot
@@ -4505,38 +4983,58 @@ impl StorageModule {
     /// `next` of `None` clears the assignment. A failed reset leaves the
     /// previous assignment in place. A wipe that commits and then fails to
     /// store `next` leaves the marker set, so the span can still be packed.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn reset_with_assignment(
         &self,
         next: Option<PartitionAssignment>,
         update_height: u64,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
-        let mut assignment = self.partition_assignment.write().unwrap();
+        let mut state = self.assignment_state.write().unwrap();
         #[cfg(test)]
         self.note_sync_lock_probe();
         let _sync = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        self.reset_in_sync(&mut assignment, next, update_height, true)
+        self.reset_in_sync(&mut state, next, update_height, true)
+    }
+
+    /// Replace the RocksDB packing record with the one the file now records.
+    ///
+    /// Call this while the reset marker is set. A different record is refused
+    /// once the marker is clear. The caller holds the assignment write lock and
+    /// passes the params that lock already holds.
+    fn rebind_recorded_packing(&self, params: &PackingParams) -> eyre::Result<()> {
+        let record = packing_record_from_params(params, self.config.consensus.chain_id)?;
+        for (_, submodule) in self.submodules.iter() {
+            submodule
+                .db
+                .bind_packing_identity(params.partition_hash, &record)?;
+        }
+        Ok(())
     }
 
     /// Wipe, store `next`, then drop the reset marker. The caller holds the
     /// assignment write lock and `sync_in_progress`.
     fn reset_in_sync(
         &self,
-        assignment: &mut Option<PartitionAssignment>,
+        state: &mut ModuleAssignmentState,
         next: Option<PartitionAssignment>,
         update_height: u64,
         may_stamp: bool,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
-        let interval = self.wipe_for_reset_in_sync(false)?;
-        self.store_assignment(assignment, next, update_height, may_stamp)?;
+        let interval = self.wipe_for_reset_in_sync(state, false)?;
+        self.store_assignment(state, next, update_height, may_stamp)?;
+        // The reset marker is still set, so this replaces a packing record
+        // that belonged to the old assignment. A crash before this returns
+        // leaves the marker set, and the next open replaces it the same way.
+        self.rebind_recorded_packing(&state.recorded)?;
         self.clear_reset_marker_in_sync()?;
         Ok(interval)
     }
 
     /// Run `action` under one assignment write lock and say what the caller packs.
     /// [`crate::drive_verdict::decide`] is the one place that chooses the
-    /// transition. This method checks the recorded partition and slot before
-    /// it runs that transition. A mismatch is a drive fault.
+    /// transition. This method checks the recorded partition, slot and packing
+    /// before it runs that transition. A mismatch is a drive fault.
     ///
     /// The caller defers destructive actions until the epoch block is indexed.
     /// It passes `stamp_v2` only when that epoch is indexed. A stamp records
@@ -4563,9 +5061,9 @@ impl StorageModule {
         height: u64,
         stamp_v2: bool,
     ) -> Result<Held, DriveFault> {
-        let mut assignment = self.partition_assignment.write().unwrap();
+        let mut state = self.assignment_state.write().unwrap();
         let _abort = AbortOnTransitionPanic(self);
-        match self.hold_locked(&mut assignment, action, height, stamp_v2) {
+        match self.hold_locked(&mut state, action, height, stamp_v2) {
             Ok(held) => Ok(held),
             Err(fault) => self.drive_fault_under_lock(fault),
         }
@@ -4574,14 +5072,15 @@ impl StorageModule {
     /// [`Self::hold`] under its assignment write lock.
     fn hold_locked(
         &self,
-        assignment: &mut Option<PartitionAssignment>,
+        state: &mut ModuleAssignmentState,
         action: DriveAction,
         height: u64,
         stamp_v2: bool,
     ) -> Result<Held, DriveFault> {
-        let parked = assignment.is_none();
-        let recorded = *self.recorded_params.read().unwrap();
-        let current_matches_record = assignment
+        let parked = state.assignment.is_none();
+        let recorded = state.recorded;
+        let current_matches_record = state
+            .assignment
             .as_ref()
             .is_none_or(|current| recorded.records(current));
         let action_matches_record = match &action {
@@ -4590,30 +5089,44 @@ impl StorageModule {
             DriveAction::GainLedger(next) => {
                 recorded.partition_hash == Some(next.partition_hash)
                     && recorded.ledger.is_none()
+                    && recorded.recorded_packing() == Some(next.packing)
                     && !recorded.records(next)
             }
             DriveAction::LeaveSlot(next) => {
                 recorded.partition_hash == Some(next.partition_hash)
+                    && recorded.recorded_packing() == Some(next.packing)
                     && recorded.leaves_ledger_for(next)
             }
             DriveAction::Reset {
                 assignment: next,
                 replaces,
             } => {
-                recorded.partition_hash != Some(next.partition_hash)
+                // Same hash is a reset only when the packing changed. The
+                // bytes are the wrong entropy, so they are wiped. The same
+                // packing is a drive fault: those bytes already match.
+                (recorded.partition_hash, recorded.recorded_packing())
+                    != (Some(next.partition_hash), Some(next.packing))
                     && recorded.partition_hash.is_some() == *replaces
             }
             DriveAction::Release => recorded.partition_hash.is_some(),
         };
-        if !current_matches_record || !action_matches_record {
+        // Idle and Release carry no assignment. Any other action must name
+        // this miner. A foreign miner would mine and serve the wrong entropy.
+        let wrong_miner = action
+            .assignment()
+            .is_some_and(|next| next.miner_address != self.config.node_config.miner_address());
+        if !current_matches_record || !action_matches_record || wrong_miner {
             return Err(self.drive_fault(
                 "verify the drive action",
                 eyre!(
-                    "action {action:?} does not match assignment {assignment:?} and recorded \
-                     partition/slot ({:?}, {:?}, {:?})",
+                    "action {action:?} does not match assignment {:?} and recorded \
+                     partition/slot/packing ({:?}, {:?}, {:?}, {:?}); configured miner {}",
+                    state.assignment,
                     recorded.partition_hash,
                     recorded.ledger,
-                    recorded.slot
+                    recorded.slot,
+                    recorded.entropy_packing_iterations,
+                    self.config.node_config.miner_address()
                 ),
             ));
         }
@@ -4622,15 +5135,15 @@ impl StorageModule {
             DriveAction::Idle => unreachable!("rejected above"),
             DriveAction::Keep(next) => {
                 if stamp_v2 {
-                    self.store_assignment(assignment, Some(next), height, true)
+                    self.store_assignment(state, Some(next), height, true)
                         .map_err(|cause| self.drive_fault("rewrite packing params as v2", cause))?;
                 } else {
-                    *assignment = Some(next);
+                    state.set_assignment(Some(next));
                 }
                 Ok(if parked { Held::Adopted } else { Held::Kept })
             }
             DriveAction::GainLedger(next) => {
-                self.store_assignment(assignment, Some(next), height, stamp_v2)
+                self.store_assignment(state, Some(next), height, stamp_v2)
                     .map_err(|cause| {
                         self.drive_fault("store the capacity-to-ledger assignment", cause)
                     })?;
@@ -4641,13 +5154,13 @@ impl StorageModule {
                 })
             }
             DriveAction::LeaveSlot(next) => self
-                .leave_slot_locked(assignment, next, height, stamp_v2)
+                .leave_slot_locked(state, next, height, stamp_v2)
                 .map(Held::LeftSlot),
             DriveAction::Reset {
                 assignment: next, ..
             } => self
                 .reset_drive_transition(
-                    assignment,
+                    state,
                     Some(next),
                     height,
                     stamp_v2,
@@ -4655,13 +5168,7 @@ impl StorageModule {
                 )
                 .map(Held::Reset),
             DriveAction::Release => self
-                .reset_drive_transition(
-                    assignment,
-                    None,
-                    height,
-                    stamp_v2,
-                    "wipe a released partition",
-                )
+                .reset_drive_transition(state, None, height, stamp_v2, "wipe a released partition")
                 .map(Held::Released),
         }
     }
@@ -4669,7 +5176,7 @@ impl StorageModule {
     /// Reset and store an action selected by the verdict.
     fn reset_drive_transition(
         &self,
-        assignment: &mut Option<PartitionAssignment>,
+        state: &mut ModuleAssignmentState,
         next: Option<PartitionAssignment>,
         height: u64,
         stamp_v2: bool,
@@ -4679,7 +5186,7 @@ impl StorageModule {
         self.note_sync_lock_probe();
         let _sync = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        match self.reset_in_sync(assignment, next, height, stamp_v2) {
+        match self.reset_in_sync(state, next, height, stamp_v2) {
             Ok(interval) => Ok(interval),
             Err(cause) => self.drive_fault_under_lock(self.drive_fault(operation, cause)),
         }
@@ -4714,7 +5221,7 @@ impl StorageModule {
     /// rename already named the new slot, the verdict adopts it.
     fn leave_slot_locked(
         &self,
-        assignment: &mut Option<PartitionAssignment>,
+        state: &mut ModuleAssignmentState,
         next: PartitionAssignment,
         update_height: u64,
         may_stamp: bool,
@@ -4731,7 +5238,7 @@ impl StorageModule {
         self.note_sync_lock_probe();
         let sync = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        let queued = match self.uninitialize_keeping_entropy_in_sync(&sync) {
+        let queued = match self.uninitialize_keeping_entropy_in_sync(state, &sync) {
             Ok(queued) => queued,
             Err(cause) => self.drive_fault_under_lock(
                 self.drive_fault("leave the ledger slot (keep-entropy reset)", cause),
@@ -4746,8 +5253,7 @@ impl StorageModule {
         if let Some(hook) = AFTER_KEEP_ENTROPY_RELABEL.with(std::cell::Cell::take) {
             hook(self);
         }
-        if let Err(cause) = self.store_assignment(assignment, Some(next), update_height, may_stamp)
-        {
+        if let Err(cause) = self.store_assignment(state, Some(next), update_height, may_stamp) {
             self.drive_fault_under_lock(
                 self.drive_fault("leave the ledger slot (keep-entropy reset)", cause),
             )?;
@@ -4786,7 +5292,7 @@ impl StorageModule {
     ///    load; it is not repeated here, where it would scan every entropy
     ///    row while the assignment and sync locks block new mining work and
     ///    the lane.
-    /// 4. Tx coverage, data-root placements and infos, and body jobs are
+    /// 4. Tx coverage, data-commitment placements and infos, and body jobs are
     ///    dropped over the whole module, `Entropy` included: a row under
     ///    `Entropy` names the old slot's tx, and a data write funded by it
     ///    would pack old-slot bytes over the kept entropy.
@@ -4797,6 +5303,7 @@ impl StorageModule {
     /// Keep entropy while the caller holds `sync_in_progress`.
     fn uninitialize_keeping_entropy_in_sync(
         &self,
+        state: &mut ModuleAssignmentState,
         sync: &std::sync::MutexGuard<'_, ()>,
     ) -> eyre::Result<QueuedRepairs> {
         // Nothing is changed yet, so a failure here leaves no flag behind.
@@ -4805,7 +5312,7 @@ impl StorageModule {
             eyre::bail!("injected storage module reset failure");
         }
         // A registration computed for the old slot does not commit.
-        let _ = self.rollback_generation.fetch_add(1, Ordering::SeqCst);
+        state.bump();
         let queued: QueuedRepairs = (
             recover_mutex(&self.crc_suspects).clone(),
             recover_mutex(&self.crc_repairs).clone(),
@@ -6962,7 +7469,7 @@ impl StorageModule {
         Ok(())
     }
 
-    /// Drop tx intervals, data-root placements, and pending jobs under
+    /// Drop tx intervals, data-commitment placements, and pending jobs under
     /// `Uninitialized` spans. A tx path and its leaf binding are deleted when
     /// no interval in that submodule still names the hash.
     ///
@@ -8366,18 +8873,20 @@ impl StorageModule {
 
     /// Live `Uninitialized` spans inside `range`.
     ///
-    /// Empty when the module is unassigned or the hash is not `packed_for`.
+    /// Empty when the module is unassigned or `packed_for` is not this
+    /// assignment's entropy identity.
     /// A queued body is cut, same as [`Self::uninitialized_spans_overlapping`].
     /// This is a hint. [`Self::write_entropy_chunk`] is the guard.
     pub fn entropy_gaps(
         &self,
-        packed_for: PartitionHash,
+        packed_for: irys_types::partition::EntropyIdentity,
         range: Interval<PartitionChunkOffset>,
     ) -> Vec<Interval<PartitionChunkOffset>> {
-        let assignment = self.partition_assignment.read().unwrap();
-        if assignment
+        let state = self.assignment_state.read().unwrap();
+        if state
+            .assignment
             .as_ref()
-            .map(|assignment| assignment.partition_hash)
+            .map(PartitionAssignment::entropy_identity)
             != Some(packed_for)
         {
             return Vec::new();
@@ -8505,10 +9014,13 @@ impl StorageModule {
     ///
     /// One section, in this order: the assignment read lock, the interval
     /// read lock, then the pending write lock. None of them drop before the
-    /// insert or the refusal. The hash must be the assignment. The live label
-    /// must be `Uninitialized`. A live `Interrupted` label is the in-flight
-    /// durable-point mark. A queued data body, a parked data body, or a proof
-    /// blocks the offset even when the durable point has not taken its lock.
+    /// insert or the refusal. The hash, miner and packing must be this
+    /// assignment. They are read under one assignment lock, so a write
+    /// computed for another identity cannot land after that identity changes.
+    /// The live label must be `Uninitialized`. A live `Interrupted` label is
+    /// the in-flight durable-point mark. A queued data body, a parked data
+    /// body, or a proof blocks the offset even when the durable point has
+    /// not taken its lock.
     /// A queued entropy body may be replaced.
     ///
     /// [`Self::reset_with_assignment`] takes the assignment write lock before
@@ -8520,20 +9032,22 @@ impl StorageModule {
         &self,
         chunk_offset: PartitionChunkOffset,
         bytes: Vec<u8>,
-        packed_for: PartitionHash,
+        packed_for: irys_types::partition::EntropyIdentity,
     ) -> EntropyWrite {
-        let assignment = self.partition_assignment.read().unwrap();
-        if assignment
+        let state = self.assignment_state.read().unwrap();
+        // Hash, miner and packing are one assignment. A mismatch is not
+        // this partition's entropy, so nothing is queued.
+        let matches_assignment = state
+            .assignment
             .as_ref()
-            .map(|assignment| assignment.partition_hash)
-            != Some(packed_for)
-        {
+            .is_some_and(|assignment| assignment.entropy_identity() == packed_for);
+        if !matches_assignment {
             debug!(
                 target: "irys::packing",
                 module_id = self.id,
                 offset = chunk_offset.0,
-                %packed_for,
-                "refusing entropy packed for a partition this module is not assigned"
+                ?packed_for,
+                "refusing entropy whose identity is not this module's assignment"
             );
             return EntropyWrite::Rejected(EntropyRejection::NotAssigned);
         }
@@ -8556,7 +9070,7 @@ impl StorageModule {
         self.queue_pending_body(&mut pending, chunk_offset, bytes, ChunkType::Entropy);
         drop(pending);
         drop(intervals);
-        drop(assignment);
+        drop(state);
         self.fail_sweep_offset(chunk_offset);
         self.disk.notify();
         EntropyWrite::Queued
@@ -8653,9 +9167,9 @@ impl StorageModule {
     /// start until that commit returns.
     fn lock_assignment_for_rollback(
         &self,
-    ) -> std::sync::RwLockWriteGuard<'_, Option<irys_types::partition::PartitionAssignment>> {
+    ) -> std::sync::RwLockWriteGuard<'_, ModuleAssignmentState> {
         #[cfg(test)]
-        match self.partition_assignment.try_write() {
+        match self.assignment_state.try_write() {
             Ok(guard) => {
                 self.rollback_assignment_blocked
                     .store(false, Ordering::SeqCst);
@@ -8670,7 +9184,7 @@ impl StorageModule {
                     .store(false, Ordering::SeqCst);
             }
         }
-        self.partition_assignment.write().unwrap()
+        self.assignment_state.write().unwrap()
     }
 
     /// Clear an orphaned partition range and publish `Uninitialized`.
@@ -8687,7 +9201,7 @@ impl StorageModule {
     /// live-map flip. A completion that cloned the map before the bump does
     /// not replace the file and does not clear `dirty`.
     ///
-    /// Lock order, outer to inner: `partition_assignment` write, then
+    /// Lock order, outer to inner: assignment write, then
     /// `sync_in_progress`, then `intervals` (released before
     /// `interval_publish`). The assignment write lock covers the generation
     /// bump, the file replace, and the index clear. The assignment value
@@ -8701,10 +9215,10 @@ impl StorageModule {
         &self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-        data_roots: &[H256],
+        data_commitments: &[DataCommitment],
     ) -> eyre::Result<()> {
-        let _assignment = self.lock_assignment_for_rollback();
-        self.rollback_range_locked(start, end, data_roots)
+        let mut state = self.lock_assignment_for_rollback();
+        self.rollback_range_locked(&mut state, start, end, data_commitments)
     }
 
     /// Network-partition rollback of the orphaned `range` of `ledger` on this
@@ -8723,16 +9237,21 @@ impl StorageModule {
         &self,
         ledger: DataLedger,
         range: &LedgerChunkRange,
-        data_roots: &[H256],
+        data_commitments: &[DataCommitment],
     ) -> eyre::Result<Option<PartitionChunkRange>> {
-        let assignment = self.lock_assignment_for_rollback();
-        let slot = assignment.or_else(|| {
-            let recorded = *self.recorded_params.read().unwrap();
+        let mut state = self.lock_assignment_for_rollback();
+        let slot = state.assignment.or_else(|| {
+            let recorded = state.recorded;
             Some(PartitionAssignment {
                 partition_hash: recorded.partition_hash?,
                 miner_address: recorded.packing_address,
                 ledger_id: recorded.ledger,
                 slot_index: recorded.slot,
+                // Only the slot selects the range below. A file with no
+                // recorded count still uses the legacy packing.
+                packing: recorded.recorded_packing().unwrap_or_else(|| {
+                    irys_types::partition_packing::PartitionPacking::legacy(&self.config.consensus)
+                }),
             })
         });
         let Some(slot) = slot.filter(|slot| slot.ledger_id == Some(ledger as u32)) else {
@@ -8751,18 +9270,19 @@ impl StorageModule {
         );
         let end =
             PartitionChunkOffset(u32::try_from(end).wrap_err("partition end does not fit in u32")?);
-        self.rollback_range_locked(start, end, data_roots)?;
+        self.rollback_range_locked(&mut state, start, end, data_commitments)?;
         Ok(Some(PartitionChunkRange(ii(start, end))))
     }
 
     /// [`Self::rollback_unassigned_range`] under the assignment write lock.
     fn rollback_range_locked(
         &self,
+        state: &mut ModuleAssignmentState,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-        data_roots: &[H256],
+        data_commitments: &[DataCommitment],
     ) -> eyre::Result<()> {
-        let _ = self.rollback_generation.fetch_add(1, Ordering::SeqCst);
+        state.bump();
         #[cfg(test)]
         self.note_sync_lock_probe();
         let sync = self.lock_sync();
@@ -8779,7 +9299,7 @@ impl StorageModule {
         #[cfg(test)]
         self.inject_sync_failure(SyncFailurePoint::AfterRollbackIntervalImage)?;
         self.clear_offset_index_in_range(start, end)?;
-        self.clear_data_root_infos_in_range(start, end, data_roots)?;
+        self.clear_data_root_infos_in_range(start, end, data_commitments)?;
         self.purge_pending_body_migrations_in_range(start, end)?;
         Ok(())
     }
@@ -8996,11 +9516,11 @@ impl StorageModule {
 
     /// Removes the `DataRootInfo` placements whose on-disk extent
     /// `[start_offset, start_offset + ceil(data_size / chunk_size) - 1]`
-    /// intersects the inclusive range `[start, end]`, for each of `data_roots`,
+    /// intersects the inclusive range `[start, end]`, for each of `data_commitments`,
     /// leaving placements that lie entirely outside the range intact.
     ///
     /// Used by network-partition rollback to un-index only the *orphaned*
-    /// placement of a data_root. A data_root shared with a still-canonical
+    /// placement of a data_commitment. A data_commitment shared with a still-canonical
     /// block (a Submit→Publish promotion, or a duplicate upload of identical
     /// data) keeps its canonical placement, whose extent sits outside the
     /// orphaned range. Walks each submodule covering the range once, so it
@@ -9009,7 +9529,7 @@ impl StorageModule {
         &self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-        data_roots: &[H256],
+        data_commitments: &[DataCommitment],
     ) -> eyre::Result<()> {
         let range_start = *start;
         let range_end = *end;
@@ -9019,15 +9539,16 @@ impl StorageModule {
                 self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
             let submodule_end = *interval.end();
             submodule.db.update(|tx| {
-                // RocksDB v1 data-root rows belong to their intervals. Clearing
+                // RocksDB v1 data-commitment rows belong to their intervals. Clearing
                 // the interval removes the row. Trimming the info list here
                 // would delete rows whose interval fragments remain.
                 if tx.intervals_own_data_root_rows() {
                     return Ok(());
                 }
                 // MDBX-SUBMODULE-INDEX: delete this loop with the MDBX engine. Production opens RocksDB, which returns above.
-                for data_root in data_roots {
-                    let Some(infos) = tx.get_data_root_infos_for_data_root(*data_root)? else {
+                for data_commitment in data_commitments {
+                    let Some(infos) = tx.get_data_root_infos_for_commitment(*data_commitment)?
+                    else {
                         continue;
                     };
                     let mut remaining = Vec::new();
@@ -9049,7 +9570,10 @@ impl StorageModule {
                             remaining.push(di);
                         }
                     }
-                    tx.set_data_root_infos_for_data_root(*data_root, DataRootInfos(remaining))?;
+                    tx.set_data_root_infos_for_commitment(
+                        *data_commitment,
+                        DataRootInfos(remaining),
+                    )?;
                 }
                 Ok(())
             })?;
@@ -9129,11 +9653,14 @@ impl StorageModule {
     /// covers this placement. Publish uses the promotion block, not the Submit
     /// inclusion. `None` leaves those fields unset. Schema v2 ignores them.
     ///
-    /// The rows are computed for the assignment and rollback generation
+    /// The rows are computed for the assignment and assignment generation
     /// captured at the start. The commit holds the assignment read lock and
     /// writes only when both are still current. A mismatch, including
-    /// `None`, drops the rows and returns `Ok`. This path does not take
-    /// `sync_in_progress`.
+    /// `None`, drops the rows and returns an error. A named ledger that is
+    /// not the captured ledger is the same drop: the caller selected this
+    /// module, then released the module list, so the assignment can move
+    /// before the capture. `Ok` would tell the caller the index is complete.
+    /// This path does not take `sync_in_progress`.
     pub fn index_transaction_data_in(
         &self,
         data_tx: &DataTransactionHeader,
@@ -9143,39 +9670,53 @@ impl StorageModule {
         ledger: Option<DataLedger>,
         tx_index: Option<u32>,
     ) -> eyre::Result<()> {
-        let (captured, captured_generation) = {
-            let assignment = self.partition_assignment.read().unwrap();
-            let Some(assignment) = *assignment else {
-                return Err(eyre::eyre!("Partition not assigned!"));
-            };
-            let generation = self.rollback_generation.load(Ordering::SeqCst);
-            (assignment, generation)
+        // The caller selected this module, then released the module list.
+        // A reassignment can land before this capture. The snapshot then
+        // describes the new ledger.
+        #[cfg(any(test, feature = "test-utils"))]
+        self.wait_if_registration_paused(RegistrationPausePoint::BeforeAssignmentSnapshot);
+        let snapshot = self.assignment_snapshot();
+        let Some(captured) = snapshot.assignment else {
+            return Err(eyre::eyre!("Partition not assigned!"));
         };
-        // Use the captured slot. A later read could see a different slot and
-        // back, and the equality check would then commit the wrong rows.
-        let storage_range = self.ledger_range_for_assignment(&captured)?;
+        // The snapshot is the assignment now, not the ledger the caller
+        // selected. Rows for the old ledger must not commit here.
+        if let Some(ledger) = ledger
+            && captured.ledger_id != Some(ledger as u32)
+        {
+            let current = self.assignment_state.read().unwrap().assignment;
+            self.note_registration_dropped(captured, current);
+            return Err(eyre::eyre!(
+                "registration ledger does not match the storage module ledger"
+            ));
+        }
+        // Use the captured slot and widths. A later read could see a
+        // different slot and back, and the equality check would then commit
+        // the wrong rows.
+        let storage_range = snapshot.ledger_range()?;
         let tx_path_hash = H256::from(irys_types::hash_sha256(tx_path));
         let (partition_overlap, start_offset) =
             self.partition_overlap_in(chunk_range, storage_range)?;
+        let data_commitment = data_tx.data_commitment(&self.config.data_tree_geometry());
 
         // Rows are computed. The commit has not started. A test can reset
         // and change the assignment in this gap. The wait holds neither
         // `sync_in_progress` nor the assignment lock.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         self.wait_if_registration_paused(RegistrationPausePoint::AfterRowsComputed);
 
-        let assignment = self.partition_assignment.read().unwrap();
-        let generation = self.rollback_generation.load(Ordering::SeqCst);
-        if *assignment != Some(captured) || generation != captured_generation {
-            let current = *assignment;
-            drop(assignment);
+        let state = self.assignment_state.read().unwrap();
+        if !self.assignment_matches(&state, &snapshot) {
+            let current = state.assignment;
+            drop(state);
             self.note_registration_dropped(captured, current);
-            return Ok(());
+            // The caller must not treat a dropped commit as a finished index.
+            return Err(eyre::eyre!("assignment changed before the index commit"));
         }
 
         // The read lock is still held. A rollback that needs the write lock
         // waits here, then clears whatever this commit wrote.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         self.wait_if_registration_paused(RegistrationPausePoint::DuringCommit);
 
         for (interval, submodule) in self.submodules.overlapping(partition_overlap) {
@@ -9192,23 +9733,25 @@ impl StorageModule {
                 tx.add_tx_leaf_binding(
                     tx_path_hash,
                     &TxLeafBinding {
-                        data_root: data_tx.data_root,
+                        data_root: data_tx.data_root.0,
                         prefix_hash: data_tx.prefix_hash,
+                        data_commitment,
                     },
                 )?;
                 if let Some(range) = interval.intersection(&partition_overlap) {
-                    // Only the same root may replay live coverage. Data paths stay.
+                    // Only the same commitment may replay live coverage. Data paths stay.
                     tx.add_tx_path_hash_to_offset_range(
                         range.start(),
                         range.end(),
                         Some(tx_path_hash),
                     )?;
-                    // Add the DataRootInfo to the Infos for this data_root
+                    // Add the DataRootInfo to the Infos for this data_commitment
                     let info = DataRootInfo {
                         start_offset,
                         data_size: data_tx.data_size,
+                        data_root: data_tx.data_root,
                     };
-                    tx.add_data_root_info(data_tx.data_root, &info)?;
+                    tx.add_data_root_info(data_commitment, &info)?;
                     // Same txn as the index, so "indexed" can never be true while
                     // "bodies owed" is unrecorded. The body worker drains and
                     // deletes this row; `range.start()` is the key it uses,
@@ -9217,6 +9760,7 @@ impl StorageModule {
                     tx.add_pending_body_migration(
                         range.start(),
                         &PendingBodyMigration {
+                            data_commitment,
                             data_root: data_tx.data_root,
                             data_size: data_tx.data_size,
                             start_offset,
@@ -9420,14 +9964,14 @@ impl StorageModule {
     /// Delete the job at `key` once every offset it covers is durable (or the
     /// job is being retired). Returns whether a row was removed.
     ///
-    /// Only a row whose `data_root` **and** `block_height` match is removed: a
+    /// Only a row whose `data_commitment` **and** `block_height` match is removed: a
     /// late settle from an orphaned migration must not delete the replacement
     /// at the same offset. Refuses while data writes are paused so a mid-pass
     /// rollback cannot look like a successful drain.
     pub fn settle_pending_body_migration(
         &self,
         key: PartitionChunkOffset,
-        data_root: DataRoot,
+        data_commitment: DataCommitment,
         block_height: u64,
     ) -> eyre::Result<bool> {
         if self.data_writes_paused() {
@@ -9441,14 +9985,17 @@ impl StorageModule {
             submodule
                 .db
                 .update_covered(|tx| match tx.get_pending_body_migration(key)? {
-                    Some(job) if job.data_root == data_root && job.block_height == block_height => {
+                    Some(job)
+                        if job.data_commitment == data_commitment
+                            && job.block_height == block_height =>
+                    {
                         tx.del_pending_body_migration(key)
                     }
                     _ => Ok(false),
                 })?;
         // The delete is visible now. On RocksDB it stays unsynced until the
         // next synced write, the WAL backstop, or shutdown. Losing it leaves
-        // the job row, and the body worker retries the same data_root and
+        // the job row, and the body worker retries the same data_commitment and
         // block_height. MDBX commits this durably.
         Ok(removed)
     }
@@ -9504,7 +10051,7 @@ impl StorageModule {
     /// Identity of a placement. Attempts change as the worker stalls, so they
     /// do not decide whether two rows are the same job.
     fn same_pending_job(left: &PendingBodyMigration, right: &PendingBodyMigration) -> bool {
-        left.data_root == right.data_root
+        left.data_commitment == right.data_commitment
             && left.block_height == right.block_height
             && left.data_size == right.data_size
             && left.start_offset == right.start_offset
@@ -9535,7 +10082,7 @@ impl StorageModule {
     pub fn bump_pending_body_migration_attempts(
         &self,
         key: PartitionChunkOffset,
-        data_root: DataRoot,
+        data_commitment: DataCommitment,
         block_height: u64,
     ) -> eyre::Result<Option<u32>> {
         if self.data_writes_paused() {
@@ -9548,7 +10095,10 @@ impl StorageModule {
         submodule
             .db
             .update_covered(|tx| match tx.get_pending_body_migration(key)? {
-                Some(mut job) if job.data_root == data_root && job.block_height == block_height => {
+                Some(mut job)
+                    if job.data_commitment == data_commitment
+                        && job.block_height == block_height =>
+                {
                     job.attempts = job.attempts.saturating_add(1);
                     tx.add_pending_body_migration(key, &job)?;
                     Ok(Some(job.attempts))
@@ -9563,7 +10113,10 @@ impl StorageModule {
     ) -> eyre::Result<Vec<PartitionChunkOffset>> {
         let Some(offsets) =
             index_read_metrics::trace_index_read(index_read_metrics::PLACEMENT, || {
-                self.partition_offsets_for_data_root_chunk(chunk.data_root, chunk.tx_offset)
+                self.partition_offsets_for_commitment_chunk(
+                    chunk.data_commitment(&self.config.data_tree_geometry()),
+                    chunk.tx_offset,
+                )
             })?
         else {
             debug!("Chunks data_root not found in storage module");
@@ -9592,7 +10145,10 @@ impl StorageModule {
     pub fn has_in_flight_index_for(&self, chunk: &UnpackedChunk) -> bool {
         let Ok(Some(offsets)) =
             index_read_metrics::trace_index_read(index_read_metrics::PLACEMENT, || {
-                self.partition_offsets_for_data_root_chunk(chunk.data_root, chunk.tx_offset)
+                self.partition_offsets_for_commitment_chunk(
+                    chunk.data_commitment(&self.config.data_tree_geometry()),
+                    chunk.tx_offset,
+                )
             })
         else {
             return false;
@@ -9670,21 +10226,22 @@ impl StorageModule {
         None
     }
 
-    /// Aggregates DataRootInfo entries for a data_root across all submodules.
+    /// Aggregates `DataRootInfo` entries for a data commitment across all submodules.
     ///
-    /// Returns a combined DataRootInfoList containing all start_offsets and data_sizes
-    /// for this data_root found in any submodule's database.
+    /// Returns the start offsets and data sizes for this commitment.
     ///
-    /// # Returns
-    /// * `Ok(DataRootInfoList)` - Combined DataRootInfo List (may be empty if not found)
-    /// * `Err` - If any database read fails
-    pub fn collect_data_root_infos(&self, data_root: DataRoot) -> eyre::Result<DataRootInfos> {
+    /// Returns an empty list when the commitment is not found.
+    /// Returns an error when a database read fails.
+    pub fn collect_data_root_infos(
+        &self,
+        data_commitment: DataCommitment,
+    ) -> eyre::Result<DataRootInfos> {
         let mut data_root_info_list = DataRootInfos::default();
         for (_, submodule) in self.submodules.iter() {
-            index_read_metrics::note("data_root");
+            index_read_metrics::note("data_commitment");
             if let Some(submodule_index) = submodule
                 .db
-                .view(|tx| tx.get_data_root_infos_for_data_root(data_root))?
+                .view(|tx| tx.get_data_root_infos_for_commitment(data_commitment))?
             {
                 data_root_info_list.0.extend(submodule_index.0);
             }
@@ -9703,6 +10260,25 @@ impl StorageModule {
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> Result<Vec<Option<UnpackedChunk>>> {
+        // Captured before the disk read. A caller that already looked up
+        // offsets under a snapshot must pass that snapshot: a reset between the
+        // lookup and a fresh capture returns `Ok([None])`, and the caller
+        // treats that as "this replica does not hold it".
+        let snapshot = self.assignment_snapshot();
+        self.read_durable_bodies_for_assignment(start, end, &snapshot)
+    }
+
+    /// [`Self::read_durable_bodies`] for a caller that already captured `snapshot`.
+    ///
+    /// The disk read and the unpack check that same snapshot. A change before
+    /// the unpack and a change during the body read are both errors. The
+    /// second error names the body read.
+    pub fn read_durable_bodies_for_assignment(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+        snapshot: &AssignmentSnapshot,
+    ) -> Result<Vec<Option<UnpackedChunk>>> {
         ensure!(end >= start, "durable body range ends before it starts");
         let count = u64::from(end.0 - start.0) + 1;
         let limit = self.sweep_chunk_limit();
@@ -9710,7 +10286,18 @@ impl StorageModule {
             count <= limit,
             "durable body range of {count} chunks exceeds one sweep of {limit}"
         );
-        let loaded = self.read_chunks(partition_chunk_offset_ii!(start, end))?;
+        let mut loaded = self.read_chunks(partition_chunk_offset_ii!(start, end))?;
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterDurableBodiesRead);
+        if !self.assignment_unchanged(snapshot) {
+            return Err(eyre::eyre!(
+                "assignment changed before the durable body unpack"
+            ));
+        }
+        // The check above has returned. The index read is next. A reset in
+        // this gap clears the metadata, and a missing row is `None`.
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterDurableBodiesCheck);
         let chunk_size = usize::try_from(self.config.consensus.chunk_size)
             .wrap_err("configured chunk size does not fit usize")?;
         // Entropy and pending offsets have no proof row to read. Skip the
@@ -9722,7 +10309,7 @@ impl StorageModule {
                     .get(&offset)
                     .is_some_and(|(_, kind)| *kind == ChunkType::Data)
         });
-        let metas = if needs_index {
+        let mut metas = if needs_index {
             index_read_metrics::with_caller(MIGRATION, || self.chunk_index_metas(start, end))?
         } else {
             BTreeMap::new()
@@ -9732,10 +10319,20 @@ impl StorageModule {
             let offset = PartitionChunkOffset::from(raw);
             bodies.push(self.unpack_durable_body(
                 offset,
-                &loaded,
+                &mut loaded,
                 chunk_size,
-                metas.get(&offset),
+                metas.remove(&offset),
+                snapshot.assignment,
             )?);
+        }
+        // The index read and the unpack used live state. A missing row is
+        // `None`, which the caller reads as "this replica does not hold it".
+        // An assignment change in that gap is an error, as the check above is.
+        // This one names the body read: the unpack already ran.
+        if !self.assignment_unchanged(snapshot) {
+            return Err(eyre::eyre!(
+                "assignment changed during the durable body read"
+            ));
         }
         Ok(bodies)
     }
@@ -9756,38 +10353,39 @@ impl StorageModule {
     fn unpack_durable_body(
         &self,
         offset: PartitionChunkOffset,
-        loaded: &BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>,
+        loaded: &mut BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>,
         chunk_size: usize,
-        meta: Option<&(DataRoot, u64, Base64, TxChunkOffset, Option<u32>)>,
+        meta: Option<ChunkIndexMeta>,
+        assignment: Option<PartitionAssignment>,
     ) -> Result<Option<UnpackedChunk>> {
         if self.is_data_write_pending_at(offset) {
             return Ok(None);
         }
-        let Some((bytes, chunk_type)) = loaded.get(&offset) else {
+        let Some((bytes, chunk_type)) = loaded.remove(&offset) else {
             return Ok(None);
         };
-        if *chunk_type != ChunkType::Data {
+        if chunk_type != ChunkType::Data {
             return Ok(None);
         }
-        let Some((data_root, data_size, data_path, tx_offset, _crc)) = meta.cloned() else {
+        let Some((data_root, data_size, data_path, tx_offset, _crc)) = meta else {
             return Ok(None);
         };
+        // The assignment is the one captured with the read. A later read
+        // could pair these bytes with a different partition.
+        let assignment = assignment.ok_or_eyre("storage module has no partition")?;
         let packed = PackedChunk {
             data_root,
             data_size,
             data_path,
-            bytes: Base64::from(bytes.clone()),
+            bytes: Base64::from(bytes),
             partition_offset: offset,
             tx_offset,
-            packing_address: self.config.node_config.miner_address(),
-            partition_hash: self
-                .partition_hash()
-                .ok_or_eyre("storage module has no partition")?,
-            packing_iterations: self.config.consensus.entropy_packing_iterations,
+            packing_address: assignment.miner_address,
+            partition_hash: assignment.partition_hash,
+            packing: assignment.packing,
         };
         Ok(Some(unpack(
             &packed,
-            self.config.consensus.entropy_packing_iterations,
             chunk_size,
             self.config.consensus.chain_id,
         )?))
@@ -9799,8 +10397,7 @@ impl StorageModule {
         &self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-    ) -> Result<BTreeMap<PartitionChunkOffset, (DataRoot, u64, Base64, TxChunkOffset, Option<u32>)>>
-    {
+    ) -> Result<BTreeMap<PartitionChunkOffset, ChunkIndexMeta>> {
         let chunk_size = self.config.consensus.chunk_size;
         let slices =
             self.map_submodule_slices(start, end, |submodule, slice_start, slice_end| {
@@ -9880,10 +10477,29 @@ impl StorageModule {
         &self,
         ledger_offset: LedgerChunkOffset,
     ) -> Result<Option<PackedChunk>> {
-        let partition_offset =
-            PartitionChunkOffset(self.make_offset_partition_relative_guarded(ledger_offset)?);
+        let snapshot = self.assignment_snapshot();
+        self.generate_full_chunk_ledger_offset_for_assignment(ledger_offset, &snapshot)
+    }
 
-        self.generate_full_chunk(partition_offset)
+    /// [`Self::generate_full_chunk_ledger_offset`] for a caller that already
+    /// captured `snapshot`. The translation and the body read use that snapshot.
+    pub(crate) fn generate_full_chunk_ledger_offset_for_assignment(
+        &self,
+        ledger_offset: LedgerChunkOffset,
+        snapshot: &AssignmentSnapshot,
+    ) -> Result<Option<PackedChunk>> {
+        // Translate with the captured slot. A move before the body read must
+        // not return the new slot's bytes for this ledger offset.
+        let partition_offset = snapshot.partition_offset(ledger_offset)?;
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterLedgerTranslation);
+        if !self.assignment_unchanged(snapshot) {
+            return Ok(None);
+        }
+
+        Ok(self
+            .generate_full_chunks_for_assignment(partition_offset, partition_offset, snapshot)?
+            .remove(&partition_offset))
     }
 
     /// One packed chunk at a partition offset.
@@ -9912,10 +10528,29 @@ impl StorageModule {
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> Result<BTreeMap<PartitionChunkOffset, PackedChunk>> {
+        let snapshot = self.assignment_snapshot();
+        self.generate_full_chunks_for_assignment(start, end, &snapshot)
+    }
+
+    /// [`Self::generate_full_chunks`] for a caller that already translated
+    /// ledger offsets with `snapshot`. The body read checks that same snapshot.
+    pub(crate) fn generate_full_chunks_for_assignment(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+        snapshot: &AssignmentSnapshot,
+    ) -> Result<BTreeMap<PartitionChunkOffset, PackedChunk>> {
         let metas = self.chunk_index_metas(start, end)?;
         if metas.is_empty() {
             return Ok(BTreeMap::new());
         }
+
+        // The snapshot is from before the body read. Ledger and slot are not
+        // part of the entropy, but they choose which offsets these bytes
+        // belong to. An assignment change must not label them.
+        let assignment = snapshot
+            .assignment
+            .ok_or_eyre("storage module has no partition")?;
 
         self.disk.yield_to_recall();
         self.disk.yield_to_writes();
@@ -9926,11 +10561,16 @@ impl StorageModule {
         // checksum under `sync_in_progress` before it serves the old bytes.
         #[cfg(test)]
         self.wait_if_sync_paused(SyncPausePoint::AfterServeBodyRead);
-        let packing_address = self.config.node_config.miner_address();
-        let packing_iterations = self.config.consensus.entropy_packing_iterations;
-        let partition_hash = self
-            .partition_hash()
-            .ok_or_eyre("storage module has no partition")?;
+        // Includes a cleared assignment and a round trip back to this one.
+        // The copied bytes belong to the snapshot, not to whatever is current.
+        if !self.assignment_unchanged(snapshot) {
+            return Ok(BTreeMap::new());
+        }
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterServeAssignmentCheck);
+        let packing_address = assignment.miner_address;
+        let partition_hash = assignment.partition_hash;
+        let packing = assignment.packing;
         let caller = index_read_metrics::caller();
         let mut out = BTreeMap::new();
         for (offset, meta) in metas {
@@ -10017,7 +10657,7 @@ impl StorageModule {
                                     tx_offset,
                                     packing_address,
                                     partition_hash,
-                                    packing_iterations,
+                                    packing,
                                 },
                             );
                             continue;
@@ -10063,70 +10703,25 @@ impl StorageModule {
                     tx_offset,
                     packing_address,
                     partition_hash,
-                    packing_iterations,
+                    packing,
                 },
             );
+        }
+        // A checksum reload inserts bytes after the check above. One more
+        // read of the snapshot covers that gap.
+        if !self.assignment_unchanged(snapshot) {
+            return Ok(BTreeMap::new());
         }
         Ok(out)
     }
 
-    /// Returns chunk metadata (data_root and data_path) without reading chunk bytes.
-    ///
-    /// This is more efficient than `generate_full_chunk` when only the merkle proof
-    /// metadata is needed (e.g., for path validation).
-    pub fn get_chunk_metadata(
-        &self,
-        partition_offset: PartitionChunkOffset,
-    ) -> Result<Option<(DataRoot, Base64)>> {
-        index_read_metrics::with_caller(METADATA, || {
-            self.get_chunk_metadata_in_caller(partition_offset)
-        })
-    }
-
-    fn get_chunk_metadata_in_caller(
-        &self,
-        partition_offset: PartitionChunkOffset,
-    ) -> Result<Option<(DataRoot, Base64)>> {
-        index_read_metrics::note_view(1);
-        self.query_submodule_db_by_offset(partition_offset, |tx| {
-            let hashes = tx.get_path_hashes_by_offset(partition_offset)?;
-            let Some(hashes) = hashes else {
-                return Ok(None);
-            };
-            if hashes.data_path_hash.is_none() {
-                return Ok(None);
-            }
-            // The data root comes from the placement. A tx path with no
-            // covering info still resolves through the leaf binding.
-            let data_root = if let Some(placement) = tx.placement_at(partition_offset)? {
-                index_read_metrics::note("tx_path");
-                index_read_metrics::note("tx_leaf");
-                placement.data_root
-            } else {
-                let Some(tx_path_hash) = hashes.tx_path_hash else {
-                    return Ok(None);
-                };
-                let Some(data_root) = data_root_for_tx_path_hash(tx, tx_path_hash)? else {
-                    return Ok(None);
-                };
-                data_root
-            };
-            index_read_metrics::note("data_path");
-            let Some(data_path) = tx.get_data_path_by_offset(partition_offset)? else {
-                return Ok(None);
-            };
-
-            Ok(Some((data_root, Base64::from(data_path))))
-        })
-    }
-
     /// Resolves `(data_root, tx_offset)` for a partition offset from the SM index alone.
     ///
-    /// Unlike [`Self::get_chunk_metadata`] / [`Self::generate_full_chunk`], this does **not**
+    /// Unlike [`Self::generate_full_chunk`], this does **not**
     /// require a written chunk body (`data_path_hash` may be missing). That is the residual
     /// Entropy-hole case after tx migration: `tx_path` + `DataRootInfos` present, body never
     /// written. data_sync uses this to address proof-signer peers with
-    /// `GET /chunk/data-root/{ledger}/{data_root}/{tx_offset}` instead of ledger-offset.
+    /// `GET /chunk/data-commitment/{ledger}/{data_commitment}/{tx_offset}` instead of ledger-offset.
     ///
     /// `tx_offset` is derived as `partition_offset - DataRootInfo.start_offset` for the
     /// placement that covers this offset (validated against `data_size`).
@@ -10136,11 +10731,37 @@ impl StorageModule {
     pub fn data_root_and_tx_offset_at(
         &self,
         partition_offset: PartitionChunkOffset,
-    ) -> eyre::Result<Option<(DataRoot, TxChunkOffset)>> {
+    ) -> eyre::Result<Option<(DataCommitment, DataRoot, TxChunkOffset)>> {
         let chunk_size = self.config.consensus.chunk_size;
         self.query_submodule_db_by_offset(partition_offset, |tx| {
-            Ok(Self::resolve_placement(tx, partition_offset, chunk_size)?
-                .map(|(data_root, tx_offset, _data_size)| (data_root, tx_offset)))
+            Ok(
+                Self::resolve_placement(tx, partition_offset, chunk_size)?.map(
+                    |(data_commitment, data_root, tx_offset, _data_size)| {
+                        (data_commitment, data_root, tx_offset)
+                    },
+                ),
+            )
+        })
+    }
+
+    /// Where the data chunk at `partition_offset` sits: its data commitment,
+    /// data tree root, `data_size` and chunk index. All four come from the
+    /// placement that covers the offset, never from the stored proof bytes.
+    ///
+    /// `Ok(None)` has the same meaning as [`Self::data_root_and_tx_offset_at`].
+    pub fn data_chunk_location(
+        &self,
+        partition_offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<(DataCommitment, DataRoot, u64, TxChunkOffset)>> {
+        let chunk_size = self.config.consensus.chunk_size;
+        self.query_submodule_db_by_offset(partition_offset, |tx| {
+            Ok(
+                Self::resolve_placement(tx, partition_offset, chunk_size)?.map(
+                    |(data_commitment, data_root, tx_offset, data_size)| {
+                        (data_commitment, data_root, data_size, tx_offset)
+                    },
+                ),
+            )
         })
     }
 
@@ -10153,7 +10774,7 @@ impl StorageModule {
         &self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-    ) -> eyre::Result<Vec<Option<(DataRoot, TxChunkOffset, u64)>>> {
+    ) -> eyre::Result<Vec<Option<PlacedChunk>>> {
         if start > end {
             return Ok(Vec::new());
         }
@@ -10200,43 +10821,26 @@ impl StorageModule {
         Ok(out)
     }
 
-    /// `tx_offset` is `partition_offset - placement.tx_start_offset`.
-    ///
-    /// The offset must fall inside `data_size`. The start can be negative when
-    /// the tx begins before this module. A partition offset that does not fit
-    /// in `i32` is an error.
+    /// Where `placement` puts `partition_offset`. See [`chunk_index_in_placement`].
     fn tx_offset_in_placement(
         placement: &Placement,
         partition_offset: PartitionChunkOffset,
         chunk_size: u64,
-    ) -> eyre::Result<Option<(DataRoot, TxChunkOffset, u64)>> {
-        let partition_rel =
-            RelativeChunkOffset(i32::try_from(partition_offset.0).map_err(|_| {
-                eyre!(
-                    "partition offset {} does not fit in i32",
-                    partition_offset.0
-                )
-            })?);
-        if placement.tx_start_offset > partition_rel {
-            return Ok(None);
-        }
-        let tx_offset_i32 = partition_rel
-            .checked_sub(*placement.tx_start_offset)
-            .ok_or_else(|| eyre!("tx offset subtraction overflow"))?;
-        if tx_offset_i32 < 0 {
-            return Ok(None);
-        }
-        let tx_offset_u32 = u32::try_from(tx_offset_i32)
-            .map_err(|_| eyre!("tx offset {tx_offset_i32} does not fit in u32"))?;
-        let chunk_byte_offset = u64::from(tx_offset_u32).saturating_mul(chunk_size);
-        if chunk_byte_offset >= placement.data_size {
-            return Ok(None);
-        }
-        Ok(Some((
-            placement.data_root,
-            TxChunkOffset::from(tx_offset_u32),
+    ) -> eyre::Result<Option<PlacedChunk>> {
+        Ok(chunk_index_in_placement(
+            placement.tx_start_offset,
             placement.data_size,
-        )))
+            partition_offset,
+            chunk_size,
+        )?
+        .map(|tx_offset| {
+            (
+                placement.data_commitment,
+                placement.data_root,
+                tx_offset,
+                placement.data_size,
+            )
+        }))
     }
 
     /// Placement of one partition offset: `(data_root, tx_offset, data_size)`.
@@ -10249,7 +10853,7 @@ impl StorageModule {
         tx: &mut dyn SubmoduleRead,
         partition_offset: PartitionChunkOffset,
         chunk_size: u64,
-    ) -> eyre::Result<Option<(DataRoot, TxChunkOffset, u64)>> {
+    ) -> eyre::Result<Option<PlacedChunk>> {
         let Some(placement) = tx.placement_at(partition_offset)? else {
             return Ok(None);
         };
@@ -10926,14 +11530,9 @@ impl StorageModule {
         per_sec as u64
     }
 
-    /// Utility method asking the StorageModule to return its chunk range in
-    /// ledger relative coordinates
+    /// Ledger range from the slot and widths in one snapshot.
     pub fn get_storage_module_ledger_offsets(&self) -> eyre::Result<LedgerChunkRange> {
-        let pa = self.partition_assignment.read().unwrap();
-        let Some(part_assign) = *pa else {
-            return Err(eyre::eyre!("Partition not assigned!"));
-        };
-        self.ledger_range_for_assignment(&part_assign)
+        self.assignment_snapshot().ledger_range()
     }
 
     /// Ledger range as partition offsets.
@@ -11018,6 +11617,7 @@ impl StorageModule {
     }
 
     /// Test utility function to mark a StorageModule as packed
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn pack_with_zeros(&self) {
         let entropy_bytes = vec![0_u8; self.config.consensus.chunk_size as usize];
         for chunk_offset in 0..self.partition_chunks() as u32 {
@@ -11249,15 +11849,6 @@ pub fn read_intervals_file(path: &Path) -> eyre::Result<StorageIntervals> {
     Ok(intervals)
 }
 
-fn assigned_to_ledger(module: &StorageModule, ledger: DataLedger) -> bool {
-    module
-        .partition_assignment
-        .read()
-        .unwrap()
-        .and_then(|assignment| assignment.ledger_id)
-        == Some(ledger as u32)
-}
-
 /// Retrieves all the storage modules overlapped by a range in a given ledger
 pub fn get_overlapped_storage_modules(
     storage_modules_guard: &StorageModulesReadGuard,
@@ -11268,9 +11859,13 @@ pub fn get_overlapped_storage_modules(
         .read()
         .iter()
         .filter(|module| {
-            assigned_to_ledger(module, ledger)
-                && module
-                    .get_storage_module_ledger_offsets()
+            let snapshot = module.assignment_snapshot();
+            snapshot
+                .assignment
+                .and_then(|assignment| assignment.ledger_id)
+                == Some(ledger as u32)
+                && snapshot
+                    .ledger_range()
                     .is_ok_and(|range| range.overlaps(tx_chunk_range))
         })
         .cloned()
@@ -11288,9 +11883,13 @@ pub fn get_storage_module_at_offset(
         .read()
         .iter()
         .find(|module| {
-            assigned_to_ledger(module, ledger)
-                && module
-                    .get_storage_module_ledger_offsets()
+            let snapshot = module.assignment_snapshot();
+            snapshot
+                .assignment
+                .and_then(|assignment| assignment.ledger_id)
+                == Some(ledger as u32)
+                && snapshot
+                    .ledger_range()
                     .is_ok_and(|range| range.contains_point(chunk_offset))
         })
         .cloned()
@@ -11354,6 +11953,41 @@ fn merge_inclusive_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     merged
 }
 
+fn subtract_inclusive_ranges(
+    ranges: Vec<(u32, u32)>,
+    excluded: Vec<(u32, u32)>,
+) -> Vec<(u32, u32)> {
+    let mut result = Vec::new();
+    let mut excluded_index = 0;
+    for (start, end) in ranges {
+        let mut cursor = start;
+        let mut exhausted = false;
+        while excluded_index < excluded.len() && excluded[excluded_index].1 < cursor {
+            excluded_index += 1;
+        }
+        let mut index = excluded_index;
+        while index < excluded.len() && excluded[index].0 <= end {
+            let (excluded_start, excluded_end) = excluded[index];
+            if cursor < excluded_start {
+                result.push((cursor, end.min(excluded_start - 1)));
+            }
+            let Some(next) = excluded_end.checked_add(1) else {
+                exhausted = true;
+                break;
+            };
+            cursor = cursor.max(next);
+            if cursor > end {
+                break;
+            }
+            index += 1;
+        }
+        if !exhausted && cursor <= end {
+            result.push((cursor, end));
+        }
+    }
+    result
+}
+
 //==============================================================================
 // Tests
 //------------------------------------------------------------------------------
@@ -11361,6 +11995,7 @@ fn merge_inclusive_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 mod tests {
     use super::*;
     use irys_testing_utils::{chunk_bytes_gen, utils::TempDirBuilder};
+    use irys_types::DataRoot;
     use irys_types::{
         ConsensusConfig, DataTransactionHeaderV1, DataTransactionLedger, DbSyncMode, H256,
         NodeConfig, SimpleRNG, StorageSyncConfig, TxChunkOffset, irys::IrysSigner,
@@ -11379,11 +12014,21 @@ mod tests {
         chunks: u64,
         tune: impl FnOnce(&mut NodeConfig),
     ) -> Config {
+        let testing = ConsensusConfig::testing();
+        // A chunk size the testing segment count does not divide gets one
+        // segment, so the data tree geometry stays valid.
+        let segments_per_chunk = if chunk_size.is_multiple_of(u64::from(testing.segments_per_chunk))
+        {
+            testing.segments_per_chunk
+        } else {
+            1
+        };
         let mut node = NodeConfig {
             consensus: irys_types::ConsensusOptions::Custom(ConsensusConfig {
                 chunk_size,
+                segments_per_chunk,
                 num_chunks_in_partition: chunks,
-                ..ConsensusConfig::testing()
+                ..testing
             }),
             base_directory: dir.to_path_buf(),
             ..NodeConfig::testing()
@@ -11398,6 +12043,9 @@ mod tests {
             slot_index: Some(slot),
             miner_address: irys_types::IrysAddress::from([0xAA; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(
+                &irys_types::ConsensusConfig::testing(),
+            ),
         }
     }
 
@@ -11465,10 +12113,41 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ledger_range_keeps_snapshot_slot_and_widths() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("ledger_range_snapshot")
+            .build();
+        let config = testing_config(tmp.path(), 32, 8);
+        let assignment = submit_assignment(1);
+        let storage = StorageModule::new(
+            &one_span(7, tmp.path().join("sub"), Some(assignment)),
+            &config,
+        )?;
+        let snapshot = storage.assignment_snapshot();
+        let before = ledger_chunk_offset_ie!(8, 16);
+        assert_eq!(storage.get_storage_module_ledger_offsets()?.0, before);
+
+        let mut next = assignment;
+        next.slot_index = Some(4);
+        storage.assign_partition(next, 3)?;
+        storage.set_partition_chunks(4)?;
+
+        assert_eq!(snapshot.ledger_range()?.0, before);
+        assert_eq!(
+            storage.get_storage_module_ledger_offsets()?.0,
+            ledger_chunk_offset_ie!(16, 20)
+        );
+        assert!(!storage.contains_offset(LedgerChunkOffset::from(4)));
+        assert!(storage.contains_offset(LedgerChunkOffset::from(16)));
+        assert!(!storage.contains_offset(LedgerChunkOffset::from(20)));
+        Ok(())
+    }
+
     fn data_header(data_root: H256, data_size: u64) -> DataTransactionHeader {
         DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_root,
+                data_root: DataRoot(data_root),
                 data_size,
                 ..Default::default()
             },
@@ -11478,7 +12157,7 @@ mod tests {
 
     fn five_byte_chunk(data_root: H256) -> UnpackedChunk {
         UnpackedChunk {
-            data_root,
+            data_root: DataRoot(data_root),
             data_size: 5,
             data_path: vec![4, 3, 2, 1].into(),
             bytes: vec![0, 1, 2, 3, 4].into(),
@@ -11522,7 +12201,8 @@ mod tests {
 
     fn sample_placement(tx_start: i32, data_size: u64) -> Placement {
         Placement {
-            data_root: H256::repeat_byte(1),
+            data_root: DataRoot(H256::repeat_byte(1)),
+            data_commitment: DataCommitment(H256::repeat_byte(1)),
             tx_start_offset: RelativeChunkOffset(tx_start),
             data_size,
             ledger: None,
@@ -11563,8 +12243,8 @@ mod tests {
             PartitionChunkOffset(4),
             8,
         )?;
-        let (root, offset, size) = got.expect("inside the extent");
-        assert_eq!(root, H256::repeat_byte(1));
+        let (_commitment, root, offset, size) = got.expect("inside the extent");
+        assert_eq!(root, DataRoot(H256::repeat_byte(1)));
         assert_eq!(offset, TxChunkOffset::from(5_u32));
         assert_eq!(size, 100);
         assert!(
@@ -11882,8 +12562,15 @@ mod tests {
             .ok_or_else(|| eyre::eyre!("partition hash missing"))?;
         let entropy = vec![0xE1_u8; 32];
         eyre::ensure!(
-            storage.write_entropy_chunk(offset, entropy.clone(), packed_for)
-                == EntropyWrite::Queued,
+            storage.write_entropy_chunk(
+                offset,
+                entropy.clone(),
+                entropy_identity_for(
+                    &storage,
+                    packed_for,
+                    storage.packing().expect("assigned packing")
+                )
+            ) == EntropyWrite::Queued,
             "entropy write was refused"
         );
         storage.sync_pending_chunks()?;
@@ -12160,6 +12847,7 @@ mod tests {
             miner_address: miner,
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let before = read_module_on_disk(&sub)?;
         clear_submodule_open_order();
@@ -12246,6 +12934,7 @@ mod tests {
             miner_address: config.node_config.miner_address(),
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let storage = StorageModule::new(&one_span(3, "sub", Some(assignment)), &config)?;
         let full = config.consensus.chunk_size * config.consensus.num_chunks_in_partition;
@@ -12335,14 +13024,16 @@ mod tests {
                 &TxLeafBinding {
                     data_root: root,
                     prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(root),
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
             tx.add_data_root_info(
-                root,
+                DataCommitment(root),
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 1,
+                    data_root: DataRoot(root),
                 },
             )?;
             tx.add_full_data_path(offset, vec![3])?;
@@ -12489,14 +13180,16 @@ mod tests {
                 &TxLeafBinding {
                     data_root: root,
                     prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(root),
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
             tx.add_data_root_info(
-                root,
+                DataCommitment(root),
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 1,
+                    data_root: DataRoot(root),
                 },
             )?;
             tx.add_full_data_path(offset, vec![9, 9, 9])?;
@@ -12542,7 +13235,7 @@ mod tests {
         Ok(())
     }
 
-    /// A visible data-root row is not a durable body. The prune gate stays
+    /// A visible data-commitment row is not a durable body. The prune gate stays
     /// closed until the chunk interval is `Data`, which happens after the
     /// chunk `fdatasync` and the presence commit. A synced index write that
     /// is not that commit does not open the gate, and it does cover the
@@ -12554,7 +13247,7 @@ mod tests {
         submodule.db.set_wal_backstop(Duration::from_secs(60));
         let data_root = H256::repeat_byte(4);
         let syncs_before = submodule.db.wal_sync_count();
-        // RocksDB v1 stores the data-root row on the interval. A row with no
+        // RocksDB v1 stores the data-commitment row on the interval. A row with no
         // interval is refused. The registration stays unsynced.
         submodule.db.update_registration(|tx| {
             tx.add_tx_leaf_binding(
@@ -12562,6 +13255,7 @@ mod tests {
                 &TxLeafBinding {
                     data_root,
                     prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(data_root),
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(
@@ -12570,10 +13264,11 @@ mod tests {
                 Some(data_root),
             )?;
             tx.add_data_root_info(
-                data_root,
+                DataCommitment(data_root),
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 32,
+                    data_root: DataRoot(data_root),
                 },
             )
         })?;
@@ -12582,7 +13277,10 @@ mod tests {
         assert_eq!(submodule.db.wal_sync_count(), syncs_before);
         assert_eq!(submodule.db.wal_backstop_sync_count(), 0);
         assert!(
-            !storage.collect_data_root_infos(data_root)?.0.is_empty(),
+            !storage
+                .collect_data_root_infos(DataCommitment(data_root))?
+                .0
+                .is_empty(),
             "the registration is visible before it is durable"
         );
         let offset = PartitionChunkOffset::from(0);
@@ -12590,7 +13288,7 @@ mod tests {
         assert!(!storage.is_data_chunk_durable_at(offset));
         assert!(
             storage
-                .durable_tx_offsets_for_data_root(data_root, &candidates)?
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
                 .is_empty()
         );
 
@@ -12606,7 +13304,7 @@ mod tests {
         assert!(!storage.is_data_chunk_durable_at(offset));
         assert!(
             storage
-                .durable_tx_offsets_for_data_root(data_root, &candidates)?
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
                 .is_empty()
         );
 
@@ -12614,7 +13312,8 @@ mod tests {
         storage.force_sync_pending_chunks()?;
         assert!(storage.is_data_chunk_durable_at(offset));
         assert_eq!(
-            storage.durable_tx_offsets_for_data_root(data_root, &candidates)?,
+            storage
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?,
             candidates
         );
         Ok(())
@@ -12639,14 +13338,16 @@ mod tests {
                     &TxLeafBinding {
                         data_root,
                         prefix_hash: H256::zero(),
+                        data_commitment: DataCommitment(data_root),
                     },
                 )?;
                 tx.add_tx_path_hash_to_offset_range(offset, offset, Some(data_root))?;
                 tx.add_data_root_info(
-                    data_root,
+                    DataCommitment(data_root),
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(0),
                         data_size: 32,
+                        data_root: DataRoot(data_root),
                     },
                 )
             })
@@ -12659,7 +13360,7 @@ mod tests {
         assert!(!storage.is_data_chunk_persisted_at(offset));
         assert!(
             storage
-                .durable_tx_offsets_for_data_root(data_root, &candidates)?
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
                 .is_empty()
         );
 
@@ -12671,7 +13372,12 @@ mod tests {
             storage.get_chunk_type(&offset),
             Some(ChunkType::Uninitialized)
         );
-        assert!(storage.collect_data_root_infos(data_root)?.0.is_empty());
+        assert!(
+            storage
+                .collect_data_root_infos(DataCommitment(data_root))?
+                .0
+                .is_empty()
+        );
 
         // Written again, the gate opens once the file says `Data`.
         register(&storage)?;
@@ -12679,13 +13385,14 @@ mod tests {
         storage.sync_pending_chunks()?;
         assert!(
             storage
-                .durable_tx_offsets_for_data_root(data_root, &candidates)?
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
                 .is_empty()
         );
         storage.flush_interval_completions_locked(true)?;
         assert!(storage.is_data_chunk_persisted_at(offset));
         assert_eq!(
-            storage.durable_tx_offsets_for_data_root(data_root, &candidates)?,
+            storage
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?,
             candidates
         );
         Ok(())
@@ -12706,6 +13413,7 @@ mod tests {
                 &TxLeafBinding {
                     data_root,
                     prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(data_root),
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(
@@ -12714,10 +13422,11 @@ mod tests {
                 Some(data_root),
             )?;
             tx.add_data_root_info(
-                data_root,
+                DataCommitment(data_root),
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 32,
+                    data_root: DataRoot(data_root),
                 },
             )
         })?;
@@ -12898,19 +13607,21 @@ mod tests {
 
     /// A placement is a full local copy only when it starts inside the
     /// partition, ends inside it, and every chunk of its `data_size` is
-    /// persisted. `holds_full_persisted_data_root` needs one such placement
+    /// persisted. `holds_full_persisted_data_commitment` needs one such placement
     /// with the asked-for size.
     #[test]
     fn placement_persisted_needs_the_whole_placement_inside_the_partition() -> eyre::Result<()> {
         // 8 chunks of 32 bytes. Offsets 0 and 1 are persisted `Data`.
         let (_tmp, _config, storage) = open_presence_module_with("placement_persisted", 0)?;
+        let data_root = H256::repeat_byte(7);
+        let data_commitment = DataCommitment(data_root);
         let placement = |start: i32, data_size: u64| DataRootInfo {
             start_offset: RelativeChunkOffset(start),
             data_size,
+            data_root: DataRoot(data_root),
         };
         // Two placements of one root: offsets 0..=1 (written below) and
         // 4..=5 (never written).
-        let data_root = H256::repeat_byte(7);
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         for (tx_path_hash, start) in [
             (H256::repeat_byte(0x10), 4_u32),
@@ -12922,6 +13633,7 @@ mod tests {
                     &TxLeafBinding {
                         data_root,
                         prefix_hash: tx_path_hash,
+                        data_commitment,
                     },
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
@@ -12929,7 +13641,7 @@ mod tests {
                     PartitionChunkOffset::from(start + 1),
                     Some(tx_path_hash),
                 )?;
-                tx.add_data_root_info(data_root, &placement(start as i32, 64))
+                tx.add_data_root_info(data_commitment, &placement(start as i32, 64))
             })?;
         }
         for offset in [0_u32, 1] {
@@ -12941,36 +13653,133 @@ mod tests {
         }
         storage.force_sync_pending_chunks()?;
 
-        assert!(storage.is_placement_persisted(data_root, &placement(0, 64))?);
+        assert!(storage.is_placement_persisted(data_commitment, &placement(0, 64))?);
         assert!(
-            storage.is_placement_persisted(data_root, &placement(0, 40))?,
+            storage.is_placement_persisted(data_commitment, &placement(0, 40))?,
             "a partial last chunk still needs only two chunks"
         );
-        assert!(storage.is_placement_persisted(data_root, &placement(1, 32))?);
+        assert!(storage.is_placement_persisted(data_commitment, &placement(1, 32))?);
         assert!(
-            !storage.is_placement_persisted(data_root, &placement(0, 65))?,
+            !storage.is_placement_persisted(data_commitment, &placement(0, 65))?,
             "a third chunk is needed"
         );
         assert!(
-            !storage.is_placement_persisted(data_root, &placement(-1, 96))?,
+            !storage.is_placement_persisted(data_commitment, &placement(-1, 96))?,
             "starts before the partition"
         );
         assert!(
-            !storage.is_placement_persisted(data_root, &placement(6, 96))?,
+            !storage.is_placement_persisted(data_commitment, &placement(6, 96))?,
             "runs past the partition end"
         );
-        assert!(!storage.is_placement_persisted(data_root, &placement(0, 0))?);
+        assert!(!storage.is_placement_persisted(data_commitment, &placement(0, 0))?);
 
-        assert_eq!(storage.collect_data_root_infos(data_root)?.0.len(), 2);
+        assert_eq!(storage.collect_data_root_infos(data_commitment)?.0.len(), 2);
         assert!(
-            storage.holds_full_persisted_data_root(data_root, 64)?,
+            storage.holds_full_persisted_data_commitment(data_commitment, 64)?,
             "one full placement is enough; the one at offset 4 is not written"
         );
         assert!(
-            !storage.holds_full_persisted_data_root(data_root, 32)?,
+            !storage.holds_full_persisted_data_commitment(data_commitment, 32)?,
             "no placement has that data_size"
         );
-        assert!(!storage.holds_full_persisted_data_root(H256::repeat_byte(8), 64)?);
+        assert!(
+            !storage
+                .holds_full_persisted_data_commitment(DataCommitment(H256::repeat_byte(8)), 64)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retention_keeps_a_proof_whose_range_a_live_submit_module_holds() -> eyre::Result<()> {
+        let open = |prefix: &str, slot_index: usize| -> eyre::Result<_> {
+            let temp_dir = TempDirBuilder::new().prefix(prefix).build();
+            let config = testing_config(temp_dir.path(), 32, 8);
+            let storage = StorageModule::new(
+                &one_span(7, "hdd0", Some(submit_assignment(slot_index))),
+                &config,
+            )?;
+            Ok((temp_dir, storage))
+        };
+        let (_lower_dir, lower) = open("persisted_range_lower", 0)?;
+        let (_upper_dir, upper) = open("persisted_range_upper", 1)?;
+        let data_root = H256::repeat_byte(0x42);
+        let data_commitment = DataCommitment(data_root);
+        let data_size = 128;
+        let register = |storage: &StorageModule,
+                        start_offset: RelativeChunkOffset,
+                        first_partition_offset: u32|
+         -> eyre::Result<()> {
+            let (_, submodule) = storage
+                .get_submodule_for_offset(PartitionChunkOffset::from(first_partition_offset))?;
+            let tx_path_hash = H256::random();
+            submodule.db.update_registration(|tx| {
+                tx.add_tx_leaf_binding(
+                    tx_path_hash,
+                    &TxLeafBinding {
+                        data_root,
+                        prefix_hash: tx_path_hash,
+                        data_commitment,
+                    },
+                )?;
+                tx.add_tx_path_hash_to_offset_range(
+                    PartitionChunkOffset::from(first_partition_offset),
+                    PartitionChunkOffset::from(first_partition_offset + 1),
+                    Some(tx_path_hash),
+                )?;
+                tx.add_data_root_info(
+                    data_commitment,
+                    &DataRootInfo {
+                        start_offset,
+                        data_size,
+                        data_root: DataRoot(data_root),
+                    },
+                )
+            })?;
+            for offset in first_partition_offset..first_partition_offset + 2 {
+                assert!(storage.write_chunk(
+                    PartitionChunkOffset::from(offset),
+                    vec![9_u8; 32],
+                    ChunkType::Data,
+                ));
+            }
+            storage.force_sync_pending_chunks()
+        };
+
+        // One four-chunk transaction starts at partition offset 6. The lower
+        // module records +6 and the upper module records the same full size at -2.
+        register(&lower, RelativeChunkOffset(6), 6)?;
+        register(&upper, RelativeChunkOffset(-2), 0)?;
+
+        assert_eq!(
+            lower.collect_data_root_infos(data_commitment)?.0[0].start_offset,
+            RelativeChunkOffset(6)
+        );
+        assert_eq!(
+            upper.collect_data_root_infos(data_commitment)?.0[0].start_offset,
+            RelativeChunkOffset(-2)
+        );
+        assert!(lower.holds_persisted_range(data_commitment, data_size, 0, 2)?);
+        assert!(!lower.holds_persisted_range(data_commitment, data_size, 2, 4)?);
+        assert!(upper.holds_persisted_range(data_commitment, data_size, 2, 4)?);
+        assert!(!upper.holds_persisted_range(data_commitment, data_size, 0, 2)?);
+        assert_eq!(
+            lower.persisted_owned_ranges(data_commitment, partition_chunk_offset_ii!(0, 7),)?,
+            vec![partition_chunk_offset_ii!(6, 7)]
+        );
+        assert_eq!(
+            upper.persisted_owned_ranges(data_commitment, partition_chunk_offset_ii!(0, 7),)?,
+            vec![partition_chunk_offset_ii!(0, 1)]
+        );
+        assert!(lower.write_chunk(
+            PartitionChunkOffset::from(6),
+            vec![7_u8; 32],
+            ChunkType::Data,
+        ));
+        assert_eq!(
+            lower.persisted_owned_ranges(data_commitment, partition_chunk_offset_ii!(0, 7),)?,
+            vec![partition_chunk_offset_ii!(7, 7)],
+            "pending rewrites are not crash-persisted proof backing"
+        );
         Ok(())
     }
 
@@ -12981,6 +13790,7 @@ mod tests {
     fn data_span_persisted_counts_a_proof_only_row() -> eyre::Result<()> {
         let (_tmp, _config, storage) = open_presence_module_with("span_proof_only", 0)?;
         let data_root = H256::repeat_byte(7);
+        let data_commitment = DataCommitment(data_root);
         let tx_path_hash = H256::repeat_byte(0x11);
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         submodule.db.update_registration(|tx| {
@@ -12989,6 +13799,7 @@ mod tests {
                 &TxLeafBinding {
                     data_root,
                     prefix_hash: tx_path_hash,
+                    data_commitment,
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(
@@ -12997,10 +13808,11 @@ mod tests {
                 Some(tx_path_hash),
             )?;
             tx.add_data_root_info(
-                data_root,
+                data_commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 64,
+                    data_root: DataRoot(data_root),
                 },
             )
         })?;
@@ -13054,7 +13866,7 @@ mod tests {
             storage.is_data_span_persisted(span)?,
             "a proof-only row is still a presence row"
         );
-        assert!(storage.holds_full_persisted_data_root(data_root, 64)?);
+        assert!(storage.holds_full_persisted_data_commitment(data_commitment, 64)?);
         Ok(())
     }
 
@@ -13105,19 +13917,21 @@ mod tests {
         storage.force_sync_pending_chunks()?;
         drop(storage);
         let storage = reopen_presence(&config)?;
+        let commitment = presence_commitment(&storage, root, 96);
+        assert_ne!(commitment.0, root);
         assert_eq!(
             storage.interval_data_root_at(PartitionChunkOffset(1))?,
             None
         );
         assert_eq!(
-            storage.partition_offsets_for_data_root_chunk(root, TxChunkOffset(1))?,
+            storage.partition_offsets_for_commitment_chunk(commitment, TxChunkOffset(1))?,
             Some(vec![PartitionChunkOffset(1)])
         );
         let candidates = BTreeSet::from([TxChunkOffset(1)]);
-        let status = storage.chunk_placement_status(root, &candidates)?;
+        let status = storage.chunk_placement_status(commitment, &candidates)?;
         assert_eq!(status.placed, candidates);
         assert_eq!(status.unpersisted, candidates);
-        assert!(!storage.holds_full_persisted_data_root(root, 96)?);
+        assert!(!storage.holds_full_persisted_data_commitment(commitment, 96)?);
         Ok(())
     }
 
@@ -13145,22 +13959,26 @@ mod tests {
             ));
         }
         storage.force_sync_pending_chunks()?;
+        let root_commitment = presence_commitment(&storage, root, 96);
+        let foreign_commitment = presence_commitment(&storage, foreign, 32);
+        assert_ne!(root_commitment.0, root);
+        assert_ne!(root_commitment, foreign_commitment);
         assert!(storage.is_data_chunk_persisted_at(PartitionChunkOffset(1)));
         assert_eq!(
-            storage.partition_offsets_for_data_root_chunk(root, TxChunkOffset(1))?,
+            storage.partition_offsets_for_commitment_chunk(root_commitment, TxChunkOffset(1))?,
             Some(vec![])
         );
         let candidates = BTreeSet::from([TxChunkOffset(1)]);
-        let status = storage.chunk_placement_status(root, &candidates)?;
+        let status = storage.chunk_placement_status(root_commitment, &candidates)?;
         assert!(status.placed.is_empty());
         assert!(status.unpersisted.is_empty());
         assert!(
             storage
-                .placed_tx_offsets_for_data_root(root, &candidates)?
+                .placed_tx_offsets_for_data_commitment(root_commitment, &candidates)?
                 .is_empty()
         );
-        assert!(!storage.holds_full_persisted_data_root(root, 96)?);
-        assert!(storage.holds_full_persisted_data_root(foreign, 32)?);
+        assert!(!storage.holds_full_persisted_data_commitment(root_commitment, 96)?);
+        assert!(storage.holds_full_persisted_data_commitment(foreign_commitment, 32)?);
         // Even persisted bytes in an unowned hole cannot authorize reclamation.
         submodule.db.update(|tx| {
             tx.add_tx_path_hash_to_offset_range(
@@ -13169,10 +13987,10 @@ mod tests {
                 None,
             )
         })?;
-        let status = storage.chunk_placement_status(root, &candidates)?;
+        let status = storage.chunk_placement_status(root_commitment, &candidates)?;
         assert_eq!(status.placed, candidates);
         assert_eq!(status.unpersisted, candidates);
-        assert!(!storage.holds_full_persisted_data_root(root, 96)?);
+        assert!(!storage.holds_full_persisted_data_commitment(root_commitment, 96)?);
         Ok(())
     }
 
@@ -13215,8 +14033,10 @@ mod tests {
             ));
         }
         storage.force_sync_pending_chunks()?;
+        let commitment = presence_commitment(&storage, root, 256);
+        assert_ne!(commitment.0, root);
         let candidates = (0..10).map(TxChunkOffset).collect();
-        let status = storage.chunk_placement_status(root, &candidates)?;
+        let status = storage.chunk_placement_status(commitment, &candidates)?;
         assert_eq!(
             status.placed,
             [0, 1, 4, 5, 6, 7].into_iter().map(TxChunkOffset).collect()
@@ -13226,11 +14046,12 @@ mod tests {
             [5, 6].into_iter().map(TxChunkOffset).collect()
         );
         assert_eq!(
-            storage.placed_tx_offsets_for_data_root(root, &candidates)?,
+            storage.placed_tx_offsets_for_data_commitment(commitment, &candidates)?,
             status.placed
         );
         for candidate in candidates {
-            let single = storage.chunk_placement_status(root, &BTreeSet::from([candidate]))?;
+            let single =
+                storage.chunk_placement_status(commitment, &BTreeSet::from([candidate]))?;
             assert_eq!(
                 single.placed.contains(&candidate),
                 status.placed.contains(&candidate)
@@ -13240,7 +14061,7 @@ mod tests {
                 status.unpersisted.contains(&candidate)
             );
             let forward = storage
-                .partition_offsets_for_data_root_chunk(root, candidate)?
+                .partition_offsets_for_commitment_chunk(commitment, candidate)?
                 .unwrap();
             assert_eq!(
                 forward,
@@ -13256,11 +14077,12 @@ mod tests {
 
     fn register_presence_placement(
         storage: &StorageModule,
-        root: DataRoot,
+        root: H256,
         start: u32,
         end: u32,
         data_size: u64,
     ) -> eyre::Result<()> {
+        let data_commitment = presence_commitment(storage, root, data_size);
         let span = ii(PartitionChunkOffset(start), PartitionChunkOffset(end));
         for (range, submodule) in storage.submodules.overlapping(span) {
             submodule.db.update(|tx| {
@@ -13269,6 +14091,7 @@ mod tests {
                     &TxLeafBinding {
                         data_root: root,
                         prefix_hash: H256::zero(),
+                        data_commitment,
                     },
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
@@ -13277,15 +14100,24 @@ mod tests {
                     Some(root),
                 )?;
                 tx.add_data_root_info(
-                    root,
+                    data_commitment,
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(start as i32),
                         data_size,
+                        data_root: DataRoot(root),
                     },
                 )
             })?;
         }
         Ok(())
+    }
+
+    fn presence_commitment(storage: &StorageModule, root: H256, data_size: u64) -> DataCommitment {
+        irys_types::data_tree::data_commitment(
+            &storage.config.data_tree_geometry(),
+            DataRoot(root),
+            data_size,
+        )
     }
 
     fn presence_info() -> StorageModuleInfo {
@@ -13347,6 +14179,7 @@ mod tests {
         let leaf = TxLeafBinding {
             data_root,
             prefix_hash: H256::repeat_byte(1),
+            data_commitment: DataCommitment(data_root),
         };
         // Readiness re-checks the tx-path leaf against fold(data_root, prefix_hash).
         // A leaf-only proof is the shortest bytes that check accepts.
@@ -13356,9 +14189,11 @@ mod tests {
         let info = DataRootInfo {
             start_offset: RelativeChunkOffset(1),
             data_size: 64,
+            data_root: DataRoot(data_root),
         };
         let pending = PendingBodyMigration {
-            data_root,
+            data_commitment: DataCommitment(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             start_offset: RelativeChunkOffset(1),
             block_height: 7,
@@ -13373,7 +14208,7 @@ mod tests {
                 PartitionChunkOffset::from(6),
                 Some(tx_hash),
             )?;
-            tx.add_data_root_info(data_root, &info)?;
+            tx.add_data_root_info(DataCommitment(data_root), &info)?;
             tx.write_data_path_updates(vec![
                 (PartitionChunkOffset::from(2), H256::repeat_byte(2), vec![2]),
                 (PartitionChunkOffset::from(3), H256::repeat_byte(3), vec![3]),
@@ -13439,7 +14274,7 @@ mod tests {
         let height = 11_u64;
         storage_module.index_transaction_data(&header, &vec![1, 2, 3, 4], range, height)?;
         assert_index_consistent(&storage_module)?;
-        // Same tx again: the interval, data-root row, and pending job stay owned.
+        // Same tx again: the interval, data-commitment row, and pending job stay owned.
         storage_module.index_transaction_data(&header, &vec![1, 2, 3, 4], range, height)?;
         assert_index_consistent(&storage_module)?;
 
@@ -13455,7 +14290,7 @@ mod tests {
 
         assert!(storage_module.settle_pending_body_migration(
             PartitionChunkOffset::from(3),
-            data_root,
+            header.data_commitment(&storage_module.config.data_tree_geometry()),
             height
         )?);
         assert!(storage_module.pending_body_migrations()?.is_empty());
@@ -13464,7 +14299,7 @@ mod tests {
     }
 
     /// Uninitialized `[3, 5]` drops pending and splits the tx interval.
-    /// Entropy `[6, 7]` keeps the tx remnant. The data-root extent is `[1, 2]`.
+    /// Entropy `[6, 7]` keeps the tx remnant. The data-commitment extent is `[1, 2]`.
     fn assert_entropy_hole_kept(module: &StorageModule, seeded: &SeededIndex) -> eyre::Result<()> {
         let (_, submodule) = module.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         assert!(
@@ -13480,9 +14315,9 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            submodule
-                .db
-                .view(|tx| tx.get_data_root_infos_for_data_root(seeded.data_root))?,
+            submodule.db.view(
+                |tx| tx.get_data_root_infos_for_commitment(DataCommitment(seeded.data_root))
+            )?,
             Some(DataRootInfos(vec![seeded.info.clone()]))
         );
         assert!(
@@ -13572,7 +14407,7 @@ mod tests {
         );
         let infos = submodule
             .db
-            .view(|tx| tx.get_data_root_infos_for_data_root(seeded.data_root))?;
+            .view(|tx| tx.get_data_root_infos_for_commitment(DataCommitment(seeded.data_root)))?;
         assert!(infos.as_ref().is_none_or(|infos| infos.0.is_empty()));
         assert!(!module.is_data_root_index_ready_at(PartitionChunkOffset::from(2)));
         Ok(())
@@ -13779,9 +14614,9 @@ mod tests {
                         .view(|tx| tx.get_pending_body_migration(PartitionChunkOffset::from(3)))?
                         .is_none()
                 );
-                let infos = reloaded_sub
-                    .db
-                    .view(|tx| tx.get_data_root_infos_for_data_root(seeded.data_root))?;
+                let infos = reloaded_sub.db.view(|tx| {
+                    tx.get_data_root_infos_for_commitment(DataCommitment(seeded.data_root))
+                })?;
                 assert!(infos.as_ref().is_none_or(|infos| infos.0.is_empty()));
                 assert!(!reloaded.is_data_root_index_ready_at(PartitionChunkOffset::from(2)));
                 assert!(
@@ -13862,6 +14697,7 @@ mod tests {
                 let leaf = TxLeafBinding {
                     data_root,
                     prefix_hash: H256::repeat_byte(1),
+                    data_commitment: DataCommitment(data_root),
                 };
                 // RocksDB v1 writes the interval only when this batch also stores
                 // the leaf. That interval is what lets a pre-clear proof commit
@@ -13996,6 +14832,7 @@ mod tests {
         let leaf = TxLeafBinding {
             data_root,
             prefix_hash: H256::repeat_byte(1),
+            data_commitment: DataCommitment(data_root),
         };
         let folded = DataTransactionLedger::fold_tx_root_leaf(data_root, leaf.prefix_hash);
         let mut tx_path = folded.0.to_vec();
@@ -14040,6 +14877,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ii!(0, 7), tmp.path().join("sub"))],
         };
@@ -14076,11 +14914,29 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ii!(0, 3), tmp.path().join("sub"))],
         };
         let storage = StorageModule::new(&info, &config)?;
         Ok((tmp, storage, hash))
+    }
+
+    /// Entropy identity for a write in tests. The miner is the live assignment
+    /// when there is one, so a hash or packing mismatch is the only difference.
+    fn entropy_identity_for(
+        storage: &StorageModule,
+        hash: H256,
+        packing: PartitionPacking,
+    ) -> irys_types::partition::EntropyIdentity {
+        irys_types::partition::EntropyIdentity {
+            partition_hash: hash,
+            miner_address: storage
+                .partition_assignment()
+                .map(|assignment| assignment.miner_address)
+                .unwrap_or_else(|| storage.config.node_config.miner_address()),
+            packing,
+        }
     }
 
     /// Queued data, with its proof, and no durable-point lock. Entropy for
@@ -14095,7 +14951,11 @@ mod tests {
             !storage.sync_lock_is_held(),
             "the durable point must not hold the sync lock"
         );
-        let wrote = storage.write_entropy_chunk(offset, vec![0xEE; 32], hash);
+        let wrote = storage.write_entropy_chunk(
+            offset,
+            vec![0xEE; 32],
+            entropy_identity_for(&storage, hash, storage.packing().expect("assigned packing")),
+        );
         let pending = storage.pending_writes.read().unwrap();
         let queued = pending
             .get(&offset)
@@ -14128,7 +14988,11 @@ mod tests {
                 .proofs
                 .insert(parked, (H256::repeat_byte(9), vec![9, 9]));
         }
-        let wrote_parked = storage.write_entropy_chunk(parked, vec![0xEE; 32], hash);
+        let wrote_parked = storage.write_entropy_chunk(
+            parked,
+            vec![0xEE; 32],
+            entropy_identity_for(&storage, hash, storage.packing().expect("assigned packing")),
+        );
         let pending = storage.pending_writes.read().unwrap();
         let ahead = pending
             .written_ahead
@@ -14162,7 +15026,11 @@ mod tests {
                 let mut intervals = storage.intervals.write().unwrap();
                 StorageModule::cut_then_insert_interval_if_touching(&mut intervals, offset, kind);
             }
-            let wrote = storage.write_entropy_chunk(offset, vec![0xEE; 32], hash);
+            let wrote = storage.write_entropy_chunk(
+                offset,
+                vec![0xEE; 32],
+                entropy_identity_for(&storage, hash, storage.packing().expect("assigned packing")),
+            );
             assert_eq!(
                 wrote,
                 EntropyWrite::Rejected(EntropyRejection::NotUninitialized(Some(kind))),
@@ -14184,11 +15052,19 @@ mod tests {
         let (_tmp, storage, hash) = open_entropy_module("entropy_write_assigned")?;
         let offset = PartitionChunkOffset::from(0);
         assert_eq!(
-            storage.write_entropy_chunk(offset, vec![0xA1; 32], hash),
+            storage.write_entropy_chunk(
+                offset,
+                vec![0xA1; 32],
+                entropy_identity_for(&storage, hash, storage.packing().expect("assigned packing"))
+            ),
             EntropyWrite::Queued
         );
         assert_eq!(
-            storage.write_entropy_chunk(offset, vec![0xB2; 32], hash),
+            storage.write_entropy_chunk(
+                offset,
+                vec![0xB2; 32],
+                entropy_identity_for(&storage, hash, storage.packing().expect("assigned packing"))
+            ),
             EntropyWrite::Queued,
             "a second entropy body must replace the queued one"
         );
@@ -14202,15 +15078,125 @@ mod tests {
         let other = PartitionChunkOffset::from(1);
         let wrong = H256::repeat_byte(0x22);
         assert_eq!(
-            storage.write_entropy_chunk(other, vec![0xEE; 32], wrong),
+            storage.write_entropy_chunk(
+                other,
+                vec![0xEE; 32],
+                entropy_identity_for(
+                    &storage,
+                    wrong,
+                    storage.packing().expect("assigned packing")
+                )
+            ),
             EntropyWrite::Rejected(EntropyRejection::NotAssigned)
         );
         assert!(storage.pending_writes.read().unwrap().get(&other).is_none());
 
         storage.reset_with_assignment(None, 1)?;
         assert_eq!(
-            storage.write_entropy_chunk(PartitionChunkOffset::from(2), vec![0xEE; 32], hash),
+            storage.write_entropy_chunk(
+                PartitionChunkOffset::from(2),
+                vec![0xEE; 32],
+                entropy_identity_for(
+                    &storage,
+                    hash,
+                    PartitionPacking::Sha256Matrix { iterations: 1 }
+                )
+            ),
             EntropyWrite::Rejected(EntropyRejection::NotAssigned)
+        );
+        Ok(())
+    }
+
+    /// Same hash and miner, different packing. The bytes were computed for
+    /// the other packing, so they must not queue on this assignment.
+    #[test]
+    fn entropy_write_refuses_bytes_packed_for_a_different_packing() -> eyre::Result<()> {
+        let (_tmp, storage, hash) = open_entropy_module("entropy_write_other_packing")?;
+        let assignment = storage.partition_assignment().expect("assigned");
+        assert_eq!(assignment.partition_hash, hash);
+        assert_eq!(
+            assignment.miner_address,
+            storage.config.node_config.miner_address()
+        );
+        let other = match assignment.packing {
+            PartitionPacking::Sha256Matrix { iterations } => PartitionPacking::Sha256Matrix {
+                iterations: iterations + 1,
+            },
+        };
+        assert_ne!(other, assignment.packing);
+        let offset = PartitionChunkOffset::from(0);
+        assert_eq!(
+            storage.write_entropy_chunk(
+                offset,
+                vec![0xEE; 32],
+                entropy_identity_for(&storage, hash, other)
+            ),
+            EntropyWrite::Rejected(EntropyRejection::NotAssigned)
+        );
+        assert!(
+            storage
+                .pending_writes
+                .read()
+                .unwrap()
+                .get(&offset)
+                .is_none(),
+            "entropy packed for another packing was queued"
+        );
+        Ok(())
+    }
+
+    /// Same hash and packing, different miner. Those bytes are another
+    /// identity and must not queue on this assignment.
+    #[test]
+    fn entropy_write_refuses_bytes_packed_for_a_different_miner() -> eyre::Result<()> {
+        let (_tmp, storage, hash) = open_entropy_module("entropy_write_other_miner")?;
+        let assignment = storage.partition_assignment().expect("assigned");
+        let other_miner = irys_types::IrysAddress::repeat_byte(0x42);
+        assert_ne!(other_miner, assignment.miner_address);
+        let packed_for = irys_types::partition::EntropyIdentity {
+            partition_hash: hash,
+            miner_address: other_miner,
+            packing: assignment.packing,
+        };
+        let offset = PartitionChunkOffset::from(0);
+        assert_eq!(
+            storage.write_entropy_chunk(offset, vec![0xEE; 32], packed_for),
+            EntropyWrite::Rejected(EntropyRejection::NotAssigned)
+        );
+        assert!(
+            storage
+                .pending_writes
+                .read()
+                .unwrap()
+                .get(&offset)
+                .is_none(),
+            "entropy packed for another miner was queued"
+        );
+        Ok(())
+    }
+
+    /// Same hash and miner, different packing. That range is not an entropy
+    /// target for this assignment.
+    #[test]
+    fn entropy_gaps_are_empty_when_only_the_packing_differs() -> eyre::Result<()> {
+        let (_tmp, storage, _hash) = open_entropy_module("entropy_gaps_other_packing")?;
+        let assignment = storage.partition_assignment().expect("assigned");
+        let other = irys_types::partition::EntropyIdentity {
+            packing: PartitionPacking::Sha256Matrix {
+                iterations: assignment.packing.iterations() + 1,
+            },
+            ..assignment.entropy_identity()
+        };
+        let range = partition_chunk_offset_ii!(0, 3);
+        assert!(
+            storage.entropy_gaps(other, range).is_empty(),
+            "a different packing is still an entropy target"
+        );
+        assert!(
+            !storage
+                .entropy_gaps(assignment.entropy_identity(), range)
+                .is_empty(),
+            "the assignment's own packing must still be a target"
         );
         Ok(())
     }
@@ -14229,7 +15215,15 @@ mod tests {
             let mut writes = 0_u64;
             while Instant::now() < deadline {
                 let offset = PartitionChunkOffset::from((writes % 4) as u32);
-                let outcome = writer_storage.write_entropy_chunk(offset, vec![0xEE; 32], hash);
+                let outcome = writer_storage.write_entropy_chunk(
+                    offset,
+                    vec![0xEE; 32],
+                    entropy_identity_for(
+                        &writer_storage,
+                        hash,
+                        writer_storage.packing().expect("assigned packing"),
+                    ),
+                );
                 // Put an entropy label back so the next pass takes `pending`
                 // again while the durable point is in its own critical section.
                 if matches!(
@@ -14294,17 +15288,41 @@ mod tests {
                         "the in-flight label is still Interrupted"
                     );
                     assert_eq!(
-                        storage_ref.write_entropy_chunk(other, vec![0xAB; 32], hash),
+                        storage_ref.write_entropy_chunk(
+                            other,
+                            vec![0xAB; 32],
+                            entropy_identity_for(
+                                storage_ref,
+                                hash,
+                                storage_ref.packing().expect("assigned packing")
+                            )
+                        ),
                         EntropyWrite::Queued,
                         "entropy for an offset with no queued data still queues"
                     );
                     assert_eq!(
-                        storage_ref.write_entropy_chunk(other, vec![0xCD; 32], hash),
+                        storage_ref.write_entropy_chunk(
+                            other,
+                            vec![0xCD; 32],
+                            entropy_identity_for(
+                                storage_ref,
+                                hash,
+                                storage_ref.packing().expect("assigned packing")
+                            )
+                        ),
                         EntropyWrite::Queued,
                         "a newer entropy body replaces queued entropy while sync is held"
                     );
                     assert_eq!(
-                        storage_ref.write_entropy_chunk(offset, vec![0xEE; 32], hash),
+                        storage_ref.write_entropy_chunk(
+                            offset,
+                            vec![0xEE; 32],
+                            entropy_identity_for(
+                                storage_ref,
+                                hash,
+                                storage_ref.packing().expect("assigned packing")
+                            )
+                        ),
                         EntropyWrite::Rejected(EntropyRejection::NotUninitialized(Some(
                             ChunkType::Interrupted,
                         ))),
@@ -14427,8 +15445,9 @@ mod tests {
     }
 
     /// A registration that has computed its rows must not commit them after
-    /// the assignment changes. The same ledger and slot still commits.
-    /// A registration that starts after the reset returns commits normally.
+    /// the assignment changes, including a wipe that keeps the same slot.
+    /// The wipe invalidates the bytes those rows would name. A registration
+    /// that starts after the reset returns commits normally.
     #[test]
     fn registration_commit_follows_the_assignment() -> eyre::Result<()> {
         let mut errors = Vec::new();
@@ -14460,6 +15479,9 @@ mod tests {
                     miner_address: config.node_config.miner_address(),
                     ledger_id: Some(DataLedger::Publish.into()),
                     slot_index: Some(0),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 };
                 let storage = StorageModule::new(
                     &StorageModuleInfo {
@@ -14484,7 +15506,11 @@ mod tests {
                 if !(dropped.reset_finished_while_paused
                     && dropped.rows.is_empty()
                     && storage.partition_assignment().is_none()
-                    && dropped.registration_drops == 1)
+                    && dropped.registration_drops == 1
+                    && dropped
+                        .index_error
+                        .as_deref()
+                        .is_some_and(assignment_change_error))
                 {
                     case_errors.push(format!(
                         "unassign: {dropped:?} assignment={:?}",
@@ -14496,9 +15522,13 @@ mod tests {
                 storage.reset_with_assignment(Some(original), height)?;
                 let kept = race_registration(&storage, Some(original), height, "same-slot")?;
                 if !(kept.reset_finished_while_paused
-                    && kept.rows.is_present()
+                    && kept.rows.is_empty()
                     && storage.partition_assignment() == Some(original)
-                    && kept.registration_drops == dropped.registration_drops)
+                    && kept.registration_drops == dropped.registration_drops + 1
+                    && kept
+                        .index_error
+                        .as_deref()
+                        .is_some_and(assignment_change_error))
                 {
                     case_errors.push(format!("same-slot: {kept:?}"));
                 }
@@ -14508,7 +15538,11 @@ mod tests {
                 if !(moved.reset_finished_while_paused
                     && moved.rows.is_empty()
                     && storage.partition_assignment() == Some(other_slot)
-                    && moved.registration_drops == kept.registration_drops + 1)
+                    && moved.registration_drops == kept.registration_drops + 1
+                    && moved
+                        .index_error
+                        .as_deref()
+                        .is_some_and(assignment_change_error))
                 {
                     case_errors.push(format!(
                         "other-slot: {moved:?} assignment={:?}",
@@ -14523,7 +15557,11 @@ mod tests {
                 if !(expired.reset_finished_while_paused
                     && expired.rows.is_empty()
                     && storage.partition_assignment() == Some(capacity)
-                    && expired.registration_drops == moved.registration_drops + 1)
+                    && expired.registration_drops == moved.registration_drops + 1
+                    && expired
+                        .index_error
+                        .as_deref()
+                        .is_some_and(assignment_change_error))
                 {
                     case_errors.push(format!(
                         "expiry-capacity: {expired:?} assignment={:?}",
@@ -14554,10 +15592,108 @@ mod tests {
         Ok(())
     }
 
+    /// Selection drops the module-list lock before this call. The module can
+    /// move to another ledger before the snapshot is captured. Rows for the old
+    /// ledger must not commit on the new one.
+    #[test]
+    fn registration_refuses_a_ledger_it_was_not_selected_for() -> eyre::Result<()> {
+        let (tmp, storage, original) = open_publish_module("registration_ledger_mismatch")?;
+        let _tmp = tmp;
+        let mut moved = original;
+        moved.ledger_id = Some(DataLedger::Submit.into());
+        storage.pause_next_registration_at(RegistrationPausePoint::BeforeAssignmentSnapshot);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let indexed = std::thread::scope(|scope| -> eyre::Result<_> {
+            struct Release<'a>(&'a StorageModule);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.release_registration_pause();
+                }
+            }
+            let _release = Release(&storage);
+            scope.spawn(|| {
+                let _ = result_tx.send(index_one(&storage, 1));
+            });
+            eyre::ensure!(
+                storage.wait_for_registration_pause(std::time::Duration::from_secs(5)),
+                "registration did not pause before the assignment capture"
+            );
+            storage.set_memory_assignment(Some(moved));
+            storage.release_registration_pause();
+            result_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|_| eyre::eyre!("registration did not finish after release"))
+        })?;
+        let message = indexed.err().map(|err| err.to_string()).unwrap_or_default();
+        eyre::ensure!(
+            message.contains("registration ledger does not match the storage module ledger"),
+            "ledger move committed: {message:?}"
+        );
+        eyre::ensure!(
+            registration_rows(&storage)?.is_empty(),
+            "ledger move left index rows"
+        );
+        eyre::ensure!(
+            storage.registration_drops.load(Ordering::SeqCst) == 1,
+            "drops={}",
+            storage.registration_drops.load(Ordering::SeqCst)
+        );
+        Ok(())
+    }
+
+    /// The assignment can leave and return before the commit. The value
+    /// matches again. The generation does not, so the rows stay uncommitted
+    /// and the caller sees the error.
+    #[test]
+    fn registration_round_trip_does_not_commit_the_old_rows() -> eyre::Result<()> {
+        let (tmp, storage, original) = open_publish_module("registration_round_trip")?;
+        let _tmp = tmp;
+        let mut other = original;
+        other.slot_index = Some(1);
+        storage.pause_next_registration_at(RegistrationPausePoint::AfterRowsComputed);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let indexed = std::thread::scope(|scope| -> eyre::Result<_> {
+            struct Release<'a>(&'a StorageModule);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.release_registration_pause();
+                }
+            }
+            let _release = Release(&storage);
+            scope.spawn(|| {
+                let _ = result_tx.send(index_one(&storage, 1));
+            });
+            eyre::ensure!(
+                storage.wait_for_registration_pause(Duration::from_secs(5)),
+                "registration did not pause after computing its rows"
+            );
+            storage.set_memory_assignment(Some(other));
+            storage.set_memory_assignment(Some(original));
+            eyre::ensure!(
+                storage.partition_assignment() == Some(original),
+                "round trip did not restore the assignment"
+            );
+            storage.release_registration_pause();
+            result_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| eyre::eyre!("registration did not finish after release"))
+        })?;
+        let message = indexed.err().map(|err| err.to_string()).unwrap_or_default();
+        eyre::ensure!(
+            assignment_change_error(&message),
+            "round trip committed: {message:?}"
+        );
+        eyre::ensure!(
+            registration_rows(&storage)?.is_empty(),
+            "round trip left index rows"
+        );
+        Ok(())
+    }
+
     /// Rollback does not change the assignment. An in-flight registration
     /// must not write the rows rollback just cleared. A registration that
-    /// starts after rollback, and one paused across a same-slot reset, still
-    /// commit. Both index engines.
+    /// starts after rollback still commits. One paused across a same-slot
+    /// reset does not: the wipe invalidates the bytes.
     #[test]
     fn registration_after_rollback_does_not_restore_rows() -> eyre::Result<()> {
         let mut errors = Vec::new();
@@ -14593,7 +15729,7 @@ mod tests {
                     storage.rollback_unassigned_range(
                         PartitionChunkOffset::from(0),
                         PartitionChunkOffset::from(7),
-                        &[H256::repeat_byte(4)],
+                        &[index_one_commitment(&storage)],
                     )?;
                     let cleared = registration_rows(&storage)?;
                     eyre::ensure!(
@@ -14605,9 +15741,14 @@ mod tests {
                         "rollback changed the assignment"
                     );
                     storage.release_registration_pause();
-                    result_rx
+                    let indexed = result_rx
                         .recv_timeout(Duration::from_secs(5))
-                        .map_err(|_| eyre::eyre!("registration did not finish after release"))??;
+                        .map_err(|_| eyre::eyre!("registration did not finish after release"))?;
+                    let message = indexed.err().map(|err| err.to_string()).unwrap_or_default();
+                    eyre::ensure!(
+                        assignment_change_error(&message),
+                        "in-flight registration after rollback returned {message:?}"
+                    );
                     Ok(())
                 })?;
                 let restored = registration_rows(&storage)?;
@@ -14635,10 +15776,14 @@ mod tests {
                 let kept = race_registration(&storage, Some(original), 9, "same-slot")?;
                 eyre::ensure!(
                     kept.reset_finished_while_paused
-                        && kept.rows.is_present()
+                        && kept.rows.is_empty()
+                        && kept
+                            .index_error
+                            .as_deref()
+                            .is_some_and(assignment_change_error)
                         && storage.partition_assignment() == Some(original)
-                        && kept.registration_drops == 1,
-                    "same-slot reset dropped a registration: {kept:?}"
+                        && kept.registration_drops == 2,
+                    "same-slot reset committed rows for wiped bytes: {kept:?}"
                 );
                 Ok(())
             })();
@@ -14687,7 +15832,7 @@ mod tests {
                         let result = rolling.rollback_unassigned_range(
                             PartitionChunkOffset::from(0),
                             PartitionChunkOffset::from(7),
-                            &[H256::repeat_byte(4)],
+                            &[index_one_commitment(&rolling)],
                         );
                         let _ = roll_tx.send(result);
                     });
@@ -14776,6 +15921,7 @@ mod tests {
             miner_address: config.node_config.miner_address(),
             ledger_id: Some(DataLedger::Publish.into()),
             slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let storage = StorageModule::new(
             &StorageModuleInfo {
@@ -14879,12 +16025,12 @@ mod tests {
             ..NodeConfig::testing()
         };
         let config = Config::new_with_random_peer_id(node_config);
-        let storage = StorageModule::new(&crc_hold_info(tmp_dir.path()), &config)?;
+        let storage = StorageModule::new(&crc_hold_info(tmp_dir.path(), &config), &config)?;
         Ok((tmp_dir, config, storage))
     }
 
     /// File already says `Data` for a proved chunk at offset 0.
-    fn settle_proved_prefix(storage: &StorageModule) -> eyre::Result<(Vec<u8>, H256)> {
+    fn settle_proved_prefix(storage: &StorageModule) -> eyre::Result<(Vec<u8>, DataCommitment)> {
         storage.pack_with_zeros();
         let (unpacked, header, _) = index_partition(storage)?;
         storage.write_data_chunk(&unpacked[0])?;
@@ -14897,7 +16043,9 @@ mod tests {
         assert!(storage.generate_full_chunk(offset)?.is_some());
         assert!(
             !storage
-                .collect_data_root_infos(header.data_root)?
+                .collect_data_root_infos(
+                    header.data_commitment(&storage.config.data_tree_geometry())
+                )?
                 .0
                 .is_empty()
         );
@@ -14907,11 +16055,14 @@ mod tests {
                 .iter()
                 .any(|(pending, _)| pending.0 == 0)
         );
-        Ok((bytes, header.data_root))
+        Ok((
+            bytes,
+            header.data_commitment(&storage.config.data_tree_geometry()),
+        ))
     }
 
     fn reopen_assigned(config: &Config, tmp: &std::path::Path) -> eyre::Result<StorageModule> {
-        StorageModule::new(&crc_hold_info(tmp), config)
+        StorageModule::new(&crc_hold_info(tmp, config), config)
     }
 
     fn span_covers(intervals: &[Interval<PartitionChunkOffset>], offset: u32) -> bool {
@@ -14927,13 +16078,13 @@ mod tests {
     #[test]
     fn rollback_reaches_a_parked_drive_through_its_recorded_slot() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("rollback_parked", 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let held = storage.park_assignment().expect("assigned");
         let ledger = DataLedger::try_from(held.ledger_id.expect("ledger")).expect("ledger id");
         assert_eq!(live_label(&storage, 0), Some(ChunkType::Data));
 
         let orphaned = LedgerChunkRange(ii(LedgerChunkOffset::from(0), LedgerChunkOffset::from(3)));
-        let rolled = storage.rollback_ledger_range(ledger, &orphaned, &[data_root])?;
+        let rolled = storage.rollback_ledger_range(ledger, &orphaned, &[data_commitment])?;
         assert_eq!(
             rolled,
             Some(PartitionChunkRange(partition_chunk_offset_ii!(0, 3)))
@@ -14973,7 +16124,7 @@ mod tests {
     #[test]
     fn failed_rollback_publish_leaves_an_unfenced_overwrite_uninitialized() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("rollback_unfenced", 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let offset = PartitionChunkOffset::from(0);
         assert!(storage.is_data_chunk_durable_at(offset));
         storage
@@ -14994,7 +16145,7 @@ mod tests {
             );
         storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
         let failed = storage
-            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_root])
+            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_commitment])
             .expect_err("the interval replace was injected to fail");
         assert!(
             format!("{failed:#}").contains("BeforeIntervalImageCommit"),
@@ -15020,12 +16171,12 @@ mod tests {
         let engine = "RocksDB";
         let prefix = format!("rollback_image_crash_{engine:?}");
         let (tmp, config, storage) = open_assigned_module(&prefix, 30)?;
-        let (bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let offset = PartitionChunkOffset::from(0);
         let publish_before = storage.publish_generation.load(Ordering::SeqCst);
         storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
         let failed = storage
-            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_root])
+            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_commitment])
             .expect_err("the interval replace was injected to fail");
         assert!(
             format!("{failed:#}").contains("BeforeIntervalImageCommit"),
@@ -15055,7 +16206,12 @@ mod tests {
         assert_eq!(storage.read_chunk_internal(offset)?, bytes);
         assert!(storage.generate_full_chunk(offset)?.is_some());
         assert!(data_path_at(&storage, 0)?.is_some());
-        assert!(!storage.collect_data_root_infos(data_root)?.0.is_empty());
+        assert!(
+            !storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty()
+        );
         assert!(
             storage
                 .pending_body_migrations()?
@@ -15079,11 +16235,11 @@ mod tests {
         let engine = "RocksDB";
         let prefix = format!("rollback_between_clear_{engine:?}");
         let (tmp, config, storage) = open_assigned_module(&prefix, 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let offset = PartitionChunkOffset::from(0);
         storage.fail_next_sync_at(SyncFailurePoint::AfterRollbackIntervalImage);
         let failed = storage
-            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_root])
+            .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_commitment])
             .expect_err("rollback must stop after the interval image and before the proof clear");
         assert!(
             format!("{failed:#}").contains("AfterRollbackIntervalImage"),
@@ -15114,7 +16270,10 @@ mod tests {
         assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Uninitialized));
         assert!(!proof, "{engine:?}: open left a proof under Uninitialized");
         assert!(
-            storage.collect_data_root_infos(data_root)?.0.is_empty(),
+            storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty(),
             "{engine:?}: open left the placement"
         );
         assert!(
@@ -15140,7 +16299,7 @@ mod tests {
         let engine = "RocksDB";
         let prefix = format!("rollback_image_ok_{engine:?}");
         let (tmp, _config, storage) = open_assigned_module(&prefix, 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let edits_before = storage.rollback_interval_edits.load(Ordering::SeqCst);
         let image_epoch = storage.interval_image_epoch.load(Ordering::SeqCst);
         let crc_epoch = storage.crc_cut_epoch.load(Ordering::SeqCst);
@@ -15148,14 +16307,19 @@ mod tests {
         storage.rollback_unassigned_range(
             PartitionChunkOffset::from(0),
             PartitionChunkOffset::from(3),
-            &[data_root],
+            &[data_commitment],
         )?;
         let edits = storage.rollback_interval_edits.load(Ordering::SeqCst) - edits_before;
         assert_eq!(edits, 2, "{engine:?}: interval edits {edits}");
         assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
         assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Uninitialized));
         assert!(data_path_at(&storage, 0)?.is_none());
-        assert!(storage.collect_data_root_infos(data_root)?.0.is_empty());
+        assert!(
+            storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty()
+        );
         assert!(
             storage
                 .pending_body_migrations()?
@@ -15210,12 +16374,12 @@ mod tests {
     }
 
     /// Entropy at 1..=3 with its checksum rows, `Data` at 0 with its proof,
-    /// and tx coverage, a data-root placement and a body job over 0..=3.
-    /// Returns the entropy bytes and checksum rows, and the data root.
+    /// and tx coverage, a data-commitment placement and a body job over 0..=3.
+    /// Returns the entropy bytes and checksum rows, and the data commitment.
     fn seed_slot_exit(
         storage: &StorageModule,
-    ) -> eyre::Result<(Vec<Vec<u8>>, Vec<Option<OffsetMeta>>, H256)> {
-        let (_bytes, data_root) = settle_proved_prefix(storage)?;
+    ) -> eyre::Result<(Vec<Vec<u8>>, Vec<Option<OffsetMeta>>, DataCommitment)> {
+        let (_bytes, data_commitment) = settle_proved_prefix(storage)?;
         let mut bytes = Vec::new();
         let mut metas = Vec::new();
         for raw in 1..=3_u32 {
@@ -15229,7 +16393,7 @@ mod tests {
             metas.push(meta);
         }
         assert_eq!(tx_rows_in(storage, 1, 3)?, 1, "entropy has the old tx row");
-        Ok((bytes, metas, data_root))
+        Ok((bytes, metas, data_commitment))
     }
 
     /// Entropy at 1..=3 kept with its bytes and checksum rows; 0 and every
@@ -15238,7 +16402,7 @@ mod tests {
         storage: &StorageModule,
         entropy: &[Vec<u8>],
         metas: &[Option<OffsetMeta>],
-        data_root: H256,
+        data_commitment: DataCommitment,
         next: PartitionAssignment,
     ) -> eyre::Result<()> {
         assert_eq!(live_label(storage, 0), Some(ChunkType::Uninitialized));
@@ -15269,7 +16433,10 @@ mod tests {
         assert!(data_path_at(storage, 0)?.is_none(), "proof row at 0");
         assert_eq!(tx_rows_in(storage, 0, 3)?, 0, "the old tx coverage stayed");
         assert!(
-            storage.collect_data_root_infos(data_root)?.0.is_empty(),
+            storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty(),
             "the old placement stayed"
         );
         assert!(
@@ -15313,7 +16480,7 @@ mod tests {
     #[test]
     fn keep_entropy_slot_exit_uninitializes_only_the_old_data() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("keep_entropy_exit", 30)?;
-        let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
+        let (entropy, metas, data_commitment) = seed_slot_exit(&storage)?;
         // Queued bytes are not durable: they may be over the entropy.
         assert!(storage.write_chunk(
             PartitionChunkOffset::from(2),
@@ -15375,7 +16542,12 @@ mod tests {
         );
         assert!(data_path_at(&storage, 0)?.is_none());
         assert_eq!(tx_rows_in(&storage, 0, 3)?, 0);
-        assert!(storage.collect_data_root_infos(data_root)?.0.is_empty());
+        assert!(
+            storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty()
+        );
         assert!(storage.pending_body_migrations()?.is_empty());
         assert!(!storage.has_pending_writes());
         assert!(!storage.reset_incomplete());
@@ -15412,7 +16584,7 @@ mod tests {
     #[test]
     fn keep_entropy_slot_exit_refuses_another_partition() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("keep_entropy_refuse", 30)?;
-        let (_entropy, _metas, data_root) = seed_slot_exit(&storage)?;
+        let (_entropy, _metas, data_commitment) = seed_slot_exit(&storage)?;
         let held = storage.partition_assignment().expect("assigned");
         let other = PartitionAssignment {
             partition_hash: H256::repeat_byte(0x99),
@@ -15436,7 +16608,12 @@ mod tests {
         assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Data));
         assert!(data_path_at(&storage, 0)?.is_some());
         assert_eq!(tx_rows_in(&storage, 0, 3)?, 1);
-        assert!(!storage.collect_data_root_infos(data_root)?.0.is_empty());
+        assert!(
+            !storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty()
+        );
         assert!(!storage.pending_body_migrations()?.is_empty());
         drop(storage);
         drop(tmp);
@@ -15450,7 +16627,7 @@ mod tests {
     #[test]
     fn keep_entropy_crash_before_the_store_repeats_on_reopen() -> eyre::Result<()> {
         let (tmp, config, storage) = open_assigned_module("keep_entropy_crash", 30)?;
-        let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
+        let (entropy, metas, data_commitment) = seed_slot_exit(&storage)?;
         let next = publish_slot_one(&storage);
         storage.fail_next_sync_at(SyncFailurePoint::AfterKeepEntropyImage);
         let err = leave_slot(&storage, next, 7).expect_err("the injected crash point");
@@ -15472,11 +16649,11 @@ mod tests {
         drop(storage);
         // Startup opens parked. The file still names the old slot, so the
         // service's verdict, still asking for the move, repeats the exit.
-        let mut info = crc_hold_info(tmp.path());
+        let mut info = crc_hold_info(tmp.path(), &config);
         info.partition_assignment = None;
         let storage = StorageModule::new(&info, &config)?;
         leave_slot(&storage, next, 8)?;
-        assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
+        assert_slot_exited(&storage, &entropy, &metas, data_commitment, next)?;
         assert_eq!(
             storage.get_intervals(ChunkType::Uninitialized),
             vec![partition_chunk_offset_ii!(0, 0)]
@@ -15491,7 +16668,7 @@ mod tests {
     #[test]
     fn expired_to_capacity_keeps_entropy() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("keep_entropy_expiry", 30)?;
-        let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
+        let (entropy, metas, data_commitment) = seed_slot_exit(&storage)?;
         let held = storage.partition_assignment().expect("assigned");
         let capacity = PartitionAssignment {
             ledger_id: None,
@@ -15500,7 +16677,7 @@ mod tests {
         };
         let spans = leave_slot(&storage, capacity, 100)?;
         assert_eq!(spans, vec![partition_chunk_offset_ii!(0, 0)]);
-        assert_slot_exited(&storage, &entropy, &metas, data_root, capacity)?;
+        assert_slot_exited(&storage, &entropy, &metas, data_commitment, capacity)?;
         drop(storage);
         drop(tmp);
         Ok(())
@@ -15549,7 +16726,7 @@ mod tests {
     #[test]
     fn parked_module_slot_exit_uses_the_recorded_partition() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("keep_entropy_parked", 30)?;
-        let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
+        let (entropy, metas, data_commitment) = seed_slot_exit(&storage)?;
         let next = publish_slot_one(&storage);
         assert!(storage.park_assignment().is_some());
         let other = PartitionAssignment {
@@ -15566,7 +16743,7 @@ mod tests {
 
         let spans = leave_slot(&storage, next, 7)?;
         assert_eq!(spans, vec![partition_chunk_offset_ii!(0, 0)]);
-        assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
+        assert_slot_exited(&storage, &entropy, &metas, data_commitment, next)?;
         drop(storage);
         drop(tmp);
         Ok(())
@@ -15592,8 +16769,8 @@ mod tests {
     }
 
     /// Data at 0 and 2, entropy at 1 and 3, and a root indexed over the whole
-    /// slot 0 (coverage, data-root infos and body jobs in both submodules).
-    fn seed_two_submodules(storage: &StorageModule, root: H256) -> eyre::Result<()> {
+    /// slot 0 (coverage, data-commitment infos and body jobs in both submodules).
+    fn seed_two_submodules(storage: &StorageModule, root: H256) -> eyre::Result<DataCommitment> {
         for (raw, kind) in [
             (0_u32, ChunkType::Data),
             (1, ChunkType::Entropy),
@@ -15603,11 +16780,16 @@ mod tests {
             assert!(storage.write_chunk(PartitionChunkOffset::from(raw), vec![0xC3; 32], kind));
         }
         storage.force_sync_pending_chunks()?;
-        index_root_on_slot(storage, root, 0)?;
+        let data_commitment = index_root_on_slot(storage, root, 0)?;
         assert_eq!(tx_rows_in(storage, 0, 1)?, 1);
         assert_eq!(tx_rows_in(storage, 2, 3)?, 1);
-        assert!(!storage.collect_data_root_infos(root)?.0.is_empty());
-        Ok(())
+        assert!(
+            !storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty()
+        );
+        Ok(data_commitment)
     }
 
     /// A store error after the file's rename (a failed directory fsync) stops
@@ -15616,7 +16798,7 @@ mod tests {
     #[test]
     fn slot_exit_store_error_after_the_rename_reopens_consistent() -> eyre::Result<()> {
         let (tmp, config, storage) = open_assigned_module("keep_entropy_renamed_slot", 30)?;
-        let (entropy, metas, data_root) = seed_slot_exit(&storage)?;
+        let (entropy, metas, data_commitment) = seed_slot_exit(&storage)?;
         let next = publish_slot_one(&storage);
         storage.fail_next_sync_at(SyncFailurePoint::AssignmentFileWritten);
         let err = leave_slot(&storage, next, 7).expect_err("the store fails after the rename");
@@ -15631,7 +16813,7 @@ mod tests {
         drop(storage);
         // Startup opens parked. The file already names the new slot, so the
         // service's verdict adopts it as recorded.
-        let mut info = crc_hold_info(tmp.path());
+        let mut info = crc_hold_info(tmp.path(), &config);
         info.partition_assignment = None;
         let storage = StorageModule::new(&info, &config)?;
         assert!(matches!(
@@ -15639,7 +16821,7 @@ mod tests {
             Held::Adopted
         ));
         assert_eq!(storage.partition_assignment(), Some(next));
-        assert_slot_exited(&storage, &entropy, &metas, data_root, next)?;
+        assert_slot_exited(&storage, &entropy, &metas, data_commitment, next)?;
         drop(storage);
         drop(tmp);
         Ok(())
@@ -15687,7 +16869,7 @@ mod tests {
             PackingParams::from_toml(&path)?.stamped(config.consensus.chain_id, genesis, 5);
         params.assigned_height = None;
         params.write_to_disk(&path)?;
-        let mut info = crc_hold_info(tmp.path());
+        let mut info = crc_hold_info(tmp.path(), &config);
         let held = info.partition_assignment.take().expect("assigned");
         let storage = StorageModule::new(&info, &config)?;
         storage.set_chain_identity(genesis);
@@ -15752,7 +16934,7 @@ mod tests {
     fn failed_adopt_stamp_leaves_the_drive_parked() -> eyre::Result<()> {
         let (tmp, config, storage) = open_assigned_module("adopt_stamp_fails", 30)?;
         drop(storage);
-        let mut info = crc_hold_info(tmp.path());
+        let mut info = crc_hold_info(tmp.path(), &config);
         let held = info.partition_assignment.take().expect("assigned");
         let storage = StorageModule::new(&info, &config)?;
         storage.set_chain_identity(H256::repeat_byte(0x9E));
@@ -15775,6 +16957,329 @@ mod tests {
         Ok(())
     }
 
+    /// Same hash, different packing: the bytes are the wrong entropy. Reset
+    /// wipes them and installs the new assignment.
+    #[test]
+    fn same_hash_reset_with_a_different_packing_is_accepted() -> eyre::Result<()> {
+        use crate::models::drive_verdict::DriveAction;
+
+        let (tmp, config, storage) = open_assigned_module("same_hash_repack", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        let offset = PartitionChunkOffset::from(0);
+        assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Entropy));
+        storage.force_sync_pending_chunks()?;
+        assert_eq!(storage.get_chunk_type(&offset), Some(ChunkType::Entropy));
+        let next = PartitionAssignment {
+            packing: irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                iterations: held.packing.iterations() + 1,
+            },
+            ..held
+        };
+        storage.return_drive_faults_for_test(true);
+        let reset = storage.hold(
+            DriveAction::Reset {
+                assignment: next,
+                replaces: true,
+            },
+            10,
+            true,
+        )?;
+        assert!(matches!(reset, Held::Reset(_)));
+        assert_eq!(storage.partition_assignment(), Some(next));
+        assert_eq!(
+            storage.get_chunk_type(&offset),
+            Some(ChunkType::Uninitialized)
+        );
+        let recorded = storage.recorded_params();
+        assert_eq!(
+            recorded.entropy_packing_iterations,
+            Some(next.packing.iterations()),
+            "the file records the assignment's packing"
+        );
+        assert!(recorded.records(&next));
+        let params_path = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
+        assert_eq!(
+            PackingParams::from_toml(&params_path)?.entropy_packing_iterations,
+            Some(next.packing.iterations())
+        );
+        drop(storage);
+        let mut info = crc_hold_info(tmp.path(), &config);
+        info.partition_assignment = Some(next);
+        let reopened = StorageModule::new(&info, &config)?;
+        assert_eq!(reopened.partition_assignment(), Some(next));
+        assert_eq!(
+            reopened.recorded_params().entropy_packing_iterations,
+            Some(next.packing.iterations())
+        );
+        drop(reopened);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A crash after the packing file is renamed and before the RocksDB
+    /// rebind leaves the marker set and the old record in the index. Open
+    /// replaces that record while the marker is still set, then clears it.
+    /// The wipe already committed, so every offset stays uninitialized.
+    #[test]
+    fn crash_after_the_packing_file_rebinds_on_open() -> eyre::Result<()> {
+        let (tmp, config, storage) = open_assigned_module("packing_reset_file_crash", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        let offset = PartitionChunkOffset::from(0);
+        assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Entropy));
+        storage.force_sync_pending_chunks()?;
+        let next = PartitionAssignment {
+            packing: PartitionPacking::Sha256Matrix {
+                iterations: held.packing.iterations() + 1,
+            },
+            ..held
+        };
+        storage.return_drive_faults_for_test(true);
+        storage.fail_next_sync_at(SyncFailurePoint::AssignmentFileWritten);
+        let err = storage
+            .hold(
+                DriveAction::Reset {
+                    assignment: next,
+                    replaces: true,
+                },
+                10,
+                true,
+            )
+            .expect_err("the store fails after the file rename");
+        assert!(
+            format!("{err:#}").contains("AssignmentFileWritten"),
+            "{err:#}"
+        );
+        let params_path = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
+        assert_eq!(
+            PackingParams::from_toml(&params_path)?.entropy_packing_iterations,
+            Some(next.packing.iterations())
+        );
+        storage.abandon_on_drop_for_test();
+        drop(storage);
+
+        let mut info = crc_hold_info(tmp.path(), &config);
+        info.partition_assignment = None;
+        let reopened = StorageModule::new(&info, &config)?;
+        let recorded = reopened.recorded_params();
+        assert_eq!(
+            recorded.entropy_packing_iterations,
+            Some(next.packing.iterations())
+        );
+        let record = packing_record_from_params(&recorded, config.consensus.chain_id)?;
+        assert_eq!(record.iterations, next.packing.iterations());
+        let (_, submodule) = reopened.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        assert!(
+            !submodule.db.reset_in_progress()?,
+            "open clears the reset marker"
+        );
+        submodule
+            .db
+            .bind_packing_identity(recorded.partition_hash, &record)?;
+        let old = PackingRecord {
+            iterations: held.packing.iterations(),
+            ..record
+        };
+        let refused = submodule
+            .db
+            .bind_packing_identity(recorded.partition_hash, &old)
+            .expect_err("the old packing must not still be the record");
+        assert!(refused.to_string().contains("does not match"), "{refused}");
+        for offset in 0..4 {
+            assert_eq!(
+                reopened.get_chunk_type(&PartitionChunkOffset::from(offset)),
+                Some(ChunkType::Uninitialized),
+                "offset {offset}"
+            );
+            assert_eq!(
+                file_label(&reopened, offset)?,
+                Some(ChunkType::Uninitialized),
+                "file offset {offset}"
+            );
+        }
+        drop(reopened);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A parked module keeps the packing in its file when consensus iterations
+    /// have moved on. The file, not the current consensus count, is the record.
+    #[test]
+    fn parked_open_keeps_the_files_packing() -> eyre::Result<()> {
+        let (tmp, config, storage) = open_assigned_module("parked_file_packing", 30)?;
+        let recorded = storage.recorded_params().entropy_packing_iterations;
+        assert_eq!(recorded, Some(config.consensus.entropy_packing_iterations));
+        drop(storage);
+        let mut consensus = config.consensus.clone();
+        consensus.entropy_packing_iterations += 1;
+        let mut node = config.node_config.clone();
+        node.consensus = irys_types::ConsensusOptions::Custom(consensus);
+        let parked_config = Config::new(node, config.peer_id());
+        let mut info = crc_hold_info(tmp.path(), &parked_config);
+        info.partition_assignment = None;
+        let parked = StorageModule::new(&info, &parked_config)?;
+        assert!(parked.partition_assignment().is_none());
+        assert_eq!(
+            parked.recorded_params().entropy_packing_iterations,
+            recorded
+        );
+        drop(parked);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A fresh file written for an assignment records that assignment's
+    /// packing, not the consensus count.
+    #[test]
+    fn fresh_open_records_the_assignments_packing() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("fresh_assignment_packing")
+            .build();
+        let config = testing_config(tmp.path(), 32, 4);
+        let mut info = crc_hold_info(tmp.path(), &config);
+        let assignment = info.partition_assignment.as_mut().expect("assigned");
+        assignment.packing = irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+            iterations: config.consensus.entropy_packing_iterations + 1,
+        };
+        let assignment = *assignment;
+        let storage = StorageModule::new(&info, &config)?;
+        assert_eq!(
+            storage.recorded_params().entropy_packing_iterations,
+            Some(assignment.packing.iterations())
+        );
+        assert!(storage.recorded_params().records(&assignment));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// Same hash and the same packing is not a reset. The bytes are already
+    /// that assignment's entropy.
+    #[test]
+    fn same_hash_reset_with_the_same_packing_is_a_drive_fault() -> eyre::Result<()> {
+        use crate::models::drive_verdict::DriveAction;
+
+        let (tmp, _config, storage) = open_assigned_module("same_hash_same_pack", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        storage.return_drive_faults_for_test(true);
+        let err = storage
+            .hold(
+                DriveAction::Reset {
+                    assignment: held,
+                    replaces: true,
+                },
+                10,
+                true,
+            )
+            .expect_err("same packing is not a reset");
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert_eq!(storage.partition_assignment(), Some(held));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// Keep for another miner is a drive fault. The file and the assignment
+    /// would then name different entropy. Idle and Release carry no
+    /// assignment, so this check does not see them. Production only passes
+    /// this miner's assignments.
+    #[test]
+    fn keep_for_another_miner_is_a_drive_fault() -> eyre::Result<()> {
+        use crate::models::drive_verdict::DriveAction;
+
+        let (tmp, config, storage) = open_assigned_module("foreign_miner_keep", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        let miner = config.node_config.miner_address();
+        assert_eq!(held.miner_address, miner);
+        let foreign = PartitionAssignment {
+            miner_address: irys_types::IrysAddress::repeat_byte(0x42),
+            ..held
+        };
+        storage.return_drive_faults_for_test(true);
+        let err = storage
+            .hold(DriveAction::Keep(foreign), 10, true)
+            .expect_err("another miner's assignment is a drive fault");
+        let text = err.to_string();
+        assert!(text.contains("does not match"), "{text}");
+        assert!(text.contains(&miner.to_string()), "{text}");
+        assert!(text.contains(&foreign.miner_address.to_string()), "{text}");
+        assert_eq!(storage.partition_assignment(), Some(held));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A slot move that also changes packing must not keep the old entropy.
+    #[test]
+    fn leave_slot_with_a_different_packing_is_a_drive_fault() -> eyre::Result<()> {
+        use crate::models::drive_verdict::DriveAction;
+
+        let (tmp, _config, storage) = open_assigned_module("leave_pack_fault", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        let offset = PartitionChunkOffset::from(0);
+        assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Entropy));
+        storage.force_sync_pending_chunks()?;
+        let next = PartitionAssignment {
+            ledger_id: None,
+            slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                iterations: held.packing.iterations() + 1,
+            },
+            ..held
+        };
+        storage.return_drive_faults_for_test(true);
+        let err = storage
+            .hold(DriveAction::LeaveSlot(next), 10, true)
+            .expect_err("a packing change is not a slot exit");
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert_eq!(storage.get_chunk_type(&offset), Some(ChunkType::Entropy));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// Gaining a ledger with a different packing must not keep the old entropy.
+    #[test]
+    fn gain_ledger_with_a_different_packing_is_a_drive_fault() -> eyre::Result<()> {
+        use crate::models::drive_verdict::DriveAction;
+
+        let (tmp, _config, storage) = open_assigned_module("gain_pack_fault", 30)?;
+        storage.set_chain_identity(H256::repeat_byte(0x9E));
+        let held = storage.partition_assignment().expect("assigned");
+        let capacity = PartitionAssignment {
+            ledger_id: None,
+            slot_index: None,
+            ..held
+        };
+        // Record capacity. GainLedger is only valid from an empty ledger.
+        storage.assign_partition(capacity, 1)?;
+        assert!(storage.recorded_params().ledger.is_none());
+        let offset = PartitionChunkOffset::from(0);
+        assert!(storage.write_chunk(offset, vec![0x22; 32], ChunkType::Entropy));
+        storage.force_sync_pending_chunks()?;
+        let next = PartitionAssignment {
+            ledger_id: Some(DataLedger::Publish.into()),
+            slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::Sha256Matrix {
+                iterations: capacity.packing.iterations() + 1,
+            },
+            ..capacity
+        };
+        storage.return_drive_faults_for_test(true);
+        let err = storage
+            .hold(DriveAction::GainLedger(next), 10, true)
+            .expect_err("a packing change is not a ledger gain");
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert_eq!(storage.get_chunk_type(&offset), Some(ChunkType::Entropy));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
     /// A partition placed on a fresh drive at an out-of-sync epoch (startup
     /// always is) is stamped v2 with that epoch's height: the drive held
     /// nothing. A later epoch that drops the partition can then release it.
@@ -15789,7 +17294,7 @@ mod tests {
         // A fresh drive: no packing file, opened parked.
         let dir = tmp.path().join("hdd0");
         fs::remove_dir_all(&dir)?;
-        let mut info = crc_hold_info(tmp.path());
+        let mut info = crc_hold_info(tmp.path(), &config);
         info.partition_assignment = None;
         let storage = StorageModule::new(&info, &config)?;
         let genesis = H256::repeat_byte(0x9E);
@@ -15843,7 +17348,7 @@ mod tests {
         };
         let (tmp, config, storage) = open_assigned_module("v1_out_of_sync_exit", 30)?;
         drop(storage);
-        let mut info = crc_hold_info(tmp.path());
+        let mut info = crc_hold_info(tmp.path(), &config);
         let held = info.partition_assignment.take().expect("assigned");
         let storage = StorageModule::new(&info, &config)?;
         let genesis = H256::repeat_byte(0x9E);
@@ -16141,6 +17646,196 @@ mod tests {
         Ok(())
     }
 
+    /// Two submodule files that differ only in the recorded iteration count
+    /// are not opened, and nothing is written. A parked open names that
+    /// disagreement: the count is part of the entropy identity. An assigned
+    /// open stops earlier, on the edited file, because that file is not the
+    /// assignment's packing. Neither path wipes.
+    #[test]
+    fn open_refuses_submodule_files_that_differ_only_in_iterations() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("open_disagreeing_iterations")
+            .build();
+        let config = testing_config(tmp.path(), 32, 4);
+        let hash = H256::repeat_byte(0x5F);
+        let slot = submit_slot(&config, hash, 0);
+        let storage = two_submodules(tmp.path(), &config, Some(slot))?;
+        seed_two_submodules(&storage, H256::repeat_byte(0x49))?;
+        drop(storage);
+        let path = tmp.path().join("hdd1").join(PACKING_PARAMS_FILE_NAME);
+        let mut params = PackingParams::from_toml(&path)?;
+        let recorded = params.entropy_packing_iterations.expect("a recorded count");
+        params.entropy_packing_iterations = Some(recorded + 1);
+        params.write_to_disk(&path)?;
+        let files_before = [
+            fs::read(tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME))?,
+            fs::read(&path)?,
+            fs::read(tmp.path().join("hdd0").join("intervals.json"))?,
+            fs::read(tmp.path().join("hdd1").join("intervals.json"))?,
+        ];
+        let parked = two_submodules(tmp.path(), &config, None)
+            .expect_err("files that differ only in iterations are refused");
+        let parked = parked.to_string();
+        assert!(
+            parked.contains("submodule packing params files disagree"),
+            "{parked}"
+        );
+        assert!(parked.contains(&path.display().to_string()), "{parked}");
+        assert!(
+            parked.contains(&format!("iterations {:?}", Some(recorded))),
+            "{parked}"
+        );
+        assert!(
+            parked.contains(&format!("iterations {:?}", Some(recorded + 1))),
+            "{parked}"
+        );
+        // The assignment is checked per file before the files are compared
+        // with each other, so this open names the edited file.
+        let assigned = two_submodules(tmp.path(), &config, Some(slot))
+            .expect_err("a file that is not the assignment's packing is refused");
+        let assigned = assigned.to_string();
+        assert!(assigned.contains("does not match"), "{assigned}");
+        assert!(assigned.contains(&path.display().to_string()), "{assigned}");
+        assert!(
+            assigned.contains(&format!("iterations={recorded}")),
+            "{assigned}"
+        );
+        assert!(
+            assigned.contains(&format!("iterations={}", recorded + 1)),
+            "{assigned}"
+        );
+        let files_after = [
+            fs::read(tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME))?,
+            fs::read(&path)?,
+            fs::read(tmp.path().join("hdd0").join("intervals.json"))?,
+            fs::read(tmp.path().join("hdd1").join("intervals.json"))?,
+        ];
+        assert_eq!(files_after, files_before, "a refused open changed a file");
+        drop(tmp);
+        Ok(())
+    }
+
+    /// Open writes the iteration backfill one file at a time. A crash can
+    /// leave one file with the consensus count and the next file still
+    /// omitting it. That omission is the same count. Open must finish the
+    /// backfill and keep the labels and index rows.
+    #[test]
+    fn open_backfills_a_missing_iteration_count_beside_the_default() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("open_backfill_one_iteration")
+            .build();
+        let config = testing_config(tmp.path(), 32, 4);
+        let root = H256::repeat_byte(0x49);
+        let slot = submit_slot(&config, H256::repeat_byte(0x5F), 0);
+        let storage = two_submodules(tmp.path(), &config, Some(slot))?;
+        let data_commitment = seed_two_submodules(&storage, root)?;
+        drop(storage);
+
+        let default_iterations = config.consensus.entropy_packing_iterations;
+        let path0 = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
+        let path1 = tmp.path().join("hdd1").join(PACKING_PARAMS_FILE_NAME);
+        let kept = PackingParams::from_toml(&path0)?;
+        assert_eq!(kept.entropy_packing_iterations, Some(default_iterations));
+        let mut omitted = PackingParams::from_toml(&path1)?;
+        omitted.entropy_packing_iterations = None;
+        omitted.write_to_disk(&path1)?;
+
+        // A file with no iteration count does not match an assignment, so
+        // startup opens it parked. That open is the one that fills the count.
+        let storage = two_submodules(tmp.path(), &config, None)?;
+        assert_eq!(live_label(&storage, 0), Some(ChunkType::Data));
+        assert_eq!(live_label(&storage, 1), Some(ChunkType::Entropy));
+        assert_eq!(live_label(&storage, 2), Some(ChunkType::Data));
+        assert_eq!(live_label(&storage, 3), Some(ChunkType::Entropy));
+        assert_eq!(tx_rows_in(&storage, 0, 1)?, 1);
+        assert_eq!(tx_rows_in(&storage, 2, 3)?, 1);
+        assert!(
+            !storage
+                .collect_data_root_infos(data_commitment)?
+                .0
+                .is_empty(),
+            "reopen dropped the data-root rows"
+        );
+        drop(storage);
+
+        for path in [&path0, &path1] {
+            assert_eq!(
+                PackingParams::from_toml(path)?.entropy_packing_iterations,
+                Some(default_iterations),
+                "{}",
+                path.display()
+            );
+        }
+        drop(tmp);
+        Ok(())
+    }
+
+    /// The two files name one packing: one stores the consensus count and the
+    /// other omits it. An assigned open must refuse the omitted count before
+    /// it opens the first submodule. A missing count still does not match an
+    /// assignment.
+    #[test]
+    fn open_refuses_a_missing_iteration_count_before_opening_the_other_submodule()
+    -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("open_assigned_missing_iterations")
+            .build();
+        let config = testing_config(tmp.path(), 32, 4);
+        let slot = submit_slot(&config, H256::repeat_byte(0x5F), 0);
+        let storage = two_submodules(tmp.path(), &config, Some(slot))?;
+        seed_two_submodules(&storage, H256::repeat_byte(0x49))?;
+        drop(storage);
+
+        let path1 = tmp.path().join("hdd1").join(PACKING_PARAMS_FILE_NAME);
+        let mut omitted = PackingParams::from_toml(&path1)?;
+        omitted.entropy_packing_iterations = None;
+        omitted.write_to_disk(&path1)?;
+        // Open deletes chunks.crc when it starts a submodule. The file stays
+        // only when the refusal happens before that start.
+        let crc = tmp.path().join("hdd0").join("chunks.crc");
+        fs::write(&crc, b"leftover")?;
+        let before = submodule_dir_snapshot(&tmp.path().join("hdd0"))?;
+
+        let err = two_submodules(tmp.path(), &config, Some(slot))
+            .expect_err("a file with no iteration count is not the assignment");
+        let err = err.to_string();
+        assert!(err.contains("not the assignment to open with"), "{err}");
+        assert!(err.contains(&path1.display().to_string()), "{err}");
+        assert_eq!(
+            submodule_dir_snapshot(&tmp.path().join("hdd0"))?,
+            before,
+            "the assigned open changed the first submodule before refusing the second"
+        );
+        drop(tmp);
+        Ok(())
+    }
+
+    fn submodule_dir_snapshot(dir: &Path) -> eyre::Result<Vec<(String, Vec<u8>)>> {
+        fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) -> eyre::Result<()> {
+            let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(std::fs::DirEntry::file_name);
+            for entry in entries {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let rel = if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, &rel, out)?;
+                } else {
+                    out.push((rel, fs::read(&path)?));
+                }
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        walk(dir, "", &mut out)?;
+        Ok(out)
+    }
+
     /// A missing file beside one that records no partition is a fresh
     /// submodule, not a disagreement: the parked open writes it.
     #[test]
@@ -16196,14 +17891,14 @@ mod tests {
     #[test]
     fn failed_publish_generation_is_never_reused() -> eyre::Result<()> {
         let (tmp, _config, storage) = open_assigned_module("rollback_generation_monotonic", 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let publish_before = storage.publish_generation.load(Ordering::SeqCst);
         storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
         let _ = storage
             .rollback_unassigned_range(
                 PartitionChunkOffset::from(0),
                 PartitionChunkOffset::from(3),
-                &[data_root],
+                &[data_commitment],
             )
             .expect_err("the interval replace was injected to fail");
         // A writer that copied the failed image holds this generation.
@@ -16214,7 +17909,7 @@ mod tests {
         storage.rollback_unassigned_range(
             PartitionChunkOffset::from(0),
             PartitionChunkOffset::from(3),
-            &[data_root],
+            &[data_commitment],
         )?;
         assert!(
             !storage.interval_image_acceptable(epoch, crc_epoch, stale_publish),
@@ -16242,7 +17937,7 @@ mod tests {
         let intervals_path = tmp.path().join("hdd0").join("intervals.json");
         let intervals_before = fs::read(&intervals_path)?;
 
-        let mut info = crc_hold_info(tmp.path());
+        let mut info = crc_hold_info(tmp.path(), &config);
         info.partition_assignment = Some(next);
         let err = StorageModule::new(&info, &config).expect_err("a newer file is refused");
         assert!(err.to_string().contains("newer file version"), "{err}");
@@ -16385,7 +18080,7 @@ mod tests {
         let engine = "RocksDB";
         let prefix = format!("rollback_stale_image_{engine:?}");
         let (tmp, _config, storage) = open_assigned_module(&prefix, 30)?;
-        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let storage = Arc::new(storage);
         storage.pause_next_interval_image();
         let writer = Arc::clone(&storage);
@@ -16408,7 +18103,7 @@ mod tests {
             storage.rollback_unassigned_range(
                 PartitionChunkOffset::from(0),
                 PartitionChunkOffset::from(3),
-                &[data_root],
+                &[data_commitment],
             )?;
             assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Uninitialized));
             assert!(data_path_at(&storage, 0)?.is_none());
@@ -16627,6 +18322,8 @@ mod tests {
         rows: RegistrationRows,
         reset_finished_while_paused: bool,
         registration_drops: u64,
+        /// `Some` when the registration returned an error the caller can see.
+        index_error: Option<String>,
     }
 
     impl std::fmt::Debug for RaceOutcome {
@@ -16639,8 +18336,13 @@ mod tests {
                     &self.reset_finished_while_paused,
                 )
                 .field("registration_drops", &self.registration_drops)
+                .field("index_error", &self.index_error)
                 .finish()
         }
+    }
+
+    fn assignment_change_error(error: &str) -> bool {
+        error.contains("assignment changed before the index commit")
     }
 
     fn registration_rows(storage: &StorageModule) -> eyre::Result<RegistrationRows> {
@@ -16650,7 +18352,7 @@ mod tests {
             .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
             .is_some();
         let infos = storage
-            .collect_data_root_infos(H256::repeat_byte(4))?
+            .collect_data_root_infos(index_one_commitment(storage))?
             .0
             .len();
         let jobs = storage.pending_body_migrations()?.len();
@@ -16661,6 +18363,17 @@ mod tests {
         })
     }
 
+    /// Commitment of the tx [`index_one`] indexes.
+    fn index_one_commitment(storage: &StorageModule) -> DataCommitment {
+        let data_size =
+            storage.config.consensus.num_chunks_in_partition * storage.config.consensus.chunk_size;
+        irys_types::data_tree::data_commitment(
+            &storage.config.data_tree_geometry(),
+            DataRoot(H256::repeat_byte(4)),
+            data_size,
+        )
+    }
+
     fn index_one(storage: &StorageModule, tx_index: u32) -> eyre::Result<()> {
         let data_root = H256::repeat_byte(4);
         let prefix_hash = H256::repeat_byte(1);
@@ -16669,7 +18382,7 @@ mod tests {
         let data_size = chunks * chunk_size;
         let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_root,
+                data_root: DataRoot(data_root),
                 data_size,
                 prefix_hash,
                 ..Default::default()
@@ -16700,48 +18413,53 @@ mod tests {
     ) -> eyre::Result<RaceOutcome> {
         storage.pause_next_registration_at(RegistrationPausePoint::AfterRowsComputed);
         let (result_tx, result_rx) = std::sync::mpsc::channel();
-        let reset_finished_while_paused = std::thread::scope(|scope| -> eyre::Result<bool> {
-            struct ReleasePause<'a>(&'a StorageModule);
-            impl Drop for ReleasePause<'_> {
-                fn drop(&mut self) {
-                    self.0.release_registration_pause();
+        let (reset_finished_while_paused, index_error) =
+            std::thread::scope(|scope| -> eyre::Result<(bool, Option<String>)> {
+                struct ReleasePause<'a>(&'a StorageModule);
+                impl Drop for ReleasePause<'_> {
+                    fn drop(&mut self) {
+                        self.0.release_registration_pause();
+                    }
                 }
-            }
-            let _release = ReleasePause(storage);
-            scope.spawn(|| {
-                let result = index_one(storage, 1);
-                let _ = result_tx.send(result);
-            });
-            eyre::ensure!(
-                storage.wait_for_registration_pause(Duration::from_secs(5)),
-                "registration did not pause after computing its rows"
-            );
-            let (reset_tx, reset_rx) = std::sync::mpsc::channel();
-            scope.spawn(move || {
-                let result = storage.reset_with_assignment(next, update_height);
-                let _ = reset_tx.send(result);
-            });
-            let finished = reset_rx.recv_timeout(Duration::from_secs(5));
-            let reset_finished_while_paused = match &finished {
-                Ok(Ok(_)) => true,
-                Ok(Err(err)) => eyre::bail!("reset failed while registration was paused: {err}"),
-                Err(_) => false,
-            };
-            storage.release_registration_pause();
-            result_rx
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| eyre::eyre!("registration did not finish after release"))??;
-            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished {
-                reset_rx
+                let _release = ReleasePause(storage);
+                scope.spawn(|| {
+                    let result = index_one(storage, 1);
+                    let _ = result_tx.send(result);
+                });
+                eyre::ensure!(
+                    storage.wait_for_registration_pause(Duration::from_secs(5)),
+                    "registration did not pause after computing its rows"
+                );
+                let (reset_tx, reset_rx) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    let result = storage.reset_with_assignment(next, update_height);
+                    let _ = reset_tx.send(result);
+                });
+                let finished = reset_rx.recv_timeout(Duration::from_secs(5));
+                let reset_finished_while_paused = match &finished {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(err)) => {
+                        eyre::bail!("reset failed while registration was paused: {err}")
+                    }
+                    Err(_) => false,
+                };
+                storage.release_registration_pause();
+                let indexed = result_rx
                     .recv_timeout(Duration::from_secs(5))
-                    .map_err(|_| eyre::eyre!("reset did not finish after release"))??;
-            }
-            Ok(reset_finished_while_paused)
-        })?;
+                    .map_err(|_| eyre::eyre!("registration did not finish after release"))?;
+                let index_error = indexed.err().map(|err| err.to_string());
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished {
+                    reset_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| eyre::eyre!("reset did not finish after release"))??;
+                }
+                Ok((reset_finished_while_paused, index_error))
+            })?;
         Ok(RaceOutcome {
             rows: registration_rows(storage)?,
             reset_finished_while_paused,
             registration_drops: storage.registration_drops.load(Ordering::SeqCst),
+            index_error,
         })
     }
 
@@ -16976,7 +18694,7 @@ mod tests {
     /// submodules must leave one job row per submodule, keyed on that
     /// submodule's clipped start, all carrying the *unclipped* (negative) tx
     /// start. Resolve removes exactly those rows, only for the matching
-    /// data_root and block_height, and leaves the index itself untouched.
+    /// data_commitment and block_height, and leaves the index itself untouched.
     #[test]
     fn index_writes_one_body_job_per_submodule_and_resolve_clears_them() -> eyre::Result<()> {
         let tmp_dir = TempDirBuilder::new()
@@ -16994,6 +18712,9 @@ mod tests {
                     slot_index: Some(1),
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![
                     (partition_chunk_offset_ii!(0, 4), "hdd0".into()),
@@ -17034,7 +18755,9 @@ mod tests {
             assert_eq!(
                 *job,
                 PendingBodyMigration {
-                    data_root,
+                    data_commitment: data_tx
+                        .data_commitment(&storage_module.config.data_tree_geometry()),
+                    data_root: data_tx.data_root,
                     data_size,
                     start_offset: RelativeChunkOffset(-5),
                     block_height,
@@ -17049,17 +18772,17 @@ mod tests {
         assert_eq!(batches[1].0, partition_chunk_offset_ii!(5, 9));
         assert_eq!(batches[1].1.len(), 1);
 
-        // Wrong data_root: nothing settled, nothing bumped.
+        // Wrong data_commitment: nothing settled, nothing bumped.
         let key = PartitionChunkOffset::from(5);
         assert!(!storage_module.settle_pending_body_migration(
             key,
-            H256::random(),
+            DataCommitment(H256::random()),
             block_height
         )?);
         assert_eq!(
             storage_module.bump_pending_body_migration_attempts(
                 key,
-                H256::random(),
+                DataCommitment(H256::random()),
                 block_height
             )?,
             None
@@ -17068,11 +18791,15 @@ mod tests {
 
         // Wrong block_height: same. A late settle from an orphaned height
         // must not take the replacement row at this offset.
-        assert!(!storage_module.settle_pending_body_migration(key, data_root, block_height + 1)?);
+        assert!(!storage_module.settle_pending_body_migration(
+            key,
+            data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
+            block_height + 1
+        )?);
         assert_eq!(
             storage_module.bump_pending_body_migration_attempts(
                 key,
-                data_root,
+                data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
                 block_height + 1
             )?,
             None
@@ -17082,9 +18809,17 @@ mod tests {
         // While paused, even a matching identity is left alone so a mid-pass
         // rollback cannot look like a successful drain.
         storage_module.pause_data_writes();
-        assert!(!storage_module.settle_pending_body_migration(key, data_root, block_height)?);
+        assert!(!storage_module.settle_pending_body_migration(
+            key,
+            data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
+            block_height
+        )?);
         assert_eq!(
-            storage_module.bump_pending_body_migration_attempts(key, data_root, block_height)?,
+            storage_module.bump_pending_body_migration_attempts(
+                key,
+                data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
+                block_height
+            )?,
             None
         );
         assert_eq!(storage_module.pending_body_migrations()?.len(), 3);
@@ -17092,7 +18827,11 @@ mod tests {
 
         // A no-progress pass is counted on the row, not by deleting it.
         assert_eq!(
-            storage_module.bump_pending_body_migration_attempts(key, data_root, block_height)?,
+            storage_module.bump_pending_body_migration_attempts(
+                key,
+                data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
+                block_height
+            )?,
             Some(1)
         );
         assert_eq!(storage_module.pending_body_migrations()?[1].1.attempts, 1);
@@ -17121,18 +18860,20 @@ mod tests {
         )?;
         assert_eq!(storage_module.pending_body_migrations()?.len(), 3);
 
-        // Right data_root and height: each key settles once; index still answers.
+        // Right data_commitment and height: each key settles once; index still answers.
         for key in [0, 5, 10] {
             assert!(storage_module.settle_pending_body_migration(
                 PartitionChunkOffset::from(key),
-                data_root,
+                data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
                 block_height
             )?);
         }
         assert!(storage_module.pending_body_migrations()?.is_empty());
         assert_eq!(
-            storage_module
-                .partition_offsets_for_data_root_chunk(data_root, TxChunkOffset::from(5))?,
+            storage_module.partition_offsets_for_commitment_chunk(
+                data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
+                TxChunkOffset::from(5)
+            )?,
             Some(vec![PartitionChunkOffset::from(0)]),
             "tx chunk 5 sits at partition offset 0 (start_offset -5); index survives settle"
         );
@@ -17140,7 +18881,7 @@ mod tests {
         // Settling again is a no-op.
         assert!(!storage_module.settle_pending_body_migration(
             PartitionChunkOffset::from(0),
-            data_root,
+            data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
             block_height
         )?);
         assert_index_consistent(&storage_module)?;
@@ -17169,6 +18910,7 @@ mod tests {
                 height,
             )
         };
+        let geometry = storage_module.config.data_tree_geometry();
         let root_a = H256::repeat_byte(1);
         let root_b = H256::repeat_byte(2);
         place(root_a, 0)?;
@@ -17209,9 +18951,18 @@ mod tests {
             storage_module
                 .pending_body_migrations()?
                 .iter()
-                .map(|(key, job)| (key.0, job.data_root))
+                .map(|(key, job)| (key.0, job.data_commitment))
                 .collect::<Vec<_>>(),
-            vec![(1, root_b), (4, root_a)]
+            vec![
+                (
+                    1,
+                    data_header(root_b, chunk_size).data_commitment(&geometry)
+                ),
+                (
+                    4,
+                    data_header(root_a, chunk_size).data_commitment(&geometry)
+                ),
+            ]
         );
 
         storage_module.pause_data_writes();
@@ -17462,7 +19213,7 @@ mod tests {
     fn busy_placement_blocks_the_free_one() -> eyre::Result<()> {
         let (_tmp, storage_module, chunk) = packed_submit_fixture("busy_placement_blocks_free")?;
         storage_module.index_transaction_data(
-            &data_header(chunk.data_root, chunk.data_size),
+            &data_header(chunk.data_root.0, chunk.data_size),
             &vec![8, 7, 6, 5],
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
@@ -17494,7 +19245,7 @@ mod tests {
     fn entropy_read_failure_releases_all_reserved_offsets() -> eyre::Result<()> {
         let (_tmp, storage_module, chunk) = packed_submit_fixture("entropy_read_releases")?;
         storage_module.index_transaction_data(
-            &data_header(chunk.data_root, chunk.data_size),
+            &data_header(chunk.data_root.0, chunk.data_size),
             &vec![8, 7, 6, 5],
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
@@ -17535,7 +19286,7 @@ mod tests {
                 0,
             )?;
             storage_module.deposit_data_chunk(&UnpackedChunk {
-                data_root,
+                data_root: DataRoot(data_root),
                 data_size: 32,
                 data_path: path.into(),
                 bytes: vec![root_byte; 32].into(),
@@ -17616,7 +19367,7 @@ mod tests {
                 0,
             )?;
             chunks.push(UnpackedChunk {
-                data_root,
+                data_root: DataRoot(data_root),
                 data_size: 32,
                 data_path: path.into(),
                 bytes: vec![root_byte; 32].into(),
@@ -17674,8 +19425,10 @@ mod tests {
             ..NodeConfig::testing()
         };
         let config = Config::new_with_random_peer_id(node_config);
-        let storage =
-            StorageModule::new(&one_span(3, "hdd0", Some(submit_assignment(0))), &config)?;
+        let mut assignment = submit_assignment(0);
+        assignment.packing =
+            irys_types::partition_packing::PartitionPacking::legacy(&config.consensus);
+        let storage = StorageModule::new(&one_span(3, "hdd0", Some(assignment)), &config)?;
         storage.pack_with_zeros();
         Ok((tmp_dir, storage))
     }
@@ -17691,7 +19444,7 @@ mod tests {
             0,
         )?;
         storage.deposit_data_chunk(&UnpackedChunk {
-            data_root,
+            data_root: DataRoot(data_root),
             data_size: 32,
             data_path: path.into(),
             bytes: vec![byte; 32].into(),
@@ -17762,6 +19515,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: irys_types::IrysAddress::from([0xAA; 20]),
                     partition_hash: H256::repeat_byte(0x11),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(
                     partition_chunk_offset_ii!(0, 3),
@@ -17909,6 +19665,33 @@ mod tests {
             assert!(storage.entropy_cache_offsets_for_test().is_empty());
         }
         {
+            // Pads are for one entropy identity. A slot change is not one.
+            // A same-hash packing change is: those pads would unpack the
+            // wrong bytes.
+            let (_dir, storage) = readahead_module("readahead_packing", chunk * 4, chunk * 4)?;
+            storage.pack_with_zeros();
+            let unpacked = index_four_chunks(&storage)?;
+            storage.write_data_chunk(&unpacked[0])?;
+            let assignment = storage.partition_assignment().expect("assigned");
+            let mut moved = assignment;
+            moved.slot_index = Some(1);
+            storage.assign_partition(moved, 7)?;
+            assert_eq!(
+                storage.entropy_cache_offsets_for_test(),
+                vec![1, 2, 3],
+                "a slot change keeps pads for the same entropy identity"
+            );
+            let mut repacked = moved;
+            repacked.packing = PartitionPacking::Sha256Matrix {
+                iterations: assignment.packing.iterations() + 1,
+            };
+            storage.assign_partition(repacked, 8)?;
+            assert!(
+                storage.entropy_cache_offsets_for_test().is_empty(),
+                "pads for the previous packing must not stay"
+            );
+        }
+        {
             let (_dir, storage) = readahead_module("readahead_write", chunk * 4, chunk * 4)?;
             storage.pack_with_zeros();
             let unpacked = index_four_chunks(&storage)?;
@@ -18007,6 +19790,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: config.node_config.miner_address(),
                     partition_hash,
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(
                     ii(
@@ -18160,6 +19946,518 @@ mod tests {
             "unexpected error: {error}"
         );
         Ok(())
+    }
+
+    /// A served chunk carries the assignment's packing, including when that
+    /// iteration count is not the consensus config. Unpack uses that packing.
+    #[test]
+    fn served_chunk_carries_the_assignment_packing() -> eyre::Result<()> {
+        let (_tmp, config, storage) = durable_body_module("assignment_packing", 1, 256)?;
+        let packing = PartitionPacking::Sha256Matrix { iterations: 2 };
+        assert_ne!(
+            packing,
+            PartitionPacking::legacy(&config.consensus),
+            "assignment iterations must differ from consensus"
+        );
+        // The serve path reads the in-memory assignment. This does not rewrite
+        // the packing file.
+        {
+            let mut assignment = storage.partition_assignment().expect("assigned");
+            assignment.packing = packing;
+            storage.set_memory_assignment(Some(assignment));
+        }
+        let partition_hash = storage.partition_hash().expect("assigned");
+        let chunk_size = usize::try_from(config.consensus.chunk_size)?;
+        let mut entropy = Vec::with_capacity(chunk_size);
+        irys_packing::compute_entropy(
+            packing,
+            config.node_config.miner_address(),
+            0,
+            partition_hash,
+            chunk_size,
+            &mut entropy,
+            config.consensus.chain_id,
+        );
+        assert!(storage.write_chunk(PartitionChunkOffset::from(0), entropy, ChunkType::Entropy,));
+        storage.force_sync_pending_chunks()?;
+
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let tx = signer
+            .sign_transaction(signer.create_transaction(vec![0xA5; chunk_size], H256::zero())?)?;
+        let unpacked = tx.data_chunks()?;
+        assert_eq!(unpacked.len(), 1);
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        storage.index_transaction_data(
+            &tx.header,
+            &proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            0,
+        )?;
+        storage.write_data_chunk(&unpacked[0])?;
+        storage.force_sync_pending_chunks()?;
+
+        let served = storage
+            .generate_full_chunks(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?;
+        let chunk = served
+            .get(&PartitionChunkOffset::from(0))
+            .expect("the offset is served");
+        assert_eq!(chunk.packing, packing);
+        assert_eq!(chunk.partition_hash, partition_hash);
+        let recovered = unpack(chunk, chunk_size, config.consensus.chain_id)?;
+        assert_eq!(recovered.bytes.0, unpacked[0].bytes.0);
+
+        let bodies = storage
+            .read_durable_bodies(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?;
+        let body = bodies[0].as_ref().expect("durable body");
+        assert_eq!(body.bytes.0, unpacked[0].bytes.0);
+        Ok(())
+    }
+
+    /// Entropy for the module's current assignment, then one indexed data chunk.
+    fn module_with_one_data_chunk(
+        prefix: &str,
+    ) -> eyre::Result<(
+        irys_testing_utils::utils::tempfile::TempDir,
+        Config,
+        StorageModule,
+        Vec<u8>,
+    )> {
+        let (tmp, config, storage) = durable_body_module(prefix, 1, 256)?;
+        write_real_entropy(&storage, &config, 1)?;
+        let chunk_size = usize::try_from(config.consensus.chunk_size)?;
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let tx = signer
+            .sign_transaction(signer.create_transaction(vec![0xA5; chunk_size], H256::zero())?)?;
+        let unpacked = tx.data_chunks()?;
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        storage.index_transaction_data(
+            &tx.header,
+            &proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            0,
+        )?;
+        storage.write_data_chunk(&unpacked[0])?;
+        storage.force_sync_pending_chunks()?;
+        Ok((tmp, config, storage, unpacked[0].bytes.0.clone()))
+    }
+
+    /// Each change of what the offsets hold moves the generation. An equal
+    /// value does not. Open does not.
+    #[test]
+    fn assignment_generation_tracks_each_change() -> eyre::Result<()> {
+        let (tmp, _config, storage) = open_assigned_module("assignment_generation", 0)?;
+        let _tmp = tmp;
+        let mut errors = Vec::new();
+        let generation =
+            |storage: &StorageModule| storage.assignment_snapshot().assignment_generation;
+        let start = generation(&storage);
+        if start != 0 {
+            errors.push(format!("open started at {start}"));
+        }
+        let held = storage.partition_assignment().expect("assigned");
+        storage.hold(DriveAction::Keep(held), 1, false)?;
+        if generation(&storage) != start {
+            errors.push(format!(
+                "equal Keep moved {} -> {}",
+                start,
+                generation(&storage)
+            ));
+        }
+
+        let before_rollback = generation(&storage);
+        storage.rollback_unassigned_range(
+            PartitionChunkOffset::from(0),
+            PartitionChunkOffset::from(3),
+            &[DataCommitment(H256::repeat_byte(4))],
+        )?;
+        if generation(&storage) <= before_rollback {
+            errors.push(format!("rollback stayed at {}", generation(&storage)));
+        }
+
+        let before_exit = generation(&storage);
+        let exited = (|| -> eyre::Result<u64> {
+            let mut state = storage.assignment_state.write().unwrap();
+            let sync = storage.lock_sync();
+            storage.uninitialize_keeping_entropy_in_sync(&mut state, &sync)?;
+            Ok(state.assignment_generation)
+        })();
+        match exited {
+            Ok(after) if after > before_exit => {}
+            Ok(after) => errors.push(format!("slot exit stayed at {after}")),
+            Err(err) => errors.push(format!("slot exit: {err}")),
+        }
+
+        let before_width = generation(&storage);
+        storage.set_partition_chunks(storage.partition_chunks())?;
+        if generation(&storage) != before_width {
+            errors.push(format!(
+                "equal width moved {before_width} -> {}",
+                generation(&storage)
+            ));
+        }
+        storage.set_partition_chunks(storage.partition_chunks() - 1)?;
+        if generation(&storage) <= before_width {
+            errors.push(format!("narrower width stayed at {}", generation(&storage)));
+        }
+        let before_restore = generation(&storage);
+        storage.set_partition_chunks(storage.config.consensus.num_chunks_in_partition)?;
+        if generation(&storage) <= before_restore {
+            errors.push(format!("restored width stayed at {}", generation(&storage)));
+        }
+
+        let before_park = generation(&storage);
+        let parked = storage.park_assignment().expect("parked assignment");
+        if generation(&storage) <= before_park {
+            errors.push(format!("park stayed at {}", generation(&storage)));
+        }
+        let before_adopt = generation(&storage);
+        if !storage.adopt_recorded(parked) {
+            errors.push("adopt did not install the recorded assignment".to_string());
+        } else if generation(&storage) <= before_adopt {
+            errors.push(format!("adopt stayed at {}", generation(&storage)));
+        }
+
+        let current = storage.partition_assignment().expect("adopted");
+        let before_same = generation(&storage);
+        storage.assign_partition(current, 2)?;
+        if generation(&storage) != before_same {
+            errors.push(format!(
+                "equal assign moved {before_same} -> {}",
+                generation(&storage)
+            ));
+        }
+        let mut other_slot = current;
+        other_slot.slot_index = Some(1);
+        let before_move = generation(&storage);
+        storage.assign_partition(other_slot, 3)?;
+        if generation(&storage) <= before_move {
+            errors.push(format!("slot assign stayed at {}", generation(&storage)));
+        }
+
+        let before_reset = generation(&storage);
+        storage.reset()?;
+        if generation(&storage) <= before_reset {
+            errors.push(format!("reset stayed at {}", generation(&storage)));
+        }
+        let after_reset = generation(&storage);
+        let kept = storage
+            .partition_assignment()
+            .expect("reset keeps the assignment");
+        storage.hold(DriveAction::Keep(kept), 4, false)?;
+        if generation(&storage) != after_reset {
+            errors.push(format!(
+                "equal Keep after reset moved {after_reset} -> {}",
+                generation(&storage)
+            ));
+        }
+
+        eyre::ensure!(errors.is_empty(), "{}", errors.join(" | "));
+        Ok(())
+    }
+
+    /// Ledger and slot are not part of the entropy. They still choose which
+    /// ledger offsets these bytes belong to. A move while the bodies are
+    /// already copied must not serve them for the old slot.
+    #[test]
+    fn a_ledger_move_during_a_serve_drops_the_chunk() -> eyre::Result<()> {
+        let (_tmp, _config, storage, _plaintext) = module_with_one_data_chunk("serve_ledger_move")?;
+        let before = storage.partition_assignment().expect("assigned");
+        storage.pause_next_sync_at(SyncPausePoint::AfterServeBodyRead);
+        let storage_ref = &storage;
+        let served = std::thread::scope(|scope| -> eyre::Result<_> {
+            let _release = SyncPauseRelease(storage_ref);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let served = storage_ref.generate_full_chunks(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                );
+                let _ = tx.send(served);
+            });
+            assert!(
+                storage_ref.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "serve did not pause after the body read"
+            );
+            {
+                let mut assignment = storage_ref.partition_assignment().expect("assigned");
+                assignment.ledger_id = Some(DataLedger::Publish.into());
+                assignment.slot_index = Some(7);
+                assert_eq!(assignment.entropy_identity(), before.entropy_identity());
+                storage_ref.set_memory_assignment(Some(assignment));
+            }
+            storage_ref.release_sync_pause();
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("serve finished")
+        })?;
+        eyre::ensure!(
+            served.is_empty(),
+            "a slot move served bytes for the old slot: {served:?}"
+        );
+        Ok(())
+    }
+
+    /// Two assignment writes can land before the check and leave the same
+    /// value in place. Entropy identity matches again. The generation does
+    /// not, so the copied bytes are not served.
+    #[test]
+    fn a_assignment_round_trip_during_a_serve_drops_the_chunk() -> eyre::Result<()> {
+        let (_tmp, _config, storage, _plaintext) =
+            module_with_one_data_chunk("serve_assignment_round_trip")?;
+        let before = storage.partition_assignment().expect("assigned");
+        storage.pause_next_sync_at(SyncPausePoint::AfterServeBodyRead);
+        let storage_ref = &storage;
+        let served = std::thread::scope(|scope| -> eyre::Result<_> {
+            let _release = SyncPauseRelease(storage_ref);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let served = storage_ref.generate_full_chunks(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                );
+                let _ = tx.send(served);
+            });
+            assert!(
+                storage_ref.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "serve did not pause after the body read"
+            );
+            let mut moved = before;
+            moved.slot_index = Some(7);
+            storage_ref.set_memory_assignment(Some(moved));
+            storage_ref.set_memory_assignment(Some(before));
+            assert_eq!(storage_ref.partition_assignment(), Some(before));
+            storage_ref.release_sync_pause();
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("serve finished")
+        })?;
+        eyre::ensure!(
+            served.is_empty(),
+            "an assignment round trip served bytes for the old slot: {served:?}"
+        );
+        Ok(())
+    }
+
+    /// The ledger offset is translated before the body read. A same-identity
+    /// slot move in that gap must not return the old slot's chunk.
+    #[test]
+    fn a_slot_move_between_ledger_translation_and_the_read_returns_nothing() -> eyre::Result<()> {
+        let (_tmp, _config, storage, _plaintext) =
+            module_with_one_data_chunk("serve_translation_slot_move")?;
+        let before = storage.partition_assignment().expect("assigned");
+        storage.pause_next_sync_at(SyncPausePoint::AfterLedgerTranslation);
+        let storage_ref = &storage;
+        let served = std::thread::scope(|scope| -> eyre::Result<_> {
+            let _release = SyncPauseRelease(storage_ref);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let served =
+                    storage_ref.generate_full_chunk_ledger_offset(LedgerChunkOffset::from(0));
+                let _ = tx.send(served);
+            });
+            assert!(
+                storage_ref.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "serve did not pause after the ledger translation"
+            );
+            let mut moved = before;
+            moved.slot_index = Some(1);
+            assert_eq!(moved.entropy_identity(), before.entropy_identity());
+            storage_ref.set_memory_assignment(Some(moved));
+            storage_ref.release_sync_pause();
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("serve finished")
+        })?;
+        eyre::ensure!(
+            served.is_none(),
+            "a slot move between translation and the read returned {served:?}"
+        );
+        Ok(())
+    }
+
+    /// The assignment check has already passed. A packing change before a
+    /// checksum reload inserts bytes must drop the chunk.
+    #[test]
+    fn a_packing_change_after_the_serve_check_drops_the_chunk() -> eyre::Result<()> {
+        let (_tmp, _config, storage, _plaintext) =
+            module_with_one_data_chunk("serve_packing_after_check")?;
+        let before = storage.partition_assignment().expect("assigned");
+        let next_packing = PartitionPacking::Sha256Matrix {
+            iterations: before.packing.iterations() + 1,
+        };
+        storage.pause_next_sync_at(SyncPausePoint::AfterServeAssignmentCheck);
+        let storage_ref = &storage;
+        let served = std::thread::scope(|scope| -> eyre::Result<_> {
+            let _release = SyncPauseRelease(storage_ref);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let served = storage_ref.generate_full_chunks(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                );
+                let _ = tx.send(served);
+            });
+            assert!(
+                storage_ref.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "serve did not pause after the assignment check"
+            );
+            {
+                let mut assignment = storage_ref.partition_assignment().expect("assigned");
+                assignment.packing = next_packing;
+                storage_ref.set_memory_assignment(Some(assignment));
+            }
+            storage_ref.release_sync_pause();
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("serve finished")
+        })?;
+        assert!(
+            served.is_empty(),
+            "bytes packed for the old packing were served: {served:?}"
+        );
+        Ok(())
+    }
+
+    /// A served chunk names this miner's address. Hold installs only that
+    /// miner, so the assignment and the config are the same address. A label
+    /// that is empty or some other address fails here. This cannot tell the
+    /// two sources apart.
+    #[test]
+    fn a_served_chunk_is_labelled_with_the_assignment_miner() -> eyre::Result<()> {
+        let (_tmp, config, storage, _plaintext) =
+            module_with_one_data_chunk("serve_assignment_miner")?;
+        let assignment = storage.partition_assignment().expect("assigned");
+        let miner = config.node_config.miner_address();
+        assert_eq!(assignment.miner_address, miner);
+        let served = storage
+            .generate_full_chunks(PartitionChunkOffset::from(0), PartitionChunkOffset::from(0))?;
+        let chunk = served
+            .get(&PartitionChunkOffset::from(0))
+            .expect("the offset is served");
+        assert_eq!(chunk.packing_address, assignment.miner_address);
+        assert_eq!(chunk.packing_address, miner);
+        Ok(())
+    }
+
+    /// Packed bytes were read for the old packing. Unpacking them after the
+    /// packing changes would return garbage. The read is an error, so the
+    /// caller treats the replica as unread.
+    #[test]
+    fn a_packing_change_during_a_durable_read_is_an_error() -> eyre::Result<()> {
+        let (_tmp, _config, storage, _plaintext) =
+            module_with_one_data_chunk("durable_packing_change")?;
+        let before = storage.partition_assignment().expect("assigned");
+        let next_packing = PartitionPacking::Sha256Matrix {
+            iterations: before.packing.iterations() + 1,
+        };
+        let error = durable_read_during_pause(&storage, || {
+            let mut assignment = storage.partition_assignment().expect("assigned");
+            assignment.packing = next_packing;
+            storage.set_memory_assignment(Some(assignment));
+        })?;
+        eyre::ensure!(
+            durable_assignment_error(&error),
+            "packing change unpacked or hid the bytes: {error}"
+        );
+        Ok(())
+    }
+
+    /// Reset wipes the bytes after they were copied. Unpacking the copy
+    /// would serve data the wipe removed. The read is an error.
+    #[test]
+    fn a_reset_during_a_durable_read_is_an_error() -> eyre::Result<()> {
+        let (_tmp, _config, storage, _plaintext) =
+            module_with_one_data_chunk("durable_reset_during_read")?;
+        let error = durable_read_during_pause(&storage, || {
+            storage.reset().expect("reset");
+        })?;
+        eyre::ensure!(
+            durable_assignment_error(&error),
+            "reset unpacked wiped bytes: {error}"
+        );
+        Ok(())
+    }
+
+    /// The first check has passed. A reset before the index read clears the
+    /// metadata. The read must be an error, not `Ok([None])`.
+    #[test]
+    fn a_reset_after_the_durable_body_check_is_an_error() -> eyre::Result<()> {
+        let (_tmp, _config, storage, _plaintext) =
+            module_with_one_data_chunk("durable_reset_after_check")?;
+        let error =
+            durable_read_paused_at(&storage, SyncPausePoint::AfterDurableBodiesCheck, || {
+                storage.reset().expect("reset");
+            })?;
+        eyre::ensure!(
+            error.contains("assignment changed during the durable body read"),
+            "reset after the durable check was not an error: {error}"
+        );
+        Ok(())
+    }
+
+    /// The assignment can leave and return before the check. Entropy identity
+    /// matches again. The generation does not, so the copied bytes are not
+    /// unpacked.
+    #[test]
+    fn a_assignment_round_trip_during_a_durable_read_is_an_error() -> eyre::Result<()> {
+        let (_tmp, _config, storage, _plaintext) =
+            module_with_one_data_chunk("durable_assignment_round_trip")?;
+        let before = storage.partition_assignment().expect("assigned");
+        let error = durable_read_during_pause(&storage, || {
+            let mut moved = before;
+            moved.slot_index = Some(1);
+            storage.set_memory_assignment(Some(moved));
+            storage.set_memory_assignment(Some(before));
+            assert_eq!(storage.partition_assignment(), Some(before));
+        })?;
+        eyre::ensure!(
+            durable_assignment_error(&error),
+            "round trip unpacked bytes for an assignment that left: {error}"
+        );
+        Ok(())
+    }
+
+    /// Pause after the durable body copy, run `during`, then return the error
+    /// string. `Ok` is an empty string: the read returned bodies.
+    fn durable_read_during_pause(
+        storage: &StorageModule,
+        during: impl FnOnce() + Send,
+    ) -> eyre::Result<String> {
+        durable_read_paused_at(storage, SyncPausePoint::AfterDurableBodiesRead, during)
+    }
+
+    /// `durable_read_during_pause` at `point`.
+    fn durable_read_paused_at(
+        storage: &StorageModule,
+        point: SyncPausePoint,
+        during: impl FnOnce() + Send,
+    ) -> eyre::Result<String> {
+        storage.pause_next_sync_at(point);
+        let storage_ref = storage;
+        std::thread::scope(|scope| {
+            let _release = SyncPauseRelease(storage_ref);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let bodies = storage_ref.read_durable_bodies(
+                    PartitionChunkOffset::from(0),
+                    PartitionChunkOffset::from(0),
+                );
+                let _ = tx.send(bodies);
+            });
+            assert!(
+                storage_ref.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "durable read did not pause at {point:?}"
+            );
+            during();
+            storage_ref.release_sync_pause();
+            let bodies = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("durable read finished");
+            Ok(match bodies {
+                Ok(bodies) => format!("ok:{bodies:?}"),
+                Err(error) => error.to_string(),
+            })
+        })
+    }
+
+    fn durable_assignment_error(error: &str) -> bool {
+        error.contains("assignment changed before the durable body unpack")
     }
 
     #[tokio::test]
@@ -18711,7 +21009,7 @@ mod tests {
 
     /// Residual Entropy hole: tx migration wrote `tx_path` + `DataRootInfos` but
     /// no chunk body / `data_path_hash`. `data_root_and_tx_offset_at` must still
-    /// resolve addressing for data_root-based fetch (proof-signer path).
+    /// resolve addressing for data_commitment-based fetch (proof-signer path).
     #[test]
     fn data_root_and_tx_offset_at_works_without_chunk_body() -> eyre::Result<()> {
         let tmp_dir = TempDirBuilder::new()
@@ -18761,30 +21059,16 @@ mod tests {
                 Some(ChunkType::Entropy),
                 "offset {part_off} should still be Entropy (no body written)"
             );
-            // get_chunk_metadata requires data_path — residual holes must return None.
-            assert!(
-                sm.get_chunk_metadata(part_off)?.is_none(),
-                "get_chunk_metadata needs data_path_hash; residual holes have none"
-            );
-
             let resolved = sm
                 .data_root_and_tx_offset_at(part_off)?
                 .expect("residual hole must still resolve data_root + tx_offset");
-            assert_eq!(resolved.0, data_root);
-            assert_eq!(*resolved.1, tx_off);
+            assert_eq!(resolved.1, data_root);
+            assert_eq!(*resolved.2, tx_off);
         }
 
         // Write only the middle chunk body; outer residual holes still resolve.
         let mid = 1_u32;
-        let min = tx.chunks[mid as usize].min_byte_range;
-        let max = tx.chunks[mid as usize].max_byte_range;
-        sm.write_data_chunk(&UnpackedChunk {
-            data_root,
-            data_size: data_size as u64,
-            data_path: Base64(tx.proofs[mid as usize].proof.clone()),
-            bytes: Base64(data_bytes[min..max].to_vec()),
-            tx_offset: TxChunkOffset::from(mid),
-        })?;
+        sm.write_data_chunk(&tx.data_chunks()?[mid as usize])?;
         sm.sync_pending_chunks()?;
 
         for tx_off in 0..num_chunks {
@@ -18792,8 +21076,8 @@ mod tests {
             let resolved = sm
                 .data_root_and_tx_offset_at(part_off)?
                 .expect("resolution works with or without body");
-            assert_eq!(resolved.0, data_root);
-            assert_eq!(*resolved.1, tx_off);
+            assert_eq!(resolved.1, data_root);
+            assert_eq!(*resolved.2, tx_off);
         }
 
         // Unindexed offset → None
@@ -18822,6 +21106,7 @@ mod tests {
 
         // Index a dense range [0, 9].
         let data_root = H256::random();
+        let data_commitment = DataCommitment(data_root);
         let tx_path_hash = H256::random();
         let (_, submodule) =
             storage_module.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
@@ -18831,6 +21116,7 @@ mod tests {
                 &TxLeafBinding {
                     data_root,
                     prefix_hash: H256::zero(),
+                    data_commitment,
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(
@@ -18839,10 +21125,11 @@ mod tests {
                 Some(tx_path_hash),
             )?;
             tx.add_data_root_info(
-                data_root,
+                data_commitment,
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset::from(0),
                     data_size: 320,
+                    data_root: DataRoot(data_root),
                 },
             )
         })?;
@@ -19571,7 +21858,7 @@ mod tests {
         fs::write(&parent, b"x")?;
         let params_path = parent.join(PACKING_PARAMS_FILE_NAME);
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let err = validate_existing_packing_params(&params_path, &config)
+        let err = validate_existing_packing_params(&params_path, &config, None)
             .expect_err("a stat error must not look like a missing file");
         let message = format!("{err:#}");
         assert!(
@@ -19592,7 +21879,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &params_path)?;
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
 
-        let err = validate_existing_packing_params(&params_path, &config)
+        let err = validate_existing_packing_params(&params_path, &config, None)
             .expect_err("a dangling packing params symlink must fail open");
         let message = format!("{err:#}");
         assert!(
@@ -19636,6 +21923,9 @@ mod tests {
                     miner_address: config.node_config.miner_address(),
                     ledger_id: None,
                     slot_index: None,
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 },
                 2,
             )
@@ -19659,6 +21949,7 @@ mod tests {
                     miner_address: config.node_config.miner_address(),
                     ledger_id: None,
                     slot_index: None,
+                    packing: PartitionPacking::legacy(&config.consensus),
                 },
                 2,
             )
@@ -20476,7 +22767,10 @@ mod tests {
         let jobs = storage.pending_body_migrations()?;
         assert_eq!(jobs.len(), 1, "pending body job count");
         assert_eq!(jobs[0].0, offset);
-        let infos = storage.collect_data_root_infos(data_root)?;
+        let infos = storage.collect_data_root_infos(
+            data_header(data_root, storage.config.consensus.chunk_size)
+                .data_commitment(&storage.config.data_tree_geometry()),
+        )?;
         assert!(!infos.0.is_empty(), "data-root info is missing");
         Ok(())
     }
@@ -21428,6 +23722,7 @@ mod tests {
             slot_index: Some(0),
             miner_address: config.node_config.miner_address(),
             partition_hash: H256::repeat_byte(0x41),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let info = StorageModuleInfo {
             id: 0,
@@ -21661,6 +23956,7 @@ mod tests {
             miner_address: current.miner_address,
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         let err = storage
             .reset_with_assignment(Some(next), 4)
@@ -23302,6 +25598,7 @@ mod tests {
             slot_index: Some(slot),
             miner_address: config.node_config.miner_address(),
             partition_hash: hash,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }
     }
 
@@ -23313,6 +25610,7 @@ mod tests {
             slot_index: None,
             miner_address: config.node_config.miner_address(),
             partition_hash: hash,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }
     }
 
@@ -23348,6 +25646,7 @@ mod tests {
                 &TxLeafBinding {
                     data_root: root,
                     prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(root),
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))
@@ -23618,6 +25917,7 @@ mod tests {
             slot_index: slot,
             miner_address: config.node_config.miner_address(),
             partition_hash: hash,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }
     }
 
@@ -23639,6 +25939,7 @@ mod tests {
                 &TxLeafBinding {
                     data_root: root,
                     prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(root),
                 },
             )?;
             tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))
@@ -23707,18 +26008,20 @@ mod tests {
         Ok(buf)
     }
 
+    /// Indexes one partition-sized tx with `data_root` on `slot` and returns
+    /// its data commitment.
     fn index_root_on_slot(
         storage: &StorageModule,
         data_root: H256,
         slot: usize,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<DataCommitment> {
         let chunk_size = storage.config.consensus.chunk_size;
         let chunks = storage.config.consensus.num_chunks_in_partition;
         let data_size = chunks * chunk_size;
         let prefix_hash = H256::zero();
         let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_root,
+                data_root: DataRoot(data_root),
                 data_size,
                 prefix_hash,
                 ..Default::default()
@@ -23737,7 +26040,8 @@ mod tests {
             11,
             Some(DataLedger::Submit),
             Some(0),
-        )
+        )?;
+        Ok(header.data_commitment(&storage.config.data_tree_geometry()))
     }
 
     /// Same hash, same ledger, and same slot keeps the bytes. Gaining a ledger
@@ -23795,7 +26099,15 @@ mod tests {
             assert_eq!(loaded.ledger, None);
             assert_eq!(loaded.partition_hash, Some(hash));
             assert_eq!(
-                opened.write_entropy_chunk(PartitionChunkOffset::from(0), vec![0x11_u8; 32], hash),
+                opened.write_entropy_chunk(
+                    PartitionChunkOffset::from(0),
+                    vec![0x11_u8; 32],
+                    entropy_identity_for(
+                        &opened,
+                        hash,
+                        opened.packing().expect("assigned packing")
+                    )
+                ),
                 EntropyWrite::Queued,
                 "a wiped expiry did not accept a repack"
             );
@@ -23860,7 +26172,15 @@ mod tests {
                 "{engine:?}: the old placement stayed"
             );
             assert_eq!(
-                opened.write_entropy_chunk(offset, vec![0x11_u8; 32], hash),
+                opened.write_entropy_chunk(
+                    offset,
+                    vec![0x11_u8; 32],
+                    entropy_identity_for(
+                        &opened,
+                        hash,
+                        opened.packing().expect("assigned packing")
+                    )
+                ),
                 EntropyWrite::Queued,
                 "{engine:?}: the wiped span did not accept a repack"
             );
@@ -23872,16 +26192,18 @@ mod tests {
             );
 
             let new_root = H256::repeat_byte(0xB2);
-            index_root_on_slot(&opened, new_root, 1)?;
+            let new_commitment = index_root_on_slot(&opened, new_root, 1)?;
             let jobs = opened.pending_body_migrations()?;
             assert_eq!(jobs.len(), 1, "{engine:?}: the new root has no body job");
-            assert_eq!(jobs[0].1.data_root, new_root);
+            assert_eq!(jobs[0].1.data_commitment, new_commitment);
             assert!(
                 !opened.is_data_chunk_persisted_at(offset),
                 "{engine:?}: the new root was stored before its body"
             );
             let writable = opened.get_writeable_offsets(&UnpackedChunk {
-                data_root: new_root,
+                data_root: DataRoot(new_root),
+                data_size: opened.config.consensus.num_chunks_in_partition
+                    * opened.config.consensus.chunk_size,
                 tx_offset: TxChunkOffset::from(0),
                 ..UnpackedChunk::default()
             })?;
@@ -23904,10 +26226,10 @@ mod tests {
             let resolved = opened
                 .data_root_and_tx_offset_at(offset)?
                 .expect("the new root is placed");
-            assert_eq!(resolved.0, new_root);
-            assert_eq!(*resolved.1, 0);
-            let durable = opened.durable_tx_offsets_for_data_root(
-                new_root,
+            assert_eq!(resolved.0, new_commitment);
+            assert_eq!(*resolved.2, 0);
+            let durable = opened.durable_tx_offsets_for_data_commitment(
+                new_commitment,
                 &BTreeSet::from([TxChunkOffset::from(0)]),
             )?;
             assert_eq!(
@@ -24423,6 +26745,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             };
             let info = |assignment| StorageModuleInfo {
                 id: 0,
@@ -24692,18 +27015,19 @@ mod tests {
             ..NodeConfig::testing()
         };
         let config = Config::new_with_random_peer_id(node_config);
-        let storage = StorageModule::new(&crc_hold_info(tmp_dir.path()), &config)?;
+        let storage = StorageModule::new(&crc_hold_info(tmp_dir.path(), &config), &config)?;
         Ok((tmp_dir, config, storage))
     }
 
-    fn crc_hold_info(dir: &std::path::Path) -> StorageModuleInfo {
+    fn crc_hold_info(dir: &std::path::Path, config: &Config) -> StorageModuleInfo {
         StorageModuleInfo {
             id: 0,
             partition_assignment: Some(irys_types::partition::PartitionAssignment {
                 ledger_id: Some(DataLedger::Submit.into()),
                 slot_index: Some(0),
-                miner_address: irys_types::IrysAddress::from([0xAA; 20]),
+                miner_address: config.node_config.miner_address(),
                 partition_hash: H256::repeat_byte(0x11),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             }),
             submodules: vec![(partition_chunk_offset_ii!(0, 3), dir.join("hdd0"))],
         }
@@ -24761,10 +27085,10 @@ mod tests {
         storage: &StorageModule,
         offset: PartitionChunkOffset,
     ) -> eyre::Result<()> {
-        let (root, _) = storage
+        let (commitment, _, _) = storage
             .data_root_and_tx_offset_at(offset)?
             .ok_or_else(|| eyre!("old placement missing"))?;
-        let infos = storage.collect_data_root_infos(root)?;
+        let infos = storage.collect_data_root_infos(commitment)?;
         let info = infos
             .0
             .iter()
@@ -24782,7 +27106,7 @@ mod tests {
                 - 1)
             .min(i64::try_from(storage.partition_chunks())? - 1),
         )?);
-        storage.clear_data_root_infos_in_range(start, end, &[root])?;
+        storage.clear_data_root_infos_in_range(start, end, &[commitment])?;
         for (range, submodule) in storage.submodules.overlapping(ii(start, end)) {
             submodule.db.update(|tx| {
                 tx.clear_tx_coverage_in_ranges(&[(start.max(range.start()), end.min(range.end()))])
@@ -24904,6 +27228,62 @@ mod tests {
         Ok(())
     }
 
+    /// Bytes copied before a packing change are not served under the new packing.
+    /// Same hash and miner. The pause is after the body read, so the assignment
+    /// can change before the serve labels those bytes.
+    #[test]
+    fn serve_drops_chunks_when_the_assignment_changes_during_the_read() -> eyre::Result<()> {
+        let (tmp, _config, storage, ..) = settle_data_offset("serve_packing_change", 0)?;
+        let _tmp = tmp;
+        let storage = Arc::new(storage);
+        let offset = PartitionChunkOffset::from(0);
+        let before = storage.partition_assignment().expect("assigned");
+        let next_packing = match before.packing {
+            PartitionPacking::Sha256Matrix { iterations } => PartitionPacking::Sha256Matrix {
+                iterations: iterations + 1,
+            },
+        };
+        assert_ne!(next_packing, before.packing);
+
+        storage.pause_next_serve_after_body_read();
+        let reading = Arc::clone(&storage);
+        let (tx_serve, rx_serve) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| -> eyre::Result<()> {
+            let _release = SyncPauseRelease(&storage);
+            scope.spawn(move || {
+                let _ = tx_serve.send(reading.generate_full_chunks(offset, offset));
+            });
+            eyre::ensure!(
+                storage.wait_for_sync_pause(Duration::from_secs(5)),
+                "serve did not pause after the body read"
+            );
+            storage.assign_partition(
+                PartitionAssignment {
+                    packing: next_packing,
+                    ..before
+                },
+                2,
+            )?;
+            assert_eq!(
+                storage
+                    .partition_assignment()
+                    .map(|assignment| assignment.packing),
+                Some(next_packing),
+                "the assignment packing did not change before the serve continued"
+            );
+            drop(_release);
+            let served = rx_serve
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| eyre::eyre!("serve did not finish"))??;
+            eyre::ensure!(
+                served.is_empty(),
+                "bytes read before the packing change were labeled with the new packing: {served:?}"
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// A durable point for a different offset does not retire this offset's
     /// copied bytes. The re-read still sees the checksum they matched.
     #[test]
@@ -24990,6 +27370,9 @@ mod tests {
                     slot_index: Some(0),
                     miner_address: config.node_config.miner_address(),
                     partition_hash: H256::repeat_byte(0x11),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 }),
                 submodules: vec![(partition_chunk_offset_ii!(0, 3), tmp.path().join("hdd0"))],
             },
@@ -25165,7 +27548,7 @@ mod tests {
         let (_second, root2) = index_pattern(&storage, &[0x22], 1)?;
         let placed = storage.data_root_and_tx_offset_at(offset)?;
         eyre::ensure!(
-            placed.as_ref().map(|(root, _)| *root) == Some(root2),
+            placed.as_ref().map(|(_, root, _)| *root) == Some(root2),
             "{engine:?} placement did not move to the new root"
         );
         let after_index = storage.generate_full_chunk(offset)?;
@@ -25309,7 +27692,7 @@ mod tests {
     }
 
     fn reopen_crc_module(tmp: &std::path::Path, config: &Config) -> eyre::Result<StorageModule> {
-        StorageModule::new(&crc_hold_info(tmp), config)
+        StorageModule::new(&crc_hold_info(tmp, config), config)
     }
 
     /// Reload must not treat the offset as durable data or serve a proof.
@@ -25838,12 +28221,13 @@ mod tests {
         Ok(())
     }
 
-    fn capacity_assignment() -> irys_types::partition::PartitionAssignment {
+    fn capacity_assignment(config: &Config) -> irys_types::partition::PartitionAssignment {
         irys_types::partition::PartitionAssignment {
             ledger_id: None,
             slot_index: None,
             miner_address: irys_types::IrysAddress::from([0xAA; 20]),
             partition_hash: H256::repeat_byte(0x11),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }
     }
 
@@ -25869,7 +28253,7 @@ mod tests {
     /// interval is still `Uninitialized`. That occupy must not queue `Data`.
     #[test]
     fn occupy_after_reset_does_not_pack_pending_entropy() -> eyre::Result<()> {
-        let (_tmp, _config, storage, unpacked, ..) = settle_data_offset("occupy_reset_pending", 0)?;
+        let (_tmp, config, storage, unpacked, ..) = settle_data_offset("occupy_reset_pending", 0)?;
         let offset = PartitionChunkOffset::from(0);
         let hash = H256::repeat_byte(0x11);
         storage.pause_next_sync_at(SyncPausePoint::AfterOccupyResolved);
@@ -25881,10 +28265,18 @@ mod tests {
                 "occupy did not pause after resolving placements"
             );
             storage_ref
-                .reset_with_assignment(Some(capacity_assignment()), 1)
+                .reset_with_assignment(Some(capacity_assignment(&config)), 1)
                 .expect("reset");
             assert_eq!(
-                storage_ref.write_entropy_chunk(offset, vec![0x22; 32], hash),
+                storage_ref.write_entropy_chunk(
+                    offset,
+                    vec![0x22; 32],
+                    entropy_identity_for(
+                        storage_ref,
+                        hash,
+                        storage_ref.packing().expect("assigned packing")
+                    )
+                ),
                 EntropyWrite::Queued
             );
             assert_eq!(
@@ -25915,7 +28307,7 @@ mod tests {
     /// The index is gone. The occupy must not pack over that entropy.
     #[test]
     fn occupy_after_reset_does_not_pack_synced_entropy() -> eyre::Result<()> {
-        let (_tmp, _config, storage, unpacked, ..) = settle_data_offset("occupy_reset_synced", 0)?;
+        let (_tmp, config, storage, unpacked, ..) = settle_data_offset("occupy_reset_synced", 0)?;
         let offset = PartitionChunkOffset::from(0);
         let hash = H256::repeat_byte(0x11);
         storage.pause_next_sync_at(SyncPausePoint::AfterOccupyResolved);
@@ -25927,10 +28319,18 @@ mod tests {
                 "occupy did not pause after resolving placements"
             );
             storage_ref
-                .reset_with_assignment(Some(capacity_assignment()), 1)
+                .reset_with_assignment(Some(capacity_assignment(&config)), 1)
                 .expect("reset");
             assert_eq!(
-                storage_ref.write_entropy_chunk(offset, vec![0x22; 32], hash),
+                storage_ref.write_entropy_chunk(
+                    offset,
+                    vec![0x22; 32],
+                    entropy_identity_for(
+                        storage_ref,
+                        hash,
+                        storage_ref.packing().expect("assigned packing")
+                    )
+                ),
                 EntropyWrite::Queued
             );
             storage_ref.sync_pending_chunks().expect("entropy sync");

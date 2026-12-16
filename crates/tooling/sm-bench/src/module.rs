@@ -120,6 +120,7 @@ pub(crate) fn open_module(request: OpenRequest<'_>) -> eyre::Result<OpenedModule
             miner_address: config.node_config.miner_address(),
             ledger_id: Some(u32::from(DataLedger::Publish)),
             slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }),
         submodules: vec![(
             partition_chunk_offset_ii!(0, request.partition_chunks - 1),

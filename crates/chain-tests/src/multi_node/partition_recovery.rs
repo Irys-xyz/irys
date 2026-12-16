@@ -4,9 +4,8 @@ use irys_config::submodules::StorageSubmodulesConfig;
 use irys_domain::ChunkType;
 use irys_storage::ii;
 use irys_types::{
-    BoundedFee, DataLedger, DataTransaction, H256, LedgerChunkOffset, NodeConfig,
-    PartitionChunkOffset, UnixTimestamp, hardfork_config::Cascade, hardfork_config::Delta,
-    irys::IrysSigner,
+    BoundedFee, DataLedger, DataTransaction, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
+    UnixTimestamp, hardfork_config::Cascade, hardfork_config::Delta, irys::IrysSigner,
 };
 use irys_vdf::first_divergent_boundary;
 use tracing::info;
@@ -22,8 +21,8 @@ use tracing::info;
 ///
 /// Verifies on genesis:
 ///   - Shared offsets 0–2: data_root + path hashes preserved
-///   - Orphaned offsets 3–5: Uninitialized, genesis's unique data_roots cleared
-///   - Re-indexed offsets 3–5: peer's unique data_roots present after re-migration
+///   - Orphaned offsets 3–5: Uninitialized, genesis's unique data_commitments cleared
+///   - Re-indexed offsets 3–5: peer's unique data_commitments present after re-migration
 ///   - Supply state matches new canonical chain
 #[test_log::test(tokio::test)]
 async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
@@ -392,7 +391,7 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
     info!("Chain linkage verified across recovery boundary");
 
     // ── Common ancestor data preserved (offsets 0–2) ──
-    // Shared tx data_roots should still be indexed
+    // Shared tx data_commitments should still be indexed
     let shared_txs: Vec<(DataLedger, &DataTransaction)> = vec![
         (DataLedger::Submit, &shared_publish_tx),
         (DataLedger::OneYear, &shared_one_year_tx),
@@ -400,7 +399,7 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
     ];
     for (ledger, tx) in &shared_txs {
         assert!(
-            has_data_root_in_storage_module(&genesis, *ledger, 0, tx.header.data_root),
+            has_data_root_in_storage_module(&genesis, *ledger, 0, &tx.header),
             "{:?}: shared tx data_root should still be indexed after recovery",
             ledger
         );
@@ -425,7 +424,6 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
         if let Some(packed) = genesis.get_chunk(DataLedger::Submit, offset).await {
             let unpacked = irys_packing::unpack(
                 &packed,
-                genesis.node_ctx.config.consensus.entropy_packing_iterations,
                 genesis.node_ctx.config.consensus.chunk_size as usize,
                 genesis.node_ctx.config.consensus.chain_id,
             )
@@ -445,7 +443,7 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
     ];
     for (ledger, tx) in &genesis_orphaned_txs {
         assert!(
-            !has_data_root_in_storage_module(&genesis, *ledger, 0, tx.header.data_root),
+            !has_data_root_in_storage_module(&genesis, *ledger, 0, &tx.header),
             "{:?}: genesis orphaned tx data_root should be CLEARED after recovery",
             ledger
         );
@@ -463,10 +461,9 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
         (DataLedger::ThirtyDay, &peer_thirty_day_tx),
     ];
     for (ledger, tx) in &peer_unique_txs {
-        let data_root = tx.header.data_root;
         let mut found = false;
         for _ in 0..seconds_to_wait {
-            if has_data_root_in_storage_module(&genesis, *ledger, 0, data_root) {
+            if has_data_root_in_storage_module(&genesis, *ledger, 0, &tx.header) {
                 found = true;
                 break;
             }
@@ -518,8 +515,9 @@ fn has_data_root_in_storage_module(
     node: &IrysNodeTest<irys_chain::IrysNodeCtx>,
     ledger: DataLedger,
     slot_index: usize,
-    data_root: H256,
+    header: &irys_types::DataTransactionHeader,
 ) -> bool {
+    let data_commitment = header.data_commitment(&node.node_ctx.config.data_tree_geometry());
     let sms = node.node_ctx.storage_modules_guard.read();
     for sm in sms.iter() {
         let Some(pa) = sm.partition_assignment() else {
@@ -527,7 +525,7 @@ fn has_data_root_in_storage_module(
         };
         if pa.ledger_id == Some(ledger.into()) && pa.slot_index == Some(slot_index) {
             let result = sm.query_submodule_db_by_offset(PartitionChunkOffset::from(0), |tx| {
-                tx.get_data_root_infos_for_data_root(data_root)
+                tx.get_data_root_infos_for_commitment(data_commitment)
             });
             return matches!(result, Ok(Some(infos)) if !infos.0.is_empty());
         }

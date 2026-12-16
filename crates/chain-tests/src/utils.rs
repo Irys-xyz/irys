@@ -169,7 +169,7 @@ pub fn resolve_time_mode(override_mode: Option<TimeMode>) -> (TimeMode, String) 
 pub fn plant_canonical_block(
     db: &DatabaseProvider,
     height: u64,
-    ledgers: Vec<(DataLedger, Vec<H256>)>,
+    ledgers: Vec<(DataLedger, Vec<H256>, u64)>,
 ) -> eyre::Result<H256> {
     use irys_database::{insert_block_header, tables::MigratedBlockHashes};
     use irys_types::DataTransactionLedger;
@@ -180,11 +180,11 @@ pub fn plant_canonical_block(
     header.block_hash = H256::random();
     header.data_ledgers = ledgers
         .into_iter()
-        .map(|(id, tx_ids)| DataTransactionLedger {
+        .map(|(id, tx_ids, total_chunks)| DataTransactionLedger {
             ledger_id: id as u32,
             tx_root: H256::zero(),
             tx_ids: H256List(tx_ids),
-            total_chunks: 0,
+            total_chunks,
             expires: None,
             proofs: None,
             required_proof_count: None,
@@ -1750,24 +1750,27 @@ impl IrysNodeTest<IrysNodeCtx> {
         num_proofs: usize,
     ) -> eyre::Result<()> {
         let seconds = coverage_adjusted_timeout(seconds);
+        let deadline = Instant::now() + Duration::from_secs(seconds as u64);
         tracing::info!(
             "waiting up to {} seconds for unconfirmed_promotions: {:?}",
             seconds,
             unconfirmed_promotions
         );
-        let mut last_have = 0_usize;
-        let mut last_header_found = false;
-        for _ in 1..=seconds {
+        let mut last_have: usize;
+        let mut last_header_found: bool;
+        let mut last_request_error: Option<(H256, String)> = None;
+        let api_client = self.get_api_client();
+        'wait: loop {
             // Do we have any unconfirmed promotions?
             if unconfirmed_promotions.is_empty() {
                 // if not return as we are done
                 return Ok(());
             }
 
-            // Snapshot ingress proofs from the cache DB into a map by data_root.
+            // Snapshot ingress proofs from the cache DB into a map by data_commitment.
             // IngressProofs lives in the cache env after the V3->V4 split, so
             // we open a read transaction against the cache env explicitly.
-            let ingress_proofs_by_root = self
+            let ingress_proofs_by_tx = self
                 .node_ctx
                 .db
                 .view_cache(|tx| walk_all::<IngressProofs, _>(tx.inner()))
@@ -1776,8 +1779,8 @@ impl IrysNodeTest<IrysNodeCtx> {
                 .into_iter()
                 .fold(
                     HashMap::new(),
-                    |mut map: HashMap<_, Vec<_>>, (data_root, proof)| {
-                        map.entry(data_root).or_default().push(proof);
+                    |mut map: HashMap<_, Vec<_>>, (data_commitment, proof)| {
+                        map.entry(data_commitment).or_default().push(proof);
                         map
                     },
                 );
@@ -1793,6 +1796,7 @@ impl IrysNodeTest<IrysNodeCtx> {
 
             // Track which txids have met the required number of proofs
             let mut to_remove: HashSet<H256> = HashSet::new();
+            let mut request_timed_out = false;
             last_have = 0;
             last_header_found = false;
 
@@ -1801,15 +1805,47 @@ impl IrysNodeTest<IrysNodeCtx> {
                     continue;
                 };
                 last_header_found = true;
-                let n = ingress_proofs_by_root
-                    .get(&tx_header.data_root)
-                    .map(Vec::len)
+                let data_commitment =
+                    tx_header.data_commitment(&self.node_ctx.config.data_tree_geometry());
+                let tx_id = to_check[idx];
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    request_timed_out = true;
+                    break;
+                };
+                let status = match tokio::time::timeout(
+                    remaining,
+                    api_client.get_ingress_status(self.get_peer_addr(), tx_id),
+                )
+                .await
+                {
+                    Ok(Ok(status)) => status,
+                    Ok(Err(error)) => {
+                        last_request_error = Some((tx_id, error.to_string()));
+                        continue;
+                    }
+                    Err(error) => {
+                        last_request_error = Some((tx_id, error.to_string()));
+                        request_timed_out = true;
+                        break;
+                    }
+                };
+                let n = status
+                    .as_ref()
+                    .and_then(|status| status.coverage.as_ref())
+                    .map(|coverage| {
+                        usize::try_from(coverage.lowest_chunk_coverage).unwrap_or(usize::MAX)
+                    })
                     .unwrap_or(0);
                 last_have = n;
-                if n >= num_proofs {
-                    if let Some(tx_proofs) = ingress_proofs_by_root.get(&tx_header.data_root) {
+                if ingress_status_satisfies_wait(status.as_ref(), num_proofs) {
+                    if let Some(tx_proofs) = ingress_proofs_by_tx.get(&tx_header.id) {
                         for ingress_proof in tx_proofs.iter() {
-                            assert_eq!(ingress_proof.proof.data_root, tx_header.data_root);
+                            assert_eq!(
+                                ingress_proof
+                                    .proof
+                                    .data_commitment(&self.node_ctx.config.data_tree_geometry())?,
+                                data_commitment
+                            );
                             tracing::info!(
                                 "proof {} signer: {}",
                                 ingress_proof.proof.id(),
@@ -1823,15 +1859,32 @@ impl IrysNodeTest<IrysNodeCtx> {
 
             // Remove satisfied txids and early-exit if none remain
             if !to_remove.is_empty() {
-                unconfirmed_promotions.retain(|id| !to_remove.contains(id));
+                remove_satisfied_ingress_waits(&mut unconfirmed_promotions, &to_remove);
             }
             if unconfirmed_promotions.is_empty() {
                 return Ok(());
             }
-            if mine_blocks {
-                self.mine_block().await?;
+            if request_timed_out {
+                break 'wait;
             }
-            sleep(Duration::from_secs(1)).await;
+            if mine_blocks {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break 'wait;
+                };
+                match tokio::time::timeout(remaining, self.mine_block()).await {
+                    Ok(result) => {
+                        result?;
+                    }
+                    Err(_) => {
+                        self.stop_test_mining()?;
+                        break 'wait;
+                    }
+                }
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            sleep(Duration::from_secs(1).min(remaining)).await;
 
             if last_have == 0 && !last_header_found {
                 tracing::debug!(
@@ -1841,8 +1894,12 @@ impl IrysNodeTest<IrysNodeCtx> {
             }
         }
 
+        let last_error = last_request_error.map_or_else(
+            || "none".to_string(),
+            |(tx_id, error)| format!("tx {tx_id}: {error}"),
+        );
         Err(eyre::eyre!(
-            "Failed waiting {num_proofs} for ingress proofs (have {last_have}, header_found={last_header_found}). Waited {seconds} seconds"
+            "Failed waiting for {num_proofs} ingress proof coverage (have {last_have}, header_found={last_header_found}, pending_tx_ids={unconfirmed_promotions:?}, last_request_error={last_error}). Waited {seconds} seconds"
         ))
     }
 
@@ -1962,10 +2019,16 @@ impl IrysNodeTest<IrysNodeCtx> {
             .unwrap();
         let height = self.get_max_difficulty_block().height;
         self.node_ctx.start_mining()?;
-        let _block_hash = self
+        let wait_result = self
             .wait_for_block_at_height(height + num_blocks as u64, 60 * num_blocks)
-            .await?;
-        // stop mining immediately after reaching the correct height
+            .await;
+        let stop_mining_result = self.stop_test_mining();
+        wait_result?;
+        stop_mining_result
+    }
+
+    fn stop_test_mining(&self) -> eyre::Result<()> {
+        // Stop mining immediately after reaching the correct height or timing out.
         let stop_mining_result = self.node_ctx.stop_mining();
         // Keep the test mining guard active at Some(0) to avoid a queued SolutionFound
         // being accepted after stop_mining but before the guard is reset. The next call
@@ -3059,12 +3122,13 @@ impl IrysNodeTest<IrysNodeCtx> {
                         .chunk_size;
                     let expected_chunks = tx_header.data_size.div_ceil(chunk_size);
                     for i in 0..expected_chunks {
-                        // Read chunk directly from sender's DB cache by data_root + tx-relative offset
+                        // Read chunk directly from sender's DB cache by data_commitment + tx-relative offset
                         let tx_chunk_offset = irys_types::TxChunkOffset::from(i as u32);
                         let cached = self.node_ctx.db.view_cache_eyre(|tx| {
                             irys_database::cached_chunk_by_chunk_offset(
                                 tx,
-                                tx_header.data_root,
+                                tx_header
+                                    .data_commitment(&self.node_ctx.config.data_tree_geometry()),
                                 tx_chunk_offset,
                             )
                         })?;
@@ -3078,7 +3142,8 @@ impl IrysNodeTest<IrysNodeCtx> {
                                 bytes,
                                 tx_offset: tx_chunk_offset,
                             };
-                            let verify_data_root = unpacked.data_root;
+                            let verify_data_commitment = unpacked
+                                .data_commitment(&peer.node_ctx.config.data_tree_geometry());
                             let verify_tx_offset = unpacked.tx_offset;
 
                             let (ctx, crx) = tokio::sync::oneshot::channel();
@@ -3089,6 +3154,7 @@ impl IrysNodeTest<IrysNodeCtx> {
                                     unpacked,
                                     Some(ctx),
                                     None,
+                                    irys_actors::ChunkIngressSource::Sent,
                                 ))
                                 .expect("failed to send chunk to chunk_ingress");
                             crx.await
@@ -3102,7 +3168,7 @@ impl IrysNodeTest<IrysNodeCtx> {
                                     let got = peer.node_ctx.db.view_cache_eyre(|tx| {
                                         irys_database::cached_chunk_by_chunk_offset(
                                             tx,
-                                            verify_data_root,
+                                            verify_data_commitment,
                                             verify_tx_offset,
                                         )
                                     })?;
@@ -3272,7 +3338,9 @@ impl IrysNodeTest<IrysNodeCtx> {
         let chunk = UnpackedChunk {
             data_root: tx.header.data_root,
             data_size: tx.header.data_size,
-            data_path: Base64(tx.proofs[chunk_index].proof.clone()),
+            data_path: tx
+                .chunk_proof(TxChunkOffset::from(u32::try_from(chunk_index).unwrap()))
+                .unwrap(),
             bytes: Base64(chunks[chunk_index].to_vec()),
             tx_offset: TxChunkOffset::from(chunk_index as u32),
         };
@@ -3303,7 +3371,7 @@ impl IrysNodeTest<IrysNodeCtx> {
         debug!("chunk_index: {:?}", chunk_index);
         assert_eq!(status, reqwest::StatusCode::OK);
         let offset = TxChunkOffset::from(u32::try_from(chunk_index).expect("chunk index fits u32"));
-        self.wait_until_chunk_accepted(tx.header.data_root, offset, 10)
+        self.wait_until_chunk_accepted(tx.header.data_root, tx.header.data_size, offset, 10)
             .await
             .expect("chunk accepted after POST /v1/chunk 200");
     }
@@ -3311,9 +3379,15 @@ impl IrysNodeTest<IrysNodeCtx> {
     pub async fn wait_until_chunk_accepted(
         &self,
         data_root: irys_types::DataRoot,
+        data_size: u64,
         tx_offset: TxChunkOffset,
         timeout_secs: usize,
     ) -> eyre::Result<()> {
+        let data_commitment = irys_types::data_tree::data_commitment(
+            &self.node_ctx.config.data_tree_geometry(),
+            data_root,
+            data_size,
+        );
         let timeout_secs = coverage_adjusted_timeout(timeout_secs);
         let delay = Duration::from_millis(50);
         let max_attempts = timeout_secs.saturating_mul(20);
@@ -3321,15 +3395,14 @@ impl IrysNodeTest<IrysNodeCtx> {
             if self
                 .node_ctx
                 .chunk_ingress_state
-                .pending_contains(data_root, tx_offset)
+                .pending_contains(data_commitment, tx_offset)
                 .await
             {
                 return Ok(());
             }
-            let cached = self
-                .node_ctx
-                .db
-                .view_cache_eyre(|tx| cached_chunk_by_chunk_offset(tx, data_root, tx_offset))?;
+            let cached = self.node_ctx.db.view_cache_eyre(|tx| {
+                cached_chunk_by_chunk_offset(tx, data_commitment, tx_offset)
+            })?;
             if cached.is_some() {
                 return Ok(());
             }
@@ -3337,7 +3410,7 @@ impl IrysNodeTest<IrysNodeCtx> {
                 if self
                     .node_ctx
                     .chunk_provider
-                    .get_chunk_by_data_root(ledger, data_root, tx_offset)?
+                    .get_chunk_by_commitment(ledger, data_commitment, tx_offset)?
                     .is_some()
                 {
                     return Ok(());
@@ -3447,7 +3520,6 @@ impl IrysNodeTest<IrysNodeCtx> {
 
         let unpacked_chunk = unpack(
             &packed_chunk,
-            self.node_ctx.config.consensus.entropy_packing_iterations,
             self.node_ctx.config.consensus.chunk_size as usize,
             self.node_ctx.config.consensus.chain_id,
         )
@@ -3697,7 +3769,7 @@ impl IrysNodeTest<IrysNodeCtx> {
         Ok(price_info)
     }
 
-    pub async fn ingest_ingress_proof(&self, ingress_proof: IngressProof) -> eyre::Result<()> {
+    pub async fn ingest_ingress_proof(&self, ingress_proof: IngressProof) -> eyre::Result<bool> {
         let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
         self.node_ctx.service_senders.chunk_ingress.send_traced(
             irys_actors::ChunkIngressMessage::IngestIngressProof(ingress_proof, oneshot_tx),
@@ -4169,6 +4241,23 @@ impl IrysNodeTest<IrysNodeCtx> {
         resp_rx.await??;
         Ok(())
     }
+}
+
+fn ingress_status_satisfies_wait(
+    status: Option<&routes::tx::IngressStatus>,
+    required_coverage: usize,
+) -> bool {
+    status.is_some_and(|status| {
+        status.promotion_height.is_some()
+            || status.coverage.as_ref().is_some_and(|coverage| {
+                usize::try_from(coverage.lowest_chunk_coverage).unwrap_or(usize::MAX)
+                    >= required_coverage
+            })
+    })
+}
+
+fn remove_satisfied_ingress_waits(pending: &mut Vec<H256>, satisfied: &HashSet<H256>) {
+    pending.retain(|tx_id| !satisfied.contains(tx_id));
 }
 
 pub async fn solution_context(node_ctx: &IrysNodeCtx) -> Result<SolutionContext, eyre::Error> {
@@ -4682,7 +4771,9 @@ pub async fn post_chunk<T, B>(
     let chunk = UnpackedChunk {
         data_root: tx.header.data_root,
         data_size: tx.header.data_size,
-        data_path: Base64(tx.proofs[chunk_index].proof.clone()),
+        data_path: tx
+            .chunk_proof(TxChunkOffset::from(u32::try_from(chunk_index).unwrap()))
+            .unwrap(),
         bytes: Base64(chunks[chunk_index].to_vec()),
         tx_offset: TxChunkOffset::from(chunk_index as u32),
     };
@@ -4892,7 +4983,6 @@ pub async fn verify_published_chunk<T, B>(
     if let Some(packed_chunk) = get_chunk(&app, DataLedger::Publish, chunk_offset).await {
         let unpacked_chunk = unpack(
             &packed_chunk,
-            config.consensus.entropy_packing_iterations,
             config.consensus.chunk_size as usize,
             config.consensus.chain_id,
         )
@@ -4955,7 +5045,39 @@ pub fn build_sealed_block(
 
 #[cfg(test)]
 mod time_mode_tests {
-    use super::{TimeMode, resolve_time_mode};
+    use super::{
+        TimeMode, ingress_status_satisfies_wait, remove_satisfied_ingress_waits, resolve_time_mode,
+    };
+    use std::collections::HashSet;
+
+    #[test]
+    fn completed_ingress_wait_is_removed_before_timeout_report() {
+        let completed = irys_types::H256::repeat_byte(1);
+        let timed_out = irys_types::H256::repeat_byte(2);
+        let mut pending = vec![completed, timed_out];
+
+        remove_satisfied_ingress_waits(&mut pending, &HashSet::from([completed]));
+
+        assert_eq!(pending, vec![timed_out]);
+    }
+
+    #[test]
+    fn promoted_status_satisfies_an_ingress_proof_wait() {
+        let status = irys_api_server::routes::tx::IngressStatus {
+            tx_id: irys_types::H256::random(),
+            data_root: irys_types::DataRoot::default(),
+            as_of_block_height: 7,
+            as_of_block_hash: irys_types::H256::random(),
+            promotion_height: Some(7),
+            proofs: None,
+            requirements: None,
+            remaining: None,
+            proof_requirements_met: None,
+            coverage: None,
+        };
+
+        assert!(ingress_status_satisfies_wait(Some(&status), 1));
+    }
 
     #[test]
     fn override_wins_over_default() {

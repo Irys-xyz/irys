@@ -1,5 +1,5 @@
 use crate::error::{GeometryError, SizeError, VerifyError};
-use crate::geometry::{Geometry, MAX_SEGMENTS_PER_CHUNK};
+use crate::geometry::{Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK};
 use crate::shape::depth;
 use crate::size_witness;
 use crate::types::{DataCommitment, HASH_SIZE};
@@ -9,69 +9,55 @@ use rstest::rstest;
 #[test]
 fn presets_match_new() {
     // spec §2: the literals below are the mainnet and `testing()` parameter table.
-    assert_eq!(
-        Geometry::MAINNET,
-        Geometry::new(262_144, 64, 20_971_520).unwrap()
-    );
-    assert_eq!(Geometry::TESTING, Geometry::new(32, 4, 20_971_520).unwrap());
+    assert_eq!(Geometry::MAINNET, Geometry::new(262_144, 64).unwrap());
+    assert_eq!(Geometry::TESTING, Geometry::new(32, 4).unwrap());
     assert_eq!(Geometry::MAINNET.segment_size(), 4_096);
     assert_eq!(Geometry::MAINNET.height(), 6);
     assert_eq!(Geometry::TESTING.segment_size(), 8);
     assert_eq!(Geometry::TESTING.height(), 2);
     assert_eq!(Geometry::MAINNET.chunk_size(), 262_144);
     assert_eq!(Geometry::MAINNET.segments_per_chunk(), 64);
-    assert_eq!(Geometry::MAINNET.max_data_tx_chunks(), 20_971_520);
-    assert_eq!(Geometry::MAINNET.max_data_size(), 262_144 * 20_971_520);
+    assert_eq!(
+        Geometry::MAINNET.max_data_size(),
+        262_144 * u64::from(MAX_CHUNK_COUNT)
+    );
 }
 
 #[test]
 fn segments_per_chunk_of_one_is_allowed() {
     // Any multiple of one segment. Height is 0 because `h = log2(1)` (spec §2).
     const CHUNK_SIZE: u64 = 8;
-    const MAX_CHUNKS: u32 = 4;
-    let geometry = Geometry::new(CHUNK_SIZE, 1, MAX_CHUNKS).unwrap();
+    let geometry = Geometry::new(CHUNK_SIZE, 1).unwrap();
     assert_eq!(geometry.height(), 0);
     assert_eq!(geometry.segment_size(), CHUNK_SIZE);
 }
 
-// Rejected `Geometry::new` inputs (spec §2). `1 << 63` times 3 does not fit `u64`.
+// Rejected `Geometry::new` inputs (spec §2).
 #[rstest]
-#[case(Geometry::TESTING.chunk_size(), 0, 1, GeometryError::SegmentsPerChunk { segments_per_chunk: 0 })]
-#[case(Geometry::TESTING.chunk_size(), 3, 1, GeometryError::SegmentsPerChunk { segments_per_chunk: 3 })]
+#[case(Geometry::TESTING.chunk_size(), 0, GeometryError::SegmentsPerChunk { segments_per_chunk: 0 })]
+#[case(Geometry::TESTING.chunk_size(), 3, GeometryError::SegmentsPerChunk { segments_per_chunk: 3 })]
 #[case(
     u64::from(MAX_SEGMENTS_PER_CHUNK) * 2,
     MAX_SEGMENTS_PER_CHUNK * 2,
-    1,
     GeometryError::SegmentsPerChunk { segments_per_chunk: MAX_SEGMENTS_PER_CHUNK * 2 }
 )]
-#[case(0, 1, 1, GeometryError::ChunkSizeZero)]
+#[case(0, 1, GeometryError::ChunkSizeZero)]
 #[case(
     Geometry::TESTING.chunk_size() - 2,
     Geometry::TESTING.segments_per_chunk(),
-    1,
     GeometryError::ChunkSizeNotMultiple {
         chunk_size: Geometry::TESTING.chunk_size() - 2,
         segments_per_chunk: Geometry::TESTING.segments_per_chunk(),
     }
 )]
-#[case(
-    Geometry::TESTING.chunk_size(),
-    Geometry::TESTING.segments_per_chunk(),
-    0,
-    GeometryError::MaxChunksZero
-)]
-#[case(1 << 63, 1, 3, GeometryError::MaxDataSizeOverflow)]
-#[case(u64::MAX, 1, 2, GeometryError::MaxDataSizeOverflow)]
+#[case((u64::MAX / u64::from(MAX_CHUNK_COUNT)) + 1, 1, GeometryError::MaxDataSizeOverflow)]
+#[case(u64::MAX, 1, GeometryError::MaxDataSizeOverflow)]
 fn geometry_new_rejects(
     #[case] chunk_size: u64,
     #[case] segments_per_chunk: u32,
-    #[case] max_chunks: u32,
     #[case] expect: GeometryError,
 ) {
-    assert_eq!(
-        Geometry::new(chunk_size, segments_per_chunk, max_chunks),
-        Err(expect)
-    );
+    assert_eq!(Geometry::new(chunk_size, segments_per_chunk), Err(expect));
 }
 
 #[test]
@@ -126,36 +112,18 @@ fn lengths_follow_the_spec() {
     );
 }
 
-/// Greatest `max_data_size` at [`MAX_SEGMENTS_PER_CHUNK`].
-///
-/// `chunk_size` is the greatest multiple of the segment count. One chunk is the
-/// greatest product: any larger chunk count forces a smaller `chunk_size`.
-fn largest_accepted_geometry() -> Geometry {
-    let segments_per_chunk = MAX_SEGMENTS_PER_CHUNK;
-    let segment_count = u64::from(segments_per_chunk);
-    let chunk_size = u64::MAX - (u64::MAX % segment_count);
-    const ONE_CHUNK: u32 = 1;
-    Geometry::new(chunk_size, segments_per_chunk, ONE_CHUNK)
-        .expect("one chunk of the greatest multiple fits u64")
-}
-
 /// `u32::MAX` chunks and the greatest `chunk_size` whose product still fits,
 /// at [`MAX_SEGMENTS_PER_CHUNK`]. The last chunk index times `chunk_size` is the
 /// largest product `chunk_len` forms at this segment count.
 fn geometry_at_max_chunk_count() -> Geometry {
     let segments_per_chunk = MAX_SEGMENTS_PER_CHUNK;
-    let max_data_tx_chunks = u32::MAX;
     let segment_count = u64::from(segments_per_chunk);
-    let largest_chunk_size = u64::MAX / u64::from(max_data_tx_chunks);
+    let largest_chunk_size = u64::MAX / u64::from(MAX_CHUNK_COUNT);
     let chunk_size = largest_chunk_size - (largest_chunk_size % segment_count);
-    let geometry = Geometry::new(chunk_size, segments_per_chunk, max_data_tx_chunks)
+    let geometry = Geometry::new(chunk_size, segments_per_chunk)
         .expect("max chunk count times this chunk size fits u64");
     assert_eq!(
-        Geometry::new(
-            chunk_size + segment_count,
-            segments_per_chunk,
-            max_data_tx_chunks
-        ),
+        Geometry::new(chunk_size + segment_count, segments_per_chunk),
         Err(GeometryError::MaxDataSizeOverflow)
     );
     geometry
@@ -173,7 +141,7 @@ fn last_indexes(geometry: &Geometry) -> (u64, u32, u32) {
 
 #[test]
 fn chunk_len_holds_for_the_last_chunk_of_the_extreme_geometries() {
-    for geometry in [largest_accepted_geometry(), geometry_at_max_chunk_count()] {
+    for geometry in [Geometry::MAINNET, geometry_at_max_chunk_count()] {
         let (data_size, chunk_index, _) = last_indexes(&geometry);
         assert_eq!(
             geometry.chunk_len(data_size, chunk_index).unwrap(),
@@ -184,7 +152,7 @@ fn chunk_len_holds_for_the_last_chunk_of_the_extreme_geometries() {
 
 #[test]
 fn segment_len_holds_for_the_last_segment_of_the_extreme_geometries() {
-    for geometry in [largest_accepted_geometry(), geometry_at_max_chunk_count()] {
+    for geometry in [Geometry::MAINNET, geometry_at_max_chunk_count()] {
         let (data_size, chunk_index, segment_index) = last_indexes(&geometry);
         assert_eq!(
             geometry
@@ -202,7 +170,7 @@ fn segment_len_holds_for_the_last_segment_of_the_extreme_geometries() {
 fn verify_segment_does_not_panic_on_the_extreme_geometries() {
     let commitment = DataCommitment::from([0x11; HASH_SIZE]);
 
-    let geometry = largest_accepted_geometry();
+    let geometry = Geometry::MAINNET;
     let (data_size, chunk_index, segment_index) = last_indexes(&geometry);
     // The last segment is `segment_size` bytes. That length does not fit a
     // test allocation. An empty slice fails the length check, which runs after

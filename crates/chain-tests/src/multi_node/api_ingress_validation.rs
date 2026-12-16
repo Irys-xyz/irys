@@ -676,6 +676,9 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
             price_info.term_fee.into(),
         )?;
         let tx = preheader_signer.sign_transaction(tx)?;
+        let data_commitment = tx
+            .header
+            .data_commitment(&genesis_node.node_ctx.config.data_tree_geometry());
         // A chunk must prove against its own root and size before it parks,
         // so the cap is filled with chunks that carry their real proofs.
         let mut chunks = tx.data_chunks()?;
@@ -694,7 +697,12 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
         }
         for offset in 0..preheader_cap {
             genesis_node
-                .wait_until_chunk_accepted(tx.header.data_root, TxChunkOffset::from(offset), 10)
+                .wait_until_chunk_accepted(
+                    tx.header.data_root,
+                    tx.header.data_size,
+                    TxChunkOffset::from(offset),
+                    10,
+                )
                 .await?;
         }
 
@@ -714,14 +722,14 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
             !genesis_node
                 .node_ctx
                 .chunk_ingress_state
-                .pending_contains(tx.header.data_root, TxChunkOffset::from(preheader_cap))
+                .pending_contains(data_commitment, TxChunkOffset::from(preheader_cap))
                 .await,
             "overflow pre-header chunk must not remain parked"
         );
         let overflow_cached = genesis_node.node_ctx.db.view_cache_eyre(|db_tx| {
             irys_database::cached_chunk_by_chunk_offset(
                 db_tx,
-                tx.header.data_root,
+                data_commitment,
                 TxChunkOffset::from(preheader_cap),
             )
         })?;

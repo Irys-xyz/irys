@@ -82,6 +82,9 @@ max_valid_chunks = 10000
 max_valid_submit_txs = 3000
 max_valid_commitment_addresses = 300
 max_commitments_per_address = 20
+max_pending_ingress_proofs = 4096
+max_pending_ingress_proofs_per_signer = 8
+max_pending_ingress_proofs_per_submit_assigned_signer = 64
 
 [vdf]
 parallel_verification_thread_limit = 1
@@ -96,6 +99,7 @@ token_price_safe_range = 0.1
 annual_cost_per_gb = 0.01
 decay_rate = 0.01
 chunk_size = 262144
+segments_per_chunk = 64
 block_migration_depth = 6
 block_tree_depth = 20
 num_chunks_in_partition = 60

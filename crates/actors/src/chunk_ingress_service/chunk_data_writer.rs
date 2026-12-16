@@ -1,8 +1,9 @@
 use dashmap::DashSet;
 use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
-use irys_database::{CacheChunkOutcome, cache_chunk_verified, store_ingress_data_hash};
-use irys_types::{ChunkPathHash, H256, IrysAddress, UnpackedChunk, generate_ingress_data_hash};
+use irys_database::{CacheChunkOutcome, cache_chunk_verified, store_signer_chunk_root};
+use irys_types::data_tree::Geometry;
+use irys_types::{ChunkKey, H256, IrysAddress, UnpackedChunk, generate_signer_chunk_root};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, warn};
@@ -18,12 +19,14 @@ struct PendingChunkWrite {
 ///
 /// Chunks are queued via [`queue_write`] and written in batches on a background
 /// task, reducing per-chunk MDBX transaction overhead on the hot ingress path.
-/// A [`DashSet`] tracks pending chunk hashes so the writer can detect
+/// A [`DashSet`] tracks pending chunk keys so the writer can detect
 /// in-flight duplicates without hitting the database.
 #[derive(Debug)]
 pub(crate) struct ChunkDataWriter {
     tx: mpsc::Sender<PendingChunkWrite>,
-    pending_hashes: Arc<DashSet<ChunkPathHash>>,
+    pending_chunk_keys: Arc<DashSet<ChunkKey>>,
+    /// Derives each chunk's `ChunkKey`.
+    geometry: Geometry,
 }
 
 pub(crate) struct QueuedChunkWrite {
@@ -46,43 +49,57 @@ impl ChunkDataWriter {
     pub(crate) fn spawn(
         db: DatabaseProvider,
         address: IrysAddress,
+        geometry: Geometry,
         buffer_size: usize,
         runtime_handle: &tokio::runtime::Handle,
     ) -> Self {
         let (tx, rx) = mpsc::channel(buffer_size.max(1));
-        let pending_hashes = Arc::new(DashSet::new());
+        let pending_chunk_keys = Arc::new(DashSet::new());
 
         let writer = BackgroundWriter {
             rx,
             db,
             address,
-            pending_hashes: Arc::clone(&pending_hashes),
+            geometry,
+            pending_chunk_keys: Arc::clone(&pending_chunk_keys),
             before_write: None,
         };
         runtime_handle.spawn(writer.run());
 
-        Self { tx, pending_hashes }
+        Self {
+            tx,
+            pending_chunk_keys,
+            geometry,
+        }
     }
 
+    /// A writer that runs `before_write` after it builds the batch and before
+    /// the cache transaction. Tests use it to drop a cache row in that window.
     #[cfg(test)]
     pub(super) fn spawn_with_before_write_for_test(
         db: DatabaseProvider,
         address: IrysAddress,
+        geometry: Geometry,
         buffer_size: usize,
         runtime_handle: &tokio::runtime::Handle,
         before_write: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(buffer_size.max(1));
-        let pending_hashes = Arc::new(DashSet::new());
+        let pending_chunk_keys = Arc::new(DashSet::new());
         let writer = BackgroundWriter {
             rx,
             db,
             address,
-            pending_hashes: Arc::clone(&pending_hashes),
+            geometry,
+            pending_chunk_keys: Arc::clone(&pending_chunk_keys),
             before_write: Some(before_write),
         };
         runtime_handle.spawn(writer.run());
-        Self { tx, pending_hashes }
+        Self {
+            tx,
+            pending_chunk_keys,
+            geometry,
+        }
     }
 
     /// A writer whose channel is already closed, so `queue_write` fails before
@@ -93,7 +110,8 @@ impl ChunkDataWriter {
         drop(rx);
         Self {
             tx,
-            pending_hashes: Arc::new(DashSet::new()),
+            pending_chunk_keys: Arc::new(DashSet::new()),
+            geometry: Geometry::TESTING,
         }
     }
 
@@ -101,14 +119,14 @@ impl ChunkDataWriter {
     ///
     /// Concurrent writes are still committed in shared MDBX batches, but each
     /// caller receives an acknowledgement for the batch containing its own
-    /// chunk. The returned handle also records whether the chunk hash was
+    /// chunk. The returned handle also records whether the chunk key was
     /// already pending (duplicate).
     pub(crate) async fn queue_write(
         &self,
         chunk: Arc<UnpackedChunk>,
     ) -> Result<QueuedChunkWrite, QueueError> {
-        let hash = chunk.chunk_path_hash();
-        let is_duplicate = !self.pending_hashes.insert(hash);
+        let chunk_key = chunk.chunk_key(&self.geometry);
+        let is_duplicate = !self.pending_chunk_keys.insert(chunk_key);
         let (done_tx, done_rx) = oneshot::channel();
         if self
             .tx
@@ -119,7 +137,7 @@ impl ChunkDataWriter {
             .await
             .is_err()
         {
-            self.pending_hashes.remove(&hash);
+            self.pending_chunk_keys.remove(&chunk_key);
             return Err(QueueError::ChannelClosed);
         }
         Ok(QueuedChunkWrite {
@@ -141,7 +159,9 @@ struct BackgroundWriter {
     rx: mpsc::Receiver<PendingChunkWrite>,
     db: DatabaseProvider,
     address: IrysAddress,
-    pending_hashes: Arc<DashSet<ChunkPathHash>>,
+    /// Derives each chunk's `data_commitment`, the cache key.
+    geometry: Geometry,
+    pending_chunk_keys: Arc<DashSet<ChunkKey>>,
     before_write: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -215,18 +235,23 @@ impl BackgroundWriter {
             return Ok(Vec::new());
         }
 
-        let hashes: Vec<(ChunkPathHash, H256)> = batch
+        let chunk_key_ingress_hashes: Vec<(ChunkKey, H256)> = batch
             .iter()
-            .map(|pending| {
-                (
-                    pending.chunk.chunk_path_hash(),
-                    generate_ingress_data_hash(&pending.chunk.bytes.0, self.address),
-                )
+            .map(|pending| -> eyre::Result<_> {
+                Ok((
+                    pending.chunk.chunk_key(&self.geometry),
+                    generate_signer_chunk_root(
+                        &self.geometry,
+                        &pending.chunk.bytes.0,
+                        self.address,
+                    )?,
+                ))
             })
-            .collect();
+            .collect::<eyre::Result<_>>()
+            .map_err(|_| QueueError::WriteFailed)?;
 
-        // Tests use this point to reproduce a root pruned after ingress read it
-        // but before the cache transaction rechecks it.
+        // Tests use this point to drop a commitment after ingress read it
+        // and before the cache transaction rechecks it.
         if let Some(before_write) = &self.before_write {
             before_write();
         }
@@ -234,12 +259,14 @@ impl BackgroundWriter {
         let result = self.db.update_cache_eyre(|tx| {
             let mut written = 0_usize;
             let mut outcomes = Vec::with_capacity(batch.len());
-            for (pending, (chunk_path_hash, ingress_data_hash)) in batch.iter().zip(&hashes) {
-                match cache_chunk_verified(tx, &pending.chunk) {
+            for (pending, (chunk_key, signer_chunk_root)) in
+                batch.iter().zip(&chunk_key_ingress_hashes)
+            {
+                match cache_chunk_verified(tx, &pending.chunk, &self.geometry) {
                     Ok(CacheChunkOutcome::DataRootGone) => {
                         debug!(
                             "Chunk {} of {} has no cache record; caller decides how to handle it",
-                            chunk_path_hash, pending.chunk.data_root
+                            chunk_key, pending.chunk.data_root
                         );
                         outcomes.push(CacheChunkOutcome::DataRootGone);
                     }
@@ -247,17 +274,17 @@ impl BackgroundWriter {
                         if outcome == CacheChunkOutcome::Duplicate {
                             warn!(
                                 "Duplicate chunk {} of {} in write-behind batch",
-                                chunk_path_hash, pending.chunk.data_root
+                                chunk_key, pending.chunk.data_root
                             );
                         } else {
                             written += 1;
                         }
-                        store_ingress_data_hash(
+                        store_signer_chunk_root(
                             tx,
-                            pending.chunk.data_root,
+                            pending.chunk.data_commitment(&self.geometry),
                             self.address,
                             pending.chunk.tx_offset,
-                            *ingress_data_hash,
+                            *signer_chunk_root,
                         )
                         .map_err(eyre::Report::from)?;
                         outcomes.push(outcome);
@@ -265,7 +292,7 @@ impl BackgroundWriter {
                     Err(e) => {
                         error!(
                             "Failed to cache chunk {} of {}: {:?}",
-                            chunk_path_hash, pending.chunk.data_root, e
+                            chunk_key, pending.chunk.data_root, e
                         );
                         return Err(e);
                     }
@@ -274,8 +301,8 @@ impl BackgroundWriter {
             Ok((written, outcomes))
         });
 
-        for (chunk_path_hash, _) in &hashes {
-            self.pending_hashes.remove(chunk_path_hash);
+        for (chunk_key, _) in &chunk_key_ingress_hashes {
+            self.pending_chunk_keys.remove(chunk_key);
         }
 
         match result {
@@ -299,12 +326,45 @@ impl BackgroundWriter {
 mod tests {
     use super::*;
     use irys_database::{
-        DatabaseProviderTestExt as _, cached_chunk_by_chunk_offset, cached_ingress_leaf,
-        complete_ingress_leaves, db_cache::CachedDataRoot, tables::CachedDataRoots,
+        CacheChunkOutcome, DatabaseProviderTestExt as _, cached_chunk_by_chunk_offset,
+        cached_ingress_chunk_root, complete_ingress_chunk_roots, db_cache::CachedDataRoot,
+        tables::CachedDataRoots,
     };
     use irys_testing_utils::TempDirBuilder;
+    use irys_types::DataRoot;
     use irys_types::{Base64, H256, TxChunkOffset};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Queue identity includes the commitment and chunk index.
+    /// The same dummy proof in this fixture does not merge two indices.
+    #[tokio::test]
+    async fn two_indices_with_identical_proof_bytes_are_both_queued() {
+        // No consumer: entries stay pending, so the duplicate flag is deterministic.
+        let (tx, _rx) = mpsc::channel(4);
+        let writer = ChunkDataWriter {
+            tx,
+            pending_chunk_keys: Arc::new(DashSet::new()),
+            geometry: Geometry::TESTING,
+        };
+        let chunk_at = |index: u32| {
+            Arc::new(UnpackedChunk {
+                data_root: DataRoot(H256([0x61; 32])),
+                data_size: 16,
+                data_path: Base64(vec![1, 2, 3]),
+                bytes: Base64(vec![9_u8; 8]),
+                tx_offset: TxChunkOffset::from(index),
+            })
+        };
+
+        let first = writer.queue_write(chunk_at(0)).await.unwrap();
+        let second = writer.queue_write(chunk_at(1)).await.unwrap();
+        assert!(!first.is_duplicate());
+        assert!(!second.is_duplicate());
+        assert_eq!(writer.pending_chunk_keys.len(), 2);
+
+        let repeat = writer.queue_write(chunk_at(1)).await.unwrap();
+        assert!(repeat.is_duplicate());
+    }
 
     #[test_log::test(tokio::test)]
     async fn validated_leaf_is_persisted_without_a_storage_assignment() -> eyre::Result<()> {
@@ -316,20 +376,23 @@ mod tests {
         // The stored repeat-byte hash intentionally conflicts with the hash
         // generated from these bytes, forcing the whole auto-drained batch to fail.
         let chunk = Arc::new(UnpackedChunk {
-            data_root,
+            data_root: DataRoot(data_root),
             data_size: 8,
             data_path: Base64::default(),
             bytes: Base64(vec![7_u8; 8]),
             tx_offset,
         });
-        let ingress_data_hash = generate_ingress_data_hash(&chunk.bytes.0, address);
-        let leaf = irys_types::generate_ingress_leaf_from_data_hash(ingress_data_hash, 8)?;
+        let data_key = chunk.data_commitment(&irys_types::data_tree::Geometry::TESTING);
+        let signer_chunk_root = generate_signer_chunk_root(
+            &irys_types::data_tree::Geometry::TESTING,
+            &chunk.bytes.0,
+            address,
+        )?;
         db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(
-                data_root,
+                data_key,
                 CachedDataRoot {
                     data_size: 8,
-                    data_size_confirmed: true,
                     block_set: vec![H256::random()],
                     ..Default::default()
                 },
@@ -337,22 +400,30 @@ mod tests {
             Ok(())
         })?;
 
-        let writer =
-            ChunkDataWriter::spawn(db.clone(), address, 8, &tokio::runtime::Handle::current());
+        let writer = ChunkDataWriter::spawn(
+            db.clone(),
+            address,
+            irys_types::data_tree::Geometry::TESTING,
+            8,
+            &tokio::runtime::Handle::current(),
+        );
         let queued = writer.queue_write(chunk).await?;
         assert!(!queued.is_duplicate());
-        queued.committed().await?;
+        assert_eq!(
+            queued.committed().await?,
+            CacheChunkOutcome::Written,
+            "the cache row is present, so the chunk is stored"
+        );
 
         db.view_cache_eyre(|tx| {
-            assert!(cached_chunk_by_chunk_offset(tx, data_root, tx_offset)?.is_some());
-            let cached_leaf = cached_ingress_leaf(tx.inner(), data_root, address, tx_offset)?
+            assert!(cached_chunk_by_chunk_offset(tx, data_key, tx_offset)?.is_some());
+            let cached_leaf = cached_ingress_chunk_root(tx.inner(), data_key, address, tx_offset)?
                 .expect("validated leaf must be stored without any storage assignment");
-            assert_eq!(cached_leaf.ingress_data_hash, ingress_data_hash);
-            assert_eq!(
-                complete_ingress_leaves(tx.inner(), data_root, address, 8, 8)?.unwrap(),
-                vec![leaf],
-                "a non-assignee's validated leaves must satisfy proof readiness"
-            );
+            assert_eq!(cached_leaf.signer_chunk_root, signer_chunk_root);
+            let roots = complete_ingress_chunk_roots(tx.inner(), data_key, address, 8, 8)?
+                .expect("complete roots");
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].signer_chunk_root, signer_chunk_root);
             Ok(())
         })
     }
@@ -365,33 +436,34 @@ mod tests {
         let address = IrysAddress::random();
         let tx_offset = TxChunkOffset::from(0_u32);
         let chunk = Arc::new(UnpackedChunk {
-            data_root,
+            data_root: DataRoot(data_root),
             data_size: 8,
             data_path: Base64::default(),
             bytes: Base64(vec![7_u8; 8]),
             tx_offset,
         });
+        let data_key = chunk.data_commitment(&irys_types::data_tree::Geometry::TESTING);
         db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(
-                data_root,
+                data_key,
                 CachedDataRoot {
                     data_size: 8,
-                    data_size_confirmed: true,
                     block_set: vec![H256::random()],
                     ..Default::default()
                 },
             )?;
-            store_ingress_data_hash(tx, data_root, address, tx_offset, H256::repeat_byte(9))?;
+            store_signer_chunk_root(tx, data_key, address, tx_offset, H256::repeat_byte(9))?;
             Ok(())
         })?;
 
         let (command_tx, command_rx) = mpsc::channel(4);
-        let pending_hashes = Arc::new(DashSet::new());
+        let pending_chunk_keys = Arc::new(DashSet::new());
         let background = BackgroundWriter {
             rx: command_rx,
             db: db.clone(),
             address,
-            pending_hashes,
+            geometry: irys_types::data_tree::Geometry::TESTING,
+            pending_chunk_keys,
             before_write: None,
         };
         let (first_done_tx, first_done_rx) = oneshot::channel();
@@ -410,11 +482,11 @@ mod tests {
         assert_eq!(first_done_rx.await?, Err(QueueError::WriteFailed));
         assert_eq!(second_done_rx.await?, Err(QueueError::WriteFailed));
         db.view_cache_eyre(|tx| {
-            assert!(cached_chunk_by_chunk_offset(tx, data_root, tx_offset)?.is_none());
+            assert!(cached_chunk_by_chunk_offset(tx, data_key, tx_offset)?.is_none());
             assert_eq!(
-                cached_ingress_leaf(tx.inner(), data_root, address, tx_offset)?
+                cached_ingress_chunk_root(tx.inner(), data_key, address, tx_offset)?
                     .expect("pre-existing leaf remains after rollback")
-                    .ingress_data_hash,
+                    .signer_chunk_root,
                 H256::repeat_byte(9)
             );
             Ok(())
@@ -425,31 +497,31 @@ mod tests {
     async fn pruned_root_does_not_discard_other_writes_in_the_batch() -> eyre::Result<()> {
         let dir = TempDirBuilder::new().with_tracing().build();
         let db = DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache"))?;
-        let removed_root = H256::random();
-        let retained_root = H256::random();
+        let geometry = Geometry::TESTING;
         let address = IrysAddress::random();
         let tx_offset = TxChunkOffset::from(0_u32);
         let removed_chunk = Arc::new(UnpackedChunk {
-            data_root: removed_root,
+            data_root: DataRoot(H256::random()),
             data_size: 8,
             data_path: Base64::default(),
             bytes: Base64(vec![7_u8; 8]),
             tx_offset,
         });
         let retained_chunk = Arc::new(UnpackedChunk {
-            data_root: retained_root,
+            data_root: DataRoot(H256::random()),
             data_size: 8,
             data_path: Base64::default(),
             bytes: Base64(vec![8_u8; 8]),
             tx_offset,
         });
+        let removed_key = removed_chunk.data_commitment(&geometry);
+        let retained_key = retained_chunk.data_commitment(&geometry);
         db.update_cache_eyre(|tx| {
-            for data_root in [removed_root, retained_root] {
+            for data_key in [removed_key, retained_key] {
                 tx.put::<CachedDataRoots>(
-                    data_root,
+                    data_key,
                     CachedDataRoot {
                         data_size: 8,
-                        data_size_confirmed: true,
                         block_set: vec![H256::random()],
                         ..Default::default()
                     },
@@ -464,13 +536,14 @@ mod tests {
         let writer = ChunkDataWriter::spawn_with_before_write_for_test(
             db.clone(),
             address,
+            geometry,
             8,
             &tokio::runtime::Handle::current(),
             Arc::new(move || {
                 hook_call_count.fetch_add(1, Ordering::SeqCst);
                 hook_db
                     .update_cache_eyre(|tx| {
-                        tx.delete::<CachedDataRoots>(removed_root, None)?;
+                        tx.delete::<CachedDataRoots>(removed_key, None)?;
                         Ok(())
                     })
                     .expect("remove cached data root before writer transaction");
@@ -488,8 +561,10 @@ mod tests {
         );
 
         db.view_cache_eyre(|tx| {
-            assert!(cached_chunk_by_chunk_offset(tx, retained_root, tx_offset)?.is_some());
-            assert!(cached_ingress_leaf(tx.inner(), retained_root, address, tx_offset)?.is_some());
+            assert!(cached_chunk_by_chunk_offset(tx, retained_key, tx_offset)?.is_some());
+            assert!(
+                cached_ingress_chunk_root(tx.inner(), retained_key, address, tx_offset)?.is_some()
+            );
             Ok(())
         })
     }

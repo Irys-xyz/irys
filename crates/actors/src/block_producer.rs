@@ -315,6 +315,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::LastDiffTimestampMismatch { .. }
         | PreValidationError::LastEpochHashMismatch { .. }
         | PreValidationError::MissingTransactions(_)
+        | PreValidationError::NonPublishLedgerHasIngressProofFields { .. }
         | PreValidationError::OraclePriceInvalid
         | PreValidationError::PoAChunkMissing
         | PreValidationError::PoALedgerIdMissing
@@ -343,8 +344,8 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::CommitmentVersionInvalid { .. }
         | PreValidationError::DataSizeExceedsMax { .. }
         | PreValidationError::DataTxChainIdMismatch { .. }
-        | PreValidationError::DuplicateIngressProofSigner { .. }
         | PreValidationError::IngressProofCountMismatch { .. }
+        | PreValidationError::IngressProofCoverageRule { .. }
         | PreValidationError::IngressProofMismatch { .. }
         | PreValidationError::IngressProofSignatureInvalid(_)
         | PreValidationError::IngressProofsMissing
@@ -366,6 +367,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::TooManyCommitmentTxs { .. }
         | PreValidationError::TooManyDataTxs { .. }
         | PreValidationError::TooManyPublishTxs { .. }
+        | PreValidationError::TooManyIngressProofs { .. }
         | PreValidationError::TxFoundInMultipleBlocks { .. }
         | PreValidationError::TxInMultipleLedgers { .. }
         | PreValidationError::UnstakedIngressProofSigner { .. }
@@ -612,6 +614,14 @@ pub struct MempoolTxsBundle {
 
     /// Epoch snapshot for the parent block - used to resolve reward addresses
     pub epoch_snapshot: Arc<EpochSnapshot>,
+}
+
+fn submit_order_matches_proof_selection(
+    submit_tx_ids_used_for_offsets: &[H256],
+    sealed_submit_tx_ids: &[H256],
+    publish_uses_ingress_proofs: bool,
+) -> bool {
+    !publish_uses_ingress_proofs || submit_tx_ids_used_for_offsets == sealed_submit_tx_ids
 }
 
 impl BlockProducerService {
@@ -1929,7 +1939,8 @@ pub trait BlockProdStrategy {
             treasury: final_treasury,
         });
 
-        // Validators reject a non-canonical header (`prevalidate_block` checks it first).
+        // Validators reject a header whose signed bytes fit more than one value;
+        // the producer must emit the one form they accept.
         debug_assert_eq!(block_header_fields_are_canonical(&irys_block), Ok(()));
 
         // Now that all fields are initialized, Sign the block and initialize its block_hash
@@ -2125,6 +2136,11 @@ pub trait BlockProdStrategy {
         let mut mempool_txs = self
             .fetch_best_mempool_txs(prev_block_header, block_timestamp)
             .await?;
+        let submit_tx_ids_used_for_offsets = mempool_txs
+            .submit_tx
+            .iter()
+            .map(|tx| tx.id)
+            .collect::<Vec<_>>();
         // Sort txs to be of deterministic order
         mempool_txs
             .submit_tx
@@ -2156,6 +2172,27 @@ pub trait BlockProdStrategy {
             mempool_txs.one_year_tx.clear();
             mempool_txs.thirty_day_tx.clear();
             mempool_txs.publish_tx = PublishLedgerWithTxs::default();
+        }
+
+        let sealed_submit_tx_ids = mempool_txs
+            .submit_tx
+            .iter()
+            .map(|tx| tx.id)
+            .collect::<Vec<_>>();
+        if !submit_order_matches_proof_selection(
+            &submit_tx_ids_used_for_offsets,
+            &sealed_submit_tx_ids,
+            !mempool_txs.publish_tx.txs.is_empty(),
+        ) {
+            error!(
+                ?submit_tx_ids_used_for_offsets,
+                ?sealed_submit_tx_ids,
+                "Submit order changed after ingress proof selection; dropping block attempt"
+            );
+            return Err(eyre!(
+                "sealed Submit order does not match the order used for ingress proof selection"
+            )
+            .into());
         }
 
         if !is_epoch {
@@ -3074,6 +3111,34 @@ mod test_budget_tests {
 }
 
 #[cfg(test)]
+mod submit_order_guard_tests {
+    use super::submit_order_matches_proof_selection;
+    use irys_types::H256;
+
+    #[test]
+    fn publish_selection_requires_the_exact_sealed_submit_order() {
+        let first = H256::repeat_byte(1);
+        let second = H256::repeat_byte(2);
+
+        assert!(submit_order_matches_proof_selection(
+            &[first, second],
+            &[first, second],
+            true,
+        ));
+        assert!(!submit_order_matches_proof_selection(
+            &[first, second],
+            &[second, first],
+            true,
+        ));
+        assert!(submit_order_matches_proof_selection(
+            &[first, second],
+            &[],
+            false,
+        ));
+    }
+}
+
+#[cfg(test)]
 mod oracle_choice_tests {
     use super::choose_oracle_price;
     use irys_types::{UnixTimestamp, storage_pricing::Amount};
@@ -3696,6 +3761,8 @@ mod retry_tests {
         let mut genesis = IrysBlockHeader::new_mock_header();
         genesis.height = 0;
         genesis.vdf_limiter_info.global_step_number = 0;
+        // Before the 10 s activation, so Fission stays pending past genesis.
+        genesis.timestamp = irys_types::UnixTimestampMs::from_millis(0);
         genesis.test_sign();
 
         let (ancestry_1, ancestry_2, poison_1, step_3, step_4, part) = (

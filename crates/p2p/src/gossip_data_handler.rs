@@ -16,16 +16,18 @@ use irys_actors::block_discovery::{
 };
 use irys_actors::block_validation::block_header_fields_are_canonical;
 use irys_actors::{
-    MempoolFacade, block_discovery::BlockDiscoveryFacade,
+    ChunkIngressSource, IngressProofError, MempoolFacade, block_discovery::BlockDiscoveryFacade,
     chunk_ingress_service::facade::ChunkIngressFacadeImpl,
 };
 use irys_database::db::DatabaseProviderCacheExt as _;
+#[cfg(test)]
+use irys_database::tables::CachedChunks;
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_domain::{
     BlockIndexReadGuard, BlockTreeReadGuard, ExecutionPayloadCache, PeerList, ScoreDecreaseReason,
 };
 use irys_types::v2::{GossipDataRequestV2, GossipDataV2};
-use irys_types::{BlockBody, Config, H256, IrysAddress, IrysPeerId, PeerNetworkError};
+use irys_types::{BlockBody, ChunkKey, Config, H256, IrysAddress, IrysPeerId, PeerNetworkError};
 use irys_types::{
     BlockHash, CommitmentTransaction, DataTransactionHeader, EvmBlockHash, GossipCacheKey,
     GossipRequestV2, IngressProof, IrysBlockHeader, PeerListItem, SealedBlock, UnpackedChunk,
@@ -48,6 +50,17 @@ const FAILED_HEADER_FETCH_CAPACITY: u64 = 10_000;
 /// Header fetches for pushed bodies above this number wait for a permit.
 const MAX_CONCURRENT_HEADER_FETCHES: usize = 16;
 
+/// The chunk an announcement names: its commitment and chunk index.
+fn announced_chunk_key(
+    claim: &crate::wire_types::ChunkAnnouncement,
+    geometry: &irys_types::data_tree::Geometry,
+) -> ChunkKey {
+    irys_types::data_tree::chunk_key(
+        irys_types::data_tree::data_commitment(geometry, claim.data_root, claim.data_size),
+        claim.tx_offset,
+    )
+}
+
 /// Spreads concurrent receivers' initial fetch delay across `[0.5x, 1.5x]` of
 /// `base` so peers that receive the same announcement simultaneously do not
 /// stampede the announcer's serve permits. A zero delay stays zero so fast
@@ -63,14 +76,12 @@ fn jittered_fetch_delay(base: Duration) -> Duration {
     Duration::from_millis(rand::thread_rng().gen_range(half_ms..=max_ms))
 }
 
-/// A fetched body answers a claim when it names the same chunk.
-/// `data_size` is not compared: the source stamps its live cached root
-/// size, which any later header can raise while that size is unconfirmed.
-/// Such a body is stale metadata, not bogus data. It must still prove
-/// itself at the size it carries, ingress judges that size against ours,
-/// and an accepted ingress reply completes the claim.
+/// A fetched body answers a claim when it names the same chunk and proof.
+/// The tree root, data size, and chunk index define the chunk identity.
+/// The proof hash binds the response to the announced proof.
 fn body_matches_claim(body: &UnpackedChunk, claim: &crate::wire_types::ChunkAnnouncement) -> bool {
     body.data_root == claim.data_root
+        && body.data_size == claim.data_size
         && body.tx_offset == claim.tx_offset
         && body.chunk_path_hash() == claim.chunk_path_hash
 }
@@ -99,7 +110,7 @@ enum FetchedIngest {
     Accepted,
     /// Ingress rejected the body or another writer held it; check for the row.
     Settled,
-    /// Local overload or timeout; retain the claim after releasing active resources.
+    /// Retryable local failure; retain the claim after releasing active resources.
     RetryLocal,
 }
 
@@ -238,14 +249,14 @@ where
         let source_peer_id = chunk_request.peer_id;
         let chunk = chunk_request.data;
         let chunk_size = chunk.bytes.0.len() as u64;
-        let chunk_path_hash = chunk.chunk_path_hash();
+        let chunk_key = chunk.chunk_key(&self.config.data_tree_geometry());
 
         record_gossip_chunk_received(chunk_size);
 
-        // Ingress returns `Ok` for a short body and for a recent-path hit.
+        // Ingress returns `Ok` for a parked body and for a recent-key hit.
         // Either `Ok` records the sender as holding the chunk.
         if let Err(error) =
-            irys_types::validate_unpacked_chunk(&chunk, self.config.consensus.chunk_size)
+            irys_types::validate_unpacked_chunk(&chunk, &self.config.data_tree_geometry())
         {
             debug!(%error, "rejecting a chunk push that does not prove itself");
             record_gossip_inbound_error("invalid_data", false);
@@ -254,11 +265,15 @@ where
             ));
         }
 
-        let _arriving = self.chunk_announce.begin_arriving(chunk_path_hash);
+        let _arriving = self.chunk_announce.begin_arriving(chunk_key);
         self.chunk_announce.record_push_body();
         crate::metrics::record_chunk_body_received("push");
 
-        match self.chunk_ingress.handle_chunk_ingress(chunk).await {
+        match self
+            .chunk_ingress
+            .handle_chunk_ingress(chunk, ChunkIngressSource::Sent)
+            .await
+        {
             Ok(()) => {
                 // Record processing duration on success
                 record_gossip_chunk_processing_duration(start.elapsed_ms());
@@ -266,7 +281,7 @@ where
                 // Success. Mempool will send the tx data to the internal mempool,
                 //  but we still need to update the cache with the source address.
                 self.cache
-                    .record_seen(source_peer_id, GossipCacheKey::Chunk(chunk_path_hash))
+                    .record_seen(source_peer_id, GossipCacheKey::Chunk(chunk_key))
             }
             Err(error) => {
                 record_gossip_inbound_error(error.error_type(), error.is_advisory());
@@ -279,38 +294,41 @@ where
         }
     }
 
-    /// Verified possession: a `CachedChunks` row exists. Ingress writes the
-    /// row only after validating path, length, byte range and leaf hash,
-    /// and commits it before replying. A DB error counts as not held, so
-    /// the caller fetches rather than drops the chunk.
+    /// Verified possession means that a `CachedChunks` row exists.
+    /// Ingress writes the row only after the v2 proof opens the commitment.
+    /// It also checks the body length and chunk index against the claimed size.
+    /// Ingress commits the row before it replies.
+    /// A database error counts as not held, so the caller fetches the chunk.
     #[cfg(test)]
-    pub(crate) fn chunk_is_held(&self, hash: &irys_types::ChunkPathHash) -> bool {
-        match self.block_pool.db.view_cache_eyre(|tx| {
-            Ok(irys_database::cached_chunk_by_chunk_path_hash(tx, hash)?.is_some())
-        }) {
+    pub(crate) fn chunk_is_held(&self, chunk_key: &ChunkKey) -> bool {
+        match self
+            .block_pool
+            .db
+            .view_cache_eyre(|tx| Ok(tx.get::<CachedChunks>(*chunk_key)?.is_some()))
+        {
             Ok(held) => held,
             Err(error) => {
-                warn!(%error, chunk.path_hash = %hash, "chunk cache lookup failed");
+                warn!(%error, chunk.key = %chunk_key, "chunk cache lookup failed");
                 false
             }
         }
     }
 
-    /// Metadata-first possession check for `(data_root, tx_offset, hash)`.
+    /// Metadata-first possession check for `(data_commitment, tx_offset, chunk_key)`.
     /// Avoids decoding the 256 KiB chunk body when the small index row matches,
     /// falling back to `CachedChunks` only on an index miss.
     fn chunk_coords_are_held(
         &self,
-        data_root: irys_types::DataRoot,
+        data_commitment: irys_types::DataCommitment,
         tx_offset: irys_types::TxChunkOffset,
-        hash: &irys_types::ChunkPathHash,
+        chunk_key: &ChunkKey,
     ) -> bool {
         match self.block_pool.db.view_cache_eyre(|tx| {
-            irys_database::cached_chunk_is_held(tx, data_root, tx_offset, hash)
+            irys_database::cached_chunk_is_held(tx, data_commitment, tx_offset, chunk_key)
         }) {
             Ok(held) => held,
             Err(error) => {
-                warn!(%error, chunk.path_hash = %hash, "chunk cache lookup failed");
+                warn!(%error, chunk.key = %chunk_key, "chunk cache lookup failed");
                 false
             }
         }
@@ -320,11 +338,14 @@ where
         &self,
         announcement: &crate::wire_types::ChunkAnnouncement,
     ) -> bool {
-        self.chunk_coords_are_held(
+        let geometry = self.config.data_tree_geometry();
+        let data_commitment = irys_types::data_tree::data_commitment(
+            &geometry,
             announcement.data_root,
-            announcement.tx_offset,
-            &announcement.chunk_path_hash,
-        )
+            announcement.data_size,
+        );
+        let chunk_key = irys_types::data_tree::chunk_key(data_commitment, announcement.tx_offset);
+        self.chunk_coords_are_held(data_commitment, announcement.tx_offset, &chunk_key)
     }
 
     /// "I have this chunk" from an authenticated peer, holding an announce
@@ -360,7 +381,8 @@ where
             };
             return Err(GossipError::InvalidData(error));
         }
-        let key = GossipCacheKey::Chunk(announcement.chunk_path_hash);
+        let chunk_key = announced_chunk_key(&announcement, &self.config.data_tree_geometry());
+        let key = GossipCacheKey::Chunk(chunk_key);
         if self.announcement_is_held(&announcement) {
             crate::metrics::record_chunk_announcement_received("held");
             return self.cache.record_seen(announcer, key);
@@ -398,6 +420,7 @@ where
     /// One fetch task per claim (design, "The fetch task").
     async fn run_chunk_fetch(self: Arc<Self>, guard: crate::chunk_announce::ClaimGuard) {
         let claim = *guard.announcement();
+        let chunk_key = announced_chunk_key(&claim, &self.config.data_tree_geometry());
         let limits = self.chunk_announce.limits();
         let initial_delay = jittered_fetch_delay(Duration::from_millis(
             self.config.node_config.p2p_gossip.chunk_fetch_delay_ms,
@@ -412,16 +435,13 @@ where
             Ok(false) => {
                 crate::metrics::record_gossip_pull_failure("chunk", "exhausted");
                 warn!(
-                    chunk.path_hash = %claim.chunk_path_hash,
+                    chunk.key = %chunk_key,
                     "announced chunk could not be fetched from any source"
                 );
             }
             Err(_elapsed) => {
                 crate::metrics::record_gossip_pull_failure("chunk", "deadline");
-                warn!(
-                    chunk.path_hash = %claim.chunk_path_hash,
-                    "announced chunk claim expired"
-                );
+                warn!(chunk.key = %chunk_key, "announced chunk claim expired");
             }
         }
     }
@@ -432,12 +452,12 @@ where
         claim: &crate::wire_types::ChunkAnnouncement,
         delays: [Duration; 3],
     ) -> bool {
-        let hash = claim.chunk_path_hash;
+        let chunk_key = announced_chunk_key(claim, &self.config.data_tree_geometry());
         let poll = self.chunk_announce.limits().arriving_poll;
         for delay in delays {
             tokio::time::sleep(delay).await;
             // A push in flight may still fail; keep the claim and wait.
-            while self.chunk_announce.is_arriving(&hash) {
+            while self.chunk_announce.is_arriving(&chunk_key) {
                 tokio::time::sleep(poll).await;
             }
             if self.announcement_is_held(claim) {
@@ -471,7 +491,8 @@ where
         claim: &crate::wire_types::ChunkAnnouncement,
         source: IrysPeerId,
     ) -> SourceOutcome {
-        let hash = claim.chunk_path_hash;
+        let geometry = self.config.data_tree_geometry();
+        let chunk_key = announced_chunk_key(claim, &geometry);
         if self.announcement_is_held(claim) {
             return SourceOutcome::Complete;
         }
@@ -512,7 +533,7 @@ where
             Err(GossipError::RateLimited) => {
                 debug!(
                     peer = ?source,
-                    chunk.path_hash = %hash,
+                    chunk.key = %chunk_key,
                     "chunk fetch source rate limited; rotating to backlog for next round"
                 );
                 return SourceOutcome::RateLimited;
@@ -520,7 +541,7 @@ where
             Ok(None) | Err(_) => return SourceOutcome::Failed,
         };
         if !body_matches_claim(&body, claim)
-            || irys_types::validate_unpacked_chunk(&body, self.config.consensus.chunk_size).is_err()
+            || irys_types::validate_unpacked_chunk(&body, &geometry).is_err()
         {
             self.peer_list.decrease_peer_score_by_peer_id(
                 &source,
@@ -535,7 +556,10 @@ where
         if matches!(&ingest, FetchedIngest::Accepted) || self.announcement_is_held(claim) {
             self.chunk_announce.record_fetch_body();
             crate::metrics::record_chunk_body_received("fetch");
-            if let Err(error) = self.cache.record_seen(source, GossipCacheKey::Chunk(hash)) {
+            if let Err(error) = self
+                .cache
+                .record_seen(source, GossipCacheKey::Chunk(chunk_key))
+            {
                 warn!(%error, "failed to record fetched chunk source");
             }
             return SourceOutcome::Complete;
@@ -547,24 +571,36 @@ where
         }
     }
 
-    /// Ingest a validated body, retrying local `Overloaded` with the same body.
+    /// Ingest a validated body, retrying only `Overloaded` with the same body.
+    /// A partial write returns to the outer local retry.
     /// A timeout does not cancel the write: ingress may still commit it.
+    ///
+    /// The body is ingested as [`ChunkIngressSource::Sent`]: an announcement
+    /// replaces a gossip push of the same chunk, so the chunk parks for a
+    /// header that has not arrived yet, as a pushed chunk does.
     async fn ingest_fetched_chunk(&self, chunk: UnpackedChunk) -> FetchedIngest {
         use irys_actors::chunk_ingress_service::{AdvisoryChunkIngressError, ChunkIngressError};
         let limits = self.chunk_announce.limits();
         let attempts = limits.overload_backoff.len() + 1;
-        let hash = chunk.chunk_path_hash();
+        let geometry = self.config.data_tree_geometry();
+        let data_commitment = chunk.data_commitment(&geometry);
+        let chunk_key = chunk.chunk_key(&geometry);
         for attempt in 0..attempts {
-            if self.chunk_coords_are_held(chunk.data_root, chunk.tx_offset, &hash) {
+            if self.chunk_coords_are_held(data_commitment, chunk.tx_offset, &chunk_key) {
                 return FetchedIngest::Settled;
             }
             let reply = tokio::time::timeout(
                 limits.ingest_timeout,
                 // clone: an Overloaded retry submits this same body again
-                self.chunk_ingress.handle_chunk_ingress(chunk.clone()),
+                self.chunk_ingress
+                    .handle_chunk_ingress(chunk.clone(), ChunkIngressSource::Sent),
             )
             .await;
             match reply {
+                Ok(Err(ChunkIngressError::Advisory(AdvisoryChunkIngressError::PartialWrite))) => {
+                    crate::metrics::record_chunk_local_retry("partial_write");
+                    return FetchedIngest::RetryLocal;
+                }
                 Ok(Err(ChunkIngressError::Advisory(AdvisoryChunkIngressError::Overloaded))) => {
                     let Some(backoff) = limits.overload_backoff.get(attempt) else {
                         crate::metrics::record_chunk_local_retry("overloaded");
@@ -586,8 +622,8 @@ where
         FetchedIngest::RetryLocal
     }
 
-    /// Serve an announced chunk from the local chunk cache. `data_size` comes
-    /// from local `CachedDataRoots`; a hash mismatch or reclaimed body is `None`.
+    /// Serve an announced chunk from the local chunk cache under the commitment
+    /// named by the announcement. A reclaimed body is `None`.
     pub(crate) fn handle_chunk_fetch_with_permit(
         &self,
         request: &crate::wire_types::ChunkAnnouncement,
@@ -597,15 +633,18 @@ where
         if !crate::chunk_announce::announcement_is_possible(request, chunk_size) {
             return Ok(None);
         }
+        let geometry = self.config.data_tree_geometry();
+        let data_commitment =
+            irys_types::data_tree::data_commitment(&geometry, request.data_root, request.data_size);
         let cached = self
             .block_pool
             .db
             .view_cache_eyre(|tx| {
                 irys_database::cached_unpacked_chunk(
                     tx,
-                    request.data_root,
+                    data_commitment,
                     request.tx_offset,
-                    chunk_size,
+                    &geometry,
                 )
             })
             .map_err(|error| {
@@ -615,13 +654,12 @@ where
             if chunk.chunk_path_hash() != request.chunk_path_hash {
                 return false;
             }
-            // The body carries the cached root's size. A path stored against
-            // a different size must not be served: the fetcher would score it
-            // BogusData.
-            match irys_types::validate_unpacked_chunk(chunk, chunk_size) {
+            // A stored body that does not open its commitment must not be
+            // served: the fetcher would score it BogusData.
+            match irys_types::validate_unpacked_chunk(chunk, &geometry) {
                 Ok(()) => true,
                 Err(error) => {
-                    debug!(%error, "not serving a cached chunk that does not prove its data size");
+                    debug!(%error, "not serving a cached chunk that does not prove itself");
                     false
                 }
             }
@@ -700,7 +738,9 @@ where
         let source_miner_address = proof_request.miner_address;
         debug!(
             "Node {}: Gossip ingress_proof received from peer {}: {:?}",
-            self.gossip_client.mining_address, source_miner_address, proof_request.data.proof
+            self.gossip_client.mining_address,
+            source_miner_address,
+            proof_request.data.ingress_root
         );
 
         let proof = proof_request.data;
@@ -719,20 +759,23 @@ where
 
         // TODO: Check to see if this proof is in the DB LRU Cache
 
-        match self
-            .chunk_ingress
-            .handle_ingest_ingress_proof(proof)
-            .await
-            .map_err(GossipError::from)
-        {
-            Ok(()) | Err(GossipError::TransactionIsAlreadyHandled) => {
+        match self.chunk_ingress.handle_ingest_ingress_proof(proof).await {
+            Ok(true) => {
                 debug!("Ingress Proof sent to chunk ingress");
-                // Only record as seen after successful validation
                 self.cache
                     .record_seen(source_peer_id, GossipCacheKey::IngressProof(proof_id))?;
                 Ok(())
             }
+            Ok(false) => {
+                debug!("Ingress proof has a retryable chunk-ingress outcome");
+                Ok(())
+            }
             Err(error) => {
+                if matches!(error, IngressProofError::InvalidSignature) {
+                    self.cache
+                        .record_seen(source_peer_id, GossipCacheKey::IngressProof(proof_id))?;
+                }
+                let error = GossipError::from(error);
                 error!(
                     "Error when sending ingress proof to chunk ingress: {}",
                     error
@@ -1542,7 +1585,9 @@ where
 
                 Ok(None)
             }
-            GossipDataRequestV2::Chunk(_chunk_path_hash) => Ok(None),
+            // Generic gossip pulls do not serve chunk bodies.
+            // The dedicated chunk-fetch route applies its own limits and proof claim.
+            GossipDataRequestV2::Chunk(_chunk_key) => Ok(None),
         }
     }
 
@@ -1911,7 +1956,59 @@ async fn get_block_body<M: MempoolFacade, B: BlockDiscoveryFacade>(
 #[cfg(test)]
 mod fetch_body_retries_tests {
     use super::*;
-    use irys_types::PeerNetworkError;
+    use irys_types::{Base64, DataRoot, H256, PeerNetworkError, TxChunkOffset};
+
+    #[test]
+    fn body_matches_claim_checks_root_size_and_index() {
+        let body = UnpackedChunk {
+            data_root: DataRoot(H256::repeat_byte(0x11)),
+            data_size: 32,
+            data_path: Base64(vec![1, 2, 3]),
+            bytes: Base64(vec![4; 32]),
+            tx_offset: TxChunkOffset::from(0),
+        };
+        let claim = crate::wire_types::ChunkAnnouncement::from(&body);
+
+        assert!(body_matches_claim(&body, &claim));
+
+        let different_root_claim = crate::wire_types::ChunkAnnouncement {
+            data_root: DataRoot(H256::repeat_byte(0x22)),
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_root_claim));
+
+        let different_size_claim = crate::wire_types::ChunkAnnouncement {
+            data_size: claim.data_size + 1,
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_size_claim));
+
+        let different_offset_claim = crate::wire_types::ChunkAnnouncement {
+            tx_offset: TxChunkOffset::from(1),
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_offset_claim));
+
+        let different_path_claim = crate::wire_types::ChunkAnnouncement {
+            chunk_path_hash: H256::repeat_byte(0xFF),
+            ..claim
+        };
+        assert!(!body_matches_claim(&body, &different_path_claim));
+    }
+
+    #[test]
+    fn jittered_fetch_delay_preserves_zero_and_bounds_nonzero() {
+        assert_eq!(jittered_fetch_delay(Duration::ZERO), Duration::ZERO);
+
+        let base = Duration::from_millis(500);
+        for _ in 0..100 {
+            let delay = jittered_fetch_delay(base);
+            assert!(
+                delay >= Duration::from_millis(250) && delay <= Duration::from_millis(750),
+                "unexpected jittered delay: {delay:?}"
+            );
+        }
+    }
 
     #[test]
     fn no_peers_available_should_short_circuit_outer_retry() {
@@ -3331,9 +3428,10 @@ mod execution_payload_tests {
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::v2::GossipDataV2;
     use irys_types::{NodeConfig, PeerScore};
-    use reth::primitives::Header;
     use reth::primitives::proofs::calculate_ommers_root;
-    use reth_ethereum_primitives::BlockBody as EvmBlockBody;
+    use reth::primitives::{Header, SignedTransaction as _};
+    use reth::revm::primitives::B256;
+    use reth_ethereum_primitives::{BlockBody as EvmBlockBody, TransactionSigned};
 
     type TestHandler =
         GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
@@ -3383,6 +3481,124 @@ mod execution_payload_tests {
             body: EvmBlockBody::default(),
         };
         (matching, mismatched)
+    }
+
+    fn block_with_transaction() -> Block {
+        let transaction: TransactionSigned = serde_json::from_str(
+            r#"{"hash":"0x018b2331d461a4aeedf6a1f9cc37463377578244e6a35216057a8370714e798f","nonce":"0x1","to":"0x5fbdb2315678afecb367f032d93f642f64180aa3","value":"0x0","gasPrice":"0x3a29f0f8","gas":"0x1c9c380","maxFeePerGas":"0xba43b7400","maxPriorityFeePerGas":"0x5f5e100","input":"0xd09de08a","r":"0xd309309a59a49021281cb6bb41d164c96eab4e50f0c1bd24c03ca336e7bc2bb7","s":"0x28a7f089143d0a1355ebeb2a1b9f0e5ad9eca4303021c1400d61bc23c9ac5319","v":"0x0","yParity":"0x0","chainId":"0x7a69","accessList":[],"type":"0x2"}"#,
+        )
+        .expect("valid transaction JSON");
+        assert_eq!(
+            *transaction.tx_hash(),
+            transaction.recalculate_hash(),
+            "fixture transaction hash must match its encoded bytes"
+        );
+        Block::from_transactions(
+            Header {
+                number: 1,
+                ..Default::default()
+            },
+            [transaction],
+        )
+    }
+
+    fn with_modified_transaction_hash(block: &Block) -> Block {
+        let mut json = serde_json::to_value(block).expect("serialize payload");
+        json["body"]["transactions"][0]["hash"] =
+            serde_json::to_value(B256::repeat_byte(0x77)).expect("serialize hash");
+        serde_json::from_value(json).expect("deserialize payload with modified transaction hash")
+    }
+
+    #[tokio::test]
+    async fn network_payload_transaction_hashes_are_validated() {
+        let (_dir, handler) = test_handler();
+        let matching = block_with_transaction();
+        let mismatched = with_modified_transaction_hash(&matching);
+        let evm_block_hash = matching.hash_slow();
+        assert_eq!(mismatched.hash_slow(), evm_block_hash);
+        assert_ne!(
+            mismatched.body.transactions[0].tx_hash(),
+            matching.body.transactions[0].tx_hash(),
+            "only the cached transaction hash must differ"
+        );
+
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            GossipResponse::Accepted(Some(GossipDataV2::ExecutionPayload(mismatched.clone())))
+        });
+        let peer = peer_list_item(0x43, server.spawn(), true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        handler.peer_list.add_or_update_peer(peer, true);
+
+        let result = handler
+            .pull_and_add_execution_payload_to_cache(evm_block_hash, false)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(GossipError::PeerNetwork(
+                    PeerNetworkError::FailedToRequestData(_)
+                ))
+            ),
+            "{result:?}"
+        );
+        let score = handler
+            .peer_list
+            .get_peer(&peer_id)
+            .expect("peer is known")
+            .reputation_score
+            .get();
+        assert!(score < PeerScore::INITIAL, "score {score}");
+        assert!(
+            !handler
+                .execution_payload_cache
+                .is_payload_in_cache(&evm_block_hash)
+                .await
+        );
+
+        let mismatched = with_modified_transaction_hash(&matching);
+        let push_result = handler
+            .handle_execution_payload(payload_request(mismatched))
+            .await;
+        assert!(
+            matches!(
+                push_result,
+                Err(GossipError::InvalidData(
+                    InvalidDataError::ExecutionPayloadBodyMismatch(_)
+                ))
+            ),
+            "{push_result:?}"
+        );
+
+        handler
+            .handle_execution_payload(payload_request(matching.clone()))
+            .await
+            .expect("payload with correct transaction hashes is accepted");
+        assert!(
+            handler
+                .execution_payload_cache
+                .is_payload_in_cache(&evm_block_hash)
+                .await
+        );
+
+        let empty = Block {
+            header: Header {
+                number: 2,
+                ..Default::default()
+            },
+            body: EvmBlockBody::default(),
+        };
+        let empty_hash = empty.hash_slow();
+        handler
+            .handle_execution_payload(payload_request(empty))
+            .await
+            .expect("payload without transactions is accepted");
+        assert!(
+            handler
+                .execution_payload_cache
+                .is_payload_in_cache(&empty_hash)
+                .await
+        );
     }
 
     #[tokio::test]
@@ -3559,14 +3775,26 @@ mod execution_payload_tests {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::body_matches_claim;
-    use irys_types::H256;
+mod ingress_tests {
+    use super::{announced_chunk_key, body_matches_claim};
+    use crate::tests::util::data_handler_stub;
+    use irys_actors::ChunkIngressMessage;
+    use irys_database::{DatabaseProvider, DatabaseProviderTestExt as _};
+    use irys_domain::PeerList;
+    use irys_domain::chain_sync_state::ChainSyncState;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::ingress::{IngressProof, IngressProofV2};
+    use irys_types::{
+        Config, DataRoot, GossipRequestV2, H256, IrysAddress, IrysPeerId, IrysSignature,
+        NodeConfig, Signature,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
-    fn body_matches_claim_checks_identity_but_not_data_size() {
+    fn body_matches_claim_checks_root_size_and_index() {
         let chunk = irys_types::UnpackedChunk {
-            data_root: H256::random(),
+            data_root: DataRoot(H256::random()),
             data_size: 64,
             data_path: vec![1, 2, 3].into(),
             bytes: vec![0; 32].into(),
@@ -3574,21 +3802,194 @@ mod tests {
         };
         let claim = crate::wire_types::ChunkAnnouncement::from(&chunk);
         assert!(body_matches_claim(&chunk, &claim));
+        let geometry = irys_types::data_tree::Geometry::TESTING;
+        assert_eq!(
+            announced_chunk_key(&claim, &geometry),
+            chunk.chunk_key(&geometry)
+        );
         let mut c = claim;
         c.data_size = 63;
         assert!(
-            body_matches_claim(&chunk, &c),
-            "a later header can change data_size"
+            !body_matches_claim(&chunk, &c),
+            "data_size is part of the commitment"
         );
         let mut c = claim;
         c.tx_offset = irys_types::TxChunkOffset::from(0_i32);
         assert!(!body_matches_claim(&chunk, &c));
         let mut c = claim;
-        c.data_root = H256::random();
+        c.data_root = DataRoot(H256::random());
         assert!(!body_matches_claim(&chunk, &c));
-        let mut c = claim;
-        c.chunk_path_hash = H256::random();
-        assert!(!body_matches_claim(&chunk, &c));
+    }
+
+    #[tokio::test]
+    async fn over_limit_rejection_is_not_marked_seen() {
+        let temp_dir = TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = temp_dir.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .expect("open test database");
+        let peer_list = PeerList::test_mock().expect("peer list");
+        let mut handler =
+            data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let (service_senders, mut service_receivers) =
+            irys_actors::test_helpers::build_test_service_senders();
+        Arc::get_mut(&mut handler)
+            .expect("test handler has one owner")
+            .chunk_ingress =
+            irys_actors::chunk_ingress_service::facade::ChunkIngressFacadeImpl::from(
+                &service_senders,
+            );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let task_attempts = Arc::clone(&attempts);
+        tokio::spawn(async move {
+            while let Some(message) = service_receivers.chunk_ingress.recv().await {
+                let (message, _) = message.into_parts();
+                if let ChunkIngressMessage::IngestIngressProof(_, reply) = message {
+                    let attempt = task_attempts.fetch_add(1, Ordering::SeqCst);
+                    reply
+                        .send(Ok(attempt > 0))
+                        .expect("gossip handler awaits the reply");
+                }
+            }
+        });
+
+        let mut signature_bytes = [0_u8; 64];
+        signature_bytes[0] = 1;
+        let proof = IngressProof::V2(IngressProofV2 {
+            signature: IrysSignature::new(Signature::from_bytes_and_parity(
+                &signature_bytes,
+                false,
+            )),
+            tx_id: H256::random(),
+            data_root: DataRoot(H256::random()),
+            data_size: 1,
+            chunk_start: 0,
+            chunk_end: 1,
+            ingress_root: irys_types::IngressRoot(H256::random()),
+            chain_id: config.consensus.chain_id,
+            anchor: H256::random(),
+        });
+        let proof_id = proof.id();
+        let peer_id = IrysPeerId::from(IrysAddress::repeat_byte(7));
+        let request = || GossipRequestV2 {
+            peer_id,
+            miner_address: IrysAddress::repeat_byte(8),
+            data: proof.clone(),
+        };
+
+        handler
+            .handle_ingress_proof(request())
+            .await
+            .expect("retryable rejection does not penalize the peer");
+        assert!(
+            !handler
+                .cache
+                .seen_ingress_proof_from_any_peer(&proof_id)
+                .unwrap()
+        );
+
+        handler
+            .handle_ingress_proof(request())
+            .await
+            .expect("the same proof is processed again and becomes final");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            handler
+                .cache
+                .seen_ingress_proof_from_any_peer(&proof_id)
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn unstaked_rejection_is_retried_after_signer_becomes_staked() {
+        let temp_dir = TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = temp_dir.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .expect("open test database");
+        let peer_list = PeerList::test_mock().expect("peer list");
+        let mut handler =
+            data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let (service_senders, mut service_receivers) =
+            irys_actors::test_helpers::build_test_service_senders();
+        Arc::get_mut(&mut handler)
+            .expect("test handler has one owner")
+            .chunk_ingress =
+            irys_actors::chunk_ingress_service::facade::ChunkIngressFacadeImpl::from(
+                &service_senders,
+            );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let task_attempts = Arc::clone(&attempts);
+        let signer_is_staked = Arc::new(AtomicBool::new(false));
+        let task_signer_is_staked = Arc::clone(&signer_is_staked);
+        tokio::spawn(async move {
+            while let Some(message) = service_receivers.chunk_ingress.recv().await {
+                let (message, _) = message.into_parts();
+                if let ChunkIngressMessage::IngestIngressProof(_, reply) = message {
+                    task_attempts.fetch_add(1, Ordering::SeqCst);
+                    let result = if task_signer_is_staked.load(Ordering::SeqCst) {
+                        Ok(true)
+                    } else {
+                        Err(irys_actors::chunk_ingress_service::IngressProofError::UnstakedAddress)
+                    };
+                    reply.send(result).expect("gossip handler awaits the reply");
+                }
+            }
+        });
+
+        let mut signature_bytes = [0_u8; 64];
+        signature_bytes[0] = 1;
+        let proof = IngressProof::V2(IngressProofV2 {
+            signature: IrysSignature::new(Signature::from_bytes_and_parity(
+                &signature_bytes,
+                false,
+            )),
+            tx_id: H256::random(),
+            data_root: DataRoot(H256::random()),
+            data_size: 1,
+            chunk_start: 0,
+            chunk_end: 1,
+            ingress_root: irys_types::IngressRoot(H256::random()),
+            chain_id: config.consensus.chain_id,
+            anchor: H256::random(),
+        });
+        let proof_id = proof.id();
+        let peer_id = IrysPeerId::from(IrysAddress::repeat_byte(9));
+        let request = || GossipRequestV2 {
+            peer_id,
+            miner_address: IrysAddress::repeat_byte(10),
+            data: proof.clone(),
+        };
+
+        assert!(handler.handle_ingress_proof(request()).await.is_err());
+        assert!(
+            !handler
+                .cache
+                .seen_ingress_proof_from_any_peer(&proof_id)
+                .unwrap()
+        );
+
+        signer_is_staked.store(true, Ordering::SeqCst);
+        handler
+            .handle_ingress_proof(request())
+            .await
+            .expect("the proof is ingested after its signer becomes staked");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            handler
+                .cache
+                .seen_ingress_proof_from_any_peer(&proof_id)
+                .unwrap()
+        );
     }
 
     #[test]

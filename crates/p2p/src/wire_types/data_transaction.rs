@@ -1,4 +1,4 @@
-use irys_types::{BoundedFee, H256, IrysAddress, IrysSignature};
+use irys_types::{BoundedFee, DataRoot, H256, IrysAddress, IrysSignature};
 use serde::{Deserialize, Serialize};
 
 use super::{impl_json_version_tagged_serde, impl_versioned_tx_from};
@@ -10,7 +10,7 @@ pub struct DataTransactionHeaderV1Inner {
     pub id: H256,
     pub anchor: H256,
     pub signer: IrysAddress,
-    pub data_root: H256,
+    pub data_root: DataRoot,
     #[serde(with = "irys_types::string_u64")]
     pub data_size: u64,
     #[serde(with = "irys_types::string_u64")]

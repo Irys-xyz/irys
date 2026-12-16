@@ -880,6 +880,14 @@ impl IrysNode {
             );
         }
 
+        // Before genesis is persisted, Reth starts, or any drive opens: a
+        // misconfigured genesis activation would cut every drive.
+        crate::genesis_builder::ensure_genesis_matches_fission_activation(
+            &self.config,
+            &genesis_block,
+            &genesis_commitments,
+        )?;
+
         // Persist the genesis block to the block_index and db if it's not there already
         if block_index.num_blocks() == 0 {
             self.persist_genesis_block_and_commitments(
@@ -1858,7 +1866,7 @@ impl IrysNode {
             Some(supply_state.clone()),
             Arc::clone(&reward_curve),
             config.consensus.difficulty_adjustment.block_time,
-            config.consensus.chunk_size,
+            config.data_tree_geometry(),
             config.consensus.epoch.num_blocks_in_epoch,
             config.consensus.block_tree_depth,
             u64::from(config.consensus.block_migration_depth),
@@ -2002,7 +2010,10 @@ impl IrysNode {
         }
         let storage_modules_guard = StorageModulesReadGuard::new(storage_modules.clone());
         let ingress_proof_generation_state =
-            irys_actors::chunk_ingress_service::IngressProofGenerationState::default();
+            irys_actors::chunk_ingress_service::IngressProofGenerationState::new(
+                service_senders.chunk_ingress.clone(),
+            );
+        let ingress_proof_sweep_generation_state = ingress_proof_generation_state.clone();
 
         // Provide storage modules guard to block migration service for partition recovery
         service_senders
@@ -2047,7 +2058,6 @@ impl IrysNode {
             service_senders.chunk_cache.clone(),
             storage_modules_guard.clone(),
             replica_custody,
-            ingress_proof_generation_state.clone(),
             runtime_handle.clone(),
         );
         debug!("Chunk cache initialized");
@@ -2069,7 +2079,7 @@ impl IrysNode {
                 irys_db.clone(),
                 storage_modules_guard.clone(),
                 &block_tree_guard,
-                block_index_guard.clone(),
+                &block_index_guard,
                 receivers.chunk_ingress,
                 &config,
                 &service_senders,
@@ -2196,6 +2206,17 @@ impl IrysNode {
         startup_applied.await.map_err(|_| {
             eyre::eyre!("storage module service stopped before applying the startup assignments")
         })?;
+        let ingress_proof_sweep_handle =
+            irys_actors::ingress_proof_sweep_service::IngressProofSweepService::spawn_service(
+                irys_db.clone(),
+                block_tree_guard.clone(),
+                block_index_guard.clone(),
+                config.clone(),
+                service_senders.gossip_broadcast.clone(),
+                storage_modules_guard.clone(),
+                ingress_proof_sweep_generation_state,
+                runtime_handle.clone(),
+            );
 
         // In case if you're wondering why this channel is not in the service senders:
         // It's because ChainSyncService depends on the BlockPool, and moving it to actors will
@@ -2291,7 +2312,7 @@ impl IrysNode {
             shutdown_token.clone(),
         );
 
-        // set up chunk provider (main irys_db powers cache-backed data_root GETs)
+        // set up chunk provider (main irys_db powers cache-backed data_commitment GETs)
         let chunk_provider =
             Self::init_chunk_provider(&config, storage_modules_guard.clone(), irys_db.clone());
 
@@ -2414,6 +2435,7 @@ impl IrysNode {
             &service_senders,
             &config,
             runtime_handle.clone(),
+            sync_state.clone(),
         );
 
         let mut services = Vec::new();
@@ -2433,6 +2455,7 @@ impl IrysNode {
             services.push(validation_handle);
 
             // 4. Storage operations
+            services.push(ingress_proof_sweep_handle);
             services.push(chunk_cache_handle);
             services.push(storage_module_handle);
             services.push(data_sync_handle);

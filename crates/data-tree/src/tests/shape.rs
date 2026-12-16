@@ -53,7 +53,7 @@ fn builder_layers_and_root_match_spec_for_every_chunk_count() {
         assert_eq!(tree.data_size(), u64::from(chunk_count) * chunk_size);
         let expect_root = spec_t(&leaves);
         assert_eq!(
-            tree.data_tree_root().as_bytes(),
+            tree.data_root().as_bytes(),
             expect_root.as_bytes(),
             "root C={chunk_count}"
         );

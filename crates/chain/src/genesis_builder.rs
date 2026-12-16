@@ -20,7 +20,8 @@ use irys_config::chain::chainspec::build_unsigned_irys_genesis_block;
 use irys_types::{
     CommitmentTransaction, CommitmentTypeV2, Config, ConsensusConfig, H256, IrysAddress,
     IrysBlockHeader, IrysTransactionCommon as _, U256, UnixTimestamp, UnixTimestampMs,
-    calculate_initial_difficulty, chainspec::irys_chain_spec, irys::IrysSigner,
+    calculate_initial_difficulty, chainspec::irys_chain_spec, hardfork_config::Fission,
+    irys::IrysSigner,
 };
 use irys_vdf::vdf::run_vdf_for_genesis_block;
 use k256::ecdsa::SigningKey;
@@ -261,20 +262,120 @@ fn prepare_unsigned_genesis(config: &Config) -> eyre::Result<GenesisPrelude> {
     })
 }
 
-/// Finalize a genesis block: set difficulty, run VDF, sign, and log.
+/// Fission's parameters when `genesis` is its activation block.
+fn fission_activated_at_genesis(
+    consensus: &ConsensusConfig,
+    genesis: &IrysBlockHeader,
+) -> Option<Fission> {
+    consensus.hardforks.fission.filter(|fission| {
+        fission.is_activation_block(
+            consensus.epoch.num_blocks_in_epoch,
+            genesis.height,
+            genesis.timestamp_secs(),
+        )
+    })
+}
+
+/// Initial difficulty of `genesis`. When genesis is Fission's activation
+/// block, it is Fission's fixed `activation_difficulty` if set; otherwise it is
+/// computed for the resized recall range its children mine under. Either value
+/// is final: Fission's activation scaling applies only to a later activation
+/// block, where the parent difficulty was sized for the legacy recall range.
+fn genesis_difficulty(
+    config: &Config,
+    genesis: &IrysBlockHeader,
+    packed_partitions: f64,
+) -> eyre::Result<U256> {
+    let fission = fission_activated_at_genesis(&config.consensus, genesis);
+    if let Some(fixed) = fission.and_then(|fission| fission.activation_difficulty) {
+        return Ok(fixed);
+    }
+    let recall_chunks = fission.map_or(config.consensus.num_chunks_in_recall_range, |fission| {
+        fission.recall_chunks
+    });
+    calculate_initial_difficulty(&config.consensus, recall_chunks, packed_partitions)
+        .wrap_err("failed to calculate initial difficulty")
+}
+
+/// Checks that the config and genesis agree on Fission activation.
+///
+/// A genesis activation must use the Fission difficulty. A fixed difficulty
+/// must also differ from the legacy difficulty. The fixed key is invalid when
+/// activation is after genesis. These checks prevent an incorrect resize when
+/// a node starts and prevent a builder from creating an invalid genesis.
+pub fn ensure_genesis_matches_fission_activation(
+    config: &Config,
+    genesis: &IrysBlockHeader,
+    commitments: &[CommitmentTransaction],
+) -> eyre::Result<()> {
+    let Some(fission) = fission_activated_at_genesis(&config.consensus, genesis) else {
+        if let Some(fission) = config.consensus.hardforks.fission {
+            eyre::ensure!(
+                fission.activation_difficulty.is_none(),
+                "[hardforks.fission] activation_difficulty set, but genesis is not the Fission activation block: it applies only to a genesis activation. Remove it"
+            );
+        }
+        return Ok(());
+    };
+    let total_pledges = commitments
+        .iter()
+        .filter(|c| matches!(c.commitment_type(), CommitmentTypeV2::Pledge { .. }))
+        .count() as u64;
+    let packed_partitions = initial_packed_partitions_from_config(config, total_pledges)?;
+    if let Some(fixed) = fission.activation_difficulty {
+        // The legacy difficulty is the fingerprint of a genesis built without
+        // Fission. A fixed value equal to it cannot tell the two apart.
+        let legacy = calculate_initial_difficulty(
+            &config.consensus,
+            config.consensus.num_chunks_in_recall_range,
+            packed_partitions,
+        )
+        .wrap_err(
+            "cannot compute the legacy genesis difficulty for this config, so startup cannot tell a Fission genesis from a legacy one. Increase consensus.genesis.initial_packed_partitions",
+        )?;
+        eyre::ensure!(
+            legacy != fixed,
+            "[hardforks.fission] activation_difficulty {} equals the genesis difficulty without Fission for this config, so startup cannot tell a Fission genesis from a legacy one. Choose another activation_difficulty",
+            fixed
+        );
+        eyre::ensure!(
+            genesis.diff == fixed,
+            "genesis difficulty {} does not match [hardforks.fission] activation_difficulty {}. If this genesis was built with Fission, set activation_difficulty to {}; otherwise set activation_timestamp after the genesis timestamp and remove activation_difficulty",
+            genesis.diff,
+            fixed,
+            genesis.diff
+        );
+        return Ok(());
+    }
+    // A Fission rate that rounds to zero is a mismatch, not a config error:
+    // a legacy genesis can have a nonzero rate here, and raising the packed
+    // count to clear the error can make the two rates equal.
+    let matches =
+        calculate_initial_difficulty(&config.consensus, fission.recall_chunks, packed_partitions)
+            .is_ok_and(|expected| expected == genesis.diff);
+    eyre::ensure!(
+        matches,
+        "genesis difficulty {} does not match a Fission genesis built from this config. If this genesis was built without Fission, set [hardforks.fission] activation_timestamp after the genesis timestamp",
+        genesis.diff
+    );
+    Ok(())
+}
+
+/// Finalize a genesis block: set difficulty, validate it, run VDF, sign, and log.
 fn finalize_genesis_block(
     genesis_block: &mut IrysBlockHeader,
     config: &Config,
+    commitments: &[CommitmentTransaction],
     initial_treasury: U256,
     total_pledges: u64,
     signing_key: &SigningKey,
     label: &str,
 ) -> eyre::Result<()> {
     let packed_partitions = initial_packed_partitions_from_config(config, total_pledges)?;
-    let difficulty = calculate_initial_difficulty(&config.consensus, packed_partitions)
-        .wrap_err("failed to calculate initial difficulty")?;
+    let difficulty = genesis_difficulty(config, genesis_block, packed_partitions)?;
     genesis_block.diff = difficulty;
     genesis_block.treasury = initial_treasury;
+    ensure_genesis_matches_fission_activation(config, genesis_block, commitments)?;
 
     run_vdf_for_genesis_block(genesis_block, &config.vdf);
 
@@ -319,12 +420,14 @@ fn finalize_genesis_block(
 ///
 /// # Errors
 ///
-/// Returns an error if `miners` is empty, the reth chain spec cannot be built,
-/// difficulty calculation fails, or block signing fails.
+/// Returns an error if the config is invalid, `miners` is empty, the reth chain
+/// spec cannot be built, the genesis does not match Fission, difficulty
+/// calculation fails, or block signing fails.
 pub async fn build_signed_genesis_block(
     config: &Config,
     miners: &[GenesisMinerEntry],
 ) -> eyre::Result<GenesisOutput> {
+    config.validate()?;
     eyre::ensure!(
         !miners.is_empty(),
         "at least one miner entry is required to build a genesis block"
@@ -358,6 +461,7 @@ pub async fn build_signed_genesis_block(
     finalize_genesis_block(
         &mut genesis_block,
         config,
+        &commitments,
         initial_treasury,
         total_pledges,
         &miners[0].signing_key, // First miner is the designated block producer / signer.
@@ -476,13 +580,15 @@ pub fn validate_genesis_commitments(
 ///
 /// # Errors
 ///
-/// Returns an error if any commitment signature is invalid, difficulty
-/// calculation fails, VDF execution fails, or block signing fails.
+/// Returns an error if the config or a commitment is invalid, the genesis does
+/// not match Fission, difficulty calculation fails, VDF execution fails, or
+/// block signing fails.
 pub fn build_genesis_block_from_commitments(
     config: &Config,
     mut commitments: Vec<CommitmentTransaction>,
     block_signing_key: &SigningKey,
 ) -> eyre::Result<GenesisOutput> {
+    config.validate()?;
     validate_genesis_commitments(&commitments, &config.consensus)?;
 
     let GenesisPrelude {
@@ -509,6 +615,7 @@ pub fn build_genesis_block_from_commitments(
     finalize_genesis_block(
         &mut genesis_block,
         config,
+        &commitments,
         initial_treasury,
         total_pledges,
         block_signing_key,
@@ -591,7 +698,7 @@ fn signer_from_key(key: &SigningKey, config: &Config) -> IrysSigner {
     IrysSigner {
         signer: key.clone(),
         chain_id: config.consensus.chain_id,
-        chunk_size: config.consensus.chunk_size,
+        data_tree_geometry: config.data_tree_geometry(),
     }
 }
 

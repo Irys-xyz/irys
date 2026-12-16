@@ -2011,7 +2011,7 @@ impl BlockTreeServiceInner {
         // Expired partitions need no separate notice: this epoch's
         // assignment update (sent below) moves them to capacity.
 
-        // Prune the data-root cache on every epoch block, not only when partitions expire: the
+        // Prune the data-commitment cache on every epoch block, not only when partitions expire: the
         // prune height moves as Submit slots expire, and a run that hit the per-run eviction cap
         // continues.
         if let Err(e) = self.service_senders.chunk_cache.send_traced(
@@ -2547,7 +2547,7 @@ mod tests {
                     &config.consensus,
                 )),
                 config.consensus.difficulty_adjustment.block_time,
-                config.consensus.chunk_size,
+                config.data_tree_geometry(),
                 config.consensus.epoch.num_blocks_in_epoch,
                 config.consensus.block_tree_depth,
                 config.consensus.block_migration_depth as u64,

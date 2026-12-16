@@ -9,6 +9,7 @@ use irys_types::Config;
 use irys_types::{
     CommitmentStatus, DataLedger, H256, IrysBlockHeader, SimpleRNG, SystemLedger,
     partition::{PartitionAssignment, PartitionHash},
+    partition_packing::PartitionPacking,
 };
 use irys_types::{
     CommitmentTransaction, ConsensusConfig, IrysAddress,
@@ -300,7 +301,6 @@ impl EpochSnapshot {
             "\u{001b}[32mProcessing epoch block\u{001b}[0m"
         );
 
-        self.activate_partition_resize(new_epoch_block)?;
         self.epoch_block = new_epoch_block.clone();
         self.previous_epoch_block = previous_epoch_block.clone();
 
@@ -321,7 +321,13 @@ impl EpochSnapshot {
 
         self.compute_commitment_state(&new_epoch_commitments);
 
-        self.try_genesis_init(new_epoch_block);
+        // Before genesis init: when genesis is activation block E, the chain
+        // starts as if Fission was always active. There is no legacy pool to
+        // preserve, and genesis init sizes the pool and stamps packing under
+        // the Fission rules.
+        self.activate_partition_resize(new_epoch_block)?;
+
+        self.try_genesis_init(new_epoch_block)?;
 
         // Epoch-aligned, like the Cascade gate above, but only for slot seeding:
         // the epoch block's own timestamp gates `allocate_additional_ledger_slots`.
@@ -469,11 +475,20 @@ impl EpochSnapshot {
     /// - No active partitions exist yet (indicating first run)
     /// - The block is a genesis block
     ///
+    /// When genesis is Fission's activation block, the Fission rules size the
+    /// slots and the pool instead (`resize_genesis_init`).
+    ///
     /// # Arguments
     /// * `new_epoch_block` - The genesis block to initialize from
-    fn try_genesis_init(&mut self, new_epoch_block: &IrysBlockHeader) {
+    fn try_genesis_init(
+        &mut self,
+        new_epoch_block: &IrysBlockHeader,
+    ) -> Result<(), EpochSnapshotError> {
         if self.all_active_partitions.is_empty() && new_epoch_block.is_genesis() {
             debug!("Performing genesis init");
+            if self.partition_resize.is_some() {
+                return self.resize_genesis_init(new_epoch_block);
+            }
             // Allocate 1 slot to each active ledger and calculate the number of partitions
             let mut num_data_partitions = 0;
             let active_ledgers = self.ledgers.active_ledgers();
@@ -519,6 +534,7 @@ impl EpochSnapshot {
                 new_epoch_block.height
             );
         }
+        Ok(())
     }
 
     /// Loops through all ledgers and looks for slots that are older
@@ -1177,6 +1193,20 @@ impl EpochSnapshot {
         winners
     }
 
+    /// Packing stamped onto assignments created from this snapshot.
+    ///
+    /// Fission activation is branch-local. Once this snapshot has activated, new
+    /// assignments take the Fission iteration count. Earlier assignments keep the
+    /// value they were created with.
+    pub fn active_partition_packing(&self) -> PartitionPacking {
+        match self.partition_resize {
+            Some(state) => PartitionPacking::Sha256Matrix {
+                iterations: state.params.entropy_packing_iterations,
+            },
+            None => PartitionPacking::legacy(&self.config.consensus),
+        }
+    }
+
     /// Assigns partition hashes to unassigned pledge commitments
     ///
     /// This function pairs unassigned partition hashes with active pledge commitments
@@ -1236,6 +1266,9 @@ impl EpochSnapshot {
         let unassigned_pledges =
             Self::water_fill_select(unassigned_pledges, &capacity_held, unassigned_parts.len());
 
+        // Packing is fixed here: slot moves and expiry carry this value unchanged.
+        let packing = self.active_partition_packing();
+
         // Loop through both lists assigning capacity partitions to pledges
         for pledge in &unassigned_pledges {
             // Get the next available partition hash
@@ -1268,6 +1301,7 @@ impl EpochSnapshot {
                     miner_address: pledge.signer,
                     ledger_id: None,
                     slot_index: None,
+                    packing,
                 },
             );
 
@@ -1713,6 +1747,9 @@ mod tests {
                     None
                 },
                 slot_index: if is_data { Some(0) } else { None },
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &snapshot.config.consensus,
+                ),
             };
 
             if is_data {
@@ -2004,6 +2041,9 @@ mod tests {
                 miner_address,
                 ledger_id: None,
                 slot_index: None,
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             }
         }
 
@@ -2121,6 +2161,9 @@ mod tests {
                         miner_address: data_holder,
                         ledger_id: Some(DataLedger::Publish as u32),
                         slot_index: Some(0),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &irys_types::ConsensusConfig::testing(),
+                        ),
                     },
                 );
 

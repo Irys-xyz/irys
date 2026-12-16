@@ -54,8 +54,8 @@ impl PartitionGeometry {
 #[serde(deny_unknown_fields)]
 pub struct Fission {
     /// Timestamp (seconds since epoch) at which this hardfork activates. Like
-    /// Cascade, activation block E is the first positive-height epoch block
-    /// whose timestamp meets or exceeds it.
+    /// Cascade, activation block E is the first epoch block whose timestamp
+    /// meets or exceeds it. Genesis is E when its timestamp meets it.
     #[serde(with = "unix_timestamp_string_serde")]
     pub activation_timestamp: UnixTimestamp,
     pub partition_chunks: u64,
@@ -63,6 +63,15 @@ pub struct Fission {
     pub target_ingress_bytes_per_second: u64,
     #[serde(default)]
     pub minimum_partition_ids: u64,
+    /// Iterations for partitions assigned from activation on; earlier assignments keep theirs.
+    pub entropy_packing_iterations: u32,
+    /// Fixed genesis difficulty. It applies only when genesis is activation
+    /// block E: startup refuses it when E is a later block, where it would
+    /// also change E's fork-choice weight against a sibling that does not
+    /// activate. Unset: the initial difficulty sized for the resized recall
+    /// range.
+    #[serde(default)]
+    pub activation_difficulty: Option<U256>,
 }
 
 impl Fission {
@@ -76,10 +85,19 @@ impl Fission {
             recall_chunks: 80,
             target_ingress_bytes_per_second: 20_000_000,
             minimum_partition_ids: 0,
+            entropy_packing_iterations: 66_000_000,
+            activation_difficulty: None,
         }
     }
 
     pub fn validate(&self, config: &ConsensusConfig) -> Result<()> {
+        // Echo and Fission start on different clocks, so this only checks that
+        // Echo is configured. The schedule must still reach Echo's height
+        // before Fission's timestamp.
+        ensure!(
+            config.hardforks.echo.is_some(),
+            "fission requires the echo hardfork to be configured"
+        );
         ensure!(
             self.partition_chunks > 0 && self.partition_chunks <= config.num_chunks_in_partition,
             "partition resize must retain a nonempty prefix of the old partition"
@@ -116,22 +134,38 @@ impl Fission {
             self.target_ingress_bytes_per_second > 0,
             "partition resize ingress target must be nonzero"
         );
+        ensure!(
+            self.entropy_packing_iterations >= config.entropy_packing_iterations,
+            "fission packing iterations ({}) must not be below the legacy count ({})",
+            self.entropy_packing_iterations,
+            config.entropy_packing_iterations
+        );
+        // Config validation does not reject a zero legacy count, so zero stays
+        // invalid even when it is not below that count.
+        ensure!(
+            self.entropy_packing_iterations > 0,
+            "partition resize packing iterations must be nonzero"
+        );
         self.reserve_chunks(config)?;
+        // `next_cumulative_diff` divides by `U256::MAX - diff`; the
+        // difficulty adjustment clamps below this value, a fixed value does not.
+        ensure!(
+            self.activation_difficulty != Some(U256::MAX),
+            "activation_difficulty must be below U256::MAX"
+        );
         Ok(())
     }
 
     /// Whether an epoch block at `height` with `timestamp` meets this fork's
-    /// activation timestamp. E is the first such block on a branch; callers
-    /// track whether the fork already activated.
+    /// activation timestamp. E is the first such block on a branch, genesis
+    /// included; callers track whether the fork already activated.
     pub fn is_activation_block(
         &self,
         num_blocks_in_epoch: u64,
         height: u64,
         timestamp: UnixTimestamp,
     ) -> bool {
-        height > 0
-            && height.is_multiple_of(num_blocks_in_epoch)
-            && timestamp >= self.activation_timestamp
+        height.is_multiple_of(num_blocks_in_epoch) && timestamp >= self.activation_timestamp
     }
 
     pub fn reserve_chunks(&self, config: &ConsensusConfig) -> Result<u64, PartitionResizeError> {
@@ -169,9 +203,10 @@ impl Fission {
         .map_err(|_| PartitionResizeError::Overflow("partition-ID floor"))
     }
 
-    /// Mining accepts hash >= difficulty: there are MAX - difficulty + 1 winners.
-    /// Widen that inclusive set, saturating at the entire 256-bit hash space.
-    pub fn activation_difficulty(&self, difficulty: U256, old_recall_chunks: u64) -> U256 {
+    /// Mining accepts hash >= difficulty, so there are MAX - difficulty + 1
+    /// winners; widen that inclusive set, saturating at the entire 256-bit hash
+    /// space.
+    pub fn scaled_activation_difficulty(&self, difficulty: U256, old_recall_chunks: u64) -> U256 {
         let factor = U256::from(old_recall_chunks / self.recall_chunks);
         (U256::MAX - difficulty)
             .checked_add(U256::from(1))
@@ -284,12 +319,118 @@ mod tests {
         let resize = Fission::proposed(UnixTimestamp::from_secs(0));
         for winners in [1_u64, 2, 100, 1_000_000] {
             let diff = U256::MAX - U256::from(winners - 1);
-            let new = resize.activation_difficulty(diff, 400);
+            let new = resize.scaled_activation_difficulty(diff, 400);
             assert_eq!(U256::MAX - new + U256::from(1), U256::from(winners * 5));
         }
         for diff in [U256::zero(), U256::from(1), U256::MAX / U256::from(2)] {
-            assert_eq!(resize.activation_difficulty(diff, 400), U256::zero());
+            assert_eq!(resize.scaled_activation_difficulty(diff, 400), U256::zero());
         }
+    }
+
+    /// The fixed difficulty is used by the genesis builder only. Activation
+    /// scaling does not use it.
+    #[test]
+    fn scaling_ignores_fixed_activation_difficulty() -> Result<()> {
+        let config = ConsensusConfig::mainnet();
+        let scaled = Fission::proposed(UnixTimestamp::from_secs(0));
+        let fixed = Fission {
+            activation_difficulty: Some(U256::from(12_345)),
+            ..scaled
+        };
+        fixed.validate(&config)?;
+
+        assert_eq!(
+            fixed.scaled_activation_difficulty(U256::from(1_000_000), 400),
+            scaled.scaled_activation_difficulty(U256::from(1_000_000), 400)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fission_proposed_packs_at_66m() {
+        let fission = Fission::proposed(UnixTimestamp::from_secs(0));
+        assert_eq!(fission.entropy_packing_iterations, 66_000_000);
+        assert!(fission.validate(&ConsensusConfig::mainnet()).is_ok());
+    }
+
+    #[test]
+    fn fission_rejects_zero_packing_iterations() {
+        let fission = Fission {
+            entropy_packing_iterations: 0,
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        assert!(fission.validate(&ConsensusConfig::mainnet()).is_err());
+    }
+
+    /// A positive count still fails when it is under the pre-Fission count.
+    #[test]
+    fn fission_rejects_packing_iterations_below_legacy() {
+        let config = ConsensusConfig::mainnet();
+        let legacy = config.entropy_packing_iterations;
+        let below = legacy - 1;
+        let fission = Fission {
+            entropy_packing_iterations: below,
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        let err = fission
+            .validate(&config)
+            .expect_err("packing iterations below the legacy count must be rejected");
+        let message = format!(
+            "fission packing iterations ({below}) must not be below the legacy count ({legacy})"
+        );
+        assert!(err.to_string().contains(&message), "{err}");
+    }
+
+    #[test]
+    fn fission_accepts_packing_iterations_equal_to_legacy() {
+        let config = ConsensusConfig::mainnet();
+        let fission = Fission {
+            entropy_packing_iterations: config.entropy_packing_iterations,
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        fission
+            .validate(&config)
+            .expect("packing iterations equal to the legacy count must pass");
+    }
+
+    #[test]
+    fn fission_accepts_packing_iterations_above_legacy() {
+        let config = ConsensusConfig::mainnet();
+        let fission = Fission {
+            entropy_packing_iterations: config
+                .entropy_packing_iterations
+                .checked_add(1)
+                .expect("legacy packing iterations plus 1 fits in u32"),
+            ..Fission::proposed(UnixTimestamp::from_secs(0))
+        };
+        fission
+            .validate(&config)
+            .expect("packing iterations above the legacy count must pass");
+    }
+
+    #[test]
+    fn fission_requires_echo_to_be_configured() {
+        let fission = Fission::proposed(UnixTimestamp::from_secs(0));
+        let mut config = ConsensusConfig::mainnet();
+        config.hardforks.fission = Some(fission);
+        let echo = config
+            .hardforks
+            .echo
+            .take()
+            .expect("mainnet configures echo");
+        let err = fission
+            .validate(&config)
+            .expect_err("fission without echo must be rejected");
+        assert!(
+            err.to_string()
+                .contains("fission requires the echo hardfork to be configured"),
+            "{err}"
+        );
+
+        config.hardforks.echo = Some(echo);
+        fission
+            .validate(&config)
+            .expect("the same config with echo set must pass");
     }
 
     #[test]
@@ -298,14 +439,21 @@ mod tests {
         for resize in [
             Fission {
                 recall_chunks: 0,
+                entropy_packing_iterations: config.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
             Fission {
                 partition_chunks: 1,
+                entropy_packing_iterations: config.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
             Fission {
                 target_ingress_bytes_per_second: 0,
+                entropy_packing_iterations: config.entropy_packing_iterations,
+                ..Fission::proposed(UnixTimestamp::from_secs(0))
+            },
+            Fission {
+                activation_difficulty: Some(U256::MAX),
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
         ] {

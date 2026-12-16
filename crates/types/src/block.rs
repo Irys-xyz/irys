@@ -10,8 +10,8 @@ use crate::versioning::{
     split_discriminant,
 };
 use crate::{
-    Base64, Compact, Config, DataRootLeaf, H256, H256List, IngressProofsList, IrysSignature, Proof,
-    U256, generate_data_root, generate_leaves_from_data_roots, hash_sha256, option_u64_stringify,
+    Base64, Compact, Config, H256, H256List, IngressProofsList, IrysSignature, Proof, TxRootLeaf,
+    U256, generate_tx_root, generate_tx_root_leaves, hash_sha256, option_u64_stringify,
     partition::PartitionHash,
     resolve_proofs,
     serialization::{optional_string_u64, string_u64},
@@ -664,7 +664,7 @@ impl DataTransactionLedger {
     /// The value a transaction folds to in the ledger `tx_root` tree.
     /// Thin wrapper over [`Self::fold_tx_root_leaf`].
     pub fn tx_root_leaf_value(tx: &DataTransactionHeader) -> H256 {
-        Self::fold_tx_root_leaf(tx.data_root, tx.prefix_hash)
+        Self::fold_tx_root_leaf(tx.data_root.0, tx.prefix_hash)
     }
 
     /// The canonical `(data_root, prefix_hash)` fold — `hash_all_sha256([data_root,
@@ -695,14 +695,14 @@ impl DataTransactionLedger {
         H256(hash_sha256(&buf))
     }
 
-    /// Build the folded `DataRootLeaf`s for a set of data transactions, in `tx_ids` order.
+    /// Build the folded `TxRootLeaf`s for a set of data transactions, in `tx_ids` order.
     /// Shared by [`Self::merklize_tx_root`] and [`Self::compute_tx_root`] so the leaf
     /// derivation is defined in exactly one place.
-    fn folded_leaves(data_txs: &[DataTransactionHeader]) -> Vec<DataRootLeaf> {
+    fn folded_leaves(data_txs: &[DataTransactionHeader]) -> Vec<TxRootLeaf> {
         data_txs
             .iter()
-            .map(|h| DataRootLeaf {
-                data_root: Self::tx_root_leaf_value(h),
+            .map(|h| TxRootLeaf {
+                leaf_value: Self::tx_root_leaf_value(h),
                 tx_size: h.data_size as usize, // TODO: check this
             })
             .collect()
@@ -719,10 +719,10 @@ impl DataTransactionLedger {
         if data_txs.is_empty() {
             return (H256::zero(), vec![]);
         }
-        let data_root_leaves = generate_leaves_from_data_roots(&Self::folded_leaves(data_txs))
-            .expect("generate_leaves_from_data_roots is infallible for non-empty input");
-        let root = generate_data_root(data_root_leaves)
-            .expect("generate_data_root is infallible for non-empty input");
+        let tx_root_leaves = generate_tx_root_leaves(&Self::folded_leaves(data_txs))
+            .expect("generate_tx_root_leaves is infallible for non-empty input");
+        let root = generate_tx_root(tx_root_leaves)
+            .expect("generate_tx_root is infallible for non-empty input");
         let root_id = root.id;
         let proofs =
             resolve_proofs(root, None).expect("resolve_proofs is infallible for a valid tree");
@@ -734,15 +734,15 @@ impl DataTransactionLedger {
     /// materializes a `Proof` per leaf (`O(N log N)` allocation/copying). Validation only
     /// needs to recompute-and-compare the root, so it uses this to keep the consensus hot
     /// path from building proofs it would immediately discard. The result is identical to
-    /// `merklize_tx_root(..).0` by construction (same leaves, same `generate_data_root`).
+    /// `merklize_tx_root(..).0` by construction (same leaves, same `generate_tx_root`).
     pub fn compute_tx_root(data_txs: &[DataTransactionHeader]) -> H256 {
         if data_txs.is_empty() {
             return H256::zero();
         }
-        let data_root_leaves = generate_leaves_from_data_roots(&Self::folded_leaves(data_txs))
-            .expect("generate_leaves_from_data_roots is infallible for non-empty input");
-        let root = generate_data_root(data_root_leaves)
-            .expect("generate_data_root is infallible for non-empty input");
+        let tx_root_leaves = generate_tx_root_leaves(&Self::folded_leaves(data_txs))
+            .expect("generate_tx_root_leaves is infallible for non-empty input");
+        let root = generate_tx_root(tx_root_leaves)
+            .expect("generate_tx_root is infallible for non-empty input");
         H256(root.id)
     }
 }
@@ -763,41 +763,6 @@ impl IndexMut<DataLedger> for Vec<DataTransactionLedger> {
             .find(|tx_ledger| tx_ledger.ledger_id == ledger as u32)
             .expect("No transaction ledger found for given ledger type")
     }
-}
-
-/// Retrieves the [`IngressProofsList`] for the given txid.
-///
-/// Checks for the correct number of proofs based on the `required_proof_count` field of the [`DataTransactionLedger`]
-pub fn get_ingress_proofs(
-    data_ledger: &DataTransactionLedger,
-    txid: &H256,
-) -> eyre::Result<IngressProofsList> {
-    let index = data_ledger
-        .tx_ids
-        .iter()
-        .position(|id| id == txid)
-        .ok_or_else(|| eyre::eyre!("Transaction {} not found in ledger", txid))?;
-
-    let proof_count = data_ledger
-        .required_proof_count
-        .ok_or_else(|| eyre::eyre!("Required proof count not set for ledger"))?
-        as usize;
-
-    let proofs_list = data_ledger
-        .proofs
-        .as_ref()
-        .ok_or_else(|| eyre::eyre!("No proofs available in ledger"))?;
-
-    let start_index = index * proof_count;
-    let end_index = start_index + proof_count;
-
-    // Check bounds
-    if end_index > proofs_list.len() {
-        eyre::bail!("Not enough proofs available for transaction");
-    }
-
-    let proofs = IngressProofsList((proofs_list[start_index..end_index]).to_vec());
-    Ok(proofs)
 }
 
 #[derive(
@@ -1611,7 +1576,8 @@ impl SealedBlock {
     reason = "Tests need Vec to exercise Index<DataLedger> for Vec<T> impls"
 )]
 mod tests {
-    use crate::ingress::{IngressProof, IngressProofV1};
+    use crate::DataRoot;
+    use crate::ingress::{IngressProof, IngressProofV2};
     use crate::{Config, DataTransactionHeaderV1, NodeConfig, validate_path};
 
     use super::*;
@@ -1697,10 +1663,14 @@ mod tests {
             tx_ids: H256List(vec![]),
             total_chunks: 55,
             expires: None,
-            proofs: Some(IngressProofsList(vec![IngressProof::V1(IngressProofV1 {
-                proof: H256::random(),
-                signature: Default::default(), // signature is ignored by RLP & substituted with the default value
-                data_root: H256::random(),
+            proofs: Some(IngressProofsList(vec![IngressProof::V2(IngressProofV2 {
+                signature: IrysSignature::new(Signature::test_signature()),
+                tx_id: H256::random(),
+                data_root: DataRoot(H256::random()),
+                data_size: 1,
+                chunk_start: 0,
+                chunk_end: 1,
+                ingress_root: crate::IngressRoot(H256::random()),
                 chain_id: 1,
                 anchor: H256::from([10_u8; 32]),
             })])),
@@ -1750,6 +1720,9 @@ mod tests {
     fn test_irys_block_header_rlp_round_trip() {
         // setup
         let mut data = mock_header();
+        let mut proof = IngressProof::default();
+        proof.signature = IrysSignature::new(Signature::test_signature());
+        data.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![proof]));
 
         // action
         let mut buffer = vec![];
@@ -1794,7 +1767,7 @@ mod tests {
     fn test_validate_tx_path() {
         let mut txs: Vec<DataTransactionHeader> = vec![DataTransactionHeader::default(); 10];
         for tx in txs.iter_mut() {
-            tx.data_root = H256::from([3_u8; 32]);
+            tx.data_root = DataRoot(H256::from([3_u8; 32]));
             tx.data_size = 64
         }
 
@@ -1853,6 +1826,26 @@ mod tests {
         assert!(!header.is_signature_valid());
     }
 
+    #[test]
+    fn block_signature_covers_ingress_proof_signatures() {
+        let mut header = IrysBlockHeader::V1(mock_header());
+        let mut proof = IngressProof::default();
+        proof.signature = IrysSignature::new(Signature::test_signature());
+        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![proof]));
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        config.irys_signer().sign_block_header(&mut header).unwrap();
+        assert!(header.is_signature_valid());
+
+        header.data_ledgers[DataLedger::Publish]
+            .proofs
+            .as_mut()
+            .unwrap()
+            .0[0]
+            .signature = IrysSignature::default();
+
+        assert!(!header.is_signature_valid());
+    }
+
     fn mock_header() -> IrysBlockHeaderV1 {
         IrysBlockHeaderV1::new_mock_header()
     }
@@ -1903,7 +1896,7 @@ mod tests {
     /// reads: `data_root`, `prefix_hash`, `data_size`.
     fn folded_data_tx(data_root: H256, prefix_hash: H256, data_size: u64) -> DataTransactionHeader {
         let tx = DataTransactionHeaderV1 {
-            data_root,
+            data_root: DataRoot(data_root),
             prefix_hash,
             data_size,
             ..Default::default()
@@ -1964,12 +1957,12 @@ mod tests {
 
         // A single-tx root equals the lone folded leaf's tree root.
         let single = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&a)).0;
-        let lone_leaf = generate_leaves_from_data_roots(&[DataRootLeaf {
-            data_root: DataTransactionLedger::tx_root_leaf_value(&a),
+        let lone_leaf = generate_tx_root_leaves(&[TxRootLeaf {
+            leaf_value: DataTransactionLedger::tx_root_leaf_value(&a),
             tx_size: 256,
         }])
         .unwrap();
-        assert_eq!(single, H256(generate_data_root(lone_leaf).unwrap().id));
+        assert_eq!(single, H256(generate_tx_root(lone_leaf).unwrap().id));
     }
 
     #[test]
@@ -2006,7 +1999,7 @@ mod tests {
         // Indexer reconstructs from only (data_root, prefix_hash, data_size) pairs.
         let reconstructed: Vec<_> = signed_txs
             .iter()
-            .map(|t| folded_data_tx(t.data_root, t.prefix_hash, t.data_size))
+            .map(|t| folded_data_tx(t.data_root.0, t.prefix_hash, t.data_size))
             .collect();
         assert_eq!(
             DataTransactionLedger::compute_tx_root(&reconstructed),

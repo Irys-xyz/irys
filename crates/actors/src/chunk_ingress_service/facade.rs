@@ -1,5 +1,6 @@
 use crate::chunk_ingress_service::{
-    ChunkIngressError, ChunkIngressMessage, CriticalChunkIngressError, IngressProofError,
+    ChunkIngressError, ChunkIngressMessage, ChunkIngressSource, CriticalChunkIngressError,
+    IngressProofError,
 };
 use crate::services::ServiceSenders;
 use irys_types::{IngressProof, SendTraced as _, Traced, chunk::UnpackedChunk};
@@ -15,9 +16,11 @@ impl ChunkIngressFacadeImpl {
         Self { service }
     }
 
+    /// `source`: see [`ChunkIngressSource`].
     pub async fn handle_chunk_ingress(
         &self,
         chunk: UnpackedChunk,
+        source: ChunkIngressSource,
     ) -> Result<(), ChunkIngressError> {
         let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
         let chunk_data_root = chunk.data_root;
@@ -27,6 +30,7 @@ impl ChunkIngressFacadeImpl {
                 chunk,
                 Some(oneshot_tx),
                 None,
+                source,
             ))
             .map_err(|_| {
                 CriticalChunkIngressError::Other(format!(
@@ -42,12 +46,15 @@ impl ChunkIngressFacadeImpl {
         })?
     }
 
+    /// Returns `true` for a final outcome and `false` when the proof can be
+    /// processed again after local chain or storage state changes.
     pub async fn handle_ingest_ingress_proof(
         &self,
         ingress_proof: IngressProof,
-    ) -> Result<(), IngressProofError> {
+    ) -> Result<bool, IngressProofError> {
         let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
         let data_root = ingress_proof.data_root;
+        let data_size = ingress_proof.data_size;
         self.service
             .send_traced(ChunkIngressMessage::IngestIngressProof(
                 ingress_proof,
@@ -55,14 +62,14 @@ impl ChunkIngressFacadeImpl {
             ))
             .map_err(|_| {
                 IngressProofError::Other(format!(
-                    "Error sending IngestIngressProof message for data_root {:?}",
-                    data_root
+                    "Error sending IngestIngressProof message for data tree root {:?}, size {}",
+                    data_root, data_size
                 ))
             })?;
         oneshot_rx.await.map_err(|_| {
             IngressProofError::Other(format!(
-                "ChunkIngressService dropped response channel for ingress proof data_root {:?}",
-                data_root
+                "ChunkIngressService dropped response channel for ingress proof data tree root {:?}, size {}",
+                data_root, data_size
             ))
         })?
     }

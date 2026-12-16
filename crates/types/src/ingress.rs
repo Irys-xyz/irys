@@ -1,13 +1,12 @@
 use crate::irys::IrysSigner;
 use crate::{
-    DataRoot, H256, IngressMerkleLeaf, IrysAddress, IrysSignature, Node, Signable,
-    VersionDiscriminant, Versioned, decode_rlp_version, encode_rlp_version, generate_data_root,
-    generate_ingress_leaves, generate_ingress_root_from_leaves,
+    DataCommitment, DataRoot, DataTransactionHeader, H256, IngressRoot, IrysAddress, IrysSignature,
+    Signable, VersionDiscriminant, Versioned, decode_rlp_version, encode_rlp_version,
 };
 use alloy_primitives::{ChainId, keccak256};
 use alloy_rlp::Encodable as _;
 use bytes::BufMut;
-use eyre::OptionExt as _;
+use irys_data_tree::{Geometry, IngressTreeBuilder};
 use irys_macros_integer_tagged::IntegerTagged;
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
@@ -22,22 +21,22 @@ use std::ops::{Deref, DerefMut};
 #[repr(u8)]
 #[integer_tagged(tag = "version")]
 pub enum IngressProof {
-    #[integer_tagged(version = 1)]
-    V1(IngressProofV1) = 1,
+    #[integer_tagged(version = 2)]
+    V2(IngressProofV2) = 2,
 }
 
 impl Default for IngressProof {
     fn default() -> Self {
-        Self::V1(Default::default())
+        Self::V2(Default::default())
     }
 }
 
 impl Deref for IngressProof {
-    type Target = IngressProofV1;
+    type Target = IngressProofV2;
 
     fn deref(&self) -> &Self::Target {
         match self {
-            Self::V1(inner) => inner,
+            Self::V2(inner) => inner,
         }
     }
 }
@@ -45,7 +44,7 @@ impl Deref for IngressProof {
 impl DerefMut for IngressProof {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            Self::V1(inner) => inner,
+            Self::V2(inner) => inner,
         }
     }
 }
@@ -54,7 +53,7 @@ impl alloy_rlp::Encodable for IngressProof {
     fn encode(&self, out: &mut dyn BufMut) {
         let mut buf = Vec::new();
         match self {
-            Self::V1(inner) => {
+            Self::V2(inner) => {
                 inner.encode(&mut buf);
             }
         }
@@ -68,9 +67,9 @@ impl alloy_rlp::Decodable for IngressProof {
         let inner_buf = &mut &inner_buf[..];
 
         match version {
-            1 => {
-                let inner = IngressProofV1::decode(inner_buf)?;
-                Ok(Self::V1(inner))
+            2 => {
+                let inner = IngressProofV2::decode(inner_buf)?;
+                Ok(Self::V2(inner))
             }
             _ => Err(alloy_rlp::Error::Custom("Unknown version")),
         }
@@ -79,14 +78,18 @@ impl alloy_rlp::Decodable for IngressProof {
 
 impl Signable for IngressProof {
     fn encode_for_signing(&self, out: &mut dyn BufMut) {
-        self.encode(out);
+        let mut buf = Vec::new();
+        match self {
+            Self::V2(inner) => inner.encode_for_signing(&mut buf),
+        }
+        encode_rlp_version(buf, self.version(), out);
     }
 }
 
 impl VersionDiscriminant for IngressProof {
     fn version(&self) -> u8 {
         match self {
-            Self::V1(_) => 1,
+            Self::V2(_) => 2,
         }
     }
 }
@@ -97,28 +100,85 @@ impl IngressProof {
         self.signature.recover_signer(prehash)
     }
 
-    /// Validates that the proof matches the provided data_root and recovers the signer address
-    /// This method ensures the proof is for the correct data_root before validating the signature
-    pub fn pre_validate(&self, data_root: &H256) -> eyre::Result<IrysAddress> {
-        // Validate that the data_root matches
-        if self.data_root != *data_root {
-            return Err(eyre::eyre!("Ingress proof data_root mismatch"));
-        }
-        // Recover and return the signer address
+    pub fn data_commitment(&self, geometry: &Geometry) -> eyre::Result<DataCommitment> {
+        geometry.chunk_count(self.data_size)?;
+        Ok(crate::data_tree::data_commitment(
+            geometry,
+            self.data_root,
+            self.data_size,
+        ))
+    }
+
+    pub fn pre_validate_fields(
+        &self,
+        expected: &DataTransactionHeader,
+        geometry: &Geometry,
+    ) -> eyre::Result<()> {
+        eyre::ensure!(
+            self.tx_id == expected.id,
+            "Ingress proof transaction ID mismatch"
+        );
+        eyre::ensure!(
+            (self.data_root, self.data_size) == (expected.data_root, expected.data_size),
+            "Ingress proof transaction header mismatch"
+        );
+        eyre::ensure!(
+            self.data_commitment(geometry)? == expected.data_commitment(geometry),
+            "Ingress proof data commitment mismatch"
+        );
+        let chunk_count = geometry.chunk_count(self.data_size)?;
+        eyre::ensure!(
+            self.chunk_start < self.chunk_end && self.chunk_end <= chunk_count,
+            "Ingress proof range must be non-empty and within the data chunk count"
+        );
+        Ok(())
+    }
+
+    pub fn pre_validate(
+        &self,
+        expected: &DataTransactionHeader,
+        geometry: &Geometry,
+    ) -> eyre::Result<IrysAddress> {
+        self.pre_validate_fields(expected, geometry)?;
         self.recover_signer()
     }
 
+    /// Covers the signed fields and signature, so changing a signed field
+    /// cannot preserve the proof ID.
     pub fn id(&self) -> H256 {
-        let id: [u8; 32] = keccak256(self.signature.as_bytes()).into();
-        H256::from(id)
+        let mut bytes = Vec::with_capacity(32 + 65);
+        bytes.extend_from_slice(&self.signature_hash());
+        bytes.extend_from_slice(&self.signature.as_bytes());
+        H256::from(keccak256(bytes).0)
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, Compact)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct CachedIngressProof {
-    pub address: IrysAddress, // subkey
+    pub address: IrysAddress,
     pub proof: IngressProof,
+}
+
+// MDBX orders dupsort rows by their encoded value bytes. Keep the composite
+// subkey uncompressed and big-endian at the front of every row.
+impl Compact for CachedIngressProof {
+    fn to_compact<B>(&self, buf: &mut B) -> usize
+    where
+        B: bytes::BufMut + AsMut<[u8]>,
+    {
+        buf.put_slice(self.address.as_slice());
+        buf.put_slice(&self.proof.chunk_start.to_be_bytes());
+        self.proof.to_compact(buf) + IrysAddress::len_bytes() + u32::BITS as usize / 8
+    }
+
+    fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
+        let subkey_len = IrysAddress::len_bytes() + u32::BITS as usize / 8;
+        let address = IrysAddress::from_slice(&buf[..IrysAddress::len_bytes()]);
+        let (proof, remaining) =
+            IngressProof::from_compact(&buf[subkey_len..], len.saturating_sub(subkey_len));
+        (Self { address, proof }, remaining)
+    }
 }
 
 #[derive(
@@ -133,59 +193,103 @@ pub struct CachedIngressProof {
     alloy_rlp::RlpDecodable,
     Compact,
 )]
+#[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct IngressProofV1 {
-    #[rlp(skip)]
-    #[rlp(default)]
+pub struct IngressProofV2 {
     pub signature: IrysSignature,
-    pub data_root: H256,
-    pub proof: H256,
+    pub tx_id: H256,
+    pub data_root: DataRoot,
+    pub data_size: u64,
+    pub chunk_start: u32,
+    pub chunk_end: u32,
+    pub ingress_root: IngressRoot,
     pub chain_id: ChainId,
     pub anchor: H256,
 }
 
-impl Versioned for IngressProofV1 {
-    const VERSION: u8 = 1;
+#[derive(alloy_rlp::RlpEncodable)]
+struct IngressProofV2SigningPayload {
+    tx_id: H256,
+    data_root: DataRoot,
+    data_size: u64,
+    chunk_start: u32,
+    chunk_end: u32,
+    ingress_root: IngressRoot,
+    chain_id: ChainId,
+    anchor: H256,
+}
+
+impl IngressProofV2 {
+    fn encode_for_signing(&self, out: &mut dyn BufMut) {
+        IngressProofV2SigningPayload {
+            tx_id: self.tx_id,
+            data_root: self.data_root,
+            data_size: self.data_size,
+            chunk_start: self.chunk_start,
+            chunk_end: self.chunk_end,
+            ingress_root: self.ingress_root,
+            chain_id: self.chain_id,
+            anchor: self.anchor,
+        }
+        .encode(out);
+    }
+}
+
+impl Versioned for IngressProofV2 {
+    const VERSION: u8 = 2;
 }
 
 #[cfg(feature = "db")]
-impl Compress for IngressProofV1 {
+impl Compress for IngressProofV2 {
     type Compressed = Vec<u8>;
     fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
         let _ = Compact::to_compact(&self, buf);
     }
 }
 #[cfg(feature = "db")]
-impl Decompress for IngressProofV1 {
+impl Decompress for IngressProofV2 {
     fn decompress(value: &[u8]) -> Result<Self, DatabaseError> {
         let (obj, _) = Compact::from_compact(value, value.len());
         Ok(obj)
     }
 }
 
-pub fn generate_ingress_proof_tree<C: AsRef<[u8]>>(
-    chunks: impl Iterator<Item = eyre::Result<C>>,
-    address: IrysAddress,
-    and_regular: bool,
-) -> eyre::Result<(Node, Option<Node>)> {
-    let (ingress_leaves, regular_leaves) = generate_ingress_leaves(chunks, address, and_regular)?;
-    let ingress_root = generate_data_root(ingress_leaves)?;
-
-    Ok((
-        ingress_root,
-        regular_leaves.map(generate_data_root).transpose()?,
-    ))
-}
-
 pub fn generate_ingress_proof<C: AsRef<[u8]>>(
     signer: &IrysSigner,
+    tx_id: H256,
     data_root: DataRoot,
+    data_size: u64,
+    chunk_start: u32,
+    chunk_end: u32,
     chunks: impl Iterator<Item = eyre::Result<C>>,
     chain_id: u64,
     anchor: H256,
 ) -> eyre::Result<IngressProof> {
-    let (root, _) = generate_ingress_proof_tree(chunks, signer.address(), false)?;
-    generate_ingress_proof_from_root(signer, data_root, H256(root.id), chain_id, anchor)
+    let geometry = signer.data_tree_geometry;
+    let commitment = crate::data_tree::data_commitment(&geometry, data_root, data_size);
+    let mut builder = IngressTreeBuilder::new(
+        geometry,
+        commitment.into(),
+        data_size,
+        signer.address().0.0,
+        chunk_start,
+        chunk_end,
+    )?;
+    for chunk in chunks {
+        let chunk = chunk?;
+        builder.push_chunk(chunk.as_ref())?;
+    }
+    generate_ingress_proof_from_root(
+        signer,
+        tx_id,
+        data_root,
+        data_size,
+        chunk_start,
+        chunk_end,
+        builder.finish()?.into(),
+        chain_id,
+        anchor,
+    )
 }
 
 /// Signs the existing ingress-proof payload for a precomputed ingress root.
@@ -193,15 +297,23 @@ pub fn generate_ingress_proof<C: AsRef<[u8]>>(
 /// generation; only the storage lifecycle that produced `ingress_root` differs.
 pub fn generate_ingress_proof_from_root(
     signer: &IrysSigner,
+    tx_id: H256,
     data_root: DataRoot,
-    ingress_root: H256,
+    data_size: u64,
+    chunk_start: u32,
+    chunk_end: u32,
+    ingress_root: IngressRoot,
     chain_id: u64,
     anchor: H256,
 ) -> eyre::Result<IngressProof> {
-    let mut proof = IngressProof::V1(IngressProofV1 {
+    let mut proof = IngressProof::V2(IngressProofV2 {
         signature: Default::default(),
+        tx_id,
         data_root,
-        proof: ingress_root,
+        data_size,
+        chunk_start,
+        chunk_end,
+        ingress_root,
         chain_id,
         anchor,
     });
@@ -210,258 +322,342 @@ pub fn generate_ingress_proof_from_root(
     Ok(proof)
 }
 
-/// Builds and signs an ingress proof from ordered compact leaves.
-pub fn generate_ingress_proof_from_leaves(
-    signer: &IrysSigner,
-    data_root: DataRoot,
-    leaves: impl IntoIterator<Item = IngressMerkleLeaf>,
-    chain_id: u64,
-    anchor: H256,
-) -> eyre::Result<IngressProof> {
-    let root = generate_ingress_root_from_leaves(leaves)?;
-    generate_ingress_proof_from_root(signer, data_root, H256(root.id), chain_id, anchor)
-}
-
-pub fn verify_ingress_proof<C: AsRef<[u8]>>(
+pub fn verify_ingress_proof_range<C: AsRef<[u8]>>(
     proof: &IngressProof,
-    chunks: impl IntoIterator<Item = C>,
+    chunks_in_range: &[C],
     chain_id: ChainId,
-) -> eyre::Result<bool> {
-    if chain_id != proof.chain_id {
-        return Ok(false); // Chain ID mismatch
-    }
-
-    let prehash = proof.signature_hash();
-
-    let recovered_address = proof.signature.recover_signer(prehash)?;
-
-    // re-compute the ingress proof & regular trees & roots
-    let (proof_root, regular_root) =
-        generate_ingress_proof_tree(chunks.into_iter().map(Ok), recovered_address, true)?;
-
-    let data_root = H256(
-        regular_root
-            .ok_or_eyre("expected regular_root to be Some")?
-            .id,
+    geometry: &Geometry,
+    signer: IrysAddress,
+) -> eyre::Result<IrysAddress> {
+    eyre::ensure!(
+        chain_id == proof.chain_id,
+        "Ingress proof chain ID mismatch"
     );
-
-    // re-compute the prehash (combining data_root, proof, and chain_id)
-
-    let new_prehash = IngressProof::V1(IngressProofV1 {
-        signature: Default::default(),
-        data_root,
-        proof: H256(proof_root.id),
-        chain_id,
-        anchor: proof.anchor,
-    })
-    .signature_hash();
-
-    // make sure they match
-    Ok(new_prehash == prehash)
+    let expected_chunk_count: usize = proof
+        .chunk_end
+        .checked_sub(proof.chunk_start)
+        .ok_or_else(|| eyre::eyre!("Ingress proof range end is before its start"))?
+        .try_into()?;
+    eyre::ensure!(
+        expected_chunk_count > 0 && chunks_in_range.len() == expected_chunk_count,
+        "Ingress proof chunk count does not match its range"
+    );
+    let commitment = proof.data_commitment(geometry)?;
+    let mut builder = IngressTreeBuilder::new(
+        *geometry,
+        commitment.into(),
+        proof.data_size,
+        signer.0.0,
+        proof.chunk_start,
+        proof.chunk_end,
+    )?;
+    for chunk in chunks_in_range {
+        builder.push_chunk(chunk.as_ref())?;
+    }
+    eyre::ensure!(
+        IngressRoot::from(builder.finish()?) == proof.ingress_root,
+        "Ingress proof root mismatch"
+    );
+    Ok(signer)
 }
 
 #[cfg(test)]
 mod tests {
-    use rand::Rng as _;
+    use alloy_rlp::{Decodable as _, Encodable as _};
 
     use crate::{
-        ConsensusConfig, H256, generate_data_root, generate_ingress_data_hash,
-        generate_ingress_leaf_from_data_hash, generate_leaves, hash_sha256,
-        ingress::verify_ingress_proof, irys::IrysSigner,
+        ConsensusConfig, DataRoot, DataTransactionHeader, H256,
+        ingress::{IngressProof, IngressProofV2},
+        irys::IrysSigner,
     };
 
-    use super::{generate_ingress_proof, generate_ingress_proof_from_leaves};
+    use super::{generate_ingress_proof, generate_ingress_proof_from_root};
 
-    #[test]
-    fn compact_leaves_match_full_body_proof_with_partial_final_chunk() -> eyre::Result<()> {
-        let config = ConsensusConfig::testing();
-        let signer = IrysSigner::random_signer(&config);
-        let chunks = [vec![1_u8; 32], vec![2_u8; 32], vec![3_u8; 7]];
-        let data = chunks.concat();
-        let regular_leaves = generate_leaves(std::iter::once(Ok(data)), 32)?;
-        let data_root = H256(generate_data_root(regular_leaves)?.id);
-        let anchor = H256::random();
-
-        let full = generate_ingress_proof(
-            &signer,
+    fn proof_for_range(
+        signer: &IrysSigner,
+        data_root: DataRoot,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+        chunks: &[Vec<u8>],
+    ) -> eyre::Result<IngressProof> {
+        generate_ingress_proof(
+            signer,
+            H256::repeat_byte(6),
             data_root,
+            data_size,
+            chunk_start,
+            chunk_end,
             chunks.iter().map(|chunk| Ok(chunk.as_slice())),
             17,
-            anchor,
-        )?;
-        let mut boundary = 0_u64;
-        let compact = chunks
-            .iter()
-            .map(|chunk| {
-                boundary += chunk.len() as u64;
-                let persisted_hash = generate_ingress_data_hash(chunk, signer.address());
-                generate_ingress_leaf_from_data_hash(persisted_hash, boundary)
-            })
-            .collect::<eyre::Result<Vec<_>>>()?;
-        let from_compact =
-            generate_ingress_proof_from_leaves(&signer, data_root, compact, 17, anchor)?;
-
-        assert_eq!(from_compact, full);
-        assert!(verify_ingress_proof(&from_compact, &chunks, 17)?);
-        Ok(())
-    }
-
-    #[test]
-    fn interleave_test() -> eyre::Result<()> {
-        let testing_config = ConsensusConfig::testing();
-        let data_size = (testing_config.chunk_size as f64 * 2.5).round() as usize;
-        let mut data_bytes = vec![0_u8; data_size];
-        rand::thread_rng().fill(&mut data_bytes[..]);
-        let signer = IrysSigner::random_signer(&testing_config);
-        let leaves = generate_leaves(
-            vec![data_bytes].into_iter().map(Ok),
-            testing_config.chunk_size as usize,
-        )?;
-        let interleave_value = signer.address();
-        let interleave_hash = hash_sha256(&interleave_value.0.0);
-
-        // interleave the interleave hash with the leaves
-        // TODO improve
-        let mut interleaved = Vec::with_capacity(leaves.len() * 2);
-        for leaf in leaves.iter() {
-            interleaved.push(interleave_hash);
-            interleaved.push(leaf.id)
-        }
-
-        let _interleaved_hash = hash_sha256(interleaved.concat().as_slice());
-        Ok(())
-    }
-
-    #[test]
-    fn basic() -> eyre::Result<()> {
-        // Create some random data
-        let testing_config = ConsensusConfig::testing();
-        let data_size = (testing_config.chunk_size as f64 * 2.5).round() as usize;
-        let mut data_bytes = vec![0_u8; data_size];
-        rand::thread_rng().fill(&mut data_bytes[..]);
-
-        // Build a merkle tree and data_root from the chunks
-        let leaves = generate_leaves(
-            vec![data_bytes.clone()].into_iter().map(Ok),
-            testing_config.chunk_size as usize,
+            H256::repeat_byte(9),
         )
-        .unwrap();
-        let root = generate_data_root(leaves)?;
-        let data_root = H256(root.id);
+    }
 
-        // Generate an ingress proof with chain_id
-        let signer = IrysSigner::random_signer(&testing_config);
-        let chunks: Vec<Vec<u8>> = data_bytes
-            .chunks(testing_config.chunk_size as usize)
-            .map(Vec::from)
-            .collect();
-        let chain_id = 1; // Example chain_id for testing
-        let anchor = H256::random(); // example anchor for testing
-        let proof = generate_ingress_proof(
+    #[test]
+    fn whole_range_root_is_stable() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let chunk_size = config.chunk_size;
+        let chunks = [
+            vec![1_u8; chunk_size as usize],
+            vec![2_u8; chunk_size as usize],
+            vec![3_u8; 7],
+        ];
+        let data_size = chunk_size * 2 + 7;
+        let data_root = DataRoot(H256::repeat_byte(7));
+        let first = proof_for_range(&signer, data_root, data_size, 0, 3, &chunks)?;
+        let second = proof_for_range(&signer, data_root, data_size, 0, 3, &chunks)?;
+
+        assert_eq!(first.ingress_root, second.ingress_root);
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_ids_share_a_root_but_not_a_signature_or_proof_id() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let data_root = DataRoot(H256::repeat_byte(7));
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let first = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
+        let second = generate_ingress_proof_from_root(
             &signer,
+            H256::repeat_byte(8),
             data_root,
-            chunks.iter().map(|c| Ok(c.as_slice())),
+            config.chunk_size,
+            0,
+            1,
+            first.ingress_root,
+            17,
+            H256::repeat_byte(9),
+        )?;
+
+        assert_eq!(first.ingress_root, second.ingress_root);
+        assert_ne!(first.signature, second.signature);
+        assert_ne!(first.id(), second.id());
+        Ok(())
+    }
+
+    #[test]
+    fn signature_covers_the_range() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let chunk_size = config.chunk_size;
+        let chunks = [vec![1_u8; chunk_size as usize], vec![2_u8; 9]];
+        let mut proof = proof_for_range(
+            &signer,
+            DataRoot(H256::repeat_byte(7)),
+            chunk_size + 9,
+            0,
+            2,
+            &chunks,
+        )?;
+
+        proof.chunk_end = 1;
+        assert_ne!(proof.recover_signer()?, signer.address());
+        Ok(())
+    }
+
+    #[test]
+    fn id_covers_signed_fields_and_signature() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let proof = proof_for_range(
+            &signer,
+            DataRoot(H256::repeat_byte(7)),
+            config.chunk_size,
+            0,
+            1,
+            &chunks,
+        )?;
+        let unchanged = proof.clone();
+        let mut changed = proof.clone();
+        changed.chain_id += 1;
+
+        assert_eq!(proof.id(), unchanged.id());
+        assert_ne!(proof.id(), changed.id());
+        Ok(())
+    }
+
+    #[test]
+    fn pre_validate_rejects_another_commitment() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&config);
+        let data_root = DataRoot(H256::repeat_byte(7));
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let proof = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
+        let mut expected = DataTransactionHeader::default();
+        expected.id = proof.tx_id;
+        expected.data_root = DataRoot(H256::repeat_byte(8));
+        expected.data_size = config.chunk_size;
+
+        assert!(proof.pre_validate(&expected, &geometry).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pre_validate_rejects_a_range_past_chunk_count() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&config);
+        let data_root = DataRoot(H256::repeat_byte(7));
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let mut proof = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
+        proof.chunk_end = geometry.chunk_count(proof.data_size)? + 1;
+        let mut expected = DataTransactionHeader::default();
+        expected.id = proof.tx_id;
+        expected.data_root = proof.data_root;
+        expected.data_size = proof.data_size;
+
+        assert!(proof.pre_validate(&expected, &geometry).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pre_validate_rejects_an_empty_range() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&config);
+        let data_root = DataRoot(H256::repeat_byte(7));
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let mut proof = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
+        proof.chunk_end = proof.chunk_start;
+        let mut expected = DataTransactionHeader::default();
+        expected.id = proof.tx_id;
+        expected.data_root = proof.data_root;
+        expected.data_size = proof.data_size;
+
+        assert!(proof.pre_validate(&expected, &geometry).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_range_accepts_a_middle_range_and_a_short_last_chunk() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let chunk_size = config.chunk_size;
+        let chunks = [
+            vec![2_u8; chunk_size as usize],
+            vec![3_u8; chunk_size as usize],
+            vec![4_u8; 11],
+        ];
+        let proof = proof_for_range(
+            &signer,
+            DataRoot(H256::repeat_byte(7)),
+            chunk_size * 4 + 11,
+            2,
+            5,
+            &chunks,
+        )?;
+
+        assert_eq!(
+            super::verify_ingress_proof_range(
+                &proof,
+                &chunks,
+                17,
+                &config.data_tree_geometry()?,
+                signer.address(),
+            )?,
+            signer.address()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_range_rejects_a_wrong_chunk_count_or_length() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let chunk_size = config.chunk_size;
+        let chunks = [vec![2_u8; chunk_size as usize], vec![3_u8; 11]];
+        let proof = proof_for_range(
+            &signer,
+            DataRoot(H256::repeat_byte(7)),
+            chunk_size * 2 + 11,
+            1,
+            3,
+            &chunks,
+        )?;
+
+        let geometry = config.data_tree_geometry()?;
+        assert!(
+            super::verify_ingress_proof_range(
+                &proof,
+                &chunks[..1],
+                17,
+                &geometry,
+                signer.address(),
+            )
+            .is_err()
+        );
+        let wrong_length = [vec![2_u8; chunk_size as usize - 1], vec![3_u8; 11]];
+        assert!(
+            super::verify_ingress_proof_range(
+                &proof,
+                &wrong_length,
+                17,
+                &geometry,
+                signer.address(),
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_range_rejects_copied_and_changed_ingress_roots() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let other_signer = IrysSigner::random_signer(&config);
+        let chunks = [vec![2_u8; config.chunk_size as usize], vec![3_u8; 11]];
+        let data_root = DataRoot(H256::repeat_byte(7));
+        let data_size = config.chunk_size + 11;
+        let proof = proof_for_range(&signer, data_root, data_size, 0, 2, &chunks)?;
+        let other_proof = proof_for_range(&other_signer, data_root, data_size, 0, 2, &chunks)?;
+        let geometry = config.data_tree_geometry()?;
+        let chain_id = proof.chain_id;
+
+        let mut copied_root = proof.clone();
+        copied_root.ingress_root = other_proof.ingress_root;
+        copied_root.signature = Default::default();
+        signer.sign_ingress_proof(&mut copied_root)?;
+        let copied_error = super::verify_ingress_proof_range(
+            &copied_root,
+            &chunks,
             chain_id,
-            anchor,
-        )?;
+            &geometry,
+            signer.address(),
+        )
+        .unwrap_err();
+        assert_eq!(copied_error.to_string(), "Ingress proof root mismatch");
 
-        // Verify the ingress proof
-        assert!(verify_ingress_proof(
-            &proof,
-            chunks.iter().as_slice(),
-            chain_id
-        )?);
-        let mut reversed = chunks;
-        reversed.reverse();
-        assert!(!verify_ingress_proof(
-            &proof,
-            reversed.iter().as_slice(),
-            chain_id
-        )?);
-
+        let mut changed_root = proof;
+        changed_root.ingress_root = crate::IngressRoot(H256::repeat_byte(0xa5));
+        changed_root.signature = Default::default();
+        signer.sign_ingress_proof(&mut changed_root)?;
+        let changed_error = super::verify_ingress_proof_range(
+            &changed_root,
+            &chunks,
+            chain_id,
+            &geometry,
+            signer.address(),
+        )
+        .unwrap_err();
+        assert_eq!(changed_error.to_string(), "Ingress proof root mismatch");
         Ok(())
     }
 
     #[test]
-    fn test_chain_id_prevents_replay_attack() -> eyre::Result<()> {
-        // Create some random data
-        let testing_config = ConsensusConfig::testing();
-        let data_size = (testing_config.chunk_size as f64 * 2.5).round() as usize;
-        let mut data_bytes = vec![0_u8; data_size];
-        rand::thread_rng().fill(&mut data_bytes[..]);
+    fn rlp_decode_rejects_the_v1_tag() {
+        let inner = IngressProofV2::default();
+        let mut inner_encoded = Vec::new();
+        inner.encode(&mut inner_encoded);
+        let mut encoded = Vec::new();
+        crate::encode_rlp_version(inner_encoded, 1, &mut encoded);
+        let mut slice = encoded.as_slice();
 
-        // Build a merkle tree and data_root from the chunks
-        let leaves = generate_leaves(
-            vec![data_bytes.clone()].into_iter().map(Ok),
-            testing_config.chunk_size as usize,
-        )
-        .unwrap();
-        let root = generate_data_root(leaves)?;
-        let data_root = H256(root.id);
-
-        let signer = IrysSigner::random_signer(&testing_config);
-        let chunks: Vec<Vec<u8>> = data_bytes
-            .chunks(testing_config.chunk_size as usize)
-            .map(Vec::from)
-            .collect();
-
-        let anchor = H256::random(); // example anchor for testing
-        // Generate proof for testnet (chain_id = 1)
-        let testnet_chain_id = 1;
-
-        let testnet_proof = generate_ingress_proof(
-            &signer,
-            data_root,
-            chunks.iter().map(|c| Ok(c.as_slice())),
-            testnet_chain_id,
-            anchor,
-        )?;
-
-        // Generate proof for mainnet (chain_id = 2)
-        let mainnet_chain_id = 2;
-        let mainnet_proof = generate_ingress_proof(
-            &signer,
-            data_root,
-            chunks.iter().map(|c| Ok(c.as_slice())),
-            mainnet_chain_id,
-            anchor,
-        )?;
-
-        // Verify that testnet proof is valid for testnet
-        assert!(verify_ingress_proof(
-            &testnet_proof,
-            chunks.iter().as_slice(),
-            testnet_chain_id
-        )?);
-
-        // Verify that mainnet proof is valid for mainnet
-        assert!(verify_ingress_proof(
-            &mainnet_proof,
-            chunks.iter().as_slice(),
-            mainnet_chain_id
-        )?);
-
-        // Create a modified proof where we try to use testnet proof with mainnet chain_id
-        let mut replay_attack_proof = testnet_proof;
-        replay_attack_proof.chain_id = mainnet_chain_id;
-
-        // This should fail verification because the signature was created with testnet chain_id
-        // but we're trying to verify it with mainnet chain_id
-        assert!(!verify_ingress_proof(
-            &replay_attack_proof,
-            chunks.iter().as_slice(),
-            mainnet_chain_id
-        )?);
-
-        // This should fail verification because there's going to be a mismatch in chain_id
-        // even if the proof is valid for testnet
-        assert!(!verify_ingress_proof(
-            &replay_attack_proof,
-            chunks.iter().as_slice(),
-            testnet_chain_id
-        )?);
-
-        Ok(())
+        assert!(IngressProof::decode(&mut slice).is_err());
     }
 }
 
@@ -471,20 +667,41 @@ mod prop_ingress_tests {
     use alloy_rlp::Decodable as _;
     use proptest::prelude::*;
 
-    fn arb_ingress_proof_v1() -> impl Strategy<Value = IngressProofV1> {
+    fn arb_ingress_proof_v2() -> impl Strategy<Value = IngressProofV2> {
         (
             proptest::array::uniform32(any::<u8>()),
             proptest::array::uniform32(any::<u8>()),
             any::<u64>(),
+            any::<u32>(),
+            any::<u32>(),
+            proptest::array::uniform32(any::<u8>()),
+            any::<u64>(),
             proptest::array::uniform32(any::<u8>()),
         )
-            .prop_map(|(data_root, proof, chain_id, anchor)| IngressProofV1 {
-                signature: IrysSignature::default(),
-                data_root: H256(data_root),
-                proof: H256(proof),
-                chain_id,
-                anchor: H256(anchor),
-            })
+            .prop_map(
+                |(
+                    tx_id,
+                    data_root,
+                    data_size,
+                    chunk_start,
+                    chunk_end,
+                    ingress_root,
+                    chain_id,
+                    anchor,
+                )| {
+                    IngressProofV2 {
+                        signature: IrysSignature::default(),
+                        tx_id: H256(tx_id),
+                        data_root: DataRoot(H256(data_root)),
+                        data_size,
+                        chunk_start,
+                        chunk_end,
+                        ingress_root: IngressRoot(H256(ingress_root)),
+                        chain_id,
+                        anchor: H256(anchor),
+                    }
+                },
+            )
     }
 
     proptest! {
@@ -492,9 +709,9 @@ mod prop_ingress_tests {
 
         #[test]
         fn prop_ingress_proof_rlp_roundtrip(
-            inner in arb_ingress_proof_v1(),
+            inner in arb_ingress_proof_v2(),
         ) {
-            let original = IngressProof::V1(inner);
+            let original = IngressProof::V2(inner);
             let mut buf = bytes::BytesMut::new();
             original.encode(&mut buf);
             let mut slice = buf.as_ref();
@@ -504,8 +721,12 @@ mod prop_ingress_tests {
         }
 
         #[test]
-        fn prop_ingress_proof_rlp_strips_signature(
+        fn prop_ingress_proof_rlp_includes_signature_but_signing_hash_does_not(
+            tx_id in proptest::array::uniform32(any::<u8>()),
             data_root in proptest::array::uniform32(any::<u8>()),
+            data_size in any::<u64>(),
+            chunk_start in any::<u32>(),
+            chunk_end in any::<u32>(),
             proof_hash in proptest::array::uniform32(any::<u8>()),
             chain_id in any::<u64>(),
             anchor in proptest::array::uniform32(any::<u8>()),
@@ -513,17 +734,25 @@ mod prop_ingress_tests {
             let non_default_sig = IrysSignature::new(
                 crate::Signature::test_signature()
             );
-            let with_sig = IngressProof::V1(IngressProofV1 {
+            let with_sig = IngressProof::V2(IngressProofV2 {
                 signature: non_default_sig,
-                data_root: H256(data_root),
-                proof: H256(proof_hash),
+                tx_id: H256(tx_id),
+                data_root: DataRoot(H256(data_root)),
+                data_size,
+                chunk_start,
+                chunk_end,
+                ingress_root: IngressRoot(H256(proof_hash)),
                 chain_id,
                 anchor: H256(anchor),
             });
-            let without_sig = IngressProof::V1(IngressProofV1 {
+            let without_sig = IngressProof::V2(IngressProofV2 {
                 signature: IrysSignature::default(),
-                data_root: H256(data_root),
-                proof: H256(proof_hash),
+                tx_id: H256(tx_id),
+                data_root: DataRoot(H256(data_root)),
+                data_size,
+                chunk_start,
+                chunk_end,
+                ingress_root: IngressRoot(H256(proof_hash)),
                 chain_id,
                 anchor: H256(anchor),
             });
@@ -531,24 +760,28 @@ mod prop_ingress_tests {
             prop_assert_ne!(with_sig.signature, without_sig.signature,
                 "precondition: signatures must differ");
 
+            prop_assert_eq!(with_sig.signature_hash(), without_sig.signature_hash());
+            prop_assert_ne!(with_sig.id(), without_sig.id(),
+                "proof identity includes the signature bytes");
+
             let mut buf1 = bytes::BytesMut::new();
             let mut buf2 = bytes::BytesMut::new();
             with_sig.encode(&mut buf1);
             without_sig.encode(&mut buf2);
 
-            prop_assert_eq!(buf1.as_ref(), buf2.as_ref(),
-                "encoding should be identical regardless of signature");
+            prop_assert_ne!(buf1.as_ref(), buf2.as_ref(),
+                "wire encoding must include the proof signature");
 
             let mut slice = buf1.as_ref();
             let decoded = IngressProof::decode(&mut slice).unwrap();
-            prop_assert_eq!(decoded.signature, IrysSignature::default());
+            prop_assert_eq!(decoded.signature, non_default_sig);
         }
 
         #[test]
         fn prop_ingress_proof_compact_roundtrip(
-            inner in arb_ingress_proof_v1(),
+            inner in arb_ingress_proof_v2(),
         ) {
-            let original = IngressProof::V1(inner);
+            let original = IngressProof::V2(inner);
             let mut buf = Vec::new();
             let len = original.to_compact(&mut buf);
             let (decoded, remaining) = IngressProof::from_compact(&buf, len);
@@ -558,9 +791,9 @@ mod prop_ingress_tests {
 
         #[test]
         fn prop_ingress_proof_rlp_length_consistency(
-            inner in arb_ingress_proof_v1(),
+            inner in arb_ingress_proof_v2(),
         ) {
-            let proof = IngressProof::V1(inner);
+            let proof = IngressProof::V2(inner);
             let reported_len = proof.length();
             let mut buf = bytes::BytesMut::new();
             proof.encode(&mut buf);

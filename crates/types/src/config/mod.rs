@@ -14,7 +14,9 @@ use crate::storage_pricing::phantoms::{Irys, IrysPrice, NetworkFee, Usd};
 use crate::storage_pricing::{
     Amount, ReplicaCount, calculate_perm_fee_from_config, calculate_term_fee,
 };
-use crate::{DataLedger, H256, IrysPeerId, U256, UnixTimestamp};
+use crate::{
+    DataLedger, H256, IrysPeerId, MAX_STORED_INGRESS_PROOFS_PER_SIGNER, U256, UnixTimestamp,
+};
 
 /// Ergonomic and cheaply copyable Configuration that has the consensus and user-defined configs extracted out
 #[derive(Debug, Clone)]
@@ -86,12 +88,19 @@ impl Config {
         }))
     }
 
+    /// The data tree geometry. `validate` checks it at load, so it cannot fail here.
+    pub fn data_tree_geometry(&self) -> irys_data_tree::Geometry {
+        self.consensus
+            .data_tree_geometry()
+            .expect("data tree geometry is validated at load")
+    }
+
     pub fn irys_signer(&self) -> IrysSigner {
         // TODO: store the IrysSigner somewhere so we don't have to clone it all the time (& also memoize the address)
         IrysSigner {
             signer: self.node_config.mining_key.clone(),
             chain_id: self.consensus.chain_id,
-            chunk_size: self.consensus.chunk_size,
+            data_tree_geometry: self.data_tree_geometry(),
         }
     }
 
@@ -316,12 +325,11 @@ impl Config {
 
         // A new ingress proof anchors to the latest migrated block. Proof
         // generation can run before the tip's own migration, so that block can
-        // sit `block_migration_depth + 1` below the tip. The tx confirmed at the
-        // tip migrates, and its header reaches the consensus database,
-        // `block_migration_depth` blocks later; the prune pass deletes an
-        // expired proof whose tx has no header. The window must span both, so
-        // it must exceed twice the migration depth. That also keeps the proof
-        // valid for the next block, because `block_migration_depth` is > 0.
+        // sit `block_migration_depth + 1` below the tip. A node signs only an
+        // anchor that stays valid for `block_migration_depth` more blocks. The
+        // window must span both, so it must exceed twice the migration depth.
+        // That also keeps the proof valid for the next block, because
+        // `block_migration_depth` is > 0.
         ensure!(
             u32::from(self.consensus.mempool.ingress_proof_anchor_expiry_depth)
                 > self.consensus.block_migration_depth.saturating_mul(2),
@@ -424,6 +432,15 @@ impl Config {
             "mempool.max_data_tx_chunks must be > 0"
         );
         ensure!(
+            self.consensus.mempool.max_data_tx_chunks <= u64::from(irys_data_tree::MAX_CHUNK_COUNT),
+            "mempool.max_data_tx_chunks ({}) must be <= {} (MAX_CHUNK_COUNT)",
+            self.consensus.mempool.max_data_tx_chunks,
+            irys_data_tree::MAX_CHUNK_COUNT
+        );
+        self.consensus
+            .data_tree_geometry()
+            .map_err(|error| error.wrap_err("invalid data tree geometry"))?;
+        ensure!(
             self.consensus.num_chunks_in_partition > 0,
             "num_chunks_in_partition must be > 0"
         );
@@ -461,6 +478,49 @@ impl Config {
         ensure!(
             ingress_proofs_total > 0,
             "consensus.hardforks.frontier.number_of_ingress_proofs_total must be > 0"
+        );
+        ensure!(
+            self.consensus.hardforks.frontier.max_ingress_proofs_per_tx > 0,
+            "consensus.hardforks.frontier.max_ingress_proofs_per_tx must be > 0"
+        );
+        let max_proofs_per_tx = self.consensus.hardforks.frontier.max_ingress_proofs_per_tx;
+        ensure!(
+            u16::from(ingress_proofs_total) <= max_proofs_per_tx,
+            "consensus.hardforks.frontier.number_of_ingress_proofs_total \
+             ({ingress_proofs_total}) must be <= max_ingress_proofs_per_tx \
+             ({max_proofs_per_tx})"
+        );
+        let max_proofs_per_signer = self
+            .consensus
+            .hardforks
+            .frontier
+            .max_ingress_proofs_per_signer_per_tx;
+        ensure!(
+            max_proofs_per_signer > 0,
+            "consensus.hardforks.frontier.max_ingress_proofs_per_signer_per_tx must be > 0"
+        );
+        ensure!(
+            max_proofs_per_signer <= max_proofs_per_tx,
+            "consensus.hardforks.frontier.max_ingress_proofs_per_signer_per_tx \
+             ({max_proofs_per_signer}) must be <= max_ingress_proofs_per_tx \
+             ({max_proofs_per_tx})"
+        );
+        ensure!(
+            max_proofs_per_signer <= u16::from(MAX_STORED_INGRESS_PROOFS_PER_SIGNER),
+            "consensus.hardforks.frontier.max_ingress_proofs_per_signer_per_tx \
+             ({max_proofs_per_signer}) must be <= MAX_STORED_INGRESS_PROOFS_PER_SIGNER \
+             ({MAX_STORED_INGRESS_PROOFS_PER_SIGNER})"
+        );
+        let max_proofs_per_block = self
+            .consensus
+            .hardforks
+            .frontier
+            .max_ingress_proofs_per_block;
+        ensure!(
+            max_proofs_per_block >= max_proofs_per_tx,
+            "consensus.hardforks.frontier.max_ingress_proofs_per_block \
+             ({max_proofs_per_block}) must be >= max_ingress_proofs_per_tx \
+             ({max_proofs_per_tx})"
         );
         // Assignee proofs are a subset of the total proofs.
         ensure!(
@@ -986,6 +1046,13 @@ impl From<&NodeConfig> for MempoolConfig {
             max_valid_submit_txs: value.mempool.max_valid_submit_txs,
             max_valid_commitment_addresses: value.mempool.max_valid_commitment_addresses,
             max_commitments_per_address: value.mempool.max_commitments_per_address,
+            max_pending_ingress_proofs: value.mempool.max_pending_ingress_proofs,
+            max_pending_ingress_proofs_per_signer: value
+                .mempool
+                .max_pending_ingress_proofs_per_signer,
+            max_pending_ingress_proofs_per_submit_assigned_signer: value
+                .mempool
+                .max_pending_ingress_proofs_per_submit_assigned_signer,
             // consensus
             max_data_txs_per_block: consensus.max_data_txs_per_block,
             max_commitment_txs_per_block: consensus.max_commitment_txs_per_block,
@@ -1076,15 +1143,15 @@ pub struct MempoolConfig {
     /// Limits the resources that can be consumed by a single address
     pub max_pledges_per_item: usize,
 
-    /// Maximum number of transaction data roots to keep in the pending cache
+    /// Maximum number of transaction data commitments to keep in the pending cache
     /// For transactions whose chunks arrive before the transaction header
     pub max_pending_chunk_items: usize,
 
-    /// Maximum number of chunks that can be cached per data root
+    /// Maximum number of chunks that can be cached per data commitment
     /// Prevents memory exhaustion from excessive chunk storage for a single transaction
     pub max_chunks_per_item: usize,
 
-    /// Maximum number of pre-header chunks to keep per data root before the header arrives
+    /// Maximum number of pre-header chunks to keep per data commitment before the header arrives
     /// Limits speculative storage window for out-of-order chunks
     pub max_preheader_chunks_per_item: usize,
 
@@ -1118,6 +1185,15 @@ pub struct MempoolConfig {
     /// Maximum commitment transactions per address
     /// Limits the resources that can be consumed by a single address
     pub max_commitments_per_address: usize,
+
+    /// See `MempoolNodeConfig::max_pending_ingress_proofs`.
+    pub max_pending_ingress_proofs: usize,
+
+    /// See `MempoolNodeConfig::max_pending_ingress_proofs_per_signer`.
+    pub max_pending_ingress_proofs_per_signer: usize,
+
+    /// See `MempoolNodeConfig::max_pending_ingress_proofs_per_submit_assigned_signer`.
+    pub max_pending_ingress_proofs_per_submit_assigned_signer: usize,
 
     /// Maximum number of concurrent handlers for mempool messages
     pub max_concurrent_mempool_tasks: usize,
@@ -1166,6 +1242,9 @@ impl MempoolConfig {
             max_valid_submit_txs: 1000,
             max_valid_commitment_addresses: 100,
             max_commitments_per_address: 10,
+            max_pending_ingress_proofs: 4096,
+            max_pending_ingress_proofs_per_signer: 8,
+            max_pending_ingress_proofs_per_submit_assigned_signer: 64,
             max_concurrent_mempool_tasks: 10,
             max_concurrent_chunk_ingress_tasks: 10,
             max_control_plane_concurrent_tasks: 4,
@@ -1372,6 +1451,7 @@ mod tests {
 
     use super::*;
     use pretty_assertions::assert_eq;
+    use rstest::rstest;
     use toml;
 
     /// `crates/config/templates`, found from the test's package directory at run time: an
@@ -1524,6 +1604,7 @@ mod tests {
         annual_cost_per_gb = 0.01
         decay_rate = 0.01
         chunk_size = 32
+        segments_per_chunk = 4
         block_migration_depth = 6
         block_tree_depth = 50
         num_chunks_in_partition = 10
@@ -2148,6 +2229,112 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_and_testnet_geometry_match_the_crate() {
+        assert_eq!(
+            ConsensusConfig::mainnet().data_tree_geometry().unwrap(),
+            irys_data_tree::Geometry::MAINNET
+        );
+        assert_eq!(
+            ConsensusConfig::testnet().data_tree_geometry().unwrap(),
+            irys_data_tree::Geometry::MAINNET
+        );
+    }
+
+    #[test]
+    fn testing_geometry_matches_the_crate() {
+        assert_eq!(
+            ConsensusConfig::testing().data_tree_geometry().unwrap(),
+            irys_data_tree::Geometry::TESTING
+        );
+    }
+
+    /// A consensus file written before `segments_per_chunk` existed still loads, with
+    /// 4 KiB segments, and hashes the same as one that writes the preset value.
+    #[test]
+    fn omitted_segments_per_chunk_defaults_to_4kib_segments() {
+        let mainnet = ConsensusConfig::mainnet();
+        let full = toml::to_string(&mainnet).expect("mainnet consensus serializes");
+        let line = format!("segments_per_chunk = {}\n", mainnet.segments_per_chunk);
+        assert_eq!(full.matches(line.as_str()).count(), 1, "{full}");
+        let without = full.replace(line.as_str(), "");
+
+        let parsed: ConsensusConfig =
+            toml::from_str(&without).expect("a config without segments_per_chunk loads");
+
+        assert_eq!(
+            parsed.chunk_size / u64::from(parsed.segments_per_chunk),
+            consensus::DEFAULT_SEGMENT_SIZE
+        );
+        assert_eq!(parsed.segments_per_chunk, mainnet.segments_per_chunk);
+        assert_eq!(parsed.keccak256_hash(), mainnet.keccak256_hash());
+    }
+
+    /// The default is fixed for the standard chunk, so a smaller chunk that omits the
+    /// field is refused at load instead of running with some other segment size.
+    #[test]
+    fn omitted_segments_per_chunk_fails_validation_for_a_small_chunk() {
+        let testing = ConsensusConfig::testing();
+        let full = toml::to_string(&testing).expect("testing consensus serializes");
+        let line = format!("segments_per_chunk = {}\n", testing.segments_per_chunk);
+        assert_eq!(full.matches(line.as_str()).count(), 1, "{full}");
+        let parsed: ConsensusConfig = toml::from_str(&full.replace(line.as_str(), ""))
+            .expect("a config without segments_per_chunk loads");
+
+        let mut node_config = NodeConfig::testing();
+        *node_config.consensus.get_mut() = parsed;
+        let err = Config::new_with_random_peer_id(node_config)
+            .validate()
+            .expect_err("64 segments cannot split a 32-byte chunk");
+        assert!(
+            err.to_string().contains("invalid data tree geometry"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn admission_cap_does_not_change_data_tree_geometry() {
+        let mut consensus = ConsensusConfig::testing();
+        let geometry = consensus.data_tree_geometry().unwrap();
+        consensus.mempool.max_data_tx_chunks = 1;
+        assert_eq!(consensus.data_tree_geometry().unwrap(), geometry);
+    }
+
+    #[rstest]
+    #[case::not_power_of_two(32, 3)]
+    #[case::above_maximum(1 << 20, 512)]
+    #[case::not_a_divisor(96, 64)]
+    #[case::zero(32, 0)]
+    fn validate_rejects_an_invalid_data_tree_geometry(
+        #[case] chunk_size: u64,
+        #[case] segments_per_chunk: u32,
+    ) {
+        let mut node_config = NodeConfig::testing();
+        {
+            let consensus = node_config.consensus.get_mut();
+            consensus.chunk_size = chunk_size;
+            consensus.segments_per_chunk = segments_per_chunk;
+        }
+        let err = Config::new_with_random_peer_id(node_config)
+            .validate()
+            .expect_err("an invalid data tree geometry must fail validation");
+        assert!(
+            err.to_string().contains("invalid data tree geometry"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_max_data_tx_chunks_above_tree_limit() {
+        let mut node_config = NodeConfig::testing();
+        node_config.consensus.get_mut().mempool.max_data_tx_chunks = u64::from(u32::MAX) + 1;
+        let err = Config::new_with_random_peer_id(node_config)
+            .validate()
+            .expect_err("max_data_tx_chunks must not exceed the tree limit")
+            .to_string();
+        assert!(err.contains("MAX_CHUNK_COUNT"), "got: {err}");
+    }
+
+    #[test]
     fn validate_rejects_a_chunk_size_entropy_cannot_fill() {
         let mut odd = NodeConfig::testing();
         odd.consensus.get_mut().chunk_size = 48;
@@ -2582,6 +2769,131 @@ mod validate_tests {
         );
     }
 
+    #[test]
+    fn validate_rejects_zero_max_ingress_proofs_per_tx() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 0;
+        });
+
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("max_ingress_proofs_per_tx must be > 0"),
+            "unexpected validation error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_zero_max_ingress_proofs_per_signer_per_tx() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus
+                .hardforks
+                .frontier
+                .max_ingress_proofs_per_signer_per_tx = 0;
+        });
+
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("max_ingress_proofs_per_signer_per_tx must be > 0"),
+            "unexpected validation error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_per_signer_ingress_proof_cap_above_group_cap() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 7;
+            consensus
+                .hardforks
+                .frontier
+                .max_ingress_proofs_per_signer_per_tx = 8;
+        });
+
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "max_ingress_proofs_per_signer_per_tx (8) must be <= max_ingress_proofs_per_tx (7)"
+            ),
+            "unexpected validation error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_per_signer_ingress_proof_cap_above_store_limit() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus
+                .hardforks
+                .frontier
+                .max_ingress_proofs_per_signer_per_tx = 9;
+        });
+
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "max_ingress_proofs_per_signer_per_tx (9) must be <= \
+                 MAX_STORED_INGRESS_PROOFS_PER_SIGNER (8)"
+            ),
+            "unexpected validation error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_per_signer_ingress_proof_cap_at_store_limit() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus
+                .hardforks
+                .frontier
+                .max_ingress_proofs_per_signer_per_tx = 8;
+        });
+
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_required_ingress_proofs_above_group_cap() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus.hardforks.frontier.number_of_ingress_proofs_total = 10;
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 9;
+            consensus
+                .hardforks
+                .frontier
+                .max_ingress_proofs_per_signer_per_tx = 8;
+        });
+
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "number_of_ingress_proofs_total (10) must be <= max_ingress_proofs_per_tx (9)"
+            ),
+            "unexpected validation error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_ingress_proof_block_cap_below_tx_cap() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 81;
+            consensus.hardforks.frontier.max_ingress_proofs_per_block = 80;
+        });
+
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "max_ingress_proofs_per_block (80) must be >= max_ingress_proofs_per_tx (81)"
+            ),
+            "unexpected validation error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_ingress_proof_block_cap_equal_to_tx_cap() {
+        let cfg = config_with_consensus(|consensus| {
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 80;
+            consensus.hardforks.frontier.max_ingress_proofs_per_block = 80;
+        });
+
+        cfg.validate().unwrap();
+    }
+
     /// The smallest ingress proof anchor window the bound accepts, one block
     /// past twice the migration depth. The 1/3 pair is the one chain tests use.
     #[rstest]
@@ -2869,8 +3181,8 @@ mod validate_tests {
     }
 
     /// Assignee proofs are accepted once they fit the total and the slot's
-    /// replica count: `get_assigned_ingress_proofs` no longer depends on proof
-    /// order, so a non-zero value is safe to configure.
+    /// replica count. Slot-based copy validation does not depend on proof order,
+    /// so a non-zero value is safe to configure.
     #[test]
     fn validate_accepts_assignee_proofs_within_limits() {
         let cfg = config_with_consensus(|c| {
@@ -3185,6 +3497,13 @@ mod validate_tests {
         assert_eq!(nc.mempool.max_http_chunk_waiters, 32);
         assert_eq!(nc.mempool.http_chunk_admission_timeout_millis, 5000);
         assert!(!nc.mempool.http_ingest_waits_for_module_write);
+        assert_eq!(nc.mempool.max_pending_ingress_proofs, 4096);
+        assert_eq!(nc.mempool.max_pending_ingress_proofs_per_signer, 8);
+        assert_eq!(
+            nc.mempool
+                .max_pending_ingress_proofs_per_submit_assigned_signer,
+            64
+        );
 
         Config::new_with_random_peer_id(nc)
             .validate()

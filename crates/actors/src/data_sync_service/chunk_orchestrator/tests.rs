@@ -5,14 +5,17 @@ use crate::{
     test_helpers::build_test_service_senders,
 };
 use irys_database::DatabaseProvider;
-use irys_database::{DatabaseProviderTestExt as _, cache_chunk, cache_data_root};
+use irys_database::{
+    DatabaseProviderTestExt as _, cache_chunk, cache_data_root,
+    store_external_ingress_proof_checked,
+};
 use irys_domain::ChunkType;
 use irys_domain::{BlockTree, StorageModuleInfo};
 use irys_testing_utils::TempDirBuilder;
 use irys_types::{
-    Base64, Config, ConsensusConfig, DataLedger, DataTransaction, DataTransactionLedger, H256,
-    IrysAddress, LedgerChunkOffset, LedgerChunkRange, NodeConfig, PeerAddress, PeerListItem,
-    TxChunkOffset, UnixTimestamp, UnpackedChunk, hardfork_config::Cascade, irys::IrysSigner,
+    Config, ConsensusConfig, DataLedger, DataTransaction, DataTransactionLedger, H256,
+    IngressProof, IrysAddress, LedgerChunkOffset, LedgerChunkRange, NodeConfig, PeerAddress,
+    PeerListItem, TxChunkOffset, UnixTimestamp, hardfork_config::Cascade, irys::IrysSigner,
     ledger_chunk_offset_ii, partition::PartitionAssignment, partition_chunk_offset_ie,
 };
 use nodit::interval::ii;
@@ -59,6 +62,7 @@ fn packed_sm_for_ledger(
         slot_index: Some(0),
         miner_address: IrysAddress::from([1_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let info = StorageModuleInfo {
         id: 0,
@@ -83,6 +87,7 @@ fn unpacked_sm_for_ledger(
         slot_index: Some(0),
         miner_address: IrysAddress::from([1_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let info = StorageModuleInfo {
         id: 0,
@@ -1860,25 +1865,23 @@ fn index_and_settle(sm: &StorageModule, tx: &DataTransaction, last_inclusive: u6
     index_tx(sm, tx, last_inclusive);
     for (key, job) in sm.pending_body_migrations().expect("pending rows") {
         assert!(
-            sm.settle_pending_body_migration(key, job.data_root, job.block_height)
+            sm.settle_pending_body_migration(key, job.data_commitment, job.block_height)
                 .expect("settle")
         );
     }
 }
 
-fn cache_bodies_at(db: &DatabaseProvider, tx: &DataTransaction, data: &[u8], offsets: &[usize]) {
+fn cache_bodies_at(db: &DatabaseProvider, tx: &DataTransaction, offsets: &[usize]) {
     db.update_cache_eyre(|wtx| {
-        cache_data_root(wtx, &tx.header, None)?;
+        cache_data_root(
+            wtx,
+            &tx.header,
+            None,
+            &irys_types::data_tree::Geometry::TESTING,
+        )?;
+        let chunks = tx.data_chunks()?;
         for &i in offsets {
-            let node = &tx.chunks[i];
-            let chunk = UnpackedChunk {
-                data_root: tx.header.data_root,
-                data_size: tx.header.data_size,
-                data_path: Base64(tx.proofs[i].proof.clone()),
-                bytes: Base64(data[node.min_byte_range..node.max_byte_range].to_vec()),
-                tx_offset: TxChunkOffset::from(u32::try_from(i).expect("tx offset")),
-            };
-            cache_chunk(wtx, &chunk)?;
+            cache_chunk(wtx, &chunks[i], &irys_types::data_tree::Geometry::TESTING)?;
         }
         Ok(())
     })
@@ -1889,16 +1892,20 @@ fn strip_cached_body(db: &DatabaseProvider, tx: &DataTransaction) {
     use irys_database::db_cache::CachedChunk;
     use irys_database::tables::CachedChunks;
 
-    let path_hash = UnpackedChunk::hash_data_path(&tx.proofs[0].proof);
+    let chunk_key = irys_types::data_tree::chunk_key(
+        tx.header
+            .data_commitment(&irys_types::data_tree::Geometry::TESTING),
+        TxChunkOffset::from(0),
+    );
     db.update_cache_eyre(|wtx| {
         let existing = wtx
-            .get::<CachedChunks>(path_hash)?
+            .get::<CachedChunks>(chunk_key)?
             .expect("cached chunk row");
         wtx.put::<CachedChunks>(
-            path_hash,
+            chunk_key,
             CachedChunk {
                 chunk: None,
-                data_path: existing.data_path,
+                ..existing
             },
         )?;
         Ok(())
@@ -1916,15 +1923,28 @@ async fn wait_for_ledger_requests(fetcher: &MockChunkFetcher, n: usize) {
     panic!("timed out waiting for {n} peer chunk requests");
 }
 
+async fn wait_for_commitment_requests(fetcher: &MockChunkFetcher, n: usize) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let notified = fetcher.commitment_request_notify.notified();
+        if fetcher.commitment_request_log.read().unwrap().len() >= n {
+            return;
+        }
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {n} commitment-addressed requests"));
+    }
+}
+
 #[test_log::test(tokio::test)]
 async fn local_cache_hit_writes_without_a_peer_request() {
     let tmp = TempDirBuilder::new().with_tracing().build();
     let config = test_config(tmp.path().to_path_buf(), 4);
     let sm = packed_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 1);
+    let (tx, _) = signed_tx(&config, 1);
     index_and_settle(&sm, &tx, 0);
-    cache_bodies_at(&db, &tx, &data, &[0]);
+    cache_bodies_at(&db, &tx, &[0]);
     let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
     add_assigned_peer(&mut orch, &config, 11, 9111);
     let offset = PartitionChunkOffset::from(0);
@@ -1939,7 +1959,7 @@ async fn local_cache_hit_writes_without_a_peer_request() {
         fetcher.request_log.read().unwrap().is_empty(),
         "a cached body must not ask a peer"
     );
-    assert!(fetcher.data_root_request_log.read().unwrap().is_empty());
+    assert!(fetcher.commitment_request_log.read().unwrap().is_empty());
     assert!(sm.is_data_write_pending_at(offset));
     assert!(matches!(
         orch.chunk_requests[&offset].request_state,
@@ -1955,9 +1975,9 @@ async fn local_cache_hit_writes_when_no_peer_is_connected() {
     let config = test_config(tmp.path().to_path_buf(), 4);
     let sm = packed_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 1);
+    let (tx, _) = signed_tx(&config, 1);
     index_and_settle(&sm, &tx, 0);
-    cache_bodies_at(&db, &tx, &data, &[0]);
+    cache_bodies_at(&db, &tx, &[0]);
     let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
     let offset = PartitionChunkOffset::from(0);
     insert_pending(&mut orch, offset);
@@ -1979,9 +1999,9 @@ async fn local_cache_contiguous_run_writes_hits_around_a_hole() {
     let config = test_config(tmp.path().to_path_buf(), 4);
     let sm = packed_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 3);
+    let (tx, _) = signed_tx(&config, 3);
     index_and_settle(&sm, &tx, 2);
-    cache_bodies_at(&db, &tx, &data, &[0, 2]);
+    cache_bodies_at(&db, &tx, &[0, 2]);
     let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
     add_assigned_peer(&mut orch, &config, 12, 9112);
     for value in 0..3_u32 {
@@ -2014,9 +2034,9 @@ async fn local_cache_descending_run_is_one_lookup() {
     let config = test_config(tmp.path().to_path_buf(), 4);
     let sm = packed_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 3);
+    let (tx, _) = signed_tx(&config, 3);
     index_and_settle(&sm, &tx, 2);
-    cache_bodies_at(&db, &tx, &data, &[1, 2]);
+    cache_bodies_at(&db, &tx, &[1, 2]);
     let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
     add_assigned_peer(&mut orch, &config, 13, 9113);
     for value in [2_u32, 1, 0] {
@@ -2047,9 +2067,9 @@ async fn term_ledger_tick_writes_the_frontier_run_in_one_lookup() {
     let config = test_config(tmp.path().to_path_buf(), 4);
     let sm = packed_sm_for_ledger(&config, 4, DataLedger::Submit);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 4);
+    let (tx, _) = signed_tx(&config, 4);
     index_and_settle(&sm, &tx, 3);
-    cache_bodies_at(&db, &tx, &data, &[0, 1, 2, 3]);
+    cache_bodies_at(&db, &tx, &[0, 1, 2, 3]);
     let mut orch =
         make_orchestrator_with_ledger_total_and_db(sm.clone(), &config, DataLedger::Submit, 4, db);
     add_assigned_peer(&mut orch, &config, 14, 9114);
@@ -2081,6 +2101,7 @@ async fn local_cache_descending_run_crosses_a_submodule_boundary() {
             slot_index: Some(0),
             miner_address: IrysAddress::from([1_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }),
         submodules: vec![
             (partition_chunk_offset_ie!(0, 2), "chunks_low".into()),
@@ -2090,9 +2111,9 @@ async fn local_cache_descending_run_crosses_a_submodule_boundary() {
     let sm = Arc::new(StorageModule::new(&info, &config).expect("storage module"));
     sm.pack_with_zeros();
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 4);
+    let (tx, _) = signed_tx(&config, 4);
     index_and_settle(&sm, &tx, 3);
-    cache_bodies_at(&db, &tx, &data, &[1, 2, 3]);
+    cache_bodies_at(&db, &tx, &[1, 2, 3]);
     let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
     add_assigned_peer(&mut orch, &config, 15, 9115);
     for value in [3_u32, 2, 1, 0] {
@@ -2121,7 +2142,7 @@ async fn local_cache_miss_sticks_for_one_peer_cycle_then_retries_the_cache() {
     let config = test_config(tmp.path().to_path_buf(), 4);
     let sm = packed_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 1);
+    let (tx, _) = signed_tx(&config, 1);
     index_and_settle(&sm, &tx, 0);
     let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db.clone());
     add_assigned_peer(&mut orch, &config, 13, 9113);
@@ -2151,7 +2172,7 @@ async fn local_cache_miss_sticks_for_one_peer_cycle_then_retries_the_cache() {
         ChunkRequestState::Pending
     ));
 
-    cache_bodies_at(&db, &tx, &data, &[0]);
+    cache_bodies_at(&db, &tx, &[0]);
     assert!(orch.dispatch_next());
     wait_for_ledger_requests(&fetcher, 2).await;
     assert!(
@@ -2206,7 +2227,7 @@ async fn restarted_orchestrator_writes_a_cached_body_to_durable_storage() {
     let config = test_config(tmp.path().to_path_buf(), 4);
     let sm = packed_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 1);
+    let (tx, _) = signed_tx(&config, 1);
     index_and_settle(&sm, &tx, 0);
     let offset = PartitionChunkOffset::from(0);
 
@@ -2219,7 +2240,7 @@ async fn restarted_orchestrator_writes_a_cached_body_to_durable_storage() {
     assert!(before_restart.chunk_requests[&offset].local_cache_miss);
     drop(before_restart);
 
-    cache_bodies_at(&db, &tx, &data, &[0]);
+    cache_bodies_at(&db, &tx, &[0]);
 
     let mut after_restart = make_orchestrator_with_ledger_total_and_db(
         Arc::clone(&sm),
@@ -2245,9 +2266,9 @@ async fn local_cache_index_only_row_is_a_miss() {
     let config = test_config(tmp.path().to_path_buf(), 4);
     let sm = packed_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 1);
+    let (tx, _) = signed_tx(&config, 1);
     index_and_settle(&sm, &tx, 0);
-    cache_bodies_at(&db, &tx, &data, &[0]);
+    cache_bodies_at(&db, &tx, &[0]);
     strip_cached_body(&db, &tx);
     let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
     add_assigned_peer(&mut orch, &config, 15, 9115);
@@ -2271,9 +2292,9 @@ async fn retired_holes_clear_the_cache_memo_and_are_written_locally() {
     let config = test_config(tmp.path().to_path_buf(), 4);
     let sm = packed_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 1);
+    let (tx, _) = signed_tx(&config, 1);
     index_and_settle(&sm, &tx, 0);
-    cache_bodies_at(&db, &tx, &data, &[0]);
+    cache_bodies_at(&db, &tx, &[0]);
     let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
     let offset = PartitionChunkOffset::from(0);
     let later = PartitionChunkOffset::from(2);
@@ -2324,9 +2345,9 @@ async fn pending_body_offsets_are_skipped_until_the_job_settles() {
     let config = test_config(tmp.path().to_path_buf(), 4);
     let sm = packed_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 3);
+    let (tx, _) = signed_tx(&config, 3);
     index_tx(&sm, &tx, 2);
-    cache_bodies_at(&db, &tx, &data, &[0, 1, 2]);
+    cache_bodies_at(&db, &tx, &[0, 1, 2]);
     let (mut orch, fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
     add_assigned_peer(&mut orch, &config, 16, 9116);
     for value in 0..4_u32 {
@@ -2354,7 +2375,7 @@ async fn pending_body_offsets_are_skipped_until_the_job_settles() {
         assert_eq!(log.len(), 1);
         assert_eq!(*log[0].0, 3, "only the uncovered hole asks a peer");
     }
-    assert!(fetcher.data_root_request_log.read().unwrap().is_empty());
+    assert!(fetcher.commitment_request_log.read().unwrap().is_empty());
 
     assert!(!orch.dispatch_next());
     assert_eq!(orch.holds_started, 3);
@@ -2362,7 +2383,7 @@ async fn pending_body_offsets_are_skipped_until_the_job_settles() {
 
     for (key, job) in sm.pending_body_migrations().expect("pending rows") {
         assert!(
-            sm.settle_pending_body_migration(key, job.data_root, job.block_height)
+            sm.settle_pending_body_migration(key, job.data_commitment, job.block_height)
                 .expect("settle")
         );
     }
@@ -2677,7 +2698,7 @@ async fn release_promotes_held_offsets_only_up_to_the_hot_budget() {
 
     for (key, job) in sm.pending_body_migrations().expect("pending rows") {
         assert!(
-            sm.settle_pending_body_migration(key, job.data_root, job.block_height)
+            sm.settle_pending_body_migration(key, job.data_commitment, job.block_height)
                 .expect("settle")
         );
     }
@@ -2726,9 +2747,9 @@ async fn local_cache_lookups_stop_at_the_per_tick_cap() {
     let config = Config::new_with_random_peer_id(node_config);
     let sm = packed_sm(&config, 4);
     let db = open_test_db(&config);
-    let (tx, data) = signed_tx(&config, 2);
+    let (tx, _) = signed_tx(&config, 2);
     index_and_settle(&sm, &tx, 1);
-    cache_bodies_at(&db, &tx, &data, &[0, 1]);
+    cache_bodies_at(&db, &tx, &[0, 1]);
     let (mut orch, _fetcher) = make_orchestrator_with_db(sm.clone(), &config, db);
     let first = PartitionChunkOffset::from(0);
     let second = PartitionChunkOffset::from(1);
@@ -2832,6 +2853,7 @@ async fn fragmented_entropy_tick_does_not_rebuild_every_interval() {
             slot_index: Some(0),
             miner_address: IrysAddress::from([1_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }),
         submodules: vec![(
             partition_chunk_offset_ie!(0, num_chunks as u32),
@@ -2979,7 +3001,7 @@ async fn assigned_populate_queues_and_cleared_assignment_returns() {
     );
     let queued = orch.chunk_requests.len();
 
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     orch.populate_request_queue_at(Instant::now());
     assert_eq!(
         orch.chunk_requests.len(),
@@ -3017,9 +3039,10 @@ async fn cleared_assignment_requeues_a_ledger_fetch() {
         slot_index: None,
         miner_address: IrysAddress::from([42_u8; 20]),
         partition_hash: H256::repeat_byte(9),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let peer = add_peer_with_assignment(&mut orch, &config, 42, 9042, stale);
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     let offset = PartitionChunkOffset::from(1);
     insert_pending(&mut orch, offset);
     orch.ready_offsets.clear();
@@ -3046,6 +3069,106 @@ async fn cleared_assignment_requeues_a_ledger_fetch() {
     );
 }
 
+/// Cache the data root and one ingress proof by `signer` for `chunk_range`.
+fn store_proof_range(
+    db: &DatabaseProvider,
+    config: &Config,
+    data_transaction: &DataTransaction,
+    signer: IrysAddress,
+    chunk_range: std::ops::Range<u32>,
+) {
+    db.update_cache_eyre(|tx| {
+        cache_data_root(
+            tx,
+            &data_transaction.header,
+            None,
+            &config.data_tree_geometry(),
+        )?;
+        let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
+            signature: Default::default(),
+            tx_id: data_transaction.header.id,
+            data_root: data_transaction.header.data_root,
+            data_size: data_transaction.header.data_size,
+            chunk_start: chunk_range.start,
+            chunk_end: chunk_range.end,
+            ingress_root: irys_types::IngressRoot(H256::random()),
+            chain_id: config.consensus.chain_id,
+            anchor: H256::zero(),
+        });
+        store_external_ingress_proof_checked(
+            tx,
+            &proof,
+            signer,
+            &config.data_tree_geometry(),
+            Some(1),
+            0,
+            0,
+            |_| Ok(Some(0)),
+        )?;
+        Ok(())
+    })
+    .expect("store proof range");
+}
+
+#[test_log::test(tokio::test)]
+async fn dispatch_rejects_a_proof_signer_outside_its_range() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let storage_module = packed_sm(&config, 4);
+    let db = open_test_db(&config);
+    let (data_transaction, _) = signed_tx(&config, 2);
+    index_and_settle(&storage_module, &data_transaction, 1);
+
+    let signer = IrysAddress::from([44_u8; 20]);
+    store_proof_range(&db, &config, &data_transaction, signer, 0..1);
+
+    let (mut orchestrator, fetcher) =
+        make_orchestrator_with_db(Arc::clone(&storage_module), &config, db);
+    let unrelated_assignment = PartitionAssignment {
+        ledger_id: Some(DataLedger::Submit.into()),
+        slot_index: Some(9),
+        miner_address: signer,
+        partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+    };
+    let signer =
+        add_peer_with_assignment(&mut orchestrator, &config, 44, 9044, unrelated_assignment);
+    let covered_offset = PartitionChunkOffset::from(0);
+    insert_pending(&mut orchestrator, covered_offset);
+    orchestrator.ready_offsets.clear();
+
+    assert_eq!(
+        orchestrator.dispatch_chunk_request(covered_offset, signer),
+        DispatchStart::Started
+    );
+    wait_for_commitment_requests(&fetcher, 1).await;
+    assert_eq!(
+        fetcher.commitment_request_log.read().unwrap().as_slice(),
+        &[(
+            data_transaction
+                .header
+                .data_commitment(&config.data_tree_geometry()),
+            0,
+            "127.0.0.1:9044".parse().unwrap(),
+        )]
+    );
+
+    let uncovered_offset = PartitionChunkOffset::from(1);
+    insert_pending(&mut orchestrator, uncovered_offset);
+    orchestrator.ready_offsets.clear();
+
+    assert_eq!(
+        orchestrator.dispatch_chunk_request(uncovered_offset, signer),
+        DispatchStart::Skip
+    );
+    let request = &orchestrator.chunk_requests[&uncovered_offset];
+    assert!(matches!(request.request_state, ChunkRequestState::Pending));
+    assert_eq!(request.attempt_count, 0);
+    assert!(request.excluded.contains(&signer));
+    assert_eq!(orchestrator.ready_offsets.front(), Some(&uncovered_offset));
+    assert_eq!(fetcher.commitment_request_log.read().unwrap().len(), 1);
+}
+
 /// `dispatch_next` pops the offset it just put back. Stopping the round is
 /// required, or this one offset is fetched forever.
 #[test_log::test(tokio::test)]
@@ -3059,9 +3182,10 @@ async fn dispatch_does_not_spin_when_ledger_offsets_are_gone() {
         slot_index: None,
         miner_address: IrysAddress::from([43_u8; 20]),
         partition_hash: H256::repeat_byte(10),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let _peer = add_peer_with_assignment(&mut orch, &config, 43, 9043, stale);
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     let offset = PartitionChunkOffset::from(0);
     insert_pending(&mut orch, offset);
 
@@ -3086,7 +3210,10 @@ fn assert_placement_read_failure_yields_to_next_offset(use_assignee: bool) {
     let sm = packed_sm(&config, 4);
     let (tx, _) = signed_tx(&config, 2);
     index_and_settle(&sm, &tx, 1);
-    let mut orch = make_orchestrator(Arc::clone(&sm), &config);
+    let db = open_test_db(&config);
+    // A peer with no assignment for this slot serves only the chunks its proof covers.
+    store_proof_range(&db, &config, &tx, IrysAddress::from([45_u8; 20]), 0..2);
+    let (mut orch, _fetcher) = make_orchestrator_with_db(Arc::clone(&sm), &config, db);
     let peer = if use_assignee {
         add_assigned_peer(&mut orch, &config, 44, 9044)
     } else {
@@ -3095,6 +3222,7 @@ fn assert_placement_read_failure_yields_to_next_offset(use_assignee: bool) {
             slot_index: Some(9),
             miner_address: IrysAddress::from([45_u8; 20]),
             partition_hash: H256::random(),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         };
         add_peer_with_assignment(&mut orch, &config, 45, 9045, other_slot)
     };
@@ -3148,19 +3276,24 @@ async fn cleared_assignment_does_not_panic_orchestrator_construction() {
     assert_eq!(orch.ledger_id(), publish);
     drop(orch);
 
-    *sm.partition_assignment.write().unwrap() = None;
+    sm.park_assignment();
     assert!(
         try_make_orchestrator(Arc::clone(&sm), &config, publish).is_none(),
         "a cleared assignment aborts the build"
     );
 
     let submit = u32::from(DataLedger::Submit);
-    *sm.partition_assignment.write().unwrap() = Some(PartitionAssignment {
-        ledger_id: Some(submit),
-        slot_index: Some(0),
-        miner_address: IrysAddress::from([1_u8; 20]),
-        partition_hash: H256::repeat_byte(3),
-    });
+    sm.assign_partition(
+        PartitionAssignment {
+            ledger_id: Some(submit),
+            slot_index: Some(0),
+            miner_address: IrysAddress::from([1_u8; 20]),
+            partition_hash: H256::repeat_byte(3),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+        },
+        0,
+    )
+    .expect("assign");
     assert!(
         try_make_orchestrator(sm, &config, publish).is_none(),
         "a live ledger that differs from the fetcher ledger aborts the build"
@@ -3659,6 +3792,7 @@ async fn with_a_signer_unclaimed_offsets_are_queued_for_it() {
         slot_index: Some(9),
         miner_address: IrysAddress::from([25_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     add_peer_with_assignment(&mut orch, &config, 25, 9125, other_slot);
 
@@ -3713,6 +3847,7 @@ async fn an_offset_only_a_busy_signer_can_serve_does_not_block_the_queue() {
         slot_index: Some(9),
         miner_address: IrysAddress::from([73_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let signer = add_peer_with_assignment(&mut orch, &config, 73, 9173, other_slot);
     fill_peer(&orch, signer);
@@ -3857,6 +3992,7 @@ async fn term_ledger_orchestrator_handles_block_without_ledger_entry() {
         slot_index: Some(0),
         miner_address: IrysAddress::from([9_u8; 20]),
         partition_hash: H256::random(),
+        packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
     };
     let storage_module_info = StorageModuleInfo {
         id: 0,
