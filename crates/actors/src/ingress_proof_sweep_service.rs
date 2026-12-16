@@ -311,9 +311,15 @@ impl IngressProofSweepService {
         let block_tree = self.block_tree.clone();
         let block_index = self.block_index.clone();
         let config = self.config.clone();
+        #[cfg(test)]
+        let metrics_scope = crate::metrics::current_test_metrics_scope();
         match self
             .runtime
-            .spawn_blocking(move || latest_migrated_anchor(&block_tree, &block_index, &config))
+            .spawn_blocking(move || {
+                #[cfg(test)]
+                let _metrics_guard = metrics_scope.map(crate::metrics::enter_test_metrics_scope);
+                latest_migrated_anchor(&block_tree, &block_index, &config)
+            })
             .await
         {
             Ok(Ok(_anchor)) => {}
@@ -4465,7 +4471,7 @@ mod tests {
             anchor_deferred: 1,
             ..Default::default()
         };
-        let before = crate::metrics::test_sweep_outcome_count("anchor_deferred");
+        let metrics = crate::metrics::capture_test_metrics();
 
         fixture.service.finish_tick(&stats, 0, Instant::now()).await;
 
@@ -4474,10 +4480,7 @@ mod tests {
             "anchor-deferred ticks must not promote to INFO"
         );
         assert!(!logs_contain("Ingress-proof sweep tick complete"));
-        assert_eq!(
-            crate::metrics::test_sweep_outcome_count("anchor_deferred"),
-            before + 1
-        );
+        assert_eq!(metrics.sweep_outcome_count("anchor_deferred"), 1);
         Ok(())
     }
 
@@ -4528,8 +4531,7 @@ mod tests {
             batches_observer.fetch_add(1, Ordering::SeqCst);
         }));
 
-        let deferred_before = crate::metrics::test_sweep_outcome_count("anchor_deferred");
-        let stalled_before = crate::metrics::test_migration_lag_warning_count("stalled");
+        let metrics = crate::metrics::capture_test_metrics();
 
         let stats = fixture.service.run_tick().await;
 
@@ -4548,8 +4550,8 @@ mod tests {
             fixture.stored_local_anchors(stale_tx)?,
             vec![fixture.anchor]
         );
-        assert!(crate::metrics::test_sweep_outcome_count("anchor_deferred") > deferred_before);
-        assert!(crate::metrics::test_migration_lag_warning_count("stalled") > stalled_before);
+        assert_eq!(metrics.sweep_outcome_count("anchor_deferred"), 1);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 1);
         Ok(())
     }
 

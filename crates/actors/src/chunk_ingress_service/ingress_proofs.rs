@@ -1050,9 +1050,15 @@ impl ProofCheckResult {
 
 const MIGRATION_LAG_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy)]
+struct MigrationLagWarnState {
+    last_emitted: std::time::Instant,
+    last_observed_stalled: bool,
+}
+
 struct MigrationLagWarnLimiter {
     interval: Duration,
-    last: std::sync::Mutex<Option<(std::time::Instant, bool)>>,
+    last: std::sync::Mutex<Option<MigrationLagWarnState>>,
 }
 
 impl MigrationLagWarnLimiter {
@@ -1072,13 +1078,20 @@ impl MigrationLagWarnLimiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let should_emit = match *last {
             None => true,
-            Some((prev, prev_stalled)) => {
-                (stalled && !prev_stalled) || now.saturating_duration_since(prev) >= self.interval
+            Some(prev) => {
+                (stalled && !prev.last_observed_stalled)
+                    || now.saturating_duration_since(prev.last_emitted) >= self.interval
             }
         };
-        if should_emit {
-            *last = Some((now, stalled));
-        }
+        let last_emitted = if should_emit {
+            now
+        } else {
+            last.map_or(now, |prev| prev.last_emitted)
+        };
+        *last = Some(MigrationLagWarnState {
+            last_emitted,
+            last_observed_stalled: stalled,
+        });
         should_emit
     }
 }
@@ -3239,6 +3252,18 @@ mod migrated_anchor_tests {
         assert!(!limiter.should_warn_at(t0 + Duration::from_secs(20), true));
         assert!(!limiter.should_warn_at(t0 + Duration::from_secs(44), true));
         assert!(limiter.should_warn_at(t0 + Duration::from_secs(45), true));
+
+        // Dropping back to approaching during the cooldown is suppressed, yet
+        // must update observed state so a later re-escalation to stalled warns
+        // immediately without resetting the periodic emission timestamp.
+        assert!(!limiter.should_warn_at(t0 + Duration::from_secs(55), false));
+        assert!(
+            limiter.should_warn_at(t0 + Duration::from_secs(60), true),
+            "re-escalating after a suppressed approaching observation must warn immediately"
+        );
+        assert!(!limiter.should_warn_at(t0 + Duration::from_secs(70), false));
+        assert!(!limiter.should_warn_at(t0 + Duration::from_secs(89), false));
+        assert!(limiter.should_warn_at(t0 + Duration::from_secs(90), false));
     }
 
     #[tracing_test::traced_test]
@@ -3322,8 +3347,7 @@ mod migrated_anchor_tests {
 
         let limiter = MigrationLagWarnLimiter::new(Duration::from_secs(30));
         let t0 = std::time::Instant::now();
-        let approaching_before = crate::metrics::test_migration_lag_warning_count("approaching");
-        let stalled_before = crate::metrics::test_migration_lag_warning_count("stalled");
+        let metrics = crate::metrics::capture_test_metrics();
 
         // E = 20, m = 4 -> alert_lag_threshold = 10, stall_lag = 16.
         push_blocks(10);
@@ -3337,14 +3361,8 @@ mod migrated_anchor_tests {
         .expect("lag equal to alert threshold still succeeds");
         assert_eq!(at_threshold, (0, genesis_hash));
         assert!(!logs_contain("WARN"));
-        assert_eq!(
-            crate::metrics::test_migration_lag_warning_count("approaching"),
-            approaching_before
-        );
-        assert_eq!(
-            crate::metrics::test_migration_lag_warning_count("stalled"),
-            stalled_before
-        );
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 0);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 0);
 
         push_blocks(1);
         let approaching = latest_migrated_anchor_with_limiter(
@@ -3358,14 +3376,8 @@ mod migrated_anchor_tests {
         assert_eq!(approaching, (0, genesis_hash));
         assert!(logs_contain("WARN"));
         assert!(logs_contain("approaching"));
-        assert_eq!(
-            crate::metrics::test_migration_lag_warning_count("approaching"),
-            approaching_before + 1
-        );
-        assert_eq!(
-            crate::metrics::test_migration_lag_warning_count("stalled"),
-            stalled_before
-        );
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 1);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 0);
 
         // Second approaching call inside the 30 s window records the metric without stalling.
         let approaching_repeat = latest_migrated_anchor_with_limiter(
@@ -3377,10 +3389,7 @@ mod migrated_anchor_tests {
         )
         .expect("approaching lag still signs");
         assert_eq!(approaching_repeat, (0, genesis_hash));
-        assert_eq!(
-            crate::metrics::test_migration_lag_warning_count("approaching"),
-            approaching_before + 2
-        );
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 2);
 
         // Tip 17 -> min_signing = (17 + 4) - 20 = 1 > 0 -> stalled.
         push_blocks(6);
@@ -3400,9 +3409,6 @@ mod migrated_anchor_tests {
             }
         ));
         assert!(logs_contain("stalled"));
-        assert_eq!(
-            crate::metrics::test_migration_lag_warning_count("stalled"),
-            stalled_before + 1
-        );
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 1);
     }
 }

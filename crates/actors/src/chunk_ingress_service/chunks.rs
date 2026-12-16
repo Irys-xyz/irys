@@ -9098,7 +9098,7 @@ mod tests {
             .ingress_proof_generation_state
             .try_acquire(tx_id, data_commitment, 0, 2)
             .expect("test owns generation lease");
-        let stalled_before = crate::metrics::test_migration_lag_warning_count("stalled");
+        let metrics = crate::metrics::capture_test_metrics();
 
         let mut context = IngressProofReadinessContext::from(&inner);
         context.generate_inline = true;
@@ -9110,7 +9110,7 @@ mod tests {
                 .has_pending_check(tx_id, 0, 2),
             "lag precheck must short-circuit before the per-unit lease loop"
         );
-        assert!(crate::metrics::test_migration_lag_warning_count("stalled") > stalled_before);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 1);
         drop(held_lease);
 
         context.try_generate_ingress_proof_for_root(data_commitment)?;
@@ -9143,15 +9143,15 @@ mod tests {
             tx.delete::<CachedChunksIndex>(data_commitment, None)?;
             Ok(())
         })?;
-        let stalled_before = crate::metrics::test_migration_lag_warning_count("stalled");
+        let metrics = crate::metrics::capture_test_metrics();
 
         let mut context = IngressProofReadinessContext::from(&inner);
         context.generate_inline = true;
         context.try_generate_ingress_proof_for_root(data_commitment)?;
 
         assert_eq!(
-            crate::metrics::test_migration_lag_warning_count("stalled"),
-            stalled_before,
+            metrics.migration_lag_warning_count("stalled"),
+            0,
             "anchor precheck must not run when complete_units is empty"
         );
         Ok(())

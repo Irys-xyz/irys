@@ -269,8 +269,15 @@ pub(crate) fn record_ingress_proof_sweep(
         INGRESS_PROOF_SWEEP_OUTCOMES.add(*count, &[KeyValue::new("outcome", *outcome)]);
         #[cfg(test)]
         if *count > 0 {
-            let mut counts = SWEEP_OUTCOMES_TEST.lock().expect("sweep outcomes test log");
-            *counts.entry(*outcome).or_insert(0) += *count;
+            TEST_METRICS_SCOPE.with(|slot| {
+                if let Some(handle) = slot.borrow().as_ref() {
+                    let mut counts = handle
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *counts.sweep_outcomes.entry(*outcome).or_insert(0) += *count;
+                }
+            });
         }
     }
     INGRESS_PROOF_SWEEP_BODY_CHUNKS.add(body_chunks_read, &[]);
@@ -291,50 +298,100 @@ pub(crate) fn record_ingress_proof_migration_lag(
     if let Some(state) = warning_state {
         INGRESS_PROOF_MIGRATION_LAG_WARNINGS.add(1, &[KeyValue::new("state", state)]);
         #[cfg(test)]
-        {
-            let mut counts = MIGRATION_LAG_WARNINGS_TEST
-                .lock()
-                .expect("migration-lag warning test log");
-            *counts.entry(state).or_insert(0) += 1;
-        }
+        TEST_METRICS_SCOPE.with(|slot| {
+            if let Some(handle) = slot.borrow().as_ref() {
+                let mut counts = handle
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *counts.migration_lag_warnings.entry(state).or_insert(0) += 1;
+            }
+        });
     }
 }
 
-/// Process-wide count of [`record_ingress_proof_migration_lag`] warnings by state.
-///
-/// Crate tests share one process. Compare a delta, not an absolute total.
 #[cfg(test)]
-pub(crate) fn test_migration_lag_warning_count(state: &'static str) -> u64 {
-    MIGRATION_LAG_WARNINGS_TEST
-        .lock()
-        .expect("migration-lag warning test log")
-        .get(state)
-        .copied()
-        .unwrap_or(0)
+#[derive(Default)]
+struct TestMetricsCounts {
+    migration_lag_warnings: std::collections::HashMap<&'static str, u64>,
+    sweep_outcomes: std::collections::HashMap<&'static str, u64>,
+}
+
+/// Handle to a test-scoped metrics recorder that can be propagated across `spawn_blocking`.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestMetricsHandle(std::sync::Arc<std::sync::Mutex<TestMetricsCounts>>);
+
+/// Thread-local guard that captures metric updates for the current test without cross-test races.
+#[cfg(test)]
+#[must_use = "dropping the guard ends scoped metric capture"]
+pub(crate) struct TestMetricsGuard {
+    handle: TestMetricsHandle,
+    previous: Option<TestMetricsHandle>,
 }
 
 #[cfg(test)]
-static MIGRATION_LAG_WARNINGS_TEST: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<&'static str, u64>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+impl TestMetricsGuard {
+    pub(crate) fn migration_lag_warning_count(&self, state: &'static str) -> u64 {
+        self.handle
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .migration_lag_warnings
+            .get(state)
+            .copied()
+            .unwrap_or(0)
+    }
 
-/// Process-wide count of [`record_ingress_proof_sweep`] outcomes by label.
-///
-/// Crate tests share one process. Compare a delta, not an absolute total.
-#[cfg(test)]
-pub(crate) fn test_sweep_outcome_count(outcome: &'static str) -> u64 {
-    SWEEP_OUTCOMES_TEST
-        .lock()
-        .expect("sweep outcomes test log")
-        .get(outcome)
-        .copied()
-        .unwrap_or(0)
+    pub(crate) fn sweep_outcome_count(&self, outcome: &'static str) -> u64 {
+        self.handle
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sweep_outcomes
+            .get(outcome)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
-static SWEEP_OUTCOMES_TEST: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<&'static str, u64>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+impl Drop for TestMetricsGuard {
+    fn drop(&mut self) {
+        TEST_METRICS_SCOPE.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_METRICS_SCOPE: std::cell::RefCell<Option<TestMetricsHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Start capturing migration-lag and sweep metric increments on the current thread.
+#[cfg(test)]
+pub(crate) fn capture_test_metrics() -> TestMetricsGuard {
+    let handle = TestMetricsHandle(std::sync::Arc::new(std::sync::Mutex::new(
+        TestMetricsCounts::default(),
+    )));
+    enter_test_metrics_scope(handle)
+}
+
+/// Snapshot the active thread-local test metrics scope so worker threads can join it.
+#[cfg(test)]
+pub(crate) fn current_test_metrics_scope() -> Option<TestMetricsHandle> {
+    TEST_METRICS_SCOPE.with(|slot| slot.borrow().clone())
+}
+
+/// Install `handle` as the active thread-local test metrics scope until the guard drops.
+#[cfg(test)]
+pub(crate) fn enter_test_metrics_scope(handle: TestMetricsHandle) -> TestMetricsGuard {
+    // clone: shared Arc handle between the thread-local slot and the returned guard.
+    let previous = TEST_METRICS_SCOPE.with(|slot| slot.borrow_mut().replace(handle.clone()));
+    TestMetricsGuard { handle, previous }
+}
 
 pub(crate) fn record_cache_prune_pass(tally: &crate::cache_service::PruneTally) {
     for (outcome, bodies) in [
@@ -711,38 +768,25 @@ mod migration_lag_metrics_tests {
 
     #[test]
     fn record_ingress_proof_migration_lag_tracks_approaching_stalled_and_healthy() {
-        let approaching_before = test_migration_lag_warning_count("approaching");
-        let stalled_before = test_migration_lag_warning_count("stalled");
+        let metrics = capture_test_metrics();
 
         record_ingress_proof_migration_lag(6, None);
-        assert_eq!(
-            test_migration_lag_warning_count("approaching"),
-            approaching_before
-        );
-        assert_eq!(test_migration_lag_warning_count("stalled"), stalled_before);
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 0);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 0);
 
         record_ingress_proof_migration_lag(120, Some("approaching"));
-        assert_eq!(
-            test_migration_lag_warning_count("approaching"),
-            approaching_before + 1
-        );
-        assert_eq!(test_migration_lag_warning_count("stalled"), stalled_before);
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 1);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 0);
 
         record_ingress_proof_migration_lag(195, Some("stalled"));
-        assert_eq!(
-            test_migration_lag_warning_count("approaching"),
-            approaching_before + 1
-        );
-        assert_eq!(
-            test_migration_lag_warning_count("stalled"),
-            stalled_before + 1
-        );
+        assert_eq!(metrics.migration_lag_warning_count("approaching"), 1);
+        assert_eq!(metrics.migration_lag_warning_count("stalled"), 1);
     }
 
     #[test]
     fn record_ingress_proof_sweep_tracks_anchor_deferred_outcome() {
-        let before = test_sweep_outcome_count("anchor_deferred");
+        let metrics = capture_test_metrics();
         record_ingress_proof_sweep(0, 0, 0, &[("anchor_deferred", 1)], 0, &[], 0, 0, 0);
-        assert_eq!(test_sweep_outcome_count("anchor_deferred"), before + 1);
+        assert_eq!(metrics.sweep_outcome_count("anchor_deferred"), 1);
     }
 }
