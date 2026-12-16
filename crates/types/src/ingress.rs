@@ -1,7 +1,8 @@
 use crate::irys::IrysSigner;
 use crate::{
     DataCommitment, DataRoot, DataTransactionHeader, H256, IngressRoot, IrysAddress, IrysSignature,
-    Signable, VersionDiscriminant, Versioned, decode_rlp_version, encode_rlp_version,
+    Signable, VersionDiscriminant, Versioned, VersioningError, compact_with_discriminant,
+    decode_rlp_version, encode_rlp_version, split_discriminant,
 };
 use alloy_primitives::{ChainId, keccak256};
 use alloy_rlp::Encodable as _;
@@ -25,13 +26,37 @@ pub enum IngressProof {
     V2(IngressProofV2) = 2,
 }
 
-#[derive(Debug, Clone, PartialEq, IntegerTagged, Eq, Compact)]
+#[derive(Debug, Clone, PartialEq, IntegerTagged, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
 #[integer_tagged(tag = "version")]
 pub enum BlockIngressProof {
     #[integer_tagged(version = 2)]
     V2(BlockIngressProofV2) = 2,
+}
+
+// The derived impl stores the variant index. The stored byte must be the version,
+// so that a stored block keeps its meaning when a version is added or removed.
+impl Compact for BlockIngressProof {
+    fn to_compact<B>(&self, buf: &mut B) -> usize
+    where
+        B: BufMut + AsMut<[u8]>,
+    {
+        match self {
+            Self::V2(inner) => compact_with_discriminant(self.version(), inner, buf),
+        }
+    }
+
+    fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
+        let (version, rest) = split_discriminant(buf);
+        match version {
+            2 => {
+                let (inner, rest) = BlockIngressProofV2::from_compact(rest, len.saturating_sub(1));
+                (Self::V2(inner), rest)
+            }
+            other => panic!("{:?}", VersioningError::UnsupportedVersion(other)),
+        }
+    }
 }
 
 impl Default for BlockIngressProof {
@@ -802,6 +827,7 @@ mod tests {
 
         let mut compact = Vec::new();
         let len = proof.to_compact(&mut compact);
+        assert_eq!(compact[0], proof.version());
         let (decoded, remaining) = BlockIngressProof::from_compact(&compact, len);
         assert_eq!(decoded, proof);
         assert!(remaining.is_empty());
@@ -818,6 +844,20 @@ mod tests {
         let mut unknown = Vec::new();
         crate::encode_rlp_version(inner, 1, &mut unknown);
         assert!(BlockIngressProof::decode(&mut unknown.as_slice()).is_err());
+
+        let unknown = json.replace(r#""version":2"#, r#""version":1"#);
+        assert_ne!(unknown, json);
+        assert!(serde_json::from_str::<BlockIngressProof>(&unknown).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "UnsupportedVersion(1)")]
+    fn compact_block_ingress_proof_with_an_unknown_version_panics() {
+        let proof = BlockIngressProof::default();
+        let mut compact = Vec::new();
+        let len = proof.to_compact(&mut compact);
+        compact[0] = 1;
+        BlockIngressProof::from_compact(&compact, len);
     }
 
     #[test]
@@ -878,6 +918,42 @@ mod tests {
         assert_eq!(
             reconstructed.recover_signer().unwrap(),
             proof.recover_signer().unwrap()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::tx_id(|tx: &mut DataTransactionHeader, _: &mut u64| tx.id = H256::repeat_byte(21))]
+    #[case::data_root(|tx: &mut DataTransactionHeader, _: &mut u64| tx.data_root = DataRoot(H256::repeat_byte(22)))]
+    #[case::data_size(|tx: &mut DataTransactionHeader, _: &mut u64| tx.data_size += 1)]
+    #[case::chain_id(|_: &mut DataTransactionHeader, chain_id: &mut u64| *chain_id += 1)]
+    fn each_omitted_field_is_bound_by_the_signature(
+        #[case] change: fn(&mut DataTransactionHeader, &mut u64),
+    ) {
+        let consensus = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&consensus);
+        let mut tx = DataTransactionHeader::default();
+        tx.data_size = consensus.chunk_size;
+        let mut chain_id = consensus.chain_id;
+        let proof = generate_ingress_proof_from_root(
+            &signer,
+            tx.id,
+            tx.data_root,
+            tx.data_size,
+            0,
+            1,
+            crate::IngressRoot(H256::repeat_byte(13)),
+            chain_id,
+            H256::repeat_byte(14),
+        )
+        .unwrap();
+
+        change(&mut tx, &mut chain_id);
+        let rebuilt = proof.to_block_proof().to_ingress_proof(&tx, chain_id);
+        assert_ne!(rebuilt.id(), proof.id());
+        assert!(
+            rebuilt
+                .recover_signer()
+                .map_or(true, |address| address != signer.address())
         );
     }
 
