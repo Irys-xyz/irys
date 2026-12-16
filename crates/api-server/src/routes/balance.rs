@@ -3,7 +3,7 @@ use actix_web::web::{self, Json, Path, Query};
 use alloy_eips::BlockNumberOrTag;
 use irys_actors::block_tree_service;
 use irys_types::{BlockHash, IrysAddress, U256, u64_stringify};
-use reth::providers::BlockNumReader as _;
+use reth::providers::{BlockNumReader as _, ProviderError, StateProviderFactory as _};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
@@ -69,7 +69,9 @@ pub async fn get_balance(
                 }
             };
 
-            let state_provider = get_state_at_block(provider, resolved_block_num)?;
+            let state_provider = provider
+                .history_by_block_number(resolved_block_num)
+                .map_err(|e| state_lookup_error(&e, &block))?;
             let balance = query_balance(&state_provider, &address)?;
 
             (balance, resolved_block_num)
@@ -89,14 +91,18 @@ pub async fn get_balance(
             })?
             .ok_or_else(|| {
                 error!(block.hash = %irys_block_hash, "Irys block not found in block tree or database");
-                ApiError::BalanceUnavailable {
-                    reason: "Block not found".to_string(),
+                ApiError::BlockNotFound {
+                    block_hash: irys_block_hash.to_string(),
                 }
             })?;
 
             let resolved_block_num = irys_block_header.height;
 
-            let state_provider = get_state_at_block(provider, resolved_block_num)?;
+            // By the EVM hash, not by the height: for a block on a fork, the height
+            // names the canonical block, whose state is different.
+            let state_provider = provider
+                .history_by_block_hash(irys_block_header.evm_block_hash)
+                .map_err(|e| state_lookup_error(&e, &block))?;
             let balance = query_balance(&state_provider, &address)?;
 
             (balance, resolved_block_num)
@@ -111,16 +117,25 @@ pub async fn get_balance(
     }))
 }
 
-fn get_state_at_block(
-    provider: &impl reth::providers::StateProviderFactory,
-    block_num: u64,
-) -> Result<impl reth::providers::StateProvider, ApiError> {
-    provider.history_by_block_number(block_num).map_err(|e| {
-        error!("Failed to get state at block {}: {}", block_num, e);
-        ApiError::BalanceUnavailable {
-            reason: "Unable to retrieve state at requested block".to_string(),
+/// The node has no state for the block: it does not exist, it is not on the
+/// canonical chain, or its state was pruned. A retry does not help, so it is a
+/// `404`. Any other provider error is a `503`.
+fn state_lookup_error(error: &ProviderError, block: &str) -> ApiError {
+    match error {
+        ProviderError::HeaderNotFound(_)
+        | ProviderError::BlockHashNotFound(_)
+        | ProviderError::StateForHashNotFound(_)
+        | ProviderError::StateForNumberNotFound(_)
+        | ProviderError::StateAtBlockPruned(_) => ApiError::BlockNotFound {
+            block_hash: block.to_string(),
+        },
+        _ => {
+            error!("Failed to get state at block {}: {}", block, error);
+            ApiError::BalanceUnavailable {
+                reason: "Unable to retrieve state at requested block".to_string(),
+            }
         }
-    })
+    }
 }
 
 fn query_balance(
@@ -182,8 +197,24 @@ fn parse_block_parameter(block: &str) -> Result<BlockParameter, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::{ResponseError as _, http::StatusCode};
     use proptest::prelude::*;
+    use reth::revm::primitives::B256;
     use rstest::rstest;
+
+    #[rstest]
+    #[case(ProviderError::HeaderNotFound(7_u64.into()), StatusCode::NOT_FOUND)]
+    #[case(ProviderError::BlockHashNotFound(B256::ZERO), StatusCode::NOT_FOUND)]
+    #[case(ProviderError::StateForHashNotFound(B256::ZERO), StatusCode::NOT_FOUND)]
+    #[case(ProviderError::StateForNumberNotFound(7), StatusCode::NOT_FOUND)]
+    #[case(ProviderError::StateAtBlockPruned(7), StatusCode::NOT_FOUND)]
+    #[case(ProviderError::BestBlockNotFound, StatusCode::SERVICE_UNAVAILABLE)]
+    fn missing_block_state_is_not_found(
+        #[case] error: ProviderError,
+        #[case] expected: StatusCode,
+    ) {
+        assert_eq!(state_lookup_error(&error, "7").status_code(), expected);
+    }
 
     #[rstest]
     #[case("12345", 12345)]

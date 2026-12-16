@@ -1,6 +1,9 @@
 use actix_web::{HttpResponse, ResponseError as _, web};
 use awc::http::StatusCode;
-use irys_types::serialization::{string_u64, string_u128};
+use irys_types::{
+    IrysBlockHeader,
+    serialization::{string_u64, string_u128},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{ApiState, error::ApiError};
@@ -35,6 +38,11 @@ pub struct BlockTreeForksResponse {
     pub total_fork_count: usize,
 }
 
+/// Sorts by the number, not by its decimal text: "9" is above "10" as text.
+fn heaviest_first(blocks: &mut [&IrysBlockHeader]) {
+    blocks.sort_by(|a, b| b.cumulative_diff.cmp(&a.cumulative_diff));
+}
+
 pub async fn get_block_tree_forks(state: web::Data<ApiState>) -> HttpResponse {
     let block_tree = state.block_tree.read();
 
@@ -60,21 +68,21 @@ pub async fn get_block_tree_forks(state: web::Data<ApiState>) -> HttpResponse {
         if let Some(blocks_at_height) = block_tree.get_hashes_for_height(height)
             && blocks_at_height.len() > 1
         {
-            let mut blocks_info: Vec<BlockAtHeight> = Vec::new();
-
-            for block_hash in blocks_at_height {
-                if let Some(block) = block_tree.get_block(block_hash) {
-                    blocks_info.push(BlockAtHeight {
-                        block_hash: block_hash.to_string(),
-                        cumulative_diff: block.cumulative_diff.to_string(),
-                        timestamp: block.timestamp.as_millis(),
-                        solution_hash: block.solution_hash.to_string(),
-                        is_tip: *block_hash == tip_hash,
-                    });
-                }
-            }
-
-            blocks_info.sort_by(|a, b| b.cumulative_diff.cmp(&a.cumulative_diff));
+            let mut blocks: Vec<_> = blocks_at_height
+                .iter()
+                .filter_map(|block_hash| block_tree.get_block(block_hash))
+                .collect();
+            heaviest_first(&mut blocks);
+            let blocks_info: Vec<BlockAtHeight> = blocks
+                .into_iter()
+                .map(|block| BlockAtHeight {
+                    block_hash: block.block_hash.to_string(),
+                    cumulative_diff: block.cumulative_diff.to_string(),
+                    timestamp: block.timestamp.as_millis(),
+                    solution_hash: block.solution_hash.to_string(),
+                    is_tip: block.block_hash == tip_hash,
+                })
+                .collect();
 
             forks.push(ForkInfo {
                 height,
@@ -94,4 +102,28 @@ pub async fn get_block_tree_forks(state: web::Data<ApiState>) -> HttpResponse {
         forks,
         total_fork_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use irys_types::U256;
+
+    #[test]
+    fn forks_are_sorted_by_numeric_difficulty() {
+        let headers: Vec<IrysBlockHeader> = [9_u64, 100, 10]
+            .into_iter()
+            .map(|difficulty| {
+                let mut header = IrysBlockHeader::new_mock_header();
+                header.cumulative_diff = U256::from(difficulty);
+                header
+            })
+            .collect();
+        let mut blocks: Vec<_> = headers.iter().collect();
+
+        heaviest_first(&mut blocks);
+
+        let order: Vec<U256> = blocks.iter().map(|b| b.cumulative_diff).collect();
+        assert_eq!(order, [100_u64, 10, 9].map(U256::from));
+    }
 }

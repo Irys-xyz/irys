@@ -79,12 +79,13 @@ pub async fn get_price(
             // Get the latest EMA for pricing calculations from the canonical chain
             let tree = state.block_tree.read();
             let (canonical, _) = tree.get_canonical_chain();
-            let last_block_entry = canonical
-                .last()
-                .ok_or(("Empty canonical chain", StatusCode::BAD_REQUEST))?;
+            let last_block_entry = canonical.last().ok_or(ApiError::EmptyCanonicalChain)?;
             let ema = tree
                 .get_ema_snapshot(&last_block_entry.block_hash())
-                .ok_or(("EMA snapshot not available", StatusCode::BAD_REQUEST))?;
+                .ok_or((
+                    "EMA snapshot not available",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ))?;
             // Get the actual block to access its timestamp
             // Convert block timestamp from millis to seconds for hardfork params
             let latest_block_timestamp_secs = last_block_entry.header().timestamp_secs();
@@ -117,7 +118,7 @@ pub async fn get_price(
                 .map_err(|e| {
                     (
                         format!("Failed to calculate term fee: {e:?}"),
-                        StatusCode::BAD_REQUEST,
+                        StatusCode::INTERNAL_SERVER_ERROR,
                     )
                 })?;
 
@@ -132,7 +133,6 @@ pub async fn get_price(
                     .amount
             );
 
-            // If the cost calculation fails, return 400 with the error text
             // A quote has no tx of its own: the expected term fee is the term fee.
             let total_perm_cost = state
                 .config
@@ -143,7 +143,12 @@ pub async fn get_price(
                     term_fee,
                     term_fee,
                 )
-                .map_err(|e| (format!("{e:?}"), StatusCode::BAD_REQUEST))?;
+                .map_err(|e| {
+                    (
+                        format!("Failed to calculate perm fee: {e:?}"),
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                    )
+                })?;
 
             Ok(HttpResponse::Ok().json(PriceInfo {
                 perm_fee: total_perm_cost.amount,
@@ -188,12 +193,13 @@ pub async fn get_price(
             }
 
             let (canonical, _) = tree.get_canonical_chain();
-            let last_block_entry = canonical
-                .last()
-                .ok_or(("Empty canonical chain", StatusCode::BAD_REQUEST))?;
+            let last_block_entry = canonical.last().ok_or(ApiError::EmptyCanonicalChain)?;
             let ema = tree
                 .get_ema_snapshot(&last_block_entry.block_hash())
-                .ok_or(("EMA snapshot not available", StatusCode::BAD_REQUEST))?;
+                .ok_or((
+                    "EMA snapshot not available",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ))?;
             let latest_block_timestamp_secs = last_block_entry.header().timestamp_secs();
             let tip_height = last_block_entry.height();
             drop(tree);
@@ -217,7 +223,7 @@ pub async fn get_price(
                 .map_err(|e| {
                     (
                         format!("Failed to calculate term fee: {e:?}"),
-                        StatusCode::BAD_REQUEST,
+                        StatusCode::INTERNAL_SERVER_ERROR,
                     )
                 })?;
 

@@ -4,6 +4,9 @@ use serde::Serialize;
 
 use awc::http::StatusCode;
 
+/// The only text a `500` response sends.
+const INTERNAL_ERROR_TEXT: &str = "Internal server error";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("No ID found: {id} - {err}")]
@@ -75,12 +78,18 @@ impl ResponseError for ApiError {
             error: String,
         }
 
-        let error_response = ErrorResponse {
-            error: self.to_string(),
+        let status = self.status_code();
+        // The text of an internal failure can carry database or file details. It
+        // goes to the log, not to the caller.
+        let error = if status == StatusCode::INTERNAL_SERVER_ERROR {
+            tracing::error!(error = %self, "API request failed");
+            INTERNAL_ERROR_TEXT.to_owned()
+        } else {
+            self.to_string()
         };
 
-        let body = serde_json::to_string(&error_response).unwrap();
-        let res = HttpResponse::new(self.status_code());
+        let body = serde_json::to_string(&ErrorResponse { error }).unwrap();
+        let res = HttpResponse::new(status);
         res.set_body(BoxBody::new(body))
     }
 }
@@ -153,6 +162,29 @@ mod tests {
     #[case(ApiError::CustomWithStatus("x".into(), StatusCode::CONFLICT), StatusCode::CONFLICT)]
     fn status_code_mapping(#[case] error: ApiError, #[case] expected: StatusCode) {
         assert_eq!(ResponseError::status_code(&error), expected);
+    }
+
+    #[rstest]
+    #[case(ApiError::Internal { err: "/data/db: MDBX_CORRUPTED".into() })]
+    #[case(ApiError::CanonicalChainError("/data/db: MDBX_CORRUPTED".into()))]
+    #[case(ApiError::CustomWithStatus("/data/db: MDBX_CORRUPTED".into(), StatusCode::INTERNAL_SERVER_ERROR))]
+    #[actix_web::test]
+    async fn internal_error_text_is_not_sent(#[case] error: ApiError) {
+        let response = error.error_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        assert_eq!(body, r#"{"error":"Internal server error"}"#);
+    }
+
+    #[actix_web::test]
+    async fn client_error_text_is_sent() {
+        let response = ApiError::Custom("size is zero".into()).error_response();
+        let body = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        assert_eq!(body, r#"{"error":"size is zero"}"#);
     }
 
     #[test]

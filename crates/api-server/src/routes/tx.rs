@@ -9,10 +9,7 @@ use awc::http::StatusCode;
 use irys_actors::ingress_status::{
     self, IngressProofAssessment, IngressProofSigner, IngressStatusQuery,
 };
-use irys_actors::{
-    block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in_parallel},
-    mempool_service::{MempoolServiceMessage, TxIngressError},
-};
+use irys_actors::mempool_service::{MempoolServiceMessage, TxIngressError};
 use irys_database::{database, db::IrysDatabaseExt as _};
 use irys_domain::EpochSnapshot;
 use irys_types::{
@@ -103,7 +100,7 @@ pub async fn post_tx(
             TxIngressError::BalanceFetchError { address, reason } => {
                 tracing::error!("API: Balance fetch error for {}: {}", address, reason);
                 Err((
-                    format!("Unable to verify balance for {address}: {reason}"),
+                    format!("Unable to verify balance for {address}"),
                     StatusCode::SERVICE_UNAVAILABLE,
                 )
                     .into())
@@ -198,25 +195,27 @@ pub async fn get_transaction(
     state: &web::Data<ApiState>,
     tx_id: H256,
 ) -> Result<IrysTransactionResponse, ApiError> {
-    let vec = vec![tx_id];
-    if let Ok(mut result) =
-        get_commitment_tx_in_parallel(&vec, &state.mempool_guard, &state.db).await
-        && let Some(tx) = result.pop()
-    {
+    // A failed read is not "not found": the caller would take it as final.
+    let pooled = state
+        .mempool_guard
+        .get_commitment_txs(&[tx_id])
+        .await
+        .map_err(|e| ApiError::Internal {
+            err: format!("mempool commitment tx lookup failed: {e:#}"),
+        })?
+        .remove(&tx_id);
+    if let Some(tx) = pooled {
         return Ok(IrysTransactionResponse::Commitment(tx));
-    };
+    }
+    match get_commitment_transaction(state, tx_id) {
+        Ok(tx) => return Ok(IrysTransactionResponse::Commitment(tx)),
+        Err(ApiError::ErrNoId { .. }) => {}
+        Err(error) => return Err(error),
+    }
 
-    if let Ok(mut result) =
-        get_data_tx_in_parallel(vec.clone(), &state.mempool_guard, &state.db).await
-        && let Some(tx) = result.pop()
-    {
-        return Ok(IrysTransactionResponse::Storage(tx));
-    };
-
-    Err(ApiError::ErrNoId {
-        id: tx_id.to_string(),
-        err: "id not found".to_string(),
-    })
+    lookup_data_tx_header(state, tx_id)
+        .await
+        .map(IrysTransactionResponse::Storage)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

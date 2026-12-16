@@ -128,3 +128,50 @@ async fn external_api() -> eyre::Result<()> {
     ctx.stop().await;
     Ok(())
 }
+
+/// A wrong or unknown block or tx names the caller's mistake: `400` or `404`,
+/// never a server fault.
+#[tokio::test]
+async fn unknown_and_malformed_ids_are_client_errors() -> eyre::Result<()> {
+    initialize_tracing();
+    let ctx = IrysNodeTest::default_async().start().await;
+    let api = format!(
+        "http://127.0.0.1:{}/v1",
+        ctx.node_ctx.config.node_config.http.bind_port
+    );
+    ctx.mine_blocks(2).await?;
+
+    let unknown = irys_types::H256::repeat_byte(7);
+    let address = ctx.node_ctx.config.node_config.miner_address();
+    for (path, expected) in [
+        ("block/not-a-tag".to_owned(), StatusCode::BAD_REQUEST),
+        (format!("block/{unknown}"), StatusCode::NOT_FOUND),
+        (format!("tx/{unknown}"), StatusCode::NOT_FOUND),
+        (
+            format!("balance/{address}?block=999999"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("balance/{address}?block={unknown}"),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let response = client_request(&format!("{api}/{path}")).await;
+        assert_eq!(response.status(), expected, "{path}");
+    }
+
+    // A block names the same state by its hash and by its height.
+    let block = ctx.get_block_by_height(1).await?;
+    let mut balances = Vec::new();
+    for selector in [block.height.to_string(), block.block_hash.to_string()] {
+        let response = client_request(&format!("{api}/balance/{address}?block={selector}")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{selector}");
+        let body: serde_json::Value = response.json().await?;
+        assert_eq!(body["blockHeight"], "1", "{selector}");
+        balances.push(body["balance"].clone());
+    }
+    assert_eq!(balances[0], balances[1]);
+
+    ctx.stop().await;
+    Ok(())
+}

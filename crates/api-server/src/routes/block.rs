@@ -31,9 +31,8 @@ pub async fn get_block(
     path: web::Path<String>,
     with_poa: bool,
 ) -> Result<Json<CombinedBlockHeader>, ApiError> {
-    let tag_param = BlockParam::from_str(&path).map_err(|_| ApiError::ErrNoId {
-        id: path.to_string(),
-        err: String::from("Invalid block tag"),
+    let tag_param = BlockParam::from_str(&path).map_err(|_| ApiError::InvalidBlockParameter {
+        parameter: path.to_string(),
     })?;
 
     let block_hash: H256 = match tag_param {
