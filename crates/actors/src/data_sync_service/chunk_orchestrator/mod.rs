@@ -1398,6 +1398,7 @@ impl ChunkOrchestrator {
             }
 
             if all_peers_exhausted {
+                metrics::record_data_sync_peers_exhausted(self.ledger_id);
                 self.delay_request(chunk_offset, Instant::now());
                 continue;
             }
@@ -1906,7 +1907,6 @@ impl ChunkOrchestrator {
             retry_at: now + delay,
         };
         metrics::record_data_sync_retry_delay(self.ledger_id, delay);
-        metrics::record_data_sync_peers_exhausted(self.ledger_id);
         self.trim_delayed_requests();
     }
 
@@ -2148,22 +2148,13 @@ impl ChunkOrchestrator {
 
         let expected_placement = match self.read_dispatch_placement(chunk_offset) {
             Ok(placement) => placement,
-            Err(error) if !use_ledger_offset => {
-                warn!(
-                    chunk.offset = %chunk_offset,
-                    peer.address = %peer_addr,
-                    %error,
-                    "failed to capture placement for proof-signer fetch; deferring request"
-                );
-                self.delay_request(chunk_offset, Instant::now());
-                return DispatchStart::Skip;
-            }
             Err(error) => {
                 warn!(
                     chunk.offset = %chunk_offset,
                     peer.address = %peer_addr,
+                    peer.is_assignee = use_ledger_offset,
                     %error,
-                    "failed to capture placement for assignee fetch; deferring request"
+                    "failed to capture placement for chunk fetch; deferring request"
                 );
                 self.delay_request(chunk_offset, Instant::now());
                 return DispatchStart::Skip;
@@ -2794,6 +2785,7 @@ impl ChunkOrchestrator {
 
         let now = Instant::now();
         if all_peers_exhausted {
+            metrics::record_data_sync_peers_exhausted(self.ledger_id);
             self.delay_request(chunk_offset, now);
         } else if let Some(request) = self.chunk_requests.get_mut(&chunk_offset) {
             // A failed or currently unavailable offset remains unresolved, but
