@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797422529016,
+  "lastUpdate": 1797423583768,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27151,6 +27151,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000109,
             "range": "± 0.000012",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f9bb27756f935a317eb44e83c7352fcce715b9bb",
+          "message": "chore(deps): upgrade actix-server and tokio to fix a shutdown hang (#1934)\n\nAn actix-server worker could exit while the server sent it the stop\nmessage. The message was lost and the server waited forever for the reply.\nThe worker now waits for the stop message.\n\nThe fixed actix-server needs tokio 1.51 or later. Use 1.53, the minor\nversion that upstream Reth locks.",
+          "timestamp": "2026-12-16T11:52:45Z",
+          "tree_id": "1bc7b224a02c8836de9ece2acf0ffe11373893ce",
+          "url": "https://github.com/Irys-xyz/irys/commit/f9bb27756f935a317eb44e83c7352fcce715b9bb"
+        },
+        "date": 1797423577010,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.009891,
+            "range": "± 0.000851",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.083463,
+            "range": "± 0.006864",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.846058,
+            "range": "± 0.083442",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 5.634567,
+            "range": "± 0.463029",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.066954,
+            "range": "± 0.00137",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 661.996753,
+            "range": "± 9.652219",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 860.8617,
+            "range": "± 8.216479",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.098806,
+            "range": "± 0.003419",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 984.289676,
+            "range": "± 38.203962",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1279.044379,
+            "range": "± 31.967832",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026138,
+            "range": "± 0.001057",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 150.30887,
+            "range": "± 6.576652",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 214.611032,
+            "range": "± 40.349756",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000129,
+            "range": "± 0.000008",
             "unit": "ms/iter"
           }
         ]
