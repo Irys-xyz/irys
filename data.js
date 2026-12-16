@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797423583768,
+  "lastUpdate": 1797425251886,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27259,6 +27259,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.000129,
             "range": "± 0.000008",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ef6ec7c601dfaea265669e154de11106fa1a7bf7",
+          "message": "fix(storage): do not miss entropy that a sync moves during a chunk write (#1932)\n\n* fix(storage): do not miss entropy that a sync moves during a chunk write\n\nA chunk write looked for entropy in the interval map, released it, then\nlooked in the pending writes. A sync labels the interval and then drops the\npending entry. When it finished between the two reads, both missed the\nentropy, and the write returned Ok with nothing queued.\n\nHold the interval map until the pending writes are locked. This is the\nlock order that the other paths use.\n\n* test(storage): decide the occupy gap test by lock state, not by time\n\nThe test let occupy continue after 500 ms. A sync slower than that missed\nthe gap, and the test passed on code with the race. Check if occupy holds\nthe interval map: if it does not, join the sync before occupy continues.",
+          "timestamp": "2026-12-16T12:31:47Z",
+          "tree_id": "4bbb1c2ab0b0cdbd1e88710446bcc9a4c23c0eaa",
+          "url": "https://github.com/Irys-xyz/irys/commit/ef6ec7c601dfaea265669e154de11106fa1a7bf7"
+        },
+        "date": 1797425249939,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.008301,
+            "range": "± 0.000688",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.089044,
+            "range": "± 0.00835",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.93513,
+            "range": "± 0.040103",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.055648,
+            "range": "± 0.206767",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.066486,
+            "range": "± 0.001241",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 664.156029,
+            "range": "± 7.479909",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 855.239713,
+            "range": "± 5.054687",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.09005,
+            "range": "± 0.00133",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 905.36479,
+            "range": "± 10.478926",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1352.73959,
+            "range": "± 166.788466",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027081,
+            "range": "± 0.000314",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 136.904014,
+            "range": "± 1.646495",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 178.769838,
+            "range": "± 1.217079",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000002",
             "unit": "ms/iter"
           }
         ]
