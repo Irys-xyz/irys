@@ -1431,7 +1431,7 @@ impl StorageModule {
     ) -> eyre::Result<super::RecallChunks> {
         let (chunks, rows) = {
             let _recall = self.disk.begin_recall();
-            self.read_chunks_inner(chunk_range, true, true)?
+            self.read_recall_inner(chunk_range, true)?
         };
         if let Err(error) = self.flush_after_recall() {
             tracing::error!(

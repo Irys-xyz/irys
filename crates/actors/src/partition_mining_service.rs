@@ -492,17 +492,28 @@ impl PartitionMiningServiceInner {
         // its proof. A data proof must bind these bytes: block production copies
         // the paths into the PoA and does not check them, and a packed write
         // between this read and the lookup can pair them with a new path.
-        for (&partition_chunk_offset, (chunk_bytes, chunk_type)) in chunks.iter() {
-            match *chunk_type {
-                ChunkType::Uninitialized => {
-                    return Err(eyre::eyre!("Cannot mine uninitialized chunks"));
-                }
-                ChunkType::Interrupted => {
-                    return Err(eyre::eyre!("Cannot mine interrupted chunks"));
-                }
-                ChunkType::Entropy | ChunkType::Data => {}
-            }
+        //
+        // Stop at the first invalid (`Uninitialized` or `Interrupted`) chunk:
+        // an earlier valid winner in the prefix returns before the invalid
+        // chunk is examined, matching the sequential scan; if no earlier
+        // winner succeeds, return that invalid chunk's error.
+        let slices = chunks.as_slices();
+        let first_invalid = slices.iter().position(|&(_, _, chunk_type)| {
+            matches!(
+                chunk_type,
+                ChunkType::Uninitialized | ChunkType::Interrupted
+            )
+        });
+        let valid_prefix = match first_invalid {
+            Some(idx) => &slices[..idx],
+            None => &slices[..],
+        };
 
+        let difficulty = self.difficulty;
+        let hash_slice = |(idx, &(partition_chunk_offset, chunk_bytes, _)): (
+            usize,
+            &(PartitionChunkOffset, &[u8], ChunkType),
+        )| {
             let solution_hash = irys_types::compute_solution_hash(
                 chunk_bytes,
                 *partition_chunk_offset,
@@ -510,11 +521,37 @@ impl PartitionMiningServiceInner {
                 delta,
             );
             let test_solution = u256_from_le_bytes(&solution_hash.0);
-            if test_solution < self.difficulty {
-                continue;
-            }
+            (test_solution >= difficulty).then_some((idx, solution_hash))
+        };
 
-            let (tx_path, data_path) = if *chunk_type == ChunkType::Data {
+        let mut winners: Vec<(usize, irys_types::H256)> = if valid_prefix.len() >= 16
+            && let Some(pool) = self.tx_path_pool.as_ref()
+            && pool.current_num_threads() > 1
+        {
+            use rayon::prelude::*;
+            let mut found: Vec<(usize, irys_types::H256)> = pool.install(|| {
+                valid_prefix
+                    .par_iter()
+                    .enumerate()
+                    .filter_map(hash_slice)
+                    .collect()
+            });
+            // Keep deterministic lowest-offset-first winner selection identical
+            // to the sequential scan.
+            found.sort_unstable_by_key(|(idx, _)| *idx);
+            found
+        } else {
+            valid_prefix
+                .iter()
+                .enumerate()
+                .filter_map(hash_slice)
+                .collect()
+        };
+
+        for (idx, solution_hash) in winners.drain(..) {
+            let (partition_chunk_offset, chunk_bytes, chunk_type) = valid_prefix[idx];
+
+            let (tx_path, data_path) = if chunk_type == ChunkType::Data {
                 let Some((tx_path, data_path)) =
                     self.paths_for_winning_data_chunk(partition_chunk_offset, chunk_bytes)
                 else {
@@ -565,7 +602,7 @@ impl PartitionMiningServiceInner {
                 mining_address: self.config.node_config.miner_address(),
                 tx_path,
                 data_path,
-                chunk: chunk_bytes.clone(),
+                chunk: chunk_bytes.to_vec(),
                 vdf_step,
                 checkpoints: checkpoints.clone(),
                 seed: Seed(mining_seed),
@@ -573,6 +610,18 @@ impl PartitionMiningServiceInner {
             };
 
             return Ok(Some(solution));
+        }
+
+        if let Some(invalid_idx) = first_invalid {
+            match slices[invalid_idx].2 {
+                ChunkType::Uninitialized => {
+                    return Err(eyre::eyre!("Cannot mine uninitialized chunks"));
+                }
+                ChunkType::Interrupted => {
+                    return Err(eyre::eyre!("Cannot mine interrupted chunks"));
+                }
+                ChunkType::Entropy | ChunkType::Data => {}
+            }
         }
 
         Ok(None)
@@ -2861,6 +2910,51 @@ mod tests {
         assert!(
             entropy_elapsed < budget && uninit_elapsed < budget && data_elapsed < budget,
             "get_intervals over {CHUNKS} fragments exceeded {budget:?}: entropy={entropy_elapsed:?} uninit={uninit_elapsed:?} data={data_elapsed:?}"
+        );
+    }
+
+    /// A valid winning chunk at offset 0 must return before a later
+    /// `Interrupted` chunk at offset 1 is examined; when no chunk in the valid
+    /// prefix wins, the `Interrupted` error is still returned.
+    #[test]
+    fn earlier_winner_succeeds_before_later_interrupted_chunk() {
+        let (_tmp, config, storage_module, _partition_hash, vdf_state) = open_recall_miner(4);
+        let chunk = vec![0x42_u8; config.consensus.chunk_size as usize];
+        storage_module.write_chunk(
+            PartitionChunkOffset::from(0),
+            chunk.clone(),
+            ChunkType::Entropy,
+        );
+        storage_module.write_chunk(PartitionChunkOffset::from(1), chunk, ChunkType::Entropy);
+        storage_module
+            .force_sync_pending_chunks()
+            .expect("sync chunks");
+        {
+            let mut intervals = storage_module.intervals().write().expect("intervals");
+            StorageModule::cut_then_insert_interval_if_touching(
+                &mut intervals,
+                PartitionChunkOffset::from(1),
+                ChunkType::Interrupted,
+            );
+        }
+
+        let mut inner = recall_inner(&config, Arc::clone(&storage_module), Arc::clone(&vdf_state));
+        inner.difficulty = U256::zero();
+        let seed = H256::repeat_byte(0x77);
+        let checkpoints = H256List::new();
+        let won = inner
+            .mine_partition_with_seed(seed, 1, 0, &checkpoints)
+            .expect("winner at offset 0 must return before offset 1 Interrupted")
+            .expect("expected solution at offset 0");
+        assert_eq!(won.chunk_offset, 0);
+
+        inner.difficulty = U256::MAX;
+        let err = inner
+            .mine_partition_with_seed(seed, 1, 0, &checkpoints)
+            .expect_err("without an earlier winner, later Interrupted must still error");
+        assert!(
+            err.to_string().contains("Cannot mine interrupted chunks"),
+            "{err}"
         );
     }
 }

@@ -304,7 +304,7 @@ mod tests {
             .chunks
             .get(&PartitionChunkOffset::from(offset))
             .unwrap_or_else(|| panic!("recall missed partition chunk {offset}"));
-        uniform_mark(bytes, *kind, offset)
+        uniform_mark(bytes, kind, offset)
     }
 
     fn serve_mark(module: &StorageModule, offset: u32) -> u8 {
