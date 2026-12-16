@@ -64,7 +64,7 @@ struct SweepStats {
 }
 
 impl SweepStats {
-    fn record(&self, cached_commitments: u64, remaining: u64, age: Duration) {
+    fn record(&self, cached_commitments: Option<u64>, remaining: u64, age: Duration) {
         record_ingress_proof_sweep(
             self.checked,
             self.commitments_paged,
@@ -300,11 +300,11 @@ impl IngressProofSweepService {
         }
 
         if self.shutdown.load(Ordering::Acquire) {
-            self.finish_tick(&stats, 0, started).await;
+            self.finish_tick(&stats, None, started).await;
             return stats;
         }
         if self.active_build.is_some() {
-            self.finish_tick(&stats, 0, started).await;
+            self.finish_tick(&stats, None, started).await;
             return stats;
         }
 
@@ -325,7 +325,7 @@ impl IngressProofSweepService {
             Ok(Ok(_anchor)) => {}
             Ok(Err(IngressProofGenerationError::MigratedAnchorTooOld { .. })) => {
                 stats.anchor_deferred += 1;
-                self.finish_tick(&stats, 0, started).await;
+                self.finish_tick(&stats, None, started).await;
                 return stats;
             }
             Ok(Err(error)) => {
@@ -334,13 +334,13 @@ impl IngressProofSweepService {
                     ?error,
                     "Ingress-proof sweep could not select migrated anchor"
                 );
-                self.finish_tick(&stats, 0, started).await;
+                self.finish_tick(&stats, None, started).await;
                 return stats;
             }
             Err(error) => {
                 stats.failed += 1;
                 warn!(?error, "Migrated-anchor worker stopped");
-                self.finish_tick(&stats, 0, started).await;
+                self.finish_tick(&stats, None, started).await;
                 return stats;
             }
         }
@@ -375,13 +375,13 @@ impl IngressProofSweepService {
             Ok(Err(error)) => {
                 stats.failed += 1;
                 warn!(?error, "Ingress-proof sweep could not read cache size");
-                stats.record(0, self.active_remaining(), self.last_tick.elapsed());
+                stats.record(None, self.active_remaining(), self.last_tick.elapsed());
                 return stats;
             }
             Err(error) => {
                 stats.failed += 1;
                 warn!(?error, "Cache-size worker stopped");
-                stats.record(0, self.active_remaining(), self.last_tick.elapsed());
+                stats.record(None, self.active_remaining(), self.last_tick.elapsed());
                 return stats;
             }
         };
@@ -407,13 +407,15 @@ impl IngressProofSweepService {
             Ok(Err(error)) => {
                 stats.failed += 1;
                 warn!(?error, "Ingress-proof sweep paging failed");
-                self.finish_tick(&stats, cached_commitments, started).await;
+                self.finish_tick(&stats, Some(cached_commitments), started)
+                    .await;
                 return stats;
             }
             Err(error) => {
                 stats.failed += 1;
                 warn!(?error, "Ingress-proof paging worker stopped");
-                self.finish_tick(&stats, cached_commitments, started).await;
+                self.finish_tick(&stats, Some(cached_commitments), started)
+                    .await;
                 return stats;
             }
         };
@@ -431,7 +433,8 @@ impl IngressProofSweepService {
             Err(error) => {
                 stats.failed += 1;
                 warn!(?error, "Ingress-proof placement resolution failed");
-                self.finish_tick(&stats, cached_commitments, started).await;
+                self.finish_tick(&stats, Some(cached_commitments), started)
+                    .await;
                 return stats;
             }
         };
@@ -480,7 +483,8 @@ impl IngressProofSweepService {
         if page.units.is_empty() {
             self.set_cursor(page.after_last);
         }
-        self.finish_tick(&stats, cached_commitments, started).await;
+        self.finish_tick(&stats, Some(cached_commitments), started)
+            .await;
         stats
     }
 
@@ -1086,7 +1090,7 @@ impl IngressProofSweepService {
             .map_or(0, |active| active.remaining.load(Ordering::Acquire))
     }
 
-    async fn finish_tick(&mut self, stats: &SweepStats, cached: u64, started: Instant) {
+    async fn finish_tick(&mut self, stats: &SweepStats, cached: Option<u64>, started: Instant) {
         let elapsed = started.elapsed();
         self.persist_cursor().await;
         stats.record(cached, self.active_remaining(), self.last_tick.elapsed());
@@ -4473,7 +4477,10 @@ mod tests {
         };
         let metrics = crate::metrics::capture_test_metrics();
 
-        fixture.service.finish_tick(&stats, 0, Instant::now()).await;
+        fixture
+            .service
+            .finish_tick(&stats, None, Instant::now())
+            .await;
 
         assert!(
             !logs_contain("INFO"),
@@ -4552,6 +4559,7 @@ mod tests {
         );
         assert_eq!(metrics.sweep_outcome_count("anchor_deferred"), 1);
         assert_eq!(metrics.migration_lag_warning_count("stalled"), 1);
+        assert_eq!(metrics.last_cached_commitments(), None);
         Ok(())
     }
 

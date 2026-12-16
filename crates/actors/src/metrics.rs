@@ -257,7 +257,7 @@ pub(crate) fn record_ingress_proof_sweep(
     outcomes: &[(&'static str, u64)],
     body_chunks_read: u64,
     large_builds: &[(&'static str, u64)],
-    cached_commitments: u64,
+    cached_commitments: Option<u64>,
     active_build_remaining_chunks: u64,
     last_tick_age_secs: u64,
 ) {
@@ -284,7 +284,19 @@ pub(crate) fn record_ingress_proof_sweep(
     for (outcome, count) in large_builds {
         INGRESS_PROOF_SWEEP_LARGE_BUILDS.add(*count, &[KeyValue::new("outcome", *outcome)]);
     }
-    INGRESS_PROOF_SWEEP_CACHED_COMMITMENTS.record(cached_commitments, &[]);
+    if let Some(cached_commitments) = cached_commitments {
+        INGRESS_PROOF_SWEEP_CACHED_COMMITMENTS.record(cached_commitments, &[]);
+        #[cfg(test)]
+        TEST_METRICS_SCOPE.with(|slot| {
+            if let Some(handle) = slot.borrow().as_ref() {
+                let mut counts = handle
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                counts.last_cached_commitments = Some(cached_commitments);
+            }
+        });
+    }
     INGRESS_PROOF_SWEEP_ACTIVE_REMAINING.record(active_build_remaining_chunks, &[]);
     INGRESS_PROOF_SWEEP_LAST_TICK_AGE.record(last_tick_age_secs, &[]);
 }
@@ -315,6 +327,7 @@ pub(crate) fn record_ingress_proof_migration_lag(
 struct TestMetricsCounts {
     migration_lag_warnings: std::collections::HashMap<&'static str, u64>,
     sweep_outcomes: std::collections::HashMap<&'static str, u64>,
+    last_cached_commitments: Option<u64>,
 }
 
 /// Handle to a test-scoped metrics recorder that can be propagated across `spawn_blocking`.
@@ -352,6 +365,14 @@ impl TestMetricsGuard {
             .get(outcome)
             .copied()
             .unwrap_or(0)
+    }
+
+    pub(crate) fn last_cached_commitments(&self) -> Option<u64> {
+        self.handle
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_cached_commitments
     }
 }
 
@@ -786,7 +807,11 @@ mod migration_lag_metrics_tests {
     #[test]
     fn record_ingress_proof_sweep_tracks_anchor_deferred_outcome() {
         let metrics = capture_test_metrics();
-        record_ingress_proof_sweep(0, 0, 0, &[("anchor_deferred", 1)], 0, &[], 0, 0, 0);
+        record_ingress_proof_sweep(0, 0, 0, &[], 0, &[], Some(4), 0, 0);
+        assert_eq!(metrics.last_cached_commitments(), Some(4));
+
+        record_ingress_proof_sweep(0, 0, 0, &[("anchor_deferred", 1)], 0, &[], None, 0, 0);
         assert_eq!(metrics.sweep_outcome_count("anchor_deferred"), 1);
+        assert_eq!(metrics.last_cached_commitments(), Some(4));
     }
 }
