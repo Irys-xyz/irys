@@ -425,10 +425,8 @@ async fn new_ledger_activation_slots_test(
         },
         ..ConsensusConfig::testing()
     };
-    if !delta_active {
-        // Pre-Delta control: Fission also seeds active ledger slots.
-        consensus_config.hardforks.fission = None;
-    }
+    // Fission allocates slots on its own path, which skips the Delta seed.
+    consensus_config.hardforks.fission = None;
     let mut testing_config = NodeConfig::testing();
     testing_config.base_directory = tmp_dir.path().to_path_buf();
     testing_config.consensus = ConsensusOptions::Custom(consensus_config);
