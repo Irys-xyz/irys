@@ -3,7 +3,7 @@ use irys_database::DatabaseProvider;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::{CacheChunkOutcome, cache_chunk_verified, store_signer_chunk_root};
 use irys_types::data_tree::Geometry;
-use irys_types::{ChunkKey, H256, IrysAddress, UnpackedChunk, generate_signer_chunk_root};
+use irys_types::{ChunkKey, H256, IrysAddress, UnpackedChunk};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, warn};
@@ -12,6 +12,7 @@ const MAX_BATCH_SIZE: usize = 64;
 
 struct PendingChunkWrite {
     chunk: Arc<UnpackedChunk>,
+    signer_chunk_root: H256,
     done: oneshot::Sender<Result<CacheChunkOutcome, QueueError>>,
 }
 
@@ -45,7 +46,9 @@ impl QueuedChunkWrite {
 }
 
 impl ChunkDataWriter {
-    /// Spawn the background writer task and return the writer handle.
+    /// Spawn the background writer on a dedicated OS blocking thread so
+    /// synchronous MDBX write transactions and `fdatasync` never stall Tokio
+    /// async worker threads.
     pub(crate) fn spawn(
         db: DatabaseProvider,
         address: IrysAddress,
@@ -61,7 +64,7 @@ impl ChunkDataWriter {
         address: IrysAddress,
         geometry: Geometry,
         buffer_size: usize,
-        runtime_handle: &tokio::runtime::Handle,
+        _runtime_handle: &tokio::runtime::Handle,
         before_write: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(buffer_size.max(1));
@@ -75,7 +78,15 @@ impl ChunkDataWriter {
             pending_chunk_keys: Arc::clone(&pending_chunk_keys),
             before_write,
         };
-        runtime_handle.spawn(writer.run());
+        if let Err(error) = std::thread::Builder::new()
+            .name("chunk-cache-writer".to_string())
+            .spawn(move || writer.run_blocking())
+        {
+            error!(
+                ?error,
+                "failed to spawn dedicated chunk-cache-writer thread; cache writes will fail with ChannelClosed"
+            );
+        }
 
         Self {
             tx,
@@ -118,15 +129,17 @@ impl ChunkDataWriter {
         }
     }
 
-    /// Queue a chunk and return its exact batch-commit acknowledgement.
+    /// Queue a validated chunk with its precomputed `signer_chunk_root` and
+    /// return its exact batch-commit acknowledgement.
     ///
-    /// Concurrent writes are still committed in shared MDBX batches, but each
-    /// caller receives an acknowledgement for the batch containing its own
-    /// chunk. The returned handle also records whether the chunk key was
-    /// already pending (duplicate).
+    /// Callers compute `signer_chunk_root` off-reactor alongside chunk proof
+    /// verification (while the 256 KiB chunk is warm in L2 cache) so the
+    /// dedicated MDBX writer thread stays purely I/O-bound and never stalls
+    /// group commits on serial SHA-256 hashing.
     pub(crate) async fn queue_write(
         &self,
         chunk: Arc<UnpackedChunk>,
+        signer_chunk_root: H256,
     ) -> Result<QueuedChunkWrite, QueueError> {
         let chunk_key = chunk.chunk_key(&self.geometry);
         let is_duplicate = !self.pending_chunk_keys.insert(chunk_key);
@@ -135,6 +148,7 @@ impl ChunkDataWriter {
             .tx
             .send(PendingChunkWrite {
                 chunk,
+                signer_chunk_root,
                 done: done_tx,
             })
             .await
@@ -169,10 +183,10 @@ struct BackgroundWriter {
 }
 
 impl BackgroundWriter {
-    async fn run(mut self) {
+    fn run_blocking(mut self) {
         let mut batch: Vec<PendingChunkWrite> = Vec::with_capacity(MAX_BATCH_SIZE);
 
-        while let Some(write) = self.rx.recv().await {
+        while let Some(write) = self.rx.blocking_recv() {
             batch.push(write);
             while batch.len() < MAX_BATCH_SIZE {
                 let Ok(write) = self.rx.try_recv() else { break };
@@ -215,20 +229,10 @@ impl BackgroundWriter {
         &self,
         batch: &[PendingChunkWrite],
     ) -> Result<Vec<CacheChunkOutcome>, QueueError> {
-        let chunk_key_ingress_hashes: Vec<(ChunkKey, H256)> = batch
+        let chunk_keys: Vec<ChunkKey> = batch
             .iter()
-            .map(|pending| -> eyre::Result<_> {
-                Ok((
-                    pending.chunk.chunk_key(&self.geometry),
-                    generate_signer_chunk_root(
-                        &self.geometry,
-                        &pending.chunk.bytes.0,
-                        self.address,
-                    )?,
-                ))
-            })
-            .collect::<eyre::Result<_>>()
-            .map_err(|_| QueueError::WriteFailed)?;
+            .map(|pending| pending.chunk.chunk_key(&self.geometry))
+            .collect();
 
         // Tests use this point to drop a commitment after ingress read it
         // and before the cache transaction rechecks it.
@@ -239,9 +243,7 @@ impl BackgroundWriter {
         let result = self.db.update_cache_eyre(|tx| {
             let mut written = 0_usize;
             let mut outcomes = Vec::with_capacity(batch.len());
-            for (pending, (chunk_key, signer_chunk_root)) in
-                batch.iter().zip(&chunk_key_ingress_hashes)
-            {
+            for (pending, chunk_key) in batch.iter().zip(&chunk_keys) {
                 let outcome =
                     cache_chunk_verified(tx, &pending.chunk, &self.geometry).inspect_err(|e| {
                         error!(
@@ -268,7 +270,7 @@ impl BackgroundWriter {
                         pending.chunk.data_commitment(&self.geometry),
                         self.address,
                         pending.chunk.tx_offset,
-                        *signer_chunk_root,
+                        pending.signer_chunk_root,
                     )?;
                 }
                 outcomes.push(outcome);
@@ -276,7 +278,7 @@ impl BackgroundWriter {
             Ok((written, outcomes))
         });
 
-        for (chunk_key, _) in &chunk_key_ingress_hashes {
+        for chunk_key in &chunk_keys {
             self.pending_chunk_keys.remove(chunk_key);
         }
 
@@ -306,7 +308,7 @@ mod tests {
     };
     use irys_testing_utils::TempDirBuilder;
     use irys_types::DataRoot;
-    use irys_types::{Base64, H256, TxChunkOffset};
+    use irys_types::{Base64, H256, TxChunkOffset, generate_signer_chunk_root};
 
     /// Queue identity includes the commitment and chunk index.
     /// The same dummy proof in this fixture does not merge two indices.
@@ -329,13 +331,13 @@ mod tests {
             })
         };
 
-        let first = writer.queue_write(chunk_at(0)).await.unwrap();
-        let second = writer.queue_write(chunk_at(1)).await.unwrap();
+        let first = writer.queue_write(chunk_at(0), H256::zero()).await.unwrap();
+        let second = writer.queue_write(chunk_at(1), H256::zero()).await.unwrap();
         assert!(!first.is_duplicate());
         assert!(!second.is_duplicate());
         assert_eq!(writer.pending_chunk_keys.len(), 2);
 
-        let repeat = writer.queue_write(chunk_at(1)).await.unwrap();
+        let repeat = writer.queue_write(chunk_at(1), H256::zero()).await.unwrap();
         assert!(repeat.is_duplicate());
     }
 
@@ -380,7 +382,7 @@ mod tests {
             8,
             &tokio::runtime::Handle::current(),
         );
-        let queued = writer.queue_write(chunk).await?;
+        let queued = writer.queue_write(chunk, signer_chunk_root).await?;
         assert!(!queued.is_duplicate());
         assert_eq!(
             queued.committed().await?,
@@ -439,19 +441,25 @@ mod tests {
             pending_chunk_keys,
             before_write: None,
         };
+        let signer_chunk_root = generate_signer_chunk_root(
+            &irys_types::data_tree::Geometry::TESTING,
+            &chunk.bytes.0,
+            address,
+        )?;
         let (first_done_tx, first_done_rx) = oneshot::channel();
         let (second_done_tx, second_done_rx) = oneshot::channel();
         for done in [first_done_tx, second_done_tx] {
             command_tx
                 .send(PendingChunkWrite {
                     chunk: Arc::clone(&chunk),
+                    signer_chunk_root,
                     done,
                 })
                 .await?;
         }
         drop(command_tx);
 
-        background.run().await;
+        tokio::task::spawn_blocking(move || background.run_blocking()).await?;
         assert_eq!(first_done_rx.await?, Err(QueueError::WriteFailed));
         assert_eq!(second_done_rx.await?, Err(QueueError::WriteFailed));
         db.view_cache_eyre(|tx| {
@@ -464,5 +472,141 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    /// Reproducible benchmark for 256 KiB chunk ingress (verification +
+    /// `ChunkDataWriter` MDBX batch commit + Tokio reactor jitter).
+    /// Run with:
+    /// `cargo test --profile test-release -p irys-actors bench_concurrent_256k_chunk_ingress -- --ignored --nocapture`
+    #[ignore = "performance benchmark"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bench_concurrent_256k_chunk_ingress() -> eyre::Result<()> {
+        use irys_types::data_tree::verify_data_chunk;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        const NUM_CHUNKS: usize = 256; // 64 MiB total
+        let geometry = Geometry::MAINNET;
+        let chunk_size = usize::try_from(geometry.chunk_size())?;
+        let data_size = u64::try_from(NUM_CHUNKS * chunk_size)?;
+        let raw_data: Vec<u8> = (0..NUM_CHUNKS * chunk_size)
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
+            .collect();
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, &raw_data)?;
+        let data_root = DataRoot(H256::from(*tree.data_root().as_bytes()));
+        let address = IrysAddress::random();
+        let chunks: Vec<Arc<UnpackedChunk>> = (0..NUM_CHUNKS)
+            .map(|i| {
+                let start = i * chunk_size;
+                let proof = tree.chunk_proof(i as u32).expect("proof");
+                Arc::new(UnpackedChunk {
+                    data_root,
+                    data_size,
+                    data_path: Base64(proof),
+                    bytes: Base64(raw_data[start..start + chunk_size].to_vec()),
+                    tx_offset: TxChunkOffset::from(i as u32),
+                })
+            })
+            .collect();
+        let data_key = chunks[0].data_commitment(&geometry);
+
+        // Standalone microbench of generate_signer_chunk_root (256 x 256 KiB).
+        let t_leaf = Instant::now();
+        let mut leaf_xor = 0_u8;
+        for c in &chunks {
+            let root = generate_signer_chunk_root(&geometry, &c.bytes.0, address)?;
+            leaf_xor ^= root.0[0];
+        }
+        let leaf_ms = t_leaf.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "SIGNER_LEAF_256x256K: total={leaf_ms:.2} ms ({:.3} ms/chunk, xor={leaf_xor})",
+            leaf_ms / NUM_CHUNKS as f64
+        );
+
+        for concurrency in [1_usize, 8, 32, 64] {
+            let dir = TempDirBuilder::new().prefix("bench_chunk_ingress").build();
+            let db = DatabaseProvider::for_testing(dir.path(), &dir.path().join("cache"))?;
+            db.update_cache_eyre(|tx| {
+                tx.put::<CachedDataRoots>(
+                    data_key,
+                    CachedDataRoot {
+                        data_size,
+                        block_set: vec![H256::random()],
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })?;
+            let writer = Arc::new(ChunkDataWriter::spawn(
+                db.clone(),
+                address,
+                geometry,
+                256,
+                &tokio::runtime::Handle::current(),
+            ));
+
+            // Probe Tokio reactor scheduling jitter while the burst runs.
+            let stop_probe = Arc::new(AtomicBool::new(false));
+            let max_jitter_us = Arc::new(AtomicU64::new(0));
+            let stop_flag = Arc::clone(&stop_probe);
+            let jitter_ref = Arc::clone(&max_jitter_us);
+            let probe = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(1));
+                let mut prev = Instant::now();
+                while !stop_flag.load(Ordering::Relaxed) {
+                    interval.tick().await;
+                    let now = Instant::now();
+                    let elapsed_us = now.duration_since(prev).as_micros() as u64;
+                    let jitter = elapsed_us.saturating_sub(1_000);
+                    jitter_ref.fetch_max(jitter, Ordering::Relaxed);
+                    prev = now;
+                }
+            });
+
+            let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+            let started = Instant::now();
+            let mut handles = Vec::with_capacity(NUM_CHUNKS);
+            for chunk in &chunks {
+                let permit = sem.clone().acquire_owned().await?;
+                let writer = Arc::clone(&writer);
+                let chunk = Arc::clone(chunk);
+                handles.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    verify_data_chunk(
+                        &geometry,
+                        data_key,
+                        data_size,
+                        chunk.tx_offset,
+                        &chunk.bytes.0,
+                        &chunk.data_path.0,
+                    )
+                    .expect("valid chunk");
+                    let signer_chunk_root =
+                        generate_signer_chunk_root(&geometry, &chunk.bytes.0, address)
+                            .expect("signer chunk root");
+                    let queued = writer
+                        .queue_write(chunk, signer_chunk_root)
+                        .await
+                        .expect("queue");
+                    let outcome = queued.committed().await.expect("commit");
+                    assert_eq!(outcome, CacheChunkOutcome::Written);
+                }));
+            }
+            for h in handles {
+                h.await?;
+            }
+            let elapsed = started.elapsed();
+            stop_probe.store(true, Ordering::Relaxed);
+            probe.await?;
+            let secs = elapsed.as_secs_f64();
+            let mib_s = (NUM_CHUNKS as f64 * 0.25) / secs;
+            let jitter_ms = max_jitter_us.load(Ordering::Relaxed) as f64 / 1000.0;
+            eprintln!(
+                "INGRESS_CACHE c={concurrency:>2}: total={:.2} ms throughput={mib_s:.1} MiB/s ({:.0} chunks/s) reactor_max_jitter={jitter_ms:.2} ms",
+                secs * 1000.0,
+                NUM_CHUNKS as f64 / secs
+            );
+        }
+        Ok(())
     }
 }
