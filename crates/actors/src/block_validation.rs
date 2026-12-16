@@ -67,6 +67,7 @@ use irys_vdf::state::VdfStateReadonly;
 use itertools::*;
 use nodit::InclusiveInterval as _;
 use rayon::prelude::*;
+use reth::chainspec::MIN_TRANSACTION_GAS;
 use reth::revm::primitives::{Address, FixedBytes};
 use reth::rpc::api::EngineApiClient as _;
 use reth::rpc::types::engine::ExecutionPayload;
@@ -6015,12 +6016,23 @@ pub async fn shadow_transactions_are_valid(
         validated_ingress_signers,
     )
     .await?;
+    let shadow_tx_count = expected_txs.len();
 
     // 5. Validate packets AND priority fees match — any error is consensus.
     validate_shadow_transactions_match(actual_shadow_txs, expected_txs.into_iter(), block)
         .map_err(|e| reject(e.to_string()))?;
 
-    // 6. The signer of every transaction must be recoverable. Reject the block here: Reth reports
+    // 6. Each normal transaction uses at least the minimum transaction gas, so the gas limit also
+    // limits their number. Reject the block before the signer recovery below, which is slow.
+    let normal_tx_count = evm_block.body.transactions.len() - shadow_tx_count;
+    let max_normal_tx_count = payload_gas_limit / MIN_TRANSACTION_GAS;
+    if normal_tx_count as u64 > max_normal_tx_count {
+        return Err(reject(format!(
+            "EVM block has {normal_tx_count} normal transactions, but its gas limit allows {max_normal_tx_count}"
+        )));
+    }
+
+    // 7. The signer of every transaction must be recoverable. Reject the block here: Reth reports
     // an unrecoverable signature as an internal error, not as an invalid payload.
     let transactions = evm_block.body.transactions;
     tokio::task::spawn_blocking(move || {

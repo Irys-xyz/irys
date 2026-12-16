@@ -113,9 +113,26 @@ async fn assert_mutated_payload_rejected(
     Ok(())
 }
 
+// A normal transaction whose signature does not recover.
+fn unrecoverable_transaction(
+    genesis_node: &IrysNodeTest<IrysNodeCtx>,
+) -> EthereumTxEnvelope<TxEip4844> {
+    let tx = TxEip1559 {
+        chain_id: genesis_node.node_ctx.config.consensus.chain_id,
+        gas_limit: 21_000,
+        max_fee_per_gas: 1_000_000_000_000_u128,
+        ..Default::default()
+    };
+    let unrecoverable = AlloySignature::new(U256::ZERO, U256::ONE, false);
+    let env = EthereumTxEnvelope::Eip1559(tx.into_signed(unrecoverable));
+    assert!(env.recover_signer().is_err());
+    env
+}
+
 /// Validates that malformed EVM payloads (`blob_gas_used`, `excess_blob_gas`,
 /// `withdrawals`, EIP-4844 `versioned_hashes`, non-empty EIP-7685 `requests_hash`,
-/// unrecoverable transaction signature, EVM gas limit above the maximum) and spoofed `reward_address` vs EVM coinbase are all rejected by full validation.
+/// unrecoverable transaction signature, EVM gas limit above the maximum, more transactions than
+/// the gas limit allows) and spoofed `reward_address` vs EVM coinbase are all rejected by full validation.
 #[test_log::test(tokio::test)]
 async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     let num_blocks_in_epoch = 4;
@@ -260,16 +277,9 @@ async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
         &irys_block,
         &eth_payload,
         |genesis_node, blk| {
-            let tx = TxEip1559 {
-                chain_id: genesis_node.node_ctx.config.consensus.chain_id,
-                gas_limit: 21_000,
-                max_fee_per_gas: 1_000_000_000_000_u128,
-                ..Default::default()
-            };
-            let unrecoverable = AlloySignature::new(U256::ZERO, U256::ONE, false);
-            let env = EthereumTxEnvelope::<TxEip4844>::Eip1559(tx.into_signed(unrecoverable));
-            assert!(env.recover_signer().is_err());
-            blk.body.transactions.push(env);
+            blk.body
+                .transactions
+                .push(unrecoverable_transaction(genesis_node));
         },
         |e| {
             matches!(e, ValidationError::ShadowTransactionInvalid(msg)
@@ -294,7 +304,29 @@ async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     )
     .await?;
 
-    // 8. Spoof header `reward_address` while keeping original EVM coinbase
+    // 8. Mutate: two normal transactions with a gas limit that is one too low for both. With one
+    // more gas, the number is allowed and validation continues to the signatures.
+    for (gas_limit, expected) in [(41_999, "normal transactions"), (42_000, "signature")] {
+        assert_mutated_payload_rejected(
+            &genesis_node,
+            &signer,
+            &irys_block,
+            &eth_payload,
+            |genesis_node, blk| {
+                blk.header.gas_limit = gas_limit;
+                let tx = unrecoverable_transaction(genesis_node);
+                blk.body.transactions.extend([tx.clone(), tx]);
+            },
+            |e| {
+                matches!(e, ValidationError::ShadowTransactionInvalid(msg)
+                    if msg.contains(expected))
+            },
+            "the gas limit must limit the number of normal transactions",
+        )
+        .await?;
+    }
+
+    // 9. Spoof header `reward_address` while keeping original EVM coinbase
     // (absorbed from reward_address_coinbase.rs).
     let coinbase = eth_payload.block().header().beneficiary;
     assert_eq!(
