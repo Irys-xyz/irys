@@ -313,6 +313,7 @@ impl Amount<(CostPerChunk, Usd)> {
     }
 
     // Assuming you have a method to calculate cost for multiple replicas.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn replica_count(self, count: ReplicaCount) -> Result<Self> {
         let count_u256 = U256::from(count.get());
         let total = safe_mul(self.amount, count_u256)?;
@@ -545,6 +546,7 @@ pub fn calculate_term_fee(
 
 /// Calculate term fee for temporary storage using ConsensusConfig,
 /// for `submit_ledger_epoch_length` epochs.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn calculate_term_fee_from_config(
     bytes_to_store: u64,
     config: &ConsensusConfig,

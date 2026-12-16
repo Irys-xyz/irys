@@ -1,152 +1,30 @@
 use crate::ApiState;
-use crate::error::{ApiError, ApiStatusResponse};
-use crate::routes::tx_ingress::{MEMPOOL_REPLY_TIMEOUT, ingest_via_mempool};
+use crate::error::ApiError;
+use crate::routes::tx_ingress::ingest_transaction;
 use actix_web::{
     HttpResponse, Result,
     web::{self, Json},
 };
-use awc::http::StatusCode;
+use irys_actors::block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in_parallel};
 use irys_actors::ingress_status::{
     self, IngressProofAssessment, IngressProofSigner, IngressStatusQuery,
-};
-use irys_actors::{
-    block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in_parallel},
-    mempool_service::{MempoolServiceMessage, TxIngressError},
 };
 use irys_database::{database, db::IrysDatabaseExt as _};
 use irys_domain::EpochSnapshot;
 use irys_types::{
-    CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
-    IrysTransactionResponse, UnixTimestamp, option_u64_stringify, u64_stringify,
+    DataLedger, DataRoot, DataTransactionHeader, H256, IrysTransactionResponse, UnixTimestamp,
+    option_u64_stringify, u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{debug, info};
 
 /// Handles the HTTP POST request for adding a transaction to the mempool.
-/// This function takes in a JSON payload of a `DataTransactionHeader` type,
-/// encapsulates it into a `TxIngressMessage` for further processing by the
-/// mempool actor, and manages error handling based on the results of message
-/// delivery and transaction validation.
 pub async fn post_tx(
     state: web::Data<ApiState>,
     body: Json<DataTransactionHeader>,
 ) -> Result<HttpResponse, ApiError> {
-    let tx = body.into_inner();
-
-    // Validate transaction is valid. Check balances etc etc.
-    let inner_result = ingest_via_mempool(
-        &state.tx_ingress_admission,
-        &state.mempool_service,
-        MEMPOOL_REPLY_TIMEOUT,
-        |reply| MempoolServiceMessage::IngestDataTxFromApi(tx, reply),
-    )
-    .await?;
-
-    // If message delivery succeeded, check for validation errors within the response
-    if let Err(err) = inner_result {
-        tracing::warn!("API: {}", err);
-        return match err {
-            TxIngressError::InvalidSignature(address) => Err((
-                format!("Invalid Signature: {err} (address: {address})"),
-                StatusCode::BAD_REQUEST,
-            )
-                .into()),
-            TxIngressError::Unfunded(tx_id) => Err((
-                format!("Unfunded: {err} (tx_id: {tx_id})"),
-                StatusCode::PAYMENT_REQUIRED,
-            )
-                .into()),
-            TxIngressError::Skipped => Ok(ApiStatusResponse(
-                "Already processed: the transaction was previously handled".to_owned(),
-                StatusCode::OK,
-            )
-            .into()),
-            TxIngressError::Other(err) => {
-                tracing::error!("API: {}", err);
-                // we explicitly don't forward these to the user
-                Err((
-                    format!("Failed to deliver transaction: {err}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into())
-            }
-            TxIngressError::InvalidAnchor(anchor) => Err((
-                format!("Invalid Anchor: {err} (anchor: {anchor})"),
-                StatusCode::BAD_REQUEST,
-            )
-                .into()),
-            TxIngressError::DatabaseError(ref db_err) => {
-                tracing::error!("API: {}", err);
-                Err((
-                    format!("Internal database error: {db_err}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into())
-            }
-            TxIngressError::ServiceUninitialized => {
-                tracing::error!("API: {}", err);
-                Err((
-                    format!("Internal service error: {err}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into())
-            }
-            TxIngressError::CommitmentValidationError(commitment_validation_error) => Err((
-                format!("Commitment validation error: {commitment_validation_error}"),
-                StatusCode::BAD_REQUEST,
-            )
-                .into()),
-            TxIngressError::InvalidLedger(_) => {
-                Err((format!("Invalid ledger ID: {err}"), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::BalanceFetchError { address, reason } => {
-                tracing::error!("API: Balance fetch error for {}: {}", address, reason);
-                Err((
-                    format!("Unable to verify balance for {address}: {reason}"),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                    .into())
-            }
-            TxIngressError::MempoolFull(reason) => {
-                tracing::warn!("API: Mempool at capacity: {}", reason);
-                Err((
-                    format!("Mempool is at capacity. Please try again later. {reason}"),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                    .into())
-            }
-            TxIngressError::FundMisalignment(reason) => {
-                tracing::debug!("Tx has invalid funding params: {}", reason);
-                Err((
-                    format!("Funding for tx is invalid. {reason}"),
-                    StatusCode::BAD_REQUEST,
-                )
-                    .into())
-            }
-            TxIngressError::InvalidVersion { version, minimum } => {
-                Err(ApiError::InvalidTransactionVersion { version, minimum })
-            }
-            TxIngressError::UpdateRewardAddressNotAllowed => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::ZeroDataSize(_) => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::PrefixSizeExceedsDataSize(_) => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::ChainIdMismatch { .. } => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::DataSizeExceedsMax { .. } => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-        };
-    }
-
-    // If everything succeeded, return an HTTP 200 OK response
-    Ok(HttpResponse::Ok().finish())
+    ingest_transaction(&state, body.into_inner().into()).await
 }
 
 pub async fn get_transaction_api(
@@ -171,23 +49,6 @@ pub fn get_storage_transaction(
     opt.ok_or(ApiError::ErrNoId {
         id: tx_id.to_string(),
         err: String::from("storage tx not found"),
-    })
-}
-
-// Helper function to retrieve CommitmentTransaction from mdbx
-pub fn get_commitment_transaction(
-    state: &web::Data<ApiState>,
-    tx_id: H256,
-) -> Result<CommitmentTransaction, ApiError> {
-    let opt = state
-        .db
-        .view_eyre(|tx| database::commitment_tx_by_txid(tx, &tx_id))
-        .map_err(|_| ApiError::Internal {
-            err: String::from("db error while looking up commitment transaction"),
-        })?;
-    opt.ok_or(ApiError::ErrNoId {
-        id: tx_id.to_string(),
-        err: String::from("commitment tx not found"),
     })
 }
 

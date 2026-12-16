@@ -1,526 +1,256 @@
-// disable lints - this is a macro expansion that I want to keep as close to the original as possible
-// and for some reason, clippy::all... doesn't actually cover all lints??
-#![allow(
-    clippy::all,
-    clippy::pedantic,
-    clippy::nursery,
-    clippy::unused_trait_names,
-    clippy::needless_raw_strings,
-    clippy::unseparated_literal_suffix
-)]
-
-// Recursive expansion of fixed_hash::construct_fixed_hash! macro
-// with some tweaks to de-expand assert_eq! and override Debug & Display
-// ===================================================
+use core::{
+    fmt,
+    ops::{Index, IndexMut},
+    slice::SliceIndex,
+    str::FromStr,
+};
 
 use crate::ToBase58 as _;
 
+/// A 256-bit hash type (32 bytes).
 #[repr(C)]
-#[doc = r" A 256-bit hash type (32 bytes)."]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct H256(pub [u8; 32]);
 
+impl core::hash::Hash for H256 {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write(&self.0);
+    }
+}
+
 impl From<[u8; 32]> for H256 {
-    #[doc = r" Constructs a hash type from the given bytes array of fixed length."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" The given bytes are interpreted in big endian order."]
     #[inline]
     fn from(bytes: [u8; 32]) -> Self {
-        H256(bytes)
+        Self(bytes)
     }
 }
-impl<'a> From<&'a [u8; 32]> for H256 {
-    #[doc = r" Constructs a hash type from the given reference"]
-    #[doc = r" to the bytes array of fixed length."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" The given bytes are interpreted in big endian order."]
+
+impl From<&[u8; 32]> for H256 {
     #[inline]
-    fn from(bytes: &'a [u8; 32]) -> Self {
-        H256(*bytes)
+    fn from(bytes: &[u8; 32]) -> Self {
+        Self(*bytes)
     }
 }
-impl<'a> From<&'a mut [u8; 32]> for H256 {
-    #[doc = r" Constructs a hash type from the given reference"]
-    #[doc = r" to the mutable bytes array of fixed length."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" The given bytes are interpreted in big endian order."]
+
+impl From<&mut [u8; 32]> for H256 {
     #[inline]
-    fn from(bytes: &'a mut [u8; 32]) -> Self {
-        H256(*bytes)
+    fn from(bytes: &mut [u8; 32]) -> Self {
+        Self(*bytes)
     }
 }
+
 impl From<H256> for [u8; 32] {
     #[inline]
     fn from(s: H256) -> Self {
         s.0
     }
 }
+
 impl AsRef<[u8]> for H256 {
     #[inline]
     fn as_ref(&self) -> &[u8] {
         self.as_bytes()
     }
 }
+
 impl AsMut<[u8]> for H256 {
     #[inline]
     fn as_mut(&mut self) -> &mut [u8] {
         self.as_bytes_mut()
     }
 }
+
 impl TryFrom<&[u8]> for H256 {
     type Error = eyre::Report;
 
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        H256::try_from_slice(value)
+        Self::try_from_slice(value)
+    }
+}
+
+impl<I> Index<I> for H256
+where
+    I: SliceIndex<[u8]>,
+{
+    type Output = I::Output;
+
+    #[inline]
+    fn index(&self, index: I) -> &Self::Output {
+        &self.0[index]
+    }
+}
+
+impl<I> IndexMut<I> for H256
+where
+    I: SliceIndex<[u8]>,
+{
+    #[inline]
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        &mut self.0[index]
     }
 }
 
 impl H256 {
-    pub fn try_from_slice(slice: &[u8]) -> eyre::Result<Self> {
-        if slice.len() != 32 {
-            eyre::bail!("Input length must be 32, got {}", slice.len())
-        }
-        Ok(H256::from_slice(slice))
+    /// Returns a new hash where all bytes are set to `byte`.
+    #[inline]
+    pub const fn repeat_byte(byte: u8) -> Self {
+        Self([byte; 32])
     }
-}
 
-impl H256 {
-    #[doc = r" Returns a new fixed hash where all bits are set to the given byte."]
+    /// Returns a new zero-initialized hash.
     #[inline]
-    pub const fn repeat_byte(byte: u8) -> H256 {
-        H256([byte; 32])
+    pub const fn zero() -> Self {
+        Self([0_u8; 32])
     }
-    #[doc = r" Returns a new zero-initialized fixed hash."]
-    #[inline]
-    pub const fn zero() -> H256 {
-        H256::repeat_byte(0_u8)
-    }
-    #[doc = r" Returns the size of this hash in bytes."]
+
+    /// Returns the size of this hash in bytes.
     #[inline]
     pub const fn len_bytes() -> usize {
         32
     }
-    #[doc = r" Extracts a byte slice containing the entire fixed hash."]
+
+    /// Extracts a byte slice containing the entire hash.
     #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
+    pub const fn as_bytes(&self) -> &[u8] {
         &self.0
     }
-    #[doc = r" Extracts a mutable byte slice containing the entire fixed hash."]
+
+    /// Extracts a mutable byte slice containing the entire hash.
     #[inline]
     pub fn as_bytes_mut(&mut self) -> &mut [u8] {
         &mut self.0
     }
-    #[doc = r" Extracts a reference to the byte array containing the entire fixed hash."]
+
+    /// Extracts a reference to the underlying byte array.
     #[inline]
     pub const fn as_fixed_bytes(&self) -> &[u8; 32] {
         &self.0
     }
-    #[doc = r" Extracts a reference to the byte array containing the entire fixed hash."]
+
+    /// Extracts a mutable reference to the underlying byte array.
     #[inline]
     pub fn as_fixed_bytes_mut(&mut self) -> &mut [u8; 32] {
         &mut self.0
     }
-    #[doc = r" Returns the inner bytes array."]
+
+    /// Returns the inner byte array.
     #[inline]
     pub const fn to_fixed_bytes(self) -> [u8; 32] {
         self.0
     }
-    #[doc = r" Returns a constant raw pointer to the value."]
+
+    /// Returns a constant raw pointer to the underlying bytes.
     #[inline]
-    pub fn as_ptr(&self) -> *const u8 {
-        self.as_bytes().as_ptr()
+    pub const fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
     }
-    #[doc = r" Returns a mutable raw pointer to the value."]
+
+    /// Returns a mutable raw pointer to the underlying bytes.
     #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.as_bytes_mut().as_mut_ptr()
+        self.0.as_mut_ptr()
     }
-    #[doc = r" Assign the bytes from the byte slice `src` to `self`."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" The given bytes are interpreted in big endian order."]
-    #[doc = r""]
-    #[doc = r" # Panics"]
-    #[doc = r""]
-    #[doc = r" If the length of `src` and the number of bytes in `self` do not match."]
-    pub fn assign_from_slice(&mut self, src: &[u8]) {
-        assert_eq!(src.len(), 32);
-        self.as_bytes_mut().copy_from_slice(src);
+
+    /// Fallibly creates a new hash from a 32-byte slice.
+    pub fn try_from_slice(slice: &[u8]) -> eyre::Result<Self> {
+        let bytes: [u8; 32] = slice
+            .try_into()
+            .map_err(|_| eyre::eyre!("Input length must be 32, got {}", slice.len()))?;
+        Ok(Self(bytes))
     }
-    #[doc = r" Create a new fixed-hash from the given slice `src`."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" The given bytes are interpreted in big endian order."]
-    #[doc = r""]
-    #[doc = r" # Panics"]
-    #[doc = r""]
-    #[doc = r" If the length of `src` and the number of bytes in `Self` do not match."]
+
+    /// Creates a new hash from the given 32-byte slice (big-endian).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `src.len() != 32`.
+    #[track_caller]
     pub fn from_slice(src: &[u8]) -> Self {
         assert_eq!(src.len(), 32);
-        let mut ret = Self::zero();
-        ret.assign_from_slice(src);
-        ret
+        let mut ret = [0_u8; 32];
+        ret.copy_from_slice(src);
+        Self(ret)
     }
-    #[doc = r" Returns `true` if all bits set in `b` are also set in `self`."]
-    #[inline]
-    pub fn covers(&self, b: &Self) -> bool {
-        &(b & self) == b
-    }
-    #[doc = r" Returns `true` if no bits are set."]
+
+    /// Returns `true` if all bytes are zero.
     #[inline]
     pub fn is_zero(&self) -> bool {
-        self.as_bytes().iter().all(|&byte| byte == 0_u8)
+        self.0 == [0_u8; 32]
     }
-}
-impl fixed_hash::core_::fmt::Debug for H256 {
-    fn fmt(&self, f: &mut fixed_hash::core_::fmt::Formatter) -> fixed_hash::core_::fmt::Result {
-        // f.write_fmt(core::format_args!("{:#x}", self))
-        write!(f, "{}", &&self.0.to_base58())
-    }
-}
-impl fixed_hash::core_::fmt::Display for H256 {
-    fn fmt(&self, f: &mut fixed_hash::core_::fmt::Formatter) -> fixed_hash::core_::fmt::Result {
-        let s = self.0.to_base58();
-        if f.alternate() {
-            write!(f, "{}", &s[0..4])?;
-            f.write_fmt(core::format_args!("…"))?;
-            write!(f, "{}", &s[s.len() - 4..])
-        } else {
-            write!(f, "{}", s)
-        }
-    }
-}
-impl fixed_hash::core_::fmt::LowerHex for H256 {
-    fn fmt(&self, f: &mut fixed_hash::core_::fmt::Formatter) -> fixed_hash::core_::fmt::Result {
-        if f.alternate() {
-            f.write_fmt(core::format_args!("0x"))?;
-        }
-        for i in &self.0[..] {
-            f.write_fmt(core::format_args!("{:02x}", i))?;
-        }
-        Ok(())
-    }
-}
-impl fixed_hash::core_::fmt::UpperHex for H256 {
-    fn fmt(&self, f: &mut fixed_hash::core_::fmt::Formatter) -> fixed_hash::core_::fmt::Result {
-        if f.alternate() {
-            f.write_fmt(core::format_args!("0X"))?;
-        }
-        for i in &self.0[..] {
-            f.write_fmt(core::format_args!("{:02X}", i))?;
-        }
-        Ok(())
-    }
-}
-impl fixed_hash::core_::marker::Copy for H256 {}
 
-impl fixed_hash::core_::clone::Clone for H256 {
-    fn clone(&self) -> H256 {
-        let mut ret = H256::zero();
-        ret.0.copy_from_slice(&self.0);
-        ret
-    }
-}
-impl fixed_hash::core_::cmp::Eq for H256 {}
-
-impl fixed_hash::core_::cmp::PartialOrd for H256 {
-    fn partial_cmp(&self, other: &Self) -> Option<fixed_hash::core_::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl fixed_hash::core_::hash::Hash for H256 {
-    fn hash<H>(&self, state: &mut H)
-    where
-        H: fixed_hash::core_::hash::Hasher,
-    {
-        state.write(&self.0);
-    }
-}
-impl<I> fixed_hash::core_::ops::Index<I> for H256
-where
-    I: fixed_hash::core_::slice::SliceIndex<[u8]>,
-{
-    type Output = I::Output;
-    #[inline]
-    fn index(&self, index: I) -> &I::Output {
-        &self.as_bytes()[index]
-    }
-}
-impl<I> fixed_hash::core_::ops::IndexMut<I> for H256
-where
-    I: fixed_hash::core_::slice::SliceIndex<[u8], Output = [u8]>,
-{
-    #[inline]
-    fn index_mut(&mut self, index: I) -> &mut I::Output {
-        &mut self.as_bytes_mut()[index]
-    }
-}
-impl fixed_hash::core_::default::Default for H256 {
-    #[inline]
-    fn default() -> Self {
-        Self::zero()
-    }
-}
-impl<'r> fixed_hash::core_::ops::BitOrAssign<&'r H256> for H256 {
-    fn bitor_assign(&mut self, rhs: &'r H256) {
-        for (lhs, rhs) in self.as_bytes_mut().iter_mut().zip(rhs.as_bytes()) {
-            *lhs |= rhs;
-        }
-    }
-}
-impl fixed_hash::core_::ops::BitOrAssign<H256> for H256 {
-    #[inline]
-    fn bitor_assign(&mut self, rhs: H256) {
-        *self |= &rhs;
-    }
-}
-impl<'l, 'r> fixed_hash::core_::ops::BitOr<&'r H256> for &'l H256 {
-    type Output = H256;
-    fn bitor(self, rhs: &'r H256) -> Self::Output {
-        let mut ret = self.clone();
-        ret |= rhs;
-        ret
-    }
-}
-impl fixed_hash::core_::ops::BitOr<H256> for H256 {
-    type Output = H256;
-    #[inline]
-    fn bitor(self, rhs: Self) -> Self::Output {
-        &self | &rhs
-    }
-}
-impl<'r> fixed_hash::core_::ops::BitAndAssign<&'r H256> for H256 {
-    fn bitand_assign(&mut self, rhs: &'r H256) {
-        for (lhs, rhs) in self.as_bytes_mut().iter_mut().zip(rhs.as_bytes()) {
-            *lhs &= rhs;
-        }
-    }
-}
-impl fixed_hash::core_::ops::BitAndAssign<H256> for H256 {
-    #[inline]
-    fn bitand_assign(&mut self, rhs: H256) {
-        *self &= &rhs;
-    }
-}
-impl<'l, 'r> fixed_hash::core_::ops::BitAnd<&'r H256> for &'l H256 {
-    type Output = H256;
-    fn bitand(self, rhs: &'r H256) -> Self::Output {
-        let mut ret = self.clone();
-        ret &= rhs;
-        ret
-    }
-}
-impl fixed_hash::core_::ops::BitAnd<H256> for H256 {
-    type Output = H256;
-    #[inline]
-    fn bitand(self, rhs: Self) -> Self::Output {
-        &self & &rhs
-    }
-}
-impl<'r> fixed_hash::core_::ops::BitXorAssign<&'r H256> for H256 {
-    fn bitxor_assign(&mut self, rhs: &'r H256) {
-        for (lhs, rhs) in self.as_bytes_mut().iter_mut().zip(rhs.as_bytes()) {
-            *lhs ^= rhs;
-        }
-    }
-}
-impl fixed_hash::core_::ops::BitXorAssign<H256> for H256 {
-    #[inline]
-    fn bitxor_assign(&mut self, rhs: H256) {
-        *self ^= &rhs;
-    }
-}
-impl<'l, 'r> fixed_hash::core_::ops::BitXor<&'r H256> for &'l H256 {
-    type Output = H256;
-    fn bitxor(self, rhs: &'r H256) -> Self::Output {
-        let mut ret = self.clone();
-        ret ^= rhs;
-        ret
-    }
-}
-impl fixed_hash::core_::ops::BitXor<H256> for H256 {
-    type Output = H256;
-    #[inline]
-    fn bitxor(self, rhs: Self) -> Self::Output {
-        &self ^ &rhs
-    }
-}
-#[doc = r" Utilities using the `byteorder` crate."]
-impl H256 {
-    #[doc = r" Returns the least significant `n` bytes as slice."]
-    #[doc = r""]
-    #[doc = r" # Panics"]
-    #[doc = r""]
-    #[doc = r" If `n` is greater than the number of bytes in `self`."]
-    #[inline]
-    fn least_significant_bytes(&self, n: usize) -> &[u8] {
-        assert_eq!(true, n <= Self::len_bytes());
-        &self[(Self::len_bytes() - n)..]
-    }
-    fn to_low_u64_with_byteorder<B>(&self) -> u64
-    where
-        B: fixed_hash::byteorder::ByteOrder,
-    {
-        let mut buf = [0x0; 8];
-        let capped = fixed_hash::core_::cmp::min(Self::len_bytes(), 8);
-        buf[(8 - capped)..].copy_from_slice(self.least_significant_bytes(capped));
-        B::read_u64(&buf)
-    }
-    #[doc = r" Returns the lowest 8 bytes interpreted as big-endian."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" For hash type with less than 8 bytes the missing bytes"]
-    #[doc = r" are interpreted as being zero."]
-    #[inline]
-    pub fn to_low_u64_be(&self) -> u64 {
-        self.to_low_u64_with_byteorder::<fixed_hash::byteorder::BigEndian>()
-    }
-    #[doc = r" Returns the lowest 8 bytes interpreted as little-endian."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" For hash type with less than 8 bytes the missing bytes"]
-    #[doc = r" are interpreted as being zero."]
-    #[inline]
-    pub fn to_low_u64_le(&self) -> u64 {
-        self.to_low_u64_with_byteorder::<fixed_hash::byteorder::LittleEndian>()
-    }
-    #[doc = r" Returns the lowest 8 bytes interpreted as native-endian."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" For hash type with less than 8 bytes the missing bytes"]
-    #[doc = r" are interpreted as being zero."]
-    #[inline]
-    pub fn to_low_u64_ne(&self) -> u64 {
-        self.to_low_u64_with_byteorder::<fixed_hash::byteorder::NativeEndian>()
-    }
-    fn from_low_u64_with_byteorder<B>(val: u64) -> Self
-    where
-        B: fixed_hash::byteorder::ByteOrder,
-    {
-        let mut buf = [0x0; 8];
-        B::write_u64(&mut buf, val);
-        let capped = fixed_hash::core_::cmp::min(Self::len_bytes(), 8);
-        let mut bytes = [0x0; fixed_hash::core_::mem::size_of::<Self>()];
-        bytes[(Self::len_bytes() - capped)..].copy_from_slice(&buf[..capped]);
-        Self::from_slice(&bytes)
-    }
-    #[doc = r" Creates a new hash type from the given `u64` value."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" - The given `u64` value is interpreted as big endian."]
-    #[doc = r" - Ignores the most significant bits of the given value"]
-    #[doc = r"   if the hash type has less than 8 bytes."]
+    /// Creates a new hash with `val` written into the lowest 8 bytes in big-endian order.
     #[inline]
     pub fn from_low_u64_be(val: u64) -> Self {
-        Self::from_low_u64_with_byteorder::<fixed_hash::byteorder::BigEndian>(val)
+        let mut bytes = [0_u8; 32];
+        bytes[24..].copy_from_slice(&val.to_be_bytes());
+        Self(bytes)
     }
-    #[doc = r" Creates a new hash type from the given `u64` value."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" - The given `u64` value is interpreted as little endian."]
-    #[doc = r" - Ignores the most significant bits of the given value"]
-    #[doc = r"   if the hash type has less than 8 bytes."]
-    #[inline]
-    pub fn from_low_u64_le(val: u64) -> Self {
-        Self::from_low_u64_with_byteorder::<fixed_hash::byteorder::LittleEndian>(val)
-    }
-    #[doc = r" Creates a new hash type from the given `u64` value."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" - The given `u64` value is interpreted as native endian."]
-    #[doc = r" - Ignores the most significant bits of the given value"]
-    #[doc = r"   if the hash type has less than 8 bytes."]
-    #[inline]
-    pub fn from_low_u64_ne(val: u64) -> Self {
-        Self::from_low_u64_with_byteorder::<fixed_hash::byteorder::NativeEndian>(val)
-    }
-}
-impl fixed_hash::rand::distributions::Distribution<H256>
-    for fixed_hash::rand::distributions::Standard
-{
-    fn sample<R: fixed_hash::rand::Rng + ?Sized>(&self, rng: &mut R) -> H256 {
-        let mut ret = H256::zero();
-        for byte in ret.as_bytes_mut().iter_mut() {
-            *byte = rng.r#gen();
-        }
-        ret
-    }
-}
-#[doc = r" Utilities using the `rand` crate."]
-impl H256 {
-    #[doc = r" Assign `self` to a cryptographically random value using the"]
-    #[doc = r" given random number generator."]
-    pub fn randomize_using<R>(&mut self, rng: &mut R)
-    where
-        R: fixed_hash::rand::Rng + ?Sized,
-    {
-        use fixed_hash::rand::distributions::Distribution;
-        *self = fixed_hash::rand::distributions::Standard.sample(rng);
-    }
-    #[doc = r" Assign `self` to a cryptographically random value."]
-    pub fn randomize(&mut self) {
-        let mut rng = fixed_hash::rand::rngs::OsRng;
-        self.randomize_using(&mut rng);
-    }
-    #[doc = r" Create a new hash with cryptographically random content using the"]
-    #[doc = r" given random number generator."]
-    pub fn random_using<R>(rng: &mut R) -> Self
-    where
-        R: fixed_hash::rand::Rng + ?Sized,
-    {
-        let mut ret = Self::zero();
-        ret.randomize_using(rng);
-        ret
-    }
-    #[doc = r" Create a new hash with cryptographically random content."]
+
+    /// Creates a new hash with cryptographically random bytes from `OsRng`.
     pub fn random() -> Self {
-        let mut hash = Self::zero();
-        hash.randomize();
-        hash
+        let mut bytes = [0_u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        Self(bytes)
     }
 }
-impl fixed_hash::core_::cmp::PartialEq for H256 {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.as_bytes() == other.as_bytes()
+
+impl rand::distributions::Distribution<H256> for rand::distributions::Standard {
+    fn sample<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> H256 {
+        let mut bytes = [0_u8; 32];
+        rng.fill_bytes(&mut bytes);
+        H256(bytes)
     }
 }
-impl fixed_hash::core_::cmp::Ord for H256 {
-    #[inline]
-    fn cmp(&self, other: &Self) -> fixed_hash::core_::cmp::Ordering {
-        self.as_bytes().cmp(other.as_bytes())
+
+impl fmt::Debug for H256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.to_base58())
     }
 }
-impl fixed_hash::core_::str::FromStr for H256 {
-    type Err = fixed_hash::rustc_hex::FromHexError;
-    #[doc = r" Creates a hash type instance from the given string."]
-    #[doc = r""]
-    #[doc = r" # Note"]
-    #[doc = r""]
-    #[doc = r" The given input string is interpreted in big endian."]
-    #[doc = r""]
-    #[doc = r" # Errors"]
-    #[doc = r""]
-    #[doc = r" - When encountering invalid non hex-digits"]
-    #[doc = r" - Upon empty string input or invalid input length in general"]
-    fn from_str(
-        input: &str,
-    ) -> fixed_hash::core_::result::Result<H256, fixed_hash::rustc_hex::FromHexError> {
+
+impl fmt::Display for H256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = self.0.to_base58();
+        if f.alternate() {
+            write!(f, "{}…{}", &s[..4], &s[s.len() - 4..])
+        } else {
+            f.write_str(&s)
+        }
+    }
+}
+
+impl fmt::LowerHex for H256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            f.write_str("0x")?;
+        }
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::UpperHex for H256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            f.write_str("0X")?;
+        }
+        for byte in self.0 {
+            write!(f, "{byte:02X}")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for H256 {
+    type Err = rustc_hex::FromHexError;
+
+    /// Parses a 64-character hex string (with optional `0x` prefix, ignoring ASCII whitespace)
+    /// into an `H256`.
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
         let input = input.strip_prefix("0x").unwrap_or(input);
-        let mut iter = fixed_hash::rustc_hex::FromHexIter::new(input);
+        let mut iter = rustc_hex::FromHexIter::new(input);
         let mut result = Self::zero();
         for byte in result.as_mut() {
             *byte = iter.next().ok_or(Self::Err::InvalidHexLength)??;
@@ -529,5 +259,58 @@ impl fixed_hash::core_::str::FromStr for H256 {
             return Err(Self::Err::InvalidHexLength);
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h256_formatting_and_parsing() {
+        let h = H256::from_low_u64_be(0x0123_4567_89ab_cdef);
+        assert_eq!(h.0[24..], 0x0123_4567_89ab_cdef_u64.to_be_bytes());
+        assert!(!h.is_zero());
+        assert!(H256::zero().is_zero());
+
+        let hex_plain = format!("{h:x}");
+        let hex_prefixed = format!("{h:#x}");
+        let hex_upper = format!("{h:#X}");
+        assert_eq!(
+            hex_plain,
+            "0000000000000000000000000000000000000000000000000123456789abcdef"
+        );
+        assert_eq!(hex_prefixed, format!("0x{hex_plain}"));
+        assert_eq!(
+            hex_upper,
+            "0X0000000000000000000000000000000000000000000000000123456789ABCDEF"
+        );
+
+        assert_eq!(H256::from_str(&hex_plain).unwrap(), h);
+        assert_eq!(H256::from_str(&hex_prefixed).unwrap(), h);
+        assert_eq!(
+            H256::from_str(
+                "0x00000000 00000000\t00000000\r\n00000000 00000000 00000000 01234567 89abcdef"
+            )
+            .unwrap(),
+            h
+        );
+        assert!(H256::from_str("0x1234").is_err());
+
+        // Verify Hash writes the raw 32 bytes directly (no length prefix), matching fixed-hash.
+        use core::hash::{Hash as _, Hasher as _};
+        let mut h_hasher = std::collections::hash_map::DefaultHasher::new();
+        h.hash(&mut h_hasher);
+        let mut raw_hasher = std::collections::hash_map::DefaultHasher::new();
+        raw_hasher.write(&h.0);
+        assert_eq!(h_hasher.finish(), raw_hasher.finish());
+
+        let b58 = h.0.to_base58();
+        assert_eq!(format!("{h:?}"), b58);
+        assert_eq!(format!("{h}"), b58);
+        assert_eq!(
+            format!("{h:#}"),
+            format!("{}…{}", &b58[..4], &b58[b58.len() - 4..])
+        );
     }
 }

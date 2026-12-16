@@ -1,8 +1,11 @@
 use crate::{
-    block_discovery::{BlockDiscoveryError, BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl},
+    block_discovery::{
+        BlockDiscoveryError, BlockDiscoveryFacade as _, BlockDiscoveryFacadeImpl,
+        BlockDiscoveryInternalError,
+    },
     block_reward::{BlockRewardSplit, full_block_reward, split_block_reward},
     block_validation::{
-        PreValidationError, block_header_fields_are_canonical, poa_fields_are_canonical,
+        OwnBlockRejectionCause, block_header_fields_are_canonical, poa_fields_are_canonical,
         poa_partition_is_owned_by_miner,
     },
     chunk_ingress_service::ChunkIngressState,
@@ -10,8 +13,11 @@ use crate::{
     mempool_service::MempoolTxs,
     metrics,
     mining_bus::{BroadcastDifficultyUpdate, MiningBus},
-    services::ServiceSenders,
-    shadow_tx_generator::{PublishLedgerWithTxs, ShadowTxGenError, ShadowTxGenerator},
+    services::{ServiceSenders, spawn_service_task},
+    shadow_tx_generator::{
+        EpochShadowPrepError, PublishLedgerWithTxs, ShadowTxGenError, ShadowTxInput,
+        generate_shadow_transactions, prepare_epoch_shadow_inputs,
+    },
 };
 use alloy_consensus::{
     EthereumTxEnvelope, SignableTransaction as _, TxEip4844, transaction::SignerRecoverable as _,
@@ -232,32 +238,23 @@ fn classify_shadow_tx_error(err: ShadowTxGenError) -> BlockProductionError {
     }
 }
 
-/// Why our own block failed block discovery. It decides what the producer
-/// does with the attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OwnBlockRejectionCause {
-    /// Proven local fault: stop the node.
-    LocalFault,
-    /// A tx the producer selected, which a peer can supply: drop the attempt.
-    SelectedTx,
-    /// Local state that can change between attempts (stored chunk data,
-    /// partition assignments, the VDF state, the clock, the block tree): drop
-    /// the attempt.
-    ChangingLocalState,
-}
-
 /// Block-discovery errors for our own block. A node fault stops the node, as
 /// it does for a peer's block, and so does a failed check that our own block
-/// passes by construction (see [`own_block_rejection_cause`]). A discovery
-/// `InternalError` (local DB or channel failure) is always a node fault. Any
-/// other error rejects only this block: drop it.
+/// passes by construction (see [`crate::block_validation::PreValidationError::own_block_rejection_cause`]).
+/// A discovery `InternalError` (local DB or channel failure) is a node fault,
+/// except `ShuttingDown`, which drops the block cleanly while the node exits.
+/// Any other error rejects only this block: drop it.
 fn classify_own_block_discovery_error(
     err: BlockDiscoveryError,
     block_header: &IrysBlockHeader,
 ) -> BlockProductionError {
     // SAFETY: no `_` wildcard. A new variant must be classified here.
     let cause = match &err {
-        BlockDiscoveryError::BlockValidationError(pre_err) => own_block_rejection_cause(pre_err),
+        BlockDiscoveryError::BlockValidationError(pre_err) => pre_err.own_block_rejection_cause(),
+        // Node is shutting down: drop the newly mined block cleanly instead of panicking.
+        BlockDiscoveryError::InternalError(BlockDiscoveryInternalError::ShuttingDown) => {
+            OwnBlockRejectionCause::ChangingLocalState
+        }
         BlockDiscoveryError::InternalError(_) => OwnBlockRejectionCause::LocalFault,
         // The producer sets these from the parent and builds the header and
         // the body from the same tx lists.
@@ -290,142 +287,6 @@ fn classify_own_block_discovery_error(
         OwnBlockRejectionCause::ChangingLocalState => "own_block_rejected",
     };
     BlockProductionError::Recoverable { reason, source }
-}
-
-/// Why a pre-validation failure of our own block happened.
-/// `PreValidationError::classify` decides node faults as it does for a peer's
-/// block. A mismatch on a field the producer derives from the same inputs
-/// that pre-validation reads is also a local fault: every attempt fails again.
-fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause {
-    // SAFETY: no `_` wildcard. A new variant must be classified here.
-    match err {
-        // Derived from the parent header, the parent snapshots, config, the
-        // solution or our own key, and checked against the same inputs. The
-        // tx checks compare the header with the body, which the producer
-        // builds from the same tx lists.
-        PreValidationError::BlockSignatureInvalid
-        | PreValidationError::CumulativeDifficultyMismatch { .. }
-        | PreValidationError::DataLedgersNotEmptyWhilePendingResize { .. }
-        | PreValidationError::DifficultyMismatch { .. }
-        | PreValidationError::EmaMismatch
-        | PreValidationError::HeightInvalid { .. }
-        | PreValidationError::InvalidDataLedgersLength { .. }
-        | PreValidationError::InvalidLedgerId { .. }
-        | PreValidationError::InvalidTransactionSignature(_)
-        | PreValidationError::LastDiffTimestampMismatch { .. }
-        | PreValidationError::LastEpochHashMismatch { .. }
-        | PreValidationError::MissingTransactions(_)
-        | PreValidationError::NonPublishLedgerHasIngressProofFields { .. }
-        | PreValidationError::OraclePriceInvalid
-        | PreValidationError::PoAChunkMissing
-        | PreValidationError::PoALedgerIdMissing
-        | PreValidationError::PoAPathsNotCanonical
-        | PreValidationError::PoALedgerMismatch { .. }
-        | PreValidationError::PoAPartitionNotOwned { .. }
-        | PreValidationError::PreviousCumulativeDifficultyMismatch { .. }
-        | PreValidationError::PreviousSolutionHashMismatch { .. }
-        | PreValidationError::RewardAddressMismatch { .. }
-        | PreValidationError::RewardMismatch { .. }
-        | PreValidationError::SolutionHashBelowDifficulty { .. }
-        | PreValidationError::TermLedgerExpiryMismatch { .. }
-        | PreValidationError::TimestampOlderThanParent { .. }
-        | PreValidationError::TotalChunksMismatch { .. }
-        | PreValidationError::TransactionIdMismatch { .. }
-        | PreValidationError::TxRootMismatch { .. }
-        | PreValidationError::VDFPreviousOutputMismatch { .. } => {
-            OwnBlockRejectionCause::LocalFault
-        }
-
-        // A selected tx's content, fees, ingress proofs or history. The
-        // mempool view can lag the chain, and a peer supplies the tx.
-        PreValidationError::AssignedProofCountMismatch { .. }
-        | PreValidationError::CascadeNotConfigured { .. }
-        | PreValidationError::CommitmentChainIdMismatch { .. }
-        | PreValidationError::CommitmentVersionInvalid { .. }
-        | PreValidationError::DataSizeExceedsMax { .. }
-        | PreValidationError::DataTxChainIdMismatch { .. }
-        | PreValidationError::IngressProofCountMismatch { .. }
-        | PreValidationError::IngressProofCoverageRule { .. }
-        | PreValidationError::IngressProofMismatch { .. }
-        | PreValidationError::IngressProofSignatureInvalid(_)
-        | PreValidationError::IngressProofsMissing
-        | PreValidationError::InsufficientPermFee { .. }
-        | PreValidationError::InsufficientTermFee { .. }
-        | PreValidationError::InvalidIngressProof { .. }
-        | PreValidationError::InvalidLedgerIdForTx { .. }
-        | PreValidationError::InvalidPermFeeStructure { .. }
-        | PreValidationError::InvalidPromotionPath { .. }
-        | PreValidationError::InvalidTermFeeStructure { .. }
-        | PreValidationError::PrefixSizeExceedsDataSize { .. }
-        | PreValidationError::PublishLedgerProofCountMismatch { .. }
-        | PreValidationError::PublishTxAlreadyIncluded { .. }
-        | PreValidationError::PublishTxMissingPriorSubmit { .. }
-        | PreValidationError::PublishTxProofLengthMismatch
-        | PreValidationError::SubmitTxAlreadyIncluded { .. }
-        | PreValidationError::SubmitTxHasPromotedHeight { .. }
-        | PreValidationError::TermLedgerTxHasPermFee { .. }
-        | PreValidationError::TooManyCommitmentTxs { .. }
-        | PreValidationError::TooManyDataTxs { .. }
-        | PreValidationError::TooManyPublishTxs { .. }
-        | PreValidationError::TooManyIngressProofs { .. }
-        | PreValidationError::TxFoundInMultipleBlocks { .. }
-        | PreValidationError::TxInMultipleLedgers { .. }
-        | PreValidationError::UnstakedIngressProofSigner { .. }
-        | PreValidationError::ZeroSizeDataTx { .. } => OwnBlockRejectionCause::SelectedTx,
-
-        // Local state that can change between attempts: stored chunk data
-        // and partition assignments (an epoch change or a reorg), the VDF
-        // state, the clock, or header checks with no matching recomputation
-        // in the producer.
-        PreValidationError::DataLedgerExtractionFailed(_)
-        | PreValidationError::InvalidEpochSnapshot { .. }
-        | PreValidationError::LedgerIdInvalid { .. }
-        | PreValidationError::MerkleProofInvalid(_)
-        | PreValidationError::PartitionAssignmentMissing { .. }
-        | PreValidationError::PartitionAssignmentSlotIndexMissing { .. }
-        | PreValidationError::PartitionAssignmentSlotIndexTooLarge { .. }
-        | PreValidationError::PoACapacityChunkMismatch { .. }
-        | PreValidationError::PoAChunkHashMismatch { .. }
-        | PreValidationError::PoAChunkOffsetOutOfBlockBounds
-        | PreValidationError::PoAChunkOffsetOutOfDataChunksBounds
-        | PreValidationError::PoAChunkOffsetOutOfTxBounds
-        | PreValidationError::PoAChunkPaddingNotZero { .. }
-        | PreValidationError::PoAChunkTooLong { .. }
-        | PreValidationError::PoAChunkTooShort { .. }
-        | PreValidationError::PoADataPartitionExpired { .. }
-        | PreValidationError::PoALedgerInactive { .. }
-        | PreValidationError::PoAOffCanonicalAncestor { .. }
-        | PreValidationError::PoaTxRootLeafMismatch { .. }
-        | PreValidationError::SolutionHashLinkInvalid { .. }
-        | PreValidationError::TimestampTooFarInFuture { .. }
-        | PreValidationError::UnexpectedCommitmentTransactions
-        | PreValidationError::VDFCheckpointsInvalid(_) => {
-            OwnBlockRejectionCause::ChangingLocalState
-        }
-
-        // Node faults and prune races: decided as for a peer's block.
-        PreValidationError::AddBlockFailed { .. }
-        | PreValidationError::BlockBoundsLookupError(_)
-        | PreValidationError::BlockEmaSnapshotNotFound { .. }
-        | PreValidationError::CachePoisoned { .. }
-        | PreValidationError::DatabaseError { .. }
-        | PreValidationError::EmaSnapshotError(_)
-        | PreValidationError::FeeCalculationFailed(_)
-        | PreValidationError::InternalTaskJoin(_)
-        | PreValidationError::ParentEpochSnapshotNotFound { .. }
-        | PreValidationError::ParentNotInCache { .. }
-        | PreValidationError::PreviousTxInclusionsFailed(_)
-        | PreValidationError::RewardCurveError(_)
-        | PreValidationError::SystemTimeError(_)
-        | PreValidationError::UpdateCacheForScheduledValidationError(_)
-        | PreValidationError::ValidationServiceUnreachable => {
-            if err.is_node_fault() {
-                OwnBlockRejectionCause::LocalFault
-            } else {
-                OwnBlockRejectionCause::ChangingLocalState
-            }
-        }
-    }
 }
 
 mod block_validation_tracker;
@@ -471,6 +332,7 @@ pub enum BlockProducerCommand {
         solution: SolutionContext,
         response: oneshot::Sender<eyre::Result<Option<(Arc<IrysSealedBlock>, EthBuiltPayload)>>>,
     },
+    #[cfg(any(test, feature = "test-utils"))]
     /// Set the test blocks remaining (for testing)
     SetTestBlocksRemaining(Option<u64>),
 }
@@ -484,6 +346,7 @@ pub struct BlockProducerService {
     cmd_rx: mpsc::UnboundedReceiver<Traced<BlockProducerCommand>>,
     /// Inner logic
     inner: Arc<BlockProducerInner>,
+    #[cfg(any(test, feature = "test-utils"))]
     /// Enforces block production limits during testing.
     ///
     /// Counts **canonical height increments** the test still wants, NOT the raw
@@ -499,6 +362,7 @@ pub struct BlockProducerService {
     /// the target and deadlock `mine_blocks`/`wait_for_block_at_height`. See
     /// `highest_test_block_height_produced`.
     blocks_remaining_for_test: Option<u64>,
+    #[cfg(any(test, feature = "test-utils"))]
     /// Highest block height already produced under the test budget. Used to
     /// decrement `blocks_remaining_for_test` only when production advances to a
     /// new height, so a second block produced at an already-seen height (a
@@ -638,29 +502,24 @@ impl BlockProducerService {
             blocks_remaining_for_test
         );
 
-        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-        let handle = runtime_handle.spawn(
-            async move {
-                let service = Self {
-                    shutdown: shutdown_rx,
+        spawn_service_task(
+            "block_producer_service",
+            &runtime_handle,
+            |shutdown| async move {
+                Self {
+                    shutdown,
                     cmd_rx: rx,
                     inner,
+                    #[cfg(any(test, feature = "test-utils"))]
                     blocks_remaining_for_test,
+                    #[cfg(any(test, feature = "test-utils"))]
                     highest_test_block_height_produced: None,
-                };
-                service
-                    .start()
-                    .await
-                    .expect("Block producer service encountered an irrecoverable error")
-            }
-            .instrument(tracing::Span::current()),
-        );
-
-        TokioServiceHandle {
-            name: "block_producer_service".to_string(),
-            handle,
-            shutdown_signal: shutdown_tx,
-        }
+                }
+                .start()
+                .await
+                .expect("Block producer service encountered an irrecoverable error")
+            },
+        )
     }
 
     #[tracing::instrument(
@@ -718,6 +577,7 @@ impl BlockProducerService {
                     "Block producer received mining solution"
                 );
 
+                #[cfg(any(test, feature = "test-utils"))]
                 if let Some(blocks_remaining) = self.blocks_remaining_for_test {
                     if blocks_remaining == 0 {
                         info!(
@@ -768,6 +628,7 @@ impl BlockProducerService {
                 };
 
                 if let Some((block, eth_built_payload)) = result {
+                    #[cfg(any(test, feature = "test-utils"))]
                     // Final guard: ensure tests haven't exhausted quota
                     if matches!(self.blocks_remaining_for_test, Some(0)) {
                         info!("Test guard exhausted; dropping candidate block before publication");
@@ -783,6 +644,7 @@ impl BlockProducerService {
                     );
                     metrics::record_block_produced();
 
+                    #[cfg(any(test, feature = "test-utils"))]
                     // The test budget counts canonical height increments, not raw
                     // blocks produced. Only spend a budget slot when this block
                     // advances to a height we haven't produced before. A block
@@ -805,13 +667,12 @@ impl BlockProducerService {
                     }
 
                     let _ = response.send(Ok(Some((block, eth_built_payload))));
-                    return Ok(false);
                 } else {
                     info!("Block production skipped (solution outdated or invalid)");
                     let _ = response.send(Ok(None));
-                    return Ok(false);
                 }
             }
+            #[cfg(any(test, feature = "test-utils"))]
             BlockProducerCommand::SetTestBlocksRemaining(remaining) => {
                 debug!(
                     custom.old_value = ?self.blocks_remaining_for_test,
@@ -1481,32 +1342,30 @@ pub trait BlockProdStrategy {
         let initial_treasury_balance = prev_block_header.treasury;
 
         // Generate expected shadow transactions using shared logic
-        let mut shadow_tx_generator = ShadowTxGenerator::new(
-            &block_height,
-            &reward_address,
-            &block_reward.miner.amount,
-            block_reward.treasury.amount,
-            timestamp_ms.to_secs(),
-            &solution_hash,
-            &self.inner().config.consensus,
-            &mempool.commitment_txs_to_bill,
-            &mempool.submit_txs,
-            &mempool.one_year_txs,
-            &mempool.thirty_day_txs,
-            &mempool.publish_txs,
+        let generated = generate_shadow_transactions(&ShadowTxInput {
+            block_height,
+            reward_amount: block_reward.miner.amount,
+            treasury_reward_share: block_reward.treasury.amount,
+            block_timestamp_secs: timestamp_ms.to_secs(),
+            solution_hash,
+            config: &self.inner().config.consensus,
+            commitment_txs: &mempool.commitment_txs_to_bill,
+            submit_txs: &mempool.submit_txs,
+            one_year_txs: &mempool.one_year_txs,
+            thirty_day_txs: &mempool.thirty_day_txs,
+            publish_ledger: &mempool.publish_txs,
             initial_treasury_balance,
-            &mempool.aggregated_miner_fees,
-            &mempool.commitment_refund_events,
-            &mempool.unstake_refund_events,
-            &mempool.epoch_snapshot,
-        )
+            ledger_expiry_balance_delta: &mempool.aggregated_miner_fees,
+            refund_events: &mempool.commitment_refund_events,
+            unstake_refund_events: &mempool.unstake_refund_events,
+            epoch_snapshot: &mempool.epoch_snapshot,
+        })
         // See `classify_shadow_tx_error`; the validator-side typed routing in
         // `block_validation.rs` does the consensus/node-fault classification.
         .map_err(classify_shadow_tx_error)?;
 
-        let mut shadow_txs = Vec::new();
-        for tx_result in shadow_tx_generator.by_ref() {
-            let metadata = tx_result.map_err(classify_shadow_tx_error)?;
+        let mut shadow_txs = Vec::with_capacity(generated.shadow_txs.len());
+        for metadata in generated.shadow_txs {
             let mut tx_raw = metadata.shadow_tx.compose(
                 self.inner().config.consensus.chain_id,
                 metadata.transaction_fee,
@@ -1521,8 +1380,7 @@ pub trait BlockProdStrategy {
             shadow_txs.push(EthPooledTransaction::new(tx, 300));
         }
 
-        // Get the final treasury balance after all transactions
-        let final_treasury_balance = shadow_tx_generator.treasury_balance();
+        let final_treasury_balance = generated.treasury_balance;
 
         let payload = self
             .build_and_submit_reth_payload(
@@ -1676,14 +1534,6 @@ pub trait BlockProdStrategy {
         let block_height = prev_block_header.height + 1;
         let evm_block_hash = eth_built_payload.hash();
 
-        // Publish Ledger Transactions
-        let publish_chunks_added = calculate_chunks_added(
-            &mempool_bundle.publish_txs.txs,
-            self.inner().config.consensus.chunk_size,
-        );
-        let publish_total_chunks = prev_block_header.data_ledgers[DataLedger::Publish]
-            .total_chunks
-            .saturating_add(publish_chunks_added);
         let opt_proofs = mempool_bundle.publish_txs.proofs.clone();
 
         // Difficulty adjustment logic
@@ -1743,53 +1593,114 @@ pub trait BlockProdStrategy {
             .await
             .map_err(BlockProductionError::irrecoverable)?;
 
-        // Update the last_epoch_hash field, which tracks the most recent epoch boundary
-        //
-        // The logic works as follows:
-        // 1. Start with the previous block's last_epoch_hash as default
-        // 2. Special case: At the first block after an epoch boundary (block_height % blocks_in_epoch == 1),
-        //    update last_epoch_hash to point to the epoch block itself (prev_block_hash)
-        // 3. This creates a chain of references where each block knows which epoch it belongs to,
-        //    and which block marked the beginning of that epoch
-        let mut last_epoch_hash = prev_block_header.last_epoch_hash;
-
-        // If this is the first block following an epoch boundary block
-        if block_height > 0
+        // Update last_epoch_hash: at the first block after an epoch boundary
+        // (`block_height % blocks_in_epoch == 1`), point to the epoch block (parent).
+        let last_epoch_hash = if block_height > 0
             && block_height % self.inner().config.consensus.epoch.num_blocks_in_epoch == 1
         {
-            // Record the hash of the epoch block (previous block) as our epoch reference
-            last_epoch_hash = prev_block_hash;
-        }
+            prev_block_hash
+        } else {
+            prev_block_header.last_epoch_hash
+        };
         let chunk_size = self.inner().config.consensus.chunk_size;
-        let submit_chunks_added = calculate_chunks_added(&mempool_bundle.submit_txs, chunk_size);
-        let submit_total_chunks = prev_block_header.data_ledgers[DataLedger::Submit]
-            .total_chunks
-            .saturating_add(submit_chunks_added);
-
-        let cascade_for_epoch = self
+        let cascade = self
             .inner()
             .config
             .consensus
             .hardforks
-            .cascade_for_epoch(&epoch_snapshot);
-        let cascade = if cascade_for_epoch.is_active() {
-            self.inner().config.consensus.hardforks.cascade.as_ref()
-        } else {
-            None
-        };
+            .cascade_for_epoch(&epoch_snapshot)
+            .is_active()
+            .then(|| self.inner().config.consensus.hardforks.cascade.as_ref())
+            .flatten();
 
         let system_ledgers = if !mempool_bundle.commitment_txs.is_empty() {
-            let mut txids = H256List::new();
-            for ctx in mempool_bundle.commitment_txs.iter() {
-                txids.push(ctx.id());
-            }
             vec![SystemTransactionLedger {
                 ledger_id: SystemLedger::Commitment.into(),
-                tx_ids: txids,
+                tx_ids: H256List(
+                    mempool_bundle
+                        .commitment_txs
+                        .iter()
+                        .map(CommitmentTransaction::id)
+                        .collect(),
+                ),
             }]
         } else {
             vec![]
         };
+
+        let build_data_ledger = |ledger: DataLedger,
+                                 txs: &[DataTransactionHeader],
+                                 expires: Option<u64>,
+                                 proofs: Option<irys_types::IngressProofsList>,
+                                 required_proof_count: Option<u8>| {
+            // Mandatory Publish/Submit ledgers must be present on the parent header;
+            // Cascade term-only ledgers may be absent prior to activation and start from 0.
+            let parent_total_chunks = match ledger {
+                DataLedger::Publish | DataLedger::Submit => {
+                    prev_block_header.data_ledgers[ledger].total_chunks
+                }
+                DataLedger::OneYear | DataLedger::ThirtyDay => {
+                    prev_block_header.ledger_total_chunks(ledger)
+                }
+            };
+            let total_chunks =
+                parent_total_chunks.saturating_add(calculate_chunks_added(txs, chunk_size));
+            DataTransactionLedger {
+                ledger_id: ledger.into(),
+                tx_root: DataTransactionLedger::merklize_tx_root(txs).0,
+                tx_ids: H256List(txs.iter().map(|t| t.id).collect()),
+                total_chunks,
+                expires,
+                proofs,
+                required_proof_count,
+            }
+        };
+
+        let mut data_ledgers = vec![
+            // Permanent Publish Ledger: same N the selector sized the proofs with
+            // (configured total clamped to parent epoch's stakes).
+            build_data_ledger(
+                DataLedger::Publish,
+                &mempool_bundle.publish_txs.txs,
+                None,
+                opt_proofs,
+                Some(crate::block_validation::required_ingress_proofs_total(
+                    &self.inner().config.consensus.hardforks,
+                    current_timestamp.to_secs(),
+                    &epoch_snapshot,
+                )),
+            ),
+            // Term Submit Ledger
+            build_data_ledger(
+                DataLedger::Submit,
+                &mempool_bundle.submit_txs,
+                Some(
+                    self.inner()
+                        .config
+                        .consensus
+                        .epoch
+                        .submit_ledger_epoch_length,
+                ),
+                None,
+                None,
+            ),
+        ];
+        if let Some(cascade) = cascade {
+            data_ledgers.push(build_data_ledger(
+                DataLedger::OneYear,
+                &mempool_bundle.one_year_txs,
+                Some(cascade.one_year_epoch_length),
+                None,
+                None,
+            ));
+            data_ledgers.push(build_data_ledger(
+                DataLedger::ThirtyDay,
+                &mempool_bundle.thirty_day_txs,
+                Some(cascade.thirty_day_epoch_length),
+                None,
+                None,
+            ));
+        }
 
         // build a new block header
         let mut irys_block = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1 {
@@ -1811,122 +1722,7 @@ pub trait BlockProdStrategy {
             signature: Signature::test_signature().into(), // temp value until block is signed with the mining singer
             timestamp: current_timestamp,
             system_ledgers,
-            data_ledgers: {
-                let mut ledgers = vec![
-                    // Permanent Publish Ledger
-                    DataTransactionLedger {
-                        ledger_id: DataLedger::Publish.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
-                            &mempool_bundle.publish_txs.txs,
-                        )
-                        .0,
-                        tx_ids: H256List(
-                            mempool_bundle
-                                .publish_txs
-                                .txs
-                                .iter()
-                                .map(|t| t.id)
-                                .collect::<Vec<_>>(),
-                        ),
-                        total_chunks: publish_total_chunks,
-                        expires: None,
-                        proofs: opt_proofs,
-                        // Same N the selector sized the proofs with: the
-                        // configured total clamped to the parent epoch's stakes.
-                        required_proof_count: Some(
-                            crate::block_validation::required_ingress_proofs_total(
-                                &self.inner().config.consensus.hardforks,
-                                current_timestamp.to_secs(),
-                                &epoch_snapshot,
-                            ),
-                        ),
-                    },
-                    // Term Submit Ledger
-                    DataTransactionLedger {
-                        ledger_id: DataLedger::Submit.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
-                            &mempool_bundle.submit_txs,
-                        )
-                        .0,
-                        tx_ids: H256List(
-                            mempool_bundle
-                                .submit_txs
-                                .iter()
-                                .map(|t| t.id)
-                                .collect::<Vec<_>>(),
-                        ),
-                        total_chunks: submit_total_chunks,
-                        expires: Some(
-                            self.inner()
-                                .config
-                                .consensus
-                                .epoch
-                                .submit_ledger_epoch_length,
-                        ),
-                        proofs: None,
-                        required_proof_count: None,
-                    },
-                ];
-                if let Some(cascade) = &cascade {
-                    let one_year_chunks_added =
-                        calculate_chunks_added(&mempool_bundle.one_year_txs, chunk_size);
-                    let one_year_total_chunks = prev_block_header
-                        .data_ledgers
-                        .iter()
-                        .find(|l| l.ledger_id == DataLedger::OneYear as u32)
-                        .map(|l| l.total_chunks)
-                        .unwrap_or(0)
-                        .saturating_add(one_year_chunks_added);
-
-                    let thirty_day_chunks_added =
-                        calculate_chunks_added(&mempool_bundle.thirty_day_txs, chunk_size);
-                    let thirty_day_total_chunks = prev_block_header
-                        .data_ledgers
-                        .iter()
-                        .find(|l| l.ledger_id == DataLedger::ThirtyDay as u32)
-                        .map(|l| l.total_chunks)
-                        .unwrap_or(0)
-                        .saturating_add(thirty_day_chunks_added);
-
-                    ledgers.push(DataTransactionLedger {
-                        ledger_id: DataLedger::OneYear.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
-                            &mempool_bundle.one_year_txs,
-                        )
-                        .0,
-                        tx_ids: H256List(
-                            mempool_bundle
-                                .one_year_txs
-                                .iter()
-                                .map(|t| t.id)
-                                .collect::<Vec<_>>(),
-                        ),
-                        total_chunks: one_year_total_chunks,
-                        expires: Some(cascade.one_year_epoch_length),
-                        proofs: None,
-                        required_proof_count: None,
-                    });
-                    ledgers.push(DataTransactionLedger {
-                        ledger_id: DataLedger::ThirtyDay.into(),
-                        tx_root: DataTransactionLedger::merklize_tx_root(
-                            &mempool_bundle.thirty_day_txs,
-                        )
-                        .0,
-                        tx_ids: H256List(
-                            mempool_bundle
-                                .thirty_day_txs
-                                .iter()
-                                .map(|t| t.id)
-                                .collect::<Vec<_>>(),
-                        ),
-                        total_chunks: thirty_day_total_chunks,
-                        expires: Some(cascade.thirty_day_epoch_length),
-                        proofs: None,
-                        required_proof_count: None,
-                    });
-                }
-                ledgers
-            },
+            data_ledgers,
             evm_block_hash,
             vdf_limiter_info: VDFLimiterInfo::new(
                 solution,
@@ -2237,27 +2033,38 @@ pub trait BlockProdStrategy {
         // =====
         // ONLY EPOCH BLOCK PROCESSING
         // =====
-
-        let aggregated_miner_fees = self
-            .calculate_expired_ledger_fees(
-                &parent_epoch_snapshot,
-                block_height,
-                block_timestamp,
-                prev_block_header,
-                &mempool_txs,
-            )
-            .await?;
-
-        let commitment_refund_events = self.derive_unpledge_refunds(&parent_commitment_snapshot)?;
-        // Commitment-refund snapshot invariants prove the local snapshot is
-        // corrupt — surfaces as `TxSelectorError::CommitmentRefund` and
-        // ultimately `BlockProductionError::Irrecoverable`. The validator-side
-        // mapping in `block_validation.rs` classifies them as node faults.
-        let unstake_refund_events =
-            crate::commitment_refunds::derive_unstake_refunds_from_snapshot(
-                &parent_commitment_snapshot,
-                &self.inner().config.consensus,
-            )?;
+        let chunk_size = self.inner().config.consensus.chunk_size;
+        let epoch_prep = prepare_epoch_shadow_inputs(
+            true,
+            &parent_epoch_snapshot,
+            &parent_commitment_snapshot,
+            prev_block_header,
+            block_height,
+            block_timestamp.to_secs(),
+            &self.inner().config,
+            &self.inner().block_index,
+            &self.inner().block_tree_guard,
+            &self.inner().mempool_guard,
+            &self.inner().db,
+            |ledger| {
+                let txs: &[DataTransactionHeader] = match ledger {
+                    DataLedger::Submit => &mempool_txs.submit_tx,
+                    DataLedger::OneYear => &mempool_txs.one_year_tx,
+                    DataLedger::ThirtyDay => &mempool_txs.thirty_day_tx,
+                    DataLedger::Publish => &[],
+                };
+                prev_block_header
+                    .ledger_total_chunks(ledger)
+                    .saturating_add(calculate_chunks_added(txs, chunk_size))
+            },
+        )
+        .await
+        .map_err(|e| match e {
+            EpochShadowPrepError::LedgerExpiry(e) => crate::tx_selector::TxSelectorError::from(e),
+            EpochShadowPrepError::CommitmentRefund(e) => {
+                crate::tx_selector::TxSelectorError::from(e)
+            }
+        })?;
 
         // note: we do not filter txs by version for epoch blocks
         let commitment_txs = parent_commitment_snapshot.get_epoch_commitments();
@@ -2270,9 +2077,9 @@ pub trait BlockProdStrategy {
             one_year_txs: mempool_txs.one_year_tx,
             thirty_day_txs: mempool_txs.thirty_day_tx,
             publish_txs: mempool_txs.publish_tx,
-            aggregated_miner_fees,
-            commitment_refund_events,
-            unstake_refund_events,
+            aggregated_miner_fees: epoch_prep.expired_ledger_fees,
+            commitment_refund_events: epoch_prep.commitment_refund_events,
+            unstake_refund_events: epoch_prep.unstake_refund_events,
             epoch_snapshot: parent_epoch_snapshot,
         })
     }
@@ -2350,21 +2157,6 @@ pub trait BlockProdStrategy {
             ledger_id: SystemLedger::Commitment.into(),
             tx_ids: txids,
         }
-    }
-
-    #[tracing::instrument(level = "trace", skip_all)]
-    fn derive_unpledge_refunds(
-        &self,
-        commit_snapshot: &CommitmentSnapshot,
-    ) -> Result<Vec<UnpledgeRefundEvent>, crate::commitment_refunds::CommitmentRefundError> {
-        // Producer treats commitment-refund snapshot invariants as local
-        // corruption (see comment on the call site at `get_mempool_txs`); the
-        // validator-side mapping in `block_validation.rs` classifies them as
-        // node faults.
-        crate::commitment_refunds::derive_unpledge_refunds_from_snapshot(
-            commit_snapshot,
-            &self.inner().config.consensus,
-        )
     }
 
     fn build_non_epoch_bundle(
@@ -2450,69 +2242,6 @@ pub trait BlockProdStrategy {
         }
         Ok(parent)
     }
-
-    /// Calculates the aggregated fees owed to miners when data ledgers expire.
-    ///
-    /// Delegates to the dedicated ledger_expiry module for processing.
-    /// Processes Submit ledger (with promotion/perm_fee refund) and, when Cascade
-    /// is active, also OneYear and ThirtyDay ledgers (no promotion expected).
-    async fn calculate_expired_ledger_fees(
-        &self,
-        parent_epoch_snapshot: &EpochSnapshot,
-        block_height: u64,
-        block_timestamp: UnixTimestampMs,
-        prev_block_header: &IrysBlockHeader,
-        mempool_txs: &MempoolTxs,
-    ) -> Result<LedgerExpiryBalanceDelta, ledger_expiry::LedgerExpiryError> {
-        let chunk_size = self.inner().config.consensus.chunk_size;
-        // Cascade status of THIS block (its own timestamp — the value
-        // `perform_epoch_tasks` reads to gate the `touch_active_ledger_slots` that
-        // rescues slots written this epoch). Gates the write-window exclusion, and
-        // must NOT be the parent-snapshot helper `cascade_for_epoch`
-        // below, which lags by an epoch at the activation boundary.
-        let cascade_for_block = self
-            .inner()
-            .config
-            .consensus
-            .hardforks
-            .cascade_for_block(block_timestamp.to_secs());
-        let cascade_for_epoch = self
-            .inner()
-            .config
-            .consensus
-            .hardforks
-            .cascade_for_epoch(parent_epoch_snapshot);
-
-        // The producer's per-ledger `total_chunks` at this block = parent total +
-        // chunks added by this block's selected txs. This is the exact value that
-        // lands in the block header (see produce_block_*), so the validator — which
-        // reads it from that header — settles the identical expiring set.
-        ledger_expiry::calculate_all_expired_ledger_fees(
-            parent_epoch_snapshot,
-            prev_block_header,
-            block_height,
-            &self.inner().config,
-            &self.inner().block_index,
-            &self.inner().block_tree_guard,
-            &self.inner().mempool_guard,
-            &self.inner().db,
-            cascade_for_block,
-            cascade_for_epoch,
-            |ledger| {
-                let txs: &[DataTransactionHeader] = match ledger {
-                    DataLedger::Submit => &mempool_txs.submit_tx,
-                    DataLedger::OneYear => &mempool_txs.one_year_tx,
-                    DataLedger::ThirtyDay => &mempool_txs.thirty_day_tx,
-                    DataLedger::Publish => &[],
-                };
-                prev_block_header
-                    .ledger_total_chunks(ledger)
-                    .saturating_add(calculate_chunks_added(txs, chunk_size))
-            },
-        )
-        .in_current_span()
-        .await
-    }
 }
 
 /// Chooses between parent block price and fresh oracle price for EMA calculation.
@@ -2568,6 +2297,7 @@ fn choose_oracle_price(
     chosen
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 /// Applies a produced block to the test block budget.
 ///
 /// The budget (`blocks_remaining_for_test`) counts **canonical height
@@ -3298,20 +3028,6 @@ mod tx_path_poa_tests {
         assert_eq!(second.tx_path.expect("second").0, vec![1, 2, 3, 4]);
     }
 
-    #[test]
-    // MDBX-SUBMODULE-INDEX: delete this test with Stored(Some). Capacity still uses Stored(None), which carries no bytes.
-    fn stored_path_is_copied_into_the_poa() {
-        let bytes = vec![9, 8, 7];
-        let solution = SolutionContext {
-            tx_path: TxPathSource::Stored(Some(bytes.clone())),
-            data_path: Some(vec![1]),
-            chunk: vec![2],
-            ..SolutionContext::default()
-        };
-        let (poa, _) = assemble_poa(&solution, None).expect("ok").expect("poa");
-        assert_eq!(poa.tx_path.expect("tx path").0, bytes);
-    }
-
     fn assembled_poa_check(
         tx_path: Option<Vec<u8>>,
         data_path: Option<Vec<u8>>,
@@ -3568,6 +3284,10 @@ mod error_classification_tests {
         BlockDiscoveryError::PreviousBlockNotFound {
             previous_block_hash: H256::zero(),
         },
+        Some("own_block_rejected")
+    )]
+    #[case::shutting_down(
+        BlockDiscoveryError::InternalError(BlockDiscoveryInternalError::ShuttingDown),
         Some("own_block_rejected")
     )]
     fn own_block_discovery_error_is_fatal_only_for_local_faults(

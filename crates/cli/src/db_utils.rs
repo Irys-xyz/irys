@@ -227,7 +227,7 @@ pub(crate) fn cli_init_irys_db(
     access: DatabaseEnvKind,
 ) -> eyre::Result<irys_database::DatabaseProvider> {
     use irys_database::DatabaseProvider;
-    use irys_storage::irys_consensus_data_db::{
+    use irys_database::irys_consensus_data_db::{
         open_or_create_irys_cache_data_db_with_args,
         open_or_create_irys_consensus_data_db_with_args,
     };

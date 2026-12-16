@@ -11,10 +11,11 @@ pub use crate::{
     },
 };
 
+use crate::versioning::impl_integer_tagged;
+
 use alloy_primitives::keccak256;
 use alloy_rlp::{Encodable as _, RlpDecodable, RlpEncodable};
 use irys_data_tree::DataTree;
-use irys_macros_integer_tagged::IntegerTagged;
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
 use thiserror::Error;
@@ -22,6 +23,7 @@ use thiserror::Error;
 pub mod bounded_fee;
 pub mod fee_distribution;
 
+#[cfg(any(test, feature = "test-utils"))]
 use crate::DataLedger;
 pub use bounded_fee::BoundedFee;
 
@@ -80,14 +82,16 @@ pub struct DataTransactionHeaderV1WithMetadata {
 }
 
 // DO NOT IMPLEMENT EQ OR PARTIALEQ - USE .eq_tx INSTEAD
-#[derive(Clone, Debug, IntegerTagged)]
+#[derive(Clone, Debug)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
-#[integer_tagged(tag = "version")]
 pub enum DataTransactionHeader {
-    #[integer_tagged(version = 1)]
     V1(DataTransactionHeaderV1WithMetadata) = 1,
 }
+
+impl_integer_tagged!(DataTransactionHeader, tag = "version", {
+    1 => V1(DataTransactionHeaderV1WithMetadata),
+});
 
 impl VersionDiscriminant for DataTransactionHeader {
     fn version(&self) -> u8 {
@@ -154,6 +158,24 @@ impl Compact for DataTransactionHeader {
 }
 
 impl Signable for DataTransactionHeader {
+    /// RLP Encoding of Transactions for Signing
+    ///
+    /// When RLP encoding a transaction for signing, an extra byte is included
+    /// for the transaction type. This serves to simplify future parsing and
+    /// decoding of RLP-encoded headers.
+    ///
+    /// When signing a transaction, the prehash is formed by RLP encoding the
+    /// transaction's header fields. It's important to note that the prehash
+    ///
+    /// **excludes** certain fields:
+    ///
+    /// - **Transaction ID**: This is excluded from the prehash.
+    /// - **Signature fields**: These are not part of the prehash.
+    /// - **Optional fields**: Any optional fields that are `Option::None` are
+    ///                        also excluded from the prehash.
+    ///
+    /// This method ensures that the transaction signature reflects only the
+    /// essential data needed for validation and security purposes.
     fn encode_for_signing(&self, out: &mut dyn bytes::BufMut) {
         self.encode(out);
     }
@@ -189,6 +211,7 @@ impl alloy_rlp::Decodable for DataTransactionHeader {
 
 impl DataTransactionHeader {
     /// Create a new DataTransactionHeader wrapped in the versioned wrapper
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new(config: &ConsensusConfig) -> Self {
         Self::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1::new(config),
@@ -196,6 +219,7 @@ impl DataTransactionHeader {
         })
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn try_as_header_v1(&self) -> Option<&DataTransactionHeaderV1> {
         match self {
             Self::V1(v1) => Some(&v1.tx),
@@ -364,30 +388,6 @@ impl PartialOrd for DataTransactionHeaderV1 {
     }
 }
 
-impl DataTransactionHeaderV1 {
-    /// RLP Encoding of Transactions for Signing
-    ///
-    /// When RLP encoding a transaction for signing, an extra byte is included
-    /// for the transaction type. This serves to simplify future parsing and
-    /// decoding of RLP-encoded headers.
-    ///
-    /// When signing a transaction, the prehash is formed by RLP encoding the
-    /// transaction's header fields. It's important to note that the prehash
-    ///
-    /// **excludes** certain fields:
-    ///
-    /// - **Transaction ID**: This is excluded from the prehash.
-    /// - **Signature fields**: These are not part of the prehash.
-    /// - **Optional fields**: Any optional fields that are `Option::None` are
-    ///                        also excluded from the prehash.
-    ///
-    /// This method ensures that the transaction signature reflects only the
-    /// essential data needed for validation and security purposes.
-    pub fn encode_for_signing(&self, out: &mut dyn alloy_rlp::BufMut) {
-        self.encode(out)
-    }
-}
-
 /// Wrapper for the underlying DataTransactionHeader fields, this wrapper
 /// contains the data/chunk/proof info that is necessary for clients to seed
 /// a transactions data to the network.
@@ -449,6 +449,7 @@ impl DataTransaction {
 }
 
 impl DataTransactionHeaderV1 {
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new(config: &ConsensusConfig) -> Self {
         Self {
             id: H256::zero(),
@@ -482,14 +483,6 @@ impl DataTransactionHeaderV1 {
 
     pub fn anchor(&self) -> H256 {
         self.anchor
-    }
-
-    pub fn user_fee(&self) -> BoundedFee {
-        self.term_fee
-    }
-
-    pub fn total_cost(&self) -> BoundedFee {
-        self.perm_fee.unwrap_or_default() + self.term_fee
     }
 
     /// The commitment this header's chunks verify against: it binds the signed
@@ -695,104 +688,6 @@ pub enum IrysTransaction {
     Commitment(CommitmentTransaction),
 }
 
-impl TryInto<DataTransactionHeader> for IrysTransaction {
-    type Error = eyre::Report;
-    fn try_into(self) -> Result<DataTransactionHeader, Self::Error> {
-        match self {
-            Self::Data(tx) => Ok(tx),
-            Self::Commitment(_) => Err(eyre::eyre!("This is a commitment tx")),
-        }
-    }
-}
-
-impl TryInto<CommitmentTransaction> for IrysTransaction {
-    type Error = eyre::Report;
-
-    fn try_into(self) -> Result<CommitmentTransaction, Self::Error> {
-        match self {
-            Self::Data(_) => Err(eyre::eyre!("This is a data tx")),
-            Self::Commitment(tx) => Ok(tx),
-        }
-    }
-}
-
-// route to IrysTransactionCommon impl
-// TODO: a better way to do this?
-impl IrysTransactionCommon for IrysTransaction {
-    fn is_signature_valid(&self) -> bool {
-        match self {
-            Self::Data(tx) => tx.is_signature_valid(),
-            Self::Commitment(tx) => tx.is_signature_valid(),
-        }
-    }
-
-    fn id(&self) -> IrysTransactionId {
-        match self {
-            Self::Data(tx) => tx.id(),
-            Self::Commitment(tx) => tx.id(),
-        }
-    }
-
-    fn signer(&self) -> IrysAddress {
-        match self {
-            Self::Data(tx) => tx.signer(),
-            Self::Commitment(tx) => tx.signer(),
-        }
-    }
-
-    fn signature(&self) -> &IrysSignature {
-        match self {
-            Self::Data(tx) => tx.signature(),
-            Self::Commitment(tx) => tx.signature(),
-        }
-    }
-
-    fn anchor(&self) -> H256 {
-        match self {
-            Self::Data(tx) => tx.anchor(),
-            Self::Commitment(tx) => tx.anchor(),
-        }
-    }
-
-    fn total_cost(&self) -> U256 {
-        match self {
-            Self::Data(tx) => tx.total_cost().into(),
-            Self::Commitment(tx) => tx.total_cost(),
-        }
-    }
-
-    fn user_fee(&self) -> U256 {
-        match self {
-            Self::Data(tx) => tx.user_fee().into(),
-            Self::Commitment(tx) => tx.user_fee(),
-        }
-    }
-
-    fn anchor_expiry_depth(&self, consensus: &ConsensusConfig) -> u64 {
-        match self {
-            Self::Data(tx) => tx.anchor_expiry_depth(consensus),
-            Self::Commitment(tx) => tx.anchor_expiry_depth(consensus),
-        }
-    }
-
-    fn sign(self, signer: &crate::irys::IrysSigner) -> Result<Self, eyre::Error>
-    where
-        Self: Sized,
-    {
-        Ok(match self {
-            Self::Data(tx) => Self::Data(tx.sign(signer)?),
-            Self::Commitment(tx) => Self::Commitment(tx.sign(signer)?),
-        })
-    }
-
-    fn fingerprint(&self) -> H256 {
-        match self {
-            Self::Data(tx) => tx.fingerprint(),
-            Self::Commitment(tx) => tx.fingerprint(),
-        }
-    }
-}
-
 impl From<DataTransactionHeader> for IrysTransaction {
     fn from(tx: DataTransactionHeader) -> Self {
         Self::Data(tx)
@@ -898,16 +793,18 @@ mod tests {
         // this tests multiple versions, as well as deeper structures.
         // as we don't have any V2/nested versioned structures right now
 
-        #[derive(Clone, Debug, Eq, IntegerTagged, PartialEq)]
+        #[derive(Clone, Debug, Eq, PartialEq)]
         #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
         #[repr(u8)]
-        #[integer_tagged(tag = "version")]
         enum DataTransactionHeader2 {
-            #[integer_tagged(version = 1)]
             V1(DataTransactionHeaderV1) = 1,
-            #[integer_tagged(version = 2)]
             V2(DataTransactionHeaderV1) = 2,
         }
+
+        impl_integer_tagged!(DataTransactionHeader2, tag = "version", {
+            1 => V1(DataTransactionHeaderV1),
+            2 => V2(DataTransactionHeaderV1),
+        });
 
         impl Default for DataTransactionHeader2 {
             fn default() -> Self {
@@ -1383,8 +1280,6 @@ mod pledge_decay_parametrized_tests {
         #[case] expected_cost: Decimal,
     ) {
         // Setup config with $20,000 base fee and 0.9 decay rate
-
-        use crate::CommitmentTransactionV1;
         let mut config = ConsensusConfig::testing();
         config.pledge_base_value = crate::storage_pricing::Amount::token(dec!(20000.0)).unwrap();
         config.pledge_decay = crate::storage_pricing::Amount::percentage(dec!(0.9)).unwrap();
@@ -1396,11 +1291,11 @@ mod pledge_decay_parametrized_tests {
 
         // Create a new pledge transaction
         let pledge_tx =
-            CommitmentTransactionV1::new_pledge(&config, H256::zero(), &provider, signer_address)
+            CommitmentTransaction::new_pledge(&config, H256::zero(), &provider, signer_address)
                 .await;
 
         // Convert actual value to decimal for comparison
-        let actual_amount = Amount::<()>::new(pledge_tx.value)
+        let actual_amount = Amount::<()>::new(pledge_tx.value())
             .token_to_decimal()
             .unwrap();
 
@@ -1438,8 +1333,6 @@ mod pledge_decay_parametrized_tests {
         #[case] expected_unpledge_value: Decimal,
     ) {
         // Setup config with 20,000 IRYS base fee and 0.9 decay rate (same as test_pledge_cost_with_decay)
-
-        use crate::CommitmentTransactionV1;
         let mut config = ConsensusConfig::testing();
         config.pledge_base_value = crate::storage_pricing::Amount::token(dec!(20000.0)).unwrap();
         config.pledge_decay = crate::storage_pricing::Amount::percentage(dec!(0.9)).unwrap();
@@ -1450,7 +1343,7 @@ mod pledge_decay_parametrized_tests {
             MockPledgeProvider::new().with_pledge_count(signer_address, existing_pledges);
 
         // Create an unpledge transaction
-        let unpledge_tx = CommitmentTransactionV1::new_unpledge(
+        let unpledge_tx = CommitmentTransaction::new_unpledge(
             &config,
             H256::zero(),
             &provider,
@@ -1461,19 +1354,19 @@ mod pledge_decay_parametrized_tests {
 
         // Verify the commitment type is correct
         assert!(matches!(
-            unpledge_tx.commitment_type,
-            CommitmentTypeV1::Unpledge { .. }
+            unpledge_tx.commitment_type(),
+            CommitmentTypeV2::Unpledge { .. }
         ));
 
         // Verify unpledge total cost only includes fee (not value)
         assert_eq!(
             unpledge_tx.total_cost(),
-            U256::from(unpledge_tx.fee),
+            U256::from(unpledge_tx.fee()),
             "Unpledge total cost should only include fee"
         );
 
         // Convert actual value to decimal for comparison
-        let actual_amount = Amount::<()>::new(unpledge_tx.value)
+        let actual_amount = Amount::<()>::new(unpledge_tx.value())
             .token_to_decimal()
             .unwrap();
 

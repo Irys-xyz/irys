@@ -1,7 +1,7 @@
 use crate::utils::IrysNodeTest;
 use crate::validation::next_epoch_boundary;
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_reth_node_bridge::irys_reth::shadow_tx::{ShadowTransaction, TransactionPacket};
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     BoundedFee, DataLedger, H256, NodeConfig, U256, UnixTimestamp, hardfork_config::Cascade,
     hardfork_config::ForBlock,

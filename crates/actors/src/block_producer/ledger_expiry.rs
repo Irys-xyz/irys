@@ -1201,14 +1201,12 @@ fn resolve_ledger_offset_to_block(
 /// Resolve `offset` to its introducing block via the **finalized block index**,
 /// returning `(height, block_hash, base, total)`.
 ///
-/// Uses [`BlockIndex::get_block_bounds`] (anchored at the latest indexed height),
-/// NOT [`BlockIndex::get_block_index_item`]. The two binary-search the same index
-/// but diverge on a probed block whose entry for `ledger` is absent:
-/// `get_block_index_item` errors, while `get_block_bounds` treats it as
+/// [`BlockIndex::get_block_bounds`] anchors at the latest indexed height.
+/// When a probed block lacks an entry for `ledger`, the search uses
 /// `total_chunks = 0` and keeps searching. That tolerance is required for ledgers
 /// introduced after genesis — `OneYear`/`ThirtyDay` at a **mid-chain Cascade
 /// activation**: a pre-activation block carries only `Publish`+`Submit`, so once
-/// a term slot ages into the migrated index and expires, the strict variant would
+/// a term slot ages into the migrated index and expires, a strict lookup would
 /// error the instant the search probes a pre-activation height, bubbling out of
 /// both the producer and validator epoch-block expiry walk → a deterministic
 /// chain stall. Only called for offsets below the migrated index tip (finalized ⇒

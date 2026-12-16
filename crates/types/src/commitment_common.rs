@@ -12,9 +12,260 @@ pub use crate::{
     },
 };
 
+use crate::versioning::impl_integer_tagged;
+
 use alloy_rlp::Encodable as _;
-use irys_macros_integer_tagged::IntegerTagged;
 use serde::{Deserialize, Serialize};
+
+// Shared type discriminants and field sizes for CommitmentType V1/V2 encoding.
+pub(crate) const COMMITMENT_TYPE_STAKE: u8 = 1;
+pub(crate) const COMMITMENT_TYPE_PLEDGE: u8 = 2;
+pub(crate) const COMMITMENT_TYPE_UNPLEDGE: u8 = 3;
+pub(crate) const COMMITMENT_TYPE_UNSTAKE: u8 = 4;
+pub(crate) const COMMITMENT_TYPE_UPDATE_REWARD_ADDRESS: u8 = 5;
+
+pub(crate) const TYPE_DISCRIMINANT_SIZE: usize = 1;
+pub(crate) const U64_SIZE: usize = 8;
+pub(crate) const PARTITION_HASH_SIZE: usize = 32;
+pub(crate) const IRYS_ADDRESS_SIZE: usize = 20;
+
+/// Calculate the value for a pledge at the given count.
+/// For pledge N, use count = N.
+/// For unpledge refund, use count = N - 1 (to get the value of the most recent pledge).
+pub(crate) fn calculate_pledge_value_at_count(config: &ConsensusConfig, pledge_count: u64) -> U256 {
+    config
+        .pledge_base_value
+        .apply_pledge_decay(pledge_count, config.pledge_decay)
+        .map(|a| a.amount)
+        .unwrap_or(config.pledge_base_value.amount)
+}
+
+/// Validates that a commitment transaction has a sufficient fee.
+pub(crate) fn validate_commitment_fee(
+    fee: u64,
+    config: &ConsensusConfig,
+) -> Result<(), CommitmentValidationError> {
+    let required_fee = config.mempool.commitment_fee;
+    if fee < required_fee {
+        return Err(CommitmentValidationError::InsufficientFee {
+            provided: fee,
+            required: required_fee,
+        });
+    }
+    Ok(())
+}
+
+/// Validates a commitment transaction's `value` field against its `commitment_type`.
+pub(crate) fn validate_commitment_value(
+    commitment_type: &CommitmentTypeV2,
+    value: U256,
+    config: &ConsensusConfig,
+) -> Result<(), CommitmentValidationError> {
+    match commitment_type {
+        CommitmentTypeV2::Stake | CommitmentTypeV2::Unstake => {
+            // For stake/unstake, value must match configured stake value
+            let expected_value = config.stake_value.amount;
+            if value != expected_value {
+                return Err(CommitmentValidationError::InvalidStakeValue {
+                    provided: value,
+                    expected: expected_value,
+                });
+            }
+        }
+        CommitmentTypeV2::Pledge {
+            pledge_count_before_executing,
+        } => {
+            // Reject u64::MAX before computing decay: count + 1 overflows u64 and
+            // calculate_pledge_value_at_count would otherwise fall back to base value.
+            if pledge_count_before_executing.checked_add(1).is_none() {
+                return Err(CommitmentValidationError::InvalidPledgeValue {
+                    provided: value,
+                    expected: U256::zero(),
+                    pledge_count: *pledge_count_before_executing,
+                });
+            }
+
+            // For pledge, validate using the embedded pledge count
+            let expected_value =
+                calculate_pledge_value_at_count(config, *pledge_count_before_executing);
+
+            if value != expected_value {
+                return Err(CommitmentValidationError::InvalidPledgeValue {
+                    provided: value,
+                    expected: expected_value,
+                    pledge_count: *pledge_count_before_executing,
+                });
+            }
+        }
+        CommitmentTypeV2::Unpledge {
+            pledge_count_before_executing,
+            ..
+        } => {
+            // Unpledge must reference an existing pledge (count > 0)
+            if *pledge_count_before_executing == 0 {
+                return Err(CommitmentValidationError::InvalidUnpledgeCountZero);
+            }
+
+            // Calculate expected refund value: value of the most recent pledge (count-1)
+            let expected_value =
+                calculate_pledge_value_at_count(config, *pledge_count_before_executing - 1);
+
+            if value != expected_value {
+                return Err(CommitmentValidationError::InvalidUnpledgeValue {
+                    provided: value,
+                    expected: expected_value,
+                    pledge_count: *pledge_count_before_executing,
+                });
+            }
+        }
+        CommitmentTypeV2::UpdateRewardAddress { .. } => {
+            // UpdateRewardAddress must have zero value (fee-only)
+            if value != U256::zero() {
+                return Err(CommitmentValidationError::InvalidUpdateRewardAddressValue {
+                    provided: value,
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Defines a versioned `CommitmentTransactionV*` wire struct with identical field layout,
+/// RLP/Compact/serde attributes, ordering, getters, and fee/value validation.
+macro_rules! define_commitment_transaction {
+    ($struct_name:ident, $type_name:ident, version = $version:literal) => {
+        #[derive(
+            Clone,
+            Debug,
+            Default,
+            Eq,
+            Serialize,
+            Deserialize,
+            PartialEq,
+            alloy_rlp::RlpEncodable,
+            alloy_rlp::RlpDecodable,
+            Hash,
+            reth_codecs::Compact,
+        )]
+        #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+        #[rlp(trailing)]
+        /// Stores deserialized fields from a JSON formatted commitment transaction.
+        /// NOTE: be CAREFUL with using serde(default) it should ONLY be for `Option`al fields.
+        #[serde(rename_all = "camelCase")]
+        pub struct $struct_name {
+            // NOTE: both rlp skip AND rlp default must be present in order for field skipping to work
+            #[rlp(skip)]
+            #[rlp(default)]
+            /// A SHA-256 hash of the transaction signature.
+            pub id: H256,
+
+            /// block_hash of a recent (last 50) blocks or a recent transaction id
+            /// from the signer. Multiple transactions can share the same anchor.
+            pub anchor: H256,
+
+            /// The ecdsa/secp256k1 public key of the transaction signer
+            pub signer: IrysAddress,
+
+            /// The type of commitment Stake/UnStake Pledge/UnPledge
+            pub commitment_type: $type_name,
+
+            /// EVM chain ID - used to prevent cross-chain replays
+            #[serde(with = "string_u64")]
+            pub chain_id: u64,
+
+            /// Pay the fee required to mitigate tx spam
+            #[serde(with = "string_u64")]
+            pub fee: u64,
+
+            /// The value being staked, pledged, unstaked or unpledged
+            pub value: U256,
+
+            /// Transaction signature bytes
+            #[rlp(skip)]
+            #[rlp(default)]
+            pub signature: IrysSignature,
+        }
+
+        impl Ord for $struct_name {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                $crate::compare_commitment_transactions(
+                    &self.commitment_type.into(),
+                    self.user_fee(),
+                    self.id,
+                    &other.commitment_type.into(),
+                    other.user_fee(),
+                    other.id,
+                )
+            }
+        }
+
+        impl PartialOrd for $struct_name {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl $crate::Versioned for $struct_name {
+            const VERSION: u8 = $version;
+        }
+
+        impl $struct_name {
+            /// Calculate the value for a pledge at the given count
+            /// For pledge N, use count = N
+            /// For unpledge refund, use count = N - 1 (to get the value of the most recent pledge)
+            pub fn calculate_pledge_value_at_count(
+                config: &$crate::ConsensusConfig,
+                pledge_count: u64,
+            ) -> $crate::U256 {
+                $crate::commitment_common::calculate_pledge_value_at_count(config, pledge_count)
+            }
+
+            /// Returns the user fee for prioritization
+            pub fn user_fee(&self) -> $crate::U256 {
+                $crate::U256::from(self.fee)
+            }
+
+            /// Simple getter methods for IrysTransaction compatibility
+            pub fn id(&self) -> $crate::IrysTransactionId {
+                self.id
+            }
+
+            pub fn signer(&self) -> $crate::IrysAddress {
+                self.signer
+            }
+
+            pub fn signature(&self) -> &$crate::IrysSignature {
+                &self.signature
+            }
+
+            pub fn anchor(&self) -> $crate::H256 {
+                self.anchor
+            }
+
+            /// Validates that the commitment transaction has a sufficient fee
+            pub fn validate_fee(
+                &self,
+                config: &$crate::ConsensusConfig,
+            ) -> Result<(), $crate::CommitmentValidationError> {
+                $crate::commitment_common::validate_commitment_fee(self.fee, config)
+            }
+
+            /// Validates the value field based on commitment type
+            pub fn validate_value(
+                &self,
+                config: &$crate::ConsensusConfig,
+            ) -> Result<(), $crate::CommitmentValidationError> {
+                $crate::commitment_common::validate_commitment_value(
+                    &self.commitment_type.into(),
+                    self.value,
+                    config,
+                )
+            }
+        }
+    };
+}
+pub(crate) use define_commitment_transaction;
 
 // these do NOT start with 0, as RLP does not like "leading zeros"
 #[derive(
@@ -52,75 +303,74 @@ impl TryFrom<u8> for CommitmentStatus {
     }
 }
 
-// Wrapper structs to hold transaction + metadata for each version.
-// These are transparent wrappers that delegate serde, equality, and hashing
-// strictly to the inner wire transaction — `metadata` is node-local state
-// (`#[serde(skip)]`, excluded from RLP/Compact) and must never affect
-// consensus comparisons such as epoch commitment rollup validation.
+// Transparent wrapper to hold a versioned wire transaction + node-local metadata.
+// Delegates serde, equality, and hashing strictly to the inner wire transaction —
+// `metadata` is node-local state (`#[serde(skip)]`, excluded from RLP/Compact) and
+// must never affect consensus comparisons such as epoch commitment rollup validation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct CommitmentV1WithMetadata {
+pub struct CommitmentWithMetadata<T> {
     #[serde(flatten)]
-    pub tx: CommitmentTransactionV1,
+    pub tx: T,
     #[serde(skip)]
     pub metadata: CommitmentTransactionMetadata,
 }
 
-impl PartialEq for CommitmentV1WithMetadata {
+impl<T> CommitmentWithMetadata<T> {
+    #[inline]
+    pub fn new(tx: T) -> Self {
+        Self {
+            tx,
+            metadata: CommitmentTransactionMetadata::new(),
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for CommitmentWithMetadata<T> {
     fn eq(&self, other: &Self) -> bool {
         self.tx == other.tx
     }
 }
 
-impl Eq for CommitmentV1WithMetadata {}
+impl<T: Eq> Eq for CommitmentWithMetadata<T> {}
 
-impl std::hash::Hash for CommitmentV1WithMetadata {
+impl<T: std::hash::Hash> std::hash::Hash for CommitmentWithMetadata<T> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.tx.hash(state);
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-pub struct CommitmentV2WithMetadata {
-    #[serde(flatten)]
-    pub tx: CommitmentTransactionV2,
-    #[serde(skip)]
-    pub metadata: CommitmentTransactionMetadata,
-}
-
-impl PartialEq for CommitmentV2WithMetadata {
-    fn eq(&self, other: &Self) -> bool {
-        self.tx == other.tx
-    }
-}
-
-impl Eq for CommitmentV2WithMetadata {}
-
-impl std::hash::Hash for CommitmentV2WithMetadata {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.tx.hash(state);
-    }
-}
+pub type CommitmentV1WithMetadata = CommitmentWithMetadata<CommitmentTransactionV1>;
+pub type CommitmentV2WithMetadata = CommitmentWithMetadata<CommitmentTransactionV2>;
 
 // Commitment Transaction versioned wrapper with metadata
-#[derive(Clone, Debug, Eq, IntegerTagged, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
-#[integer_tagged(tag = "version")]
 pub enum CommitmentTransaction {
-    #[integer_tagged(version = 1)]
     V1(CommitmentV1WithMetadata) = 1,
-    #[integer_tagged(version = 2)]
     V2(CommitmentV2WithMetadata) = 2,
+}
+
+impl_integer_tagged!(CommitmentTransaction, tag = "version", {
+    1 => V1(CommitmentV1WithMetadata),
+    2 => V2(CommitmentV2WithMetadata),
+});
+
+macro_rules! dispatch_commitment {
+    ($self:expr, $inner:ident => $body:expr) => {
+        match $self {
+            Self::V1($inner) => $body,
+            Self::V2($inner) => $body,
+        }
+    };
 }
 
 impl Default for CommitmentTransaction {
     fn default() -> Self {
-        Self::V2(CommitmentV2WithMetadata {
-            tx: CommitmentTransactionV2::default(),
-            metadata: CommitmentTransactionMetadata::new(),
-        })
+        Self::V2(CommitmentWithMetadata::new(
+            CommitmentTransactionV2::default(),
+        ))
     }
 }
 
@@ -154,9 +404,8 @@ impl VersionDiscriminant for CommitmentTransaction {
 
 impl CommitmentTransaction {
     /// Calculate the value for a pledge at the given count
-    /// Delegates to CommitmentTransactionV2's implementation
     pub fn calculate_pledge_value_at_count(config: &ConsensusConfig, pledge_count: u64) -> U256 {
-        CommitmentTransactionV2::calculate_pledge_value_at_count(config, pledge_count)
+        calculate_pledge_value_at_count(config, pledge_count)
     }
 
     /// Get the commitment type from any version
@@ -172,28 +421,19 @@ impl CommitmentTransaction {
     /// Get the ID from any version
     #[inline]
     pub fn id(&self) -> H256 {
-        match self {
-            Self::V1(v1) => v1.tx.id,
-            Self::V2(v2) => v2.tx.id,
-        }
+        dispatch_commitment!(self, c => c.tx.id)
     }
 
     /// Get the fee from any version
     #[inline]
     pub fn fee(&self) -> u64 {
-        match self {
-            Self::V1(v1) => v1.tx.fee,
-            Self::V2(v2) => v2.tx.fee,
-        }
+        dispatch_commitment!(self, c => c.tx.fee)
     }
 
     /// Get the value from any version
     #[inline]
     pub fn value(&self) -> U256 {
-        match self {
-            Self::V1(v1) => v1.tx.value,
-            Self::V2(v2) => v2.tx.value,
-        }
+        dispatch_commitment!(self, c => c.tx.value)
     }
 
     /// Returns the amount this commitment adds to the protocol treasury.
@@ -214,87 +454,64 @@ impl CommitmentTransaction {
     /// Get the signer address from any version
     #[inline]
     pub fn signer(&self) -> IrysAddress {
-        match self {
-            Self::V1(v1) => v1.tx.signer,
-            Self::V2(v2) => v2.tx.signer,
-        }
+        dispatch_commitment!(self, c => c.tx.signer)
     }
 
     /// Get the anchor from any version
     #[inline]
     pub fn anchor(&self) -> H256 {
-        match self {
-            Self::V1(v1) => v1.tx.anchor,
-            Self::V2(v2) => v2.tx.anchor,
-        }
+        dispatch_commitment!(self, c => c.tx.anchor)
     }
 
     /// Get the signature from any version
     #[inline]
     pub fn signature(&self) -> &IrysSignature {
-        match self {
-            Self::V1(v1) => &v1.tx.signature,
-            Self::V2(v2) => &v2.tx.signature,
-        }
+        dispatch_commitment!(self, c => &c.tx.signature)
     }
 
     /// Set the signer address
     #[inline]
     pub fn set_signer(&mut self, signer: IrysAddress) {
-        match self {
-            Self::V1(v1) => v1.tx.signer = signer,
-            Self::V2(v2) => v2.tx.signer = signer,
-        }
+        dispatch_commitment!(self, c => c.tx.signer = signer);
     }
 
     /// Set the signature
     #[inline]
     pub fn set_signature(&mut self, signature: IrysSignature) {
-        match self {
-            Self::V1(v1) => v1.tx.signature = signature,
-            Self::V2(v2) => v2.tx.signature = signature,
-        }
+        dispatch_commitment!(self, c => c.tx.signature = signature);
     }
 
     /// Set the transaction ID
     #[inline]
     pub fn set_id(&mut self, id: H256) {
-        match self {
-            Self::V1(v1) => v1.tx.id = id,
-            Self::V2(v2) => v2.tx.id = id,
-        }
+        dispatch_commitment!(self, c => c.tx.id = id);
     }
 
     /// Set the anchor
+    #[cfg(any(test, feature = "test-utils"))]
     #[inline]
     pub fn set_anchor(&mut self, anchor: H256) {
-        match self {
-            Self::V1(v1) => v1.tx.anchor = anchor,
-            Self::V2(v2) => v2.tx.anchor = anchor,
-        }
+        dispatch_commitment!(self, c => c.tx.anchor = anchor);
     }
 
     /// Set the fee
+    #[cfg(any(test, feature = "test-utils"))]
     #[inline]
     pub fn set_fee(&mut self, fee: u64) {
-        match self {
-            Self::V1(v1) => v1.tx.fee = fee,
-            Self::V2(v2) => v2.tx.fee = fee,
-        }
+        dispatch_commitment!(self, c => c.tx.fee = fee);
     }
 
     /// Set the value
+    #[cfg(any(test, feature = "test-utils"))]
     #[inline]
     pub fn set_value(&mut self, value: U256) {
-        match self {
-            Self::V1(v1) => v1.tx.value = value,
-            Self::V2(v2) => v2.tx.value = value,
-        }
+        dispatch_commitment!(self, c => c.tx.value = value);
     }
 
     /// Set the commitment type
     /// Note: This will panic if called on a V1 transaction, as V1 transactions
     /// should only come from deserialization of historical data and should not be modified.
+    #[cfg(any(test, feature = "test-utils"))]
     #[inline]
     pub fn set_commitment_type(&mut self, commitment_type: CommitmentTypeV2) {
         match self {
@@ -306,46 +523,26 @@ impl CommitmentTransaction {
     /// Get the chain ID
     #[inline]
     pub fn chain_id(&self) -> u64 {
-        match self {
-            Self::V1(v1) => v1.tx.chain_id,
-            Self::V2(v2) => v2.tx.chain_id,
-        }
+        dispatch_commitment!(self, c => c.tx.chain_id)
     }
 
     /// Set the chain ID
+    #[cfg(any(test, feature = "test-utils"))]
     #[inline]
     pub fn set_chain_id(&mut self, chain_id: u64) {
-        match self {
-            Self::V1(v1) => v1.tx.chain_id = chain_id,
-            Self::V2(v2) => v2.tx.chain_id = chain_id,
-        }
+        dispatch_commitment!(self, c => c.tx.chain_id = chain_id);
     }
 
     /// Get the metadata
     #[inline]
     pub fn metadata(&self) -> &CommitmentTransactionMetadata {
-        match self {
-            Self::V1(v1) => &v1.metadata,
-            Self::V2(v2) => &v2.metadata,
-        }
+        dispatch_commitment!(self, c => &c.metadata)
     }
 
     /// Get mutable metadata
     #[inline]
     pub fn metadata_mut(&mut self) -> &mut CommitmentTransactionMetadata {
-        match self {
-            Self::V1(v1) => &mut v1.metadata,
-            Self::V2(v2) => &mut v2.metadata,
-        }
-    }
-
-    /// Set the metadata
-    #[inline]
-    pub fn set_metadata(&mut self, new_metadata: CommitmentTransactionMetadata) {
-        match self {
-            Self::V1(v1) => v1.metadata = new_metadata,
-            Self::V2(v2) => v2.metadata = new_metadata,
-        }
+        dispatch_commitment!(self, c => &mut c.metadata)
     }
 }
 
@@ -368,23 +565,11 @@ impl Compact for CommitmentTransaction {
         match disc {
             CommitmentTransactionV1::VERSION => {
                 let (inner, rest2) = CommitmentTransactionV1::from_compact(rest, rest.len());
-                (
-                    Self::V1(CommitmentV1WithMetadata {
-                        tx: inner,
-                        metadata: CommitmentTransactionMetadata::new(),
-                    }),
-                    rest2,
-                )
+                (Self::V1(CommitmentWithMetadata::new(inner)), rest2)
             }
             CommitmentTransactionV2::VERSION => {
                 let (inner, rest2) = CommitmentTransactionV2::from_compact(rest, rest.len());
-                (
-                    Self::V2(CommitmentV2WithMetadata {
-                        tx: inner,
-                        metadata: CommitmentTransactionMetadata::new(),
-                    }),
-                    rest2,
-                )
+                (Self::V2(CommitmentWithMetadata::new(inner)), rest2)
             }
             other => panic!("{:?}", VersioningError::UnsupportedVersion(other)),
         }
@@ -400,10 +585,7 @@ impl Signable for CommitmentTransaction {
 impl alloy_rlp::Encodable for CommitmentTransaction {
     fn encode(&self, out: &mut dyn bytes::BufMut) {
         let mut buf = Vec::new();
-        match self {
-            Self::V1(inner) => inner.tx.encode(&mut buf),
-            Self::V2(inner) => inner.tx.encode(&mut buf),
-        }
+        dispatch_commitment!(self, inner => inner.tx.encode(&mut buf));
         encode_rlp_version(buf, self.version(), out);
     }
 }
@@ -416,17 +598,11 @@ impl alloy_rlp::Decodable for CommitmentTransaction {
         match version {
             CommitmentTransactionV1::VERSION => {
                 let inner = CommitmentTransactionV1::decode(buf)?;
-                Ok(Self::V1(CommitmentV1WithMetadata {
-                    tx: inner,
-                    metadata: CommitmentTransactionMetadata::new(),
-                }))
+                Ok(Self::V1(CommitmentWithMetadata::new(inner)))
             }
             CommitmentTransactionV2::VERSION => {
                 let inner = CommitmentTransactionV2::decode(buf)?;
-                Ok(Self::V2(CommitmentV2WithMetadata {
-                    tx: inner,
-                    metadata: CommitmentTransactionMetadata::new(),
-                }))
+                Ok(Self::V2(CommitmentWithMetadata::new(inner)))
             }
             _ => Err(alloy_rlp::Error::Custom("Unsupported version")),
         }
@@ -435,27 +611,26 @@ impl alloy_rlp::Decodable for CommitmentTransaction {
 
 impl CommitmentTransaction {
     /// Create a new CommitmentTransaction wrapped in the versioned wrapper
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new(config: &ConsensusConfig) -> Self {
-        Self::V2(CommitmentV2WithMetadata {
-            tx: CommitmentTransactionV2::new(config),
-            metadata: CommitmentTransactionMetadata::new(),
-        })
+        Self::V2(CommitmentWithMetadata::new(CommitmentTransactionV2::new(
+            config,
+        )))
     }
 
     /// Create a new stake transaction with the configured stake fee as value
     pub fn new_stake(config: &ConsensusConfig, anchor: H256) -> Self {
-        Self::V2(CommitmentV2WithMetadata {
-            tx: CommitmentTransactionV2::new_stake(config, anchor),
-            metadata: CommitmentTransactionMetadata::new(),
-        })
+        Self::V2(CommitmentWithMetadata::new(
+            CommitmentTransactionV2::new_stake(config, anchor),
+        ))
     }
 
     /// Create a new unstake transaction with the configured stake fee as value
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn new_unstake(config: &ConsensusConfig, anchor: H256) -> Self {
-        Self::V2(CommitmentV2WithMetadata {
-            tx: CommitmentTransactionV2::new_unstake(config, anchor),
-            metadata: CommitmentTransactionMetadata::new(),
-        })
+        Self::V2(CommitmentWithMetadata::new(
+            CommitmentTransactionV2::new_unstake(config, anchor),
+        ))
     }
 
     /// Create a new pledge transaction with decreasing cost per pledge
@@ -465,13 +640,13 @@ impl CommitmentTransaction {
         provider: &impl PledgeDataProvider,
         signer_address: IrysAddress,
     ) -> Self {
-        Self::V2(CommitmentV2WithMetadata {
-            tx: CommitmentTransactionV2::new_pledge(config, anchor, provider, signer_address).await,
-            metadata: CommitmentTransactionMetadata::new(),
-        })
+        Self::V2(CommitmentWithMetadata::new(
+            CommitmentTransactionV2::new_pledge(config, anchor, provider, signer_address).await,
+        ))
     }
 
     /// Create a new unpledge transaction that refunds the most recent pledge's cost
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn new_unpledge(
         config: &ConsensusConfig,
         anchor: H256,
@@ -479,8 +654,8 @@ impl CommitmentTransaction {
         signer_address: IrysAddress,
         partition_hash: H256,
     ) -> Self {
-        Self::V2(CommitmentV2WithMetadata {
-            tx: CommitmentTransactionV2::new_unpledge(
+        Self::V2(CommitmentWithMetadata::new(
+            CommitmentTransactionV2::new_unpledge(
                 config,
                 anchor,
                 provider,
@@ -488,16 +663,12 @@ impl CommitmentTransaction {
                 partition_hash,
             )
             .await,
-            metadata: CommitmentTransactionMetadata::new(),
-        })
+        ))
     }
 
     /// Validates that the commitment transaction has a sufficient fee
     pub fn validate_fee(&self, config: &ConsensusConfig) -> Result<(), CommitmentValidationError> {
-        match self {
-            Self::V1(v1) => v1.tx.validate_fee(config),
-            Self::V2(v2) => v2.tx.validate_fee(config),
-        }
+        dispatch_commitment!(self, c => c.tx.validate_fee(config))
     }
 
     /// Validates the value field based on commitment type
@@ -505,10 +676,7 @@ impl CommitmentTransaction {
         &self,
         config: &ConsensusConfig,
     ) -> Result<(), CommitmentValidationError> {
-        match self {
-            Self::V1(v1) => v1.tx.validate_value(config),
-            Self::V2(v2) => v2.tx.validate_value(config),
-        }
+        dispatch_commitment!(self, c => c.tx.validate_value(config))
     }
 }
 

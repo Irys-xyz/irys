@@ -8,7 +8,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::net::SocketAddr;
 use std::time::Duration;
 
+#[cfg(any(test, feature = "test-utils"))]
 pub mod ext;
+#[cfg(any(test, feature = "test-utils"))]
 pub use ext::ApiClientExt;
 
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,12 +91,6 @@ pub trait ApiClient: Clone + Unpin + Default + Send + Sync + 'static {
         with_poa: bool,
     ) -> Result<Option<CombinedBlockHeader>>;
 
-    async fn get_latest_block(
-        &self,
-        peer: SocketAddr,
-        with_poa: bool,
-    ) -> Result<Option<CombinedBlockHeader>>;
-
     async fn get_block_index(
         &self,
         peer: SocketAddr,
@@ -167,6 +163,7 @@ impl IrysApiClient {
         Ok(buf)
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) async fn make_request<RESBODY: DeserializeOwned, REQBODY: Serialize>(
         &self,
         peer: SocketAddr,
@@ -314,21 +311,6 @@ impl IrysApiClient {
             .await
     }
 
-    pub async fn get_latest_block_url(
-        &self,
-        url: &Url,
-        with_poa: bool,
-    ) -> Result<Option<CombinedBlockHeader>> {
-        let segments: &[&str] = if with_poa {
-            &["block", "latest", "full"]
-        } else {
-            &["block", "latest"]
-        };
-        let url = extend_url(url, segments)?;
-        self.make_request_url::<CombinedBlockHeader, _>(url.as_str(), Method::GET, None::<&()>)
-            .await
-    }
-
     pub async fn get_block_index_url(
         &self,
         url: &Url,
@@ -432,15 +414,6 @@ impl ApiClient for IrysApiClient {
             .await
     }
 
-    async fn get_latest_block(
-        &self,
-        peer: SocketAddr,
-        with_poa: bool,
-    ) -> Result<Option<CombinedBlockHeader>> {
-        self.get_latest_block_url(&peer_base_url(peer)?, with_poa)
-            .await
-    }
-
     async fn get_block_index(
         &self,
         peer: SocketAddr,
@@ -461,96 +434,6 @@ impl ApiClient for IrysApiClient {
     ) -> Result<Option<TransactionStatusResponse>> {
         self.get_transaction_status_url(&peer_base_url(peer)?, tx_id)
             .await
-    }
-}
-
-#[cfg(feature = "test-utils")]
-pub mod test_utils {
-    use super::*;
-    use async_trait::async_trait;
-    use eyre::eyre;
-
-    #[derive(Default, Clone)]
-    pub struct CountingMockClient {}
-
-    #[async_trait]
-    impl ApiClient for CountingMockClient {
-        async fn get_transaction(
-            &self,
-            _peer: std::net::SocketAddr,
-            _tx_id: H256,
-        ) -> eyre::Result<IrysTransactionResponse> {
-            Err(eyre!("No transactions found"))
-        }
-        async fn post_transaction(
-            &self,
-            _peer: std::net::SocketAddr,
-            _transaction: DataTransactionHeader,
-        ) -> eyre::Result<()> {
-            Ok(())
-        }
-
-        async fn post_commitment_transaction(
-            &self,
-            _peer: SocketAddr,
-            _transaction: CommitmentTransaction,
-        ) -> Result<()> {
-            Ok(())
-        }
-
-        async fn get_transactions(
-            &self,
-            _peer: std::net::SocketAddr,
-            _tx_ids: &[H256],
-        ) -> eyre::Result<Vec<IrysTransactionResponse>> {
-            Ok(vec![])
-        }
-
-        async fn get_block_by_hash(
-            &self,
-            _peer: std::net::SocketAddr,
-            _block_hash: H256,
-            _with_poa: bool,
-        ) -> eyre::Result<Option<CombinedBlockHeader>> {
-            Ok(None)
-        }
-
-        async fn get_block_by_height(
-            &self,
-            _peer: SocketAddr,
-            _block_height: u64,
-            _with_poa: bool,
-        ) -> Result<Option<CombinedBlockHeader>> {
-            Ok(None)
-        }
-
-        async fn get_latest_block(
-            &self,
-            _peer: std::net::SocketAddr,
-            _with_poa: bool,
-        ) -> eyre::Result<Option<CombinedBlockHeader>> {
-            Ok(None)
-        }
-
-        async fn get_block_index(
-            &self,
-            _peer: SocketAddr,
-            _block_index_query: BlockIndexQuery,
-        ) -> eyre::Result<Vec<BlockIndexItem>> {
-            Ok(vec![])
-        }
-
-        async fn node_info(&self, _peer: SocketAddr) -> eyre::Result<NodeInfo> {
-            Ok(NodeInfo::default())
-        }
-
-        async fn get_transaction_status(
-            &self,
-            _peer: SocketAddr,
-            _tx_id: H256,
-        ) -> Result<Option<TransactionStatusResponse>> {
-            Ok(None)
-        }
     }
 }
 
@@ -604,14 +487,6 @@ mod tests {
             &self,
             _peer: SocketAddr,
             _block_hash: H256,
-            _with_poa: bool,
-        ) -> Result<Option<CombinedBlockHeader>> {
-            Ok(None)
-        }
-
-        async fn get_latest_block(
-            &self,
-            _peer: SocketAddr,
             _with_poa: bool,
         ) -> Result<Option<CombinedBlockHeader>> {
             Ok(None)

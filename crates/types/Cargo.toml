@@ -37,7 +37,6 @@ derive_more = { version = "2.0.1", features = [
 ], default-features = true }
 eyre = "0.6.8"
 ruint.workspace = true
-fixed-hash = "0.8.0"
 rand = "0.8.5"
 serde = { version = "1.0", features = ["derive"] }
 strum.workspace = true
@@ -58,6 +57,7 @@ rust_decimal.workspace = true
 rust_decimal_macros.workspace = true
 bytemuck.workspace = true
 hex.workspace = true
+rustc-hex = "2.1.0"
 toml.workspace = true
 alloy-primitives = { workspace = true, features = ["k256"] }
 # Compact lives in reth-codecs (small). The `db` feature adds MDBX Encode/Decode
@@ -77,15 +77,14 @@ alloy-signer-local.workspace = true
 futures.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
-irys-macros-integer-tagged.workspace = true
 irys-data-tree.workspace = true
 proptest = { workspace = true, optional = true }
 chrono.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
+irys-testing-utils.workspace = true
 irys-types = { workspace = true, features = ["arbitrary", "test-utils"] }
-test-fuzz.workspace = true
 rstest.workspace = true
 pretty_assertions.workspace = true
 assert_matches.workspace = true

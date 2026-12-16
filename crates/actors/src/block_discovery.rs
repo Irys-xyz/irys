@@ -4,7 +4,7 @@ use crate::{
         PreValidationError, decode_publish_ingress_proof_groups, prevalidate_block,
     },
     mempool_guard::MempoolReadGuard,
-    services::ServiceSenders,
+    validation_service::ValidationServiceMessage,
 };
 
 use crate::metrics;
@@ -21,17 +21,19 @@ use irys_reward_curve::HalvingCurve;
 use irys_types::v2::GossipBroadcastMessageV2;
 use irys_types::{
     BlockBody, BlockHash, CommitmentTransaction, Config, DataLedger, DataTransactionHeader, H256,
-    IrysBlockHeader, IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger,
-    TokioServiceHandle, Traced,
+    IrysBlockHeader, IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger, Traced,
 };
 use irys_vdf::state::VdfStateReadonly;
-use reth::tasks::shutdown::Shutdown;
 use reth_db::Database as _;
-use std::{collections::HashMap, sync::Arc, time::Instant};
-use tokio::sync::{
-    mpsc::{self, error::SendError},
-    oneshot::{self, error::RecvError},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
+use tokio::sync::{Mutex, mpsc::UnboundedSender, oneshot};
 use tracing::{Instrument as _, debug, info, trace, warn};
 
 fn decode_discovered_publish_groups<'a>(
@@ -124,10 +126,12 @@ pub enum BlockDiscoveryInternalError {
     MempoolRequestFailed(String),
     #[error("Database error: {0:?}")]
     DatabaseError(eyre::Report),
-    #[error("Failed to send message to the BlockDiscovery service: {0}")]
-    SenderError(#[from] SendError<Traced<BlockDiscoveryMessage>>),
-    #[error("Failed to receive message from the BlockDiscovery service: {0}")]
-    RecvError(#[from] RecvError),
+    #[error("BlockDiscovery handle has not been initialized")]
+    NotInitialized,
+    #[error("BlockDiscovery is shutting down")]
+    ShuttingDown,
+    #[error("BlockDiscovery task terminated before returning a result")]
+    TaskAborted,
     #[error("Failed to send message to the epoch service: {0}")]
     EpochRequestFailed(String),
     #[error("Failed to send message to the block tree service: {0}")]
@@ -145,14 +149,170 @@ pub trait BlockDiscoveryFacade: Clone + Unpin + Send + Sync + 'static {
     ) -> Result<(), BlockDiscoveryError>;
 }
 
+#[derive(Debug)]
+struct BlockDiscoveryHandleInner {
+    service: OnceLock<Arc<BlockDiscoveryServiceInner>>,
+    /// Serializes concurrent producer/P2P calls, matching the prior
+    /// single-actor execution order and acting as a drain barrier on shutdown.
+    gate: Arc<Mutex<()>>,
+    /// Set by [`BlockDiscoveryHandle::shutdown`] to reject new calls while
+    /// draining any in-flight discovery task to completion.
+    shutting_down: AtomicBool,
+}
+
+/// Late-initialized handle to [`BlockDiscoveryServiceInner`].
+///
+/// Created empty inside [`crate::services::ServiceSenders::new`] and populated
+/// once during node startup via [`Self::init`]. Preserves the prior actor's
+/// serialized execution order and cancellation safety (accepted work runs to
+/// completion on a spawned task so caller cancellation cannot tear down
+/// `BlockPreValidated` -> gossip mid-flight) without keeping an idle actor
+/// loop running.
+#[derive(Debug, Clone)]
+pub struct BlockDiscoveryHandle(Arc<BlockDiscoveryHandleInner>);
+
+impl BlockDiscoveryHandle {
+    pub fn new_uninitialized() -> Self {
+        Self(Arc::new(BlockDiscoveryHandleInner {
+            service: OnceLock::new(),
+            gate: Arc::new(Mutex::new(())),
+            shutting_down: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn init(&self, inner: Arc<BlockDiscoveryServiceInner>) {
+        assert!(
+            self.0.service.set(inner).is_ok(),
+            "BlockDiscoveryHandle initialized more than once"
+        );
+    }
+
+    /// Reject new discovery requests and wait for any in-flight discovery task
+    /// to complete cleanly before downstream services shut down.
+    pub async fn shutdown(&self) {
+        self.0.shutting_down.store(true, Ordering::Release);
+        let _drain = self.0.gate.lock().await;
+    }
+
+    async fn run_serialized<F, Fut>(&self, work: F) -> Result<(), BlockDiscoveryError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), BlockDiscoveryError>> + Send + 'static,
+    {
+        if self.0.shutting_down.load(Ordering::Acquire) {
+            return Err(BlockDiscoveryInternalError::ShuttingDown.into());
+        }
+
+        // Acquire the owned serialization permit before spawning so a caller
+        // cancelled while queued exits cleanly without starting work, while
+        // accepted work always holds the permit until completion.
+        let permit = Arc::clone(&self.0.gate).lock_owned().await;
+        if self.0.shutting_down.load(Ordering::Acquire) {
+            return Err(BlockDiscoveryInternalError::ShuttingDown.into());
+        }
+
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let result = work().await;
+            if tx.send(result).is_err() {
+                debug!("BlockDiscovery caller dropped before receiving result; work completed");
+            }
+        });
+
+        rx.await
+            .map_err(|_| BlockDiscoveryInternalError::TaskAborted)?
+    }
+
+    pub async fn handle_block(
+        &self,
+        block: Arc<SealedBlock>,
+        skip_vdf: bool,
+    ) -> Result<(), BlockDiscoveryError> {
+        if self.0.shutting_down.load(Ordering::Acquire) {
+            return Err(BlockDiscoveryInternalError::ShuttingDown.into());
+        }
+        let inner = self
+            .0
+            .service
+            .get()
+            .cloned()
+            .ok_or(BlockDiscoveryInternalError::NotInitialized)?;
+        let parent_span = tracing::Span::current();
+        self.run_serialized(move || async move {
+            Self::run_discovery(&inner, block, skip_vdf, &parent_span).await
+        })
+        .await
+    }
+
+    async fn run_discovery(
+        inner: &BlockDiscoveryServiceInner,
+        block: Arc<SealedBlock>,
+        skip_vdf: bool,
+        parent_span: &tracing::Span,
+    ) -> Result<(), BlockDiscoveryError> {
+        let block_hash = block.header().block_hash;
+        let block_height = block.header().height;
+        let started = Instant::now();
+        let result = inner
+            .block_discovered(block, skip_vdf)
+            .instrument(tracing::info_span!(
+                parent: parent_span,
+                "block_discovery.process",
+                block.hash = %block_hash,
+                block.height = block_height
+            ))
+            .await;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        metrics::record_prevalidation_duration_ms(elapsed_ms);
+        match result.as_ref() {
+            Ok(()) => {
+                metrics::record_block_discovery_success();
+                metrics::record_validation_result("prevalidation", "valid");
+            }
+            Err(e) => {
+                metrics::record_block_discovery_error(e.metric_label());
+                // Internal/runtime failures don't tell us anything about block
+                // validity — recording "invalid" would inflate the rejection
+                // rate metric and obscure real consensus failures.
+                let result_label = match e {
+                    BlockDiscoveryError::BlockValidationError(pe) => {
+                        if pe.is_internal_failure() {
+                            "internal_error"
+                        } else {
+                            "invalid"
+                        }
+                    }
+                    // Database, channel and index-consistency faults say
+                    // nothing about the block; `metric_label` already
+                    // counts them as "internal" on the error counter.
+                    BlockDiscoveryError::InternalError(_) => "internal_error",
+                    BlockDiscoveryError::PreviousBlockNotFound { .. }
+                    | BlockDiscoveryError::DuplicateTransaction(_)
+                    | BlockDiscoveryError::MissingTransactions(_)
+                    | BlockDiscoveryError::InvalidEpochBlock(_)
+                    | BlockDiscoveryError::InvalidCommitmentTransaction(_)
+                    | BlockDiscoveryError::InvalidDataLedgersLength(_, _)
+                    | BlockDiscoveryError::InvalidBlockHeight { .. }
+                    | BlockDiscoveryError::InvalidAnchor { .. }
+                    | BlockDiscoveryError::InvalidSignature(_)
+                    | BlockDiscoveryError::TransactionIdMismatch { .. } => "invalid",
+                };
+                metrics::record_validation_result("prevalidation", result_label);
+            }
+        }
+        result
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BlockDiscoveryFacadeImpl {
-    sender: mpsc::UnboundedSender<Traced<BlockDiscoveryMessage>>,
+    handle: BlockDiscoveryHandle,
 }
 
 impl BlockDiscoveryFacadeImpl {
-    pub fn new(sender: mpsc::UnboundedSender<Traced<BlockDiscoveryMessage>>) -> Self {
-        Self { sender }
+    pub fn new(handle: BlockDiscoveryHandle) -> Self {
+        Self { handle }
     }
 }
 
@@ -163,20 +323,16 @@ impl BlockDiscoveryFacade for BlockDiscoveryFacadeImpl {
         block: Arc<SealedBlock>,
         skip_vdf: bool,
     ) -> Result<(), BlockDiscoveryError> {
-        let (tx, rx) = oneshot::channel();
-        self.sender
-            .send_traced(BlockDiscoveryMessage::BlockDiscovered {
-                block,
-                skip_vdf,
-                response: Some(tx),
-            })
-            .map_err(BlockDiscoveryInternalError::SenderError)?;
-
-        rx.await.map_err(BlockDiscoveryInternalError::RecvError)?
+        self.handle.handle_block(block, skip_vdf).await
     }
 }
 
-/// `BlockDiscoveryService` listens for discovered blocks & validates them.
+/// Validates discovered blocks before forwarding them to `BlockTreeService`
+/// and the gossip bus.
+///
+/// Holds individual downstream senders instead of `ServiceSenders` so storing
+/// this struct inside `ServiceSenders.block_discovery` never creates an `Arc`
+/// reference cycle.
 #[derive(Debug)]
 pub struct BlockDiscoveryServiceInner {
     /// Read only view of the block index
@@ -196,163 +352,12 @@ pub struct BlockDiscoveryServiceInner {
     pub db: DatabaseProvider,
     /// Store last VDF Steps
     pub vdf_steps_guard: VdfStateReadonly,
-    /// Service Senders
-    pub service_senders: ServiceSenders,
-}
-
-#[derive(Debug)]
-
-pub struct BlockDiscoveryService {
-    shutdown: Shutdown,
-    msg_rx: mpsc::UnboundedReceiver<Traced<BlockDiscoveryMessage>>,
-    inner: Arc<BlockDiscoveryServiceInner>,
-}
-
-impl BlockDiscoveryService {
-    #[tracing::instrument(level = "trace", skip_all, name = "spawn_service_block_discovery")]
-    pub fn spawn_service(
-        inner: Arc<BlockDiscoveryServiceInner>,
-        rx: mpsc::UnboundedReceiver<Traced<BlockDiscoveryMessage>>,
-        runtime_handle: tokio::runtime::Handle,
-    ) -> TokioServiceHandle {
-        info!("Spawning block discovery service");
-
-        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-
-        let handle = runtime_handle.spawn(
-            async move {
-                let service = Self {
-                    shutdown: shutdown_rx,
-                    msg_rx: rx,
-                    inner,
-                };
-                service
-                    .start()
-                    .await
-                    .expect("Block discovery service encountered an irrecoverable error")
-            }
-            .instrument(tracing::Span::current()),
-        );
-
-        TokioServiceHandle {
-            name: "block_discovery_service".to_string(),
-            handle,
-            shutdown_signal: shutdown_tx,
-        }
-    }
-
-    #[tracing::instrument(name = "block_discovery_service_start", level = "trace", skip_all)]
-    async fn start(mut self) -> eyre::Result<()> {
-        info!("Starting block discovery service");
-
-        loop {
-            tokio::select! {
-                biased; // enable bias so polling happens in definition order
-
-                // Check for shutdown signal
-                _ = &mut self.shutdown => {
-                    info!("Shutdown signal received for block discovery service");
-                    break;
-                },
-                // Handle commands
-                traced = self.msg_rx.recv() => {
-                    match traced {
-                        Some(traced) => {
-                            let (msg, parent_span) = traced.into_parts();
-                            self.handle_message(msg, parent_span).await?;
-                        }
-                        None => {
-                            warn!("Command channel closed unexpectedly");
-                            break;
-                        }
-                    }
-                },
-            }
-        }
-
-        info!("Shutting down block discovery service gracefully");
-        Ok(())
-    }
-
-    #[tracing::instrument(level = "trace", skip_all)]
-    async fn handle_message(
-        &self,
-        msg: BlockDiscoveryMessage,
-        parent_span: tracing::Span,
-    ) -> eyre::Result<()> {
-        match msg {
-            BlockDiscoveryMessage::BlockDiscovered {
-                block,
-                skip_vdf,
-                response,
-            } => {
-                let block_hash = block.header().block_hash;
-                let block_height = block.header().height;
-                let started = Instant::now();
-                let result = self.inner.clone().block_discovered(block, skip_vdf)
-                    .instrument(tracing::info_span!(parent: &parent_span, "block_discovery.process", block.hash = %block_hash, block.height = block_height))
-                    .await;
-                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                metrics::record_prevalidation_duration_ms(elapsed_ms);
-                match result.as_ref() {
-                    Ok(()) => {
-                        metrics::record_block_discovery_success();
-                        metrics::record_validation_result("prevalidation", "valid");
-                    }
-                    Err(e) => {
-                        metrics::record_block_discovery_error(e.metric_label());
-                        // Internal/runtime failures don't tell us anything about block
-                        // validity — recording "invalid" would inflate the rejection
-                        // rate metric and obscure real consensus failures.
-                        let result_label = match e {
-                            BlockDiscoveryError::BlockValidationError(pe) => {
-                                if pe.is_internal_failure() {
-                                    "internal_error"
-                                } else {
-                                    "invalid"
-                                }
-                            }
-                            // Database, channel and index-consistency faults say
-                            // nothing about the block; `metric_label` already
-                            // counts them as "internal" on the error counter.
-                            BlockDiscoveryError::InternalError(_) => "internal_error",
-                            BlockDiscoveryError::PreviousBlockNotFound { .. }
-                            | BlockDiscoveryError::DuplicateTransaction(_)
-                            | BlockDiscoveryError::MissingTransactions(_)
-                            | BlockDiscoveryError::InvalidEpochBlock(_)
-                            | BlockDiscoveryError::InvalidCommitmentTransaction(_)
-                            | BlockDiscoveryError::InvalidDataLedgersLength(_, _)
-                            | BlockDiscoveryError::InvalidBlockHeight { .. }
-                            | BlockDiscoveryError::InvalidAnchor { .. }
-                            | BlockDiscoveryError::InvalidSignature(_)
-                            | BlockDiscoveryError::TransactionIdMismatch { .. } => "invalid",
-                        };
-                        metrics::record_validation_result("prevalidation", result_label);
-                    }
-                }
-                if let Some(sender) = response
-                    && let Err(e) = sender.send(result)
-                {
-                    tracing::error!(
-                        "Block discovery sender error for block {} (height {}): {:?}",
-                        block_hash,
-                        block_height,
-                        e
-                    );
-                };
-            }
-        };
-
-        Ok(())
-    }
-}
-
-pub enum BlockDiscoveryMessage {
-    BlockDiscovered {
-        block: Arc<SealedBlock>,
-        skip_vdf: bool,
-        response: Option<oneshot::Sender<Result<(), BlockDiscoveryError>>>,
-    },
+    /// Channel to `BlockTreeService` for `BlockPreValidated`.
+    pub block_tree_sender: UnboundedSender<Traced<BlockTreeServiceMessage>>,
+    /// Channel to the gossip broadcaster for validated headers.
+    pub gossip_broadcast_sender: UnboundedSender<Traced<GossipBroadcastMessageV2>>,
+    /// Channel to `ValidationService` for pre-validated ingress signers.
+    pub validation_service_sender: UnboundedSender<Traced<ValidationServiceMessage>>,
 }
 
 impl BlockDiscoveryServiceInner {
@@ -375,7 +380,7 @@ impl BlockDiscoveryServiceInner {
         let config = self.config.clone();
         let db = self.db.clone();
         let epoch_config = self.config.consensus.epoch.clone();
-        let block_tree_sender = self.service_senders.block_tree.clone();
+        let block_tree_sender = self.block_tree_sender.clone();
         let blocks_in_epoch = epoch_config.num_blocks_in_epoch;
 
         let is_epoch_block =
@@ -393,7 +398,7 @@ impl BlockDiscoveryServiceInner {
             is_epoch_block
         );
 
-        let gossip_sender = self.service_senders.gossip_broadcast.clone();
+        let gossip_sender = self.gossip_broadcast_sender.clone();
         let reward_curve = Arc::clone(&self.reward_curve);
         let mempool_config = self.config.consensus.mempool.clone();
 
@@ -817,12 +822,11 @@ impl BlockDiscoveryServiceInner {
 
         match validation_result {
             Ok(validated_ingress_signers) => {
-                let _ = self
-                    .service_senders
-                    .validation_service
-                    .send_traced(crate::validation_service::ValidationServiceMessage::StoreValidatedIngressSigners(
+                let _ = self.validation_service_sender.send_traced(
+                    ValidationServiceMessage::StoreValidatedIngressSigners(
                         validated_ingress_signers,
-                    ));
+                    ),
+                );
                 // Check if we've reached the end of an epoch and should finalize commitments
 
                 let (epoch_snapshot, mut parent_commitment_snapshot) = {
@@ -1369,7 +1373,6 @@ mod data_tx_lookup_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn swapped_ledgers_over_cap_is_rejected_before_post_cap_work() -> eyre::Result<()> {
         use crate::mempool_service::{AtomicMempoolState, create_state};
-        use crate::services::ServiceSenders;
         use irys_domain::{BlockIndex, BlockTree, BlockTreeReadGuard};
         use irys_reward_curve::HalvingCurve;
         use irys_testing_utils::IrysBlockHeaderTestExt as _;
@@ -1426,7 +1429,7 @@ mod data_tx_lookup_tests {
         ))));
         let mempool_guard =
             MempoolReadGuard::new(AtomicMempoolState::new(create_state(&config.mempool, &[])));
-        let (service_senders, _receivers) = ServiceSenders::new();
+        let (service_senders, _receivers) = crate::services::ServiceSenders::new();
         let validator = BlockDiscoveryServiceInner {
             block_index_guard,
             block_tree_guard,
@@ -1442,7 +1445,9 @@ mod data_tx_lookup_tests {
                 0,
                 Arc::new(AtomicBool::new(false)),
             )))),
-            service_senders,
+            block_tree_sender: service_senders.block_tree.clone(),
+            gossip_broadcast_sender: service_senders.gossip_broadcast.clone(),
+            validation_service_sender: service_senders.validation_service.clone(),
             config,
         };
 
@@ -1491,7 +1496,6 @@ mod data_tx_lookup_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn promotion_discovery_ignores_node_local_cached_data() -> eyre::Result<()> {
         use crate::mempool_service::{AtomicMempoolState, create_state};
-        use crate::services::ServiceSenders;
         use irys_database::{
             db::DatabaseProviderCacheExt as _, db_cache::CachedDataRoot, tables::CachedDataRoots,
         };
@@ -1610,7 +1614,7 @@ mod data_tx_lookup_tests {
             let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
             let mempool_state = AtomicMempoolState::new(create_state(&config.mempool, &[]));
             let mempool_guard = MempoolReadGuard::new(mempool_state);
-            let (service_senders, _receivers) = ServiceSenders::new();
+            let (service_senders, _receivers) = crate::services::ServiceSenders::new();
             let vdf_steps_guard = VdfStateReadonly::new(Arc::new(RwLock::new(VdfState::new(
                 10,
                 0,
@@ -1631,7 +1635,9 @@ mod data_tx_lookup_tests {
                 reward_curve,
                 db,
                 vdf_steps_guard,
-                service_senders,
+                block_tree_sender: service_senders.block_tree.clone(),
+                gossip_broadcast_sender: service_senders.gossip_broadcast.clone(),
+                validation_service_sender: service_senders.validation_service.clone(),
             })
         };
 
@@ -1670,5 +1676,114 @@ mod data_tx_lookup_tests {
             "validator without CachedDataRoot must reach the same verdict; got {verdict_without_cdr:?}"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn block_discovery_handle_serializes_survives_caller_drop_and_drains_on_shutdown() {
+        let handle = BlockDiscoveryHandle::new_uninitialized();
+
+        // 1. Start work item 1, wait until it enters the critical section, then drop the caller.
+        let (entered1_tx, entered1_rx) = oneshot::channel();
+        let (release1_tx, release1_rx) = oneshot::channel();
+        let (finished1_tx, finished1_rx) = oneshot::channel();
+        let handle1 = handle.clone();
+        let mut caller1 = Box::pin(handle1.run_serialized(move || async move {
+            let _ = entered1_tx.send(());
+            let _ = release1_rx.await;
+            let _ = finished1_tx.send(());
+            Ok(())
+        }));
+
+        // Poll caller1 until work item 1 holds the gate and has spawned its detached task.
+        tokio::select! {
+            _ = &mut caller1 => panic!("caller1 should wait for release1"),
+            _ = entered1_rx => {}
+        }
+        // Drop caller1 before work item 1 finishes (simulating caller cancellation).
+        drop(caller1);
+
+        // 2. While item 1 is still in flight, item 2 must queue behind the serialization gate.
+        let started2 = Arc::new(AtomicBool::new(false));
+        let started2_clone = Arc::clone(&started2);
+        let handle2 = handle.clone();
+        let caller2 = tokio::spawn(async move {
+            handle2
+                .run_serialized(move || async move {
+                    started2_clone.store(true, Ordering::Release);
+                    Ok(())
+                })
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !started2.load(Ordering::Acquire),
+            "second caller must not run concurrently while first discovery task is in flight"
+        );
+
+        // Release item 1: it must still run to completion even though caller1 was dropped,
+        // and only then allow caller2 to execute.
+        let _ = release1_tx.send(());
+        finished1_rx
+            .await
+            .expect("accepted discovery task must complete even after caller is dropped");
+        caller2
+            .await
+            .expect("caller2 join")
+            .expect("caller2 should succeed after item 1 completes");
+        assert!(started2.load(Ordering::Acquire));
+
+        // 3. Shutdown drains in-flight work and rejects new callers with ShuttingDown.
+        let (entered3_tx, entered3_rx) = oneshot::channel();
+        let (release3_tx, release3_rx) = oneshot::channel();
+        let handle3 = handle.clone();
+        let caller3 = tokio::spawn(async move {
+            handle3
+                .run_serialized(move || async move {
+                    let _ = entered3_tx.send(());
+                    let _ = release3_rx.await;
+                    Ok(())
+                })
+                .await
+        });
+        entered3_rx.await.expect("item 3 entered");
+
+        let handle_shutdown = handle.clone();
+        let shutdown_task = tokio::spawn(async move { handle_shutdown.shutdown().await });
+        tokio::task::yield_now().await;
+        assert!(
+            !shutdown_task.is_finished(),
+            "shutdown must wait for in-flight discovery work to drain"
+        );
+
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+
+        // New calls during/after shutdown are rejected immediately.
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.test_sign();
+        let block = Arc::new(
+            SealedBlock::new(
+                header.clone(),
+                BlockBody {
+                    block_hash: header.block_hash,
+                    data_transactions: vec![],
+                    commitment_transactions: vec![],
+                },
+            )
+            .expect("sealed block"),
+        );
+        let rejected = handle.handle_block(block, true).await;
+        assert!(matches!(
+            rejected,
+            Err(BlockDiscoveryError::InternalError(
+                BlockDiscoveryInternalError::ShuttingDown
+            ))
+        ));
+
+        let _ = release3_tx.send(());
+        caller3
+            .await
+            .expect("caller3 join")
+            .expect("in-flight item 3 completes cleanly");
+        shutdown_task.await.expect("shutdown completes after drain");
     }
 }

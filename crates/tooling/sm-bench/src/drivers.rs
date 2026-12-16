@@ -7,9 +7,7 @@
 //!
 //! The write path does not check chunk proofs. Payloads are synthetic: a
 //! 64-byte data path (the shape of a two-hash v2 chunk proof) and a repeated
-//! `0x5A` body. `index_transaction_data`
-//! also inserts a body-migration row; the driver that indexed the tx settles
-//! that row after every chunk of the tx is durable.
+//! `0x5A` body.
 //!
 //! Durable means `is_data_chunk_durable_at`, which is true only after the
 //! packed bytes are synced and the interval is `Data`. The queued-write
@@ -25,8 +23,8 @@
 //! next commit while those chunks are paced. Production indexes on the chunk
 //! migration service and writes bodies on another task.
 
-use irys_types::{DataCommitment, DataRoot};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use irys_types::DataRoot;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -248,21 +246,6 @@ fn migration_tx_chunks(span_limit: u32, room: u32, open_len: u32) -> u32 {
     span_limit.max(32).min(room).min(open_len)
 }
 
-/// Drop leftover body-migration rows. A resumed run keeps the Data prefix and
-/// does not finish a tx that a crashed process indexed only in part.
-pub(crate) fn purge_migrations(
-    module: &StorageModule,
-    partition_chunks: u32,
-) -> eyre::Result<usize> {
-    if partition_chunks == 0 {
-        return Ok(0);
-    }
-    module.purge_pending_body_migrations_in_range(
-        PartitionChunkOffset::from(0_u32),
-        PartitionChunkOffset::from(partition_chunks - 1),
-    )
-}
-
 pub(crate) fn note_fatal(io: &BenchIo, message: impl Into<String>) {
     let message = message.into();
     let mut guard = io
@@ -325,35 +308,6 @@ impl<'a> BusyFlag<'a> {
 impl Drop for BusyFlag<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
-    }
-}
-
-struct Settle {
-    left: Arc<AtomicU32>,
-    failed: Arc<AtomicBool>,
-    module: Arc<StorageModule>,
-    io: Arc<BenchIo>,
-    kind: Kind,
-    key: PartitionChunkOffset,
-    data_commitment: DataCommitment,
-}
-
-impl Drop for Settle {
-    fn drop(&mut self) {
-        let previous = self.left.fetch_sub(1, Ordering::AcqRel);
-        if previous != 1 || self.failed.load(Ordering::Acquire) {
-            return;
-        }
-        let started = std::time::Instant::now();
-        let settled =
-            self.module
-                .settle_pending_body_migration(self.key, self.data_commitment, BLOCK_HEIGHT);
-        record_phase(&self.io, self.kind, PhaseName::Settle, started.elapsed());
-        match settled {
-            Ok(true) => {}
-            Ok(false) => note_fatal(&self.io, "settle found no matching body-migration row"),
-            Err(error) => note_fatal(&self.io, format!("settle failed: {error}")),
-        }
     }
 }
 
@@ -458,7 +412,6 @@ fn add_us(
 
 enum PhaseName {
     TxReg,
-    Settle,
     Enqueue,
     Durable,
 }
@@ -468,7 +421,6 @@ fn record_phase(io: &BenchIo, kind: Kind, phase: PhaseName, took: Duration) {
     with_bucket(io, kind, |bucket| {
         let slot = match phase {
             PhaseName::TxReg => &mut bucket.txreg,
-            PhaseName::Settle => &mut bucket.settle,
             PhaseName::Enqueue => &mut bucket.enqueue_lat,
             PhaseName::Durable => &mut bucket.durable_wait,
         };
@@ -696,16 +648,6 @@ struct BuiltTx {
     range: LedgerChunkRange,
 }
 
-/// The key the module writes for a bench tx: its root and size under the
-/// module geometry.
-fn bench_commitment(io: &BenchIo, root: H256, data_size: u64) -> DataCommitment {
-    irys_types::data_tree::data_commitment(
-        &io.module.config.data_tree_geometry(),
-        DataRoot(root),
-        data_size,
-    )
-}
-
 fn build_tx(tag: &[u8], start: u32, chunks: u32, chunk_size: u64) -> BuiltTx {
     let root = keyed(tag, u64::from(start));
     let data_size = u64::from(chunks).saturating_mul(chunk_size);
@@ -807,40 +749,20 @@ impl Drop for Prefetch {
     }
 }
 
-/// Drop an indexed tx the generator will not write. The body-migration row is
-/// removed. The data-commitment and tx-path rows from that commit stay.
+/// Drop an indexed tx the generator will not write. The data-commitment and
+/// tx-path rows from that commit stay.
 async fn undo_prefetch(io: &BenchIo, task: Prefetch) {
-    let prepared = match task.join().await {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            note_fatal(io, format!("prefetch index failed: {error}"));
-            return;
-        }
-    };
-    let module = Arc::clone(&io.module);
-    let key = PartitionChunkOffset::from(prepared.start);
-    let data_commitment = bench_commitment(
-        io,
-        prepared.root,
-        u64::from(prepared.chunks).saturating_mul(io.chunk_size),
-    );
-    let started = std::time::Instant::now();
-    let settled = tokio::task::spawn_blocking(move || {
-        module.settle_pending_body_migration(key, data_commitment, BLOCK_HEIGHT)
-    })
-    .await;
-    record_phase(io, Kind::Ingest, PhaseName::Settle, started.elapsed());
-    match settled {
-        Ok(Ok(true)) => {
+    match task.join().await {
+        Ok(prepared) => {
             tracing::info!(
                 start = prepared.start,
                 chunks = prepared.chunks,
                 "dropped a prefetched ingest tx at a step boundary"
             );
         }
-        Ok(Ok(false)) => note_fatal(io, "prefetch settle found no body-migration row"),
-        Ok(Err(error)) => note_fatal(io, format!("prefetch settle failed: {error}")),
-        Err(error) => note_fatal(io, format!("prefetch settle panicked: {error}")),
+        Err(error) => {
+            note_fatal(io, format!("prefetch index failed: {error}"));
+        }
     }
 }
 
@@ -1213,8 +1135,6 @@ async fn write_tx(
         record_txreg_wait(io, kind, started.elapsed());
         root
     };
-    let failed = Arc::new(AtomicBool::new(false));
-    let left = Arc::new(AtomicU32::new(chunks));
     let data_size = u64::from(chunks).saturating_mul(io.chunk_size);
     let mut positions: Vec<u32> = (0..chunks).collect();
     if !migration && io.shuffle_ingest {
@@ -1228,7 +1148,6 @@ async fn write_tx(
     let span = u32::try_from(io.span_limit).unwrap_or(u32::MAX).max(1);
     while cursor < chunks {
         if stopped(stop) || fatal_reason(io).is_some() {
-            failed.store(true, Ordering::Release);
             break;
         }
         let n = if migration {
@@ -1238,11 +1157,9 @@ async fn write_tx(
         };
         let batch_bytes = u64::from(n).saturating_mul(io.chunk_size);
         if !pace_bytes(io, kind, pacer, batch_bytes, mib_s, stop).await {
-            failed.store(true, Ordering::Release);
             break;
         }
         if migration && !wait_ceiling(io, batch_bytes, stop).await {
-            failed.store(true, Ordering::Release);
             break;
         }
         let gen_started = std::time::Instant::now();
@@ -1270,19 +1187,7 @@ async fn write_tx(
                 .map_err(|error| eyre!("deposit task panicked: {error}"))?
                 .map_err(|error| eyre!("deposit failed: {error}"))?;
             record_phase(io, kind, PhaseName::Enqueue, enqueued_at.elapsed());
-            let data_commitment = bench_commitment(io, root, data_size);
-            if !spawn_migration_waits(
-                io,
-                kind,
-                &failed,
-                &left,
-                start,
-                data_commitment,
-                n,
-                was_data,
-                items,
-            )? {
-                failed.store(true, Ordering::Release);
+            if !spawn_migration_waits(io, kind, n, was_data, items)? {
                 break;
             }
         } else {
@@ -1294,7 +1199,6 @@ async fn write_tx(
             };
             let permit = match wait_permit(io, kind, permits, stop).await? {
                 PermitWait::Stopped => {
-                    failed.store(true, Ordering::Release);
                     break;
                 }
                 PermitWait::Ready(permit) => permit,
@@ -1302,18 +1206,7 @@ async fn write_tx(
             record_enqueued(io, kind, io.chunk_size);
             io.ingest_inflight.fetch_add(1, Ordering::AcqRel);
             let lease = PermitLease::take(io);
-            spawn_ingest_wait(
-                Arc::clone(io),
-                permit,
-                lease,
-                kind,
-                Arc::clone(&failed),
-                Arc::clone(&left),
-                start,
-                bench_commitment(io, root, data_size),
-                part,
-                chunk,
-            );
+            spawn_ingest_wait(Arc::clone(io), permit, lease, kind, part, chunk);
         }
         cursor = cursor.saturating_add(n);
     }
@@ -1323,10 +1216,6 @@ async fn write_tx(
 fn spawn_migration_waits(
     io: &Arc<BenchIo>,
     kind: Kind,
-    failed: &Arc<AtomicBool>,
-    left: &Arc<AtomicU32>,
-    key: u32,
-    data_commitment: DataCommitment,
     expected: u32,
     was_data: Vec<bool>,
     items: Vec<BatchEnqueueItem>,
@@ -1336,24 +1225,20 @@ fn spawn_migration_waits(
         match item {
             BatchEnqueueItem::Queued(found) if found.len() == 1 => offsets.push(found[0]),
             BatchEnqueueItem::Queued(_) => {
-                failed.store(true, Ordering::Release);
                 note_fatal(io, "migration chunk mapped to more than one offset");
                 return Ok(false);
             }
             BatchEnqueueItem::NotQueued => {
-                failed.store(true, Ordering::Release);
                 note_fatal(io, "migration chunk was not queued");
                 return Ok(false);
             }
             BatchEnqueueItem::DataRootNotFound => {
-                failed.store(true, Ordering::Release);
                 note_fatal(io, "migration data root is missing from the index");
                 return Ok(false);
             }
         }
     }
     if u32::try_from(offsets.len()).unwrap_or(u32::MAX) != expected {
-        failed.store(true, Ordering::Release);
         note_fatal(
             io,
             format!(
@@ -1367,22 +1252,10 @@ fn spawn_migration_waits(
         record_enqueued(io, kind, io.chunk_size);
         io.migration_inflight.fetch_add(1, Ordering::AcqRel);
         let io = Arc::clone(io);
-        let failed = Arc::clone(failed);
-        let left = Arc::clone(left);
         tokio::spawn(async move {
             let _inflight = Inflight(&io.migration_inflight);
-            let _settle = Settle {
-                left,
-                failed: Arc::clone(&failed),
-                module: Arc::clone(&io.module),
-                io: Arc::clone(&io),
-                kind: Kind::Migration,
-                key: PartitionChunkOffset::from(key),
-                data_commitment,
-            };
             let started = std::time::Instant::now();
             if let Err(error) = wait_durable(&io.module, offset).await {
-                failed.store(true, Ordering::Release);
                 note_fatal(&io, format!("migration chunk {offset}: {error}"));
                 return;
             }
@@ -1402,10 +1275,6 @@ fn spawn_ingest_wait(
     permit: tokio::sync::OwnedSemaphorePermit,
     lease: PermitLease,
     kind: Kind,
-    failed: Arc<AtomicBool>,
-    left: Arc<AtomicU32>,
-    key: u32,
-    data_commitment: DataCommitment,
     offset: PartitionChunkOffset,
     chunk: UnpackedChunk,
 ) {
@@ -1413,28 +1282,17 @@ fn spawn_ingest_wait(
         let _permit = permit;
         let _lease = lease;
         let _inflight = Inflight(&io.ingest_inflight);
-        let _settle = Settle {
-            left,
-            failed: Arc::clone(&failed),
-            module: Arc::clone(&io.module),
-            io: Arc::clone(&io),
-            kind,
-            key: PartitionChunkOffset::from(key),
-            data_commitment,
-        };
         let started = std::time::Instant::now();
         // Occupy returns success when the offset is already Data. Count the
         // durable bytes only when this write is the one that fills it.
         let was_data = io.module.get_chunk_type(&offset) == Some(ChunkType::Data);
         if let Err(error) = io.module.write_data_chunk_queued(&chunk).await {
-            failed.store(true, Ordering::Release);
             note_fatal(&io, format!("ingest chunk {offset}: {error}"));
             return;
         }
         record_phase(&io, kind, PhaseName::Enqueue, started.elapsed());
         let durable_at = std::time::Instant::now();
         if let Err(error) = wait_durable(&io.module, offset).await {
-            failed.store(true, Ordering::Release);
             note_fatal(&io, format!("ingest chunk {offset}: {error}"));
             return;
         }
@@ -1607,8 +1465,7 @@ mod tests {
             durable_headroom_permille: 1000,
             recall_direct_io: false,
             recall_offset_chunks: 0,
-            // MDBX-SUBMODULE-INDEX: retarget this open at BenchIndex::Rocks. The check is not MDBX-specific.
-            index: irys_domain::BenchIndex::Mdbx,
+            index: irys_domain::BenchIndex::Rocks(irys_database::submodule::RocksTuning::baseline()),
             index_group_commit: 0,
         })
         .unwrap_or_else(|error| panic!("open {}: {error:#}", dir.display()))

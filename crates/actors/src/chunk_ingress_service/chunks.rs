@@ -1,31 +1,32 @@
 use super::ChunkIngressServiceInner;
 use super::ingress_proofs::{
-    IngressProofGenerationError, generate_and_store_ingress_proof_from_chunk_roots,
+    IngressProofGenerationError, ProofContext, ProofTarget,
+    generate_and_store_ingress_proof_from_chunk_roots,
 };
+#[cfg(test)]
+use super::ingress_proofs::{find_reusable_ingress_root, store_ingress_proof_with_retry};
 use super::metrics::{
     record_cache_commit_duration, record_chunk_duplicate, record_chunk_error,
     record_chunk_ingested, record_enqueue_duration, record_flush_failure,
     record_module_write_skipped, record_validation_duration,
 };
 use super::{ChunkIngressMessage, ChunkIngressSource};
+use crate::ingress_proof_coverage::{held_upload_intervals, range_is_held};
 
 use irys_data_tree::{SizeError, VerifyError};
 use irys_database::db::DatabaseProviderCacheExt as _;
-use irys_database::tables::{
-    CachedChunksIndex, CachedDataRoots, IngressProofSubKey, IngressProofs,
-};
+use irys_database::tables::CachedChunksIndex;
 use irys_database::{CacheChunkOutcome, DatabaseProvider};
-use irys_domain::{BatchEnqueueItem, StorageModule, StorageModulesReadGuard, WriteDataChunkError};
+use irys_domain::{StorageModule, StorageModulesReadGuard, WriteDataChunkError};
 use irys_types::gossip::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2};
 use irys_types::{
     ChunkKey, DataCommitment, H256, IngressProof, SendTraced as _, chunk::UnpackedChunk,
-    data_tree::verify_data_chunk, irys::IrysSigner,
+    data_tree::verify_data_chunk,
 };
 use irys_utils::ElapsedMs as _;
 use lru::LruCache;
-use reth::revm::primitives::alloy_primitives::ChainId;
 use reth_db::cursor::DbDupCursorRO as _;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -66,6 +67,12 @@ impl IngressProofReadinessScheduler {
         scheduler
     }
 
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, BTreeSet<DataCommitment>> {
+        self.pending
+            .lock()
+            .expect("readiness pending set lock poisoned")
+    }
+
     /// Queue one distinct commitment. Capacity is reserved before insertion,
     /// so the pending set cannot exceed the channel's fixed bound. A full set
     /// backpressures the chunk handler: there is no next-chunk trigger after a
@@ -77,11 +84,7 @@ impl IngressProofReadinessScheduler {
         data_commitment: DataCommitment,
     ) {
         if generation_state.record_pending_root_check_if_active(data_commitment)
-            || self
-                .pending
-                .lock()
-                .expect("readiness pending set lock poisoned")
-                .contains(&data_commitment)
+            || self.lock_pending().contains(&data_commitment)
         {
             return;
         }
@@ -95,14 +98,9 @@ impl IngressProofReadinessScheduler {
         };
 
         // State may have changed while capacity applied backpressure.
-        if generation_state.record_pending_root_check_if_active(data_commitment) {
-            return;
-        }
-        let mut pending = self
-            .pending
-            .lock()
-            .expect("readiness pending set lock poisoned");
-        if !pending.insert(data_commitment) {
+        if generation_state.record_pending_root_check_if_active(data_commitment)
+            || !self.lock_pending().insert(data_commitment)
+        {
             return;
         }
         permit.send(data_commitment);
@@ -118,10 +116,7 @@ impl IngressProofReadinessScheduler {
     }
 
     fn remove_pending(&self, data_commitment: DataCommitment) {
-        self.pending
-            .lock()
-            .expect("readiness pending set lock poisoned")
-            .remove(&data_commitment);
+        self.lock_pending().remove(&data_commitment);
     }
 
     pub(super) fn shutdown(&self) {
@@ -310,10 +305,16 @@ enum ModuleWriteOutcome {
     InFlight,
 }
 
-async fn write_chunk_to_assigned_modules(
+/// Delivers `chunk` to each assigned storage module using `policy`:
+/// - [`ModuleWritePolicy::Await`]: awaits disk-lane packing.
+/// - [`ModuleWritePolicy::Enqueue`]: publishes to each assigned module's disk lane
+///   without waiting for the sweep. A module at its pending-memory ceiling is
+///   skipped: the body stays in the chunk cache, and data sync writes it from there.
+async fn deliver_chunk_to_assigned_modules(
     modules: &[Arc<StorageModule>],
     chunk: &UnpackedChunk,
     placement_is_known: bool,
+    policy: ModuleWritePolicy,
 ) -> Result<ModuleWriteOutcome, ChunkIngressError> {
     let mut wrote_any = false;
     let mut paused = false;
@@ -328,8 +329,64 @@ async fn write_chunk_to_assigned_modules(
             }
         });
         #[cfg(test)]
-        if let Some(barrier) = MODULE_WRITE_BARRIER.with(|barrier| barrier.borrow().clone()) {
+        if policy == ModuleWritePolicy::Await
+            && let Some(barrier) = MODULE_WRITE_BARRIER.with(|barrier| barrier.borrow().clone())
+        {
             barrier.wait().await;
+        }
+        let module_write_err = |sm_id: usize, action: &str, error: WriteDataChunkError| {
+            error!(
+                "Failed to {action} chunk data_root {:?} tx_offset {} on storage_module {}: {:?}",
+                chunk.data_root, chunk.tx_offset, sm_id, error
+            );
+            ChunkIngressError::Critical(CriticalChunkIngressError::Other(format!(
+                "Failed to write chunk to storage_module {sm_id}"
+            )))
+        };
+        if policy == ModuleWritePolicy::Enqueue {
+            match sm.enqueue_ingress_chunk(chunk) {
+                Ok(irys_domain::IngressEnqueueOutcome::Queued) => {
+                    checked_any = true;
+                    wrote_any = true;
+                }
+                Ok(irys_domain::IngressEnqueueOutcome::NotWriteable {
+                    in_flight: module_in_flight,
+                }) => {
+                    checked_any = true;
+                    if module_in_flight {
+                        in_flight = true;
+                    }
+                }
+                Ok(irys_domain::IngressEnqueueOutcome::AtMemoryCeiling) => {
+                    checked_any = true;
+                    record_module_write_skipped();
+                    debug!(
+                        storage_module = sm.id,
+                        data_root = %chunk.data_root,
+                        tx_offset = %chunk.tx_offset,
+                        "storage module at its pending-memory ceiling; leaving the body to data sync"
+                    );
+                    paused = true;
+                }
+                Ok(irys_domain::IngressEnqueueOutcome::WritesPaused) => {
+                    checked_any = true;
+                    paused = true;
+                }
+                Err(irys_domain::IngressEnqueueError::Lookup(error)) => {
+                    skipped_any = true;
+                    warn!(
+                        ?error,
+                        storage_module = sm.id,
+                        data_root = ?chunk.data_root,
+                        tx_offset = %chunk.tx_offset,
+                        "Skipping storage module whose writeable offsets could not be resolved"
+                    );
+                }
+                Err(irys_domain::IngressEnqueueError::Write(error)) => {
+                    return Err(module_write_err(sm.id, "queue", error));
+                }
+            }
+            continue;
         }
         let writeable_offsets = match sm.get_writeable_offsets(chunk) {
             Ok(offsets) => {
@@ -367,18 +424,7 @@ async fn write_chunk_to_assigned_modules(
             Err(WriteDataChunkError::Backpressure) => {
                 return Err(AdvisoryChunkIngressError::Overloaded.into());
             }
-            Err(error) => {
-                error!(
-                    "Failed to write chunk data_root {:?} tx_offset {} to storage_module {}: {:?}",
-                    chunk.data_root, chunk.tx_offset, sm.id, error
-                );
-                return Err(ChunkIngressError::Critical(
-                    CriticalChunkIngressError::Other(format!(
-                        "Failed to write chunk to storage_module {}",
-                        sm.id
-                    )),
-                ));
-            }
+            Err(error) => return Err(module_write_err(sm.id, "write", error)),
         }
     }
     if skipped_any && !checked_any {
@@ -387,7 +433,7 @@ async fn write_chunk_to_assigned_modules(
         ));
     }
     if skipped_any {
-        // Keep the writes that landed. The caller retries the skipped module.
+        // Keep the writes/enqueues that landed. The caller retries the skipped module.
         return Err(AdvisoryChunkIngressError::PartialWrite.into());
     }
     if in_flight {
@@ -411,112 +457,35 @@ async fn write_chunk_to_assigned_modules(
     })
 }
 
-/// Publishes the body to each assigned module's disk lane and returns
-/// without waiting for the sweep. A module at its pending-memory ceiling is
-/// skipped: the body stays in the chunk cache, and data sync writes it from
-/// there. Outcomes otherwise match [`write_chunk_to_assigned_modules`].
+#[cfg(test)]
+async fn write_chunk_to_assigned_modules(
+    modules: &[Arc<StorageModule>],
+    chunk: &UnpackedChunk,
+    placement_is_known: bool,
+) -> Result<ModuleWriteOutcome, ChunkIngressError> {
+    deliver_chunk_to_assigned_modules(modules, chunk, placement_is_known, ModuleWritePolicy::Await)
+        .await
+}
+
+#[cfg(test)]
 fn enqueue_chunk_to_assigned_modules(
     modules: &[Arc<StorageModule>],
     chunk: &UnpackedChunk,
     placement_is_known: bool,
 ) -> Result<ModuleWriteOutcome, ChunkIngressError> {
-    let mut queued_any = false;
-    let mut paused = false;
-    let mut in_flight = false;
-    let mut checked_any = false;
-    let mut skipped_any = false;
-    for sm in modules {
-        #[cfg(test)]
-        tests::MODULE_WRITE_OBSERVER.with(|observer| {
-            if let Some(observer) = observer.borrow().as_ref() {
-                observer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-        let writeable_offsets = match sm.get_writeable_offsets(chunk) {
-            Ok(offsets) => {
-                checked_any = true;
-                offsets
-            }
-            Err(error) => {
-                skipped_any = true;
-                warn!(
-                    ?error,
-                    storage_module = sm.id,
-                    data_root = ?chunk.data_root,
-                    tx_offset = %chunk.tx_offset,
-                    "Skipping storage module whose writeable offsets could not be resolved"
-                );
-                continue;
-            }
-        };
-        if writeable_offsets.is_empty() {
-            if sm.has_in_flight_index_for(chunk) {
-                in_flight = true;
-            }
-            continue;
-        }
-        if sm.pending_write_bytes() >= sm.pending_memory_ceiling_bytes() {
-            record_module_write_skipped();
-            debug!(
-                storage_module = sm.id,
-                data_root = %chunk.data_root,
-                tx_offset = %chunk.tx_offset,
-                "storage module at its pending-memory ceiling; leaving the body to data sync"
-            );
-            paused = true;
-            continue;
-        }
-        let enqueued = sm
-            .enqueue_ingress_batch(std::slice::from_ref(chunk))
-            .and_then(|items| match items.into_iter().next() {
-                Some(BatchEnqueueItem::DataRootNotFound) => {
-                    Err(WriteDataChunkError::DataRootNotFound)
-                }
-                item => Ok(item),
-            });
-        match enqueued {
-            Ok(Some(BatchEnqueueItem::Queued(_))) => queued_any = true,
-            // Another writer took the placement after the offset check.
-            Ok(_) => in_flight = true,
-            Err(WriteDataChunkError::WritesPaused) => paused = true,
-            Err(error) => {
-                error!(
-                    "Failed to queue chunk data_root {:?} tx_offset {} on storage_module {}: {:?}",
-                    chunk.data_root, chunk.tx_offset, sm.id, error
-                );
-                return Err(ChunkIngressError::Critical(
-                    CriticalChunkIngressError::Other(format!(
-                        "Failed to write chunk to storage_module {}",
-                        sm.id
-                    )),
-                ));
-            }
-        }
+    // Enqueue never awaits; poll once on a noop future context.
+    use std::task::{Context, Poll, Waker};
+    let mut fut = std::pin::pin!(deliver_chunk_to_assigned_modules(
+        modules,
+        chunk,
+        placement_is_known,
+        ModuleWritePolicy::Enqueue,
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(res) => res,
+        Poll::Pending => unreachable!("Enqueue policy never suspends"),
     }
-    if skipped_any && !checked_any {
-        return Err(ChunkIngressError::Critical(
-            CriticalChunkIngressError::DatabaseError,
-        ));
-    }
-    if skipped_any {
-        // Keep the enqueues that landed. The caller retries the skipped module.
-        return Err(AdvisoryChunkIngressError::PartialWrite.into());
-    }
-    if in_flight {
-        debug!(
-            data_root = %chunk.data_root,
-            tx_offset = %chunk.tx_offset,
-            "chunk placement already in flight; retry remains enabled"
-        );
-        return Ok(ModuleWriteOutcome::InFlight);
-    }
-    Ok(if paused {
-        ModuleWriteOutcome::Paused
-    } else if queued_any || placement_is_known {
-        ModuleWriteOutcome::Written
-    } else {
-        ModuleWriteOutcome::NothingToWrite
-    })
 }
 
 /// HTTP API ingest (the only path holding an admission guard) is the
@@ -729,30 +698,28 @@ impl ChunkIngressServiceInner {
                     "Rejecting {kind} chunk for {} at offset {}: data root drain in progress",
                     &data_root, &tx_offset
                 );
-                return Err(AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap.into());
+                Err(AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap.into())
             }
             super::pending_chunks::DrainAdmission::RejectCap { occupied } => {
                 warn!(
                     "Dropping {kind} chunk for {} at offset {}: cache full ({}/{})",
                     &data_root, &tx_offset, occupied, cap
                 );
-                return Err(AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap.into());
+                Err(AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap.into())
             }
-            super::pending_chunks::DrainAdmission::Accept => {
+            super::pending_chunks::DrainAdmission::Idle if current >= cap => {
+                warn!(
+                    "Dropping {kind} chunk for {} at offset {}: cache full ({}/{})",
+                    &data_root, &tx_offset, current, cap
+                );
+                Err(AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap.into())
+            }
+            admission @ (super::pending_chunks::DrainAdmission::Accept
+            | super::pending_chunks::DrainAdmission::Idle) => {
                 pending.put(data_commitment, Arc::unwrap_or_clone(chunk));
-                return Ok(true);
+                Ok(admission == super::pending_chunks::DrainAdmission::Accept)
             }
-            super::pending_chunks::DrainAdmission::Idle => {}
         }
-        if current >= cap {
-            warn!(
-                "Dropping {kind} chunk for {} at offset {}: cache full ({}/{})",
-                &data_root, &tx_offset, current, cap
-            );
-            return Err(AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap.into());
-        }
-        pending.put(data_commitment, Arc::unwrap_or_clone(chunk));
-        Ok(false)
     }
 
     /// Re-ingress chunks popped for one data commitment.
@@ -833,7 +800,7 @@ impl ChunkIngressServiceInner {
         {
             let mut pending = self.pending_chunks.write().await;
             for (chunk, cap_limited) in restore {
-                let chunk = Arc::try_unwrap(chunk).unwrap_or_else(|chunk| (*chunk).clone());
+                let chunk = Arc::unwrap_or_clone(chunk);
                 let tx_offset = chunk.tx_offset;
                 // Cap restores stay within the popped set. A transient error may
                 // add that set on top of chunks that were already parked.
@@ -842,46 +809,33 @@ impl ChunkIngressServiceInner {
                 } else {
                     configured_cap.saturating_add(popped_len).max(popped_len)
                 };
-                if pending.get(&data_commitment).is_none() {
-                    pending.put(data_commitment, chunk);
-                    if cap_limited {
-                        kept_cap_restore = true;
+                if let Some(parked) = pending.get_mut(&data_commitment) {
+                    if parked.peek(&tx_offset).is_none() {
+                        if parked.len() >= ceiling {
+                            warn!(
+                                chunk.data_commitment = %data_commitment,
+                                %tx_offset,
+                                parked = parked.len(),
+                                ceiling,
+                                cap_limited,
+                                "Dropped drained chunk restore: per-root pending ceiling is full"
+                            );
+                            continue;
+                        }
+                        // `LruCache::put` of a new key at capacity evicts a sibling.
+                        // Grow only up to the ceiling so an accepted offset is not evicted.
+                        if parked.len() >= parked.cap().get() {
+                            let new_cap =
+                                std::num::NonZeroUsize::new(parked.len().saturating_add(1))
+                                    .expect("a non-empty cache grows by one slot");
+                            parked.resize(new_cap);
+                        }
                     }
-                    continue;
-                }
-                let parked = pending
-                    .get_mut(&data_commitment)
-                    .expect("pending root present for restore");
-                let already_parked = parked.peek(&tx_offset).is_some();
-                if already_parked {
                     parked.put(tx_offset, chunk);
-                    if cap_limited {
-                        kept_cap_restore = true;
-                    }
-                    continue;
+                } else {
+                    pending.put(data_commitment, chunk);
                 }
-                if parked.len() >= ceiling {
-                    warn!(
-                        chunk.data_commitment = %data_commitment,
-                        %tx_offset,
-                        parked = parked.len(),
-                        ceiling,
-                        cap_limited,
-                        "Dropped drained chunk restore: per-root pending ceiling is full"
-                    );
-                    continue;
-                }
-                // `LruCache::put` of a new key at capacity evicts a sibling.
-                // Grow only up to the ceiling so an accepted offset is not evicted.
-                if parked.len() >= parked.cap().get() {
-                    let new_cap = std::num::NonZeroUsize::new(parked.len().saturating_add(1))
-                        .expect("a non-empty cache grows by one slot");
-                    parked.resize(new_cap);
-                }
-                parked.put(tx_offset, chunk);
-                if cap_limited {
-                    kept_cap_restore = true;
-                }
+                kept_cap_restore |= cap_limited;
             }
             arrived_during_drain = pending.take_arrived_and_clear_drain(&data_commitment);
         }
@@ -1058,71 +1012,51 @@ impl ChunkIngressServiceInner {
             // A failed placement read parks a sent chunk, as before this lookup.
             // An external fetch belongs to an existing placement and must not
             // wait for a header that will never arrive on this node.
-            match self
-                .placement_data_size_by_commitment(data_commitment)
-                .await
-            {
-                Ok(Some(_data_size)) => {
-                    return self
-                        .ingest_placed_chunk(
-                            chunk,
-                            data_commitment,
-                            chunk_len,
-                            chunk_key,
-                            role,
-                            source,
-                            writes,
-                        )
-                        .await;
-                }
-                Ok(None)
-                    if source == ChunkIngressSource::Fetched
-                        && role == PendingDrainRole::External =>
-                {
-                    return Err(AdvisoryChunkIngressError::Other(
-                        "fetched chunk has no local storage placement".to_string(),
-                    )
-                    .into());
-                }
-                Ok(None) => {}
-                Err(error)
-                    if source == ChunkIngressSource::Fetched
-                        && role == PendingDrainRole::External =>
-                {
-                    warn!(
-                        ?error,
-                        chunk.data_commitment = %data_commitment,
-                        "Failed to read storage placements for a fetched chunk"
-                    );
-                    return Err(CriticalChunkIngressError::DatabaseError.into());
-                }
-                Err(error) => warn!(
-                    ?error,
-                    chunk.data_commitment = %data_commitment,
-                    "Failed to read storage placements; parking the chunk"
-                ),
-            }
-
-            // The transaction header can arrive after its chunk.
-            // Park this sent chunk until that header creates the cache row.
-            return self.park_until_header(data_commitment, chunk, role).await;
+            return self
+                .ingest_without_cache_row(
+                    chunk,
+                    data_commitment,
+                    chunk_len,
+                    chunk_key,
+                    role,
+                    source,
+                    writes,
+                    false,
+                    chunk_size,
+                )
+                .await;
         };
 
         // The commitment binds the size, so the cached size is the size this
-        // chunk claims.
+        // chunk claims. Compute the signer leaf immediately after proof
+        // verification while the 256 KiB chunk is still hot in L2 cache, so
+        // the dedicated MDBX writer thread stays purely I/O-bound without
+        // paying a cross-thread `spawn_blocking` hop for ~140 us of SHA-NI.
         let chunk_len = verify_anchored_chunk(
             &geometry,
             data_commitment,
             cached_data_root.data_size,
             chunk.as_ref(),
         )?;
+        let signer_chunk_root =
+            irys_types::generate_signer_chunk_root(&geometry, &chunk.bytes.0, self.ingress_address)
+                .map_err(|error| {
+                    error!(
+                        ?error,
+                        data_root = %chunk.data_root,
+                        tx_offset = %chunk.tx_offset,
+                        "Failed to compute signer chunk root"
+                    );
+                    CriticalChunkIngressError::DatabaseError
+                })?;
 
-        // The background writer batches concurrent MDBX writes, but returns
-        // only after the exact batch containing this chunk commits.
+        // The background writer batches concurrent MDBX writes on a dedicated
+        // blocking thread, returning only after the exact batch containing this
+        // chunk commits.
         let storage_start = Instant::now();
         let queued_write = match self
             .chunk_data_writer
-            .queue_write(Arc::clone(&chunk))
+            .queue_write(Arc::clone(&chunk), signer_chunk_root)
             .instrument(info_span!("chunk.cache_write"))
             .await
         {
@@ -1162,57 +1096,19 @@ impl ChunkIngressServiceInner {
             Ok(CacheChunkOutcome::DataRootGone) => {
                 // The row was present at the read and gone at the commit.
                 // Do not gossip, write a leaf, or schedule a proof.
-                match self
-                    .placement_data_size_by_commitment(data_commitment)
-                    .await
-                {
-                    Ok(Some(_data_size)) => {
-                        return self
-                            .ingest_placed_chunk(
-                                chunk,
-                                data_commitment,
-                                chunk_len,
-                                chunk_key,
-                                role,
-                                source,
-                                writes,
-                            )
-                            .await;
-                    }
-                    Ok(None)
-                        if source == ChunkIngressSource::Fetched
-                            && role == PendingDrainRole::External =>
-                    {
-                        return Err(AdvisoryChunkIngressError::Other(
-                            "fetched chunk has no local storage placement".to_string(),
-                        )
-                        .into());
-                    }
-                    Ok(None) => {
-                        self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
-                        return self.park_until_header(data_commitment, chunk, role).await;
-                    }
-                    Err(error)
-                        if source == ChunkIngressSource::Fetched
-                            && role == PendingDrainRole::External =>
-                    {
-                        warn!(
-                            ?error,
-                            chunk.data_commitment = %data_commitment,
-                            "Failed to read storage placements for a fetched chunk"
-                        );
-                        return Err(CriticalChunkIngressError::DatabaseError.into());
-                    }
-                    Err(error) => {
-                        warn!(
-                            ?error,
-                            chunk.data_commitment = %data_commitment,
-                            "Failed to read storage placements; parking the chunk"
-                        );
-                        self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
-                        return self.park_until_header(data_commitment, chunk, role).await;
-                    }
-                }
+                return self
+                    .ingest_without_cache_row(
+                        chunk,
+                        data_commitment,
+                        chunk_len,
+                        chunk_key,
+                        role,
+                        source,
+                        writes,
+                        true,
+                        chunk_size,
+                    )
+                    .await;
             }
             Ok(CacheChunkOutcome::Written | CacheChunkOutcome::Duplicate) => {}
         }
@@ -1222,21 +1118,9 @@ impl ChunkIngressServiceInner {
         // Write chunk to storage modules that have writeable offsets for this chunk.
         // Note: get_writeable_offsets() only returns offsets within the data_size
         // bounds for the data_root stored at that location in the storage module.
-        // Clone Arcs and drop the modules guard before awaiting SM ACK so a
-        // drain wait does not hold the std RwLock.
-        let modules: Vec<_> = {
-            let guard = self.storage_modules_guard.read();
-            guard.iter().cloned().collect()
-        };
-        let write_result = match writes {
-            ModuleWritePolicy::Await => {
-                write_chunk_to_assigned_modules(&modules, chunk.as_ref(), false)
-                    .instrument(info_span!("chunk.write_storage_modules"))
-                    .await
-            }
-            ModuleWritePolicy::Enqueue => info_span!("chunk.enqueue_storage_modules")
-                .in_scope(|| enqueue_chunk_to_assigned_modules(&modules, chunk.as_ref(), false)),
-        };
+        let write_result = self
+            .deliver_to_assigned_modules(chunk.as_ref(), false, writes)
+            .await;
         remember_after_module_writes(&self.recent_valid_chunks, chunk_key, write_result)
             .await
             .map_err(|error| IngressFailure {
@@ -1272,6 +1156,59 @@ impl ChunkIngressServiceInner {
 
         // Storage-module writes retain their normal batching/striping policy.
         Ok(())
+    }
+
+    /// Fallback path when no `CachedDataRoot` row exists at read time or commit
+    /// time: deliver to local storage placements if any, else reject external
+    /// fetches or park sent chunks until their header arrives.
+    #[expect(clippy::too_many_arguments)]
+    async fn ingest_without_cache_row(
+        &self,
+        chunk: Arc<UnpackedChunk>,
+        data_commitment: DataCommitment,
+        chunk_len: u64,
+        chunk_key: ChunkKey,
+        role: PendingDrainRole,
+        source: ChunkIngressSource,
+        writes: ModuleWritePolicy,
+        check_bounds_before_park: bool,
+        chunk_size: u64,
+    ) -> Result<(), IngressFailure> {
+        let external_fetch =
+            source == ChunkIngressSource::Fetched && role == PendingDrainRole::External;
+        match self.has_storage_placement(data_commitment).await {
+            Ok(true) => {
+                return self
+                    .ingest_placed_chunk(
+                        chunk,
+                        data_commitment,
+                        chunk_len,
+                        chunk_key,
+                        role,
+                        source,
+                        writes,
+                    )
+                    .await;
+            }
+            Ok(false) if external_fetch => {
+                return Err(AdvisoryChunkIngressError::Other(
+                    FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG.to_string(),
+                )
+                .into());
+            }
+            Ok(false) => {}
+            Err(error) if external_fetch => {
+                warn!(?error, chunk.data_commitment = %data_commitment, "Failed to read storage placements for a fetched chunk");
+                return Err(CriticalChunkIngressError::DatabaseError.into());
+            }
+            Err(error) => {
+                warn!(?error, chunk.data_commitment = %data_commitment, "Failed to read storage placements; parking the chunk")
+            }
+        }
+        if check_bounds_before_park {
+            self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
+        }
+        self.park_until_header(data_commitment, chunk, role).await
     }
 
     /// Park `chunk` under `data_commitment` until a header for it arrives,
@@ -1319,30 +1256,38 @@ impl ChunkIngressServiceInner {
         Ok(())
     }
 
-    /// The `data_size` of the first storage placement keyed by
-    /// `data_commitment`. `None` when no module holds one. The key binds the
-    /// size, so every placement under it has the same `data_size`.
-    ///
-    /// A module whose read fails is logged and skipped. The error is returned
-    /// only when no module answered.
-    async fn placement_data_size_by_commitment(
+    /// Clone Arcs and drop the modules guard before awaiting SM ACK so a
+    /// drain wait does not hold the std RwLock.
+    async fn deliver_to_assigned_modules(
         &self,
-        data_commitment: DataCommitment,
-    ) -> eyre::Result<Option<u64>> {
-        let modules: Vec<_> = {
-            let guard = self.storage_modules_guard.read();
-            guard
-                .iter()
-                .filter(|storage_module| {
-                    storage_module
-                        .partition_assignment()
-                        .is_some_and(|assignment| {
-                            assignment.ledger_id.is_some() && assignment.slot_index.is_some()
-                        })
-                })
-                .cloned()
-                .collect()
+        chunk: &UnpackedChunk,
+        placement_is_known: bool,
+        writes: ModuleWritePolicy,
+    ) -> Result<ModuleWriteOutcome, ChunkIngressError> {
+        let modules: Vec<_> = self.storage_modules_guard.read().clone();
+        let span = match writes {
+            ModuleWritePolicy::Await => info_span!("chunk.write_storage_modules"),
+            ModuleWritePolicy::Enqueue => info_span!("chunk.enqueue_storage_modules"),
         };
+        deliver_chunk_to_assigned_modules(&modules, chunk, placement_is_known, writes)
+            .instrument(span)
+            .await
+    }
+
+    /// True when any assigned storage module holds a placement keyed by
+    /// `data_commitment`. A module whose read fails is logged and skipped; an
+    /// error is returned only when no module answered.
+    async fn has_storage_placement(&self, data_commitment: DataCommitment) -> eyre::Result<bool> {
+        let modules: Vec<_> = self
+            .storage_modules_guard
+            .read()
+            .iter()
+            .filter(|sm| {
+                sm.partition_assignment()
+                    .is_some_and(|a| a.ledger_id.is_some() && a.slot_index.is_some())
+            })
+            .cloned()
+            .collect();
 
         #[cfg(test)]
         let faulty_modules =
@@ -1369,8 +1314,8 @@ impl ChunkIngressServiceInner {
                 match read {
                     Ok(placements) => {
                         any_answered = true;
-                        if let Some(placement) = placements.0.first() {
-                            return Ok(Some(placement.data_size));
+                        if !placements.0.is_empty() {
+                            return Ok(true);
                         }
                     }
                     Err(error) => {
@@ -1386,7 +1331,7 @@ impl ChunkIngressServiceInner {
             }
             match last_error {
                 Some(error) if !any_answered => Err(error),
-                _ => Ok(None),
+                _ => Ok(false),
             }
         })
         .await
@@ -1427,22 +1372,10 @@ impl ChunkIngressServiceInner {
         source: ChunkIngressSource,
         writes: ModuleWritePolicy,
     ) -> Result<(), IngressFailure> {
-        // Clone Arcs and drop the modules guard before awaiting SM ACK.
-        // `write_chunk_to_assigned_modules` writes only where this
-        // commitment has a placement.
-        let modules: Vec<_> = {
-            let guard = self.storage_modules_guard.read();
-            guard.iter().cloned().collect()
-        };
-        let outcome = match writes {
-            ModuleWritePolicy::Await => {
-                write_chunk_to_assigned_modules(&modules, chunk.as_ref(), true)
-                    .instrument(info_span!("chunk.write_storage_modules"))
-                    .await?
-            }
-            ModuleWritePolicy::Enqueue => info_span!("chunk.enqueue_storage_modules")
-                .in_scope(|| enqueue_chunk_to_assigned_modules(&modules, chunk.as_ref(), true))?,
-        };
+        // `deliver_to_assigned_modules` writes only where this commitment has a placement.
+        let outcome = self
+            .deliver_to_assigned_modules(chunk.as_ref(), true, writes)
+            .await?;
         match outcome {
             ModuleWriteOutcome::Written => {
                 record_chunk_ingested(chunk_len);
@@ -1522,6 +1455,15 @@ impl ChunkIngressServiceInner {
 }
 
 impl IngressProofReadinessContext {
+    fn proof_ctx(&self) -> ProofContext<'_> {
+        ProofContext {
+            block_tree: &self.block_tree_read_guard,
+            block_index: &self.block_index_guard,
+            db: &self.irys_db,
+            config: &self.config,
+        }
+    }
+
     /// Checks whether an ingress proof should be generated for the given `data_commitment`
     /// and spawns proof generation if all prerequisites are met:
     /// - the CDR-only prerequisites in [`should_skip_ingress_proof_generation`]
@@ -1575,20 +1517,28 @@ impl IngressProofReadinessContext {
 
         let (latest_hash, latest_height, latest_timestamp, epoch_snapshot) = {
             let block_tree = self.block_tree_read_guard.read();
+            let latest = block_tree.get_latest_canonical_entry();
             (
-                block_tree.get_latest_canonical_entry().block_hash(),
-                block_tree.get_latest_canonical_entry().height(),
-                block_tree
-                    .get_latest_canonical_entry()
-                    .header()
-                    .timestamp
-                    .to_secs(),
+                latest.block_hash(),
+                latest.height(),
+                latest.header().timestamp.to_secs(),
                 block_tree.canonical_epoch_snapshot(),
             )
         };
         if !epoch_snapshot.is_staked(local_address) {
             return Ok(());
         }
+        let anchor_expiry = u64::from(
+            self.config
+                .consensus
+                .mempool
+                .ingress_proof_anchor_expiry_depth,
+        );
+        let minimum_usable_anchor_height = latest_height.saturating_sub(anchor_expiry);
+        let live_submit_modules = crate::ingress_proof_coverage::live_submit_modules(
+            &self.storage_modules_guard,
+            &epoch_snapshot,
+        );
         let mut tx_ids = cdr.txid_set.clone();
         tx_ids.sort_unstable();
         tx_ids.dedup();
@@ -1604,15 +1554,13 @@ impl IngressProofReadinessContext {
                     &self.irys_db,
                     &epoch_snapshot,
                 ) {
-                    Ok(placements) => placements,
+                    Ok(placements) if !placements.is_empty() => placements,
+                    Ok(_) => continue,
                     Err(error) => {
                         warn!(%tx_id, ?error, "Skipped ingress proof generation for one transaction");
                         continue;
                     }
                 };
-            if canonical_placements.is_empty() {
-                continue;
-            }
             let assigned_ranges = crate::ingress_proof_coverage::assigned_slot_ranges_to_prove(
                 &self.config,
                 latest_timestamp,
@@ -1621,49 +1569,17 @@ impl IngressProofReadinessContext {
                 &canonical_placements,
             );
 
-            let stored_proofs = match self
-                .irys_db
-                .view_cache_eyre(|tx| irys_database::ingress_proofs_by_tx(tx, tx_id))
-            {
+            let usable_own_proofs = match self.proof_ctx().usable_local_proofs_lenient(
+                tx_id,
+                minimum_usable_anchor_height,
+                latest_height,
+            ) {
                 Ok(proofs) => proofs,
                 Err(error) => {
-                    error!(
-                        ?data_commitment,
-                        %tx_id,
-                        ?error,
-                        "Database error loading ingress proofs"
-                    );
+                    error!(?data_commitment, %tx_id, ?error, "Database error loading ingress proofs");
                     continue;
                 }
             };
-            let anchor_expiry = u64::from(
-                self.config
-                    .consensus
-                    .mempool
-                    .ingress_proof_anchor_expiry_depth,
-            );
-            let minimum_usable_anchor_height = latest_height.saturating_sub(anchor_expiry);
-            let mut usable_own_proofs = Vec::new();
-            for (_, compact) in stored_proofs {
-                if compact.address != local_address {
-                    continue;
-                }
-                let anchor_height = match crate::anchor_validation::get_anchor_height(
-                    &self.block_tree_read_guard,
-                    &self.irys_db,
-                    compact.proof.anchor,
-                    true,
-                ) {
-                    Ok(height) => height,
-                    Err(error) => {
-                        warn!(%tx_id, ?error, "Skipped unreadable stored ingress proof");
-                        continue;
-                    }
-                };
-                if anchor_height.is_some_and(|height| height >= minimum_usable_anchor_height) {
-                    usable_own_proofs.push(compact.proof.clone());
-                }
-            }
             let assigned_units = assigned_ranges
                 .iter()
                 .map(|range| (range.chunk_start, range.chunk_end))
@@ -1673,31 +1589,29 @@ impl IngressProofReadinessContext {
                     })
                 })
                 .collect::<BTreeSet<_>>();
-            let live_submit_modules = crate::ingress_proof_coverage::live_submit_modules(
-                &self.storage_modules_guard,
-                &epoch_snapshot,
-            );
 
             let mut complete_units = Vec::new();
-            for &(chunk_start, chunk_end) in &assigned_units {
-                #[cfg(test)]
-                self.ingress_proof_generation_state
-                    .record_assigned_range_check();
-                let held = match held_upload_intervals(
+            let check_range_held =
+                |chunk_start: u32, chunk_end: u32, label: &str| match held_upload_intervals(
                     &self.irys_db,
                     &live_submit_modules,
                     data_commitment,
                     &canonical_placements,
                     chunk_start,
                     chunk_end,
+                    None,
                 ) {
-                    Ok(held) => held,
+                    Ok(held) => range_is_held(&held, chunk_start, chunk_end),
                     Err(error) => {
-                        warn!(%tx_id, chunk_start, chunk_end, ?error, "Skipped unreadable held range");
-                        continue;
+                        warn!(%tx_id, chunk_start, chunk_end, ?error, "Skipped unreadable {label}");
+                        false
                     }
                 };
-                if range_is_held(&held, chunk_start, chunk_end) {
+            for &(chunk_start, chunk_end) in &assigned_units {
+                #[cfg(test)]
+                self.ingress_proof_generation_state
+                    .record_assigned_range_check();
+                if check_range_held(chunk_start, chunk_end, "held range") {
                     complete_units.push((chunk_start, chunk_end));
                 }
             }
@@ -1706,9 +1620,9 @@ impl IngressProofReadinessContext {
             let own_proof_covers_whole = usable_own_proofs
                 .iter()
                 .any(|proof| proof.chunk_start == 0 && proof.chunk_end >= chunk_count);
-            let assigned_unit_is_whole = assigned_units.contains(&whole_unit);
-            if !own_proof_covers_whole && !assigned_unit_is_whole {
-                let may_be_complete = match whole_upload_may_be_held(
+            if !own_proof_covers_whole
+                && !assigned_units.contains(&whole_unit)
+                && match whole_upload_may_be_held(
                     &self.irys_db,
                     &live_submit_modules,
                     data_commitment,
@@ -1718,30 +1632,15 @@ impl IngressProofReadinessContext {
                     Ok(may_be_complete) => may_be_complete,
                     Err(error) => {
                         warn!(%tx_id, ?error, "Skipped unreadable whole-transaction prefilter");
-                        continue;
+                        false
                     }
-                };
-                if may_be_complete {
-                    #[cfg(test)]
-                    self.ingress_proof_generation_state
-                        .record_whole_range_check();
-                    let held = match held_upload_intervals(
-                        &self.irys_db,
-                        &live_submit_modules,
-                        data_commitment,
-                        &canonical_placements,
-                        0,
-                        chunk_count,
-                    ) {
-                        Ok(held) => held,
-                        Err(error) => {
-                            warn!(%tx_id, ?error, "Skipped unreadable whole-transaction range");
-                            continue;
-                        }
-                    };
-                    if range_is_held(&held, 0, chunk_count) {
-                        complete_units.push((0, chunk_count));
-                    }
+                }
+            {
+                #[cfg(test)]
+                self.ingress_proof_generation_state
+                    .record_whole_range_check();
+                if check_range_held(0, chunk_count, "whole-transaction range") {
+                    complete_units.push(whole_unit);
                 }
             }
 
@@ -1759,76 +1658,66 @@ impl IngressProofReadinessContext {
                 else {
                     continue;
                 };
-                let db = self.irys_db.clone();
-                let block_tree_read_guard = self.block_tree_read_guard.clone();
-                let block_index_guard = self.block_index_guard.clone();
-                let config = self.config.clone();
-                let gossip_sender = self.service_senders.gossip_broadcast.clone();
-                let retry_sender = self.service_senders.chunk_ingress.clone();
-                let generation_state = self.ingress_proof_generation_state.clone();
-                let storage_modules = self.storage_modules_guard.clone();
-                let expected_root = cdr.data_root;
-                let runtime_handle = tokio::runtime::Handle::current();
-                let generate = move || match prepare_upload_proof_material(
-                    &block_tree_read_guard,
-                    &block_index_guard,
-                    &db,
-                    &config,
-                    &storage_modules,
+                let ctx = self.clone();
+                let target = ProofTarget {
                     tx_id,
                     data_commitment,
-                    expected_root,
+                    data_root: cdr.data_root,
                     data_size,
                     chunk_start,
                     chunk_end,
-                    &generation_state,
-                )
-                .and_then(|(copied_root, leaves)| {
-                    generate_and_store_upload_ingress_proof_from_chunk_roots(
-                        &block_tree_read_guard,
-                        &block_index_guard,
-                        &db,
-                        &config,
-                        &storage_modules,
-                        tx_id,
-                        data_commitment,
-                        expected_root,
-                        data_size,
-                        chunk_start,
-                        chunk_end,
-                        copied_root,
-                        leaves,
-                        &gossip_sender,
-                        generation_lease,
-                        || {},
-                        || {},
+                };
+                let runtime_handle = tokio::runtime::Handle::current();
+                let generate = move || {
+                    let proof_ctx = ctx.proof_ctx();
+                    match prepare_upload_proof_material_for(
+                        proof_ctx,
+                        &ctx.storage_modules_guard,
+                        target,
+                        &ctx.ingress_proof_generation_state,
                     )
-                }) {
-                    Ok(_) => generation_state.clear_retries(tx_id),
-                    Err(error) if error.is_benign() => {
-                        debug!(proof.data_commitment = ?data_commitment, "Skipped ingress proof generation: {error}");
-                    }
-                    Err(error) => {
-                        warn!(proof.data_commitment = ?data_commitment, "Failed to generate ingress proof: {error}");
-                        if let Some(delay) = generation_state.reserve_retry(tx_id) {
-                            let retry_state = generation_state.clone();
-                            runtime_handle.spawn(async move {
-                                tokio::time::sleep(delay).await;
-                                retry_state.mark_retry_dispatched(tx_id);
-                                if let Err(send_error) = retry_sender.send_traced(
-                                    ChunkIngressMessage::TryGenerateProofsForTxs(vec![(
-                                        tx_id,
-                                        data_commitment,
-                                    )]),
-                                ) {
-                                    retry_state.clear_retries(tx_id);
-                                    warn!(
-                                        proof.data_commitment = ?data_commitment,
-                                        ?send_error,
-                                        "Failed to schedule ingress-proof retry"
-                                    );
-                                }
-                            });
+                    .and_then(|(copied_root, leaves)| {
+                        generate_and_store_upload_ingress_proof_for(
+                            proof_ctx,
+                            &ctx.storage_modules_guard,
+                            target,
+                            copied_root,
+                            leaves,
+                            &ctx.service_senders.gossip_broadcast,
+                            generation_lease,
+                            || {},
+                            || {},
+                        )
+                    }) {
+                        Ok(_) => ctx.ingress_proof_generation_state.clear_retries(tx_id),
+                        Err(error) if error.is_benign() => {
+                            debug!(proof.data_commitment = ?data_commitment, "Skipped ingress proof generation: {error}");
+                        }
+                        Err(error) => {
+                            warn!(proof.data_commitment = ?data_commitment, "Failed to generate ingress proof: {error}");
+                            if let Some(delay) =
+                                ctx.ingress_proof_generation_state.reserve_retry(tx_id)
+                            {
+                                let retry_state = ctx.ingress_proof_generation_state.clone();
+                                let retry_sender = ctx.service_senders.chunk_ingress.clone();
+                                runtime_handle.spawn(async move {
+                                    tokio::time::sleep(delay).await;
+                                    retry_state.mark_retry_dispatched(tx_id);
+                                    if let Err(send_error) = retry_sender.send_traced(
+                                        ChunkIngressMessage::TryGenerateProofsForTxs(vec![(
+                                            tx_id,
+                                            data_commitment,
+                                        )]),
+                                    ) {
+                                        retry_state.clear_retries(tx_id);
+                                        warn!(
+                                            proof.data_commitment = ?data_commitment,
+                                            ?send_error,
+                                            "Failed to schedule ingress-proof retry"
+                                        );
+                                    }
+                                });
+                            }
                         }
                     }
                 };
@@ -1924,11 +1813,7 @@ impl ChunkIngressError {
     }
 
     pub fn other_display(err: impl Display, critical: bool) -> Self {
-        if critical {
-            Self::Critical(CriticalChunkIngressError::Other(err.to_string()))
-        } else {
-            Self::Advisory(AdvisoryChunkIngressError::Other(err.to_string()))
-        }
+        Self::other(err.to_string(), critical)
     }
 
     pub fn is_advisory(&self) -> bool {
@@ -2038,6 +1923,13 @@ fn ingest_error_for_verify_failure(error: VerifyError) -> CriticalChunkIngressEr
     }
 }
 
+/// Exact `AdvisoryChunkIngressError::Other` message returned when an external
+/// data-sync fetch arrives for a chunk with no local storage placement. Shared
+/// with `data_sync_service` so missing-placement rejections are matched without
+/// changing the public `AdvisoryChunkIngressError` enum.
+pub(crate) const FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG: &str =
+    "fetched chunk has no local storage placement";
+
 #[derive(Debug, Clone)]
 pub enum AdvisoryChunkIngressError {
     PreHeaderOversizedBytes,
@@ -2068,425 +1960,64 @@ impl AdvisoryChunkIngressError {
     }
 }
 
-pub(super) fn held_upload_intervals(
-    db: &DatabaseProvider,
-    modules: &[Arc<StorageModule>],
-    data_commitment: DataCommitment,
-    placements: &[(u64, u32)],
-    chunk_start: u32,
-    chunk_end: u32,
-) -> eyre::Result<Vec<(u32, u32)>> {
-    let mut intervals = crate::ingress_proof_coverage::live_submit_module_intervals(
-        modules,
-        data_commitment,
-        placements,
-        chunk_start,
-        chunk_end,
-        None,
-    )?;
-    let offsets = db.view_cache_eyre(|tx| {
-        let mut cursor = tx.cursor_dup_read::<CachedChunksIndex>()?;
-        let mut walker = cursor.walk_dup(Some(data_commitment), Some(chunk_start))?;
-        let mut offsets = Vec::new();
-        while let Some((walked, entry)) = walker.next().transpose()? {
-            if walked != data_commitment {
-                break;
-            }
-            let offset = u32::from(entry.index);
-            if offset >= chunk_end {
-                break;
-            }
-            offsets.push(offset);
-        }
-        Ok(offsets)
-    })?;
-    let mut run_start = None;
-    let mut previous = None;
-    for offset in offsets {
-        if previous.is_some_and(|previous| offset != previous + 1) {
-            intervals.push((
-                run_start.take().expect("held run has a start"),
-                previous.expect("held run has an end") + 1,
-            ));
-        }
-        run_start.get_or_insert(offset);
-        previous = Some(offset);
-    }
-    if let (Some(start), Some(end)) = (run_start, previous) {
-        intervals.push((start, end + 1));
-    }
-    intervals.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::new();
-    for (start, end) in intervals {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    Ok(merged)
-}
-
-pub(crate) fn precompute_ingress_proof_anchor_heights(
-    db: &DatabaseProvider,
-    tx_id: H256,
-    address: irys_types::IrysAddress,
-    incoming_anchor: H256,
-    incoming_anchor_height: Option<u64>,
-    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
-) -> eyre::Result<(BTreeSet<H256>, BTreeMap<H256, Option<u64>>)> {
-    // The cache view is intentionally separate from the later write transaction.
-    let stored_anchors = db.view_cache_eyre(|tx| {
-        Ok(
-            irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address)?
-                .into_iter()
-                .map(|compact| compact.proof.anchor)
-                .collect::<BTreeSet<_>>(),
-        )
-    })?;
-    let mut heights = BTreeMap::from([(incoming_anchor, incoming_anchor_height)]);
-    for &anchor in &stored_anchors {
-        if let std::collections::btree_map::Entry::Vacant(entry) = heights.entry(anchor) {
-            entry.insert(anchor_height(anchor)?);
-        }
-    }
-    Ok((stored_anchors, heights))
-}
-
-const INGRESS_PROOF_STORE_RETRIES: usize = 3;
-
-pub(crate) fn store_ingress_proof_with_retry<T>(
-    db: &DatabaseProvider,
-    tx_id: H256,
-    address: irys_types::IrysAddress,
-    incoming_anchor: H256,
-    incoming_anchor_height: Option<u64>,
-    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
-    store: impl FnMut(
-        &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
-        &BTreeMap<H256, Option<u64>>,
-    ) -> eyre::Result<T>,
-) -> eyre::Result<T> {
-    store_ingress_proof_with_pre_write(
-        db,
-        tx_id,
-        address,
-        incoming_anchor,
-        incoming_anchor_height,
-        anchor_height,
-        || Ok(()),
-        store,
-    )
-}
-
-/// Same retry as [`store_ingress_proof_with_retry`]. `before_write` runs after
-/// the anchor snapshot and before each cache write opens.
-///
-/// A signing caller samples the canonical tip there. The write then checks the
-/// signing floor against that height and does not take the block-tree lock.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the pre-write step samples state that the open cache write must not lock"
-)]
-pub(crate) fn store_ingress_proof_with_pre_write<T>(
-    db: &DatabaseProvider,
-    tx_id: H256,
-    address: irys_types::IrysAddress,
-    incoming_anchor: H256,
-    incoming_anchor_height: Option<u64>,
-    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
-    mut before_write: impl FnMut() -> eyre::Result<()>,
-    mut store: impl FnMut(
-        &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
-        &BTreeMap<H256, Option<u64>>,
-    ) -> eyre::Result<T>,
-) -> eyre::Result<T> {
-    for _ in 0..=INGRESS_PROOF_STORE_RETRIES {
-        let (stored_anchors, anchor_heights) = precompute_ingress_proof_anchor_heights(
-            db,
-            tx_id,
-            address,
-            incoming_anchor,
-            incoming_anchor_height,
-            &anchor_height,
-        )?;
-        before_write()?;
-        let outcome = db.update_cache_eyre(|tx| {
-            // MDBX serializes writers, so a missing anchor was committed after the snapshot.
-            let mut cursor = tx.cursor_dup_read::<IngressProofs>()?;
-            let walker = cursor.walk_dup(
-                Some(tx_id),
-                Some(IngressProofSubKey {
-                    address,
-                    chunk_start: 0,
-                }),
-            )?;
-            for entry in walker {
-                let (_, compact) = entry?;
-                if compact.address != address {
-                    break;
-                }
-                if !stored_anchors.contains(&compact.proof.anchor) {
-                    return Ok(None);
-                }
-            }
-            store(tx, &anchor_heights).map(Some)
-        })?;
-        if let Some(outcome) = outcome {
-            return Ok(outcome);
-        }
-    }
-    eyre::bail!("ingress proof store raced with concurrent writes after 3 retries")
-}
-
-fn is_migrated_anchor_lag(error: &eyre::Report) -> bool {
-    error
-        .downcast_ref::<IngressProofGenerationError>()
-        .is_some_and(|error| {
-            matches!(
-                error,
-                IngressProofGenerationError::MigratedAnchorTooOld { .. }
-            )
-        })
-}
-
-fn range_is_held(intervals: &[(u32, u32)], chunk_start: u32, chunk_end: u32) -> bool {
-    intervals
-        .iter()
-        .any(|&(start, end)| start <= chunk_start && end >= chunk_end)
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(super) fn revalidate_upload_range(
-    block_tree: &irys_domain::BlockTreeReadGuard,
-    db: &DatabaseProvider,
-    config: &irys_types::Config,
-    storage_modules: &StorageModulesReadGuard,
-    tx_id: H256,
-    data_commitment: DataCommitment,
-    expected_root: irys_types::DataRoot,
-    data_size: u64,
-    chunk_start: u32,
-    chunk_end: u32,
-) -> Result<(Vec<Arc<StorageModule>>, Vec<(u64, u32)>, H256, u64), IngressProofGenerationError> {
-    let cached = db
-        .view_cache_eyre(|tx| Ok(tx.get::<CachedDataRoots>(data_commitment)?))
-        .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?
-        .ok_or(IngressProofGenerationError::DataRootUnavailable)?;
-    if !cached.txid_set.contains(&tx_id)
-        || cached.data_root != expected_root
-        || cached.data_size != data_size
-    {
-        return Err(IngressProofGenerationError::DataRootUnavailable);
-    }
-    let (latest_hash, latest_height, snapshot) = {
-        let tree = block_tree.read();
-        let latest = tree.get_latest_canonical_entry();
-        (
-            latest.block_hash(),
-            latest.height(),
-            tree.canonical_epoch_snapshot(),
-        )
-    };
-    let placements = crate::ingress_proof_coverage::resolve_live_canonical_submit_placements(
-        &[tx_id],
-        data_size,
-        latest_hash,
-        latest_height,
-        config,
-        block_tree,
-        db,
-        &snapshot,
-    )
-    .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-    if placements.is_empty() {
-        return Err(IngressProofGenerationError::DataRootUnavailable);
-    }
-    if !snapshot.is_staked(config.irys_signer().address()) {
-        return Err(IngressProofGenerationError::NodeNotStaked);
-    }
-    let modules = crate::ingress_proof_coverage::live_submit_modules(storage_modules, &snapshot);
-    let intervals = held_upload_intervals(
-        db,
-        &modules,
-        data_commitment,
-        &placements,
-        chunk_start,
-        chunk_end,
-    )
-    .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-    if !range_is_held(&intervals, chunk_start, chunk_end) {
-        return Err(IngressProofGenerationError::IncompleteLeaves);
-    }
-    Ok((modules, placements, latest_hash, latest_height))
-}
-
 fn reject_fresh_upload_proof(
-    block_tree: &irys_domain::BlockTreeReadGuard,
-    db: &DatabaseProvider,
-    config: &irys_types::Config,
-    tx_id: H256,
-    chunk_start: u32,
-    chunk_end: u32,
+    ctx: ProofContext<'_>,
+    target: ProofTarget,
     latest_height: u64,
 ) -> Result<(), IngressProofGenerationError> {
-    let expiry = u64::from(config.consensus.mempool.ingress_proof_anchor_expiry_depth);
-    let own = db
-        .view_cache_eyre(|tx| {
-            irys_database::ingress_proofs_by_tx_signer(tx, tx_id, config.irys_signer().address())
-        })
+    let expiry = u64::from(
+        ctx.config
+            .consensus
+            .mempool
+            .ingress_proof_anchor_expiry_depth,
+    );
+    let covered = ctx
+        .has_covering_local_proof(
+            target.tx_id,
+            target.chunk_start,
+            target.chunk_end,
+            latest_height.saturating_sub(expiry),
+            None,
+        )
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-    for compact in own {
-        if compact.proof.chunk_start <= chunk_start && compact.proof.chunk_end >= chunk_end {
-            let anchor_height = crate::anchor_validation::get_anchor_height(
-                block_tree,
-                db,
-                compact.proof.anchor,
-                true,
-            )
-            .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-            if anchor_height.is_some_and(|height| height >= latest_height.saturating_sub(expiry)) {
-                return Err(IngressProofGenerationError::AlreadyGenerating);
-            }
-        }
+    if covered {
+        return Err(IngressProofGenerationError::AlreadyGenerating);
     }
     Ok(())
 }
 
-fn reusable_upload_ingress_root(
-    generation_state: &super::ingress_proofs::IngressProofGenerationState,
-    db: &DatabaseProvider,
-    tx_id: H256,
-    data_commitment: DataCommitment,
-    signer: irys_types::IrysAddress,
-    expected_root: irys_types::DataRoot,
-    data_size: u64,
-    chunk_start: u32,
-    chunk_end: u32,
-) -> eyre::Result<Option<irys_types::IngressRoot>> {
-    if let Some(root) = generation_state.finished_ingress_root(
-        tx_id,
-        data_commitment,
-        expected_root,
-        data_size,
-        chunk_start,
-        chunk_end,
-    ) {
-        return Ok(Some(root));
-    }
-    db.view_cache_eyre(|tx| {
-        let Some(cached) = tx.get::<CachedDataRoots>(data_commitment)? else {
-            return Ok(None);
-        };
-        if !cached.txid_set.contains(&tx_id)
-            || cached.data_root != expected_root
-            || cached.data_size != data_size
-        {
-            return Ok(None);
-        }
-        let mut tx_ids = cached.txid_set;
-        tx_ids.sort_unstable();
-        tx_ids.dedup();
-        for source_tx_id in tx_ids {
-            if source_tx_id == tx_id {
-                continue;
-            }
-            for compact in irys_database::ingress_proofs_by_tx_signer(tx, source_tx_id, signer)? {
-                let source = &compact.proof;
-                if source.data_root == expected_root
-                    && source.data_size == data_size
-                    && source.chunk_start == chunk_start
-                    && source.chunk_end == chunk_end
-                {
-                    return Ok(Some(source.ingress_root));
-                }
-            }
-        }
-        Ok(None)
-    })
-}
-
-fn upload_proof_leaves(
-    copied_root: Option<irys_types::IngressRoot>,
-    load: impl FnOnce() -> Result<Vec<H256>, IngressProofGenerationError>,
-) -> Result<Vec<H256>, IngressProofGenerationError> {
-    if copied_root.is_some() {
-        Ok(Vec::new())
-    } else {
-        load()
-    }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn prepare_upload_proof_material(
-    block_tree: &irys_domain::BlockTreeReadGuard,
-    block_index: &irys_domain::BlockIndexReadGuard,
-    db: &DatabaseProvider,
-    config: &irys_types::Config,
+fn prepare_upload_proof_material_for(
+    ctx: ProofContext<'_>,
     storage_modules: &StorageModulesReadGuard,
-    tx_id: H256,
-    data_commitment: DataCommitment,
-    expected_root: irys_types::DataRoot,
-    data_size: u64,
-    chunk_start: u32,
-    chunk_end: u32,
+    target: ProofTarget,
     generation_state: &super::ingress_proofs::IngressProofGenerationState,
 ) -> Result<(Option<irys_types::IngressRoot>, Vec<H256>), IngressProofGenerationError> {
-    let (modules, placements, _, latest_height) = revalidate_upload_range(
-        block_tree,
-        db,
-        config,
-        storage_modules,
-        tx_id,
-        data_commitment,
-        expected_root,
-        data_size,
-        chunk_start,
-        chunk_end,
-    )?;
-    reject_fresh_upload_proof(
-        block_tree,
-        db,
-        config,
-        tx_id,
-        chunk_start,
-        chunk_end,
-        latest_height,
-    )?;
-    let copied_root = reusable_upload_ingress_root(
-        generation_state,
-        db,
-        tx_id,
-        data_commitment,
-        config.irys_signer().address(),
-        expected_root,
-        data_size,
-        chunk_start,
-        chunk_end,
-    )
-    .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
+    let revalidated = ctx.revalidate_held_range(storage_modules, target, None, None)?;
+    reject_fresh_upload_proof(ctx, target, revalidated.tip_height)?;
+    let copied_root = ctx
+        .find_reusable_root(generation_state, target)
+        .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
     // Index lag makes the anchor unusable. Do not read leaves for that attempt.
-    super::ingress_proofs::latest_migrated_anchor(block_tree, block_index, config)?;
-    let leaves = upload_proof_leaves(copied_root, || {
+    ctx.latest_migrated_anchor()?;
+    let leaves = if copied_root.is_some() {
+        Vec::new()
+    } else {
         let roots = crate::ingress_proof_coverage::held_ingress_chunk_roots(
-            db,
-            &modules,
-            data_commitment,
-            data_size,
-            config.irys_signer().address(),
-            &placements,
-            &config.data_tree_geometry(),
-            &[(chunk_start, chunk_end)],
+            ctx.db,
+            &revalidated.modules,
+            target.data_commitment,
+            target.data_size,
+            ctx.config.irys_signer().address(),
+            &revalidated.placements,
+            &ctx.config.data_tree_geometry(),
+            &[(target.chunk_start, target.chunk_end)],
         )
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-        let leaves = (chunk_start..chunk_end)
+        (target.chunk_start..target.chunk_end)
             .map(|offset| roots.get(&offset).copied())
             .collect::<Option<Vec<_>>>()
-            .ok_or(IngressProofGenerationError::IncompleteLeaves)?;
-        Ok(leaves)
-    })?;
+            .ok_or(IngressProofGenerationError::IncompleteLeaves)?
+    };
     Ok((copied_root, leaves))
 }
 
@@ -2513,6 +2044,101 @@ fn cache_holds_upload_offsets_not_in_modules(
 }
 
 #[expect(clippy::too_many_arguments)]
+fn generate_and_store_upload_ingress_proof_for(
+    ctx: ProofContext<'_>,
+    storage_modules: &StorageModulesReadGuard,
+    target: ProofTarget,
+    copied_root: Option<irys_types::IngressRoot>,
+    chunk_roots: Vec<H256>,
+    gossip_sender: &tokio::sync::mpsc::UnboundedSender<
+        irys_types::Traced<GossipBroadcastMessageV2>,
+    >,
+    generation_lease: super::ingress_proofs::IngressProofGenerationLease,
+    after_fold: impl FnOnce(),
+    after_revalidation: impl FnOnce(),
+) -> Result<(IngressProof, irys_database::StoreOutcome), IngressProofGenerationError> {
+    generate_and_store_ingress_proof_from_chunk_roots(
+        ctx,
+        target.tx_id,
+        target.data_commitment,
+        target.chunk_start,
+        target.chunk_end,
+        copied_root,
+        chunk_roots,
+        gossip_sender,
+        generation_lease,
+        after_fold,
+        || {
+            let revalidated = ctx.revalidate_held_range(storage_modules, target, None, None)?;
+            reject_fresh_upload_proof(ctx, target, revalidated.tip_height)?;
+            let module_intervals = crate::ingress_proof_coverage::live_submit_module_intervals(
+                &revalidated.modules,
+                target.data_commitment,
+                &revalidated.placements,
+                target.chunk_start,
+                target.chunk_end,
+                None,
+            )
+            .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
+            after_revalidation();
+            // This tip tightens the store floor. The sign step reads the index again.
+            Ok((revalidated.tip_height, module_intervals))
+        },
+        |tx, module_intervals| {
+            // Module-held chunks are checked at the final revalidation only.
+            if !cache_holds_upload_offsets_not_in_modules(
+                tx,
+                target.data_commitment,
+                module_intervals,
+                target.chunk_start,
+                target.chunk_end,
+            )? {
+                return Err(IngressProofGenerationError::IncompleteLeaves.into());
+            }
+            // A visible own proof means its bytes were held when prune could first see it.
+            Ok(())
+        },
+    )
+}
+
+#[cfg(test)]
+#[expect(clippy::too_many_arguments)]
+fn prepare_upload_proof_material(
+    block_tree: &irys_domain::BlockTreeReadGuard,
+    block_index: &irys_domain::BlockIndexReadGuard,
+    db: &DatabaseProvider,
+    config: &irys_types::Config,
+    storage_modules: &StorageModulesReadGuard,
+    tx_id: H256,
+    data_commitment: DataCommitment,
+    expected_root: irys_types::DataRoot,
+    data_size: u64,
+    chunk_start: u32,
+    chunk_end: u32,
+    generation_state: &super::ingress_proofs::IngressProofGenerationState,
+) -> Result<(Option<irys_types::IngressRoot>, Vec<H256>), IngressProofGenerationError> {
+    prepare_upload_proof_material_for(
+        ProofContext {
+            block_tree,
+            block_index,
+            db,
+            config,
+        },
+        storage_modules,
+        ProofTarget {
+            tx_id,
+            data_commitment,
+            data_root: expected_root,
+            data_size,
+            chunk_start,
+            chunk_end,
+        },
+        generation_state,
+    )
+}
+
+#[cfg(test)]
+#[expect(clippy::too_many_arguments)]
 fn generate_and_store_upload_ingress_proof_from_chunk_roots(
     block_tree: &irys_domain::BlockTreeReadGuard,
     block_index: &irys_domain::BlockIndexReadGuard,
@@ -2534,325 +2160,32 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
     after_fold: impl FnOnce(),
     after_revalidation: impl FnOnce(),
 ) -> Result<(IngressProof, irys_database::StoreOutcome), IngressProofGenerationError> {
-    generate_and_store_ingress_proof_from_chunk_roots(
-        block_tree,
-        block_index,
-        db,
-        config,
-        tx_id,
-        data_commitment,
-        chunk_start,
-        chunk_end,
-        None,
+    generate_and_store_upload_ingress_proof_for(
+        ProofContext {
+            block_tree,
+            block_index,
+            db,
+            config,
+        },
+        storage_modules,
+        ProofTarget {
+            tx_id,
+            data_commitment,
+            data_root: expected_root,
+            data_size,
+            chunk_start,
+            chunk_end,
+        },
         copied_root,
         chunk_roots,
         gossip_sender,
         generation_lease,
         after_fold,
-        || {
-            let (modules, placements, _tip_hash, tip_height) = revalidate_upload_range(
-                block_tree,
-                db,
-                config,
-                storage_modules,
-                tx_id,
-                data_commitment,
-                expected_root,
-                data_size,
-                chunk_start,
-                chunk_end,
-            )?;
-            reject_fresh_upload_proof(
-                block_tree,
-                db,
-                config,
-                tx_id,
-                chunk_start,
-                chunk_end,
-                tip_height,
-            )?;
-            let module_intervals = crate::ingress_proof_coverage::live_submit_module_intervals(
-                &modules,
-                data_commitment,
-                &placements,
-                chunk_start,
-                chunk_end,
-                None,
-            )
-            .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?;
-            after_revalidation();
-            // This tip tightens the store floor. The sign step reads the index again.
-            Ok((tip_height, module_intervals))
-        },
-        |tx, module_intervals| {
-            // Module-held chunks are checked at the final revalidation only.
-            if !cache_holds_upload_offsets_not_in_modules(
-                tx,
-                data_commitment,
-                module_intervals,
-                chunk_start,
-                chunk_end,
-            )? {
-                return Err(IngressProofGenerationError::IncompleteLeaves.into());
-            }
-            // A visible own proof means its bytes were held when prune could first see it.
-            Ok(())
-        },
+        after_revalidation,
     )
 }
 
-/// Generates an ingress proof for a specific `data_commitment` from its ordered,
-/// persisted compact leaves. Cached chunk bodies are not read on this path.
-#[must_use = "the generated ingress proof should be used or stored"]
-pub fn generate_ingress_proof(
-    block_tree: &irys_domain::BlockTreeReadGuard,
-    block_index: &irys_domain::BlockIndexReadGuard,
-    db: DatabaseProvider,
-    config: &irys_types::Config,
-    tx_id: H256,
-    data_commitment: DataCommitment,
-    chunk_roots: Vec<H256>,
-    copied_root: Option<irys_types::IngressRoot>,
-    chunk_start: u32,
-    chunk_end: u32,
-    signer: IrysSigner,
-    chain_id: ChainId,
-    anchor_hint: Option<H256>,
-    anchor_expiry_depth: u64,
-    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
-    after_fold: impl FnOnce(),
-    signing_snapshot: impl FnOnce() -> eyre::Result<u64>,
-) -> eyre::Result<(IngressProof, irys_database::StoreOutcome)> {
-    let generation_state = super::ingress_proofs::IngressProofGenerationState::default();
-    generate_ingress_proof_with_store_check(
-        block_tree,
-        block_index,
-        db,
-        config,
-        &generation_state,
-        tx_id,
-        data_commitment,
-        chunk_roots,
-        copied_root,
-        chunk_start,
-        chunk_end,
-        signer,
-        chain_id,
-        anchor_hint,
-        anchor_expiry_depth,
-        anchor_height,
-        after_fold,
-        || signing_snapshot().map(|tip_height| (tip_height, ())),
-        |_, ()| Ok(()),
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(super) fn generate_ingress_proof_with_store_check<S>(
-    block_tree: &irys_domain::BlockTreeReadGuard,
-    block_index: &irys_domain::BlockIndexReadGuard,
-    db: DatabaseProvider,
-    config: &irys_types::Config,
-    generation_state: &super::ingress_proofs::IngressProofGenerationState,
-    tx_id: H256,
-    data_commitment: DataCommitment,
-    chunk_roots: Vec<H256>,
-    copied_root: Option<irys_types::IngressRoot>,
-    chunk_start: u32,
-    chunk_end: u32,
-    signer: IrysSigner,
-    chain_id: ChainId,
-    anchor_hint: Option<H256>,
-    anchor_expiry_depth: u64,
-    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
-    after_fold: impl FnOnce(),
-    signing_snapshot: impl FnOnce() -> eyre::Result<(u64, S)>,
-    mut store_check: impl FnMut(
-        &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
-        &S,
-    ) -> eyre::Result<()>,
-) -> eyre::Result<(IngressProof, irys_database::StoreOutcome)> {
-    let cached_data_root = db
-        .view_cache_eyre(|read_tx| {
-            irys_database::cached_data_root_by_commitment(read_tx, data_commitment)
-        })?
-        .ok_or_else(|| eyre::eyre!("Data commitment {data_commitment} is not cached"))?;
-    let geometry = signer.data_tree_geometry;
-    eyre::ensure!(
-        chunk_start < chunk_end && chunk_end <= geometry.chunk_count(cached_data_root.data_size)?,
-        "invalid ingress proof range [{chunk_start}, {chunk_end})"
-    );
-    // Index lag before the fold reads no leaves. The sign step reads the index again.
-    match anchor_hint {
-        Some(hint) => {
-            let height = anchor_height(hint)?
-                .ok_or_else(|| eyre::eyre!("unable to resolve ingress proof anchor {hint}"))?;
-            let live_tip =
-                super::ingress_proofs::live_tip_height(block_tree).map_err(eyre::Report::new)?;
-            super::ingress_proofs::select_migrated_anchor(live_tip, height, hint, config)
-                .map_err(eyre::Report::new)?;
-        }
-        None => {
-            super::ingress_proofs::latest_migrated_anchor(block_tree, block_index, config)
-                .map_err(eyre::Report::new)?;
-        }
-    }
-    let ingress_root = if let Some(root) = copied_root {
-        root
-    } else {
-        eyre::ensure!(
-            chunk_roots.len() == usize::try_from(chunk_end - chunk_start)?,
-            "ingress proof range has an incomplete chunk-root sequence"
-        );
-        let mut builder = irys_data_tree::IngressTreeBuilder::new(
-            geometry,
-            data_commitment.into(),
-            cached_data_root.data_size,
-            signer.address().0.0,
-            chunk_start,
-            chunk_end,
-        )?;
-        for (offset, root) in (chunk_start..chunk_end).zip(chunk_roots) {
-            builder.push_signer_chunk_root(
-                root.0.into(),
-                geometry.chunk_len(cached_data_root.data_size, offset)?,
-            )?;
-        }
-        builder.finish()?.into()
-    };
-    after_fold();
-    let (tip_height, signing_snapshot) = signing_snapshot()?;
-    // A later tip sample inside the write can raise this floor again.
-    let minimum_tip = block_tree
-        .latest_canonical_block_height()
-        .unwrap_or(tip_height)
-        .max(tip_height);
-    let data_root = cached_data_root.data_root;
-    let data_size = cached_data_root.data_size;
-    let remember_root = |root| {
-        generation_state.remember_finished_ingress_root(
-            tx_id,
-            data_commitment,
-            data_root,
-            data_size,
-            chunk_start,
-            chunk_end,
-            root,
-        );
-    };
-    // The ingress root does not include the anchor. Sign with the index anchor from this read.
-    let (new_anchor_height, anchor) = match anchor_hint {
-        Some(hint) => {
-            let height = anchor_height(hint)?
-                .ok_or_else(|| eyre::eyre!("unable to resolve ingress proof anchor {hint}"))?;
-            match super::ingress_proofs::select_migrated_anchor(minimum_tip, height, hint, config) {
-                Ok(anchor) => (height, anchor),
-                Err(error @ IngressProofGenerationError::MigratedAnchorTooOld { .. }) => {
-                    remember_root(ingress_root);
-                    return Err(eyre::Report::new(error));
-                }
-                Err(error) => return Err(eyre::Report::new(error)),
-            }
-        }
-        None => {
-            match super::ingress_proofs::latest_migrated_anchor(block_tree, block_index, config) {
-                Ok(anchor) => anchor,
-                Err(error @ IngressProofGenerationError::MigratedAnchorTooOld { .. }) => {
-                    remember_root(ingress_root);
-                    return Err(eyre::Report::new(error));
-                }
-                Err(error) => return Err(eyre::Report::new(error)),
-            }
-        }
-    };
-    let proof = irys_types::ingress::generate_ingress_proof_from_root(
-        &signer,
-        tx_id,
-        data_root,
-        data_size,
-        chunk_start,
-        chunk_end,
-        ingress_root,
-        chain_id,
-        anchor,
-    )?;
-
-    info!(
-        "generated ingress proof {} for data commitment {}",
-        &proof.ingress_root, &data_commitment
-    );
-    let store_tip_height = std::cell::Cell::new(None);
-    let store_outcome = match store_ingress_proof_with_pre_write(
-        &db,
-        tx_id,
-        signer.address(),
-        anchor,
-        Some(new_anchor_height),
-        &anchor_height,
-        || {
-            // Sample the tip before the cache write. The check below is arithmetic.
-            #[cfg(test)]
-            super::ingress_proofs::invoke_store_tip_sample_hook();
-            store_tip_height.set(Some(
-                super::ingress_proofs::live_tip_height(block_tree).map_err(eyre::Report::new)?,
-            ));
-            Ok(())
-        },
-        |rw_tx, anchor_heights| {
-            store_check(rw_tx, &signing_snapshot)?;
-            let sampled_tip = store_tip_height
-                .get()
-                .expect("signing tip is sampled before the cache write");
-            super::ingress_proofs::select_migrated_anchor(
-                sampled_tip,
-                new_anchor_height,
-                anchor,
-                config,
-            )
-            .map_err(eyre::Report::new)?;
-            let minimum = crate::tx_selector::helpers::min_ingress_proof_anchor_height(
-                sampled_tip.max(minimum_tip).saturating_add(1),
-                config,
-            );
-            irys_database::store_ingress_proof_checked(
-                rw_tx,
-                &proof,
-                &signer,
-                &geometry,
-                Some(new_anchor_height),
-                minimum,
-                anchor_expiry_depth / 2,
-                |stored_anchor| Ok(anchor_heights.get(&stored_anchor).copied().flatten()),
-            )
-        },
-    ) {
-        Ok(outcome) => {
-            generation_state.forget_finished_ingress_root(tx_id, chunk_start, chunk_end);
-            outcome
-        }
-        Err(error) if is_migrated_anchor_lag(&error) => {
-            remember_root(proof.ingress_root);
-            return Err(error);
-        }
-        Err(error) => return Err(error),
-    };
-    if matches!(
-        store_outcome,
-        irys_database::StoreOutcome::Stored | irys_database::StoreOutcome::Replaced
-    ) {
-        super::ingress_proofs::reject_if_stored_anchor_misses_live_signing_floor(
-            block_tree,
-            config,
-            new_anchor_height,
-            proof.anchor,
-        )
-        .map_err(eyre::Report::new)?;
-    }
-
-    Ok((proof, store_outcome))
-}
-
-/// Wait before redraining a data commitment after a pre-commit error or a chunk
+/// Wait before redraining a data root after a pre-commit error or a chunk
 /// that arrived while the root was draining. One delay keeps a persistent
 /// miss from spinning the control plane.
 const PENDING_DRAIN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -3332,16 +2665,18 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(
-            reusable_upload_ingress_root(
+            find_reusable_ingress_root(
                 &inner.ingress_proof_generation_state,
                 &inner.irys_db,
-                target_tx,
-                commitment,
                 signer,
-                data_root,
-                data_size,
-                0,
-                2,
+                ProofTarget {
+                    tx_id: target_tx,
+                    data_commitment: commitment,
+                    data_root,
+                    data_size,
+                    chunk_start: 0,
+                    chunk_end: 2,
+                },
             )?,
             Some(copied_root)
         );
@@ -5158,23 +4493,15 @@ mod tests {
         PLACEMENT_READ_FAULT_MODULES.with(|faulty| {
             *faulty.borrow_mut() = vec![capacity_module.id, failing_module.id];
         });
-        let one_failing = inner
-            .placement_data_size_by_commitment(data_commitment)
-            .await;
+        let one_failing = inner.has_storage_placement(data_commitment).await;
         PLACEMENT_READ_OBSERVER.with(|observer| *observer.borrow_mut() = None);
         PLACEMENT_READ_FAULT_MODULES.with(|faulty| {
             *faulty.borrow_mut() = vec![failing_module.id, placed_module.id];
         });
-        let all_failing = inner
-            .placement_data_size_by_commitment(data_commitment)
-            .await;
+        let all_failing = inner.has_storage_placement(data_commitment).await;
         PLACEMENT_READ_FAULT_MODULES.with(|faulty| faulty.borrow_mut().clear());
 
-        assert_eq!(
-            one_failing?,
-            Some(64),
-            "the next module answers with its placement"
-        );
+        assert!(one_failing?, "the next module answers with its placement");
         assert_eq!(
             placement_reads.load(std::sync::atomic::Ordering::Relaxed),
             2,
@@ -9296,7 +8623,6 @@ mod tests {
                 data_commitment,
                 0,
                 2,
-                None,
                 &inner.service_senders.gossip_broadcast,
                 &inner.ingress_proof_generation_state,
             )?;

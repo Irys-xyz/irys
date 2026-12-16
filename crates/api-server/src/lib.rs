@@ -270,14 +270,15 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
     // (having network-restricted the HTTP bind to a trusted gateway), never by default.
     let expose_internal_api = app_state.config.node_config.http.expose_internal_api;
     let state = web::Data::new(app_state);
+    // One pooled client for `/execution-rpc`, shared by every worker.
+    let proxy_client = web::Data::new(routes::proxy::proxy_client());
     let mut server = HttpServer::new(move || {
         let span = tracing::info_span!(target: "irys-api-http", "api_server");
         let _guard = span.enter();
 
-        let awc_client = awc::Client::new();
         let app = App::new()
             .app_data(state.clone())
-            .app_data(web::Data::new(awc_client))
+            .app_data(proxy_client.clone())
             .app_data(
                 JsonConfig::default()
                     .limit(1024 * 1024) // Set JSON payload limit to 1MB
@@ -326,121 +327,6 @@ pub fn create_listener(addr: SocketAddr) -> eyre::Result<TcpListener> {
     let listener = TcpListener::from(socket);
     Ok(listener)
 }
-
-//==============================================================================
-// Tests
-//------------------------------------------------------------------------------
-// #[cfg(test)]
-// #[tokio::test]
-// async fn post_tx_and_chunks_golden_path() {
-//     use irys_database::tables::ConsensusTables;
-//     use reth::tasks::TaskManager;
-//     use std::sync::Arc;
-
-//     std::env::set_var("RUST_LOG", "trace");
-
-//     use ::irys_database::{config::get_data_dir, open_or_create_db};
-//     use actix::{Actor, SystemRegistry, SystemService as _};
-//     use actix_web::{middleware::Logger, test};
-//     use awc::http::StatusCode;
-//     use irys_actors::mempool_service::MempoolService;
-//     use irys_types::{irys::IrysSigner, Base64, StorageConfig, UnpackedChunk, MAX_CHUNK_SIZE};
-
-//     use rand::Rng;
-
-//     let path = get_data_dir();
-//     let db = open_or_create_db(path, ConsensusTables::ALL, None).unwrap();
-//     let arc_db = Arc::new(db);
-
-//     let task_manager = TaskManager::current();
-//     let storage_config = StorageConfig::default();
-
-//     // TODO Fixup this test, maybe with some stubs
-//     let mempool_service = MempoolService::new(
-//         irys_database::DatabaseProvider(arc_db.clone()),
-//         task_manager.executor(),
-//         IrysSigner::random_signer(),
-//         storage_config.clone(),
-//         Arc::new(Vec::new()).to_vec(),
-//     );
-//     SystemRegistry::set(mempool_service.start());
-//     let mempool_addr = MempoolService::from_registry();
-
-//     let chunk_provider = ChunkProvider::new(
-//         storage_config.clone(),
-//         Arc::new(Vec::new()).to_vec(),
-//         DatabaseProvider(arc_db.clone()),
-//     );
-
-//     let app_state = ApiState {
-//         db: DatabaseProvider(arc_db.clone()),
-//         mempool: mempool_addr,
-//         chunk_provider: Arc::new(chunk_provider),
-//         reth_provider: None,
-//         reth_http_url: None,
-//         block_tree: None,
-//         block_index: None,
-//     };
-
-//     // Initialize the app
-//     let app = test::init_service(
-//         App::new()
-//             .app_data(JsonConfig::default().limit(1024 * 1024)) // 1MB limit
-//             .app_data(web::Data::new(app_state))
-//             .wrap(Logger::default())
-//             .service(routes()),
-//     )
-//     .await;
-
-//     // Create 2.5 chunks worth of data *  fill the data with random bytes
-//     let data_size = (MAX_CHUNK_SIZE as f64 * 2.5).round() as usize;
-//     let mut data_bytes = vec![0_u8; data_size];
-//     rand::thread_rng().fill(&mut data_bytes[..]);
-
-//     // Create a new Irys API instance & a signed transaction
-//     let irys = IrysSigner::random_signer();
-//     let tx = irys.create_transaction(data_bytes.clone(), None).unwrap();
-//     let tx = irys.sign_transaction(tx).unwrap();
-
-//     // Make a POST request with JSON payload
-//     let req = test::TestRequest::post()
-//         .uri("/v1/tx")
-//         .set_json(&tx.header)
-//         .to_request();
-
-//     println!("{}", serde_json::to_string_pretty(&tx.header).unwrap());
-
-//     // Call the service
-//     let resp = test::call_service(&app, req).await;
-//     assert_eq!(resp.status(), StatusCode::OK);
-
-//     // Loop though each of the transaction chunks
-//     for (tx_chunk_offset, chunk_node) in tx.chunks.iter().enumerate() {
-//         let data_root = tx.header.data_root;
-//         let data_size = tx.header.data_size;
-//         let min = chunk_node.min_byte_range;
-//         let max = chunk_node.max_byte_range;
-//         let data_path = Base64(tx.proofs[tx_chunk_offset].proof.to_vec());
-
-//         let chunk = UnpackedChunk {
-//             data_root,
-//             data_size,
-//             data_path,
-//             bytes: Base64(data_bytes[min..max].to_vec()),
-//             tx_offset: tx_chunk_offset.try_into().expect("Value exceeds u32::MAX"),
-//         };
-
-//         // Make a POST request with JSON payload
-//         let req = test::TestRequest::post()
-//             .uri("/v1/chunk")
-//             .set_json(&chunk)
-//             .to_request();
-
-//         let resp = test::call_service(&app, req).await;
-//         // println!("{:#?}", resp.into_body());
-//         assert_eq!(resp.status(), StatusCode::OK);
-//     }
-// }
 
 /// Rejects HTTP requests that declare any non-`identity` `Content-Encoding`.
 ///

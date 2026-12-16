@@ -19,10 +19,6 @@ impl SystemLedger {
     /// An array of all the System Ledgers, suitable for enumeration
     pub const ALL: [Self; 1] = [Self::Commitment];
 
-    /// Make it possible to iterate over all the System ledgers in order
-    pub fn iter() -> impl Iterator<Item = Self> {
-        Self::ALL.iter().copied()
-    }
     /// get the associated numeric SystemLedger ID
     pub const fn get_id(&self) -> u32 {
         *self as u32

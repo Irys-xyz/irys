@@ -16,7 +16,6 @@ use alloy_primitives::{Address, Bytes, FixedBytes, TxKind, U256};
 use borsh::{BorshDeserialize, BorshSerialize};
 use reth::rpc::builder::constants::DEFAULT_TX_FEE_CAP_WEI;
 use reth_primitives_traits::constants::MINIMUM_GAS_LIMIT;
-use std::io::{Read, Write};
 use std::sync::LazyLock;
 use thiserror::Error;
 
@@ -37,56 +36,186 @@ pub const IRYS_SHADOW_EXEC: &[u8; 16] = b"irys-shadow-exec";
 pub static SHADOW_TX_DESTINATION_ADDR: LazyLock<Address> =
     LazyLock::new(|| Address::from_word(keccak256("irys_shadow_tx_processor")));
 
+/// Stable 1-byte discriminants
+pub const UNSTAKE_ID: u8 = 0x01;
+pub const BLOCK_REWARD_ID: u8 = 0x02;
+pub const STAKE_ID: u8 = 0x03;
+pub const STORAGE_FEES_ID: u8 = 0x04;
+pub const PLEDGE_ID: u8 = 0x05;
+pub const UNPLEDGE_ID: u8 = 0x06;
+pub const TERM_FEE_REWARD_ID: u8 = 0x07;
+pub const INGRESS_PROOF_REWARD_ID: u8 = 0x08;
+pub const PERM_FEE_REFUND_ID: u8 = 0x09;
+pub const UNPLEDGE_REFUND_ID: u8 = 0x0A;
+pub const UNSTAKE_DEBIT_ID: u8 = 0x0B;
+pub const UPDATE_REWARD_ADDRESS_ID: u8 = 0x0C;
+
+/// Discriminants for EitherIncrementOrDecrement
+pub const EITHER_INCREMENT_ID: u8 = 0x01;
+pub const EITHER_DECREMENT_ID: u8 = 0x02;
+
+mod borsh_alloy {
+    use alloy_primitives::{Address, FixedBytes, U256};
+    use borsh::io::{Read, Result, Write};
+
+    pub(super) fn ser_u256<W: Write>(v: &U256, w: &mut W) -> Result<()> {
+        w.write_all(&v.to_be_bytes::<32>())
+    }
+
+    pub(super) fn de_u256<R: Read>(r: &mut R) -> Result<U256> {
+        let mut buf = [0_u8; 32];
+        r.read_exact(&mut buf)?;
+        Ok(U256::from_be_bytes(buf))
+    }
+
+    pub(super) fn ser_bytes<T: AsRef<[u8]>, W: Write>(v: &T, w: &mut W) -> Result<()> {
+        w.write_all(v.as_ref())
+    }
+
+    pub(super) fn de_address<R: Read>(r: &mut R) -> Result<Address> {
+        let mut buf = [0_u8; 20];
+        r.read_exact(&mut buf)?;
+        Ok(Address::from(buf))
+    }
+
+    pub(super) fn de_fixed_bytes<const N: usize, R: Read>(r: &mut R) -> Result<FixedBytes<N>> {
+        let mut buf = [0_u8; N];
+        r.read_exact(&mut buf)?;
+        Ok(FixedBytes::from(buf))
+    }
+
+    pub(super) fn read_tag<R: Read>(r: &mut R) -> Result<u8> {
+        let mut tag = [0_u8; 1];
+        r.read_exact(&mut tag)?;
+        Ok(tag[0])
+    }
+
+    pub(super) fn invalid_data(msg: &'static str) -> borsh::io::Error {
+        borsh::io::Error::new(borsh::io::ErrorKind::InvalidData, msg)
+    }
+}
+
 /// A versioned shadow transaction, valid for a single block, encoding a protocol-level action.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, BorshSerialize)]
+#[borsh(use_discriminant = true)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[non_exhaustive]
 pub enum ShadowTransaction {
     /// Version 1 shadow transaction format with solution hash support
-    ///
     V1 {
         /// The actual shadow transaction packet.
         packet: TransactionPacket,
         /// Solution hash for validation
+        #[borsh(serialize_with = "borsh_alloy::ser_bytes")]
         solution_hash: FixedBytes<32>,
-    },
+    } = SHADOW_TX_VERSION_V1,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, BorshSerialize)]
+#[borsh(use_discriminant = true)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum TransactionPacket {
     /// Unstake at inclusion: fee-only via priority fee. No amount in packet; log-only.
-    UnstakeDebit(UnstakeDebit),
+    UnstakeDebit(UnstakeDebit) = UNSTAKE_DEBIT_ID,
     /// Block reward payment to the block producer (balance increment). Must be validated by CL.
-    BlockReward(BlockRewardIncrement),
+    BlockReward(BlockRewardIncrement) = BLOCK_REWARD_ID,
     /// Stake funds from an account (balance decrement). Used for staking operations.
-    Stake(BalanceDecrement),
+    Stake(BalanceDecrement) = STAKE_ID,
     /// Collect storage fees from an account (balance decrement). Must match storage usage.
-    StorageFees(BalanceDecrement),
+    StorageFees(BalanceDecrement) = STORAGE_FEES_ID,
     /// Pledge funds to an account (balance decrement). Used for pledging operations.
-    Pledge(BalanceDecrement),
+    Pledge(BalanceDecrement) = PLEDGE_ID,
     /// Unpledge at inclusion: fee-only via priority fee. No amount in packet.
     /// Refund occurs in epoch via UnpledgeRefund.
-    Unpledge(UnpledgeDebit),
+    Unpledge(UnpledgeDebit) = UNPLEDGE_ID,
     /// Unpledge refund at epoch (balance increment). Emitted with zero priority fee.
-    UnpledgeRefund(BalanceIncrement),
+    UnpledgeRefund(BalanceIncrement) = UNPLEDGE_REFUND_ID,
     /// Term fee reward to the miners that stored the block
-    TermFeeReward(BalanceIncrement),
+    TermFeeReward(BalanceIncrement) = TERM_FEE_REWARD_ID,
     /// Ingress proof reward payment to providers who submitted valid proofs (balance increment).
-    IngressProofReward(BalanceIncrement),
+    IngressProofReward(BalanceIncrement) = INGRESS_PROOF_REWARD_ID,
     /// Permanent fee refund to users whose transactions were not promoted before ledger expiry (balance increment).
-    PermFeeRefund(BalanceIncrement),
+    PermFeeRefund(BalanceIncrement) = PERM_FEE_REFUND_ID,
     /// Unstake funds to an account (balance increment). Executed at epoch for refunds.
-    UnstakeRefund(BalanceIncrement),
+    UnstakeRefund(BalanceIncrement) = UNSTAKE_ID,
     /// Update reward address at inclusion: fee-only via priority fee. No amount in packet; log-only.
-    UpdateRewardAddress(UpdateRewardAddressDebit),
+    UpdateRewardAddress(UpdateRewardAddressDebit) = UPDATE_REWARD_ADDRESS_ID,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, BorshSerialize)]
+#[borsh(use_discriminant = true)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum EitherIncrementOrDecrement {
-    BalanceIncrement(BalanceIncrement),
-    BalanceDecrement(BalanceDecrement),
+    BalanceIncrement(BalanceIncrement) = EITHER_INCREMENT_ID,
+    BalanceDecrement(BalanceDecrement) = EITHER_DECREMENT_ID,
+}
+
+// Manual BorshDeserialize on the three tagged enums preserves `UnexpectedEof` on
+// missing tags and exact `InvalidData` diagnostic messages (borsh-derive's `u8`
+// reader maps EOF to `InvalidData` and emits a generic variant message).
+impl BorshDeserialize for ShadowTransaction {
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        match borsh_alloy::read_tag(reader)? {
+            SHADOW_TX_VERSION_V1 => Ok(Self::V1 {
+                packet: TransactionPacket::deserialize_reader(reader)?,
+                solution_hash: borsh_alloy::de_fixed_bytes(reader)?,
+            }),
+            _ => Err(borsh_alloy::invalid_data(
+                "Unknown shadow transaction version",
+            )),
+        }
+    }
+}
+
+impl BorshDeserialize for TransactionPacket {
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        Ok(match borsh_alloy::read_tag(reader)? {
+            UNSTAKE_ID => Self::UnstakeRefund(BalanceIncrement::deserialize_reader(reader)?),
+            UNSTAKE_DEBIT_ID => Self::UnstakeDebit(UnstakeDebit::deserialize_reader(reader)?),
+            BLOCK_REWARD_ID => Self::BlockReward(BlockRewardIncrement::deserialize_reader(reader)?),
+            STAKE_ID => Self::Stake(BalanceDecrement::deserialize_reader(reader)?),
+            STORAGE_FEES_ID => Self::StorageFees(BalanceDecrement::deserialize_reader(reader)?),
+            PLEDGE_ID => Self::Pledge(BalanceDecrement::deserialize_reader(reader)?),
+            UNPLEDGE_ID => Self::Unpledge(UnpledgeDebit::deserialize_reader(reader)?),
+            TERM_FEE_REWARD_ID => {
+                Self::TermFeeReward(BalanceIncrement::deserialize_reader(reader)?)
+            }
+            INGRESS_PROOF_REWARD_ID => {
+                Self::IngressProofReward(BalanceIncrement::deserialize_reader(reader)?)
+            }
+            PERM_FEE_REFUND_ID => {
+                Self::PermFeeRefund(BalanceIncrement::deserialize_reader(reader)?)
+            }
+            UNPLEDGE_REFUND_ID => {
+                Self::UnpledgeRefund(BalanceIncrement::deserialize_reader(reader)?)
+            }
+            UPDATE_REWARD_ADDRESS_ID => {
+                Self::UpdateRewardAddress(UpdateRewardAddressDebit::deserialize_reader(reader)?)
+            }
+            _ => return Err(borsh_alloy::invalid_data("Unknown shadow tx discriminant")),
+        })
+    }
+}
+
+impl BorshDeserialize for EitherIncrementOrDecrement {
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        Ok(match borsh_alloy::read_tag(reader)? {
+            EITHER_INCREMENT_ID => {
+                Self::BalanceIncrement(BalanceIncrement::deserialize_reader(reader)?)
+            }
+            EITHER_DECREMENT_ID => {
+                Self::BalanceDecrement(BalanceDecrement::deserialize_reader(reader)?)
+            }
+            _ => {
+                return Err(borsh_alloy::invalid_data(
+                    "Unknown EitherIncrementOrDecrement discriminant",
+                ));
+            }
+        })
+    }
 }
 
 /// Inclusion-time Unstake record: fee-only via priority fee, no balance change.
@@ -100,13 +229,22 @@ pub enum EitherIncrementOrDecrement {
     PartialOrd,
     Ord,
     Default,
-    // manual Borsh impls below
+    BorshSerialize,
+    BorshDeserialize,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct UnstakeDebit {
     /// Target account address (fee payer for priority fee).
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_address"
+    )]
     pub target: Address,
     /// Reference to the consensus layer transaction that resulted in this shadow tx.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_fixed_bytes"
+    )]
     pub irys_ref: FixedBytes<32>,
 }
 
@@ -121,15 +259,28 @@ pub struct UnstakeDebit {
     PartialOrd,
     Ord,
     Default,
-    // manual Borsh impls below
+    BorshSerialize,
+    BorshDeserialize,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct UpdateRewardAddressDebit {
     /// Target account address (fee payer for priority fee).
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_address"
+    )]
     pub target: Address,
     /// Reference to the consensus layer transaction that resulted in this shadow tx.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_fixed_bytes"
+    )]
     pub irys_ref: FixedBytes<32>,
     /// New reward address being set.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_address"
+    )]
     pub new_reward_address: Address,
 }
 
@@ -245,19 +396,14 @@ impl ShadowTransaction {
     /// Decode a shadow transaction from a buffer that contains the
     /// [`IRYS_SHADOW_EXEC`] prefix followed by the borsh-encoded transaction
     /// and no other bytes.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "prefix length checked before slicing"
-    )]
     pub fn decode(buf: &mut &[u8]) -> borsh::io::Result<Self> {
-        if buf.len() < IRYS_SHADOW_EXEC.len() || &buf[..IRYS_SHADOW_EXEC.len()] != IRYS_SHADOW_EXEC
-        {
+        let Some(rest) = buf.strip_prefix(IRYS_SHADOW_EXEC) else {
             return Err(borsh::io::Error::new(
                 borsh::io::ErrorKind::InvalidData,
                 "Missing shadow tx prefix",
             ));
-        }
-        *buf = &buf[IRYS_SHADOW_EXEC.len()..];
+        };
+        *buf = rest;
         let shadow_tx = <Self as BorshDeserialize>::deserialize_reader(buf)?;
         // Validators compare decoded packets, not raw input. Each shadow tx must
         // have exactly one valid input encoding, so a producer cannot change the
@@ -294,191 +440,6 @@ impl TransactionPacket {
     }
 }
 
-/// Stable 1-byte discriminants
-pub const UNSTAKE_ID: u8 = 0x01;
-pub const BLOCK_REWARD_ID: u8 = 0x02;
-pub const STAKE_ID: u8 = 0x03;
-pub const STORAGE_FEES_ID: u8 = 0x04;
-pub const PLEDGE_ID: u8 = 0x05;
-pub const UNPLEDGE_ID: u8 = 0x06;
-pub const TERM_FEE_REWARD_ID: u8 = 0x07;
-pub const INGRESS_PROOF_REWARD_ID: u8 = 0x08;
-pub const PERM_FEE_REFUND_ID: u8 = 0x09;
-pub const UNPLEDGE_REFUND_ID: u8 = 0x0A;
-pub const UNSTAKE_DEBIT_ID: u8 = 0x0B;
-pub const UPDATE_REWARD_ADDRESS_ID: u8 = 0x0C;
-
-/// Discriminants for EitherIncrementOrDecrement
-pub const EITHER_INCREMENT_ID: u8 = 0x01;
-pub const EITHER_DECREMENT_ID: u8 = 0x02;
-
-impl BorshSerialize for ShadowTransaction {
-    fn serialize<W: Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        match self {
-            Self::V1 {
-                packet,
-                solution_hash,
-            } => {
-                writer.write_all(&[SHADOW_TX_VERSION_V1])?;
-                packet.serialize(writer)?;
-                writer.write_all(solution_hash.as_slice())?;
-                Ok(())
-            }
-        }
-    }
-}
-
-impl BorshDeserialize for ShadowTransaction {
-    fn deserialize_reader<R: Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut version = [0_u8; 1];
-        reader.read_exact(&mut version)?;
-        match version[0] {
-            SHADOW_TX_VERSION_V1 => {
-                let packet = TransactionPacket::deserialize_reader(reader)?;
-                let mut hash_buf = [0_u8; 32];
-                reader.read_exact(&mut hash_buf)?;
-                let solution_hash = FixedBytes::<32>::from_slice(&hash_buf);
-                Ok(Self::V1 {
-                    packet,
-                    solution_hash,
-                })
-            }
-            _ => Err(borsh::io::Error::new(
-                borsh::io::ErrorKind::InvalidData,
-                "Unknown shadow transaction version",
-            )),
-        }
-    }
-}
-
-impl BorshSerialize for TransactionPacket {
-    fn serialize<W: Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        match self {
-            Self::UnstakeRefund(inner) => {
-                writer.write_all(&[UNSTAKE_ID])?;
-                inner.serialize(writer)
-            }
-            Self::UnstakeDebit(inner) => {
-                writer.write_all(&[UNSTAKE_DEBIT_ID])?;
-                inner.serialize(writer)
-            }
-            Self::BlockReward(inner) => {
-                writer.write_all(&[BLOCK_REWARD_ID])?;
-                inner.serialize(writer)
-            }
-            Self::Stake(inner) => {
-                writer.write_all(&[STAKE_ID])?;
-                inner.serialize(writer)
-            }
-            Self::StorageFees(inner) => {
-                writer.write_all(&[STORAGE_FEES_ID])?;
-                inner.serialize(writer)
-            }
-            Self::Pledge(inner) => {
-                writer.write_all(&[PLEDGE_ID])?;
-                inner.serialize(writer)
-            }
-            Self::Unpledge(inner) => {
-                writer.write_all(&[UNPLEDGE_ID])?;
-                inner.serialize(writer)
-            }
-            Self::TermFeeReward(inner) => {
-                writer.write_all(&[TERM_FEE_REWARD_ID])?;
-                inner.serialize(writer)
-            }
-            Self::IngressProofReward(inner) => {
-                writer.write_all(&[INGRESS_PROOF_REWARD_ID])?;
-                inner.serialize(writer)
-            }
-            Self::PermFeeRefund(inner) => {
-                writer.write_all(&[PERM_FEE_REFUND_ID])?;
-                inner.serialize(writer)
-            }
-            Self::UnpledgeRefund(inner) => {
-                writer.write_all(&[UNPLEDGE_REFUND_ID])?;
-                inner.serialize(writer)
-            }
-            Self::UpdateRewardAddress(inner) => {
-                writer.write_all(&[UPDATE_REWARD_ADDRESS_ID])?;
-                inner.serialize(writer)
-            }
-        }
-    }
-}
-
-impl BorshDeserialize for TransactionPacket {
-    fn deserialize_reader<R: Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut disc = [0_u8; 1];
-        reader.read_exact(&mut disc)?;
-        Ok(match disc[0] {
-            UNSTAKE_ID => Self::UnstakeRefund(BalanceIncrement::deserialize_reader(reader)?),
-            UNSTAKE_DEBIT_ID => Self::UnstakeDebit(UnstakeDebit::deserialize_reader(reader)?),
-            BLOCK_REWARD_ID => Self::BlockReward(BlockRewardIncrement::deserialize_reader(reader)?),
-            STAKE_ID => Self::Stake(BalanceDecrement::deserialize_reader(reader)?),
-            STORAGE_FEES_ID => Self::StorageFees(BalanceDecrement::deserialize_reader(reader)?),
-            PLEDGE_ID => Self::Pledge(BalanceDecrement::deserialize_reader(reader)?),
-            UNPLEDGE_ID => Self::Unpledge(UnpledgeDebit::deserialize_reader(reader)?),
-            TERM_FEE_REWARD_ID => {
-                Self::TermFeeReward(BalanceIncrement::deserialize_reader(reader)?)
-            }
-            INGRESS_PROOF_REWARD_ID => {
-                Self::IngressProofReward(BalanceIncrement::deserialize_reader(reader)?)
-            }
-            PERM_FEE_REFUND_ID => {
-                Self::PermFeeRefund(BalanceIncrement::deserialize_reader(reader)?)
-            }
-            UNPLEDGE_REFUND_ID => {
-                Self::UnpledgeRefund(BalanceIncrement::deserialize_reader(reader)?)
-            }
-            UPDATE_REWARD_ADDRESS_ID => {
-                Self::UpdateRewardAddress(UpdateRewardAddressDebit::deserialize_reader(reader)?)
-            }
-            _ => {
-                return Err(borsh::io::Error::new(
-                    borsh::io::ErrorKind::InvalidData,
-                    "Unknown shadow tx discriminant",
-                ));
-            }
-        })
-    }
-}
-
-impl BorshSerialize for EitherIncrementOrDecrement {
-    fn serialize<W: Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        match self {
-            Self::BalanceIncrement(inner) => {
-                writer.write_all(&[EITHER_INCREMENT_ID])?;
-                inner.serialize(writer)
-            }
-            Self::BalanceDecrement(inner) => {
-                writer.write_all(&[EITHER_DECREMENT_ID])?;
-                inner.serialize(writer)
-            }
-        }
-    }
-}
-
-impl BorshDeserialize for EitherIncrementOrDecrement {
-    fn deserialize_reader<R: Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut disc = [0_u8; 1];
-        reader.read_exact(&mut disc)?;
-        Ok(match disc[0] {
-            EITHER_INCREMENT_ID => {
-                Self::BalanceIncrement(BalanceIncrement::deserialize_reader(reader)?)
-            }
-            EITHER_DECREMENT_ID => {
-                Self::BalanceDecrement(BalanceDecrement::deserialize_reader(reader)?)
-            }
-            _ => {
-                return Err(borsh::io::Error::new(
-                    borsh::io::ErrorKind::InvalidData,
-                    "Unknown EitherIncrementOrDecrement discriminant",
-                ));
-            }
-        })
-    }
-}
-
 #[expect(
     clippy::unimplemented,
     reason = "intentional panic to prevent silent bugs"
@@ -510,44 +471,29 @@ impl Default for TransactionPacket {
     PartialOrd,
     Ord,
     Default,
-    // manual Borsh impls below
+    BorshSerialize,
+    BorshDeserialize,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BalanceDecrement {
     /// Amount to decrement from the target account.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_u256",
+        deserialize_with = "borsh_alloy::de_u256"
+    )]
     pub amount: U256,
     /// Target account address.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_address"
+    )]
     pub target: Address,
     /// Reference to the consensus layer transaction that resulted in this shadow tx.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_fixed_bytes"
+    )]
     pub irys_ref: FixedBytes<32>,
-}
-
-impl BorshSerialize for BalanceDecrement {
-    fn serialize<W: Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        writer.write_all(&self.amount.to_be_bytes::<32>())?;
-        writer.write_all(self.target.as_slice())?;
-        writer.write_all(self.irys_ref.as_slice())?;
-        Ok(())
-    }
-}
-
-impl BorshDeserialize for BalanceDecrement {
-    fn deserialize_reader<R: Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut amount_buf = [0_u8; 32];
-        reader.read_exact(&mut amount_buf)?;
-        let amount = U256::from_be_bytes(amount_buf);
-        let mut addr = [0_u8; 20];
-        reader.read_exact(&mut addr)?;
-        let target = Address::from_slice(&addr);
-        let mut ref_buf = [0_u8; 32];
-        reader.read_exact(&mut ref_buf)?;
-        let irys_ref = FixedBytes::<32>::from_slice(&ref_buf);
-        Ok(Self {
-            amount,
-            target,
-            irys_ref,
-        })
-    }
 }
 
 /// Balance increment: used for unstake shadow txs.
@@ -561,15 +507,28 @@ impl BorshDeserialize for BalanceDecrement {
     PartialOrd,
     Ord,
     Default,
-    // manual Borsh impls below
+    BorshSerialize,
+    BorshDeserialize,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BalanceIncrement {
     /// Amount to increment to the target account.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_u256",
+        deserialize_with = "borsh_alloy::de_u256"
+    )]
     pub amount: U256,
     /// Target account address.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_address"
+    )]
     pub target: Address,
     /// Reference to the consensus layer transaction that resulted in this shadow tx.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_fixed_bytes"
+    )]
     pub irys_ref: FixedBytes<32>,
 }
 
@@ -584,113 +543,23 @@ pub struct BalanceIncrement {
     PartialOrd,
     Ord,
     Default,
-    // manual Borsh impls below
+    BorshSerialize,
+    BorshDeserialize,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct UnpledgeDebit {
     /// Target account address (fee payer for priority fee).
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_address"
+    )]
     pub target: Address,
     /// Reference to the consensus layer transaction that resulted in this shadow tx.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_bytes",
+        deserialize_with = "borsh_alloy::de_fixed_bytes"
+    )]
     pub irys_ref: FixedBytes<32>,
-}
-
-impl BorshSerialize for UnpledgeDebit {
-    fn serialize<W: Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        writer.write_all(self.target.as_slice())?;
-        writer.write_all(self.irys_ref.as_slice())?;
-        Ok(())
-    }
-}
-
-impl BorshDeserialize for UnpledgeDebit {
-    fn deserialize_reader<R: Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut addr = [0_u8; 20];
-        reader.read_exact(&mut addr)?;
-        let target = Address::from_slice(&addr);
-        let mut ref_buf = [0_u8; 32];
-        reader.read_exact(&mut ref_buf)?;
-        let irys_ref = FixedBytes::<32>::from_slice(&ref_buf);
-        Ok(Self { target, irys_ref })
-    }
-}
-
-impl BorshSerialize for UnstakeDebit {
-    fn serialize<W: Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        writer.write_all(self.target.as_slice())?;
-        writer.write_all(self.irys_ref.as_slice())?;
-        Ok(())
-    }
-}
-
-impl BorshDeserialize for UnstakeDebit {
-    fn deserialize_reader<R: Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut addr = [0_u8; 20];
-        reader.read_exact(&mut addr)?;
-        let target = Address::from_slice(&addr);
-        let mut ref_buf = [0_u8; 32];
-        reader.read_exact(&mut ref_buf)?;
-        let irys_ref = FixedBytes::<32>::from_slice(&ref_buf);
-        Ok(Self { target, irys_ref })
-    }
-}
-
-impl BorshSerialize for UpdateRewardAddressDebit {
-    fn serialize<W: Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        writer.write_all(self.target.as_slice())?;
-        writer.write_all(self.irys_ref.as_slice())?;
-        writer.write_all(self.new_reward_address.as_slice())?;
-        Ok(())
-    }
-}
-
-impl BorshDeserialize for UpdateRewardAddressDebit {
-    fn deserialize_reader<R: Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut addr = [0_u8; 20];
-        reader.read_exact(&mut addr)?;
-        let target = Address::from_slice(&addr);
-
-        let mut ref_buf = [0_u8; 32];
-        reader.read_exact(&mut ref_buf)?;
-        let irys_ref = FixedBytes::<32>::from_slice(&ref_buf);
-
-        let mut new_addr = [0_u8; 20];
-        reader.read_exact(&mut new_addr)?;
-        let new_reward_address = Address::from_slice(&new_addr);
-
-        Ok(Self {
-            target,
-            irys_ref,
-            new_reward_address,
-        })
-    }
-}
-
-impl BorshSerialize for BalanceIncrement {
-    fn serialize<W: Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        writer.write_all(&self.amount.to_be_bytes::<32>())?;
-        writer.write_all(self.target.as_slice())?;
-        writer.write_all(self.irys_ref.as_slice())?;
-        Ok(())
-    }
-}
-
-impl BorshDeserialize for BalanceIncrement {
-    fn deserialize_reader<R: Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut amount_buf = [0_u8; 32];
-        reader.read_exact(&mut amount_buf)?;
-        let amount = U256::from_be_bytes(amount_buf);
-        let mut addr = [0_u8; 20];
-        reader.read_exact(&mut addr)?;
-        let target = Address::from_slice(&addr);
-        let mut ref_buf = [0_u8; 32];
-        reader.read_exact(&mut ref_buf)?;
-        let irys_ref = FixedBytes::<32>::from_slice(&ref_buf);
-        Ok(Self {
-            amount,
-            target,
-            irys_ref,
-        })
-    }
 }
 
 /// Block reward increment: used for block reward shadow txs (no irys_ref needed).
@@ -705,27 +574,17 @@ impl BorshDeserialize for BalanceIncrement {
     PartialOrd,
     Ord,
     Default,
-    // manual Borsh impls below
+    BorshSerialize,
+    BorshDeserialize,
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct BlockRewardIncrement {
     /// Amount to increment to the beneficiary account.
+    #[borsh(
+        serialize_with = "borsh_alloy::ser_u256",
+        deserialize_with = "borsh_alloy::de_u256"
+    )]
     pub amount: U256,
-}
-
-impl BorshSerialize for BlockRewardIncrement {
-    fn serialize<W: Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
-        writer.write_all(&self.amount.to_be_bytes::<32>())?;
-        Ok(())
-    }
-}
-impl BorshDeserialize for BlockRewardIncrement {
-    fn deserialize_reader<R: Read>(reader: &mut R) -> borsh::io::Result<Self> {
-        let mut amount_buf = [0_u8; 32];
-        reader.read_exact(&mut amount_buf)?;
-        let amount = U256::from_be_bytes(amount_buf);
-        Ok(Self { amount })
-    }
 }
 
 /// Errors for shadow transaction detection and decoding.
@@ -1164,5 +1023,177 @@ mod tests {
                 "unexpected error: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn all_variants_golden_bytes() {
+        let sol_hash = FixedBytes::<32>::repeat_byte(0xcc);
+        let inc = BalanceIncrement {
+            amount: U256::from(0x0102_0304_u64),
+            target: Address::repeat_byte(0x11),
+            irys_ref: FixedBytes::repeat_byte(0x22),
+        };
+        let dec = BalanceDecrement {
+            amount: U256::from(0x0506_0708_u64),
+            target: Address::repeat_byte(0x33),
+            irys_ref: FixedBytes::repeat_byte(0x44),
+        };
+        let inc_hex = "0000000000000000000000000000000000000000000000000000000001020304\
+                       1111111111111111111111111111111111111111\
+                       2222222222222222222222222222222222222222222222222222222222222222";
+        let dec_hex = "0000000000000000000000000000000000000000000000000000000005060708\
+                       3333333333333333333333333333333333333333\
+                       4444444444444444444444444444444444444444444444444444444444444444";
+        let sol_hex = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        let cases: Vec<(TransactionPacket, String)> = vec![
+            (
+                TransactionPacket::UnstakeRefund(inc.clone()),
+                format!("0101{inc_hex}{sol_hex}"),
+            ),
+            (
+                TransactionPacket::BlockReward(BlockRewardIncrement {
+                    amount: U256::from(0x090a_u64),
+                }),
+                format!(
+                    "0102000000000000000000000000000000000000000000000000000000000000090a{sol_hex}"
+                ),
+            ),
+            (
+                TransactionPacket::Stake(dec.clone()),
+                format!("0103{dec_hex}{sol_hex}"),
+            ),
+            (
+                TransactionPacket::StorageFees(dec.clone()),
+                format!("0104{dec_hex}{sol_hex}"),
+            ),
+            (
+                TransactionPacket::Pledge(dec.clone()),
+                format!("0105{dec_hex}{sol_hex}"),
+            ),
+            (
+                TransactionPacket::Unpledge(UnpledgeDebit {
+                    target: Address::repeat_byte(0x77),
+                    irys_ref: FixedBytes::repeat_byte(0x88),
+                }),
+                format!(
+                    "0106\
+                     7777777777777777777777777777777777777777\
+                     8888888888888888888888888888888888888888888888888888888888888888\
+                     {sol_hex}"
+                ),
+            ),
+            (
+                TransactionPacket::TermFeeReward(inc.clone()),
+                format!("0107{inc_hex}{sol_hex}"),
+            ),
+            (
+                TransactionPacket::IngressProofReward(inc.clone()),
+                format!("0108{inc_hex}{sol_hex}"),
+            ),
+            (
+                TransactionPacket::PermFeeRefund(inc.clone()),
+                format!("0109{inc_hex}{sol_hex}"),
+            ),
+            (
+                TransactionPacket::UnpledgeRefund(inc.clone()),
+                format!("010a{inc_hex}{sol_hex}"),
+            ),
+            (
+                TransactionPacket::UnstakeDebit(UnstakeDebit {
+                    target: Address::repeat_byte(0x55),
+                    irys_ref: FixedBytes::repeat_byte(0x66),
+                }),
+                format!(
+                    "010b\
+                     5555555555555555555555555555555555555555\
+                     6666666666666666666666666666666666666666666666666666666666666666\
+                     {sol_hex}"
+                ),
+            ),
+            (
+                TransactionPacket::UpdateRewardAddress(UpdateRewardAddressDebit {
+                    target: Address::repeat_byte(0x99),
+                    irys_ref: FixedBytes::repeat_byte(0xaa),
+                    new_reward_address: Address::repeat_byte(0xbb),
+                }),
+                format!(
+                    "010c\
+                     9999999999999999999999999999999999999999\
+                     aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+                     bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\
+                     {sol_hex}"
+                ),
+            ),
+        ];
+
+        assert_eq!(
+            cases.len(),
+            one_shadow_tx_per_variant().len(),
+            "golden table must cover every TransactionPacket variant"
+        );
+
+        for (packet, expected_hex) in cases {
+            let tx = ShadowTransaction::new_v1(packet, sol_hash);
+            let mut buf = Vec::new();
+            tx.serialize(&mut buf).unwrap();
+            let expected = alloy_primitives::hex::decode(&expected_hex).unwrap();
+            assert_eq!(buf, expected, "golden bytes mismatch for {tx:?}");
+
+            let decoded = ShadowTransaction::deserialize_reader(&mut &buf[..]).unwrap();
+            assert_eq!(decoded, tx);
+
+            let prefixed = encode_prefixed_input(&tx);
+            assert_eq!(&prefixed[..IRYS_SHADOW_EXEC.len()], IRYS_SHADOW_EXEC);
+            assert_eq!(&prefixed[IRYS_SHADOW_EXEC.len()..], &expected[..]);
+            assert_eq!(try_decode_prefixed(&prefixed).unwrap(), tx);
+        }
+
+        // Golden bytes for EitherIncrementOrDecrement
+        for (val, expected_hex) in [
+            (
+                EitherIncrementOrDecrement::BalanceIncrement(inc),
+                format!("01{inc_hex}"),
+            ),
+            (
+                EitherIncrementOrDecrement::BalanceDecrement(dec),
+                format!("02{dec_hex}"),
+            ),
+        ] {
+            let mut buf = Vec::new();
+            val.serialize(&mut buf).unwrap();
+            let expected = alloy_primitives::hex::decode(&expected_hex).unwrap();
+            assert_eq!(buf, expected, "golden bytes mismatch for {val:?}");
+            let decoded = EitherIncrementOrDecrement::deserialize_reader(&mut &buf[..]).unwrap();
+            assert_eq!(decoded, val);
+        }
+
+        // Missing tags must return ErrorKind::UnexpectedEof
+        let eof_version = ShadowTransaction::deserialize_reader(&mut &[][..]).unwrap_err();
+        assert_eq!(eof_version.kind(), borsh::io::ErrorKind::UnexpectedEof);
+        let eof_prefixed = ShadowTransaction::decode(&mut &IRYS_SHADOW_EXEC[..]).unwrap_err();
+        assert_eq!(eof_prefixed.kind(), borsh::io::ErrorKind::UnexpectedEof);
+        let eof_packet = TransactionPacket::deserialize_reader(&mut &[][..]).unwrap_err();
+        assert_eq!(eof_packet.kind(), borsh::io::ErrorKind::UnexpectedEof);
+        let eof_either = EitherIncrementOrDecrement::deserialize_reader(&mut &[][..]).unwrap_err();
+        assert_eq!(eof_either.kind(), borsh::io::ErrorKind::UnexpectedEof);
+
+        // Unknown version / discriminant must return ErrorKind::InvalidData with exact messages
+        let bad_version = ShadowTransaction::deserialize_reader(&mut &[0x02_u8][..]).unwrap_err();
+        assert_eq!(bad_version.kind(), borsh::io::ErrorKind::InvalidData);
+        assert_eq!(
+            bad_version.to_string(),
+            "Unknown shadow transaction version"
+        );
+        let bad_packet = TransactionPacket::deserialize_reader(&mut &[0x00_u8][..]).unwrap_err();
+        assert_eq!(bad_packet.kind(), borsh::io::ErrorKind::InvalidData);
+        assert_eq!(bad_packet.to_string(), "Unknown shadow tx discriminant");
+        let bad_either =
+            EitherIncrementOrDecrement::deserialize_reader(&mut &[0x03_u8][..]).unwrap_err();
+        assert_eq!(bad_either.kind(), borsh::io::ErrorKind::InvalidData);
+        assert_eq!(
+            bad_either.to_string(),
+            "Unknown EitherIncrementOrDecrement discriminant"
+        );
     }
 }

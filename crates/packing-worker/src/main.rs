@@ -3,11 +3,31 @@ use std::{net::SocketAddr, path::PathBuf};
 use clap::{Parser, Subcommand};
 use eyre::Context as _;
 use irys_packing_worker::worker::start_worker;
-use irys_testing_utils::initialize_tracing;
 use irys_types::remote_packing::PackingWorkerConfig;
-use irys_utils::listener::create_listener;
+use irys_utils::{listener::create_listener, shutdown::setup_panic_hook};
 use tokio::sync::mpsc::channel;
 use tracing::debug;
+use tracing_error::ErrorLayer;
+use tracing_subscriber::{
+    EnvFilter,
+    fmt::{self, SubscriberBuilder},
+    layer::SubscriberExt as _,
+    util::SubscriberInitExt as _,
+};
+
+fn init_tracing() {
+    if std::env::var_os("RUST_BACKTRACE").is_none() {
+        // SAFETY: called once at process startup before spawning background threads.
+        unsafe { std::env::set_var("RUST_BACKTRACE", "full") };
+    }
+    let _ = SubscriberBuilder::default()
+        .with_env_filter(EnvFilter::from_default_env())
+        .with_span_events(fmt::format::FmtSpan::NONE)
+        .finish()
+        .with(ErrorLayer::default())
+        .try_init();
+    let _ = setup_panic_hook();
+}
 
 #[derive(Debug, Parser, Clone)]
 pub struct IrysCli {
@@ -24,7 +44,7 @@ pub enum Commands {
 
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
-    initialize_tracing();
+    init_tracing();
 
     let cli = IrysCli::try_parse()?;
 

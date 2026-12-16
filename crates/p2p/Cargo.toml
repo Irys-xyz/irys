@@ -23,7 +23,7 @@ opentelemetry.workspace = true
 tracing-actix-web = { version = "0.7", features = ["opentelemetry_0_31"] }
 eyre.workspace = true
 rand = "0.8"
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+reqwest.workspace = true
 serde = { workspace = true }
 reth-tasks.workspace = true
 lru.workspace = true
@@ -48,7 +48,6 @@ irys-vdf = { workspace = true, features = ["test-utils"] }
 irys-types = { workspace = true, features = ["test-utils"] }
 irys-api-client = { workspace = true, features = ["test-utils"] }
 irys-actors = { workspace = true, features = ["test-utils"] }
-irys-storage = { workspace = true, features = ["test-utils"] }
 irys-domain = { workspace = true, features = ["test-utils", "bench"] }
 async-trait = "0.1"
 proptest.workspace = true

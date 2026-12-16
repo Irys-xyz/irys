@@ -5,8 +5,8 @@ use actix_web::body::MessageBody;
 use actix_web::dev::{Service, ServiceResponse};
 use actix_web::http::StatusCode;
 use actix_web::test::{TestRequest, call_service, read_body_json};
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_domain::EpochSnapshot;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     DataLedger, H256, NodeConfig, UnixTimestamp, hardfork_config::Cascade,
     partition::PartitionAssignment,

@@ -90,14 +90,12 @@ pub const DEFAULT_ROCKSDB_RATE_LIMIT_BYTES_PER_SEC: u64 = 0;
 
 /// Database durability and sync settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct DatabaseConfig {
     /// Sync mode for the main Irys consensus database.
-    #[serde(default = "default_db_sync_mode")]
     pub sync_mode: DbSyncMode,
 
     /// Sync mode for the cache database.
-    #[serde(default = "default_cache_db_sync_mode")]
     pub cache_sync_mode: DbSyncMode,
 
     /// Optional override for the MDBX geometry upper bound — the max DB size
@@ -107,26 +105,22 @@ pub struct DatabaseConfig {
     /// harmless as sparse reservations on real disks. Test configs set a small
     /// value so many concurrent node databases don't exhaust the process's
     /// ~128 TiB user address space. See `TEST_DB_GEOMETRY_MAX_SIZE`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub geometry_max_size: Option<usize>,
 
     /// Block cache shared by every RocksDB submodule index.
     /// See [`DEFAULT_ROCKSDB_BLOCK_CACHE_BYTES`].
-    #[serde(default = "default_rocksdb_block_cache_bytes")]
     pub rocksdb_block_cache_bytes: u64,
 
     /// Memtable budget shared by every RocksDB submodule index and charged to
     /// the block cache. Writers are not stalled. RocksDB
     /// schedules flushes once mutable memtables pass 7/8 of this budget.
-    #[serde(default = "default_rocksdb_write_buffer_bytes")]
     pub rocksdb_write_buffer_bytes: u64,
 
     /// Process-wide RocksDB flush threads.
-    #[serde(default = "default_rocksdb_flush_threads")]
     pub rocksdb_flush_threads: u32,
 
     /// Process-wide RocksDB compaction threads.
-    #[serde(default = "default_rocksdb_compaction_threads")]
     pub rocksdb_compaction_threads: u32,
 
     /// Flush and compaction write cap, bytes per second, per submodule
@@ -136,43 +130,20 @@ pub struct DatabaseConfig {
     /// own limiter, and the open does not know which disk the directory is
     /// on. N submodules on one disk then get N times this rate. Set the value
     /// to the disk budget divided by the submodule count on that disk.
-    #[serde(default = "default_rocksdb_rate_limit_bytes_per_sec")]
     pub rocksdb_rate_limit_bytes_per_sec: u64,
-}
-
-fn default_db_sync_mode() -> DbSyncMode {
-    DbSyncMode::Durable
-}
-fn default_cache_db_sync_mode() -> DbSyncMode {
-    DbSyncMode::SafeNoSync
-}
-fn default_rocksdb_block_cache_bytes() -> u64 {
-    DEFAULT_ROCKSDB_BLOCK_CACHE_BYTES
-}
-fn default_rocksdb_write_buffer_bytes() -> u64 {
-    DEFAULT_ROCKSDB_WRITE_BUFFER_BYTES
-}
-fn default_rocksdb_flush_threads() -> u32 {
-    DEFAULT_ROCKSDB_FLUSH_THREADS
-}
-fn default_rocksdb_compaction_threads() -> u32 {
-    DEFAULT_ROCKSDB_COMPACTION_THREADS
-}
-fn default_rocksdb_rate_limit_bytes_per_sec() -> u64 {
-    DEFAULT_ROCKSDB_RATE_LIMIT_BYTES_PER_SEC
 }
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            sync_mode: default_db_sync_mode(),
-            cache_sync_mode: default_cache_db_sync_mode(),
+            sync_mode: DbSyncMode::Durable,
+            cache_sync_mode: DbSyncMode::SafeNoSync,
             geometry_max_size: None,
-            rocksdb_block_cache_bytes: default_rocksdb_block_cache_bytes(),
-            rocksdb_write_buffer_bytes: default_rocksdb_write_buffer_bytes(),
-            rocksdb_flush_threads: default_rocksdb_flush_threads(),
-            rocksdb_compaction_threads: default_rocksdb_compaction_threads(),
-            rocksdb_rate_limit_bytes_per_sec: default_rocksdb_rate_limit_bytes_per_sec(),
+            rocksdb_block_cache_bytes: DEFAULT_ROCKSDB_BLOCK_CACHE_BYTES,
+            rocksdb_write_buffer_bytes: DEFAULT_ROCKSDB_WRITE_BUFFER_BYTES,
+            rocksdb_flush_threads: DEFAULT_ROCKSDB_FLUSH_THREADS,
+            rocksdb_compaction_threads: DEFAULT_ROCKSDB_COMPACTION_THREADS,
+            rocksdb_rate_limit_bytes_per_sec: DEFAULT_ROCKSDB_RATE_LIMIT_BYTES_PER_SEC,
         }
     }
 }
@@ -259,7 +230,7 @@ pub struct NodeConfig {
     pub initial_whitelist: Vec<SocketAddr>,
 
     /// Controls how the node filters peer interactions
-    #[serde(default = "default_peer_filter_mode")]
+    #[serde(default)]
     pub peer_filter_mode: PeerFilterMode,
 
     pub reward_address: IrysAddress,
@@ -314,7 +285,7 @@ pub struct NodeConfig {
     /// Metrics endpoint configuration. Default keeps the Reth Prometheus
     /// listener on the host loopback; deployments expose it via an
     /// mTLS-terminating reverse proxy rather than binding `0.0.0.0`.
-    #[serde(default = "default_metrics_config")]
+    #[serde(default)]
     pub metrics: MetricsConfig,
 
     /// Specifies which consensus rules the node follows
@@ -448,10 +419,12 @@ pub enum SyncMode {
 /// # Peer Filter Mode
 ///
 /// Defines how the node filters which peers it will interact with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerFilterMode {
-    /// No restrictions - interact with any discovered peers (default behavior)
+    /// No restrictions - interact with any discovered peers (default behavior).
+    /// The default keeps legacy configurations without `peer_filter_mode` working.
+    #[default]
     Unrestricted,
 
     /// Only interact with peers specified in the `trusted_peers` list
@@ -539,19 +512,6 @@ pub(crate) const fn default_oracle_initial_direction_up() -> bool {
     true
 }
 
-impl OracleConfig {
-    /// Returns a default mock oracle config suitable for development/testing.
-    pub fn default_mock() -> Self {
-        Self::Mock {
-            initial_price: Amount::token(dec!(1)).expect("valid token amount"),
-            incremental_change: Amount::token(dec!(0.00000000000001)).expect("valid token amount"),
-            smoothing_interval: 15,
-            initial_direction_up: true,
-            poll_interval_ms: default_mock_oracle_poll_interval_ms(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct StorageSyncConfig {
@@ -573,16 +533,14 @@ pub struct StorageSyncConfig {
     /// Parsed so an older config that set this key still loads. A queued
     /// entropy sweep runs when the disk is free. The disk lane does not read
     /// this value, and it is not written back.
-    #[serde(default = "default_entropy_sweep_interval_millis", skip_serializing)]
+    #[serde(skip_serializing)]
     pub entropy_sweep_interval_millis: u64,
     /// Max bytes of one entropy pread. A hold is at least one chunk.
     /// A coalesced packed `pwrite` uses its own cap. A non-coalesced pwrite
     /// still uses this one.
-    #[serde(default = "default_entropy_sweep_max_bytes")]
     pub entropy_sweep_max_bytes: u64,
     /// Max unread gap, in bytes, a sweep may read through and discard.
     /// Zero bridges no hole.
-    #[serde(default = "default_entropy_coalesce_hole_bytes")]
     pub entropy_coalesce_hole_bytes: u64,
     /// Milliseconds a short entropy span waits for a neighboring chunk.
     ///
@@ -591,7 +549,6 @@ pub struct StorageSyncConfig {
     /// reaches [`Self::entropy_read_batch_bytes`] does not wait. A packing
     /// span does not wait. A lone chunk is issued when this ends. `0` issues
     /// every formed span at once.
-    #[serde(default = "default_entropy_read_grace_ms")]
     pub entropy_read_grace_ms: u64,
     /// Bytes a span must cover before it is read without
     /// [`Self::entropy_read_grace_ms`].
@@ -601,7 +558,6 @@ pub struct StorageSyncConfig {
     /// sweep cap. Tests and the bench assign the field in code. `0` on that
     /// path treats every span as large enough to issue at once.
     #[serde(
-        default = "default_entropy_read_batch_bytes",
         skip_serializing,
         deserialize_with = "freeze_entropy_bytes_at_sweep_cap"
     )]
@@ -614,7 +570,6 @@ pub struct StorageSyncConfig {
     /// the sweep cap. Tests and the bench assign the field in code. `0` on
     /// that path does not read ahead.
     #[serde(
-        default = "default_entropy_readahead_bytes",
         skip_serializing,
         deserialize_with = "freeze_entropy_bytes_at_sweep_cap"
     )]
@@ -624,19 +579,11 @@ pub struct StorageSyncConfig {
     /// The oldest pad is dropped first. `0` keeps nothing. Reset, a
     /// partition-hash change, and a pause drop the cache. A write drops
     /// that offset.
-    #[serde(default = "default_entropy_readahead_cache_bytes")]
     pub entropy_readahead_cache_bytes: u64,
-    /// Seconds between completion rewrites of each submodule's `intervals.json`.
+    /// Deprecated no-op kept for TOML backward compatibility.
     ///
-    /// A write-ahead transition is still stored immediately: `Interrupted`
-    /// before chunk bytes change, and `Uninitialized` on reset or rollback.
-    /// Each of those rewrites is atomic (`fsync` of the temp file, then
-    /// `fsync` of the directory). A completion (`Data` or `Entropy` after the
-    /// chunk `fdatasync` and the presence commit) stays in memory and shares
-    /// one rewrite at most this often, or sooner when a write-ahead rewrite
-    /// already has to hit the disk. Clean shutdown writes the live map.
-    /// `0` rewrites completions on every sync.
-    #[serde(default = "default_intervals_persist_secs")]
+    /// Chunk-type intervals are now stored atomically in each submodule's
+    /// RocksDB index rather than a separate `intervals.json` file.
     pub intervals_persist_secs: u64,
     /// Milliseconds a RocksDB submodule index may leave a non-durable write
     /// unsynced.
@@ -645,7 +592,6 @@ pub struct StorageSyncConfig {
     /// synced write on that database, when this backstop syncs the WAL, or
     /// on clean shutdown. `0` makes the backstop thread sync as soon as it
     /// wakes.
-    #[serde(default = "default_index_wal_backstop_ms")]
     pub index_wal_backstop_ms: u64,
     /// Threads that prefetch tx headers when a data solution has no stored tx path.
     ///
@@ -655,7 +601,6 @@ pub struct StorageSyncConfig {
     /// the derive thread. `0` is raised to 1. The pool is
     /// `min(configured, available_parallelism)` and at least 1. The default
     /// is 16.
-    #[serde(default = "default_tx_path_derive_threads")]
     pub tx_path_derive_threads: usize,
     /// Minimum milliseconds between durable points.
     ///
@@ -678,7 +623,6 @@ pub struct StorageSyncConfig {
     /// wait sooner. The interval is not a bound while a mining recall holds
     /// the disk: the lane does not start the point, and the `fdatasync`
     /// waits until that `pread` returns.
-    #[serde(default = "default_min_durable_interval_ms")]
     pub min_durable_interval_ms: u64,
     /// Pending bytes, in parts per thousand of the memory ceiling, above
     /// which a durable point runs at once.
@@ -693,11 +637,10 @@ pub struct StorageSyncConfig {
     ///
     /// The default is 400. `1000` puts the line on the ceiling. `0` runs a
     /// point as soon as any byte is pending, except while a recall flush is owed.
-    #[serde(default = "default_durable_headroom_permille")]
     pub durable_headroom_permille: u64,
     /// Accepted so an older config that set this key still loads.
     /// The value is ignored and is not written back. Recall pages stay cached.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub drop_recall_page_cache: bool,
     /// When true, mining recall reads `chunks.dat` through a second read-only
     /// descriptor opened with `O_DIRECT`.
@@ -720,7 +663,6 @@ pub struct StorageSyncConfig {
     /// A direct read of a range that still has dirty buffered pages returns
     /// the new bytes. Linux writes that range back before the direct read
     /// (XFS and ext4 iomap).
-    #[serde(default = "default_recall_direct_io")]
     pub recall_direct_io: bool,
     /// When true, a mining recall holds the module disk while it reads:
     /// the disk lane submits no packed write or entropy read, and non-lane
@@ -732,18 +674,7 @@ pub struct StorageSyncConfig {
     /// lane's submitted writes and entropy reads; recall preads are not
     /// counted against it and may run alongside a full admitted budget.
     /// Read at module open; a change needs a restart.
-    #[serde(default = "default_recall_io_priority")]
     pub recall_io_priority: bool,
-}
-
-/// Mining recall reads `chunks.dat` with `O_DIRECT` unless a config says otherwise.
-pub const fn default_recall_direct_io() -> bool {
-    true
-}
-
-/// A mining recall holds the module disk for other IO unless a config says otherwise.
-pub const fn default_recall_io_priority() -> bool {
-    true
 }
 
 impl Default for StorageSyncConfig {
@@ -751,26 +682,26 @@ impl Default for StorageSyncConfig {
         Self {
             num_writes_before_sync: 100,
             max_pending_write_bytes: None,
-            entropy_sweep_interval_millis: default_entropy_sweep_interval_millis(),
-            entropy_sweep_max_bytes: default_entropy_sweep_max_bytes(),
-            entropy_coalesce_hole_bytes: default_entropy_coalesce_hole_bytes(),
-            entropy_read_grace_ms: default_entropy_read_grace_ms(),
-            entropy_read_batch_bytes: default_entropy_read_batch_bytes(),
-            entropy_readahead_bytes: default_entropy_readahead_bytes(),
-            entropy_readahead_cache_bytes: default_entropy_readahead_cache_bytes(),
+            entropy_sweep_interval_millis: 1000,
+            entropy_sweep_max_bytes: DEFAULT_ENTROPY_SWEEP_MAX_BYTES,
+            entropy_coalesce_hole_bytes: DEFAULT_ENTROPY_COALESCE_HOLE_BYTES,
+            entropy_read_grace_ms: DEFAULT_ENTROPY_READ_GRACE_MS,
+            entropy_read_batch_bytes: DEFAULT_ENTROPY_READ_BATCH_BYTES,
+            entropy_readahead_bytes: DEFAULT_ENTROPY_READAHEAD_BYTES,
+            entropy_readahead_cache_bytes: DEFAULT_ENTROPY_READAHEAD_CACHE_BYTES,
             drop_recall_page_cache: false,
-            recall_direct_io: default_recall_direct_io(),
-            recall_io_priority: default_recall_io_priority(),
-            intervals_persist_secs: default_intervals_persist_secs(),
-            index_wal_backstop_ms: default_index_wal_backstop_ms(),
-            tx_path_derive_threads: default_tx_path_derive_threads(),
-            min_durable_interval_ms: default_min_durable_interval_ms(),
-            durable_headroom_permille: default_durable_headroom_permille(),
+            recall_direct_io: true,
+            recall_io_priority: true,
+            intervals_persist_secs: DEFAULT_INTERVALS_PERSIST_SECS,
+            index_wal_backstop_ms: DEFAULT_INDEX_WAL_BACKSTOP_MS,
+            tx_path_derive_threads: DEFAULT_TX_PATH_DERIVE_THREADS,
+            min_durable_interval_ms: DEFAULT_MIN_DURABLE_INTERVAL_MS,
+            durable_headroom_permille: DEFAULT_DURABLE_HEADROOM_PERMILLE,
         }
     }
 }
 
-/// Default gap between completion rewrites of `intervals.json`.
+/// Default value for the deprecated `intervals_persist_secs` config field.
 pub const DEFAULT_INTERVALS_PERSIST_SECS: u64 = 30;
 
 /// Default RocksDB index WAL backstop. See [`StorageSyncConfig::index_wal_backstop_ms`].
@@ -786,30 +717,6 @@ pub const DEFAULT_MIN_DURABLE_INTERVAL_MS: u64 = 250;
 /// Default headroom line, in parts per thousand of the pending-byte ceiling.
 /// See [`StorageSyncConfig::durable_headroom_permille`].
 pub const DEFAULT_DURABLE_HEADROOM_PERMILLE: u64 = 400;
-
-fn default_intervals_persist_secs() -> u64 {
-    DEFAULT_INTERVALS_PERSIST_SECS
-}
-
-fn default_index_wal_backstop_ms() -> u64 {
-    DEFAULT_INDEX_WAL_BACKSTOP_MS
-}
-
-fn default_tx_path_derive_threads() -> usize {
-    DEFAULT_TX_PATH_DERIVE_THREADS
-}
-
-fn default_min_durable_interval_ms() -> u64 {
-    DEFAULT_MIN_DURABLE_INTERVAL_MS
-}
-
-fn default_durable_headroom_permille() -> u64 {
-    DEFAULT_DURABLE_HEADROOM_PERMILLE
-}
-
-fn default_entropy_sweep_interval_millis() -> u64 {
-    1000
-}
 
 /// Default cap on one entropy pread.
 ///
@@ -844,26 +751,6 @@ pub const DEFAULT_ENTROPY_READAHEAD_BYTES: u64 = 4 * 1024 * 1024;
 /// concurrent uploads on one HDD module. Older pads are dropped first.
 pub const DEFAULT_ENTROPY_READAHEAD_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
-fn default_entropy_sweep_max_bytes() -> u64 {
-    DEFAULT_ENTROPY_SWEEP_MAX_BYTES
-}
-
-fn default_entropy_coalesce_hole_bytes() -> u64 {
-    DEFAULT_ENTROPY_COALESCE_HOLE_BYTES
-}
-
-fn default_entropy_read_grace_ms() -> u64 {
-    DEFAULT_ENTROPY_READ_GRACE_MS
-}
-
-fn default_entropy_read_batch_bytes() -> u64 {
-    DEFAULT_ENTROPY_READ_BATCH_BYTES
-}
-
-fn default_entropy_readahead_bytes() -> u64 {
-    DEFAULT_ENTROPY_READAHEAD_BYTES
-}
-
 /// Accept a configured read size and keep the sweep cap.
 ///
 /// One pread cannot pass [`DEFAULT_ENTROPY_SWEEP_MAX_BYTES`]. A smaller
@@ -875,18 +762,6 @@ where
 {
     let _configured = u64::deserialize(deserializer)?;
     Ok(DEFAULT_ENTROPY_SWEEP_MAX_BYTES)
-}
-
-fn default_entropy_readahead_cache_bytes() -> u64 {
-    DEFAULT_ENTROPY_READAHEAD_CACHE_BYTES
-}
-
-fn default_pending_body_hold_timeout() -> Duration {
-    Duration::from_secs(10 * 60)
-}
-
-fn default_max_local_cache_hits_per_tick() -> u64 {
-    64
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -911,8 +786,7 @@ pub struct DataSyncServiceConfig {
     /// after this. Monotonic; not wall-clock and not the job's attempt count.
     #[serde(
         deserialize_with = "serde_utils::duration_from_string",
-        serialize_with = "serde_utils::serialize_duration_string",
-        default = "default_pending_body_hold_timeout"
+        serialize_with = "serde_utils::serialize_duration_string"
     )]
     pub pending_body_hold_timeout: Duration,
     /// Local-cache lookups one storage module may do in one data-sync tick.
@@ -921,7 +795,6 @@ pub struct DataSyncServiceConfig {
     /// hashes the body. The cap keeps that work off an unbounded burst.
     /// Zero is raised to one so the popped offset is not left in front of
     /// every peer fetch.
-    #[serde(default = "default_max_local_cache_hits_per_tick")]
     pub max_local_cache_hits_per_tick: u64,
 }
 
@@ -932,8 +805,8 @@ impl Default for DataSyncServiceConfig {
             max_storage_throughput_bps: 200 * 1024 * 1024, // 200 MB/s
             bandwidth_adjustment_interval: Duration::from_secs(5),
             chunk_request_timeout: Duration::from_secs(10),
-            pending_body_hold_timeout: default_pending_body_hold_timeout(),
-            max_local_cache_hits_per_tick: default_max_local_cache_hits_per_tick(),
+            pending_body_hold_timeout: Duration::from_secs(10 * 60),
+            max_local_cache_hits_per_tick: 64,
         }
     }
 }
@@ -1408,7 +1281,6 @@ pub struct SyncConfig {
     /// under normal conditions; tripping this timeout maps to the soft
     /// `ValidationError::ExecutionPayloadCacheEvicted` (block parks for
     /// retry, NOT a node fault).
-    #[serde(default = "default_execution_payload_wait_timeout_millis")]
     pub execution_payload_wait_timeout_millis: u64,
 }
 
@@ -1426,19 +1298,14 @@ impl Default for SyncConfig {
             // Production: require 3 active+online peers before chain sync proceeds.
             min_active_peers: 3,
             peer_wait_timeout_millis: 20_000,
-            execution_payload_wait_timeout_millis: default_execution_payload_wait_timeout_millis(),
+            // 60s exceeds the ~50s budget of the 10×5s payload-request retry loop in
+            // `ExecutionPayloadCache::request_payload_from_the_network` so the
+            // request side completes first under normal conditions; the timeout
+            // only fires when a peer advertises a header but never serves the
+            // payload.
+            execution_payload_wait_timeout_millis: 60_000,
         }
     }
-}
-
-/// Default `execution_payload_wait_timeout_millis`. 60s exceeds the ~50s
-/// budget of the 10×5s payload-request retry loop in
-/// `ExecutionPayloadCache::request_payload_from_the_network` so the
-/// request side completes first under normal conditions; the timeout
-/// only fires when a peer advertises a header but never serves the
-/// payload.
-fn default_execution_payload_wait_timeout_millis() -> u64 {
-    60_000
 }
 
 /// Default ceiling for a single peer HTTP response body.
@@ -1450,12 +1317,6 @@ pub const DEFAULT_MAX_PEER_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 
 fn default_max_peer_response_bytes() -> u64 {
     DEFAULT_MAX_PEER_RESPONSE_BYTES
-}
-
-/// Default for `peer_filter_mode` when the field is not present in the provided TOML.
-/// This keeps legacy configurations working by defaulting to unrestricted mode.
-fn default_peer_filter_mode() -> PeerFilterMode {
-    PeerFilterMode::Unrestricted
 }
 
 /// Default genesis peer discovery timeout (20s)
@@ -1493,15 +1354,11 @@ impl Default for MetricsConfig {
     }
 }
 
-fn default_metrics_config() -> MetricsConfig {
-    MetricsConfig::default()
-}
-
 /// # VDF (Verifiable Delay Function) Configuration
 ///
 /// Settings for the time-delay proof mechanism used in consensus.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct VdfNodeConfig {
     /// Maximum number of threads to use for parallel VDF verification.
     ///
@@ -1526,17 +1383,14 @@ pub struct VdfNodeConfig {
     /// `consensus.num_checkpoints_in_vdf_step` when `VdfConfig` is merged —
     /// a pass hands one checkpoint per thread. That also caps the floor
     /// `validation_batch_size` is raised to (`clamped_validation_batch_size`).
-    #[serde(default = "default_parallel_verification_thread_limit")]
     pub parallel_verification_thread_limit: usize,
 
     /// Controls whether and how the VDF thread is pinned to a CPU core.
-    #[serde(default)]
     pub core_pinning: CorePinning,
 
     /// Whether the local VDF thread computes its own steps, or only follows the
     /// chain from validated fast-forward steps. `Auto` defers to the startup
     /// throughput benchmark.
-    #[serde(default)]
     pub free_run: VdfFreeRun,
 
     /// When true, the local step uses a 25ms floor instead of one second.
@@ -1544,7 +1398,6 @@ pub struct VdfNodeConfig {
     /// per second. Production leaves it false: the hash count stays the
     /// consensus difficulty, and a core that finishes early waits out the rest
     /// of the second.
-    #[serde(default)]
     pub throttle: bool,
 
     /// Bail out of a VDF wait if the local `global_step` has not advanced for
@@ -1570,18 +1423,12 @@ pub struct VdfNodeConfig {
     ///      aborts a VDF task whose stage signal has been idle for this long,
     ///      panicking the service (and the process) on the assumption that
     ///      something is genuinely broken, not slow.
-    #[serde(default = "default_vdf_progress_timeout_secs")]
     pub progress_timeout_secs: u64,
 
     /// Number of VDF steps to validate before fast-forwarding that validated
     /// prefix and waiting for local progress. Smaller batches surface liveness
     /// problems sooner; larger batches reduce coordination overhead.
-    #[serde(default = "default_vdf_validation_batch_size")]
     pub validation_batch_size: usize,
-}
-
-fn default_vdf_progress_timeout_secs() -> u64 {
-    15
 }
 
 /// Cores this node reserves for work other than parallel VDF verification: one
@@ -1609,10 +1456,6 @@ fn default_parallel_verification_thread_limit() -> usize {
         .unwrap_or(1)
 }
 
-fn default_vdf_validation_batch_size() -> usize {
-    32
-}
-
 impl Default for VdfNodeConfig {
     fn default() -> Self {
         Self {
@@ -1620,8 +1463,8 @@ impl Default for VdfNodeConfig {
             core_pinning: CorePinning::default(),
             free_run: VdfFreeRun::default(),
             throttle: false,
-            progress_timeout_secs: default_vdf_progress_timeout_secs(),
-            validation_batch_size: default_vdf_validation_batch_size(),
+            progress_timeout_secs: 15,
+            validation_batch_size: 32,
         }
     }
 }
@@ -1779,6 +1622,7 @@ impl NodeConfig {
         }
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn with_consensus<F>(mut self, f: F) -> Self
     where
         F: FnOnce(&mut ConsensusConfig),
@@ -1787,11 +1631,13 @@ impl NodeConfig {
         self
     }
 
+    #[cfg(test)]
     pub fn with_run_mode(mut self, run_mode: RunMode) -> Self {
         self.run_mode = run_mode;
         self
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn with_genesis_peer_discovery_timeout(mut self, timeout_millis: u64) -> Self {
         self.genesis_peer_discovery_timeout_millis = timeout_millis;
         self
@@ -1805,6 +1651,7 @@ impl NodeConfig {
         IrysSigner::random_signer(&self.consensus_config())
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn signer(&self) -> IrysSigner {
         IrysSigner {
             signer: self.mining_key.clone(),
@@ -1890,14 +1737,7 @@ impl NodeConfig {
                 min_durable_interval_ms: 0,
                 durable_headroom_permille: DEFAULT_DURABLE_HEADROOM_PERMILLE,
             },
-            data_sync: DataSyncServiceConfig {
-                max_pending_chunk_requests: 1000,
-                max_storage_throughput_bps: 200 * 1024 * 1024, // 200 MB/s
-                bandwidth_adjustment_interval: Duration::from_secs(5),
-                chunk_request_timeout: Duration::from_secs(10),
-                pending_body_hold_timeout: default_pending_body_hold_timeout(),
-                max_local_cache_hits_per_tick: default_max_local_cache_hits_per_tick(),
-            },
+            data_sync: DataSyncServiceConfig::default(),
             trusted_peers: vec![/* PeerAddress {
                 api: "127.0.0.1:8080".parse().expect("valid SocketAddr expected"),
                 gossip: "127.0.0.1:8081".parse().expect("valid SocketAddr expected"),
@@ -1987,8 +1827,7 @@ impl NodeConfig {
                 // sha_1s_difficulty), so `Auto` resolves to free-running.
                 free_run: VdfFreeRun::Auto,
                 throttle: true,
-                progress_timeout_secs: default_vdf_progress_timeout_secs(),
-                validation_batch_size: default_vdf_validation_batch_size(),
+                ..VdfNodeConfig::default()
             },
 
             p2p_handshake: P2PHandshakeConfig::default(),
@@ -2092,31 +1931,9 @@ impl NodeConfig {
             reward_address,
             storage: StorageSyncConfig {
                 num_writes_before_sync: 1,
-                max_pending_write_bytes: None,
-                entropy_sweep_interval_millis: 1000,
-                entropy_sweep_max_bytes: DEFAULT_ENTROPY_SWEEP_MAX_BYTES,
-                entropy_coalesce_hole_bytes: DEFAULT_ENTROPY_COALESCE_HOLE_BYTES,
-                entropy_read_grace_ms: DEFAULT_ENTROPY_READ_GRACE_MS,
-                entropy_read_batch_bytes: DEFAULT_ENTROPY_READ_BATCH_BYTES,
-                entropy_readahead_bytes: DEFAULT_ENTROPY_READAHEAD_BYTES,
-                entropy_readahead_cache_bytes: DEFAULT_ENTROPY_READAHEAD_CACHE_BYTES,
-                drop_recall_page_cache: false,
-                recall_direct_io: default_recall_direct_io(),
-                recall_io_priority: default_recall_io_priority(),
-                intervals_persist_secs: DEFAULT_INTERVALS_PERSIST_SECS,
-                index_wal_backstop_ms: DEFAULT_INDEX_WAL_BACKSTOP_MS,
-                tx_path_derive_threads: DEFAULT_TX_PATH_DERIVE_THREADS,
-                min_durable_interval_ms: DEFAULT_MIN_DURABLE_INTERVAL_MS,
-                durable_headroom_permille: DEFAULT_DURABLE_HEADROOM_PERMILLE,
+                ..StorageSyncConfig::default()
             },
-            data_sync: DataSyncServiceConfig {
-                max_pending_chunk_requests: 1000,
-                max_storage_throughput_bps: 200 * 1024 * 1024, // 200 MB/s
-                bandwidth_adjustment_interval: Duration::from_secs(5),
-                chunk_request_timeout: Duration::from_secs(10),
-                pending_body_hold_timeout: default_pending_body_hold_timeout(),
-                max_local_cache_hits_per_tick: default_max_local_cache_hits_per_tick(),
-            },
+            data_sync: DataSyncServiceConfig::default(),
             trusted_peers: vec![],
             // trusted_peers: vec![PeerAddress {
             //     api: "127.0.0.1:8080".parse().expect("valid SocketAddr expected"),
@@ -2202,14 +2019,7 @@ impl NodeConfig {
             },
             metrics: MetricsConfig::default(),
 
-            vdf: VdfNodeConfig {
-                parallel_verification_thread_limit: default_parallel_verification_thread_limit(),
-                core_pinning: CorePinning::Auto,
-                free_run: VdfFreeRun::Auto,
-                throttle: false,
-                progress_timeout_secs: default_vdf_progress_timeout_secs(),
-                validation_batch_size: default_vdf_validation_batch_size(),
-            },
+            vdf: VdfNodeConfig::default(),
 
             p2p_handshake: P2PHandshakeConfig::default(),
             p2p_gossip: P2PGossipConfig::default(),
@@ -2226,6 +2036,7 @@ impl NodeConfig {
     }
 
     /// get the storage module directory path
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn storage_module_dir(&self) -> PathBuf {
         self.base_directory.join("storage_modules")
     }
@@ -2245,10 +2056,6 @@ impl NodeConfig {
     /// get the reth data directory path
     pub fn reth_data_dir(&self) -> PathBuf {
         self.base_directory.join("reth")
-    }
-    /// get the reth log directory path
-    pub fn reth_log_dir(&self) -> PathBuf {
-        self.reth_data_dir().join("logs")
     }
     /// get the `block_index` directory path
     pub fn block_index_dir(&self) -> PathBuf {
@@ -2288,21 +2095,6 @@ impl NodeConfig {
                 peer_id: self.reth.network.peer_id,
             },
         }
-    }
-
-    /// Check if the node should only interact with trusted peers
-    pub fn is_trusted_peers_only(&self) -> bool {
-        matches!(self.peer_filter_mode, PeerFilterMode::TrustedOnly)
-    }
-
-    /// Check if the node should interact with trusted peers and their handshake peers
-    pub fn is_trusted_and_handshake_mode(&self) -> bool {
-        matches!(self.peer_filter_mode, PeerFilterMode::TrustedAndHandshake)
-    }
-
-    /// Check if the node has peer filtering enabled (not unrestricted)
-    pub fn has_peer_filtering(&self) -> bool {
-        !matches!(self.peer_filter_mode, PeerFilterMode::Unrestricted)
     }
 
     pub fn vdf(&self) -> VdfConfig {

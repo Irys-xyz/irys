@@ -1,10 +1,17 @@
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::config::{BreakerCapacity, CircuitBreakerConfig, FailureThreshold, RecoveryAttempts};
 
-pub(crate) static TEST_TIME_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+static TEST_BASE_TIME: OnceLock<Instant> = OnceLock::new();
+static TEST_TIME_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn test_now() -> Option<Instant> {
+    let nanos = TEST_TIME_OVERRIDE.load(Ordering::SeqCst);
+    (nanos > 0).then(|| *TEST_BASE_TIME.get_or_init(Instant::now) + Duration::from_nanos(nanos))
+}
 
 pub(crate) fn set_test_time(nanos: u64) {
     TEST_TIME_OVERRIDE.store(nanos, Ordering::SeqCst);
@@ -14,8 +21,7 @@ pub(crate) fn advance_test_time(duration: Duration) {
     let current = TEST_TIME_OVERRIDE.load(Ordering::SeqCst);
     // Saturate at u64::MAX: test durations exceeding 584 years are not meaningful.
     let delta = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-    let new_time = current.saturating_add(delta);
-    TEST_TIME_OVERRIDE.store(new_time, Ordering::SeqCst);
+    TEST_TIME_OVERRIDE.store(current.saturating_add(delta), Ordering::SeqCst);
 }
 
 pub(crate) fn reset_test_time() {
@@ -39,18 +45,6 @@ impl Drop for TestTimeGuard {
     fn drop(&mut self) {
         reset_test_time();
     }
-}
-
-#[must_use = "time conversion result must be used"]
-pub(crate) fn instant_to_nanos(instant: Instant) -> u64 {
-    let base = super::BASE_TIME.get_or_init(Instant::now);
-    super::handle_instant_before_base(instant, *base)
-}
-
-#[must_use = "time conversion result must be used"]
-pub(crate) fn nanos_to_instant(nanos: u64) -> Instant {
-    let base = super::BASE_TIME.get_or_init(Instant::now);
-    *base + Duration::from_nanos(nanos)
 }
 
 pub(crate) struct TestConfigBuilder {

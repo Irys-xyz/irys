@@ -268,102 +268,6 @@ fn emit_discard_log(
     }
 }
 
-/// Resolve the soft-internal `InternalFailure` variant to a bounded-cardinality
-/// snake_case reason tag for metrics labelling.
-///
-/// Reachability invariant: only variants that
-/// [`ValidationError::classify`](crate::block_validation::ValidationError::classify)
-/// returns `ErrorClass::SoftInternal` for can reach this function.
-/// `on_block_validation_finished` panics on node-fault `InternalFailure`
-/// (the `is_node_fault()` branch) before calling `discard_and_broadcast`,
-/// and routes `Consensus` outcomes to `DiscardKind::Invalid` (skipping the
-/// soft-internal recording site in `discard_and_broadcast`). Anything else here is an upstream
-/// classification drift and surfaces as a compile error (via the exhaustive
-/// match) or a panic (via the `unreachable!` arms below).
-///
-/// `ValidationCancelled` is additionally gated out of the LRU/counter
-/// recording site in `discard_and_broadcast` (cancellations are not
-/// gossip-recoverable retries), so its tag is a defensive sentinel that
-/// should never actually appear in metrics; if it does, it indicates the
-/// gate drifted.
-///
-/// SAFETY: the match is exhaustive — no `_` wildcard. Adding a new
-/// `ValidationError` variant without a label here is a compile error by
-/// design. If the new variant is `SoftInternal`, add a real snake_case tag;
-/// otherwise add an explicit `unreachable!` arm naming the filtering site.
-fn soft_internal_reason_tag(err: &crate::block_validation::ValidationError) -> &'static str {
-    use crate::block_validation::ValidationError as VE;
-    match err {
-        // === SoftInternal variants (per `ValidationError::classify`) ===
-        VE::ExecutionPayloadCacheEvicted { .. } => "execution_payload_cache_evicted",
-        VE::ParentBlockMissing { .. } => "parent_block_missing",
-        VE::ParentCommitmentSnapshotMissing { .. } => "parent_commitment_snapshot_missing",
-        VE::ParentEpochSnapshotMissing { .. } => "parent_epoch_snapshot_missing",
-        VE::ParentEmaSnapshotMissing { .. } => "parent_ema_snapshot_missing",
-        VE::CommitmentDedupLookupFailed(_) => "commitment_dedup_lookup_failed",
-        VE::RecallRangeStepsUnavailable(_) => "recall_range_steps_unavailable",
-        // PreValidation has a sub-classifier — only its SoftInternal inner
-        // variants (`ParentNotInCache`) reach here. We delegate to the
-        // inner's `metric_reason()` so each one gets a distinct,
-        // grep-stable snake_case tag rather than collapsing to a single
-        // "pre_validation" bucket.
-        VE::PreValidation(inner) => inner.metric_reason(),
-        // Should never be observed in the metric — the discard-site gate
-        // in `discard_and_broadcast` skips both the LRU put and the
-        // counter increment for any ValidationCancelled variant (cancels
-        // are not gossip-recoverable retries). Tag retained as a stable
-        // defensive sentinel so a future drift in that gate surfaces here
-        // as a distinct label rather than silently mislabelling. Inner
-        // reason is intentionally not pattern-matched — the
-        // `ValidationCancelled` discriminator is sufficient and
-        // inner-reason cardinality is a separate concern.
-        VE::ValidationCancelled { .. } => "validation_cancelled",
-
-        // === NodeFault variants — filtered by `is_node_fault()` in
-        // `on_block_validation_finished` (panics before `discard_and_broadcast`). ===
-        VE::TaskPanicked { .. } => {
-            unreachable!(
-                "TaskPanicked is NodeFault; on_block_validation_finished panics before discard_and_broadcast"
-            )
-        }
-        VE::ExecutionLayerTransportFailed(_) => {
-            unreachable!(
-                "ExecutionLayerTransportFailed is NodeFault; on_block_validation_finished panics before discard_and_broadcast"
-            )
-        }
-        VE::ShadowTxNodeFault(_) => {
-            unreachable!(
-                "ShadowTxNodeFault is NodeFault; on_block_validation_finished panics before discard_and_broadcast"
-            )
-        }
-
-        // === Consensus variants — routed to `DiscardKind::Invalid` in
-        // `on_block_validation_finished`, which skips the soft-internal
-        // recording site in `discard_and_broadcast`. ===
-        VE::VdfValidationFailed(_)
-        | VE::SeedDataInvalid(_)
-        | VE::ExecutionLayerFailed(_)
-        | VE::RecallRangeInvalid(_)
-        | VE::ShadowTransactionInvalid(_)
-        | VE::CommitmentValueInvalid { .. }
-        | VE::CommitmentFeeInsufficient { .. }
-        | VE::CommitmentVersionInvalid { .. }
-        | VE::CommitmentTypeNotAllowed { .. }
-        | VE::CommitmentOrderingFailed(_)
-        | VE::CommitmentSnapshotRejected { .. }
-        | VE::DuplicateCommitmentTransaction { .. }
-        | VE::UnpledgePartitionNotOwned { .. }
-        | VE::EpochCommitmentMismatch { .. }
-        | VE::EpochExtraCommitment { .. }
-        | VE::EpochMissingCommitment { .. }
-        | VE::CommitmentWrongOrder { .. } => {
-            unreachable!(
-                "Consensus variant routed to DiscardKind::Invalid at on_block_validation_finished, never reaches soft_internal_reason_tag"
-            )
-        }
-    }
-}
-
 impl BlockTreeService {
     /// Spawn a new BlockTree service
     #[tracing::instrument(level = "trace", skip_all, name = "spawn_service_block_tree")]
@@ -382,16 +286,16 @@ impl BlockTreeService {
     ) -> TokioServiceHandle {
         info!("Spawning block tree service");
 
-        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-
         let miner_address = config.node_config.miner_address();
         let service_senders = service_senders.clone();
         let config = config.clone();
 
-        let handle = runtime_handle.spawn(
-            async move {
+        crate::services::spawn_service_task(
+            "block_tree_service",
+            &runtime_handle,
+            |shutdown| async move {
                 let block_tree_service = Self {
-                    shutdown: shutdown_rx,
+                    shutdown,
                     msg_rx: rx,
                     inner: BlockTreeServiceInner {
                         block_migration_service,
@@ -418,15 +322,8 @@ impl BlockTreeService {
                          this as ServiceExited and run the ordered-shutdown path"
                     );
                 }
-            }
-            .instrument(tracing::Span::current()),
-        );
-
-        TokioServiceHandle {
-            name: "block_tree_service".to_string(),
-            handle,
-            shutdown_signal: shutdown_tx,
-        }
+            },
+        )
     }
 
     #[tracing::instrument(name = "block_tree_service_start", level = "trace", skip_all)]
@@ -893,19 +790,12 @@ impl BlockTreeServiceInner {
             // on a cache-miss Valid arrival. height = 0 and
             // state = NotOnchain(Unknown) are sentinel values; the block is
             // gone from the cache so we have no better information.
-            let event = BlockStateUpdated {
+            self.broadcast_valid_block_state_updated(
                 block_hash,
-                height: 0,
-                state: ChainState::NotOnchain(BlockState::Unknown),
-                discarded: false,
-                validation_result: ValidationResult::Valid,
-            };
-            if let Err(e) = self.service_senders.block_state_events.send(event) {
-                tracing::trace!(
-                    block.hash = ?block_hash,
-                    "Failed to broadcast block state update event on cache-miss Valid: {}", e
-                );
-            }
+                0,
+                ChainState::NotOnchain(BlockState::Unknown),
+                "cache-miss Valid",
+            );
             return Ok(());
         };
 
@@ -981,29 +871,8 @@ impl BlockTreeServiceInner {
                 // succeeded above; this is a confirmed valid arrival, so pop
                 // the recovery LRU and record the metric now (not before the
                 // write lock, where the result is still unknown).
-                if let Some(reason) = self.recent_soft_internal_discards.pop(&block_hash) {
-                    metrics::record_soft_internal_recovered(reason);
-                    info!(
-                        block.hash = %block_hash,
-                        reason,
-                        "block previously discarded as soft-internal reached Valid via gossip re-delivery"
-                    );
-                }
-
-                let event = BlockStateUpdated {
-                    block_hash,
-                    height,
-                    state,
-                    discarded: false,
-                    validation_result: ValidationResult::Valid,
-                };
-                if let Err(e) = self.service_senders.block_state_events.send(event) {
-                    tracing::trace!(
-                        block.hash = ?block_hash,
-                        block.height = height,
-                        "Failed to broadcast block state update event: {}", e
-                    );
-                }
+                self.record_soft_internal_recovery_if_tracked(&block_hash);
+                self.broadcast_valid_block_state_updated(block_hash, height, state, "no tip move");
                 return Ok(());
             };
 
@@ -1038,20 +907,12 @@ impl BlockTreeServiceInner {
                 // cache-miss-Valid + discard-path tests that exercise the analogous
                 // emit-before-return pattern.
                 drop(cache);
-                let event = BlockStateUpdated {
+                self.broadcast_valid_block_state_updated(
                     block_hash,
                     height,
-                    state: ChainState::NotOnchain(BlockState::Unknown),
-                    discarded: false,
-                    validation_result: ValidationResult::Valid,
-                };
-                if let Err(e) = self.service_senders.block_state_events.send(event) {
-                    tracing::trace!(
-                        block.hash = ?block_hash,
-                        block.height = height,
-                        "Failed to broadcast block state update event on concurrent-prune: {}", e
-                    );
-                }
+                    ChainState::NotOnchain(BlockState::Unknown),
+                    "concurrent-prune",
+                );
                 return Ok(());
             };
             let tip_move = self.try_move_tip_to(&mut cache, block_hash)?;
@@ -1083,7 +944,14 @@ impl BlockTreeServiceInner {
         // Confirmed-success boundary 2 of 2: mark_block_as_valid succeeded
         // and the second cache check passed — this is a confirmed valid arrival
         // that reached a stable onchain state. Pop the recovery LRU here.
-        if let Some(reason) = self.recent_soft_internal_discards.pop(&block_hash) {
+        self.record_soft_internal_recovery_if_tracked(&block_hash);
+        self.broadcast_valid_block_state_updated(block_hash, height, state, "validated");
+
+        Ok(())
+    }
+
+    fn record_soft_internal_recovery_if_tracked(&mut self, block_hash: &H256) {
+        if let Some(reason) = self.recent_soft_internal_discards.pop(block_hash) {
             metrics::record_soft_internal_recovered(reason);
             info!(
                 block.hash = %block_hash,
@@ -1091,7 +959,15 @@ impl BlockTreeServiceInner {
                 "block previously discarded as soft-internal reached Valid via gossip re-delivery"
             );
         }
+    }
 
+    fn broadcast_valid_block_state_updated(
+        &self,
+        block_hash: H256,
+        height: u64,
+        state: ChainState,
+        context: &'static str,
+    ) {
         let event = BlockStateUpdated {
             block_hash,
             height,
@@ -1103,11 +979,10 @@ impl BlockTreeServiceInner {
             tracing::trace!(
                 block.hash = ?block_hash,
                 block.height = height,
+                context,
                 "Failed to broadcast block state update event: {}", e
             );
         }
-
-        Ok(())
     }
 
     /// After a discard, move the tip to the max cumulative difficulty block when it is
@@ -1939,7 +1814,14 @@ impl BlockTreeServiceInner {
                 crate::block_validation::ValidationError::ValidationCancelled { .. }
             )
         {
-            let reason = soft_internal_reason_tag(inner.err());
+            // Consensus rejections go to Invalid and node faults panic in
+            // on_block_validation_finished. Keep this invariant explicit while
+            // sharing the exhaustive metric labels with validation failures.
+            assert_eq!(
+                inner.err().classify(),
+                crate::block_validation::ErrorClass::SoftInternal
+            );
+            let reason = inner.err().metric_reason();
             metrics::record_soft_internal_discard(reason);
             // Note: the LRU + metric are set only for `block_hash`, not for
             // children that `remove_block` sweeps recursively. Children were
@@ -2434,7 +2316,7 @@ mod tests {
         #[case] err: crate::block_validation::ValidationError,
         #[case] expected_tag: &'static str,
     ) {
-        assert_eq!(soft_internal_reason_tag(&err), expected_tag);
+        assert_eq!(err.metric_reason(), expected_tag);
     }
 
     /// Test harness for the soft-internal-discard LRU + recovery path.
@@ -2462,13 +2344,9 @@ mod tests {
         /// Retained mempool receiver, so the tip-change tests can observe every
         /// `BlockConfirmed`.
         mempool_rx: UnboundedReceiver<Traced<MempoolServiceMessage>>,
-        /// Retained storage module receiver: epoch block detection sends to it and
-        /// fails when it is closed.
+        /// Retained storage module receiver: epoch block detection and block
+        /// migration send to it and fail when it is closed.
         storage_modules_rx: UnboundedReceiver<Traced<StorageModuleServiceMessage>>,
-        /// Retained chunk migration receiver: block migration sends to it and fails
-        /// when it is closed.
-        _chunk_migration_rx:
-            UnboundedReceiver<Traced<crate::chunk_migration_service::ChunkMigrationServiceMessage>>,
         /// Hash of the synthetic genesis seeded into the cache by `new()`.
         /// Use as `previous_block_hash` when inserting test blocks via
         /// `insert_block_in_cache`.
@@ -2537,8 +2415,6 @@ mod tests {
 
             // A real migration service: the tip-change tests migrate blocks
             // and roll back the block index through it.
-            let (chunk_migration_sender, chunk_migration_rx) =
-                tokio::sync::mpsc::unbounded_channel();
             let block_migration_service = BlockMigrationService::new(
                 db.clone(),
                 block_index_guard.clone(),
@@ -2552,7 +2428,6 @@ mod tests {
                 config.consensus.block_tree_depth,
                 config.consensus.block_migration_depth as u64,
                 cache.clone(),
-                chunk_migration_sender,
                 service_senders.packing_sender(),
                 service_senders.storage_modules.clone(),
                 false, // tests do not seed stream de-dup
@@ -2593,7 +2468,6 @@ mod tests {
                 reth_service_rx,
                 mempool_rx,
                 storage_modules_rx,
-                _chunk_migration_rx: chunk_migration_rx,
                 genesis_hash,
                 _tempdir: tmp,
             }
@@ -3695,7 +3569,7 @@ mod tests {
         );
     }
 
-    /// `PreValidation` reaches `soft_internal_reason_tag` whenever its
+    /// `PreValidation` reaches the soft-internal discard counter whenever its
     /// inner variant classifies as `SoftInternal` (`ParentNotInCache`).
     /// The tag must come from the inner's `metric_reason()` so each one
     /// gets a distinct, grep-stable label instead of collapsing into a
@@ -3714,7 +3588,7 @@ mod tests {
         #[case] err: crate::block_validation::ValidationError,
         #[case] expected_tag: &'static str,
     ) {
-        assert_eq!(soft_internal_reason_tag(&err), expected_tag);
+        assert_eq!(err.metric_reason(), expected_tag);
         // Belt-and-braces: confirm the error actually classifies as
         // SoftInternal — if a future audit flips it, this test wedges the
         // contract instead of silently testing nothing.
@@ -3759,7 +3633,7 @@ mod tests {
         ];
 
         for err in &cases {
-            let tag = soft_internal_reason_tag(err);
+            let tag = err.metric_reason();
             assert_ne!(
                 tag, "internal_error_other",
                 "variant {err:?} must have a real label, not the legacy catch-all",
@@ -3805,7 +3679,7 @@ mod tests {
 
         let mut seen: HashSet<&'static str> = HashSet::with_capacity(cases.len());
         for err in &cases {
-            let tag = soft_internal_reason_tag(err);
+            let tag = err.metric_reason();
             assert!(
                 seen.insert(tag),
                 "duplicate soft-internal reason tag {tag:?} from variant {err:?}",
@@ -4085,18 +3959,15 @@ mod tests {
     fn drain_assignment_epochs(h: &mut DiscardHarness) -> Vec<(u64, BlockHash)> {
         let mut epochs = vec![];
         while let Ok(message) = h.storage_modules_rx.try_recv() {
-            let (
+            match message.into_parts().0 {
                 StorageModuleServiceMessage::PartitionAssignmentsUpdated {
                     epoch_height,
                     epoch_block_hash,
                     ..
-                },
-                _span,
-            ) = message.into_parts()
-            else {
-                panic!("block tree sends only partition assignment updates");
-            };
-            epochs.push((epoch_height, epoch_block_hash));
+                } => epochs.push((epoch_height, epoch_block_hash)),
+                StorageModuleServiceMessage::BlockMigrated(..) => {}
+                other => panic!("unexpected storage module message from block tree: {other:?}"),
+            }
         }
         epochs
     }

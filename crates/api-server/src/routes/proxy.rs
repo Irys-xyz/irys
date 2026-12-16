@@ -1,16 +1,29 @@
 use actix_web::{
     HttpRequest, HttpResponse,
-    web::{self, Data, Payload},
+    error::PayloadError,
+    http::{Method, StatusCode, header},
+    web::{self, Bytes, Data, Payload},
 };
-use awc::Client;
-use std::time::Duration;
+use futures::{
+    SinkExt as _, StreamExt as _,
+    channel::mpsc,
+    future::{self, Either},
+};
+use std::{pin::pin, time::Duration};
 
 use crate::ApiState;
 
+/// Time to send the request and receive the response head. The response body
+/// then streams without a limit.
+const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
+/// TCP connect timeout (the default of the awc client this proxy used before).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Request body chunks buffered between the incoming payload and the upstream request.
+const BODY_CHANNEL_CAPACITY: usize = 8;
+
 #[derive(Debug)]
 pub enum ProxyError {
-    RequestError(awc::error::SendRequestError),
-    ParseError(String),
+    RequestError(String),
     MethodNotAllowed,
 }
 
@@ -18,7 +31,6 @@ impl std::fmt::Display for ProxyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::RequestError(e) => write!(f, "Request error: {e}"),
-            Self::ParseError(e) => write!(f, "Parse error: {e}"),
             Self::MethodNotAllowed => write!(f, "Method not allowed"),
         }
     }
@@ -28,65 +40,114 @@ impl actix_web::ResponseError for ProxyError {
     fn error_response(&self) -> HttpResponse {
         match self {
             Self::RequestError(_) => HttpResponse::BadGateway().finish(),
-            Self::ParseError(_) => HttpResponse::BadRequest().finish(),
             Self::MethodNotAllowed => HttpResponse::MethodNotAllowed().finish(),
         }
     }
 }
 
+/// The client for [`proxy`]. Register one per server as `Data<reqwest::Client>`.
+pub fn proxy_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        // <- very important! Bodies pass through still encoded, and the client's
+        // `Accept-Encoding` is forwarded. These hold even if a dependency turns on a
+        // reqwest decompression feature.
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .build()
+        .expect("proxy reqwest client builds")
+}
+
 pub async fn proxy(
     req: HttpRequest,
     payload: Payload,
-    client: Data<Client>,
+    client: Data<reqwest::Client>,
     state: web::Data<ApiState>,
 ) -> Result<HttpResponse, ProxyError> {
     let target_uri = &state.reth_http_url;
 
-    // Create a new client request
-    let mut client_req = match *req.method() {
-        actix_web::http::Method::GET => client.get(target_uri),
-        actix_web::http::Method::POST => client.post(target_uri),
-        actix_web::http::Method::PUT => client.put(target_uri),
-        actix_web::http::Method::DELETE => client.delete(target_uri),
-        actix_web::http::Method::HEAD => client.head(target_uri),
-        actix_web::http::Method::OPTIONS => client.options(target_uri),
-        actix_web::http::Method::PATCH => client.patch(target_uri),
+    let (method, has_body) = match *req.method() {
+        Method::GET => (reqwest::Method::GET, false),
+        Method::POST => (reqwest::Method::POST, true),
+        Method::PUT => (reqwest::Method::PUT, true),
+        Method::DELETE => (reqwest::Method::DELETE, false),
+        Method::HEAD => (reqwest::Method::HEAD, false),
+        Method::OPTIONS => (reqwest::Method::OPTIONS, false),
+        Method::PATCH => (reqwest::Method::PATCH, true),
         _ => return Err(ProxyError::MethodNotAllowed),
-    }
-    .no_decompress() // <- very important!
-    .timeout(Duration::from_secs(30));
-
-    // Forward relevant headers
-    for (header_name, header_value) in req.headers() {
-        // Skip hop-by-hop headers
-        if !is_hop_by_hop_header(header_name.as_str()) {
-            client_req = client_req.insert_header((header_name.clone(), header_value.clone()));
-        }
-    }
-
-    // Send the request with the payload for methods that support it
-    let response = match req.method() {
-        &actix_web::http::Method::POST
-        | &actix_web::http::Method::PUT
-        | &actix_web::http::Method::PATCH => client_req
-            .send_stream(payload)
-            .await
-            .map_err(ProxyError::RequestError)?,
-        _ => client_req.send().await.map_err(ProxyError::RequestError)?,
     };
 
+    // Forward relevant headers
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (header_name, header_value) in req.headers() {
+        // Skip hop-by-hop headers
+        if is_hop_by_hop_header(header_name.as_str()) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(header_name.as_str().as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(header_value.as_bytes()),
+        ) {
+            // `insert`, not `append`: a repeated header keeps its last value.
+            headers.insert(name, value);
+        }
+    }
+    let client_req = client.request(method, target_uri).headers(headers);
+
+    // Send the request with the payload for methods that support it
+    let send = async {
+        if !has_body {
+            return client_req.send().await;
+        }
+        // The actix payload is not `Send`, so this task copies it into a channel
+        // that the request body reads.
+        let (tx, rx) = mpsc::channel(BODY_CHANNEL_CAPACITY);
+        let send = pin!(client_req.body(reqwest::Body::wrap_stream(rx)).send());
+        let copy = pin!(forward_payload(payload, tx));
+        match future::select(send, copy).await {
+            // Stop reading the payload once the response head is in.
+            Either::Left((response, _)) => response,
+            Either::Right(((), send)) => send.await,
+        }
+    };
+    let response = tokio::time::timeout(PROXY_TIMEOUT, send)
+        .await
+        .map_err(|_| ProxyError::RequestError(format!("timed out after {PROXY_TIMEOUT:?}")))?
+        .map_err(|e| ProxyError::RequestError(e.to_string()))?;
+
     // Build response
-    let mut client_response = HttpResponse::build(response.status());
+    let status = StatusCode::from_u16(response.status().as_u16())
+        .map_err(|e| ProxyError::RequestError(e.to_string()))?;
+    let mut client_response = HttpResponse::build(status);
 
     // Forward response headers
     for (header_name, header_value) in response.headers() {
-        if !is_hop_by_hop_header(header_name.as_str()) {
-            client_response.insert_header((header_name.clone(), header_value.clone()));
+        if is_hop_by_hop_header(header_name.as_str()) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::from_bytes(header_name.as_str().as_bytes()),
+            header::HeaderValue::from_bytes(header_value.as_bytes()),
+        ) {
+            client_response.insert_header((name, value));
         }
     }
 
     // Stream the response body
-    Ok(client_response.streaming(response))
+    Ok(client_response.streaming(response.bytes_stream()))
+}
+
+/// Copies the incoming payload into `tx`. Stops after the first payload error
+/// (which fails the upstream request) or when the request body is dropped.
+async fn forward_payload(mut payload: Payload, mut tx: mpsc::Sender<Result<Bytes, PayloadError>>) {
+    while let Some(chunk) = payload.next().await {
+        let failed = chunk.is_err();
+        if tx.send(chunk).await.is_err() || failed {
+            return;
+        }
+    }
 }
 
 const HOP_BY_HOP_HEADERS: [&str; 8] = [

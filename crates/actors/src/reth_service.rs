@@ -114,33 +114,25 @@ impl RethService {
         cmd_rx: UnboundedReceiver<Traced<RethServiceMessage>>,
         runtime_handle: tokio::runtime::Handle,
     ) -> TokioServiceHandle {
-        let (shutdown_signal, shutdown) = reth::tasks::shutdown::signal();
-
-        let service = Self {
-            shutdown,
-            cmd_rx,
-            handle,
-            db: database_provider,
-            block_tree,
-        };
-
-        let join_handle = runtime_handle.spawn(
-            async move {
+        crate::services::spawn_service_task(
+            "reth_service",
+            &runtime_handle,
+            |shutdown| async move {
+                let service = Self {
+                    shutdown,
+                    cmd_rx,
+                    handle,
+                    db: database_provider,
+                    block_tree,
+                };
                 if let Err(err) = service.run().await {
                     error!(
                         custom.error = %err,
                         "Reth service terminated with error"
                     );
                 }
-            }
-            .in_current_span(),
-        );
-
-        TokioServiceHandle {
-            name: "reth_service".to_string(),
-            handle: join_handle,
-            shutdown_signal,
-        }
+            },
+        )
     }
 
     #[tracing::instrument(level = "trace", skip_all, err)]

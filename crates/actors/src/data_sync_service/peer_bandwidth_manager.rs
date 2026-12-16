@@ -1,5 +1,4 @@
 use crate::data_sync_service::peer_stats::PeerStats;
-use irys_domain::ChunkTimeRecord;
 use irys_types::{Config, IrysAddress, PeerAddress, PeerListItem, partition::PartitionAssignment};
 
 #[derive(Debug)]
@@ -7,7 +6,7 @@ pub struct PeerBandwidthManager {
     pub partition_assignments: Vec<PartitionAssignment>,
     pub peer_address: PeerAddress,
     pub miner_address: IrysAddress,
-    peer_stats: PeerStats, // private - external access only through wrapper methods
+    pub(crate) stats: PeerStats,
 }
 
 impl PeerBandwidthManager {
@@ -16,15 +15,15 @@ impl PeerBandwidthManager {
         peer_list_item: &PeerListItem,
         config: &Config,
     ) -> Self {
-        let chunk_size = config.consensus.chunk_size;
-        let timeout = config.node_config.data_sync.chunk_request_timeout;
-        let target_bandwidth_mbps = 100; // Default target, adjust as needed
-
         Self {
             partition_assignments: Vec::new(),
             peer_address: peer_list_item.address,
             miner_address: *miner_address,
-            peer_stats: PeerStats::new(target_bandwidth_mbps, chunk_size, timeout),
+            stats: PeerStats::new(
+                100, // Default target bandwidth (MB/s)
+                config.consensus.chunk_size,
+                config.node_config.data_sync.chunk_request_timeout,
+            ),
         }
     }
 
@@ -39,108 +38,11 @@ impl PeerBandwidthManager {
         })
     }
 
-    pub fn active_requests(&self) -> usize {
-        self.peer_stats.active_requests
-    }
-
-    /// Record when a new request is started
-    pub fn on_chunk_request_started(&mut self) {
-        self.peer_stats.record_request_started();
-    }
-
-    /// Record a successful chunk completion
-    pub fn on_chunk_request_completed(&mut self, completion_record: ChunkTimeRecord) {
-        self.peer_stats.record_request_completed(completion_record);
-    }
-
-    /// Record a failed chunk request
-    pub fn on_chunk_request_failure(&mut self) {
-        self.peer_stats.record_request_failed();
-    }
-
-    /// The body arrived. Frees the slot and records latency only. See
-    /// [`Self::on_delivery_accepted`].
-    pub fn on_chunk_delivered(&mut self, completion_record: ChunkTimeRecord) {
-        self.peer_stats.record_request_delivered(completion_record);
-    }
-
-    /// The delivered body passed validation and ingress.
-    pub fn on_delivery_accepted(&mut self) {
-        self.peer_stats.record_delivery_accepted();
-    }
-
-    /// Validation or ingress rejected a body this peer already delivered.
-    /// [`Self::on_chunk_delivered`] released that slot.
-    pub fn on_delivered_chunk_rejected(&mut self) {
-        self.peer_stats.record_delivered_chunk_rejected();
-    }
-
-    /// Release a request that returned 404 without treating a sparse-ledger
-    /// absence as a transport or peer-health failure.
-    pub fn on_chunk_not_found(&mut self) {
-        self.peer_stats.record_request_not_found();
-    }
-
-    /// The request will never complete. Release its slot without a health penalty.
-    pub fn release_abandoned_request(&mut self) {
-        self.peer_stats.release_abandoned_request();
-    }
-
-    /// Get max concurrency (upper bound)
-    pub fn max_concurrency(&self) -> usize {
-        self.peer_stats.max_concurrency as usize
-    }
-
-    /// Construction-time ceiling. [`Self::set_max_concurrency`] will not go above it.
-    pub fn concurrency_ceiling(&self) -> usize {
-        self.peer_stats.concurrency_ceiling as usize
-    }
-
-    /// Set max concurrency (upper bound). Values above [`Self::concurrency_ceiling`]
+    /// Set max concurrency (upper bound). Values above `concurrency_ceiling`
     /// clamp to that ceiling, so a healthy peer cannot grow an unbounded in-flight allowance.
     pub fn set_max_concurrency(&mut self, concurrency: usize) {
-        let capped = concurrency.min(self.concurrency_ceiling());
-        self.peer_stats.max_concurrency = capped as u32;
-    }
-
-    /// Get available concurrency capacity (relative to dynamic limit)
-    pub fn available_concurrency(&self) -> u32 {
-        self.peer_stats.available_concurrency()
-    }
-
-    /// Get short-term bandwidth throughput in bytes per second (10s window)
-    pub fn current_bandwidth_bps(&self) -> u64 {
-        self.peer_stats.short_term_bandwidth_bps()
-    }
-
-    pub fn consecutive_failures(&self) -> u32 {
-        self.peer_stats.consecutive_failures
-    }
-
-    pub fn total_failures(&self) -> u64 {
-        self.peer_stats.total_failures
-    }
-
-    /// Get a health score for this peer (0.0 to 1.0)
-    /// Higher scores indicate better performing, more reliable peers
-    pub fn health_score(&self) -> f64 {
-        self.peer_stats.health_score()
-    }
-
-    pub fn short_term_bandwidth_bps(&self) -> u64 {
-        self.peer_stats.short_term_bandwidth_bps()
-    }
-
-    pub fn medium_term_bandwidth_bps(&self) -> u64 {
-        self.peer_stats.medium_term_bandwidth_bps()
-    }
-
-    pub fn is_throughput_stable(&self) -> bool {
-        self.peer_stats.is_throughput_stable()
-    }
-
-    pub fn is_throughput_improving(&self) -> bool {
-        self.peer_stats.is_throughput_improving()
+        let ceiling = self.stats.concurrency_ceiling as usize;
+        self.stats.max_concurrency = concurrency.min(ceiling) as u32;
     }
 }
 
@@ -175,19 +77,19 @@ mod tests {
             ..Default::default()
         };
         let mut manager = PeerBandwidthManager::new(&miner, &peer, &config);
-        let ceiling = manager.max_concurrency();
+        let ceiling = manager.stats.max_concurrency as usize;
         assert!(
             ceiling > 1,
             "ceiling {ceiling} is too small to prove the cap"
         );
 
         manager.set_max_concurrency(ceiling + 5);
-        assert_eq!(manager.max_concurrency(), ceiling);
+        assert_eq!(manager.stats.max_concurrency as usize, ceiling);
 
         manager.set_max_concurrency(1);
-        assert_eq!(manager.max_concurrency(), 1);
+        assert_eq!(manager.stats.max_concurrency, 1);
 
         manager.set_max_concurrency(ceiling + 5);
-        assert_eq!(manager.max_concurrency(), ceiling);
+        assert_eq!(manager.stats.max_concurrency as usize, ceiling);
     }
 }

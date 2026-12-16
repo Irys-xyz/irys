@@ -71,14 +71,13 @@ impl DrainTicket {
         self.armed = false;
         let schedule = {
             let mut flags = lock_drain_flags(&self.flags);
-            match flags.active.get(&self.data_commitment) {
-                Some(state) if state.token == self.token => {
-                    let gained = state.gained;
-                    flags.active.remove(&self.data_commitment);
-                    gained
-                }
-                _ => false,
-            }
+            flags
+                .active
+                .get(&self.data_commitment)
+                .is_some_and(|state| state.token == self.token)
+                .then(|| flags.active.remove(&self.data_commitment))
+                .flatten()
+                .is_some_and(|state| state.gained)
         };
         if schedule && let Some(follow_up) = self.on_gained.take() {
             follow_up();
@@ -247,18 +246,12 @@ impl PriorityPendingChunks {
 
     /// Evict the entry with the fewest chunks.
     fn evict_lowest_priority(&mut self) {
-        if self.entries.is_empty() {
-            return;
-        }
-
-        // Find entry with fewest chunks
-        let victim = self
+        if let Some(data_commitment) = self
             .entries
             .iter()
             .min_by_key(|(_, chunks)| chunks.len())
-            .map(|(data_commitment, _)| *data_commitment);
-
-        if let Some(data_commitment) = victim {
+            .map(|(data_commitment, _)| *data_commitment)
+        {
             tracing::debug!(
                 ?data_commitment,
                 "Evicting lowest-priority pending chunks entry"

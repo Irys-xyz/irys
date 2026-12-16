@@ -6,21 +6,6 @@ pub enum CircuitState {
     HalfOpen = 2,
 }
 
-impl CircuitState {
-    pub(crate) fn from_u8_failsafe(value: u8) -> Self {
-        match Self::try_from(value) {
-            Ok(state) => state,
-            Err(invalid) => {
-                tracing::error!(
-                    "Invalid CircuitState byte value: {}. Defaulting to Open for safety.",
-                    invalid
-                );
-                Self::Open
-            }
-        }
-    }
-}
-
 impl TryFrom<u8> for CircuitState {
     type Error = u8;
 
@@ -40,17 +25,6 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
-        #[test]
-        fn from_u8_failsafe_never_panics(value: u8) {
-            let state = CircuitState::from_u8_failsafe(value);
-            match value {
-                0 => prop_assert_eq!(state, CircuitState::Closed),
-                1 => prop_assert_eq!(state, CircuitState::Open),
-                2 => prop_assert_eq!(state, CircuitState::HalfOpen),
-                _ => prop_assert_eq!(state, CircuitState::Open, "invalid values default to Open"),
-            }
-        }
-
         #[test]
         fn try_from_roundtrip_for_valid_values(value in 0_u8..=2) {
             let state = CircuitState::try_from(value).unwrap();

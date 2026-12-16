@@ -20,9 +20,8 @@
 //! A bench preset can keep a private cache.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write as _;
-use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,9 +32,9 @@ use std::time::{Duration, Instant};
 use eyre::WrapErr as _;
 use irys_types::{
     ChunkDataPath, ChunkPathHash, DataCommitment, DataRoot, DatabaseConfig, H256,
-    PartitionChunkOffset, TxPath, TxPathHash,
+    PartitionChunkOffset, TxPathHash,
 };
-use reth_db::table::{Decode, Encode, Table};
+use reth_db::table::{Decode as _, Encode};
 use rocksdb::{
     BlockBasedIndexType, BlockBasedOptions, DB, DBCompactionStyle, DBCompressionType, Direction,
     IteratorMode, Options, ReadOptions, WriteBatch, WriteOptions,
@@ -44,17 +43,29 @@ use rocksdb::{
 use super::group::{EnableStep, EngineLifetime, GroupCommit};
 use super::interval::{IntervalRow, coalesce_inclusive_spans, combine_hashes, coverage_gaps};
 use super::packing::{PackingRecord, packing_params_valid_for_module};
-use super::records::{self, IndexLayout};
-use super::store::PresenceReconcile;
+use super::records::{self, ChunkIntervalRow, ChunkIntervalType};
 use super::tables::{
     CHUNK_META_BY_OFFSET_CF, ChunkPathHashes, DataRootInfo, DataRootInfos, OffsetMeta,
-    PackedOffsetRow, PendingBodyMigration, Placement, SUBMODULE_SCHEMA_ROCKS_ROW,
-    SUBMODULE_SCHEMA_ROCKS_V1, TxLeafBinding, unrecognised_rocks_layout,
-};
-use super::{
-    SubmoduleRead, SubmoduleStore as _, SubmoduleWrite, tables::Metadata as MetadataTable,
+    PackedOffsetRow, Placement, SUBMODULE_SCHEMA_ROCKS_ROW, SUBMODULE_SCHEMA_ROCKS_V1,
+    TxLeafBinding, unrecognised_rocks_layout,
 };
 use crate::metadata::MetadataKey;
+
+/// Rows removed from the offset-meta presence family.
+///
+/// A presence row says the bytes at that offset are durable data. Tx-path
+/// intervals, data-root rows, and metadata rows are not presence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresenceReconcile {
+    pub path_hash_rows: u64,
+    pub data_path_rows: u64,
+}
+
+impl PresenceReconcile {
+    pub fn rows_removed(self) -> u64 {
+        self.path_hash_rows.saturating_add(self.data_path_rows)
+    }
+}
 
 /// User-data block size. Uncompressed. Reads of the offset index pull this much.
 const BLOCK_BYTES: usize = 64 * 1024;
@@ -80,9 +91,11 @@ const TARGET_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Live WAL cap for the rotate presets. Small enough that a bench step
 /// switches logs and then runs on reused files. Each switch flushes every
 /// family that still holds data in the old log.
+#[cfg(any(test, feature = "bench"))]
 const WAL_ROTATE_BYTES: u64 = 1024 * 1024;
 /// Live SST files on one column family that start a whole-range compact
 /// in `fdatasync-wal-rotate-compact`. Baseline keeps `0` (the hook off).
+#[cfg(any(test, feature = "bench"))]
 const SMALL_FILE_COMPACT_THRESHOLD: usize = 64;
 /// How often the compact thread rechecks live SST counts.
 const SMALL_FILE_COMPACT_POLL: Duration = Duration::from_millis(100);
@@ -91,6 +104,7 @@ const SST_LEVELS: usize = 7;
 const SCHEMA_FILE: &str = "SCHEMA";
 
 /// Live files in one column family after a bench settle.
+#[cfg(any(test, feature = "bench"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColumnFileUsage {
     pub name: String,
@@ -194,6 +208,7 @@ impl RocksTuning {
     }
 
     /// Named opens. `baseline` matches [`Self::baseline`].
+    #[cfg(any(test, feature = "bench"))]
     pub const fn presets() -> [Self; 16] {
         let base = Self::baseline();
         [
@@ -293,6 +308,7 @@ impl RocksTuning {
         ]
     }
 
+    #[cfg(any(test, feature = "bench"))]
     pub fn preset(name: &str) -> eyre::Result<Self> {
         Self::presets()
             .into_iter()
@@ -300,6 +316,7 @@ impl RocksTuning {
             .ok_or_else(|| eyre::eyre!("unknown rocks preset {name}; use {}", Self::preset_names()))
     }
 
+    #[cfg(any(test, feature = "bench"))]
     pub fn preset_names() -> String {
         Self::presets()
             .iter()
@@ -311,6 +328,7 @@ impl RocksTuning {
     /// Replace the cache after a preset is chosen. The name stays.
     ///
     /// The replacement is private. The process cache would ignore `bytes`.
+    #[cfg(any(test, feature = "bench"))]
     pub fn with_block_cache(mut self, bytes: usize) -> Self {
         self.block_cache_bytes = bytes;
         self.share_resources = false;
@@ -319,11 +337,13 @@ impl RocksTuning {
 
     /// Replace the small-file compact threshold after a preset is chosen.
     /// `0` leaves the hook off. The name stays.
+    #[cfg(any(test, feature = "bench"))]
     pub fn with_small_file_compact_threshold(mut self, threshold: usize) -> Self {
         self.small_file_compact_threshold = threshold;
         self
     }
 
+    #[cfg(any(test, feature = "bench"))]
     pub fn describe(self) -> String {
         let compression = if self.compress { "lz4" } else { "none" };
         let blob = if self.blobs {
@@ -608,8 +628,17 @@ enum Cf {
     /// and checksum.
     OffsetMeta,
     DataRoots,
+    /// Retired pending body migration queue (`PendingBodyMigrations`).
+    /// `DataSyncService` is the sole `Entropy -> Data` owner, so nothing
+    /// writes or reads this family. It is still opened so existing RocksDB v1
+    /// directories keep their layout and open cleanly; writable open clears
+    /// any pre-upgrade stale rows.
     Pending,
     Interval,
+    /// Metadata key namespace:
+    /// - 4-byte little-endian `MetadataKey` values (`1..=8`)
+    /// - Reserved prefix `b'I'` (`0x49`): 5-byte `[b'I', start_u32_be]`
+    ///   chunk-type interval rows, upper-bounded by `*b"J"` (`0x4A`).
     Metadata,
     /// Retired content-hash index: content_hash (32 bytes) ‖ partition
     /// offset (u32 big-endian), empty value. A data chunk proof holds no
@@ -647,7 +676,7 @@ impl Cf {
             Self::DataRoots => "DataRootPlacements",
             Self::Pending => "PendingBodyMigrations",
             Self::OffsetMeta => CHUNK_META_BY_OFFSET_CF,
-            Self::Metadata => <MetadataTable as Table>::NAME,
+            Self::Metadata => "Metadata",
             Self::Content => "ChunkOffsetsByContentHash",
         }
     }
@@ -973,7 +1002,7 @@ pub struct RocksSubmoduleStore {
     db: Arc<DB>,
     /// Dropped after `db`. The directory stays claimed until close finishes
     /// deleting SST files. A second open in this process is refused until then.
-    open_claim: OpenClaim,
+    _open_claim: OpenClaim,
     /// Process cache and write-buffer manager when this open uses them.
     /// Declared after `db` so the database closes before this `Arc` drops.
     resources: Option<Arc<RocksResources>>,
@@ -988,31 +1017,17 @@ pub struct RocksSubmoduleStore {
     stats: Option<Arc<Options>>,
     /// Submodule directory name. Metric label. Not an absolute path.
     submodule: String,
-    /// Chosen from the SCHEMA file before `DB::open`. An empty directory is RocksDB v1.
-    layout: IndexLayout,
-    /// A read-only open refuses every write, including compaction and the schema stamp.
-    read_only: bool,
-    /// Conversion open. Writes skip the WAL. [`Self::seal_and_stamp`] flushes
-    /// the memtables, drops the log files, and writes the SCHEMA file last.
-    bulk_load: bool,
-    /// Exclusive `flock` of the RocksDB `LOCK` file. Drop releases it.
-    ///
-    /// Read-only open flocks `LOCK` when that file already exists. Conversion
-    /// keeps the fd from before `CONVERTING` is visible, or flocks `LOCK`
-    /// after `DB::open` when the caller did not pass one. Seal compares that
-    /// fd with the path. Closing the fd releases this process's `fcntl` locks
-    /// on `LOCK`, including RocksDB's, so the fd stays open until the database
-    /// has closed.
-    lock_file: Option<Arc<File>>,
-    /// Runs after this database is closed and before the SCHEMA file.
-    #[cfg(any(test, feature = "test-utils"))]
-    before_schema: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Cached `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` bit from `FeatureFlags`.
+    /// Set on open/commit and cleared in `clear_chunk_intervals_authority_for_test`
+    /// so `set_chunk_interval_spans` avoids reading `FeatureFlags` on every batch.
+    chunk_intervals_authoritative: Arc<AtomicBool>,
 }
 
 /// Background work visible around one bench read shape.
 ///
 /// Compaction and flush counters do not need statistics. `no_file_opens` is
 /// cumulative since open and is present only when the bench enabled tickers.
+#[cfg(any(test, feature = "bench"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RocksBackground {
     pub compactions: u64,
@@ -1030,17 +1045,9 @@ impl std::fmt::Debug for RocksSubmoduleStore {
     }
 }
 
-/// Opens the completed index at `path` read-only, then closes it. Returns the
-/// open error for a directory RocksDB v1 cannot open. Writes nothing.
-// MDBX-SUBMODULE-INDEX: delete with the startup migration. It decides whether an existing rocks/ is the live index before db/ is retired.
-pub fn check_rocks_index_opens(path: &Path) -> eyre::Result<()> {
-    drop(RocksSubmoduleStore::open_read_only(path)?);
-    Ok(())
-}
-
 impl RocksSubmoduleStore {
     pub fn open(path: impl AsRef<Path>) -> eyre::Result<Self> {
-        Self::open_inner(path, RocksTuning::baseline(), true, false, None, true, None)
+        Self::open_inner(path, RocksTuning::baseline(), true, false, None)
     }
 
     /// Same open as [`Self::open`], with a private block cache.
@@ -1048,6 +1055,7 @@ impl RocksSubmoduleStore {
     /// The bench uses this to repeat a read test at more than one cache size.
     /// The private cache opts out of the process set, so `block_cache_bytes`
     /// is the cache that opens. Production [`Self::open`] uses the shared set.
+    #[cfg(any(test, feature = "bench"))]
     pub fn open_with_block_cache(
         path: impl AsRef<Path>,
         block_cache_bytes: usize,
@@ -1059,8 +1067,9 @@ impl RocksSubmoduleStore {
     }
 
     /// Open with an explicit preset. [`Self::open`] stays on the baseline.
+    #[cfg(any(test, feature = "bench"))]
     pub fn open_with(path: impl AsRef<Path>, tuning: RocksTuning) -> eyre::Result<Self> {
-        Self::open_inner(path, tuning, false, false, None, true, None)
+        Self::open_inner(path, tuning, false, false, None)
     }
 
     /// Bench open. Same table cache as [`Self::open`], and it skips the
@@ -1068,23 +1077,16 @@ impl RocksSubmoduleStore {
     ///
     /// Histograms and timers stay off. An empty directory is RocksDB v1.
     pub fn open_with_stats(path: impl AsRef<Path>, tuning: RocksTuning) -> eyre::Result<Self> {
-        Self::open_inner(path, tuning, true, true, None, true, None)
+        Self::open_inner(path, tuning, true, true, None)
     }
 
     /// Bench open. Same cache and table scan as [`Self::open_with_stats`].
     ///
     /// An empty directory is RocksDB v1. A schema file that is not that
     /// marker is refused.
+    #[cfg(any(test, feature = "bench"))]
     pub fn open_bench(path: impl AsRef<Path>, tuning: RocksTuning) -> eyre::Result<Self> {
-        Self::open_inner(
-            path,
-            tuning,
-            true,
-            true,
-            None,
-            true,
-            Some(IndexLayout::RocksV1),
-        )
+        Self::open_inner(path, tuning, true, true, None)
     }
 
     /// Baseline open on an explicit resource set.
@@ -1095,15 +1097,7 @@ impl RocksSubmoduleStore {
         path: impl AsRef<Path>,
         resources: Arc<RocksResources>,
     ) -> eyre::Result<Self> {
-        Self::open_inner(
-            path,
-            RocksTuning::baseline(),
-            true,
-            false,
-            Some(resources),
-            true,
-            None,
-        )
+        Self::open_inner(path, RocksTuning::baseline(), true, false, Some(resources))
     }
 
     /// `true` when this database uses a shared cache and write-buffer manager.
@@ -1111,109 +1105,9 @@ impl RocksSubmoduleStore {
         self.resources.is_some()
     }
 
-    /// Opens a RocksDB v1 conversion target. Does not write the SCHEMA file.
-    ///
-    /// Writes skip the WAL (`recycle_log_file_num` is 0; a non-zero count
-    /// rejects `disableWAL`). [`Self::seal_and_stamp`] makes the rows durable
-    /// and writes the RocksDB v1 marker last. A crash before that leaves
-    /// `CURRENT` and no SCHEMA file.
-    ///
-    /// Flocks `LOCK` after `DB::open` and holds that fd until seal.
-    ///
-    /// Tests use this after dropping the flock returned by prepare. Production
-    /// passes that flock to [`Self::open_converting_with_lock`].
-    #[cfg(test)]
-    pub(super) fn open_converting(path: impl AsRef<Path>) -> eyre::Result<Self> {
-        Self::open_converting_with_lock(path, None)
-    }
-
-    /// Opens a conversion target, optionally with a flock already held on `LOCK`.
-    ///
-    /// `lock` must be the `LOCK` file at `path`. `None` flocks `LOCK` after
-    /// `DB::open`. A different inode means the directory was replaced. This
-    /// function does not flock a second time: a second `flock` in this process
-    /// fails, and closing either fd would drop RocksDB's `fcntl` lock.
-    pub(super) fn open_converting_with_lock(
-        path: impl AsRef<Path>,
-        lock: Option<Arc<File>>,
-    ) -> eyre::Result<Self> {
-        let path_buf = path.as_ref().to_path_buf();
-        if let Some(file) = &lock
-            && !conversion_lock_protects(file, &path_buf)
-        {
-            eyre::bail!(
-                "rocksdb directory {} was replaced. Refusing to open it.",
-                path_buf.display()
-            );
-        }
-        let mut tuning = RocksTuning::baseline();
-        tuning.recycle_log_file_num = 0;
-        let mut opened = Self::open_inner(
-            &path_buf,
-            tuning,
-            true,
-            false,
-            None,
-            false,
-            Some(IndexLayout::RocksV1),
-        )?;
-        opened.bulk_load = true;
-        opened.lock_file = Some(match lock {
-            Some(file) => file,
-            None => acquire_conversion_lock(&path_buf)?,
-        });
-        Ok(opened)
-    }
-
-    /// Read-only open of a completed index. Does not create families or write the schema.
-    ///
-    /// Flocks `LOCK` when that file exists and holds it until this store drops.
-    /// A missing `LOCK` means nothing holds it; this function does not create one.
-    pub(super) fn open_read_only(path: impl AsRef<Path>) -> eyre::Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        refuse_unresolved_close_scratch(&path)?;
-        if !path.join(SCHEMA_FILE).is_file() {
-            eyre::bail!(
-                "rocks index {} has no SCHEMA marker. Refusing a read-only open of an incomplete directory.",
-                path.display()
-            );
-        }
-        // Read-only open does not create a database. Refuse before RocksDB
-        // reports a missing CURRENT, so the error names the restore.
-        refuse_schema_without_current(&path)?;
-        let open_claim = claim_open_directory(&path)?;
-        let lock_file = hold_rocks_lock(&path)?;
-        let layout = resolve_layout(&path, None)?;
-        let unknown = existing_unknown_families(&path)?;
-        log_unknown_families(&path, &unknown);
-        let db = open_db_read_only(&path)?;
-        // Absent flags are zero. Read-only open does not stamp them.
-        ensure_feature_flags(&db, &path, false, false)?;
-        let group = GroupCommit::new();
-        let db = Arc::new(db);
-        let submodule = submodule_label(&path);
-        Ok(Self {
-            lifetime: EngineLifetime::new(Arc::clone(&group)),
-            compact: SmallFileCompactor::start(Arc::clone(&db), 0, submodule.clone())?,
-            db,
-            open_claim,
-            resources: None,
-            write: Arc::new(Mutex::new(())),
-            group,
-            submodule,
-            path,
-            stats: None,
-            layout,
-            read_only: true,
-            bulk_load: false,
-            lock_file,
-            #[cfg(any(test, feature = "test-utils"))]
-            before_schema: None,
-        })
-    }
-
     /// SST and blob files per column family. Blob counts use live files when
     /// RocksDB lists them, and the blob-file properties otherwise.
+    #[cfg(any(test, feature = "bench"))]
     pub fn column_file_usage(&self) -> eyre::Result<Vec<ColumnFileUsage>> {
         let mut by_name: BTreeMap<String, ColumnFileUsage> = BTreeMap::new();
         for file in self.db.live_files().wrap_err("list live files")? {
@@ -1263,10 +1157,11 @@ impl RocksSubmoduleStore {
     /// RocksDB v1 writes `ChunkMetaByOffset`.
     ///
     /// The bench uses this to compare record layouts. Production writes go
-    /// through [`SubmoduleWrite::write_packed_offset_rows`]. The WAL stays
+    /// through [`RocksWrite::write_packed_offset_rows`]. The WAL stays
     /// on: this open recycles log files, and that option rejects
     /// `disableWAL`. The caller compacts before it reads SST sizes, so the
     /// WAL is not part of the measurement.
+    #[cfg(any(test, feature = "bench"))]
     pub fn write_raw_data_paths(
         &self,
         rows: impl IntoIterator<Item = (PartitionChunkOffset, Vec<u8>)>,
@@ -1294,6 +1189,7 @@ impl RocksSubmoduleStore {
     }
 
     /// Flush and compact the offset family, rewriting the bottom level.
+    #[cfg(any(test, feature = "bench"))]
     pub fn compact_data_paths(&self) -> eyre::Result<()> {
         let _guard = self.lock_write();
         let handle = cf_handle(&self.db, Cf::OffsetMeta)?;
@@ -1314,31 +1210,21 @@ impl RocksSubmoduleStore {
         collect_stats: bool,
         preload_tables: bool,
         resources: Option<Arc<RocksResources>>,
-        stamp_schema: bool,
-        force: Option<IndexLayout>,
     ) -> eyre::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        refuse_unresolved_close_scratch(&path)?;
         let open_claim = claim_open_directory(&path)?;
-        let layout = if stamp_schema {
-            // CURRENT without SCHEMA, or any other non-empty directory without
-            // SCHEMA, is not a new database. Stamping it would hide a crash.
-            refuse_incomplete_directory(&path)?;
-            resolve_layout(&path, force)?
-        } else {
-            if path.join(SCHEMA_FILE).is_file() {
-                eyre::bail!(
-                    "refusing to convert into completed rocks index {}",
-                    path.display()
-                );
-            }
-            force.unwrap_or(IndexLayout::RocksV1)
-        };
+        // An interrupted conversion from an earlier release can leave a sibling
+        // `.rocks.close-scratch-marker` naming the parked index while `rocks/`
+        // is missing or empty. Refuse before creating an empty index over it.
+        refuse_unresolved_close_scratch(&path)?;
+        // CURRENT without SCHEMA, or any other non-empty directory without
+        // SCHEMA, is not a new database. Stamping it would hide a crash.
+        refuse_incomplete_directory(&path)?;
+        check_schema_marker(&path)?;
         let resources = shared_resources_for(tuning, resources)?;
         // An existing database (CURRENT is present) must already contain
         // every RocksDB v1 family. A missing one is not created empty.
-        // A directory with no CURRENT is new, including a converter target,
-        // and that open creates the families.
+        // A directory with no CURRENT is new and creates the families.
         let unknown = existing_unknown_families(&path)?;
         log_unknown_families(&path, &unknown);
         // Recovery flushes a non-empty memtable with the options of this
@@ -1359,13 +1245,14 @@ impl RocksSubmoduleStore {
             create_missing,
             &unknown,
         )?;
-        if stamp_schema {
-            ensure_feature_flags(&db, &path, true, false)?;
-            ensure_schema_row(&db, &path)?;
-            let marker = path.join(SCHEMA_FILE);
-            if !marker.exists() {
-                write_schema_marker_file(&path, SUBMODULE_SCHEMA_ROCKS_V1)?;
-            }
+        ensure_feature_flags(&db, &path, true)?;
+        let chunk_intervals_authoritative = read_feature_flags(&db)?
+            .is_some_and(|flags| (flags.incompat & ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) != 0);
+        ensure_schema_row(&db, &path)?;
+        clear_retired_pending_body_migrations(&db, &path)?;
+        let marker = path.join(SCHEMA_FILE);
+        if !marker.exists() {
+            write_schema_marker_file(&path, SUBMODULE_SCHEMA_ROCKS_V1)?;
         }
         let group = GroupCommit::new();
         let db = Arc::new(db);
@@ -1378,670 +1265,24 @@ impl RocksSubmoduleStore {
                 submodule.clone(),
             )?,
             db,
-            open_claim,
+            _open_claim: open_claim,
             resources,
             write: Arc::new(Mutex::new(())),
             group,
             submodule,
+            chunk_intervals_authoritative: Arc::new(AtomicBool::new(chunk_intervals_authoritative)),
             path,
             stats,
-            layout,
-            read_only: false,
-            bulk_load: false,
-            lock_file: None,
-            #[cfg(any(test, feature = "test-utils"))]
-            before_schema: None,
         })
     }
 
-    /// Observe the window after close and before the SCHEMA file.
-    #[cfg(test)]
-    pub(super) fn set_before_schema_hook(&mut self, hook: impl Fn() + Send + Sync + 'static) {
-        self.before_schema = Some(Arc::new(hook));
-    }
-
-    /// Flush copied rows into SST files, drop WAL logs, then write SCHEMA.
+    /// Turn on group commit for this index. `txs_per_sync` of 0 is rejected.
     ///
-    /// The database is closed before the log files are removed. `flock` on
-    /// `LOCK` is taken before that close and dropped only after SCHEMA is
-    /// synced. RocksDB's own lock is `fcntl`, which does not block `flock`,
-    /// so this can be taken while the database is still open. A crash before
-    /// the file leaves no completion marker, and the flock dies with the
-    /// process, so the run is redone. A family with more than one SST is
-    /// compacted so the finished directory is not a pile of flushes.
-    ///
-    /// SCHEMA is written only when the held `LOCK` fd is still the file at
-    /// this path. A missing file, or a different inode, means the directory
-    /// was replaced. `LOCK` on the new directory is not this database.
-    pub(super) fn seal_and_stamp(mut self) -> eyre::Result<()> {
-        let path = self.path.clone();
-        #[cfg(any(test, feature = "test-utils"))]
-        let before_schema = self.before_schema.clone();
-        // Held across flush, close, WAL removal, and the SCHEMA write. A
-        // second process takes this flock before it deletes a CONVERTING
-        // directory. Prefer the fd captured at open. A new flock would attach
-        // to whatever `LOCK` is at the path now. Flush and the schema row
-        // write files by that path, so a replaced directory is refused first.
-        let flock = match self.lock_file.take() {
-            Some(file) => file,
-            None => match hold_rocks_flock(&path)? {
-                Some(file) => Arc::new(file),
-                None => {
-                    close_without_touching_directory(self, &path)?;
-                    eyre::bail!(
-                        "rocksdb LOCK is missing in {}. Refusing to write SCHEMA.",
-                        path.display()
-                    );
-                }
-            },
-        };
-        // Queued flush and compaction must finish in this directory before a
-        // later check can refuse the seal. Both refuse arms abandon the handle.
-        // They do not flush, and they do not cancel background work: cancel
-        // flushes when the WAL is off. A flush already running when the
-        // directory is renamed still finishes. Waiting after that rename
-        // writes the SST files into the replacement.
-        if !drain_while_lock_protects(&self, &flock, &path)? {
-            close_without_touching_directory(self, &path)?;
-            eyre::bail!(
-                "rocksdb directory {} was replaced. Refusing to write SCHEMA.",
-                path.display()
-            );
-        }
-        {
-            self.ensure_writable()?;
-            let _guard = self.lock_write();
-            self.flush_families_locked()?;
-            self.compact_split_families_locked();
-            write_schema_row(&self.db, true)?;
-            ensure_feature_flags(&self.db, &path, true, true)?;
-            self.flush_families_locked()?;
-            self.compact_split_families_locked();
-        }
-        // Compaction from the flush above. Skip the wait when the directory
-        // was already replaced: waiting would finish that publish.
-        if !drain_while_lock_protects(&self, &flock, &path)? {
-            close_without_touching_directory(self, &path)?;
-            eyre::bail!(
-                "rocksdb directory {} was replaced. Refusing to write SCHEMA.",
-                path.display()
-            );
-        }
-        drop(self);
-        if !conversion_lock_protects(&flock, &path) {
-            eyre::bail!(
-                "rocksdb directory {} was replaced. Refusing to write SCHEMA.",
-                path.display()
-            );
-        }
-        remove_rocks_wal_files(&path)?;
-        sync_dir(&path)?;
-        #[cfg(any(test, feature = "test-utils"))]
-        if let Some(hook) = before_schema {
-            hook();
-        }
-        if !conversion_lock_protects(&flock, &path) {
-            eyre::bail!(
-                "rocksdb directory {} was replaced. Refusing to write SCHEMA.",
-                path.display()
-            );
-        }
-        write_schema_marker_file(&path, SUBMODULE_SCHEMA_ROCKS_V1)
-    }
-}
-
-/// Wait for flush and compaction that are already queued.
-///
-/// Does not start a flush. A new flush writes SST files through `dbname_`.
-fn drain_background_work(store: &RocksSubmoduleStore) -> eyre::Result<()> {
-    #[cfg(test)]
-    BACKGROUND_DRAINS.with(|cell| cell.set(cell.get().saturating_add(1)));
-    let mut opts = rocksdb::WaitForCompactOptions::default();
-    // Leave `flush` false. A new flush writes SST files through dbname_.
-    opts.set_flush(false);
-    store
-        .db
-        .wait_for_compact(&opts)
-        .wrap_err("drain rocksdb background flush and compaction")
-}
-
-/// `true` when the wait finished and `flock` still names `path`.
-///
-/// `false` when the directory was already replaced, or the wait failed after
-/// that replacement. The caller abandons without flushing and without cancel.
-fn drain_while_lock_protects(
-    store: &RocksSubmoduleStore,
-    flock: &File,
-    path: &Path,
-) -> eyre::Result<bool> {
-    if !conversion_lock_protects(flock, path) {
-        return Ok(false);
-    }
-    if let Err(err) = drain_background_work(store) {
-        // `Err` makes the caller drop `store`, and that drop flushes. A
-        // replaced directory takes the abandon path instead.
-        if !conversion_lock_protects(flock, path) {
-            return Ok(false);
-        }
-        return Err(err);
-    }
-    #[cfg(test)]
-    run_after_protected_drain();
-    Ok(conversion_lock_protects(flock, path))
-}
-
-/// Put the directory at `path` back without closing `store`.
-///
-/// `rocksdb_close` flushes through the still-open manifest fd. That fd is the
-/// directory moved aside, while the new SST files are created in the empty
-/// directory at `path`. Deleting the empty directory then drops those SST
-/// files and leaves the moved manifest naming them. Leak the handle instead.
-///
-/// A sibling marker names the parked directory before the rename. `remove_dir_all`
-/// of `path` does not remove that marker. Open and replace refuse while it exists.
-/// The marker is removed only after the parked directory is restored.
-fn close_without_touching_directory(store: RocksSubmoduleStore, path: &Path) -> eyre::Result<()> {
-    let Some(parent) = path.parent() else {
-        abandon_open_database(store);
-        return Ok(());
-    };
-    if !path.exists() {
-        // Creating the path and closing into it publishes CURRENT into a
-        // directory this database does not own. A failed delete would leave
-        // that publish in place.
-        abandon_open_database(store);
-        eyre::bail!(
-            "rocksdb directory {} is missing. Refusing to create it for an abandoned close.",
-            path.display()
-        );
-    }
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let parked = parent.join(format!(
-        ".{name}.close-scratch-{}-{}",
-        std::process::id(),
-        CLOSE_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let scratch_name = parked
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    // A `?` here drops `store` while `path` is still the caller's directory.
-    // That close flushes SST files, a new manifest, and CURRENT into it.
-    if let Err(err) = write_close_scratch_marker(path, &scratch_name) {
-        abandon_open_database(store);
-        return Err(err);
-    }
-    #[cfg(test)]
-    if close_scratch_stopped(CloseScratchStop::Marker) {
-        abandon_open_database(store);
-        eyre::bail!("stopped refused close");
-    }
-    if let Err(err) = fs::rename(path, &parked) {
-        let _ = remove_close_scratch_marker(path);
-        abandon_open_database(store);
-        return Err(err).wrap_err_with(|| {
-            format!("park {} before an abandoned rocksdb close", path.display())
-        });
-    }
-    #[cfg(test)]
-    if close_scratch_stopped(CloseScratchStop::Rename) {
-        abandon_open_database(store);
-        eyre::bail!("stopped refused close");
-    }
-    if let Err(err) = fs::create_dir(path) {
-        let restored = fs::rename(&parked, path);
-        if restored.is_ok() {
-            let _ = remove_close_scratch_marker(path);
-        }
-        abandon_open_database(store);
-        restored.wrap_err_with(|| {
-            format!(
-                "restore {} after a failed scratch create; the directory is at {}",
-                path.display(),
-                parked.display()
-            )
-        })?;
-        return Err(err).wrap_err("create directory for abandoned rocksdb close");
-    }
-    #[cfg(test)]
-    if close_scratch_stopped(CloseScratchStop::EmptyCreate) {
-        abandon_open_database(store);
-        eyre::bail!("stopped refused close");
-    }
-    // Do not drop `store` here. Drop runs `rocksdb_close`, which records the
-    // shutdown flush in the parked manifest and writes the SST files into this
-    // empty directory. The delete below would remove those files.
-    abandon_open_database(store);
-    #[cfg(test)]
-    if close_scratch_stopped(CloseScratchStop::Close) {
-        eyre::bail!("stopped refused close");
-    }
-    let removed = fs::remove_dir_all(path);
-    if let Err(err) = fs::rename(&parked, path) {
-        return Err(err).wrap_err_with(|| {
-            format!(
-                "restore {} after abandoned rocksdb close; the directory is at {}",
-                path.display(),
-                parked.display()
-            )
-        });
-    }
-    #[cfg(test)]
-    if close_scratch_stopped(CloseScratchStop::Restore) {
-        removed?;
-        eyre::bail!("stopped refused close");
-    }
-    remove_close_scratch_marker(path)?;
-    removed.wrap_err("remove abandoned rocksdb close directory")
-}
-
-fn close_scratch_parent(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
-}
-
-fn close_scratch_marker_path(path: &Path) -> PathBuf {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    close_scratch_parent(path).join(format!(".{name}.close-scratch-marker"))
-}
-
-/// Durable sibling that names the parked directory.
-///
-/// The file sits in the parent, so deleting or renaming `path` leaves it.
-fn write_close_scratch_marker(path: &Path, scratch_name: &str) -> eyre::Result<()> {
-    let marker = close_scratch_marker_path(path);
-    let tmp = PathBuf::from(format!("{}.tmp", marker.display()));
-    {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)
-            .wrap_err("create close scratch marker")?;
-        file.write_all(scratch_name.as_bytes())
-            .wrap_err("write close scratch marker")?;
-        file.write_all(b"\n")
-            .wrap_err("write close scratch marker")?;
-        file.sync_all().wrap_err("sync close scratch marker")?;
-    }
-    fs::rename(&tmp, &marker).wrap_err("rename close scratch marker")?;
-    sync_dir(close_scratch_parent(path))
-}
-
-fn remove_close_scratch_marker(path: &Path) -> eyre::Result<()> {
-    let marker = close_scratch_marker_path(path);
-    match fs::remove_file(&marker) {
-        Ok(()) => sync_dir(close_scratch_parent(path)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err).wrap_err("remove close scratch marker"),
-    }
-}
-
-/// Refuse open and replace while a refused close still has a parked directory.
-///
-/// The marker names the scratch. A directory whose name is that scratch is
-/// the parked index, so opening it is refused as well.
-pub(super) fn refuse_unresolved_close_scratch(path: &Path) -> eyre::Result<()> {
-    let parent = close_scratch_parent(path);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let marker = parent.join(format!(".{name}.close-scratch-marker"));
-    if marker.is_file() {
-        let named = fs::read_to_string(&marker).unwrap_or_default();
-        let named = named.trim();
-        let scratch = if named.is_empty() {
-            marker.display().to_string()
-        } else {
-            parent.join(named).display().to_string()
-        };
-        eyre::bail!(
-            "rocksdb directory {} has an unresolved close scratch {scratch}. The index bytes are in that sibling, or still in this directory when the sibling is absent. Refusing to open or replace this directory until the scratch is restored.",
-            path.display()
-        );
-    }
-    if !parent.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(parent).wrap_err("read parent for a close scratch marker")? {
-        let entry = entry.wrap_err("read parent for a close scratch marker")?;
-        let file_name = entry.file_name();
-        let file_name = file_name.to_string_lossy();
-        if !file_name.ends_with(".close-scratch-marker") {
-            continue;
-        }
-        let text = fs::read_to_string(entry.path()).unwrap_or_default();
-        if text.trim() == name {
-            eyre::bail!(
-                "rocksdb directory {} is the close scratch {} named by {}. Refusing to open or replace it.",
-                path.display(),
-                path.display(),
-                entry.path().display()
-            );
-        }
-    }
-    Ok(())
-}
-
-fn abandon_open_database(store: RocksSubmoduleStore) {
-    let RocksSubmoduleStore {
-        lifetime,
-        compact,
-        db,
-        open_claim,
-        resources,
-        stats,
-        write,
-        group,
-        lock_file,
-        ..
-    } = store;
-    // Join threads that call into the database, then leak the handle. Closing
-    // it would write through the path this process no longer owns. Keep the
-    // claim: the leaked handle can still compact that directory.
-    drop(lifetime);
-    drop(compact);
-    drop(write);
-    drop(group);
-    std::mem::forget(db);
-    std::mem::forget(open_claim);
-    std::mem::forget(resources);
-    std::mem::forget(stats);
-    std::mem::forget(lock_file);
-}
-
-static CLOSE_SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CloseScratchStop {
-    Marker,
-    Rename,
-    EmptyCreate,
-    Close,
-    Restore,
-}
-
-#[cfg(test)]
-thread_local! {
-    static CLOSE_SCRATCH_STOP: std::cell::Cell<Option<CloseScratchStop>> =
-        const { std::cell::Cell::new(None) };
-    static AFTER_PROTECTED_DRAIN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        const { std::cell::RefCell::new(None) };
-    static BACKGROUND_DRAINS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-struct AfterProtectedDrainGuard;
-
-#[cfg(test)]
-impl Drop for AfterProtectedDrainGuard {
-    fn drop(&mut self) {
-        AFTER_PROTECTED_DRAIN.with(|cell| *cell.borrow_mut() = None);
-    }
-}
-
-/// Runs after a protected drain check and before the lock is read again.
-/// The directory is still the one the handle opened, unless the hook renames it.
-#[cfg(test)]
-fn set_after_protected_drain(hook: impl FnMut() + 'static) -> AfterProtectedDrainGuard {
-    AFTER_PROTECTED_DRAIN.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
-    AfterProtectedDrainGuard
-}
-
-#[cfg(test)]
-fn run_after_protected_drain() {
-    AFTER_PROTECTED_DRAIN.with(|cell| {
-        if let Some(hook) = cell.borrow_mut().as_mut() {
-            hook();
-        }
-    });
-}
-
-#[cfg(test)]
-fn reset_background_drains() {
-    BACKGROUND_DRAINS.with(|cell| cell.set(0));
-}
-
-#[cfg(test)]
-fn background_drains() -> u64 {
-    BACKGROUND_DRAINS.with(std::cell::Cell::get)
-}
-
-#[cfg(test)]
-pub(super) struct CloseScratchStopGuard;
-
-#[cfg(test)]
-impl Drop for CloseScratchStopGuard {
-    fn drop(&mut self) {
-        CLOSE_SCRATCH_STOP.with(|cell| cell.set(None));
-    }
-}
-
-#[cfg(test)]
-pub(super) fn set_close_scratch_stop(stop: CloseScratchStop) -> CloseScratchStopGuard {
-    CLOSE_SCRATCH_STOP.with(|cell| cell.set(Some(stop)));
-    CloseScratchStopGuard
-}
-
-#[cfg(test)]
-fn close_scratch_stopped(stage: CloseScratchStop) -> bool {
-    CLOSE_SCRATCH_STOP.with(|cell| cell.get() == Some(stage))
-}
-
-impl RocksSubmoduleStore {
-    fn flush_families_locked(&self) -> eyre::Result<()> {
-        for cf in families() {
-            let handle = cf_handle(&self.db, cf)?;
-            self.db.flush_cf(&handle).wrap_err("flush column family")?;
-        }
-        Ok(())
-    }
-
-    /// Merge a family that flushed more than one SST. One file is left as it is.
-    fn compact_split_families_locked(&self) {
-        for cf in families() {
-            let Ok(handle) = cf_handle(&self.db, cf) else {
-                continue;
-            };
-            if live_sst_count(&self.db, handle) <= 1 {
-                continue;
-            }
-            let mut opts = rocksdb::CompactOptions::default();
-            opts.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
-            opts.set_exclusive_manual_compaction(true);
-            self.db
-                .compact_range_cf_opt(&handle, None::<&[u8]>, None::<&[u8]>, &opts);
-        }
-    }
-
-    pub(super) fn schema_bytes(&self) -> eyre::Result<Option<Vec<u8>>> {
-        let handle = cf_handle(&self.db, Cf::Metadata)?;
-        let key = encode_key(MetadataKey::DBSchemaVersion);
-        match self.db.get_cf(&handle, key).wrap_err("read schema row")? {
-            Some(bytes) => Ok(Some(bytes)),
-            None => Ok(None),
-        }
-    }
-
-    /// Next keys after `after`. Values are not read.
-    pub(super) fn read_cf_keys<K>(
-        &self,
-        cf: &str,
-        after: Option<K>,
-        limit: usize,
-    ) -> eyre::Result<Vec<K>>
-    where
-        K: Decode + Encode + Ord + Copy,
-    {
-        let limit = limit.max(1);
-        let handle = self
-            .db
-            .cf_handle(cf)
-            .ok_or_else(|| eyre::eyre!("missing column family {cf}"))?;
-        let mut opts = ReadOptions::default();
-        opts.fill_cache(false);
-        // A prefix extractor stops `Next` unless the seek is total order.
-        opts.set_total_order_seek(true);
-        let encoded = after.map(encode_key);
-        let snap = self.db.snapshot();
-        let mut iter = snap.raw_iterator_cf_opt(handle, opts);
-        match &encoded {
-            None => iter.seek_to_first(),
-            Some(bytes) => iter.seek(bytes),
-        }
-        let mut out = Vec::new();
-        while out.len() < limit {
-            let Some(key_bytes) = iter.key() else {
-                break;
-            };
-            let key =
-                K::decode(key_bytes).map_err(|err| eyre::eyre!("decode key in {cf}: {err}"))?;
-            iter.next();
-            if after.is_some_and(|prev| key <= prev) {
-                continue;
-            }
-            out.push(key);
-        }
-        iter.status().wrap_err("scan rocksdb keys")?;
-        Ok(out)
-    }
-
-    /// On-disk column family names, including `default`.
-    pub(super) fn column_family_names(&self) -> eyre::Result<Vec<String>> {
-        DB::list_cf(&Options::default(), &self.path).wrap_err("list column families")
-    }
-
-    /// Next raw key/value pairs after `after`, in total order.
-    ///
-    /// A missing family is an empty page. Values are the stored bytes.
-    pub(super) fn read_raw_cf_page(
-        &self,
-        name: &str,
-        after: Option<&[u8]>,
-        limit: usize,
-    ) -> eyre::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let limit = limit.max(1);
-        let Some(handle) = self.db.cf_handle(name) else {
-            return Ok(Vec::new());
-        };
-        let snap = self.db.snapshot();
-        let mut iter = snap.raw_iterator_cf_opt(handle, full_scan_options());
-        match after {
-            None => iter.seek_to_first(),
-            Some(key) => iter.seek(key),
-        }
-        let mut out = Vec::new();
-        while out.len() < limit {
-            let Some(key) = iter.key() else {
-                break;
-            };
-            if after.is_some_and(|prev| key <= prev) {
-                iter.next();
-                continue;
-            }
-            let owned = key.to_vec();
-            let value = iter.value().unwrap_or(&[]).to_vec();
-            out.push((owned, value));
-            iter.next();
-        }
-        iter.status()
-            .wrap_err_with(|| format!("scan column family {name}"))?;
-        Ok(out)
-    }
-
-    /// Next offset-row keys. Values are not decoded.
-    ///
-    /// RocksDB v1 reads `ChunkMetaByOffset`.
-    pub(super) fn read_offset_row_keys(
-        &self,
-        after: Option<PartitionChunkOffset>,
-        limit: usize,
-    ) -> eyre::Result<Vec<PartitionChunkOffset>> {
-        self.read_cf_keys(self.offset_family_name(), after, limit)
-    }
-
-    /// On-disk name of the offset family.
-    fn offset_family_name(&self) -> &'static str {
-        CHUNK_META_BY_OFFSET_CF
-    }
-
-    /// Next pending-job keys in this layout. Values are not decoded.
-    pub(super) fn read_pending_keys(
-        &self,
-        after: Option<PartitionChunkOffset>,
-        limit: usize,
-    ) -> eyre::Result<Vec<PartitionChunkOffset>> {
-        self.read_cf_keys(Cf::Pending.name(), after, limit)
-    }
-
-    /// Next RocksDB v1 placements after `after`, in start-offset order.
-    pub(super) fn read_placements(
-        &self,
-        after: Option<PartitionChunkOffset>,
-        limit: usize,
-    ) -> eyre::Result<Vec<Placement>> {
-        eyre::ensure!(
-            self.layout == IndexLayout::RocksV1,
-            "placement scan requires a RocksDB v1 index"
-        );
-        let limit = limit.max(1);
-        let handle = cf_handle(&self.db, Cf::Interval)?;
-        let mut opts = ReadOptions::default();
-        opts.fill_cache(false);
-        let encoded = after.map(encode_key);
-        let mode = match &encoded {
-            None => IteratorMode::Start,
-            Some(bytes) => IteratorMode::From(bytes.as_slice(), Direction::Forward),
-        };
-        let snap = self.db.snapshot();
-        let mut out = Vec::new();
-        for item in snap.iterator_cf_opt(&handle, opts, mode) {
-            let (key, value) = item.wrap_err("scan placement interval")?;
-            let start = PartitionChunkOffset::decode(key.as_ref())
-                .wrap_err("placement interval key is not an offset")?
-                .0;
-            if after.is_some_and(|prev| start <= prev.0) {
-                continue;
-            }
-            let decoded = records::decode_placement(value.as_ref())?;
-            out.push(Placement {
-                data_root: DataRoot(H256(decoded.data_root)),
-                data_commitment: DataCommitment(H256(decoded.data_commitment)),
-                tx_start_offset: irys_types::RelativeChunkOffset(decoded.tx_start),
-                data_size: decoded.data_size,
-                ledger: records::optional_u32(decoded.ledger),
-                start: PartitionChunkOffset(start),
-                end: PartitionChunkOffset(decoded.end),
-                block_height: records::optional_u64(decoded.block_height),
-                tx_index: records::optional_u32(decoded.tx_index),
-            });
-            if out.len() >= limit {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    /// End offset of the last placement. `None` when this index has no placement.
-    pub(super) fn highest_placement_end(&self) -> eyre::Result<Option<PartitionChunkOffset>> {
-        let handle = cf_handle(&self.db, Cf::Interval)?;
-        let mut opts = ReadOptions::default();
-        opts.fill_cache(false);
-        let snap = self.db.snapshot();
-        let mut iter = snap.iterator_cf_opt(&handle, opts, IteratorMode::End);
-        let Some(item) = iter.next() else {
-            return Ok(None);
-        };
-        let (key, value) = item.wrap_err("read the last placement")?;
-        PartitionChunkOffset::decode(key.as_ref())
-            .wrap_err("placement interval key is not an offset")?;
-        let end = records::decode_placement(value.as_ref())?.end;
-        Ok(Some(PartitionChunkOffset(end)))
-    }
-
-    pub(super) fn enable_group_commit(&self, txs_per_sync: u32) -> eyre::Result<()> {
+    /// Registration writes stay visible before they return. The next synced
+    /// write on that database, the WAL backstop, or clean shutdown makes the
+    /// records durable. [`Self::set_wal_backstop`] sets the bound. An unset
+    /// bound is one second.
+    pub fn enable_group_commit(&self, txs_per_sync: u32) -> eyre::Result<()> {
         // A caller that already set the bound keeps it. Otherwise one second.
         if !self.group.delay_is_set() {
             self.group.set_delay(Duration::from_millis(
@@ -2065,7 +1306,7 @@ impl RocksSubmoduleStore {
         }
     }
 
-    pub(super) fn group_commit_enabled(&self) -> bool {
+    pub fn group_commit_enabled(&self) -> bool {
         self.group.is_enabled()
     }
 
@@ -2074,7 +1315,8 @@ impl RocksSubmoduleStore {
         self.group.sync_count()
     }
 
-    pub(super) fn sync_group(&self) -> eyre::Result<()> {
+    /// Sync an open group. Does nothing when group commit is off or the group is clean.
+    pub fn sync_group(&self) -> eyre::Result<()> {
         if !self.group.is_enabled() {
             return Ok(());
         }
@@ -2086,43 +1328,58 @@ impl RocksSubmoduleStore {
 
     /// The next dirty WAL sync fails once. Later writes then fail.
     #[cfg(any(test, feature = "test-utils"))]
-    pub(super) fn fail_next_wal_sync(&self) {
+    pub fn fail_next_wal_sync(&self) {
         self.group.arm_fail_next_sync();
     }
 
     /// The next synced write or compaction WAL flush fails once.
     /// An unsynced group append does not take this.
     #[cfg(any(test, feature = "test-utils"))]
-    pub(super) fn fail_next_synced_write(&self) {
+    pub fn fail_next_synced_write(&self) {
         self.group.arm_fail_next_synced_write();
     }
 
+    /// `true` after a RocksDB WAL sync failure until this index is dropped.
     #[cfg(any(test, feature = "test-utils"))]
-    pub(super) fn wal_sync_failed(&self) -> bool {
+    pub fn wal_sync_failed(&self) -> bool {
         self.group.wal_failed()
     }
 
-    pub(super) fn set_wal_backstop(&self, delay: Duration) {
+    /// Bound how long this index may leave an unsynced write in the page cache.
+    ///
+    /// [`Duration::ZERO`] makes the backstop thread sync as soon as it wakes.
+    /// It does not sync on this thread. Call this before
+    /// [`Self::enable_group_commit`] so the delay thread starts with the bound.
+    /// A later call updates a running thread.
+    pub fn set_wal_backstop(&self, delay: Duration) {
         self.group.set_delay(delay);
     }
 
-    pub(super) fn published_generation(&self) -> u64 {
+    /// Covered writes visible so far. Not a durability watermark.
+    pub fn published_generation(&self) -> u64 {
         self.group.generation()
     }
 
-    pub(super) fn durable_generation(&self) -> u64 {
+    /// Highest generation a synced write or the backstop has covered.
+    pub fn durable_generation(&self) -> u64 {
         self.group.synced_generation()
     }
 
-    pub(super) fn wait_until_durable(&self, generation: u64) -> eyre::Result<()> {
+    /// Block until `generation` is covered by a synced write or the backstop.
+    ///
+    /// Do not call this while holding the index write lock. After the index
+    /// stops, this returns an error if `generation` is still unsynced for 5 s.
+    pub fn wait_until_durable(&self, generation: u64) -> eyre::Result<()> {
         self.group.wait_until_synced(generation)
     }
 
-    pub(super) fn wal_sync_count(&self) -> u64 {
+    /// Synced WAL writes since open, including backstop syncs.
+    pub fn wal_sync_count(&self) -> u64 {
         self.group.wal_syncs()
     }
 
-    pub(super) fn wal_backstop_sync_count(&self) -> u64 {
+    /// Backstop, explicit group sync, and shutdown WAL syncs.
+    pub fn wal_backstop_sync_count(&self) -> u64 {
         self.group.backstop_syncs()
     }
 
@@ -2131,26 +1388,26 @@ impl RocksSubmoduleStore {
         self.group.delay()
     }
 
-    /// Visible registration. The caller holds no write lock.
+    /// Commit one index registration. The caller holds no write lock.
     ///
     /// With group commit on, the WAL record is not synced here. The next
-    /// synced write, the backstop, or shutdown covers it. The count that
-    /// fills an MDBX group does not sync this database.
-    pub(super) fn update_registration<R>(
+    /// synced write, the backstop, or shutdown covers it. A caller that
+    /// publishes an external effect must [`Self::sync_group`] each touched
+    /// index first.
+    pub fn update_registration<R>(
         &self,
-        f: impl FnOnce(&mut dyn SubmoduleWrite) -> eyre::Result<R>,
+        f: impl FnOnce(&mut RocksWrite<'_>) -> eyre::Result<R>,
     ) -> eyre::Result<R> {
         self.update_covered(f)
     }
 
     /// WAL append without a sync when group commit is on.
     ///
-    /// [`GroupCommit::note_visible`] arms the backstop. The returned bool is
-    /// the MDBX "group is full" signal and is ignored here. Group commit off
-    /// is a normal synced [`Self::update`].
-    pub(super) fn update_covered<R>(
+    /// [`GroupCommit::note_visible`] arms the backstop. Group commit off is a
+    /// normal synced [`Self::update`].
+    pub fn update_covered<R>(
         &self,
-        f: impl FnOnce(&mut dyn SubmoduleWrite) -> eyre::Result<R>,
+        f: impl FnOnce(&mut RocksWrite<'_>) -> eyre::Result<R>,
     ) -> eyre::Result<R> {
         if !self.group.is_enabled() {
             return self.update(f);
@@ -2164,10 +1421,8 @@ impl RocksSubmoduleStore {
         Ok(result)
     }
 
-    fn ensure_writable(&self) -> eyre::Result<()> {
-        if self.read_only {
-            eyre::bail!("submodule index {} is open read-only", self.path.display());
-        }
+    /// Rejects writes after a latched WAL sync failure.
+    pub fn ensure_writable(&self) -> eyre::Result<()> {
         if self.group.wal_failed() {
             eyre::bail!(
                 "submodule index {} is read-only after a WAL sync failure",
@@ -2204,34 +1459,35 @@ impl RocksSubmoduleStore {
     fn apply<R>(
         &self,
         sync: bool,
-        f: impl FnOnce(&mut dyn SubmoduleWrite) -> eyre::Result<R>,
+        f: impl FnOnce(&mut RocksWrite<'_>) -> eyre::Result<R>,
     ) -> eyre::Result<R> {
         let snap = self.db.snapshot();
-        let mut batch = Batch {
+        let mut batch = RocksWrite {
             db: &self.db,
             snap: &snap,
             overlay: Overlay::default(),
-            layout: self.layout,
             bindings: HashMap::new(),
             unfilled: Vec::new(),
             origin: None,
+            chunk_intervals_authority_known: self
+                .chunk_intervals_authoritative
+                .load(Ordering::Acquire),
+            marked_chunk_intervals_authority: false,
         };
         let result = f(&mut batch)?;
-        // Conversion skips the WAL. Durability is the later memtable flush.
-        let disable_wal = self.bulk_load;
-        batch.commit(
-            sync && !disable_wal,
-            disable_wal,
-            &self.submodule,
-            &self.group,
-        )?;
-        if sync && !disable_wal {
+        let synced = batch.commit(sync, false, &self.submodule, &self.group)?;
+        if batch.marked_chunk_intervals_authority {
+            self.chunk_intervals_authoritative
+                .store(true, Ordering::Release);
+        }
+        if synced {
             self.group.note_wal_sync();
         }
         Ok(result)
     }
 
     /// Compactions, flushes, and table opens. Safe to call during reads.
+    #[cfg(any(test, feature = "bench"))]
     pub fn background(&self) -> eyre::Result<RocksBackground> {
         Ok(RocksBackground {
             compactions: property_u64(&self.db, rocksdb::properties::NUM_RUNNING_COMPACTIONS)?,
@@ -2307,11 +1563,7 @@ impl RocksSubmoduleStore {
             let Ok(handle) = cf_handle(&self.db, cf) else {
                 continue;
             };
-            let name = if matches!(cf, Cf::OffsetMeta) {
-                self.offset_family_name()
-            } else {
-                cf.name()
-            };
+            let name = cf.name();
             for (property, metric) in [
                 (
                     rocksdb::properties::ESTIMATE_NUM_KEYS,
@@ -2390,6 +1642,7 @@ impl RocksSubmoduleStore {
     /// Flush memtables, compact every column family, and sync the WAL.
     ///
     /// Takes the write lock. Do not call it from inside `update`.
+    #[cfg(any(test, feature = "bench"))]
     pub fn flush_and_compact(&self) -> eyre::Result<()> {
         let _guard = self
             .write
@@ -2402,9 +1655,8 @@ impl RocksSubmoduleStore {
                 .compact_range_cf(&handle, None::<&[u8]>, None::<&[u8]>);
         }
         // The injected failure stands in for `flush_wal` returning an error.
-        // It is taken only for a normal open. A bulk-load copy has no WAL replay.
         #[cfg(any(test, feature = "test-utils"))]
-        if !self.bulk_load && self.group.take_fail_next_synced_write() {
+        if self.group.take_fail_next_synced_write() {
             return Err(note_wal_sync_failure(
                 &self.group,
                 &self.submodule,
@@ -2416,10 +1668,6 @@ impl RocksSubmoduleStore {
         }
         if let Err(err) = self.db.flush_wal(true) {
             let report = eyre::eyre!("sync wal: {err}");
-            // A bulk-load copy disables the WAL. There is nothing to replay.
-            if self.bulk_load {
-                return Err(report);
-            }
             return Err(note_wal_sync_failure(&self.group, &self.submodule, report));
         }
         // The synced WAL covers any open registration group. This flush is
@@ -2440,6 +1688,7 @@ impl RocksSubmoduleStore {
     /// `num-immutable-mem-table-flushed` is only the memtable history, and
     /// that history stays empty with the default maintain size. Running
     /// flushes is the database-wide gauge.
+    #[cfg(any(test, feature = "bench"))]
     pub fn ingest_stats(&self) -> eyre::Result<RocksIngestStats> {
         let stats = self
             .db
@@ -2503,7 +1752,7 @@ impl RocksSubmoduleStore {
     }
 
     /// Latest committed WAL sequence. A read leaves it unchanged.
-    pub(super) fn committed_sequence(&self) -> eyre::Result<u64> {
+    pub fn committed_sequence(&self) -> eyre::Result<u64> {
         Ok(self.db.latest_sequence_number())
     }
 
@@ -2533,6 +1782,7 @@ impl RocksSubmoduleStore {
         &self,
         ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
     ) -> eyre::Result<PresenceReconcile> {
+        self.ensure_writable()?;
         if ranges.iter().all(|(start, end)| start > end) {
             return Ok(PresenceReconcile::default());
         }
@@ -2541,13 +1791,14 @@ impl RocksSubmoduleStore {
             return Ok(PresenceReconcile::default());
         }
         let _guard = self.lock_write();
+        self.ensure_writable()?;
         let snap = self.db.snapshot();
         let path_hash_rows = 0_u64;
         let mut counts = vec![0_u64; spans.len()];
         let mut sparse_keys = vec![Vec::<Vec<u8>>::new(); spans.len()];
         // One iterator for every span. A fresh iterator per span rebuilds the
         // range-tombstone map, which dominates when the family is fragmented.
-        scan_offset_span_keys(&self.db, &snap, Cf::OffsetMeta, &spans, |key| {
+        scan_offset_spans(&self.db, &snap, Cf::OffsetMeta, &spans, |key, _| {
             let offset = PartitionChunkOffset::decode(key)?;
             let Some(index) = span_of(&spans, offset.0) else {
                 return Ok(false);
@@ -2598,7 +1849,7 @@ impl RocksSubmoduleStore {
     ///
     /// Consecutive pieces share one synced batch under the same offset bound as
     /// [`Self::delete_presence_ranges`].
-    fn retain_entropy_crc_rows(
+    pub fn retain_entropy_crc_rows(
         &self,
         ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
     ) -> eyre::Result<PresenceReconcile> {
@@ -2620,6 +1871,7 @@ impl RocksSubmoduleStore {
         &self,
         ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
     ) -> eyre::Result<PresenceReconcile> {
+        self.ensure_writable()?;
         if ranges.iter().all(|(start, end)| start > end) {
             return Ok(PresenceReconcile::default());
         }
@@ -2628,6 +1880,7 @@ impl RocksSubmoduleStore {
             return Ok(PresenceReconcile::default());
         }
         let _guard = self.lock_write();
+        self.ensure_writable()?;
         let snap = self.db.snapshot();
         let mut deletes = Vec::new();
         scan_offset_spans(&self.db, &snap, Cf::OffsetMeta, &spans, |key, value| {
@@ -2715,10 +1968,9 @@ impl RocksSubmoduleStore {
     ///
     /// An interval that is not awaiting info has a data-commitment row with the
     /// same end, tx start, and data size, and that row names the interval.
-    /// A pending value names the commitment, tree root, and size of the
-    /// interval that covers its key. A data-path key lies inside an interval.
-    /// The retired content-hash family is empty. An interval that still awaits
-    /// its info is a finding: a finished write fills it.
+    /// A data-path key lies inside an interval. The retired pending-body and
+    /// content-hash families are empty. An interval that still awaits its
+    /// info is a finding: a finished write fills it.
     pub fn audit_index(&self) -> eyre::Result<Vec<String>> {
         let snap = self.db.snapshot();
         let mut intervals = std::collections::BTreeMap::<u32, records::PlacementRecord>::new();
@@ -2802,39 +2054,8 @@ impl RocksSubmoduleStore {
                 }
             }
         }
-        {
-            let handle = cf_handle(&self.db, Cf::Pending)?;
-            for item in snap.iterator_cf(&handle, IteratorMode::Start) {
-                let (key, value) = item.wrap_err("scan pending body migrations")?;
-                let offset = PartitionChunkOffset::decode(&key)?.0;
-                let Some((start, record)) = intervals
-                    .range(..=offset)
-                    .next_back()
-                    .filter(|(start, record)| **start <= offset && record.end >= offset)
-                else {
-                    findings.push(format!("pending job {offset} is outside every interval"));
-                    continue;
-                };
-                let job = records::decode_pending(&value)?;
-                if job.data_commitment != DataCommitment(H256(record.data_commitment)) {
-                    findings.push(format!(
-                        "pending job {offset} data commitment {} does not match interval {start}",
-                        job.data_commitment
-                    ));
-                }
-                if job.data_root != DataRoot(H256(record.data_root)) {
-                    findings.push(format!(
-                        "pending job {offset} data tree root {} does not match interval {start}",
-                        job.data_root
-                    ));
-                }
-                if record.data_size != 0 && job.data_size != record.data_size {
-                    findings.push(format!(
-                        "pending job {offset} data size {} does not match interval {start}",
-                        job.data_size
-                    ));
-                }
-            }
+        if cf_has_key(&self.db, &snap, Cf::Pending)? {
+            findings.push("retired pending-body-migration family holds a row".to_string());
         }
         if cf_has_key(&self.db, &snap, Cf::Content)? {
             findings.push("retired content-hash family holds a row".to_string());
@@ -2842,8 +2063,14 @@ impl RocksSubmoduleStore {
         Ok(findings)
     }
 
+    /// Visible keys in the retired `PendingBodyMigrations` family.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn retired_pending_body_migration_count(&self) -> eyre::Result<usize> {
+        self.cf_key_count(Cf::Pending)
+    }
+
     /// Visible keys. Does not read values. A range tombstone hides its span.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn cf_key_count(&self, cf: Cf) -> eyre::Result<usize> {
         let handle = cf_handle(&self.db, cf)?;
         let snap = self.db.snapshot();
@@ -2859,53 +2086,119 @@ impl RocksSubmoduleStore {
     }
 }
 
-impl super::SubmoduleStore for RocksSubmoduleStore {
-    fn drop_presence_in_ranges(
+impl RocksSubmoduleStore {
+    /// Delete presence rows in each inclusive span.
+    ///
+    /// Splits each span into pieces of at most [`DELETE_SUBRANGE_OFFSETS`]
+    /// offsets. Consecutive pieces share one synced batch while their offset
+    /// count stays within that bound. A group with no offset row does not
+    /// commit.
+    pub fn drop_presence_in_ranges(
         &self,
         ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
     ) -> eyre::Result<PresenceReconcile> {
         self.delete_presence_ranges(ranges)
     }
 
-    fn view<R>(
-        &self,
-        f: impl FnOnce(&mut dyn SubmoduleRead) -> eyre::Result<R>,
-    ) -> eyre::Result<R> {
+    pub fn view<R>(&self, f: impl FnOnce(&RocksRead<'_>) -> eyre::Result<R>) -> eyre::Result<R> {
         let snap = self.db.snapshot();
-        let mut rows = Rows {
+        let rows = RocksRead {
             db: &self.db,
             snap: &snap,
             overlay: None,
-            layout: self.layout,
         };
-        f(&mut rows)
+        f(&rows)
     }
 
-    fn update<R>(
+    pub fn update<R>(
         &self,
-        f: impl FnOnce(&mut dyn SubmoduleWrite) -> eyre::Result<R>,
+        f: impl FnOnce(&mut RocksWrite<'_>) -> eyre::Result<R>,
     ) -> eyre::Result<R> {
         self.ensure_writable()?;
         let _guard = self.lock_write();
         self.ensure_writable()?;
         let result = self.apply(true, f)?;
         // A synced write covers earlier unsynced registrations in this WAL.
-        // A conversion write has no WAL, so it does not cover a group.
-        if !self.bulk_load {
-            self.group.cover_durable();
-        }
+        self.group.cover_durable();
         Ok(result)
     }
 
-    fn drop_uninitialized_coverage(
-        &self,
-        spans: &[(PartitionChunkOffset, PartitionChunkOffset)],
-        chunk_size: u64,
-    ) -> eyre::Result<()> {
-        super::store::drop_uninitialized_coverage_on(self, spans, chunk_size)
+    /// Clear every data column family in a single synced transaction.
+    pub fn clear(&self) -> eyre::Result<()> {
+        #[expect(
+            clippy::redundant_closure_for_method_calls,
+            reason = "RocksWrite<'_> lifetime parameter requires an HRTB closure"
+        )]
+        self.update(|tx| tx.clear())
     }
 
-    fn reset_in_progress(&self) -> eyre::Result<bool> {
+    /// Return all stored chunk-type intervals in offset order.
+    pub fn chunk_intervals(&self) -> eyre::Result<Vec<records::ChunkIntervalRow>> {
+        #[expect(
+            clippy::redundant_closure_for_method_calls,
+            reason = "RocksRead<'_> lifetime parameter requires an HRTB closure"
+        )]
+        self.view(|tx| tx.chunk_intervals())
+    }
+
+    /// `true` once RocksDB has durably taken authority over chunk-type
+    /// intervals (`ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` set in `FeatureFlags`).
+    pub fn has_chunk_intervals_authority(&self) -> eyre::Result<bool> {
+        Ok(self.chunk_intervals_authoritative.load(Ordering::Acquire))
+    }
+
+    /// Clear stored chunk intervals and unset the chunk-interval authority
+    /// feature bit so tests can simulate a pre-upgrade RocksDB directory.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn clear_chunk_intervals_authority_for_test(&self) -> eyre::Result<()> {
+        self.ensure_writable()?;
+        let _guard = self.lock_write();
+        self.ensure_writable()?;
+        let mut flags = read_feature_flags(&self.db)?.unwrap_or(FeatureBits {
+            compat: 0,
+            ro_compat: 0,
+            incompat: 0,
+        });
+        flags.incompat &= !ROCKS_V1_INCOMPAT_CHUNK_INTERVALS;
+        let encoded_flags = encode_feature_flags(&flags);
+        let handle = cf_handle(&self.db, Cf::Metadata)?;
+        let mut batch = WriteBatch::new();
+        batch.delete_range_cf(
+            handle,
+            records::CHUNK_INTERVAL_START.as_slice(),
+            records::CHUNK_INTERVAL_END.as_slice(),
+        );
+        batch.put_cf(handle, encode_key(MetadataKey::FeatureFlags), encoded_flags);
+        self.write_synced_batch(batch, "clear chunk interval authority for test")?;
+        self.chunk_intervals_authoritative
+            .store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Drop tx intervals that overlap `spans`.
+    ///
+    /// On RocksDB v1, intervals own their data-root point rows, so clearing
+    /// intervals removes the corresponding data-root rows in the same batch.
+    /// Offset rows (presence, checksums) are not touched. An empty list, or
+    /// spans with no matching rows, does not commit.
+    pub fn drop_uninitialized_coverage(
+        &self,
+        spans: &[(PartitionChunkOffset, PartitionChunkOffset)],
+        _chunk_size: u64,
+    ) -> eyre::Result<()> {
+        let spans = coalesce_inclusive_spans(spans);
+        if spans.is_empty() {
+            return Ok(());
+        }
+        let present = self.view(|tx| tx.tx_intervals_overlap_ranges(&spans))?;
+        if !present {
+            return Ok(());
+        }
+        self.update(|tx| tx.clear_tx_coverage_in_ranges(&spans))
+    }
+
+    /// `true` when a reset started and has not dropped its marker.
+    pub fn reset_in_progress(&self) -> eyre::Result<bool> {
         let handle = cf_handle(&self.db, Cf::Metadata)?;
         let key = encode_key(MetadataKey::SubmoduleResetInProgress);
         Ok(self
@@ -2915,25 +2208,25 @@ impl super::SubmoduleStore for RocksSubmoduleStore {
             .is_some())
     }
 
-    fn set_reset_in_progress(&self) -> eyre::Result<()> {
+    /// Durable marker. Same sync as `update`. `clear` does not remove it.
+    pub fn set_reset_in_progress(&self) -> eyre::Result<()> {
         self.write_metadata(MetadataKey::SubmoduleResetInProgress, Some(vec![1_u8]))
     }
 
-    fn clear_reset_in_progress(&self) -> eyre::Result<()> {
+    /// Remove the reset marker. Same sync as `update`.
+    pub fn clear_reset_in_progress(&self) -> eyre::Result<()> {
         self.write_metadata(MetadataKey::SubmoduleResetInProgress, None)
     }
 
-    fn stores_offset_crc(&self) -> bool {
-        true
-    }
-
-    fn chunk_crc_complete(&self) -> eyre::Result<bool> {
+    /// Metadata flag. Set only after every offset in a packed module has a checksum.
+    pub fn chunk_crc_complete(&self) -> eyre::Result<bool> {
         Ok(self
             .read_raw_metadata(MetadataKey::ChunkCrcComplete)?
             .is_some())
     }
 
-    fn set_chunk_crc_complete(&self, complete: bool) -> eyre::Result<()> {
+    /// Set or clear the checksum-complete flag. `clear` does not remove it.
+    pub fn set_chunk_crc_complete(&self, complete: bool) -> eyre::Result<()> {
         // Presence is the flag. Skip the synced write when the stored bit
         // already matches, so a durable point does not fsync a no-op.
         if self
@@ -2945,19 +2238,6 @@ impl super::SubmoduleStore for RocksSubmoduleStore {
         }
         let value = complete.then(|| vec![1_u8]);
         self.write_metadata(MetadataKey::ChunkCrcComplete, value)
-    }
-
-    fn retain_entropy_crc_rows(
-        &self,
-        ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
-    ) -> eyre::Result<PresenceReconcile> {
-        self.retain_entropy_crc_rows(ranges)
-    }
-}
-
-impl RocksSubmoduleStore {
-    pub fn stores_tx_paths(&self) -> bool {
-        false
     }
 
     /// First write stores the value. A different stored value refuses.
@@ -3002,7 +2282,7 @@ impl RocksSubmoduleStore {
                     ),
                 };
                 eyre::bail!(
-                    "{recorded} at {}. Refusing to open. Reset the storage module before rebinding. `submodule-index-convert` changes the schema and does not rebind this value.",
+                    "{recorded} at {}. Refusing to open. Reset the storage module before rebinding.",
                     self.path.display()
                 )
             }
@@ -3018,11 +2298,54 @@ impl RocksSubmoduleStore {
         match self.read_raw_metadata(key)? {
             Some(existing) if existing.as_slice() == value => Ok(()),
             Some(_) => eyre::bail!(
-                "submodule index {label} does not match this storage module at {}. Refusing to open. Reset the storage module before rebinding. `submodule-index-convert` changes the schema and does not rebind this value.",
+                "submodule index {label} does not match this storage module at {}. Refusing to open. Reset the storage module before rebinding.",
                 self.path.display()
             ),
             None => self.write_raw_metadata(key, value),
         }
+    }
+
+    /// Read-only check used before opening a module whose `packing_params.toml`
+    /// is missing. Does not create or modify any file on disk.
+    ///
+    /// Returns [`ReadOnlyChunkLabels::LegacyNotMigrated`] when the RocksDB
+    /// directory does not exist yet or does not have the
+    /// [`ROCKS_V1_INCOMPAT_CHUNK_INTERVALS`] authority bit set (caller may fall
+    /// back to legacy `intervals.json`). Once migrated, returns
+    /// [`ReadOnlyChunkLabels::Migrated`] so callers never consult stale JSON.
+    pub fn read_only_chunk_labels(path: &Path) -> eyre::Result<ReadOnlyChunkLabels> {
+        if !path.join("CURRENT").is_file() {
+            return Ok(ReadOnlyChunkLabels::LegacyNotMigrated);
+        }
+        let db = open_db_read_only(path)?;
+        let Some(flags) = read_feature_flags(&db)? else {
+            return Ok(ReadOnlyChunkLabels::LegacyNotMigrated);
+        };
+        if (flags.incompat & ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) == 0 {
+            return Ok(ReadOnlyChunkLabels::LegacyNotMigrated);
+        }
+        let Some(handle) = db.cf_handle(Cf::Metadata.name()) else {
+            return Ok(ReadOnlyChunkLabels::Migrated { has_labels: false });
+        };
+        let mut opts = full_scan_options();
+        opts.set_iterate_upper_bound(records::CHUNK_INTERVAL_END);
+        let mut iter = db.raw_iterator_cf_opt(&handle, opts);
+        iter.seek(records::CHUNK_INTERVAL_START);
+        while let Some(key) = iter.key() {
+            if !records::has_chunk_interval_prefix(key) {
+                break;
+            }
+            let _ = records::decode_chunk_interval_key(key)?;
+            let value = iter.value().unwrap_or(&[]);
+            let (_, chunk_type) = records::decode_chunk_interval_value(value)?;
+            if chunk_type != ChunkIntervalType::Uninitialized {
+                iter.status().wrap_err("scan chunk intervals read-only")?;
+                return Ok(ReadOnlyChunkLabels::Migrated { has_labels: true });
+            }
+            iter.next();
+        }
+        iter.status().wrap_err("scan chunk intervals read-only")?;
+        Ok(ReadOnlyChunkLabels::Migrated { has_labels: false })
     }
 
     pub(super) fn read_raw_metadata(&self, key: MetadataKey) -> eyre::Result<Option<Vec<u8>>> {
@@ -3052,10 +2375,9 @@ impl RocksSubmoduleStore {
 
     /// Every caller holds the write lock, including [`Self::write_metadata_batch`].
     fn write_synced_batch(&self, batch: WriteBatch, action: &'static str) -> eyre::Result<()> {
-        let disable_wal = self.bulk_load;
-        // Taken only when this batch syncs the WAL. A bulk-load copy does not.
+        self.ensure_writable()?;
         #[cfg(any(test, feature = "test-utils"))]
-        if !disable_wal && self.group.take_fail_next_synced_write() {
+        if self.group.take_fail_next_synced_write() {
             return Err(note_wal_sync_failure(
                 &self.group,
                 &self.submodule,
@@ -3065,18 +2387,16 @@ impl RocksSubmoduleStore {
                 ),
             ));
         }
-        if let Err(err) = self.db.write_opt(batch, &write_opts(true, disable_wal)) {
+        if let Err(err) = self.db.write_opt(batch, &write_opts(true, false)) {
             return Err(latch_wal_write_error(
                 &self.group,
-                disable_wal,
+                false,
                 &self.submodule,
                 eyre::eyre!("{action}: {err}"),
             ));
         }
-        if !disable_wal {
-            self.group.note_wal_sync();
-            self.group.cover_durable();
-        }
+        self.group.note_wal_sync();
+        self.group.cover_durable();
         Ok(())
     }
 
@@ -3291,107 +2611,6 @@ fn shared_resources_for(
     }
 }
 
-/// `flock` `LOCK`, creating the file when it is missing.
-///
-/// Does not take `fcntl`. RocksDB locks with `fcntl`, and that lock does not
-/// conflict with `flock`. Closing this file releases every `fcntl` lock this
-/// process holds on `LOCK`, including RocksDB's, so the caller keeps it open
-/// until the database has closed.
-pub(super) fn acquire_conversion_lock(path: &Path) -> eyre::Result<Arc<File>> {
-    let lock_path = path.join("LOCK");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        // An existing LOCK is RocksDB's file. Truncating it is a write we do not need.
-        .truncate(false)
-        .open(&lock_path)
-        .wrap_err("open rocksdb LOCK")?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        eyre::bail!(
-            "refusing to run because the rocksdb LOCK is held, so the node may be running. Stop the node and retry. {err}"
-        );
-    }
-    Ok(Arc::new(file))
-}
-
-/// `true` when `file` is still the `LOCK` inode at `path`.
-///
-/// A replaced directory has a different `LOCK` file, or none. Flocking the
-/// path again would lock that new file.
-pub(super) fn conversion_lock_protects(file: &File, path: &Path) -> bool {
-    let Ok(held) = file.metadata() else {
-        return false;
-    };
-    let Ok(current) = fs::metadata(path.join("LOCK")) else {
-        return false;
-    };
-    held.dev() == current.dev() && held.ino() == current.ino()
-}
-
-/// Exclusive non-blocking lock of `LOCK` when the file exists.
-///
-/// Does not create `LOCK`. A missing file means no process holds it.
-/// RocksDB locks with `fcntl(F_SETLK)`. `flock` does not observe that lock,
-/// so this takes both. The returned file keeps them until it is dropped.
-pub(super) fn hold_rocks_lock(path: &Path) -> eyre::Result<Option<Arc<File>>> {
-    let lock_path = path.join("LOCK");
-    if !lock_path.is_file() {
-        return Ok(None);
-    }
-    // `F_WRLCK` requires a writable descriptor. The bytes are not written.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .wrap_err("open rocksdb LOCK")?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        eyre::bail!(
-            "refusing to run because the rocksdb LOCK is held, so the node may be running. Stop the node and retry. {err}"
-        );
-    }
-    let mut range = libc::flock {
-        l_type: libc::F_WRLCK as libc::c_short,
-        l_whence: libc::SEEK_SET as libc::c_short,
-        l_start: 0,
-        l_len: 0,
-        l_pid: 0,
-    };
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &mut range) } != 0 {
-        let err = std::io::Error::last_os_error();
-        eyre::bail!(
-            "refusing to run because the rocksdb LOCK is held, so the node may be running. Stop the node and retry. {err}"
-        );
-    }
-    Ok(Some(Arc::new(file)))
-}
-
-/// `flock` on `LOCK` when the file exists. Does not take `fcntl`.
-///
-/// RocksDB locks with `fcntl`. That lock does not block `flock`, and
-/// `flock` does not block it. Seal uses this so it can hold the file that
-/// [`hold_rocks_lock`] checks while the database is still open.
-fn hold_rocks_flock(path: &Path) -> eyre::Result<Option<File>> {
-    let lock_path = path.join("LOCK");
-    if !lock_path.is_file() {
-        return Ok(None);
-    }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .wrap_err("open rocksdb LOCK")?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        eyre::bail!(
-            "refusing to run because the rocksdb LOCK is held, so the node may be running. Stop the node and retry. {err}"
-        );
-    }
-    Ok(Some(file))
-}
-
 fn open_db_read_only(path: &Path) -> eyre::Result<DB> {
     let mut db_opts = Options::default();
     db_opts.create_if_missing(false);
@@ -3507,6 +2726,7 @@ fn user_column_families(
     families
 }
 
+#[cfg(any(test, feature = "bench"))]
 fn cf_property_u64(db: &DB, handle: &impl rocksdb::AsColumnFamilyRef, name: &str) -> u64 {
     db.property_int_value_cf(handle, name)
         .ok()
@@ -3514,6 +2734,7 @@ fn cf_property_u64(db: &DB, handle: &impl rocksdb::AsColumnFamilyRef, name: &str
         .unwrap_or(0)
 }
 
+#[cfg(any(test, feature = "bench"))]
 fn property_u64(db: &DB, name: impl rocksdb::CStrLike) -> eyre::Result<u64> {
     db.property_int_value(name)
         .wrap_err("read rocksdb property")?
@@ -3620,6 +2841,59 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+/// Parent directory for a sibling close-scratch marker.
+fn close_scratch_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Refuse open while an interrupted close-scratch from an earlier release still
+/// has a parked sibling directory.
+///
+/// The marker `.{name}.close-scratch-marker` names the parked scratch sibling.
+/// Opening either the target directory or the parked scratch itself is refused.
+fn refuse_unresolved_close_scratch(path: &Path) -> eyre::Result<()> {
+    let parent = close_scratch_parent(path);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let marker = parent.join(format!(".{name}.close-scratch-marker"));
+    if marker.is_file() {
+        let named = fs::read_to_string(&marker).unwrap_or_default();
+        let named = named.trim();
+        let scratch = if named.is_empty() {
+            marker.display().to_string()
+        } else {
+            parent.join(named).display().to_string()
+        };
+        eyre::bail!(
+            "rocksdb directory {} has an unresolved close scratch {scratch}. The index bytes are in that sibling, or still in this directory when the sibling is absent. Refusing to open this directory until the scratch is restored.",
+            path.display()
+        );
+    }
+    if !parent.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(parent).wrap_err("read parent for a close scratch marker")? {
+        let entry = entry.wrap_err("read parent for a close scratch marker")?;
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if !file_name.ends_with(".close-scratch-marker") {
+            continue;
+        }
+        let text = fs::read_to_string(entry.path()).unwrap_or_default();
+        if text.trim() == name {
+            eyre::bail!(
+                "rocksdb directory {} is the close scratch {} named by {}. Refusing to open it.",
+                path.display(),
+                path.display(),
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A non-empty directory without SCHEMA is not a new database.
 ///
 /// `CONVERTING` is an unfinished conversion. `CURRENT` without that file is
@@ -3641,12 +2915,12 @@ fn refuse_incomplete_directory(path: &Path) -> eyre::Result<()> {
     let current = path.join("CURRENT").is_file();
     if current && !converting {
         eyre::bail!(
-            "submodule index {} has CURRENT but no SCHEMA marker and no CONVERTING sentinel. A first open crashed after RocksDB created its files and before the marker was written. Delete this directory and start the node again. --replace-incomplete does not apply, because that flag only deletes a directory that contains CONVERTING.",
+            "submodule index {} has CURRENT but no SCHEMA marker and no CONVERTING sentinel. A first open crashed after RocksDB created its files and before the marker was written. Delete this directory and start the node again.",
             path.display()
         );
     }
     eyre::bail!(
-        "submodule index {} has no SCHEMA marker, so the directory is incomplete. Delete this directory and rerun `submodule-index-convert` with --replace-incomplete. Do not start the node on it.",
+        "submodule index {} has no SCHEMA marker, so the directory is incomplete. Delete this directory and reset the storage module. Do not start the node on it.",
         path.display()
     );
 }
@@ -3683,22 +2957,19 @@ fn directory_has_entries(path: &Path) -> eyre::Result<bool> {
         .is_some())
 }
 
-/// Schema file already on disk, or RocksDB v1 for an empty directory.
+/// Verify an existing SCHEMA marker is RocksDB v1. An empty directory has none.
 ///
 /// Any other marker is refused. This open does not rewrite it.
-fn resolve_layout(path: &Path, force: Option<IndexLayout>) -> eyre::Result<IndexLayout> {
+fn check_schema_marker(path: &Path) -> eyre::Result<()> {
     let marker = path.join(SCHEMA_FILE);
     if !marker.exists() {
-        return Ok(force.unwrap_or(IndexLayout::RocksV1));
+        return Ok(());
     }
     let text = fs::read_to_string(&marker).wrap_err("read schema marker")?;
     if text != SUBMODULE_SCHEMA_ROCKS_V1 {
         eyre::bail!("{}", unrecognised_rocks_layout(&text));
     }
-    if force.is_some_and(|forced| forced != IndexLayout::RocksV1) {
-        eyre::bail!("{}", unrecognised_rocks_layout(&text));
-    }
-    Ok(IndexLayout::RocksV1)
+    Ok(())
 }
 
 /// Writes SCHEMA via a temp file and a rename, after the bytes are synced.
@@ -3834,19 +3105,42 @@ fn log_unknown_families(path: &Path, unknown: &[String]) {
     );
 }
 
-/// RocksDB v1 defines no feature bits. A later change that old binaries can
-/// ignore sets a `compat` or `ro_compat` bit and keeps this marker. A change
-/// to an existing key or value layout, width, endianness, or meaning needs a
-/// new marker and `submodule-index-convert`.
+/// Result of inspecting a closed submodule's RocksDB chunk-interval labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOnlyChunkLabels {
+    /// Directory is absent or pre-migration (chunk-interval authority bit unset).
+    LegacyNotMigrated,
+    /// RocksDB is authoritative for chunk intervals; `has_labels` is `true` if
+    /// any stored interval has a label other than `Uninitialized`.
+    Migrated { has_labels: bool },
+}
+
+/// Incompatible feature bit 0: chunk-type intervals live in RocksDB
+/// (`Cf::Metadata`, prefix `b'I'`) and RocksDB is the sole authority for chunk
+/// labels. Older binaries that do not understand this bit refuse to open the
+/// directory instead of consulting a stale or removed `intervals.json`.
+pub const ROCKS_V1_INCOMPAT_CHUNK_INTERVALS: u64 = 1 << 0;
+
+/// RocksDB v1 feature bits. A later change that old binaries can ignore sets a
+/// `compat` or `ro_compat` bit and keeps this marker. A change to an existing
+/// key or value layout, width, endianness, or meaning needs a new schema marker.
 const FEATURE_FLAGS_LEN: usize = 24;
 const ROCKS_V1_COMPAT_BITS: u64 = 0;
 const ROCKS_V1_RO_COMPAT_BITS: u64 = 0;
-const ROCKS_V1_INCOMPAT_BITS: u64 = 0;
+const ROCKS_V1_INCOMPAT_BITS: u64 = ROCKS_V1_INCOMPAT_CHUNK_INTERVALS;
 
 struct FeatureBits {
     compat: u64,
     ro_compat: u64,
     incompat: u64,
+}
+
+fn encode_feature_flags(flags: &FeatureBits) -> [u8; FEATURE_FLAGS_LEN] {
+    let mut bytes = [0_u8; FEATURE_FLAGS_LEN];
+    bytes[0..8].copy_from_slice(&flags.compat.to_le_bytes());
+    bytes[8..16].copy_from_slice(&flags.ro_compat.to_le_bytes());
+    bytes[16..24].copy_from_slice(&flags.incompat.to_le_bytes());
+    bytes
 }
 
 fn u64_le_at(bytes: &[u8], at: usize) -> u64 {
@@ -3974,13 +3268,8 @@ fn refuse_present_schema_row(db: &DB) -> eyre::Result<()> {
 
 /// Stamp 24 zero bytes when the row is absent on a writable open.
 ///
-/// A present row is checked and left as stored. Read-only open does not write.
-fn ensure_feature_flags(
-    db: &DB,
-    path: &Path,
-    writable: bool,
-    disable_wal: bool,
-) -> eyre::Result<()> {
+/// A present row is checked and left as stored.
+fn ensure_feature_flags(db: &DB, path: &Path, writable: bool) -> eyre::Result<()> {
     match read_feature_flags(db)? {
         Some(flags) => refuse_unknown_feature_bits(path, &flags, writable),
         None if writable => {
@@ -3988,7 +3277,7 @@ fn ensure_feature_flags(
             let key = encode_key(MetadataKey::FeatureFlags);
             let mut batch = WriteBatch::new();
             batch.put_cf(&handle, key, [0_u8; FEATURE_FLAGS_LEN]);
-            db.write_opt(batch, &write_opts(true, disable_wal))
+            db.write_opt(batch, &write_opts(true, false))
                 .wrap_err("write feature flags")
         }
         None => Ok(()),
@@ -3997,7 +3286,7 @@ fn ensure_feature_flags(
 
 fn ensure_schema_row(db: &DB, path: &Path) -> eyre::Result<()> {
     upgrade_data_root_keyed_row(db, path)?;
-    write_schema_row(db, false)
+    write_schema_row(db)
 }
 
 /// A [`SUBMODULE_SCHEMA_ROCKS_V1`] row keys placements by the data root.
@@ -4052,7 +3341,7 @@ fn rocks_has_data_rows(db: &DB) -> eyre::Result<bool> {
     Ok(false)
 }
 
-fn write_schema_row(db: &DB, disable_wal: bool) -> eyre::Result<()> {
+fn write_schema_row(db: &DB) -> eyre::Result<()> {
     let handle = cf_handle(db, Cf::Metadata)?;
     let key = encode_key(MetadataKey::DBSchemaVersion);
     let expected = SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes();
@@ -4065,10 +3354,42 @@ fn write_schema_row(db: &DB, disable_wal: bool) -> eyre::Result<()> {
         None => {
             let mut batch = WriteBatch::new();
             batch.put_cf(&handle, key, expected);
-            db.write_opt(batch, &write_opts(true, disable_wal))
+            db.write_opt(batch, &write_opts(true, false))
                 .wrap_err("write schema row")
         }
     }
+}
+
+/// Clear any stale pre-upgrade rows left in the retired `PendingBodyMigrations`
+/// column family on a writable open.
+///
+/// No-op when the family is already empty so steady-state opens do zero writes.
+/// Read-only opens never call this.
+fn clear_retired_pending_body_migrations(db: &DB, path: &Path) -> eyre::Result<()> {
+    let handle = cf_handle(db, Cf::Pending)?;
+    let end = {
+        let mut iter = db.raw_iterator_cf_opt(&handle, full_scan_options());
+        iter.seek_to_last();
+        let last = iter.key().map(ToOwned::to_owned);
+        iter.status()
+            .wrap_err("scan retired PendingBodyMigrations column family")?;
+        let Some(mut last_key) = last else {
+            return Ok(());
+        };
+        // Bytewise comparator sorts `last_key || 0x00` strictly after `last_key`,
+        // so `[b"", end)` covers every existing key regardless of key width.
+        last_key.push(0);
+        last_key
+    };
+    let mut batch = WriteBatch::new();
+    batch.delete_range_cf(&handle, Vec::<u8>::new(), end);
+    db.write_opt(batch, &write_opts(true, false))
+        .wrap_err("clear retired PendingBodyMigrations column family")?;
+    tracing::info!(
+        path = %path.display(),
+        "cleared stale pre-upgrade rows from retired PendingBodyMigrations column family"
+    );
+    Ok(())
 }
 
 /// `sync` is ignored when the WAL is off. A disabled WAL has nothing to sync.
@@ -4077,35 +3398,6 @@ fn write_opts(sync: bool, disable_wal: bool) -> WriteOptions {
     opts.disable_wal(disable_wal);
     opts.set_sync(sync && !disable_wal);
     opts
-}
-
-fn is_rocks_wal_name(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".log") else {
-        return false;
-    };
-    !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-/// Delete numeric `*.log` files. RocksDB creates one at open even when every
-/// write disables the WAL. Recycled logs are the same names.
-fn remove_rocks_wal_files(dir: &Path) -> eyre::Result<()> {
-    fn remove_in(dir: &Path) -> eyre::Result<()> {
-        for entry in fs::read_dir(dir).wrap_err("read rocksdb directory")? {
-            let entry = entry.wrap_err("read rocksdb directory entry")?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if is_rocks_wal_name(&name) {
-                fs::remove_file(entry.path()).wrap_err("remove rocksdb wal")?;
-            }
-        }
-        Ok(())
-    }
-    remove_in(dir)?;
-    let archive = dir.join("archive");
-    if archive.is_dir() {
-        remove_in(&archive)?;
-    }
-    Ok(())
 }
 
 fn sync_dir(dir: &Path) -> eyre::Result<()> {
@@ -4122,6 +3414,7 @@ fn families() -> impl Iterator<Item = Cf> {
 /// Counters a bench step can subtract. Stall time, flush count, WAL syncs,
 /// and small-file compact counts are cumulative. Pending compaction bytes
 /// and running flushes are gauges.
+#[cfg(any(test, feature = "bench"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RocksIngestStats {
     pub write_stall_micros: u64,
@@ -4140,6 +3433,7 @@ pub struct RocksIngestStats {
     pub small_file_compact_files_after: u64,
 }
 
+#[cfg(any(test, feature = "bench"))]
 fn int_property_cf(db: &DB, handle: &rocksdb::ColumnFamily, name: &str) -> eyre::Result<u64> {
     db.property_int_value_cf(handle, name)
         .map_err(|error| eyre::eyre!("{name}: {error}"))
@@ -4153,6 +3447,7 @@ fn int_property_cf(db: &DB, handle: &rocksdb::ColumnFamily, name: &str) -> eyre:
 /// has finished. A `High` row that is not the compaction table is an error:
 /// treating it as zero would hide a format change the same way a missing
 /// integer property did.
+#[cfg(any(test, feature = "bench"))]
 fn flush_jobs_cf(db: &DB, handle: &impl rocksdb::AsColumnFamilyRef) -> eyre::Result<u64> {
     const NAME: &str = "rocksdb.cfstats-no-file-histogram";
     let stats = db
@@ -4162,6 +3457,7 @@ fn flush_jobs_cf(db: &DB, handle: &impl rocksdb::AsColumnFamilyRef) -> eyre::Res
     parse_high_priority_flush_count(&stats)
 }
 
+#[cfg(any(test, feature = "bench"))]
 fn parse_high_priority_flush_count(stats: &str) -> eyre::Result<u64> {
     // `PrintLevelStats` order, split on whitespace. The size column is
     // `BytesToHumanString` (`"0.00 KB"`), so it is two tokens. `Comp(cnt)`
@@ -4194,6 +3490,7 @@ fn parse_high_priority_flush_count(stats: &str) -> eyre::Result<u64> {
 }
 
 /// `rocksdb.dbstats` prints cumulative stall time as `HH:MM:SS.mmm H:M:S`.
+#[cfg(any(test, feature = "bench"))]
 fn parse_cumulative_stall_micros(stats: &str) -> Option<u64> {
     let line = stats
         .lines()
@@ -4205,6 +3502,7 @@ fn parse_cumulative_stall_micros(stats: &str) -> Option<u64> {
     parse_hms_micros(stamp)
 }
 
+#[cfg(any(test, feature = "bench"))]
 fn parse_hms_micros(stamp: &str) -> Option<u64> {
     let (hours, rest) = stamp.split_once(':')?;
     let (mins, secs) = rest.split_once(':')?;
@@ -4414,18 +3712,6 @@ fn offset_subspans(
 /// therefore stay point deletes. A dense span is still one `DeleteRange`.
 const RANGE_TOMBSTONE_KEY_LIMIT: usize = 64;
 
-struct SpanKeys {
-    count: usize,
-    keys: Vec<Vec<u8>>,
-}
-
-fn note_span_key(hit: &mut SpanKeys, key: &[u8]) {
-    hit.count = hit.count.saturating_add(1);
-    if hit.keys.len() < RANGE_TOMBSTONE_KEY_LIMIT {
-        hit.keys.push(key.to_vec());
-    }
-}
-
 /// `true` when `key` is an offset inside one of `ranges`.
 ///
 /// `ranges` is sorted and disjoint (see [`insert_deleted_range`]). A key that
@@ -4531,51 +3817,6 @@ fn scan_offset_spans(
     Ok(())
 }
 
-/// Visit keys that fall in `spans` without decoding or copying their values.
-/// The pinned RocksDB binding can still fetch blob values as the iterator moves.
-fn scan_offset_span_keys(
-    db: &DB,
-    snap: &rocksdb::Snapshot<'_>,
-    cf: Cf,
-    spans: &[(u32, u32)],
-    mut visit: impl FnMut(&[u8]) -> eyre::Result<bool>,
-) -> eyre::Result<()> {
-    if spans.is_empty() {
-        return Ok(());
-    }
-    let handle = cf_handle(db, cf)?;
-    let mut opts = full_scan_options();
-    opts.set_iterate_upper_bound(exclusive_end_key(PartitionChunkOffset(
-        spans[spans.len() - 1].1,
-    )));
-    let mut iter = snap.raw_iterator_cf_opt(&handle, opts);
-    let mut span_index = 0_usize;
-    iter.seek(encode_key(PartitionChunkOffset(spans[0].0)));
-    while let Some(key) = iter.key() {
-        let key_owned = key.to_vec();
-        let Ok(offset) = PartitionChunkOffset::decode(&key_owned) else {
-            iter.next();
-            continue;
-        };
-        while span_index < spans.len() && offset.0 > spans[span_index].1 {
-            span_index += 1;
-        }
-        if span_index >= spans.len() {
-            break;
-        }
-        if offset.0 < spans[span_index].0 {
-            iter.seek(encode_key(PartitionChunkOffset(spans[span_index].0)));
-            continue;
-        }
-        if visit(&key_owned)? {
-            break;
-        }
-        iter.next();
-    }
-    iter.status().wrap_err("scan offset span keys")?;
-    Ok(())
-}
-
 fn row_overlaps_spans(spans: &[(u32, u32)], row_start: u32, row_end: u32) -> bool {
     let idx = spans.partition_point(|(start, _)| *start <= row_end);
     let Some(index) = idx.checked_sub(1) else {
@@ -4650,29 +3891,7 @@ fn punch_placement_spans(
             kept.push(remnant);
         }
     }
-    kept.sort_by_key(|row| row.start);
-    let mut merged: Vec<records::PlacementSpan> = Vec::new();
-    for row in kept {
-        if let Some(prev) = merged.last_mut()
-            && records::same_identity(&prev.value, &row.value)
-            && prev.value.end.checked_add(1) == Some(row.start)
-        {
-            prev.value.end = row.value.end;
-            continue;
-        }
-        merged.push(row);
-    }
-    let mut old: BTreeMap<u32, records::PlacementSpan> =
-        existing.iter().map(|row| (row.start, *row)).collect();
-    let mut put = Vec::new();
-    for row in &merged {
-        match old.remove(&row.start) {
-            Some(previous) if previous.value == row.value => {}
-            Some(_) | None => put.push(*row),
-        }
-    }
-    let delete: Vec<_> = old.into_keys().collect();
-    (delete, put)
+    records::finish_placement_plan(existing, kept)
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -4689,6 +3908,9 @@ fn hex_bytes(bytes: &[u8]) -> String {
 struct Overlay {
     maps: [BTreeMap<Vec<u8>, Option<Vec<u8>>>; CF_COUNT],
     cleared: [bool; CF_COUNT],
+    /// Chunk-type interval rows (`b'I'..b'J'` in `Cf::Metadata`) cleared via
+    /// `DeleteRange` at commit before any subsequent puts in `maps[Metadata]`.
+    chunk_intervals_cleared: bool,
     /// Inclusive offset spans removed with `DeleteRange` at commit.
     ///
     /// Only offset-keyed families use this. A put stored after the span is
@@ -4696,32 +3918,52 @@ struct Overlay {
     deleted_ranges: [Vec<(u32, u32)>; CF_COUNT],
 }
 
-struct Rows<'a> {
+impl Overlay {
+    fn hides_db_key(&self, cf: Cf, key: &[u8]) -> bool {
+        self.cleared[cf.index()]
+            || (matches!(cf, Cf::Metadata)
+                && self.chunk_intervals_cleared
+                && records::has_chunk_interval_prefix(key))
+            || offset_key_in_ranges(&self.deleted_ranges[cf.index()], key)
+    }
+
+    fn hides_snapshot_key(&self, cf: Cf, key: &[u8]) -> bool {
+        self.maps[cf.index()].contains_key(key) || self.hides_db_key(cf, key)
+    }
+}
+
+/// Consistent read snapshot of a RocksDB v1 submodule index.
+pub struct RocksRead<'a> {
     db: &'a DB,
     snap: &'a rocksdb::Snapshot<'a>,
     overlay: Option<&'a Overlay>,
-    layout: IndexLayout,
 }
 
-struct Batch<'a> {
+/// Exclusive write batch for a RocksDB v1 submodule index. Reads inside the
+/// batch see its own uncommitted writes.
+pub struct RocksWrite<'a> {
     db: &'a DB,
     snap: &'a rocksdb::Snapshot<'a>,
     overlay: Overlay,
-    layout: IndexLayout,
     /// Leaf bindings seen in this batch. RocksDB v1 does not store them.
     bindings: HashMap<H256, TxLeafBinding>,
     /// Interval starts in this batch that still need a data-commitment info.
     unfilled: Vec<(u32, DataCommitment)>,
     origin: Option<records::PlacementOrigin>,
+    /// `true` when `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` is already durable in
+    /// `FeatureFlags` (or queued in this batch's overlay).
+    chunk_intervals_authority_known: bool,
+    /// `true` when this batch queued `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` into
+    /// `FeatureFlags` and the store cache must be updated after commit.
+    marked_chunk_intervals_authority: bool,
 }
 
-impl<'a> Batch<'a> {
-    fn rows(&self) -> Rows<'_> {
-        Rows {
+impl<'a> RocksWrite<'a> {
+    fn rows(&self) -> RocksRead<'_> {
+        RocksRead {
             db: self.db,
             snap: self.snap,
             overlay: Some(&self.overlay),
-            layout: self.layout,
         }
     }
 
@@ -4851,7 +4093,7 @@ impl<'a> Batch<'a> {
         if spans.is_empty() {
             return Ok(());
         }
-        let existing = self.rows().placements_touching_spans(&spans)?;
+        let existing = self.rows().placements_touching_spans(&spans, false)?;
         let (delete, put) = punch_placement_spans(&existing, &spans);
         self.apply_placement_edit(&existing, &delete, &put)
     }
@@ -4937,53 +4179,6 @@ impl<'a> Batch<'a> {
         self.fill_info_at(start, info)
     }
 
-    fn replace_infos(
-        &mut self,
-        data_commitment: DataCommitment,
-        infos: &DataRootInfos,
-    ) -> eyre::Result<()> {
-        // A data-commitment row's key is the interval start. Deleting it while that
-        // interval remains leaves a placement with no secondary row. Adding a
-        // row at `max(tx_start, 0)` invents a key no interval owns.
-        let existing = self.rows().data_root_rows(&data_commitment)?;
-        for (start, point) in &existing {
-            let kept = infos.0.iter().any(|info| {
-                info.start_offset.0 == point.tx_start
-                    && info.data_size == point.data_size
-                    && info.data_root.0.0 == point.data_root
-            });
-            if kept {
-                continue;
-            }
-            let still_owned = match self
-                .rows()
-                .get_raw(Cf::Interval, &encode_key(PartitionChunkOffset(*start)))?
-            {
-                Some(bytes) => {
-                    records::decode_placement(&bytes)?.data_commitment == data_commitment.0.0
-                }
-                None => false,
-            };
-            if still_owned {
-                eyre::bail!(
-                    "RocksDB v1 keeps the data-root row while its interval at {start} exists"
-                );
-            }
-            self.delete_data_root_point(&data_commitment, *start);
-        }
-        for info in &infos.0 {
-            let present = existing.iter().any(|(_, point)| {
-                point.tx_start == info.start_offset.0
-                    && point.data_size == info.data_size
-                    && point.data_root == info.data_root.0.0
-            });
-            if !present {
-                eyre::bail!("RocksDB v1 will not add a data-root row with no interval");
-            }
-        }
-        Ok(())
-    }
-
     /// Remove inclusive offset keys with one `DeleteRange`.
     ///
     /// The key is a 4-byte big-endian offset, so the byte order matches the
@@ -5021,48 +4216,19 @@ impl<'a> Batch<'a> {
         insert_deleted_range(&mut self.overlay.deleted_ranges[index], start.0, end.0);
     }
 
-    /// Drop visible keys in `ranges`. A span with few keys is point deletes.
+    /// Commit the overlay as one RocksDB `WriteBatch`.
     ///
-    /// One snapshot pass places each key. Touching spans share one tombstone
-    /// when the span is dense. The count is the keys visible at this call.
-    fn delete_offset_spans(
-        &mut self,
-        cf: Cf,
-        ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
-    ) -> eyre::Result<usize> {
-        let spans = coalesced_u32_spans(ranges);
-        if spans.is_empty() {
-            return Ok(0);
-        }
-        let hits = self.rows().visible_span_keys(cf, &spans)?;
-        let mut removed = 0_usize;
-        for (span, hit) in spans.iter().zip(hits) {
-            if hit.count == 0 {
-                continue;
-            }
-            removed = removed.saturating_add(hit.count);
-            if hit.keys.len() == hit.count {
-                for key in hit.keys {
-                    self.delete(cf, &key);
-                }
-            } else {
-                self.remember_deleted_offset_range(
-                    cf,
-                    PartitionChunkOffset(span.0),
-                    PartitionChunkOffset(span.1),
-                );
-            }
-        }
-        Ok(removed)
-    }
-
+    /// Returns `true` when a WAL sync actually ran (`sync && !disable_wal` with
+    /// either a non-empty batch or unsynced group-commit writes in the WAL).
+    /// An empty batch with no dirty group-commit writes skips `write_opt` so
+    /// no-op updates do not pay an unnecessary `fsync`.
     fn commit(
         &self,
         sync: bool,
         disable_wal: bool,
         submodule: &str,
         group: &GroupCommit,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<bool> {
         let mut batch = WriteBatch::new();
         for cf in families() {
             let handle = cf_handle(self.db, cf)?;
@@ -5075,6 +4241,13 @@ impl<'a> Batch<'a> {
                     batch.delete_range_cf(&handle, Vec::<u8>::new(), full_cf_end(cf));
                 }
             } else {
+                if matches!(cf, Cf::Metadata) && self.overlay.chunk_intervals_cleared {
+                    batch.delete_range_cf(
+                        &handle,
+                        records::CHUNK_INTERVAL_START.as_slice(),
+                        records::CHUNK_INTERVAL_END.as_slice(),
+                    );
+                }
                 for &(start, end) in &self.overlay.deleted_ranges[cf.index()] {
                     batch.delete_range_cf(
                         &handle,
@@ -5089,6 +4262,30 @@ impl<'a> Batch<'a> {
                     None => batch.delete_cf(&handle, key),
                 }
             }
+        }
+        if batch.is_empty() {
+            if sync && !disable_wal && group.dirty_generation().is_some() {
+                #[cfg(any(test, feature = "test-utils"))]
+                if group.take_fail_next_synced_write() {
+                    return Err(note_wal_sync_failure(
+                        group,
+                        submodule,
+                        eyre::eyre!(
+                            "injected submodule index synced write failure for {submodule}"
+                        ),
+                    ));
+                }
+                if let Err(err) = self.db.flush_wal(true) {
+                    return Err(latch_wal_write_error(
+                        group,
+                        disable_wal,
+                        submodule,
+                        eyre::eyre!("sync submodule index wal: {err}"),
+                    ));
+                }
+                return Ok(true);
+            }
+            return Ok(false);
         }
         describe_rocks_metrics();
         // Serialized batch size, including the batch header. This is the
@@ -5119,19 +4316,17 @@ impl<'a> Batch<'a> {
                 eyre::eyre!("commit submodule index batch: {err}"),
             ));
         }
-        Ok(())
+        Ok(sync && !disable_wal)
     }
 }
 
-impl Rows<'_> {
+impl RocksRead<'_> {
     fn get_raw(&self, cf: Cf, key: &[u8]) -> eyre::Result<Option<Vec<u8>>> {
         if let Some(overlay) = self.overlay {
             if let Some(value) = overlay.maps[cf.index()].get(key) {
                 return Ok(value.clone());
             }
-            if overlay.cleared[cf.index()]
-                || offset_key_in_ranges(&overlay.deleted_ranges[cf.index()], key)
-            {
+            if overlay.hides_db_key(cf, key) {
                 return Ok(None);
             }
         }
@@ -5154,7 +4349,7 @@ impl Rows<'_> {
     ) -> eyre::Result<MergeCursor<'_>> {
         // A scan that can cross prefixes must use total order. A lookup for
         // one extracted prefix uses `prefix_cursor` instead.
-        // The block cache stays on: pending and data-commitment reads are hot.
+        // The block cache stays on: data-root reads are hot.
         let mut opts = ReadOptions::default();
         opts.set_total_order_seek(true);
         self.cursor_with_read_options(cf, start, upper, opts)
@@ -5185,11 +4380,19 @@ impl Rows<'_> {
             .overlay
             .map(|overlay| overlay.deleted_ranges[cf.index()].clone())
             .unwrap_or_default();
+        let hide_chunk_intervals =
+            matches!(cf, Cf::Metadata) && self.overlay.is_some_and(|o| o.chunk_intervals_cleared);
         let db =
             self.snap
                 .iterator_cf_opt(&handle, opts, mode)
                 .filter_map(move |item| match item {
-                    Ok((key, _)) if offset_key_in_ranges(&hidden, &key) => None,
+                    Ok((key, _))
+                        if offset_key_in_ranges(&hidden, &key)
+                            || (hide_chunk_intervals
+                                && records::has_chunk_interval_prefix(&key)) =>
+                    {
+                        None
+                    }
                     Ok((key, value)) => Some(Ok((key.into_vec(), value.into_vec()))),
                     Err(err) => Some(Err(eyre::eyre!("{err}"))),
                 });
@@ -5212,61 +4415,50 @@ impl Rows<'_> {
             self.snap
                 .iterator_cf(&handle, IteratorMode::From(key, Direction::Reverse))
         });
-        let mut db_next = match db_iter.as_mut().and_then(Iterator::next) {
-            Some(Ok((found_key, value))) => Some((found_key.into_vec(), value.into_vec())),
-            Some(Err(err)) => return Err(eyre::eyre!("{err}")),
-            None => None,
+        let next_db = |iter: &mut Option<rocksdb::DBIteratorWithThreadMode<'_, DB>>| -> eyre::Result<Option<(Vec<u8>, Vec<u8>)>> {
+            match iter.as_mut().and_then(Iterator::next) {
+                Some(Ok((k, v))) => Ok(Some((k.into_vec(), v.into_vec()))),
+                Some(Err(err)) => Err(eyre::eyre!("{err}")),
+                None => Ok(None),
+            }
         };
+        let mut db_next = next_db(&mut db_iter)?;
         let bound = key.to_vec();
         let mut overlay_iter = self
             .overlay
             .map(|overlay| overlay.maps[cf.index()].range(..=bound).rev());
-        let mut overlay_next = overlay_iter
-            .as_mut()
-            .and_then(Iterator::next)
-            .map(|(found_key, value)| (found_key.clone(), value.clone()));
+        let mut next_overlay = || {
+            overlay_iter
+                .as_mut()
+                .and_then(Iterator::next)
+                .map(|(k, v)| (k.clone(), v.clone()))
+        };
+        let mut overlay_next = next_overlay();
 
         loop {
-            let db_key = db_next.as_ref().map(|(found_key, _)| found_key.clone());
-            let overlay_key = overlay_next
-                .as_ref()
-                .map(|(found_key, _)| found_key.clone());
-            let take_overlay = match (db_key.as_deref(), overlay_key.as_deref()) {
+            let take_overlay = match (
+                db_next.as_ref().map(|(k, _)| k.as_slice()),
+                overlay_next.as_ref().map(|(k, _)| k.as_slice()),
+            ) {
                 (None, None) => return Ok(None),
                 (Some(_), None) => false,
                 (None, Some(_)) => true,
-                (Some(db_key), Some(overlay_key)) => overlay_key >= db_key,
+                (Some(db_key), Some(ov_key)) => ov_key >= db_key,
             };
             if take_overlay {
                 let (found_key, value) = overlay_next.take().expect("overlay key is pending");
-                overlay_next = overlay_iter
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .map(|(next_key, next_value)| (next_key.clone(), next_value.clone()));
-                if db_key.as_deref() == Some(found_key.as_slice()) {
-                    db_next = match db_iter.as_mut().and_then(Iterator::next) {
-                        Some(Ok((next_key, next_value))) => {
-                            Some((next_key.into_vec(), next_value.into_vec()))
-                        }
-                        Some(Err(err)) => return Err(eyre::eyre!("{err}")),
-                        None => None,
-                    };
+                overlay_next = next_overlay();
+                if db_next.as_ref().map(|(k, _)| k.as_slice()) == Some(found_key.as_slice()) {
+                    db_next = next_db(&mut db_iter)?;
                 }
                 if let Some(value) = value {
                     return Ok(Some((found_key, value)));
                 }
-            } else if db_next.as_ref().is_some_and(|(key, _)| {
-                self.overlay.is_some_and(|overlay| {
-                    offset_key_in_ranges(&overlay.deleted_ranges[cf.index()], key)
-                })
-            }) {
-                db_next = match db_iter.as_mut().and_then(Iterator::next) {
-                    Some(Ok((next_key, next_value))) => {
-                        Some((next_key.into_vec(), next_value.into_vec()))
-                    }
-                    Some(Err(err)) => return Err(eyre::eyre!("{err}")),
-                    None => None,
-                };
+            } else if db_next
+                .as_ref()
+                .is_some_and(|(k, _)| self.overlay.is_some_and(|o| o.hides_db_key(cf, k)))
+            {
+                db_next = next_db(&mut db_iter)?;
             } else {
                 return Ok(db_next);
             }
@@ -5275,8 +4467,8 @@ impl Rows<'_> {
 
     /// `true` when a visible offset key lies in `[start, end]`.
     ///
-    /// The iterator stops at the first hit. `iterate_upper_bound` is the
-    /// exclusive end, and `fill_cache` is off. Values are not read.
+    /// Key-only scan via `raw_iterator_cf_opt`: avoids copying `Cf::OffsetMeta`
+    /// proof values.
     fn offset_range_has_key(
         &self,
         cf: Cf,
@@ -5286,150 +4478,57 @@ impl Rows<'_> {
         if start > end {
             return Ok(false);
         }
-        if let Some(overlay) = self.overlay
-            && overlay.cleared[cf.index()]
-        {
-            let start_key = encode_key(start);
-            let end_key = encode_key(end);
-            return Ok(overlay.maps[cf.index()]
-                .range(start_key..=end_key)
-                .any(|(_, value)| value.is_some()));
-        }
+        let start_key = encode_key(start);
+        let end_key = exclusive_end_key(end);
+        let index = cf.index();
         if let Some(overlay) = self.overlay {
-            let start_key = encode_key(start);
-            let end_key = encode_key(end);
-            if overlay.maps[cf.index()]
-                .range(start_key..=end_key)
+            let start_bound = std::ops::Bound::Included(start_key.as_slice());
+            let end_bound = std::ops::Bound::Excluded(end_key.as_slice());
+            if overlay.maps[index]
+                .range::<[u8], _>((start_bound, end_bound))
                 .any(|(_, value)| value.is_some())
             {
                 return Ok(true);
             }
+            if overlay.cleared[index] {
+                return Ok(false);
+            }
         }
-        let Some(key) = self.first_offset_key(cf, start, end)? else {
-            return Ok(false);
-        };
-        if let Some(overlay) = self.overlay
-            && (overlay.maps[cf.index()].contains_key(&key)
-                || offset_key_in_ranges(&overlay.deleted_ranges[cf.index()], &key))
-        {
-            // A delete or a DeleteRange in this batch hides that key. Keep
-            // scanning the snapshot for a key the overlay does not hide.
-            return self.offset_snapshot_has_uncovered_key(cf, start, end);
-        }
-        Ok(true)
-    }
-
-    fn offset_snapshot_has_uncovered_key(
-        &self,
-        cf: Cf,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<bool> {
         let handle = cf_handle(self.db, cf)?;
-        let mut opts = ReadOptions::default();
-        opts.fill_cache(false);
-        opts.set_iterate_upper_bound(exclusive_end_key(end));
+        let mut opts = full_scan_options();
+        opts.set_iterate_upper_bound(end_key);
         let mut iter = self.snap.raw_iterator_cf_opt(&handle, opts);
-        iter.seek(encode_key(start));
-        loop {
-            let key = iter.key().map(<[u8]>::to_vec);
-            let Some(key) = key else {
-                break;
-            };
-            let hidden = self.overlay.is_some_and(|overlay| {
-                overlay.maps[cf.index()].contains_key(&key)
-                    || offset_key_in_ranges(&overlay.deleted_ranges[cf.index()], &key)
-            });
-            if !hidden {
-                iter.status().wrap_err("seek offset range")?;
+        iter.seek(start_key);
+        while let Some(key) = iter.key() {
+            if !self.overlay.is_some_and(|o| o.hides_snapshot_key(cf, key)) {
+                iter.status().wrap_err("check offset range")?;
                 return Ok(true);
             }
             iter.next();
         }
-        iter.status().wrap_err("seek offset range")?;
+        iter.status().wrap_err("check offset range")?;
         Ok(false)
     }
 
-    /// First snapshot key in `[start, end]`, without its value.
-    fn first_offset_key(
+    fn floor_placement(
         &self,
-        cf: Cf,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<Option<Vec<u8>>> {
-        let handle = cf_handle(self.db, cf)?;
-        let mut opts = ReadOptions::default();
-        opts.fill_cache(false);
-        opts.set_iterate_upper_bound(exclusive_end_key(end));
-        let mut iter = self.snap.raw_iterator_cf_opt(&handle, opts);
-        iter.seek(encode_key(start));
-        let key = iter.key().map(<[u8]>::to_vec);
-        iter.status().wrap_err("seek offset range")?;
-        Ok(key)
-    }
-
-    /// Visible keys in `[start, end]`. Does not read values.
-    fn count_offset_keys(
-        &self,
-        cf: Cf,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<usize> {
-        if start > end {
-            return Ok(0);
-        }
-        if let Some(overlay) = self.overlay
-            && overlay.cleared[cf.index()]
-        {
-            let start_key = encode_key(start);
-            let end_key = encode_key(end);
-            return Ok(overlay.maps[cf.index()]
-                .range(start_key..=end_key)
-                .filter(|(_, value)| value.is_some())
-                .count());
-        }
-        let handle = cf_handle(self.db, cf)?;
-        let mut opts = ReadOptions::default();
-        opts.fill_cache(false);
-        opts.set_iterate_upper_bound(exclusive_end_key(end));
-        let mut iter = self.snap.raw_iterator_cf_opt(&handle, opts);
-        iter.seek(encode_key(start));
-        let mut count = 0_usize;
-        loop {
-            let key = iter.key().map(<[u8]>::to_vec);
-            let Some(key) = key else {
-                break;
-            };
-            let overlay_hit = self
-                .overlay
-                .and_then(|overlay| overlay.maps[cf.index()].get(&key));
-            let ranged = self.overlay.is_some_and(|overlay| {
-                offset_key_in_ranges(&overlay.deleted_ranges[cf.index()], &key)
-            });
-            if !ranged && overlay_hit.is_none() {
-                count = count.saturating_add(1);
-            }
-            iter.next();
-        }
-        iter.status().wrap_err("count offset keys")?;
-        if let Some(overlay) = self.overlay {
-            let start_key = encode_key(start);
-            let end_key = encode_key(end);
-            count = count.saturating_add(
-                overlay.maps[cf.index()]
-                    .range(start_key..=end_key)
-                    .filter(|(_, value)| value.is_some())
-                    .count(),
-            );
-        }
-        Ok(count)
+        offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<records::PlacementSpan>> {
+        let Some((key, value)) = self.floor_raw(Cf::Interval, &encode_key(offset))? else {
+            return Ok(None);
+        };
+        let start = PartitionChunkOffset::decode(&key)?.0;
+        let record = records::decode_placement(&value)?;
+        Ok(
+            (start <= offset.0 && record.end >= offset.0).then_some(records::PlacementSpan {
+                start,
+                value: record,
+            }),
+        )
     }
 
     fn interval_covering(&self, offset: PartitionChunkOffset) -> eyre::Result<Option<IntervalRow>> {
-        let Some(row) = self.floor_interval(offset)? else {
-            return Ok(None);
-        };
-        Ok((row.start <= offset && row.end >= offset).then_some(row))
+        Ok(self.floor_placement(offset)?.map(placement_to_interval_row))
     }
 
     fn intervals_overlapping(
@@ -5440,29 +4539,12 @@ impl Rows<'_> {
         if start > end {
             return Ok(Vec::new());
         }
-        let rows = self.intervals_touching(start, end)?;
-        Ok(rows
+        Ok(self
+            .placement_intervals_touching(start, end)?
             .into_iter()
-            .filter(|row| row.start <= end && row.end >= start)
+            .filter(|row| row.start <= end.0 && row.value.end >= start.0)
+            .map(placement_to_interval_row)
             .collect())
-    }
-
-    fn floor_interval(&self, offset: PartitionChunkOffset) -> eyre::Result<Option<IntervalRow>> {
-        let Some((key, value)) = self.floor_raw(Cf::Interval, &encode_key(offset))? else {
-            return Ok(None);
-        };
-        Ok(Some(self.interval_row(&key, &value)?))
-    }
-
-    fn interval_row(&self, key: &[u8], value: &[u8]) -> eyre::Result<IntervalRow> {
-        let start = PartitionChunkOffset::decode(key)?;
-
-        let record = records::decode_placement(value)?;
-        Ok(IntervalRow {
-            start,
-            end: PartitionChunkOffset(record.end),
-            tx_path_hash: H256(record.data_root),
-        })
     }
 
     fn intervals_touching(
@@ -5470,43 +4552,11 @@ impl Rows<'_> {
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> eyre::Result<Vec<IntervalRow>> {
-        let start_key = encode_key(start);
-        let floor = self.floor_raw(Cf::Interval, &start_key)?;
-        // An exact hit is the row being edited. The previous key is the left
-        // neighbor a same-hash assign has to merge with.
-        let from_owned = if floor
-            .as_ref()
-            .is_some_and(|(key, _)| key.as_slice() == start_key.as_slice())
-            && start.0 > 0
-        {
-            let left_key = encode_key(PartitionChunkOffset(start.0 - 1));
-            self.floor_raw(Cf::Interval, &left_key)?
-                .map(|(key, _)| key)
-                .unwrap_or(start_key)
-        } else if let Some((key, _)) = floor {
-            key
-        } else {
-            start_key
-        };
-        let mut cursor = self.cursor(Cf::Interval, Some(&from_owned))?;
-        let left_limit = start.0.saturating_sub(1);
-        let right_limit = end.0.saturating_add(1);
-        let mut rows = Vec::new();
-        while let Some((key, value)) = cursor.next_kv()? {
-            let offset = PartitionChunkOffset::decode(&key)?;
-            let interval = self.interval_row(&key, &value)?;
-            if interval.end.0 < left_limit && offset < start {
-                continue;
-            }
-            if offset.0 > right_limit {
-                break;
-            }
-            rows.push(interval);
-            if offset.0 >= right_limit {
-                break;
-            }
-        }
-        Ok(rows)
+        Ok(self
+            .placement_intervals_touching(start, end)?
+            .into_iter()
+            .map(placement_to_interval_row)
+            .collect())
     }
 
     fn placement_intervals_touching(
@@ -5514,238 +4564,285 @@ impl Rows<'_> {
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> eyre::Result<Vec<records::PlacementSpan>> {
-        let rows = self.intervals_touching(start, end)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(bytes) = self.get_raw(Cf::Interval, &encode_key(row.start))? else {
-                continue;
-            };
-            out.push(records::PlacementSpan {
-                start: row.start.0,
-                value: records::decode_placement(&bytes)?,
-            });
+        if start > end {
+            return Ok(Vec::new());
         }
-        Ok(out)
-    }
-
-    /// Visible keys in each span. At most [`RANGE_TOMBSTONE_KEY_LIMIT`] keys are stored.
-    fn visible_span_keys(&self, cf: Cf, spans: &[(u32, u32)]) -> eyre::Result<Vec<SpanKeys>> {
-        let mut hits = spans
-            .iter()
-            .map(|_| SpanKeys {
-                count: 0,
-                keys: Vec::new(),
-            })
-            .collect::<Vec<_>>();
-        let index = cf.index();
-        let cleared = self.overlay.is_some_and(|overlay| overlay.cleared[index]);
-        if !cleared {
-            scan_offset_spans(self.db, self.snap, cf, spans, |key, _| {
-                let hidden = self.overlay.is_some_and(|overlay| {
-                    overlay.maps[index].contains_key(key)
-                        || offset_key_in_ranges(&overlay.deleted_ranges[index], key)
-                });
-                if !hidden
-                    && let Ok(offset) = PartitionChunkOffset::decode(key)
-                    && let Some(span_index) = span_of(spans, offset.0)
-                {
-                    note_span_key(&mut hits[span_index], key);
-                }
-                Ok(false)
-            })?;
-        }
-        if let Some(overlay) = self.overlay {
-            for (key, value) in &overlay.maps[index] {
-                if value.is_none() {
-                    continue;
-                }
-                let Ok(offset) = PartitionChunkOffset::decode(key) else {
-                    continue;
-                };
-                let Some(span_index) = span_of(spans, offset.0) else {
-                    continue;
-                };
-                note_span_key(&mut hits[span_index], key);
-            }
-        }
-        Ok(hits)
-    }
-
-    fn pending_hit_in_spans(&self, spans: &[(u32, u32)]) -> eyre::Result<bool> {
-        if spans.is_empty() {
-            return Ok(false);
-        }
-        let index = Cf::Pending.index();
-        if let Some(overlay) = self.overlay {
-            let overlay_hit = overlay.maps[index]
-                .iter()
-                .any(|(key, value)| value.is_some() && offset_key_in_ranges(spans, key));
-            if overlay_hit || overlay.cleared[index] {
-                return Ok(overlay_hit);
-            }
-        }
-        let mut hit = false;
-        scan_offset_spans(self.db, self.snap, Cf::Pending, spans, |key, _| {
-            let hidden = self.overlay.is_some_and(|overlay| {
-                overlay.maps[index].contains_key(key)
-                    || offset_key_in_ranges(&overlay.deleted_ranges[index], key)
-            });
-            if !hidden {
-                hit = true;
-                return Ok(true);
-            }
-            Ok(false)
-        })?;
-        Ok(hit)
-    }
-
-    fn intervals_overlap_u32_spans(&self, spans: &[(u32, u32)]) -> eyre::Result<bool> {
-        if spans.is_empty() {
-            return Ok(false);
-        }
-        let index = Cf::Interval.index();
-        let cleared = self.overlay.is_some_and(|overlay| overlay.cleared[index]);
-        if let Some(overlay) = self.overlay {
-            for (key, value) in &overlay.maps[index] {
-                let Some(bytes) = value else {
-                    continue;
-                };
-                let Ok(start) = PartitionChunkOffset::decode(key) else {
-                    continue;
-                };
-                let record = records::decode_placement(bytes)?;
-                if row_overlaps_spans(spans, start.0, record.end) {
-                    return Ok(true);
-                }
-            }
-            if cleared {
-                return Ok(false);
-            }
-        }
-        let handle = cf_handle(self.db, Cf::Interval)?;
-        let mut opts = full_scan_options();
-        opts.set_iterate_upper_bound(exclusive_end_key(PartitionChunkOffset(
-            spans[spans.len() - 1].1,
-        )));
-        let mut iter = self.snap.raw_iterator_cf_opt(&handle, opts);
-        for &(start, end) in spans {
-            iter.seek_for_prev(encode_key(PartitionChunkOffset(start)));
-            if iter.key().is_none() {
-                iter.seek(encode_key(PartitionChunkOffset(start)));
-            }
-            while let Some(key) = iter.key() {
-                let key_owned = key.to_vec();
-                let value_owned = iter.value().unwrap_or(&[]).to_vec();
-                let Ok(offset) = PartitionChunkOffset::decode(&key_owned) else {
-                    iter.next();
-                    continue;
-                };
-                if offset.0 > end {
-                    break;
-                }
-                let hidden = self.overlay.is_some_and(|overlay| {
-                    overlay.maps[index].contains_key(key_owned.as_slice())
-                        || offset_key_in_ranges(&overlay.deleted_ranges[index], &key_owned)
-                });
-                if !hidden {
-                    let record = records::decode_placement(&value_owned)?;
-                    if offset.0 <= end && record.end >= start {
-                        iter.status().wrap_err("scan interval overlap")?;
-                        return Ok(true);
-                    }
-                    if record.end < start && offset.0 < start {
-                        iter.seek(encode_key(PartitionChunkOffset(start)));
-                        continue;
-                    }
-                }
-                iter.next();
-            }
-        }
-        iter.status().wrap_err("scan interval overlap")?;
-        Ok(false)
+        self.placements_touching_spans(&[(start.0, end.0)], true)
     }
 
     /// Placement rows that overlap a span or touch a neighbor, one iterator.
     fn placements_touching_spans(
         &self,
         spans: &[(u32, u32)],
+        fill_cache: bool,
     ) -> eyre::Result<Vec<records::PlacementSpan>> {
-        if spans.is_empty() {
-            return Ok(Vec::new());
-        }
-        let index = Cf::Interval.index();
-        let mut rows: BTreeMap<u32, records::PlacementRecord> = BTreeMap::new();
-        let cleared = self.overlay.is_some_and(|overlay| overlay.cleared[index]);
-        if !cleared {
-            let handle = cf_handle(self.db, Cf::Interval)?;
-            let last = spans[spans.len() - 1].1;
-            let upper = match last.checked_add(1) {
-                Some(next) => exclusive_end_key(PartitionChunkOffset(next)),
-                None => exclusive_end_key(PartitionChunkOffset(u32::MAX)),
-            };
-            let mut opts = full_scan_options();
-            opts.set_iterate_upper_bound(upper);
-            let mut iter = self.snap.raw_iterator_cf_opt(&handle, opts);
-            for &(start, end) in spans {
-                let right = end.saturating_add(1);
-                iter.seek_for_prev(encode_key(PartitionChunkOffset(start)));
-                if iter.key().is_none() {
-                    iter.seek(encode_key(PartitionChunkOffset(start)));
-                }
-                while let Some(key) = iter.key() {
-                    let key_owned = key.to_vec();
-                    let value_owned = iter.value().unwrap_or(&[]).to_vec();
-                    let Ok(offset) = PartitionChunkOffset::decode(&key_owned) else {
-                        iter.next();
-                        continue;
-                    };
-                    if offset.0 > right {
-                        break;
-                    }
-                    let hidden = self.overlay.is_some_and(|overlay| {
-                        overlay.maps[index].contains_key(key_owned.as_slice())
-                            || offset_key_in_ranges(&overlay.deleted_ranges[index], &key_owned)
-                    });
-                    if !hidden {
-                        let value = records::decode_placement(&value_owned)?;
-                        if value.end.saturating_add(1) < start && offset.0 < start {
-                            iter.seek(encode_key(PartitionChunkOffset(start)));
-                            continue;
-                        }
-                        if offset.0 <= right && value.end.saturating_add(1) >= start {
-                            rows.insert(offset.0, value);
-                        }
-                    }
-                    if offset.0 >= right {
-                        break;
-                    }
-                    iter.next();
-                }
-            }
-            iter.status().wrap_err("scan placement spans")?;
-        }
-        if let Some(overlay) = self.overlay {
-            for (key, value) in &overlay.maps[index] {
-                let Ok(offset) = PartitionChunkOffset::decode(key) else {
-                    continue;
-                };
-                match value {
-                    None => {
-                        rows.remove(&offset.0);
-                    }
-                    Some(bytes) => {
-                        let record = records::decode_placement(bytes)?;
-                        if row_touches_spans(spans, offset.0, record.end) {
-                            rows.insert(offset.0, record);
-                        }
-                    }
-                }
-            }
-        }
+        let mut rows = BTreeMap::new();
+        self.scan_placement_spans(spans, true, fill_cache, |span| {
+            rows.insert(span.start, span.value);
+            false
+        })?;
         Ok(rows
             .into_iter()
             .map(|(start, value)| records::PlacementSpan { start, value })
             .collect())
+    }
+
+    fn intervals_overlap_u32_spans(
+        &self,
+        spans: &[(u32, u32)],
+        fill_cache: bool,
+    ) -> eyre::Result<bool> {
+        let mut hit = false;
+        self.scan_placement_spans(spans, false, fill_cache, |_| {
+            hit = true;
+            true
+        })?;
+        Ok(hit)
+    }
+
+    /// Visit visible placement rows overlapping (or, when `include_touching`,
+    /// touching) any span in `spans`. `visit` returns `true` to stop early.
+    fn scan_placement_spans(
+        &self,
+        spans: &[(u32, u32)],
+        include_touching: bool,
+        fill_cache: bool,
+        mut visit: impl FnMut(records::PlacementSpan) -> bool,
+    ) -> eyre::Result<()> {
+        if spans.is_empty() {
+            return Ok(());
+        }
+        let index = Cf::Interval.index();
+        let cleared = self.overlay.is_some_and(|overlay| overlay.cleared[index]);
+        let matches = |start: u32, end: u32| {
+            if include_touching {
+                row_touches_spans(spans, start, end)
+            } else {
+                row_overlaps_spans(spans, start, end)
+            }
+        };
+        if let Some(overlay) = self.overlay {
+            for (key, value) in &overlay.maps[index] {
+                let Some(bytes) = value else {
+                    continue;
+                };
+                let offset = PartitionChunkOffset::decode(key).map_err(|err| {
+                    eyre::eyre!(
+                        "invalid placement key of {} bytes in overlay: {err}",
+                        key.len()
+                    )
+                })?;
+                let record = records::decode_placement(bytes)?;
+                if matches(offset.0, record.end)
+                    && visit(records::PlacementSpan {
+                        start: offset.0,
+                        value: record,
+                    })
+                {
+                    return Ok(());
+                }
+            }
+            if cleared {
+                return Ok(());
+            }
+        }
+        let handle = cf_handle(self.db, Cf::Interval)?;
+        let last = spans[spans.len() - 1].1;
+        let bound_end = if include_touching {
+            last.saturating_add(1)
+        } else {
+            last
+        };
+        let mut opts = if fill_cache {
+            let mut opts = ReadOptions::default();
+            opts.set_total_order_seek(true);
+            opts
+        } else {
+            full_scan_options()
+        };
+        opts.set_iterate_upper_bound(exclusive_end_key(PartitionChunkOffset(bound_end)));
+        let mut iter = self.snap.raw_iterator_cf_opt(&handle, opts);
+        for &(start, end) in spans {
+            let seek_start = if include_touching {
+                start.saturating_sub(1)
+            } else {
+                start
+            };
+            let right = if include_touching {
+                end.saturating_add(1)
+            } else {
+                end
+            };
+            iter.seek_for_prev(encode_key(PartitionChunkOffset(seek_start)));
+            if iter.key().is_none() {
+                iter.status().wrap_err("scan placement spans")?;
+                iter.seek(encode_key(PartitionChunkOffset(seek_start)));
+            }
+            while let Some(key) = iter.key() {
+                let offset = PartitionChunkOffset::decode(key).map_err(|err| {
+                    eyre::eyre!(
+                        "invalid placement key of {} bytes in Interval CF: {err}",
+                        key.len()
+                    )
+                })?;
+                if offset.0 > right {
+                    break;
+                }
+                if !self
+                    .overlay
+                    .is_some_and(|o| o.hides_snapshot_key(Cf::Interval, key))
+                {
+                    let value = records::decode_placement(iter.value().unwrap_or(&[]))?;
+                    let left_limit = if include_touching {
+                        value.end.saturating_add(1)
+                    } else {
+                        value.end
+                    };
+                    if left_limit < start && offset.0 < start {
+                        iter.status().wrap_err("scan placement spans")?;
+                        iter.seek(encode_key(PartitionChunkOffset(start)));
+                        continue;
+                    }
+                    if offset.0 <= right
+                        && left_limit >= start
+                        && visit(records::PlacementSpan {
+                            start: offset.0,
+                            value,
+                        })
+                    {
+                        iter.status().wrap_err("scan placement spans")?;
+                        return Ok(());
+                    }
+                }
+                if offset.0 >= right {
+                    break;
+                }
+                iter.next();
+            }
+            iter.status().wrap_err("scan placement spans")?;
+        }
+        Ok(())
+    }
+
+    /// Chunk-type interval rows that overlap or touch any span in `spans`,
+    /// reusing a single `raw_iterator_cf_opt` across all spans.
+    fn chunk_intervals_touching(
+        &self,
+        spans: &[(u32, u32)],
+    ) -> eyre::Result<Vec<ChunkIntervalRow>> {
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rows: BTreeMap<u32, ChunkIntervalRow> = BTreeMap::new();
+        let index = Cf::Metadata.index();
+        let cleared = self
+            .overlay
+            .is_some_and(|o| o.cleared[index] || o.chunk_intervals_cleared);
+        if let Some(overlay) = self.overlay {
+            let start_bound = std::ops::Bound::Included(records::CHUNK_INTERVAL_START.as_slice());
+            let end_bound = std::ops::Bound::Excluded(records::CHUNK_INTERVAL_END.as_slice());
+            for (key, value) in overlay.maps[index].range::<[u8], _>((start_bound, end_bound)) {
+                if !records::is_chunk_interval_key(key) {
+                    continue;
+                }
+                let Some(bytes) = value else {
+                    continue;
+                };
+                let row_start = records::decode_chunk_interval_key(key)?;
+                let (row_end, chunk_type) = records::decode_chunk_interval_value(bytes)?;
+                if row_touches_spans(spans, row_start, row_end) {
+                    rows.insert(
+                        row_start,
+                        ChunkIntervalRow {
+                            start: PartitionChunkOffset(row_start),
+                            end: PartitionChunkOffset(row_end),
+                            chunk_type,
+                        },
+                    );
+                }
+            }
+            if cleared {
+                return Ok(rows.into_values().collect());
+            }
+        }
+        let handle = cf_handle(self.db, Cf::Metadata)?;
+        let mut opts = ReadOptions::default();
+        opts.set_total_order_seek(true);
+        opts.set_iterate_upper_bound(records::CHUNK_INTERVAL_END);
+        let mut iter = self.snap.raw_iterator_cf_opt(&handle, opts);
+        for &(start, end) in spans {
+            let seek_key = records::chunk_interval_key(start.saturating_sub(1));
+            let right = end.saturating_add(1);
+            iter.seek_for_prev(seek_key);
+            if !iter.key().is_some_and(records::has_chunk_interval_prefix) {
+                iter.status().wrap_err("scan chunk intervals")?;
+                iter.seek(records::CHUNK_INTERVAL_START);
+            }
+            while let Some(key) = iter.key() {
+                if !records::has_chunk_interval_prefix(key) {
+                    break;
+                }
+                let row_start = records::decode_chunk_interval_key(key)?;
+                if row_start > right {
+                    break;
+                }
+                if !self
+                    .overlay
+                    .is_some_and(|o| o.hides_snapshot_key(Cf::Metadata, key))
+                {
+                    let (row_end, chunk_type) =
+                        records::decode_chunk_interval_value(iter.value().unwrap_or(&[]))?;
+                    if row_end.saturating_add(1) >= start {
+                        rows.insert(
+                            row_start,
+                            ChunkIntervalRow {
+                                start: PartitionChunkOffset(row_start),
+                                end: PartitionChunkOffset(row_end),
+                                chunk_type,
+                            },
+                        );
+                    }
+                }
+                if row_start >= right {
+                    break;
+                }
+                iter.next();
+            }
+            iter.status().wrap_err("scan chunk intervals")?;
+        }
+        Ok(rows.into_values().collect())
+    }
+
+    fn seek_chunk_interval_in_snap(
+        &self,
+        seek_key: &[u8; records::CHUNK_INTERVAL_KEY_LEN],
+        overlay: Option<&Overlay>,
+    ) -> eyre::Result<Option<ChunkIntervalRow>> {
+        let handle = cf_handle(self.db, Cf::Metadata)?;
+        let mut opts = ReadOptions::default();
+        opts.set_total_order_seek(true);
+        let mut iter = self.snap.raw_iterator_cf_opt(&handle, opts);
+        iter.seek_for_prev(seek_key);
+        while let Some(key) = iter.key() {
+            if !records::has_chunk_interval_prefix(key) {
+                break;
+            }
+            if overlay.is_some_and(|o| o.hides_snapshot_key(Cf::Metadata, key)) {
+                iter.prev();
+                continue;
+            }
+            let row_start = records::decode_chunk_interval_key(key)?;
+            let (row_end, chunk_type) =
+                records::decode_chunk_interval_value(iter.value().unwrap_or(&[]))?;
+            iter.status().wrap_err("seek chunk interval")?;
+            return Ok(Some(ChunkIntervalRow {
+                start: PartitionChunkOffset(row_start),
+                end: PartitionChunkOffset(row_end),
+                chunk_type,
+            }));
+        }
+        iter.status().wrap_err("seek chunk interval")?;
+        Ok(None)
     }
 
     fn data_root_rows(
@@ -5790,7 +4887,6 @@ impl Rows<'_> {
     }
 
     fn placement_row(&self, start: u32, value: &records::PlacementRecord) -> Placement {
-        use super::tables::Placement;
         Placement {
             data_root: DataRoot(H256(value.data_root)),
             data_commitment: DataCommitment(H256(value.data_commitment)),
@@ -5802,188 +4898,6 @@ impl Rows<'_> {
             block_height: records::optional_u64(value.block_height),
             tx_index: records::optional_u32(value.tx_index),
         }
-    }
-
-    fn placement_row_at(
-        &self,
-        offset: PartitionChunkOffset,
-    ) -> eyre::Result<Option<super::tables::Placement>> {
-        let Some(row) = self.interval_covering(offset)? else {
-            return Ok(None);
-        };
-        let Some(bytes) = self.get_raw(Cf::Interval, &encode_key(row.start))? else {
-            return Ok(None);
-        };
-        let value = records::decode_placement(&bytes)?;
-        Ok(Some(self.placement_row(row.start.0, &value)))
-    }
-
-    fn placement_rows_in_range(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<Vec<super::tables::Placement>> {
-        if start > end {
-            return Ok(Vec::new());
-        }
-        let intervals = self.placement_intervals_touching(start, end)?;
-        Ok(intervals
-            .into_iter()
-            .filter(|row| row.start <= end.0 && row.value.end >= start.0)
-            .map(|row| self.placement_row(row.start, &row.value))
-            .collect())
-    }
-
-    fn placements_for_root(
-        &self,
-        data_commitment: DataCommitment,
-    ) -> eyre::Result<Vec<super::tables::Placement>> {
-        let mut out = Vec::new();
-        for (start, _) in self.data_root_rows(&data_commitment)? {
-            if let Some(bytes) =
-                self.get_raw(Cf::Interval, &encode_key(PartitionChunkOffset(start)))?
-                && let Ok(value) = records::decode_placement(&bytes)
-                && value.data_commitment == data_commitment.0.0
-            {
-                out.push(self.placement_row(start, &value));
-            }
-        }
-        out.sort_by_key(|placement| placement.start);
-        Ok(out)
-    }
-
-    fn data_root_info_rows(
-        &self,
-        data_commitment: DataCommitment,
-    ) -> eyre::Result<Option<DataRootInfos>> {
-        let rows = self.data_root_rows(&data_commitment)?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let mut infos: Vec<DataRootInfo> = rows
-            .into_iter()
-            .map(|(_, point)| DataRootInfo {
-                start_offset: irys_types::RelativeChunkOffset(point.tx_start),
-                data_size: point.data_size,
-                data_root: DataRoot(H256(point.data_root)),
-            })
-            .collect();
-        infos.sort_unstable();
-        infos.dedup();
-        Ok(Some(DataRootInfos(infos)))
-    }
-
-    fn placement_tx_path_hash_at(
-        &self,
-        offset: PartitionChunkOffset,
-    ) -> eyre::Result<Option<H256>> {
-        let Some(row) = self.interval_covering(offset)? else {
-            return Ok(None);
-        };
-        // A covered interval owns a root even when the signed root is zero.
-        Ok(Some(row.tx_path_hash))
-    }
-
-    fn path_hashes_from_row(
-        &self,
-        offset: PartitionChunkOffset,
-    ) -> eyre::Result<Option<ChunkPathHashes>> {
-        // Hash the proof only. A checksum-only row is not a data chunk, and
-        // the trailer bytes are not part of the proof.
-        let data_path_hash = self
-            .get_offset_meta(offset)?
-            .and_then(|meta| meta.proof)
-            .map(|proof| H256(irys_types::hash_sha256(&proof)));
-        let tx_path_hash = self.placement_tx_path_hash_at(offset)?;
-        Ok(combine_hashes(
-            data_path_hash.map(|hash| ChunkPathHashes {
-                data_path_hash: Some(hash),
-                tx_path_hash: None,
-            }),
-            tx_path_hash,
-        ))
-    }
-
-    fn path_hashes_in_span(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<Vec<(PartitionChunkOffset, ChunkPathHashes)>> {
-        let intervals = self.intervals_touching(start, end)?;
-        let start_key = encode_key(start);
-        let stored = self.collect_raw(Cf::OffsetMeta, Some(&start_key), |key| {
-            offset_key_ends_span(key, end)
-        })?;
-        let mut index = 0;
-        let mut rows = Vec::new();
-        for (key, bytes) in stored {
-            let offset = PartitionChunkOffset::decode(&key)?;
-            let meta = stored_offset_meta(&bytes)?;
-            let Some(proof) = meta.proof else {
-                continue;
-            };
-            while index < intervals.len() && intervals[index].end < offset {
-                index += 1;
-            }
-            let tx_path_hash = intervals.get(index).and_then(|interval| {
-                (interval.start <= offset && interval.end >= offset)
-                    .then_some(interval.tx_path_hash)
-            });
-            rows.push((
-                offset,
-                ChunkPathHashes {
-                    data_path_hash: Some(H256(irys_types::hash_sha256(&proof))),
-                    tx_path_hash,
-                },
-            ));
-        }
-        Ok(rows)
-    }
-
-    fn pending_rows_from(
-        &self,
-        start: Option<PartitionChunkOffset>,
-        limit: Option<usize>,
-    ) -> eyre::Result<Vec<(PartitionChunkOffset, PendingBodyMigration)>> {
-        let start_key = start.map(encode_key);
-        let mut remaining = limit.unwrap_or(usize::MAX);
-        let raw = self.collect_raw(Cf::Pending, start_key.as_deref(), |_| {
-            if remaining == 0 {
-                return Ok(true);
-            }
-            remaining -= 1;
-            Ok(false)
-        })?;
-        let mut rows = Vec::new();
-        for (key, value) in raw {
-            rows.push((
-                PartitionChunkOffset::decode(&key)?,
-                records::decode_pending(&value)?,
-            ));
-        }
-        Ok(rows)
-    }
-
-    fn all_data_root_rows(&self) -> eyre::Result<Vec<(DataCommitment, DataRootInfos)>> {
-        let raw = self.collect_raw(Cf::DataRoots, None, |_| Ok(false))?;
-        let mut grouped: BTreeMap<DataCommitment, Vec<DataRootInfo>> = BTreeMap::new();
-        for (key, value) in raw {
-            let (commitment, _) = records::decode_data_root_key(&key)?;
-            let point = records::decode_data_root(&value)?;
-            grouped.entry(commitment).or_default().push(DataRootInfo {
-                start_offset: irys_types::RelativeChunkOffset(point.tx_start),
-                data_size: point.data_size,
-                data_root: DataRoot(H256(point.data_root)),
-            });
-        }
-        Ok(grouped
-            .into_iter()
-            .map(|(root, mut infos)| {
-                infos.sort_unstable();
-                infos.dedup();
-                (root, DataRootInfos(infos))
-            })
-            .collect())
     }
 
     /// `true` when `[start, end]` has a hole or a stored row fails `present`.
@@ -6017,6 +4931,549 @@ impl Rows<'_> {
         }
         Ok(expect != last.saturating_add(1))
     }
+
+    /// Stored chunk-type intervals in ascending start order.
+    pub fn chunk_intervals(&self) -> eyre::Result<Vec<ChunkIntervalRow>> {
+        let mut cursor = self.cursor_bounded(
+            Cf::Metadata,
+            Some(&records::CHUNK_INTERVAL_START),
+            Some(&records::CHUNK_INTERVAL_END),
+        )?;
+        let mut rows = Vec::new();
+        while let Some((key, value)) = cursor.next_kv()? {
+            if !records::has_chunk_interval_prefix(&key) {
+                break;
+            }
+            let start = records::decode_chunk_interval_key(&key)?;
+            let (end, chunk_type) = records::decode_chunk_interval_value(&value)?;
+            rows.push(ChunkIntervalRow {
+                start: PartitionChunkOffset(start),
+                end: PartitionChunkOffset(end),
+                chunk_type,
+            });
+        }
+        Ok(rows)
+    }
+
+    pub fn get_data_path_by_offset(
+        &self,
+        offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<ChunkDataPath>> {
+        Ok(self.get_offset_meta(offset)?.and_then(|meta| meta.proof))
+    }
+
+    pub fn get_offset_meta(
+        &self,
+        offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<OffsetMeta>> {
+        let key = encode_key(offset);
+        let Some(bytes) = self.get_raw(Cf::OffsetMeta, &key)? else {
+            return Ok(None);
+        };
+        stored_offset_meta(&bytes).map(Some)
+    }
+
+    /// `true` when `offset` has a visible, structurally valid `Cf::OffsetMeta`
+    /// row. Uses a pinned read and validates the borrowed slice in place so
+    /// proof bytes are neither copied nor allocated.
+    pub fn has_offset_meta(&self, offset: PartitionChunkOffset) -> eyre::Result<bool> {
+        let key = encode_key(offset);
+        if let Some(overlay) = self.overlay {
+            if let Some(value) = overlay.maps[Cf::OffsetMeta.index()].get(key.as_slice()) {
+                return match value {
+                    Some(bytes) => {
+                        records::validate_offset_meta(bytes)?;
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                };
+            }
+            if overlay.hides_db_key(Cf::OffsetMeta, &key) {
+                return Ok(false);
+            }
+        }
+        let handle = cf_handle(self.db, Cf::OffsetMeta)?;
+        let Some(pinned) = self
+            .snap
+            .get_pinned_cf(&handle, key)
+            .wrap_err("read submodule index")?
+        else {
+            return Ok(false);
+        };
+        records::validate_offset_meta(&pinned)?;
+        Ok(true)
+    }
+
+    /// Check `Cf::OffsetMeta` presence for each ascending offset in
+    /// `sorted_offsets` using one iterator, validating borrowed value slices
+    /// zero-copy without allocating proof bytes.
+    pub fn offset_meta_presence(
+        &self,
+        sorted_offsets: &[PartitionChunkOffset],
+    ) -> eyre::Result<Vec<bool>> {
+        if sorted_offsets.is_empty() {
+            return Ok(Vec::new());
+        }
+        if sorted_offsets.len() == 1 {
+            return Ok(vec![self.has_offset_meta(sorted_offsets[0])?]);
+        }
+        let mut present = vec![false; sorted_offsets.len()];
+        let cleared = self
+            .overlay
+            .is_some_and(|overlay| overlay.cleared[Cf::OffsetMeta.index()]);
+        if cleared {
+            if let Some(overlay) = self.overlay {
+                let map = &overlay.maps[Cf::OffsetMeta.index()];
+                for (slot, &offset) in present.iter_mut().zip(sorted_offsets) {
+                    let key = encode_key(offset);
+                    if let Some(Some(bytes)) = map.get(key.as_slice()) {
+                        records::validate_offset_meta(bytes)?;
+                        *slot = true;
+                    }
+                }
+            }
+            return Ok(present);
+        }
+
+        let handle = cf_handle(self.db, Cf::OffsetMeta)?;
+        let mut opts = ReadOptions::default();
+        opts.set_total_order_seek(true);
+        let max_offset = *sorted_offsets.last().expect("non-empty");
+        opts.set_iterate_upper_bound(exclusive_end_key(max_offset));
+        let mut iter = self.snap.raw_iterator_cf_opt(&handle, opts);
+        let mut positioned = false;
+        let mut cur_offset: Option<u32> = None;
+
+        for (slot, &target) in present.iter_mut().zip(sorted_offsets) {
+            let key = encode_key(target);
+            if let Some(overlay) = self.overlay {
+                if let Some(value) = overlay.maps[Cf::OffsetMeta.index()].get(key.as_slice()) {
+                    if let Some(bytes) = value {
+                        records::validate_offset_meta(bytes)?;
+                        *slot = true;
+                    }
+                    continue;
+                }
+                if overlay.hides_db_key(Cf::OffsetMeta, &key) {
+                    continue;
+                }
+            }
+            let target_u32 = target.0;
+            let need_seek = match cur_offset {
+                None => !positioned,
+                Some(cur) if cur >= target_u32 => false,
+                Some(cur) => target_u32.saturating_sub(cur) > 8,
+            };
+            if need_seek {
+                iter.seek(key);
+                positioned = true;
+                cur_offset = match iter.key() {
+                    Some(k) => Some(PartitionChunkOffset::decode(k)?.0),
+                    None => None,
+                };
+            } else {
+                while let Some(cur) = cur_offset
+                    && cur < target_u32
+                {
+                    iter.next();
+                    cur_offset = match iter.key() {
+                        Some(k) => Some(PartitionChunkOffset::decode(k)?.0),
+                        None => None,
+                    };
+                }
+            }
+            if cur_offset == Some(target_u32) {
+                records::validate_offset_meta(iter.value().unwrap_or(&[]))?;
+                *slot = true;
+            }
+        }
+        iter.status().wrap_err("scan offset meta presence")?;
+        Ok(present)
+    }
+
+    pub fn offset_metas_in_range(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<Vec<(PartitionChunkOffset, OffsetMeta)>> {
+        if start > end {
+            return Ok(Vec::new());
+        }
+        let start_key = encode_key(start);
+        let stored = self.collect_raw(Cf::OffsetMeta, Some(&start_key), |key| {
+            offset_key_ends_span(key, end)
+        })?;
+        let mut rows = Vec::with_capacity(stored.len());
+        for (key, bytes) in stored {
+            let offset = PartitionChunkOffset::decode(&key)?;
+            rows.push((offset, stored_offset_meta(&bytes)?));
+        }
+        Ok(rows)
+    }
+
+    pub fn offset_crc_missing(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<bool> {
+        self.offset_span_has_hole(start, end, |meta| meta.crc.is_some())
+    }
+
+    pub fn offset_row_missing(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<bool> {
+        self.offset_span_has_hole(start, end, |_| true)
+    }
+
+    pub fn get_path_hashes_by_offset(
+        &self,
+        offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<ChunkPathHashes>> {
+        // Hash the proof only. A checksum-only row is not a data chunk, and
+        // the trailer bytes are not part of the proof.
+        let data_path_hash = self
+            .get_offset_meta(offset)?
+            .and_then(|meta| meta.proof)
+            .map(|proof| H256(irys_types::hash_sha256(&proof)));
+        // A covered interval owns a root even when the signed root is zero.
+        let tx_path_hash = self.interval_covering(offset)?.map(|row| row.tx_path_hash);
+        Ok(combine_hashes(
+            data_path_hash.map(|hash| ChunkPathHashes {
+                data_path_hash: Some(hash),
+                tx_path_hash: None,
+            }),
+            tx_path_hash,
+        ))
+    }
+
+    /// Inclusive rows in `[start, end]`, in offset order. Missing offsets are absent.
+    pub fn path_hashes_in_inclusive_range(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<Vec<(PartitionChunkOffset, ChunkPathHashes)>> {
+        if start > end {
+            return Ok(Vec::new());
+        }
+        let intervals = self.intervals_touching(start, end)?;
+        let start_key = encode_key(start);
+        let stored = self.collect_raw(Cf::OffsetMeta, Some(&start_key), |key| {
+            offset_key_ends_span(key, end)
+        })?;
+        let mut index = 0;
+        let mut rows = Vec::new();
+        for (key, bytes) in stored {
+            let offset = PartitionChunkOffset::decode(&key)?;
+            let Some(proof) = stored_offset_meta(&bytes)?.proof else {
+                continue;
+            };
+            while index < intervals.len() && intervals[index].end < offset {
+                index += 1;
+            }
+            let tx_path_hash = intervals.get(index).and_then(|interval| {
+                (interval.start <= offset && interval.end >= offset)
+                    .then_some(interval.tx_path_hash)
+            });
+            rows.push((
+                offset,
+                ChunkPathHashes {
+                    data_path_hash: Some(H256(irys_types::hash_sha256(&proof))),
+                    tx_path_hash,
+                },
+            ));
+        }
+        Ok(rows)
+    }
+
+    /// First offset in half-open `[start, end)` with no tx-path interval.
+    pub fn first_missing_path_hash_offset(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<Option<PartitionChunkOffset>> {
+        Ok(self
+            .missing_path_hash_ranges(start, end)?
+            .into_iter()
+            .next()
+            .map(|(gap_start, _)| gap_start))
+    }
+
+    /// Half-open spans inside `[start, end)` that no tx-path interval covers.
+    pub fn missing_path_hash_ranges(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<Vec<(PartitionChunkOffset, PartitionChunkOffset)>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let intervals = self.intervals_touching(start, PartitionChunkOffset(end.0 - 1))?;
+        Ok(coverage_gaps(start, end, &intervals))
+    }
+
+    pub fn get_data_root_infos_for_commitment(
+        &self,
+        data_commitment: DataCommitment,
+    ) -> eyre::Result<Option<DataRootInfos>> {
+        let rows = self.data_root_rows(&data_commitment)?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut infos: Vec<DataRootInfo> = rows
+            .into_iter()
+            .map(|(_, point)| DataRootInfo {
+                start_offset: irys_types::RelativeChunkOffset(point.tx_start),
+                data_size: point.data_size,
+                data_root: DataRoot(H256(point.data_root)),
+            })
+            .collect();
+        infos.sort_unstable();
+        infos.dedup();
+        Ok(Some(DataRootInfos(infos)))
+    }
+
+    /// `true` when a tx-path interval overlaps `[start, end]`.
+    pub fn tx_interval_overlaps(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<bool> {
+        if start > end {
+            return Ok(false);
+        }
+        self.intervals_overlap_u32_spans(&[(start.0, end.0)], true)
+    }
+
+    /// `true` when any interval overlaps any span.
+    pub fn tx_intervals_overlap_ranges(
+        &self,
+        ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
+    ) -> eyre::Result<bool> {
+        self.intervals_overlap_u32_spans(&coalesced_u32_spans(ranges), false)
+    }
+
+    /// Inclusive interval that covers `offset`.
+    pub fn tx_interval_at(
+        &self,
+        offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<IntervalRow>> {
+        self.interval_covering(offset)
+    }
+
+    /// Root owning a live interval, even when its placement info is incomplete.
+    pub fn interval_data_root(&self, interval: &IntervalRow) -> eyre::Result<H256> {
+        Ok(interval.tx_path_hash)
+    }
+
+    /// Commitment owning a live interval.
+    pub fn interval_data_commitment(&self, interval: &IntervalRow) -> eyre::Result<DataCommitment> {
+        // The interval row keeps the tree root in `tx_path_hash`. The
+        // commitment is on the placement record at the interval start.
+        let key = encode_key(interval.start);
+        let Some(bytes) = self.get_raw(Cf::Interval, &key)? else {
+            eyre::bail!("live interval has no placement record");
+        };
+        let record = records::decode_placement(&bytes)?;
+        Ok(DataCommitment(H256(record.data_commitment)))
+    }
+
+    /// Intervals that overlap the inclusive span `[start, end]`.
+    pub fn tx_intervals_in_range(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<Vec<IntervalRow>> {
+        self.intervals_overlapping(start, end)
+    }
+
+    /// Placement that covers `offset`.
+    pub fn placement_at(&self, offset: PartitionChunkOffset) -> eyre::Result<Option<Placement>> {
+        Ok(self
+            .floor_placement(offset)?
+            .map(|span| self.placement_row(span.start, &span.value)))
+    }
+
+    /// Placements that overlap the inclusive span.
+    pub fn placements_in_range(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<Vec<Placement>> {
+        if start > end {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .placement_intervals_touching(start, end)?
+            .into_iter()
+            .filter(|row| row.start <= end.0 && row.value.end >= start.0)
+            .map(|row| self.placement_row(row.start, &row.value))
+            .collect())
+    }
+
+    /// Live placements of `data_commitment` in this submodule, in start order.
+    pub fn placements_for_data_commitment(
+        &self,
+        data_commitment: DataCommitment,
+    ) -> eyre::Result<Vec<Placement>> {
+        let mut out = Vec::new();
+        for (start, _) in self.data_root_rows(&data_commitment)? {
+            if let Some(bytes) =
+                self.get_raw(Cf::Interval, &encode_key(PartitionChunkOffset(start)))?
+                && let Ok(value) = records::decode_placement(&bytes)
+                && value.data_commitment == data_commitment.0.0
+            {
+                out.push(self.placement_row(start, &value));
+            }
+        }
+        out.sort_by_key(|placement| placement.start);
+        Ok(out)
+    }
+
+    /// `true` when `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` is set in `FeatureFlags`.
+    pub fn has_chunk_intervals_authority(&self) -> eyre::Result<bool> {
+        let Some(bytes) = self.get_raw(Cf::Metadata, &encode_key(MetadataKey::FeatureFlags))?
+        else {
+            return Ok(false);
+        };
+        let flags = parse_feature_flags(&bytes)?;
+        Ok((flags.incompat & ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) != 0)
+    }
+
+    /// Stored chunk-type interval covering `offset`, if any.
+    ///
+    /// Single-point fast path: one `raw_iterator_cf_opt` `seek_for_prev` with
+    /// zero `BTreeMap`, zero forward cursor, and zero `Vec` key/value copies.
+    pub fn chunk_interval_at(
+        &self,
+        offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<ChunkIntervalRow>> {
+        let seek_key = records::chunk_interval_key(offset.0);
+        if let Some(overlay) = self.overlay {
+            let index = Cf::Metadata.index();
+            let cleared = overlay.cleared[index] || overlay.chunk_intervals_cleared;
+            let mut db_row = if cleared {
+                None
+            } else {
+                self.seek_chunk_interval_in_snap(&seek_key, Some(overlay))?
+            };
+            let start_bound = std::ops::Bound::Included(records::CHUNK_INTERVAL_START.as_slice());
+            let end_bound = std::ops::Bound::Included(seek_key.as_slice());
+            for (key, value) in overlay.maps[index]
+                .range::<[u8], _>((start_bound, end_bound))
+                .rev()
+            {
+                if !records::is_chunk_interval_key(key) {
+                    continue;
+                }
+                let Some(bytes) = value else {
+                    continue;
+                };
+                let row_start = records::decode_chunk_interval_key(key)?;
+                let (row_end, chunk_type) = records::decode_chunk_interval_value(bytes)?;
+                if db_row.is_none_or(|db| row_start >= db.start.0) {
+                    db_row = Some(ChunkIntervalRow {
+                        start: PartitionChunkOffset(row_start),
+                        end: PartitionChunkOffset(row_end),
+                        chunk_type,
+                    });
+                }
+                break;
+            }
+            return Ok(db_row.filter(|row| row.start <= offset && row.end >= offset));
+        }
+
+        Ok(self
+            .seek_chunk_interval_in_snap(&seek_key, None)?
+            .filter(|row| row.start <= offset && row.end >= offset))
+    }
+
+    /// Stored chunk-type intervals overlapping inclusive `[start, end]`, in
+    /// ascending start order.
+    pub fn chunk_intervals_in_range(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+    ) -> eyre::Result<Vec<ChunkIntervalRow>> {
+        if start > end {
+            return Ok(Vec::new());
+        }
+        if start == end {
+            return Ok(self.chunk_interval_at(start)?.into_iter().collect());
+        }
+        let mut rows = self.chunk_intervals_touching(&[(start.0, end.0)])?;
+        rows.retain(|row| row.start <= end && row.end >= start);
+        Ok(rows)
+    }
+
+    /// `true` when every offset in inclusive `[start, end]` is covered by
+    /// stored chunk-type intervals equal to `expected` in this snapshot.
+    pub fn chunk_intervals_cover(
+        &self,
+        start: PartitionChunkOffset,
+        end: PartitionChunkOffset,
+        expected: ChunkIntervalType,
+    ) -> eyre::Result<bool> {
+        if start > end {
+            return Ok(true);
+        }
+        if start == end {
+            return Ok(self
+                .chunk_interval_at(start)?
+                .is_some_and(|row| row.chunk_type == expected));
+        }
+        let rows = self.chunk_intervals_touching(&[(start.0, end.0)])?;
+        let mut covered_until = u64::from(start.0);
+        let target = u64::from(end.0) + 1;
+        for row in rows {
+            if u64::from(row.end.0) < covered_until {
+                continue;
+            }
+            if u64::from(row.start.0) > covered_until {
+                return Ok(false);
+            }
+            if row.chunk_type != expected {
+                return Ok(false);
+            }
+            covered_until = covered_until.max(u64::from(row.end.0) + 1);
+            if covered_until >= target {
+                return Ok(true);
+            }
+        }
+        Ok(covered_until >= target)
+    }
+
+    /// Every data-root row.
+    pub fn data_root_entries(&self) -> eyre::Result<Vec<(DataCommitment, DataRootInfos)>> {
+        let raw = self.collect_raw(Cf::DataRoots, None, |_| Ok(false))?;
+        let mut grouped: BTreeMap<DataCommitment, Vec<DataRootInfo>> = BTreeMap::new();
+        for (key, value) in raw {
+            let (commitment, _) = records::decode_data_root_key(&key)?;
+            let point = records::decode_data_root(&value)?;
+            grouped.entry(commitment).or_default().push(DataRootInfo {
+                start_offset: irys_types::RelativeChunkOffset(point.tx_start),
+                data_size: point.data_size,
+                data_root: DataRoot(H256(point.data_root)),
+            });
+        }
+        Ok(grouped
+            .into_iter()
+            .map(|(root, mut infos)| {
+                infos.sort_unstable();
+                infos.dedup();
+                (root, DataRootInfos(infos))
+            })
+            .collect())
+    }
+}
+
+fn placement_to_interval_row(span: records::PlacementSpan) -> IntervalRow {
+    IntervalRow {
+        start: PartitionChunkOffset(span.start),
+        end: PartitionChunkOffset(span.value.end),
+        tx_path_hash: H256(span.value.data_root),
+    }
 }
 
 fn overlay_pairs(
@@ -6026,24 +5483,17 @@ fn overlay_pairs(
     upper: Option<&[u8]>,
 ) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     let map = &overlay.maps[cf.index()];
-    let mut out = Vec::new();
-    if let Some(start) = start {
-        let start = start.to_vec();
-        for (key, value) in map.range(start..) {
-            if upper.is_some_and(|end| key.as_slice() >= end) {
-                break;
-            }
-            out.push((key.clone(), value.clone()));
-        }
-    } else {
-        for (key, value) in map.iter() {
-            if upper.is_some_and(|end| key.as_slice() >= end) {
-                break;
-            }
-            out.push((key.clone(), value.clone()));
-        }
-    }
-    out
+    let start_bound = match start {
+        Some(key) => std::ops::Bound::Included(key.to_vec()),
+        None => std::ops::Bound::Unbounded,
+    };
+    let end_bound = match upper {
+        Some(key) => std::ops::Bound::Excluded(key.to_vec()),
+        None => std::ops::Bound::Unbounded,
+    };
+    map.range((start_bound, end_bound))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 struct MergeCursor<'a> {
@@ -6070,7 +5520,7 @@ impl<'a> MergeCursor<'a> {
             failed: None,
         };
         cursor.pump_db();
-        cursor.pump_overlay();
+        cursor.ov_next = cursor.overlay.next();
         cursor
     }
 
@@ -6089,339 +5539,74 @@ impl<'a> MergeCursor<'a> {
         }
     }
 
-    fn pump_overlay(&mut self) {
-        self.ov_next = self.overlay.next();
-    }
-
     fn next_kv(&mut self) -> eyre::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        use std::cmp::Ordering;
         loop {
             if let Some(err) = self.failed.take() {
                 return Err(err);
             }
-            let side = match (
-                self.db_next.as_ref().map(|(key, _)| key.as_slice()),
-                self.ov_next.as_ref().map(|(key, _)| key.as_slice()),
+            let ord = match (
+                self.db_next.as_ref().map(|(k, _)| k.as_slice()),
+                self.ov_next.as_ref().map(|(k, _)| k.as_slice()),
             ) {
                 (None, None) => return Ok(None),
-                (Some(_), None) => Side::Db,
-                (None, Some(_)) => Side::Overlay,
-                (Some(db_key), Some(ov_key)) => match ov_key.cmp(db_key) {
-                    std::cmp::Ordering::Less => Side::Overlay,
-                    std::cmp::Ordering::Equal => Side::Both,
-                    std::cmp::Ordering::Greater => Side::Db,
-                },
+                (Some(_), None) => Ordering::Greater,
+                (None, Some(_)) => Ordering::Less,
+                (Some(db_key), Some(ov_key)) => ov_key.cmp(db_key),
             };
-            match side {
-                Side::Db => {
-                    let kv = self.db_next.take().expect("db key is pending");
-                    self.pump_db();
-                    return Ok(Some(kv));
-                }
-                Side::Overlay => {
-                    let (key, value) = self.ov_next.take().expect("overlay key is pending");
-                    self.pump_overlay();
-                    if let Some(value) = value {
-                        return Ok(Some((key, value)));
-                    }
-                }
-                Side::Both => {
-                    self.db_next.take();
-                    self.pump_db();
-                    let (key, value) = self.ov_next.take().expect("overlay key is pending");
-                    self.pump_overlay();
-                    if let Some(value) = value {
-                        return Ok(Some((key, value)));
-                    }
-                }
+            if ord == Ordering::Greater {
+                let kv = self.db_next.take().expect("db key is pending");
+                self.pump_db();
+                return Ok(Some(kv));
+            }
+            if ord == Ordering::Equal {
+                self.db_next.take();
+                self.pump_db();
+            }
+            let (key, value) = self.ov_next.take().expect("overlay key is pending");
+            self.ov_next = self.overlay.next();
+            if let Some(value) = value {
+                return Ok(Some((key, value)));
             }
         }
     }
 }
 
-enum Side {
-    Db,
-    Overlay,
-    Both,
-}
-
-impl SubmoduleRead for Rows<'_> {
-    fn stores_tx_paths(&self) -> bool {
-        false
-    }
-
-    fn stores_offset_crc(&self) -> bool {
-        true
-    }
-
-    fn get_data_path_by_offset(
-        &self,
-        offset: PartitionChunkOffset,
-    ) -> eyre::Result<Option<ChunkDataPath>> {
-        Ok(self.get_offset_meta(offset)?.and_then(|meta| meta.proof))
-    }
-
-    fn get_offset_meta(&self, offset: PartitionChunkOffset) -> eyre::Result<Option<OffsetMeta>> {
-        let key = encode_key(offset);
-        let Some(bytes) = self.get_raw(Cf::OffsetMeta, &key)? else {
-            return Ok(None);
-        };
-        stored_offset_meta(&bytes).map(Some)
-    }
-
-    fn offset_metas_in_range(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<Vec<(PartitionChunkOffset, OffsetMeta)>> {
-        if self.layout != IndexLayout::RocksV1 || start > end {
-            return Ok(Vec::new());
-        }
-        let start_key = encode_key(start);
-        let stored = self.collect_raw(Cf::OffsetMeta, Some(&start_key), |key| {
-            offset_key_ends_span(key, end)
-        })?;
-        let mut rows = Vec::with_capacity(stored.len());
-        for (key, bytes) in stored {
-            let offset = PartitionChunkOffset::decode(&key)?;
-            rows.push((offset, stored_offset_meta(&bytes)?));
-        }
-        Ok(rows)
-    }
-
-    fn offset_crc_missing(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<bool> {
-        self.offset_span_has_hole(start, end, |meta| meta.crc.is_some())
-    }
-
-    fn offset_row_missing(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<bool> {
-        self.offset_span_has_hole(start, end, |_| true)
-    }
-
-    fn get_tx_path_by_offset(&self, _offset: PartitionChunkOffset) -> eyre::Result<Option<TxPath>> {
-        Ok(None)
-    }
-
-    fn get_path_hashes_by_offset(
-        &self,
-        offset: PartitionChunkOffset,
-    ) -> eyre::Result<Option<ChunkPathHashes>> {
-        self.path_hashes_from_row(offset)
-    }
-
-    fn path_hashes_in_inclusive_range(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<Vec<(PartitionChunkOffset, ChunkPathHashes)>> {
-        if start > end {
-            return Ok(Vec::new());
-        }
-
-        self.path_hashes_in_span(start, end)
-    }
-
-    fn first_missing_path_hash_offset(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<Option<PartitionChunkOffset>> {
-        Ok(self
-            .missing_path_hash_ranges(start, end)?
-            .into_iter()
-            .next()
-            .map(|(gap_start, _)| gap_start))
-    }
-
-    fn missing_path_hash_ranges(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<Vec<(PartitionChunkOffset, PartitionChunkOffset)>> {
-        if start >= end {
-            return Ok(Vec::new());
-        }
-        let intervals = self.intervals_touching(start, PartitionChunkOffset(end.0 - 1))?;
-        Ok(coverage_gaps(start, end, &intervals))
-    }
-
-    fn get_full_tx_path(&self, _path_hash: TxPathHash) -> eyre::Result<Option<TxPath>> {
-        Ok(None)
-    }
-
-    fn get_tx_leaf_binding(&self, _path_hash: TxPathHash) -> eyre::Result<Option<TxLeafBinding>> {
-        Ok(None)
-    }
-
-    fn get_data_root_infos_for_commitment(
-        &self,
-        data_commitment: DataCommitment,
-    ) -> eyre::Result<Option<DataRootInfos>> {
-        self.data_root_info_rows(data_commitment)
-    }
-
-    fn get_pending_body_migration(
-        &self,
-        offset: PartitionChunkOffset,
-    ) -> eyre::Result<Option<PendingBodyMigration>> {
-        let key = encode_key(offset);
-
-        Ok(match self.get_raw(Cf::Pending, &key)? {
-            Some(bytes) => Some(records::decode_pending(&bytes)?),
-            None => None,
-        })
-    }
-
-    fn pending_body_migrations_from(
-        &self,
-        start: Option<PartitionChunkOffset>,
-        limit: Option<usize>,
-    ) -> eyre::Result<Vec<(PartitionChunkOffset, PendingBodyMigration)>> {
-        self.pending_rows_from(start, limit)
-    }
-
-    fn has_pending_in_inclusive_range(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<bool> {
-        self.offset_range_has_key(Cf::Pending, start, end)
-    }
-
-    fn tx_interval_overlaps(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<bool> {
-        if start > end {
-            return Ok(false);
-        }
-        let rows = self.intervals_touching(start, end)?;
-        Ok(rows.iter().any(|row| row.start <= end && row.end >= start))
-    }
-
-    fn has_pending_in_ranges(
-        &self,
-        ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
-    ) -> eyre::Result<bool> {
-        self.pending_hit_in_spans(&coalesced_u32_spans(ranges))
-    }
-
-    fn tx_intervals_overlap_ranges(
-        &self,
-        ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
-    ) -> eyre::Result<bool> {
-        self.intervals_overlap_u32_spans(&coalesced_u32_spans(ranges))
-    }
-
-    fn tx_interval_at(&self, offset: PartitionChunkOffset) -> eyre::Result<Option<IntervalRow>> {
-        self.interval_covering(offset)
-    }
-
-    fn interval_data_root(&self, interval: &IntervalRow) -> eyre::Result<H256> {
-        Ok(interval.tx_path_hash)
-    }
-
-    fn interval_data_commitment(&self, interval: &IntervalRow) -> eyre::Result<DataCommitment> {
-        // The interval row keeps the tree root in `tx_path_hash`. The
-        // commitment is on the placement record at the interval start.
-        let key = encode_key(interval.start);
-        let Some(bytes) = self.get_raw(Cf::Interval, &key)? else {
-            eyre::bail!("live interval has no placement record");
-        };
-        let record = records::decode_placement(&bytes)?;
-        Ok(DataCommitment(H256(record.data_commitment)))
-    }
-
-    fn tx_intervals_in_range(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<Vec<IntervalRow>> {
-        self.intervals_overlapping(start, end)
-    }
-
-    fn placement_at(&self, offset: PartitionChunkOffset) -> eyre::Result<Option<Placement>> {
-        self.placement_row_at(offset)
-    }
-
-    fn placements_in_range(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<Vec<Placement>> {
-        self.placement_rows_in_range(start, end)
-    }
-
-    fn placements_for_data_commitment(
-        &self,
-        data_commitment: DataCommitment,
-    ) -> eyre::Result<Vec<Placement>> {
-        self.placements_for_root(data_commitment)
-    }
-
-    fn data_root_entries(&self) -> eyre::Result<Vec<(DataCommitment, DataRootInfos)>> {
-        self.all_data_root_rows()
-    }
-}
-
-/// `Batch` reads through its overlay. Two interval queries name the row helper.
+/// `RocksWrite` reads through its overlay.
 macro_rules! impl_batch_read {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
-        impl SubmoduleRead for Batch<'_> {
+        impl RocksWrite<'_> {
             $(
-                fn $name(&self, $($arg: $ty),*) -> $ret {
+                pub fn $name(&self, $($arg: $ty),*) -> $ret {
                     self.rows().$name($($arg),*)
                 }
             )*
-
-            fn tx_interval_at(
-                &self,
-                offset: PartitionChunkOffset,
-            ) -> eyre::Result<Option<IntervalRow>> {
-                self.rows().interval_covering(offset)
-            }
-
-            fn tx_intervals_in_range(
-                &self,
-                start: PartitionChunkOffset,
-                end: PartitionChunkOffset,
-            ) -> eyre::Result<Vec<IntervalRow>> {
-                self.rows().intervals_overlapping(start, end)
-            }
         }
     };
 }
 
 impl_batch_read! {
-    stores_tx_paths() -> bool;
+    chunk_intervals() -> eyre::Result<Vec<ChunkIntervalRow>>;
+    chunk_interval_at(offset: PartitionChunkOffset) -> eyre::Result<Option<ChunkIntervalRow>>;
+    chunk_intervals_in_range(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Vec<ChunkIntervalRow>>;
+    chunk_intervals_cover(start: PartitionChunkOffset, end: PartitionChunkOffset, expected: ChunkIntervalType) -> eyre::Result<bool>;
+    tx_interval_at(offset: PartitionChunkOffset) -> eyre::Result<Option<IntervalRow>>;
+    tx_intervals_in_range(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Vec<IntervalRow>>;
     interval_data_root(interval: &IntervalRow) -> eyre::Result<H256>;
     interval_data_commitment(interval: &IntervalRow) -> eyre::Result<DataCommitment>;
-    stores_offset_crc() -> bool;
     get_data_path_by_offset(offset: PartitionChunkOffset) -> eyre::Result<Option<ChunkDataPath>>;
     get_offset_meta(offset: PartitionChunkOffset) -> eyre::Result<Option<OffsetMeta>>;
+    has_offset_meta(offset: PartitionChunkOffset) -> eyre::Result<bool>;
+    offset_meta_presence(sorted_offsets: &[PartitionChunkOffset]) -> eyre::Result<Vec<bool>>;
     offset_metas_in_range(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Vec<(PartitionChunkOffset, OffsetMeta)>>;
     offset_crc_missing(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<bool>;
     offset_row_missing(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<bool>;
-    get_tx_path_by_offset(offset: PartitionChunkOffset) -> eyre::Result<Option<TxPath>>;
     get_path_hashes_by_offset(offset: PartitionChunkOffset) -> eyre::Result<Option<ChunkPathHashes>>;
     path_hashes_in_inclusive_range(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Vec<(PartitionChunkOffset, ChunkPathHashes)>>;
     first_missing_path_hash_offset(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Option<PartitionChunkOffset>>;
     missing_path_hash_ranges(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Vec<(PartitionChunkOffset, PartitionChunkOffset)>>;
-    get_full_tx_path(path_hash: TxPathHash) -> eyre::Result<Option<TxPath>>;
-    get_tx_leaf_binding(path_hash: TxPathHash) -> eyre::Result<Option<TxLeafBinding>>;
     get_data_root_infos_for_commitment(data_commitment: DataCommitment) -> eyre::Result<Option<DataRootInfos>>;
-    get_pending_body_migration(offset: PartitionChunkOffset) -> eyre::Result<Option<PendingBodyMigration>>;
-    pending_body_migrations_from(start: Option<PartitionChunkOffset>, limit: Option<usize>) -> eyre::Result<Vec<(PartitionChunkOffset, PendingBodyMigration)>>;
-    has_pending_in_inclusive_range(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<bool>;
     tx_interval_overlaps(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<bool>;
-    has_pending_in_ranges(ranges: &[(PartitionChunkOffset, PartitionChunkOffset)]) -> eyre::Result<bool>;
     tx_intervals_overlap_ranges(ranges: &[(PartitionChunkOffset, PartitionChunkOffset)]) -> eyre::Result<bool>;
     data_root_entries() -> eyre::Result<Vec<(DataCommitment, DataRootInfos)>>;
     placement_at(offset: PartitionChunkOffset) -> eyre::Result<Option<Placement>>;
@@ -6436,8 +5621,8 @@ fn warn_uncovered_proof(offset: PartitionChunkOffset) {
     );
 }
 
-impl SubmoduleWrite for Batch<'_> {
-    fn add_full_data_path(
+impl RocksWrite<'_> {
+    pub fn add_full_data_path(
         &mut self,
         offset: PartitionChunkOffset,
         data_path: ChunkDataPath,
@@ -6470,12 +5655,7 @@ impl SubmoduleWrite for Batch<'_> {
         Ok(())
     }
 
-    fn add_full_tx_path(&mut self, _path_hash: TxPathHash, _tx_path: TxPath) -> eyre::Result<()> {
-        // RocksDB v1 stores no tx path. The placement data root is the binding.
-        Ok(())
-    }
-
-    fn add_tx_leaf_binding(
+    pub fn add_tx_leaf_binding(
         &mut self,
         path_hash: TxPathHash,
         binding: &TxLeafBinding,
@@ -6486,25 +5666,7 @@ impl SubmoduleWrite for Batch<'_> {
         Ok(())
     }
 
-    fn add_data_path_hash_to_offset_index(
-        &mut self,
-        _offset: PartitionChunkOffset,
-        _path_hash: Option<ChunkPathHash>,
-    ) -> eyre::Result<()> {
-        // RocksDB v1 has no path-hash family. A proof in the offset row is the
-        // presence bit. A checksum-only row is not.
-        Ok(())
-    }
-
-    fn add_tx_path_hash_to_offset_index(
-        &mut self,
-        offset: PartitionChunkOffset,
-        path_hash: Option<TxPathHash>,
-    ) -> eyre::Result<()> {
-        self.assign_placement(offset, offset, path_hash)
-    }
-
-    fn add_tx_path_hash_to_offset_range(
+    pub fn add_tx_path_hash_to_offset_range(
         &mut self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
@@ -6513,7 +5675,7 @@ impl SubmoduleWrite for Batch<'_> {
         self.assign_placement(start, end, path_hash)
     }
 
-    fn write_data_path_updates(
+    pub fn write_data_path_updates(
         &mut self,
         mut updates: Vec<(PartitionChunkOffset, ChunkPathHash, ChunkDataPath)>,
     ) -> eyre::Result<Vec<PartitionChunkOffset>> {
@@ -6522,9 +5684,7 @@ impl SubmoduleWrite for Batch<'_> {
         for (offset, _path_hash, data_path) in updates {
             // The hash is not stored. A proof with no interval is dropped.
             // `add_full_data_path` would warn again for the same offset.
-            if self.layout == IndexLayout::RocksV1
-                && self.rows().interval_covering(offset)?.is_none()
-            {
+            if self.rows().interval_covering(offset)?.is_none() {
                 warn_uncovered_proof(offset);
                 uncovered.push(offset);
                 continue;
@@ -6534,7 +5694,7 @@ impl SubmoduleWrite for Batch<'_> {
         Ok(uncovered)
     }
 
-    fn write_packed_offset_rows(
+    pub fn write_packed_offset_rows(
         &mut self,
         rows: Vec<PackedOffsetRow>,
     ) -> eyre::Result<Vec<PartitionChunkOffset>> {
@@ -6556,7 +5716,7 @@ impl SubmoduleWrite for Batch<'_> {
         Ok(uncovered)
     }
 
-    fn set_path_hashes_by_offset(
+    pub fn set_path_hashes_by_offset(
         &mut self,
         offset: PartitionChunkOffset,
         path_hashes: ChunkPathHashes,
@@ -6565,11 +5725,11 @@ impl SubmoduleWrite for Batch<'_> {
         self.assign_placement(offset, offset, path_hashes.tx_path_hash)
     }
 
-    fn del_path_hashes_by_offset(&mut self, offset: PartitionChunkOffset) -> eyre::Result<()> {
+    pub fn del_path_hashes_by_offset(&mut self, offset: PartitionChunkOffset) -> eyre::Result<()> {
         self.clear_paths_in_inclusive_range(offset, offset)
     }
 
-    fn clear_paths_in_inclusive_range(
+    pub fn clear_paths_in_inclusive_range(
         &mut self,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
@@ -6580,20 +5740,11 @@ impl SubmoduleWrite for Batch<'_> {
         self.assign_placement(start, end, None)?;
 
         // `delete_offset_range` hides these keys from a later read.
-        // Pending stays. The caller purges it in its own commit.
         self.delete_offset_range(Cf::OffsetMeta, start, end)?;
         Ok(())
     }
 
-    fn set_data_root_infos_for_commitment(
-        &mut self,
-        data_commitment: DataCommitment,
-        infos: DataRootInfos,
-    ) -> eyre::Result<()> {
-        self.replace_infos(data_commitment, &infos)
-    }
-
-    fn add_data_root_info_at(
+    pub fn add_data_root_info_at(
         &mut self,
         start: PartitionChunkOffset,
         data_commitment: DataCommitment,
@@ -6613,11 +5764,7 @@ impl SubmoduleWrite for Batch<'_> {
         self.fill_info_at(start.0, info)
     }
 
-    fn intervals_own_data_root_rows(&self) -> bool {
-        self.layout == IndexLayout::RocksV1
-    }
-
-    fn add_data_root_info(
+    pub fn add_data_root_info(
         &mut self,
         data_commitment: DataCommitment,
         info: &DataRootInfo,
@@ -6625,55 +5772,101 @@ impl SubmoduleWrite for Batch<'_> {
         self.fill_info(data_commitment, info)
     }
 
-    fn add_pending_body_migration(
-        &mut self,
-        offset: PartitionChunkOffset,
-        job: &PendingBodyMigration,
-    ) -> eyre::Result<()> {
-        let key = encode_key(offset);
-
-        self.put_bytes(Cf::Pending, &key, records::encode_pending(job).to_vec());
-
-        Ok(())
-    }
-
-    fn del_pending_body_migration(&mut self, offset: PartitionChunkOffset) -> eyre::Result<bool> {
-        let existed = self.rows().get_pending_body_migration(offset)?.is_some();
-        if existed {
-            self.delete(Cf::Pending, &encode_key(offset));
-        }
-        Ok(existed)
-    }
-
-    fn del_pending_body_migrations_in_range(
-        &mut self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<usize> {
-        // The key is the offset. One `DeleteRange` covers `[start, end]`.
-        // The count is keys only. The job value is not read.
-        let removed = self.rows().count_offset_keys(Cf::Pending, start, end)?;
-        if removed > 0 {
-            self.delete_offset_range(Cf::Pending, start, end)?;
-        }
-        Ok(removed)
-    }
-
-    fn del_pending_body_migrations_in_ranges(
-        &mut self,
-        ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
-    ) -> eyre::Result<usize> {
-        self.delete_offset_spans(Cf::Pending, ranges)
-    }
-
-    fn clear_tx_coverage_in_ranges(
+    pub fn clear_tx_coverage_in_ranges(
         &mut self,
         ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
     ) -> eyre::Result<()> {
         self.clear_placement_spans(ranges)
     }
 
-    fn clear(&mut self) -> eyre::Result<()> {
+    /// Ensure `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` is set in `FeatureFlags`
+    /// atomically within the current write batch.
+    fn mark_chunk_intervals_authority(&mut self) -> eyre::Result<()> {
+        if self.chunk_intervals_authority_known && !self.overlay.cleared[Cf::Metadata.index()] {
+            return Ok(());
+        }
+        let key = encode_key(MetadataKey::FeatureFlags);
+        let mut flags = match self.rows().get_raw(Cf::Metadata, &key)? {
+            Some(bytes) => parse_feature_flags(&bytes)?,
+            None => FeatureBits {
+                compat: 0,
+                ro_compat: 0,
+                incompat: 0,
+            },
+        };
+        if (flags.incompat & ROCKS_V1_INCOMPAT_CHUNK_INTERVALS) == 0 {
+            flags.incompat |= ROCKS_V1_INCOMPAT_CHUNK_INTERVALS;
+            self.put_bytes(Cf::Metadata, &key, encode_feature_flags(&flags).to_vec());
+        }
+        self.chunk_intervals_authority_known = true;
+        self.marked_chunk_intervals_authority = true;
+        Ok(())
+    }
+
+    /// Update chunk-type intervals over the inclusive `(start, end, chunk_type)`
+    /// spans in `updates`. Only overlapping and adjacent interval rows in
+    /// `Cf::Metadata` are read and rewritten.
+    pub fn set_chunk_interval_spans(
+        &mut self,
+        updates: &[(
+            PartitionChunkOffset,
+            PartitionChunkOffset,
+            ChunkIntervalType,
+        )],
+    ) -> eyre::Result<()> {
+        let u32_updates: Vec<(u32, u32, ChunkIntervalType)> = updates
+            .iter()
+            .filter(|(start, end, _)| start <= end)
+            .map(|(start, end, chunk_type)| (start.0, end.0, *chunk_type))
+            .collect();
+        if u32_updates.is_empty() {
+            return Ok(());
+        }
+        let spans = coalesced_u32_spans(
+            &u32_updates
+                .iter()
+                .map(|&(s, e, _)| (PartitionChunkOffset(s), PartitionChunkOffset(e)))
+                .collect::<Vec<_>>(),
+        );
+        let existing = self.rows().chunk_intervals_touching(&spans)?;
+        let (delete, put) = records::plan_chunk_intervals(&existing, &u32_updates);
+        for start in delete {
+            self.delete(Cf::Metadata, &records::chunk_interval_key(start));
+        }
+        for row in put {
+            self.put_bytes(
+                Cf::Metadata,
+                &records::chunk_interval_key(row.start.0),
+                records::encode_chunk_interval_value(row.end.0, row.chunk_type).to_vec(),
+            );
+        }
+        self.mark_chunk_intervals_authority()?;
+        Ok(())
+    }
+
+    /// Replace every stored chunk-type interval row with `rows`.
+    ///
+    /// Validates `rows` before mutating the overlay so inverted, duplicate-start,
+    /// or overlapping intervals fail cleanly without partial overlay edits.
+    /// Always stamps `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` (including for an
+    /// empty replacement image after full partition truncation).
+    pub fn replace_chunk_intervals(&mut self, rows: &[ChunkIntervalRow]) -> eyre::Result<()> {
+        let coalesced = records::validate_and_coalesce_chunk_intervals(rows.to_vec())?;
+        self.overlay.chunk_intervals_cleared = true;
+        self.overlay.maps[Cf::Metadata.index()]
+            .retain(|key, _| !records::has_chunk_interval_prefix(key));
+        for row in coalesced {
+            self.put_bytes(
+                Cf::Metadata,
+                &records::chunk_interval_key(row.start.0),
+                records::encode_chunk_interval_value(row.end.0, row.chunk_type).to_vec(),
+            );
+        }
+        self.mark_chunk_intervals_authority()?;
+        Ok(())
+    }
+
+    pub fn clear(&mut self) -> eyre::Result<()> {
         for cf in families() {
             if matches!(cf, Cf::Metadata) {
                 continue;
@@ -6682,6 +5875,9 @@ impl SubmoduleWrite for Batch<'_> {
             self.overlay.maps[cf.index()].clear();
             self.overlay.deleted_ranges[cf.index()].clear();
         }
+        self.overlay.chunk_intervals_cleared = true;
+        self.overlay.maps[Cf::Metadata.index()]
+            .retain(|key, _| !records::has_chunk_interval_prefix(key));
 
         // The next assignment may name a different partition. The packing
         // record stays: reset does not change the miner or the chain.
@@ -6690,7 +5886,7 @@ impl SubmoduleWrite for Batch<'_> {
         Ok(())
     }
 
-    fn note_placement_origin(
+    pub fn note_placement_origin(
         &mut self,
         ledger: u32,
         block_height: u64,
@@ -6709,7 +5905,6 @@ impl SubmoduleWrite for Batch<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::submodule::SubmoduleIndex;
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::{DataCommitment, DataRoot};
     use irys_types::{H256, RelativeChunkOffset};
@@ -6788,81 +5983,6 @@ mod tests {
     }
 
     #[test]
-    fn many_disjoint_spans_share_one_pending_pass() -> eyre::Result<()> {
-        let n = 2_000_u32;
-        let dir = temp_dir("submodule_span_pass");
-        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
-        store.disable_auto_compaction()?;
-        let job = PendingBodyMigration {
-            data_commitment: DataCommitment(H256::repeat_byte(1)),
-            data_root: DataRoot(H256::repeat_byte(1)),
-            data_size: 32,
-            start_offset: RelativeChunkOffset(0),
-            block_height: 1,
-            attempts: 0,
-        };
-        let survivor = PartitionChunkOffset::from(n * 2 + 3);
-        store.update(|tx| {
-            tx.add_pending_body_migration(survivor, &job)?;
-            for i in 0..n {
-                tx.add_pending_body_migration(PartitionChunkOffset::from(i * 2), &job)?;
-            }
-            Ok(())
-        })?;
-        let plant = Instant::now();
-        store.update(|tx| {
-            for i in 0..n {
-                let offset = PartitionChunkOffset::from(i * 2);
-                tx.del_pending_body_migrations_in_range(offset, offset)?;
-            }
-            Ok(())
-        })?;
-        let plant_elapsed = plant.elapsed();
-        eprintln!("plant {n} single-key range tombstones took {plant_elapsed:?}");
-        store.flush_memtables()?;
-        assert!(
-            store
-                .view(|tx| tx.get_pending_body_migration(survivor))?
-                .is_some(),
-            "a key outside every span stays"
-        );
-
-        let misses: Vec<_> = (0..n)
-            .map(|i| {
-                let offset = PartitionChunkOffset::from(i * 2 + 1);
-                (offset, offset)
-            })
-            .collect();
-        let started = Instant::now();
-        let hit = store.view(|tx| tx.has_pending_in_ranges(&misses))?;
-        let batched = started.elapsed();
-        eprintln!(
-            "has_pending_in_ranges {n} misses over {n} tombstones took {batched:?} hit={hit}"
-        );
-        assert!(!hit);
-        assert!(batched < Duration::from_secs(8), "{batched:?}");
-
-        let sample = 400_u32;
-        let started = Instant::now();
-        let mut seen = 0_u32;
-        store.view(|tx| {
-            for i in 0..sample {
-                let offset = PartitionChunkOffset::from(i * 2 + 1);
-                if tx.has_pending_in_inclusive_range(offset, offset)? {
-                    seen = seen.saturating_add(1);
-                }
-            }
-            Ok(())
-        })?;
-        let per_span = started.elapsed();
-        eprintln!(
-            "has_pending_in_inclusive_range x{sample} over {n} tombstones took {per_span:?} hits={seen}"
-        );
-        assert_eq!(seen, 0);
-        Ok(())
-    }
-
-    #[test]
     fn reopen_reads_the_row_and_keeps_the_schema_across_clear() -> eyre::Result<()> {
         let dir = temp_dir("submodule_rocks_reopen");
         let path = dir.path().join("index");
@@ -6870,7 +5990,7 @@ mod tests {
         let root = H256::repeat_byte(2);
         {
             let store = RocksSubmoduleStore::open(&path)?;
-            place_span(&store, 0, 7, root, 0, 1, 0, &[3], None)?;
+            place_span(&store, 0, 7, root, 0, 1, 0, &[3])?;
             assert_eq!(
                 store
                     .view(|tx| tx.get_path_hashes_by_offset(offset))?
@@ -6880,8 +6000,10 @@ mod tests {
         }
         {
             let store = RocksSubmoduleStore::open(&path)?;
-            store.update(|tx| tx.clear())?;
-            let payload = store.schema_bytes()?.expect("schema row");
+            store.clear()?;
+            let payload = store
+                .read_raw_metadata(MetadataKey::DBSchemaVersion)?
+                .expect("schema row");
             assert_eq!(payload, SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes());
             assert!(
                 store
@@ -6889,7 +6011,7 @@ mod tests {
                     .is_none()
             );
         }
-        let store = SubmoduleIndex::open_rocks(&path)?;
+        let store = RocksSubmoduleStore::open(&path)?;
         assert!(
             store
                 .view(|tx| tx.get_path_hashes_by_offset(offset))?
@@ -6909,25 +6031,23 @@ mod tests {
         let dir = temp_dir("submodule_rocks_one_open");
         let path = dir.path().join("index");
         let writer = RocksSubmoduleStore::open(&path)?;
-        let read_only = RocksSubmoduleStore::open_read_only(&path).unwrap_err();
-        assert_live_open_refused(&read_only);
         let writable = RocksSubmoduleStore::open(&path).unwrap_err();
         assert_live_open_refused(&writable);
         // A clone is the same handle. Dropping one side must not allow a
         // second open while the other side is still live.
         let cloned = writer.clone();
         drop(writer);
-        let still_live = RocksSubmoduleStore::open_read_only(&path).unwrap_err();
+        let still_live = RocksSubmoduleStore::open(&path).unwrap_err();
         assert_live_open_refused(&still_live);
         drop(cloned);
         let other = dir.path().join("other");
         let second = RocksSubmoduleStore::open(&other)?;
         drop(second);
-        let reader = RocksSubmoduleStore::open_read_only(&path)?;
-        let payload = reader.schema_bytes()?.expect("schema row");
-        assert_eq!(payload, SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes());
-        drop(reader);
         let reopened = RocksSubmoduleStore::open(&path)?;
+        let payload = reopened
+            .read_raw_metadata(MetadataKey::DBSchemaVersion)?
+            .expect("schema row");
+        assert_eq!(payload, SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes());
         drop(reopened);
         Ok(())
     }
@@ -6965,7 +6085,7 @@ mod tests {
         // path already refuses this. The rename below is a different path.
         let same = dir.path().join("same-link");
         std::os::unix::fs::symlink(&rocks, &same)?;
-        assert_live_open_refused(&RocksSubmoduleStore::open_read_only(&same).unwrap_err());
+        assert_live_open_refused(&RocksSubmoduleStore::open(&same).unwrap_err());
 
         let moved = dir.path().join("rocks-moved");
         fs::rename(&rocks, &moved)?;
@@ -6994,7 +6114,7 @@ mod tests {
         }
 
         let stats_before = claim_directory_stats();
-        match RocksSubmoduleStore::open_read_only(&moved) {
+        match RocksSubmoduleStore::open(&moved) {
             Ok(reader) => {
                 drop(reader);
                 eyre::bail!(
@@ -7011,7 +6131,7 @@ mod tests {
         assert_eq!(dir_names(&moved)?, before);
 
         let stats_before = claim_directory_stats();
-        match RocksSubmoduleStore::open_read_only(&link) {
+        match RocksSubmoduleStore::open(&link) {
             Ok(reader) => {
                 drop(reader);
                 eyre::bail!(
@@ -7029,12 +6149,10 @@ mod tests {
 
         let stats_before = claim_directory_stats();
         assert_live_open_refused(
-            &RocksSubmoduleStore::open_read_only(moved.join(".")).expect_err("dot path"),
+            &RocksSubmoduleStore::open(moved.join(".")).expect_err("dot path"),
         );
         assert_one_claim_stat(stats_before);
-        assert_live_open_refused(
-            &RocksSubmoduleStore::open_read_only(&via_dotdot).expect_err("dotdot path"),
-        );
+        assert_live_open_refused(&RocksSubmoduleStore::open(&via_dotdot).expect_err("dotdot path"));
         assert_eq!(dir_names(&moved)?, before);
 
         let sibling = dir.path().join("sibling");
@@ -7049,11 +6167,11 @@ mod tests {
         let cloned = store.clone();
         assert_eq!(claim_directory_stats(), stats_before);
         drop(store);
-        assert_live_open_refused(&RocksSubmoduleStore::open_read_only(&link).unwrap_err());
+        assert_live_open_refused(&RocksSubmoduleStore::open(&link).unwrap_err());
         drop(cloned);
         drop(extras);
 
-        let reader = RocksSubmoduleStore::open_read_only(&link)?;
+        let reader = RocksSubmoduleStore::open(&link)?;
         for offset in 0..6 {
             assert!(
                 path_hashes_at(&reader, offset)?.is_some(),
@@ -7067,7 +6185,7 @@ mod tests {
         put_offset(&fresh, 0, 1)?;
         assert!(path_hashes_at(&fresh, 0)?.is_some());
         drop(fresh);
-        let again = RocksSubmoduleStore::open_read_only(&moved)?;
+        let again = RocksSubmoduleStore::open(&moved)?;
         for offset in 0..6 {
             assert!(
                 path_hashes_at(&again, offset)?.is_some(),
@@ -7075,105 +6193,6 @@ mod tests {
             );
         }
         drop(again);
-        Ok(())
-    }
-
-    /// Production abandon parks the live directory and forgets the handle.
-    /// The claim key stays the path from open. A symlink whose name is not
-    /// the scratch name must not reach RocksDB, and the error drop must not
-    /// rewrite the parked manifest. A sibling directory still opens.
-    #[test]
-    fn probe_claim_parked_scratch_alias() -> eyre::Result<()> {
-        let dir = temp_dir("probe_claim_park");
-        let rocks = dir.path().join("rocks");
-        fs::create_dir(&rocks)?;
-        let store = RocksSubmoduleStore::open_converting(&rocks)?;
-        store.disable_auto_compaction()?;
-        put_offset(&store, 0, 7)?;
-        flush_every_family(&store)?;
-        let _stop = set_close_scratch_stop(CloseScratchStop::Rename);
-        let err = close_without_touching_directory(store, &rocks).unwrap_err();
-        let parked_err = format!("{err:#}");
-        assert!(parked_err.contains("stopped refused close"), "{parked_err}");
-        let names = dir_names(dir.path())?;
-        let scratch_name = names
-            .iter()
-            .find(|name| name.contains(".close-scratch-") && !name.ends_with("marker"))
-            .cloned()
-            .ok_or_else(|| eyre::eyre!("no scratch dir in {names:?}"))?;
-        let scratch = dir.path().join(&scratch_name);
-        let link = dir.path().join("scratch-alias");
-        std::os::unix::fs::symlink(&scratch, &link)?;
-        let before = dir_names(&scratch)?;
-
-        let read_only = RocksSubmoduleStore::open_read_only(&link).unwrap_err();
-        let read_only_text = format!("{read_only:#}");
-        assert!(read_only_text.contains("no SCHEMA"), "{read_only_text}");
-        assert!(
-            !read_only_text.contains("Corruption") && !read_only_text.contains("No such file"),
-            "{read_only_text}"
-        );
-        assert_eq!(dir_names(&scratch)?, before);
-
-        // The forgotten claim blocks one inode. Another directory still opens.
-        let sibling = dir.path().join("sibling");
-        let other = RocksSubmoduleStore::open(&sibling)?;
-        put_offset(&other, 2, 2)?;
-        assert!(path_hashes_at(&other, 2)?.is_some());
-        drop(other);
-        let sibling_reader = RocksSubmoduleStore::open_read_only(&sibling)?;
-        assert!(path_hashes_at(&sibling_reader, 2)?.is_some());
-        drop(sibling_reader);
-
-        let direct = RocksSubmoduleStore::open_converting(&scratch).unwrap_err();
-        let direct_text = format!("{direct:#}");
-        assert!(direct_text.contains("close scratch"), "{direct_text}");
-        assert_eq!(dir_names(&scratch)?, before, "{direct_text}");
-
-        let via_dot = RocksSubmoduleStore::open_converting(scratch.join(".")).unwrap_err();
-        let via_dot_text = format!("{via_dot:#}");
-        assert!(
-            via_dot_text.contains("already open in this process")
-                || via_dot_text.contains("close scratch"),
-            "{via_dot_text}"
-        );
-        assert!(!via_dot_text.contains("LOCK is held"), "{via_dot_text}");
-        assert_eq!(dir_names(&scratch)?, before, "{via_dot_text}");
-
-        let stats_before = claim_directory_stats();
-        let converting = RocksSubmoduleStore::open_converting(&link);
-        let converting_text = match &converting {
-            Ok(_) => "ok".to_owned(),
-            Err(err) => format!("{err:#}"),
-        };
-        let after_converting = dir_names(&scratch)?;
-        assert_eq!(
-            after_converting, before,
-            "converting alias reached rocksdb and rewrote the parked directory: {converting_text}"
-        );
-        assert!(
-            converting_text.contains("already open in this process"),
-            "{converting_text}"
-        );
-        assert_one_claim_stat(stats_before);
-        assert!(
-            !converting_text.contains("Corruption") && !converting_text.contains("No such file"),
-            "{converting_text}"
-        );
-
-        let writable = RocksSubmoduleStore::open(&link).unwrap_err();
-        assert_live_open_refused(&writable);
-        assert_eq!(dir_names(&scratch)?, before);
-
-        // The old spelling is marker-blocked. It must not create a new database.
-        assert!(!rocks.exists());
-        let old = RocksSubmoduleStore::open(&rocks).unwrap_err();
-        let old_text = format!("{old:#}");
-        assert!(
-            old_text.contains("close scratch") || old_text.contains("already open in this process"),
-            "{old_text}"
-        );
-        assert!(!rocks.join("CURRENT").exists(), "{old_text}");
         Ok(())
     }
 
@@ -7197,7 +6216,7 @@ mod tests {
         put_offset(&opened, 0, 4)?;
         assert_live_open_refused(&RocksSubmoduleStore::open(&via_real).unwrap_err());
 
-        let parent_reader = RocksSubmoduleStore::open_read_only(&parent)?;
+        let parent_reader = RocksSubmoduleStore::open(&parent)?;
         assert!(path_hashes_at(&parent_reader, 3)?.is_some());
         drop(parent_reader);
 
@@ -7208,11 +6227,11 @@ mod tests {
         drop(other);
 
         drop(opened);
-        let reader = RocksSubmoduleStore::open_read_only(&via_real)?;
+        let reader = RocksSubmoduleStore::open(&via_real)?;
         assert!(path_hashes_at(&reader, 0)?.is_some());
         drop(reader);
         drop(RocksSubmoduleStore::open(&via_link)?);
-        let parent_again = RocksSubmoduleStore::open_read_only(&parent_link)?;
+        let parent_again = RocksSubmoduleStore::open(&parent_link)?;
         assert!(path_hashes_at(&parent_again, 3)?.is_some());
         drop(parent_again);
         Ok(())
@@ -7380,12 +6399,6 @@ mod tests {
         );
 
         delete_metadata_bytes(&path, &FEATURE_FLAGS_KEY)?;
-        drop(RocksSubmoduleStore::open_read_only(&path)?);
-        assert_eq!(
-            read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
-            None
-        );
-
         drop(RocksSubmoduleStore::open(&path)?);
         assert_eq!(
             read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
@@ -7504,15 +6517,10 @@ mod tests {
             Some(payload.to_vec()),
             "the refused open must not rewrite the family"
         );
-        drop(RocksSubmoduleStore::open_read_only(&path)?);
-        assert_eq!(
-            read_only_value(&path, family, b"k")?,
-            Some(payload.to_vec())
-        );
         Ok(())
     }
 
-    /// Any incompat bit this binary does not define refuses read and write.
+    /// Any incompat bit this binary does not define refuses open.
     /// The stored bytes stay.
     #[test]
     fn unknown_incompat_bit_refuses_and_keeps_the_row() -> eyre::Result<()> {
@@ -7530,19 +6538,10 @@ mod tests {
             read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
             Some(flags.to_vec())
         );
-
-        let err = RocksSubmoduleStore::open_read_only(&path).unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("too old"), "{text}");
-        assert!(text.contains("incompatible feature bits 3 (0x8)"), "{text}");
-        assert_eq!(
-            read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
-            Some(flags.to_vec())
-        );
         Ok(())
     }
 
-    /// An unknown ro_compat bit refuses a writable open and still allows read-only.
+    /// An unknown ro_compat bit refuses a writable open.
     #[test]
     fn unknown_ro_compat_bit_refuses_writable_open_only() -> eyre::Result<()> {
         let dir = temp_dir("submodule_rocks_ro_compat");
@@ -7558,12 +6557,6 @@ mod tests {
             text.contains("read-only compatible feature bits 0 (0x1)"),
             "{text}"
         );
-        assert_eq!(
-            read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
-            Some(flags.to_vec())
-        );
-
-        drop(RocksSubmoduleStore::open_read_only(&path)?);
         assert_eq!(
             read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
             Some(flags.to_vec())
@@ -7644,7 +6637,6 @@ mod tests {
     }
 
     /// An unknown ro_compat bit refuses a writable open the same way.
-    /// Read-only open stays allowed and also leaves the log in place.
     #[test]
     fn refused_ro_compat_open_keeps_the_wal() -> eyre::Result<()> {
         let dir = temp_dir("submodule_rocks_ro_compat_wal");
@@ -7653,9 +6645,6 @@ mod tests {
         let flags = feature_flag_bytes(0, 1, 0);
         put_metadata_bytes(&path, &FEATURE_FLAGS_KEY, &flags)?;
         assert_refused_open_keeps_recovery_files(&path, "read-only compatible feature bits")?;
-        let before = recovery_snapshot(&path)?;
-        drop(RocksSubmoduleStore::open_read_only(&path)?);
-        assert_same_recovery_files(&before, &recovery_snapshot(&path)?);
         assert_eq!(
             read_only_value(&path, "Metadata", &FEATURE_FLAGS_KEY)?,
             Some(flags.to_vec())
@@ -7701,7 +6690,7 @@ mod tests {
     fn assert_incomplete_open_refused(path: &Path) -> eyre::Result<()> {
         let err = RocksSubmoduleStore::open(path).unwrap_err();
         let text = format!("{err:#}");
-        assert!(text.contains("with --replace-incomplete"), "{text}");
+        assert!(text.contains("incomplete"), "{text}");
         assert!(text.contains("SCHEMA"), "{text}");
         Ok(())
     }
@@ -7785,7 +6774,7 @@ mod tests {
         let offset = PartitionChunkOffset::from(4);
         {
             let store = RocksSubmoduleStore::open(&path)?;
-            place_span(&store, 0, 7, H256::repeat_byte(4), 0, 1, 0, &[4], None)?;
+            place_span(&store, 0, 7, H256::repeat_byte(4), 0, 1, 0, &[4])?;
             store.flush_memtables()?;
             assert!(
                 store
@@ -7814,10 +6803,6 @@ mod tests {
         assert!(text.contains("CURRENT"), "{text}");
         assert!(text.contains("Restore"), "{text}");
         assert!(!path.join("CURRENT").is_file());
-        assert_eq!(fs::read(path.join(&manifest_name))?, manifest);
-        let err = RocksSubmoduleStore::open_read_only(&path).unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("not a new database"), "{text}");
         assert_eq!(fs::read(path.join(&manifest_name))?, manifest);
 
         fs::write(path.join("CURRENT"), &current)?;
@@ -7916,17 +6901,6 @@ mod tests {
                     data_root: DataRoot(data_root),
                 },
             )?;
-            tx.add_pending_body_migration(
-                PartitionChunkOffset::from(3),
-                &PendingBodyMigration {
-                    data_commitment: DataCommitment(data_root),
-                    data_root: DataRoot(data_root),
-                    data_size: 64,
-                    start_offset: RelativeChunkOffset(0),
-                    block_height: 1,
-                    attempts: 0,
-                },
-            )?;
             Ok(())
         })?;
         for start in (0..ROWS).step_by(20_000) {
@@ -7945,14 +6919,13 @@ mod tests {
             })?;
         }
         store.update(|tx| {
-            tx.add_full_tx_path(tx_hash, vec![9_u8; 64 * 1024])?;
             tx.add_full_data_path(PartitionChunkOffset::from(0), vec![7_u8; 256 * 1024])?;
             Ok(())
         })?;
         assert!(store.cf_key_count(Cf::OffsetMeta)? >= usize::try_from(ROWS)?);
 
         let started = std::time::Instant::now();
-        store.update(|tx| tx.clear())?;
+        store.clear()?;
         let elapsed = started.elapsed();
         assert!(
             elapsed < std::time::Duration::from_secs(5),
@@ -7966,7 +6939,9 @@ mod tests {
             assert_eq!(store.cf_key_count(cf)?, 0, "{}", cf.name());
         }
         assert_eq!(store.cf_key_count(Cf::Metadata)?, 2);
-        let payload = store.schema_bytes()?.expect("schema row");
+        let payload = store
+            .read_raw_metadata(MetadataKey::DBSchemaVersion)?
+            .expect("schema row");
         assert_eq!(payload, SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes());
         assert!(
             store
@@ -7978,15 +6953,9 @@ mod tests {
                 .view(|tx| tx.get_data_path_by_offset(PartitionChunkOffset::from(0)))?
                 .is_none()
         );
-        assert!(store.view(|tx| tx.get_full_tx_path(tx_hash))?.is_none());
         assert!(
             store
                 .view(|tx| tx.get_data_root_infos_for_commitment(DataCommitment(data_root)))?
-                .is_none()
-        );
-        assert!(
-            store
-                .view(|tx| tx.get_pending_body_migration(PartitionChunkOffset::from(3)))?
                 .is_none()
         );
         assert_eq!(store.interval_row_count()?, 0);
@@ -7996,7 +6965,9 @@ mod tests {
         assert_eq!(store.cf_key_count(Cf::OffsetMeta)?, 0);
         assert_eq!(store.cf_key_count(Cf::Metadata)?, 2);
         assert_eq!(
-            store.schema_bytes()?.expect("schema row"),
+            store
+                .read_raw_metadata(MetadataKey::DBSchemaVersion)?
+                .expect("schema row"),
             SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes()
         );
         Ok(())
@@ -8010,7 +6981,7 @@ mod tests {
         let path = dir.path().join("index");
         let store = RocksSubmoduleStore::open(&path)?;
         // A data path needs a covering interval. Offsets 4 and 9 sit inside it.
-        place_span(&store, 0, 20, H256::repeat_byte(9), 0, 1, 0, &[], None)?;
+        place_span(&store, 0, 20, H256::repeat_byte(9), 0, 1, 0, &[])?;
         let at4 = PartitionChunkOffset::from(4);
         let at9 = PartitionChunkOffset::from(9);
         store.update(|tx| {
@@ -8034,7 +7005,7 @@ mod tests {
             tx.add_full_data_path(at9, vec![7_u8; 32])?;
             Ok(())
         })?;
-        store.update(|tx| tx.clear())?;
+        store.clear()?;
         assert_retired_content_family_is_empty(&store)?;
         Ok(())
     }
@@ -8044,7 +7015,7 @@ mod tests {
     fn audit_reports_a_row_in_the_retired_content_family() -> eyre::Result<()> {
         let dir = temp_dir("submodule_rocks_retired_content_row");
         let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
-        place_span(&store, 0, 7, H256::repeat_byte(4), 0, 1, 0, &[1], None)?;
+        place_span(&store, 0, 7, H256::repeat_byte(4), 0, 1, 0, &[1])?;
         assert!(store.audit_index()?.is_empty());
         let handle = cf_handle(&store.db, Cf::Content)?;
         store.db.put_cf(&handle, [1_u8; 36], [])?;
@@ -8058,32 +7029,112 @@ mod tests {
         Ok(())
     }
 
+    /// `audit_index` reports a row left in the retired pending-body-migration family.
     #[test]
-    fn audit_reports_a_pending_job_with_a_different_tree_root() -> eyre::Result<()> {
-        let dir = temp_dir("submodule_rocks_pending_tree_root");
+    fn audit_reports_a_row_in_the_retired_pending_family() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_retired_pending_row");
         let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
-        let root = H256::repeat_byte(4);
-        let offset = PartitionChunkOffset::from(1);
-        place_span(&store, 0, 7, root, 0, 1, 0, &[], Some(offset.0))?;
-        store.update(|tx| {
-            tx.add_pending_body_migration(
-                offset,
-                &PendingBodyMigration {
-                    data_commitment: DataCommitment(root),
-                    data_root: DataRoot(H256::repeat_byte(5)),
-                    data_size: 256,
-                    start_offset: RelativeChunkOffset(0),
-                    block_height: 1,
-                    attempts: 0,
-                },
-            )
-        })?;
-
+        place_span(&store, 0, 7, H256::repeat_byte(4), 0, 1, 0, &[1])?;
+        assert!(store.audit_index()?.is_empty());
+        let handle = cf_handle(&store.db, Cf::Pending)?;
+        store.db.put_cf(
+            &handle,
+            encode_key(PartitionChunkOffset::from(1)),
+            [0_u8; 88],
+        )?;
         let findings = store.audit_index()?;
         assert!(
-            findings.iter().any(|line| line.contains("data tree root")),
+            findings
+                .iter()
+                .any(|line| line.contains("retired pending-body-migration family")),
             "{findings:?}"
         );
+        Ok(())
+    }
+
+    /// Pre-upgrade RocksDB v1 databases with stale rows in `PendingBodyMigrations`
+    /// open cleanly in read-only mode without mutating disk, and writable open
+    /// durably clears all stale rows while keeping live data intact.
+    #[test]
+    fn retired_pending_family_read_only_preserves_and_writable_open_clears() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_retired_pending_upgrade");
+        let path = dir.path().join("index");
+        let root = H256::repeat_byte(7);
+        let stale_keys = [
+            encode_key(PartitionChunkOffset::from(0)),
+            encode_key(PartitionChunkOffset::from(42)),
+            encode_key(PartitionChunkOffset::from(u32::MAX)),
+        ];
+        {
+            let store = RocksSubmoduleStore::open(&path)?;
+            place_span(&store, 0, 7, root, 0, 1, 0, &[1])?;
+            store.update(|tx| {
+                tx.replace_chunk_intervals(&[ChunkIntervalRow {
+                    start: PartitionChunkOffset::from(0),
+                    end: PartitionChunkOffset::from(7),
+                    chunk_type: ChunkIntervalType::Data,
+                }])
+            })?;
+            // Simulate a pre-upgrade DB containing stale PendingBodyMigrations rows.
+            let handle = cf_handle(&store.db, Cf::Pending)?;
+            for (idx, key) in stale_keys.iter().enumerate() {
+                store.db.put_cf(&handle, key, [idx as u8; 88])?;
+            }
+            store.flush_memtables()?;
+            assert_eq!(store.cf_key_count(Cf::Pending)?, stale_keys.len());
+        }
+
+        // 1. Read-only open succeeds and does NOT mutate disk.
+        assert_eq!(
+            RocksSubmoduleStore::read_only_chunk_labels(&path)?,
+            ReadOnlyChunkLabels::Migrated { has_labels: true }
+        );
+        {
+            let ro_db = open_db_read_only(&path)?;
+            let handle = cf_handle(&ro_db, Cf::Pending)?;
+            let mut iter = ro_db.raw_iterator_cf_opt(&handle, full_scan_options());
+            iter.seek_to_first();
+            let mut found = Vec::new();
+            while let Some(key) = iter.key() {
+                found.push(key.to_vec());
+                iter.next();
+            }
+            iter.status()?;
+            assert_eq!(
+                found, stale_keys,
+                "read-only open must not clear or mutate stale PendingBodyMigrations rows"
+            );
+        }
+
+        // 2. Writable open succeeds, clears all stale rows, and preserves live rows.
+        {
+            let store = RocksSubmoduleStore::open(&path)?;
+            assert_eq!(store.cf_key_count(Cf::Pending)?, 0);
+            assert!(store.audit_index()?.is_empty());
+            assert!(
+                store
+                    .view(|tx| tx.placement_at(PartitionChunkOffset::from(1)))?
+                    .is_some(),
+                "live placements survive pending-family cleanup"
+            );
+            assert_eq!(
+                store.view(|tx| tx.get_data_path_by_offset(PartitionChunkOffset::from(1)))?,
+                Some(stored_proof(1))
+            );
+        }
+
+        // 3. Cleanup is durable on a subsequent read-only open.
+        {
+            let ro_db = open_db_read_only(&path)?;
+            let handle = cf_handle(&ro_db, Cf::Pending)?;
+            let mut iter = ro_db.raw_iterator_cf_opt(&handle, full_scan_options());
+            iter.seek_to_first();
+            assert!(
+                iter.key().is_none(),
+                "PendingBodyMigrations must remain empty after writable open"
+            );
+            iter.status()?;
+        }
         Ok(())
     }
 
@@ -8103,7 +7154,6 @@ mod tests {
             1,
             0,
             &[1, 20, 39, kept],
-            None,
         )?;
         let checksums: Vec<u32> = (0..=39)
             .filter(|offset| !matches!(offset, 1 | 20 | 39))
@@ -8177,23 +7227,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn malformed_interval_key_fails_the_placement_scans() -> eyre::Result<()> {
-        let dir = temp_dir("submodule_rocks_malformed_interval_key");
-        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
-        place_span(&store, 0, 7, H256::repeat_byte(4), 0, 1, 0, &[], None)?;
-        assert_eq!(store.read_placements(None, 10)?.len(), 1);
-        let handle = cf_handle(&store.db, Cf::Interval)?;
-        store.db.put_cf(&handle, [0_u8, 0, 0, 9, 0], [])?;
-        store.db.flush_cf(&handle)?;
-
-        let scan_err = store.read_placements(None, 10).unwrap_err();
-        assert!(scan_err.to_string().contains("not an offset"), "{scan_err}");
-        let end_err = store.highest_placement_end().unwrap_err();
-        assert!(end_err.to_string().contains("not an offset"), "{end_err}");
-        Ok(())
-    }
-
     /// A key that is not a 4-byte offset is inside the span, not its end.
     ///
     /// A read of a span that holds it fails. A read that ends before it, or
@@ -8203,7 +7236,7 @@ mod tests {
     fn short_offset_key_fails_the_span_reads_and_a_clear_drops_it() -> eyre::Result<()> {
         let dir = temp_dir("submodule_rocks_short_offset_key");
         let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
-        place_span(&store, 0, 20, H256::repeat_byte(4), 0, 1, 0, &[2, 10], None)?;
+        place_span(&store, 0, 20, H256::repeat_byte(4), 0, 1, 0, &[2, 10])?;
         let checksum = PartitionChunkOffset::from(12_u32);
         store.update(|tx| {
             tx.write_packed_offset_rows(vec![PackedOffsetRow {
@@ -8358,7 +7391,9 @@ mod tests {
 
         let store = RocksSubmoduleStore::open(&path)?;
         assert_eq!(
-            store.schema_bytes()?.as_deref(),
+            store
+                .read_raw_metadata(MetadataKey::DBSchemaVersion)?
+                .as_deref(),
             Some(SUBMODULE_SCHEMA_ROCKS_ROW.as_bytes())
         );
         assert_eq!(
@@ -8388,7 +7423,7 @@ mod tests {
         let path = dir.path().join("index");
         {
             let store = RocksSubmoduleStore::open(&path)?;
-            place_span(&store, 0, 7, H256::repeat_byte(2), 0, 1, 0, &[3], None)?;
+            place_span(&store, 0, 7, H256::repeat_byte(2), 0, 1, 0, &[3])?;
             put_raw_metadata(
                 &store,
                 MetadataKey::DBSchemaVersion,
@@ -8399,12 +7434,14 @@ mod tests {
         let text = format!("{err:#}");
         assert!(text.contains("network must reset"), "{text}");
 
-        let reader = RocksSubmoduleStore::open_read_only(&path)?;
         assert_eq!(
-            reader.schema_bytes()?.as_deref(),
+            read_only_value(&path, "Metadata", &encode_key(MetadataKey::DBSchemaVersion))?
+                .as_deref(),
             Some(SUBMODULE_SCHEMA_ROCKS_V1.as_bytes())
         );
-        assert_eq!(reader.cf_key_count(Cf::Interval)?, 1);
+        let db = open_db_read_only(&path)?;
+        let handle = cf_handle(&db, Cf::Interval)?;
+        assert_eq!(db.iterator_cf(&handle, IteratorMode::Start).count(), 1);
         Ok(())
     }
 
@@ -8480,7 +7517,7 @@ mod tests {
         let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
         let entropy = PartitionChunkOffset::from(2);
         let data = PartitionChunkOffset::from(4);
-        place_span(&store, 0, 7, H256::repeat_byte(3), 0, 1, 0, &[4], None)?;
+        place_span(&store, 0, 7, H256::repeat_byte(3), 0, 1, 0, &[4])?;
         store.update(|tx| {
             tx.write_packed_offset_rows(vec![
                 PackedOffsetRow {
@@ -8560,7 +7597,7 @@ mod tests {
     }
 
     fn write_test_placement(
-        tx: &mut dyn SubmoduleWrite,
+        tx: &mut RocksWrite<'_>,
         start: u32,
         data_root: H256,
         data_commitment: DataCommitment,
@@ -8713,7 +7750,6 @@ mod tests {
         block_height: u64,
         tx_index: u32,
         data_at: &[u32],
-        pending_at: Option<u32>,
     ) -> eyre::Result<()> {
         let path_hash = H256::repeat_byte(data_root.0[0]);
         store.update(|tx| {
@@ -8746,19 +7782,6 @@ mod tests {
                     stored_proof(*offset as u8),
                 )?;
             }
-            if let Some(offset) = pending_at {
-                tx.add_pending_body_migration(
-                    PartitionChunkOffset::from(offset),
-                    &PendingBodyMigration {
-                        data_commitment: DataCommitment(data_root),
-                        data_root: DataRoot(data_root),
-                        data_size,
-                        start_offset: RelativeChunkOffset(i32::try_from(start).expect("start")),
-                        block_height,
-                        attempts: 0,
-                    },
-                )?;
-            }
             Ok(())
         })
     }
@@ -8769,11 +7792,11 @@ mod tests {
         let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
         let present = H256::repeat_byte(0x41);
         let other = H256::repeat_byte(0x42);
-        place_span(&store, 2, 3, present, 0, 7, 1, &[2], None)?;
-        place_span(&store, 10, 12, present, 0, 7, 2, &[10], None)?;
+        place_span(&store, 2, 3, present, 0, 7, 1, &[2])?;
+        place_span(&store, 10, 12, present, 0, 7, 2, &[10])?;
         store.flush_memtables()?;
-        place_span(&store, 20, 21, present, 0, 7, 3, &[20], None)?;
-        place_span(&store, 40, 40, other, 0, 7, 4, &[40], None)?;
+        place_span(&store, 20, 21, present, 0, 7, 3, &[20])?;
+        place_span(&store, 40, 40, other, 0, 7, 4, &[40])?;
 
         let placements =
             store.view(|tx| tx.placements_for_data_commitment(DataCommitment(present)))?;
@@ -8786,6 +7809,10 @@ mod tests {
             "the prefix seek must merge persisted and memtable rows"
         );
 
+        #[expect(
+            clippy::redundant_closure_for_method_calls,
+            reason = "RocksRead<'_> lifetime parameter requires an HRTB closure"
+        )]
         let entries = store.view(|tx| tx.data_root_entries())?;
         assert_eq!(
             entries.len(),
@@ -8868,18 +7895,8 @@ mod tests {
             dir.path().join("index"),
             RocksTuning::baseline(),
         )?;
-        place_span(&store, 2, 3, H256::repeat_byte(0x41), 0, 7, 1, &[2], None)?;
-        place_span(
-            &store,
-            10,
-            11,
-            H256::repeat_byte(0x70),
-            0,
-            7,
-            2,
-            &[10],
-            None,
-        )?;
+        place_span(&store, 2, 3, H256::repeat_byte(0x41), 0, 7, 1, &[2])?;
+        place_span(&store, 10, 11, H256::repeat_byte(0x70), 0, 7, 2, &[10])?;
         store.flush_memtables()?;
 
         let statistics = store.stats.as_ref().expect("statistics enabled");
@@ -8915,7 +7932,7 @@ mod tests {
         let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
         let root_a = H256::repeat_byte(4);
         let root_b = H256::repeat_byte(5);
-        place_span(&store, 0, 19, root_a, 1, 42, 3, &[0, 8, 19], Some(2))?;
+        place_span(&store, 0, 19, root_a, 1, 42, 3, &[0, 8, 19])?;
         assert_no_orphans(&store)?;
         assert!(
             store
@@ -8939,7 +7956,7 @@ mod tests {
                 None,
             )
         })?;
-        place_span(&store, 8, 11, root_b, 0, 7, 1, &[8], None)?;
+        place_span(&store, 8, 11, root_b, 0, 7, 1, &[8])?;
         assert_no_orphans(&store)?;
         let left = store
             .view(|tx| tx.placement_at(PartitionChunkOffset::from(0)))?
@@ -8976,11 +7993,6 @@ mod tests {
                 .view(|tx| tx.placement_at(PartitionChunkOffset::from(5)))?
                 .is_none()
         );
-        assert!(
-            store
-                .view(|tx| tx.get_pending_body_migration(PartitionChunkOffset::from(2)))?
-                .is_some()
-        );
         let for_b = store.view(|tx| tx.placements_for_data_commitment(DataCommitment(root_b)))?;
         assert_eq!(for_b.len(), 1);
         assert_eq!(for_b[0].start, PartitionChunkOffset::from(8));
@@ -9002,9 +8014,9 @@ mod tests {
             assert_eq!(store.cf_key_count(cf)?, 0, "{}", cf.name());
         }
 
-        place_span(&store, 1, 2, root_a, 1, 9, 0, &[1], Some(1))?;
+        place_span(&store, 1, 2, root_a, 1, 9, 0, &[1])?;
         assert_no_orphans(&store)?;
-        store.update(|tx| tx.clear())?;
+        store.clear()?;
         assert_no_orphans(&store)?;
         for cf in [
             Cf::Interval,
@@ -9078,17 +8090,6 @@ mod tests {
         );
         store.update(|tx| {
             tx.add_full_data_path(PartitionChunkOffset::from(0), stored_proof(1))?;
-            tx.add_pending_body_migration(
-                PartitionChunkOffset::from(0),
-                &PendingBodyMigration {
-                    data_commitment: DataCommitment(root),
-                    data_root: DataRoot(root),
-                    data_size: 32,
-                    start_offset: RelativeChunkOffset(0),
-                    block_height: 1,
-                    attempts: 0,
-                },
-            )?;
             Ok(())
         })?;
         assert_no_orphans(&store)?;
@@ -9098,99 +8099,7 @@ mod tests {
                 PartitionChunkOffset::from(1),
             )
         })?;
-        assert!(
-            store
-                .view(|tx| tx.get_pending_body_migration(PartitionChunkOffset::from(0)))?
-                .is_some(),
-            "path clear leaves the pending key for the caller"
-        );
-        store.update(|tx| {
-            assert!(tx.del_pending_body_migration(PartitionChunkOffset::from(0))?);
-            Ok(())
-        })?;
         assert_no_orphans(&store)?;
-        Ok(())
-    }
-
-    #[test]
-    fn replacing_infos_does_not_match_a_different_tree_root() -> eyre::Result<()> {
-        let dir = temp_dir("submodule_rocks_replace_tree_root");
-        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
-        let root = H256::repeat_byte(4);
-        place_span(&store, 0, 1, root, 0, 1, 0, &[], None)?;
-
-        let err = store
-            .update(|tx| {
-                tx.set_data_root_infos_for_commitment(
-                    DataCommitment(root),
-                    DataRootInfos(vec![DataRootInfo {
-                        start_offset: RelativeChunkOffset(0),
-                        data_size: 64,
-                        data_root: DataRoot(H256::repeat_byte(5)),
-                    }]),
-                )
-            })
-            .unwrap_err();
-        assert!(err.to_string().contains("keeps the data-root row"), "{err}");
-        assert_no_orphans(&store)?;
-        Ok(())
-    }
-
-    #[test]
-    fn clear_in_a_batch_does_not_count_snapshot_keys() -> eyre::Result<()> {
-        let dir = temp_dir("submodule_rocks_cleared_count");
-        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
-        store.update(|tx| {
-            tx.add_pending_body_migration(
-                PartitionChunkOffset::from(3),
-                &PendingBodyMigration {
-                    data_commitment: DataCommitment(H256::repeat_byte(1)),
-                    data_root: DataRoot(H256::repeat_byte(1)),
-                    data_size: 32,
-                    start_offset: RelativeChunkOffset(0),
-                    block_height: 1,
-                    attempts: 0,
-                },
-            )
-        })?;
-        store.update(|tx| {
-            tx.clear()?;
-            let removed = tx.del_pending_body_migrations_in_range(
-                PartitionChunkOffset::from(0),
-                PartitionChunkOffset::from(10),
-            )?;
-            assert_eq!(removed, 0);
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    #[test]
-    fn range_delete_hides_pending_from_a_later_check_in_the_same_batch() -> eyre::Result<()> {
-        let dir = temp_dir("submodule_rocks_range_hides");
-        let store = RocksSubmoduleStore::open(dir.path().join("index"))?;
-        store.update(|tx| {
-            tx.add_pending_body_migration(
-                PartitionChunkOffset::from(3),
-                &PendingBodyMigration {
-                    data_commitment: DataCommitment(H256::repeat_byte(1)),
-                    data_root: DataRoot(H256::repeat_byte(1)),
-                    data_size: 32,
-                    start_offset: RelativeChunkOffset(0),
-                    block_height: 1,
-                    attempts: 0,
-                },
-            )
-        })?;
-        store.update(|tx| {
-            let span = (
-                PartitionChunkOffset::from(0),
-                PartitionChunkOffset::from(10),
-            );
-            assert_eq!(tx.del_pending_body_migrations_in_range(span.0, span.1)?, 1);
-            assert!(!tx.has_pending_in_inclusive_range(span.0, span.1)?);
-            Ok(())
-        })?;
         Ok(())
     }
 
@@ -9232,7 +8141,7 @@ mod tests {
             assert!(text.contains("expected:"), "{text}");
             assert!(text.contains("iterations=7"), "{text}");
             assert!(text.contains("iterations=9"), "{text}");
-            assert!(text.contains("submodule-index-convert"), "{text}");
+            assert!(text.contains("Reset the storage module"), "{text}");
         }
         {
             let store = RocksSubmoduleStore::open(&path)?;
@@ -9240,7 +8149,7 @@ mod tests {
                 .bind_packing_identity(Some(other), &packing)
                 .unwrap_err();
             assert!(err.to_string().contains("does not match"), "{err}");
-            store.update(|tx| tx.clear())?;
+            store.clear()?;
             store.bind_packing_identity(Some(other), &packing)?;
             let err = store
                 .bind_packing_identity(Some(other), &other_packing)
@@ -9675,20 +8584,11 @@ mod tests {
         let offset = PartitionChunkOffset::from(4);
         let path_bytes = b"data-path".to_vec();
         let root = H256::repeat_byte(3);
-        let job = PendingBodyMigration {
-            data_commitment: DataCommitment(root),
-            data_root: DataRoot(root),
-            data_size: 32,
-            start_offset: RelativeChunkOffset(0),
-            block_height: 1,
-            attempts: 0,
-        };
         {
             let store = RocksSubmoduleStore::open_with(&path, RocksTuning::preset("all-blooms")?)?;
-            place_span(&store, 0, 7, root, 0, 1, 0, &[], None)?;
+            place_span(&store, 0, 7, root, 0, 1, 0, &[])?;
             store.update(|tx| {
                 tx.add_full_data_path(offset, path_bytes.clone())?;
-                tx.add_pending_body_migration(offset, &job)?;
                 Ok(())
             })?;
             store.flush_memtables()?;
@@ -9713,10 +8613,6 @@ mod tests {
                 store.view(|tx| tx.get_data_path_by_offset(offset))?,
                 Some(path_bytes.clone())
             );
-            assert_eq!(
-                store.view(|tx| tx.get_pending_body_migration(offset))?,
-                Some(job.clone())
-            );
             // Touch the memtable so the following flush writes an SST under
             // the baseline policy. The rows above already live in the old SST.
             store.update(|tx| tx.add_full_data_path(PartitionChunkOffset::from(5), vec![1]))?;
@@ -9740,10 +8636,6 @@ mod tests {
         assert_eq!(
             store.view(|tx| tx.get_data_path_by_offset(offset))?,
             Some(path_bytes)
-        );
-        assert_eq!(
-            store.view(|tx| tx.get_pending_body_migration(offset))?,
-            Some(job)
         );
         Ok(())
     }
@@ -9818,7 +8710,7 @@ mod tests {
 
         {
             let store = RocksSubmoduleStore::open_with(&path, RocksTuning::preset("blobs")?)?;
-            place_span(&store, 0, total - 1, root, 0, 1, 0, &[], None)?;
+            place_span(&store, 0, total - 1, root, 0, 1, 0, &[])?;
             write_large_paths(&store, 0, LEGACY_PATHS)?;
             store.flush_memtables()?;
             assert!(
@@ -9988,8 +8880,8 @@ mod tests {
         assert_eq!(stats.small_file_compact_files_before, 0);
         assert_eq!(stats.small_file_compact_files_after, 0);
         drop(store);
-        let index = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
-        let again = index.rocks_ingest_stats()?.expect("rocks counters");
+        let index = RocksSubmoduleStore::open(dir.path().join("index"))?;
+        let again = index.ingest_stats()?;
         assert_eq!(again.write_stall_micros, 0);
         Ok(())
     }
@@ -10476,469 +9368,6 @@ mod tests {
         Ok(names)
     }
 
-    fn manifest_bytes(path: &Path) -> eyre::Result<Vec<u8>> {
-        let current = fs::read_to_string(path.join("CURRENT")).wrap_err("read CURRENT")?;
-        let name = current.trim();
-        fs::read(path.join(name)).wrap_err_with(|| format!("read {name}"))
-    }
-
-    fn copy_tree(from: &Path, to: &Path) -> eyre::Result<()> {
-        fs::create_dir_all(to)?;
-        for entry in fs::read_dir(from).wrap_err("read tree")? {
-            let entry = entry?;
-            let dest = to.join(entry.file_name());
-            if entry.file_type()?.is_dir() {
-                copy_tree(&entry.path(), &dest)?;
-            } else {
-                fs::copy(entry.path(), &dest)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn placement_row_count(path: &Path) -> eyre::Result<usize> {
-        let db = open_db_read_only(path)?;
-        let handle = db
-            .cf_handle("PlacementIntervals")
-            .ok_or_else(|| eyre::eyre!("PlacementIntervals missing"))?;
-        let rows = db
-            .iterator_cf(handle, IteratorMode::Start)
-            .collect::<Result<Vec<_>, rocksdb::Error>>()
-            .map_err(|err| eyre::eyre!("scan placement intervals: {err}"))?;
-        Ok(rows.len())
-    }
-
-    /// Shutdown flush records the memtable in the moved directory's manifest
-    /// and writes the SST into the empty directory, which is then deleted.
-    /// The moved manifest must still open, and only the flushed row is durable.
-    #[test]
-    fn refused_close_keeps_flushed_rows_in_the_moved_directory() -> eyre::Result<()> {
-        let root = temp_dir("refused-close-moved");
-        let rocks = root.path().join("rocks");
-        fs::create_dir(&rocks)?;
-        let store = RocksSubmoduleStore::open_converting(&rocks)?;
-        // A background compaction writes the new SST by path and the manifest
-        // edit through the open fd. That is a separate race. This test is the
-        // shutdown flush of the refused close.
-        store.disable_auto_compaction()?;
-        put_offset(&store, 0, 1)?;
-        flush_every_family(&store)?;
-        let manifest = manifest_bytes(&rocks)?;
-        let names = dir_names(&rocks)?;
-        put_offset(&store, 2, 2)?;
-        let moved = root.path().join("rocks-moved");
-        fs::rename(&rocks, &moved)?;
-        fs::create_dir(&rocks)?;
-        fs::write(rocks.join("CURRENT"), b"MANIFEST-000099\n")?;
-        fs::write(rocks.join("000099.log"), b"replacement-log")?;
-        fs::write(rocks.join("LOCK"), b"")?;
-        fs::write(rocks.join("KEEP"), b"keep")?;
-        let err = store.seal_and_stamp().unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("replaced"), "{text}");
-        assert_eq!(
-            manifest_bytes(&moved)?,
-            manifest,
-            "refused close recorded a flush in the moved manifest"
-        );
-        assert_eq!(
-            dir_names(&moved)?,
-            names,
-            "moved directory gained or lost files"
-        );
-        assert_eq!(fs::read(rocks.join("CURRENT"))?, b"MANIFEST-000099\n");
-        assert_eq!(fs::read(rocks.join("000099.log"))?, b"replacement-log");
-        assert_eq!(fs::read(rocks.join("KEEP"))?, b"keep");
-        assert!(!rocks.join("SCHEMA").is_file());
-        assert_eq!(
-            dir_names(&rocks)?,
-            vec![
-                "000099.log".to_owned(),
-                "CURRENT".to_owned(),
-                "KEEP".to_owned(),
-                "LOCK".to_owned(),
-            ]
-        );
-        assert!(!root.path().join(".rocks.close-scratch-marker").exists());
-        let copy = root.path().join("rocks-copy");
-        copy_tree(&moved, &copy)?;
-        assert_eq!(placement_row_count(&copy)?, 1);
-        Ok(())
-    }
-
-    /// Removing `LOCK` on the directory this database still owns refuses the
-    /// seal, restores that directory, and keeps the flushed manifest.
-    #[test]
-    fn refused_close_of_the_same_directory_keeps_flushed_rows() -> eyre::Result<()> {
-        let root = temp_dir("refused-close-same");
-        let rocks = root.path().join("rocks");
-        fs::create_dir(&rocks)?;
-        let store = RocksSubmoduleStore::open_converting(&rocks)?;
-        store.disable_auto_compaction()?;
-        put_offset(&store, 0, 1)?;
-        flush_every_family(&store)?;
-        put_offset(&store, 2, 2)?;
-        fs::write(rocks.join("KEEP"), b"keep")?;
-        fs::remove_file(rocks.join("LOCK"))?;
-        let manifest = manifest_bytes(&rocks)?;
-        let names = dir_names(&rocks)?;
-        let err = store.seal_and_stamp().unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("replaced"), "{text}");
-        assert_eq!(
-            manifest_bytes(&rocks)?,
-            manifest,
-            "refused close recorded a flush in the restored manifest"
-        );
-        assert_eq!(dir_names(&rocks)?, names);
-        assert_eq!(fs::read(rocks.join("KEEP"))?, b"keep");
-        assert!(!rocks.join("SCHEMA").is_file());
-        assert!(!root.path().join(".rocks.close-scratch-marker").exists());
-        let copy = root.path().join("rocks-copy");
-        copy_tree(&rocks, &copy)?;
-        assert_eq!(placement_row_count(&copy)?, 1);
-        Ok(())
-    }
-
-    /// The scratch marker cannot be created. The open database must not flush
-    /// into the directory that is still at the path.
-    #[test]
-    fn marker_write_failure_does_not_publish_into_the_replacement() -> eyre::Result<()> {
-        let root = temp_dir("refused-close-marker");
-        let rocks = root.path().join("rocks");
-        fs::create_dir(&rocks)?;
-        let store = RocksSubmoduleStore::open_converting(&rocks)?;
-        store.disable_auto_compaction()?;
-        put_offset(&store, 0, 1)?;
-        flush_every_family(&store)?;
-        let manifest = manifest_bytes(&rocks)?;
-        let names = dir_names(&rocks)?;
-        put_offset(&store, 2, 2)?;
-        let moved = root.path().join("rocks-moved");
-        fs::rename(&rocks, &moved)?;
-        fs::create_dir(&rocks)?;
-        fs::write(rocks.join("CURRENT"), b"MANIFEST-000099\n")?;
-        fs::write(rocks.join("000099.log"), b"replacement-log")?;
-        fs::write(rocks.join("LOCK"), b"")?;
-        fs::write(rocks.join("KEEP"), b"keep")?;
-        // The rename of the marker tmp lands on this directory and fails.
-        fs::create_dir(root.path().join(".rocks.close-scratch-marker"))?;
-        let err = store.seal_and_stamp().unwrap_err();
-        let text = format!("{err:#}");
-        assert!(
-            text.contains("close scratch marker"),
-            "marker failure must surface before a flush: {text}"
-        );
-        assert_eq!(fs::read(rocks.join("CURRENT"))?, b"MANIFEST-000099\n");
-        assert_eq!(fs::read(rocks.join("000099.log"))?, b"replacement-log");
-        assert_eq!(fs::read(rocks.join("KEEP"))?, b"keep");
-        assert!(!rocks.join("SCHEMA").is_file());
-        assert_eq!(
-            dir_names(&rocks)?,
-            vec![
-                "000099.log".to_owned(),
-                "CURRENT".to_owned(),
-                "KEEP".to_owned(),
-                "LOCK".to_owned(),
-            ]
-        );
-        assert_eq!(
-            manifest_bytes(&moved)?,
-            manifest,
-            "marker failure recorded a flush in the moved manifest"
-        );
-        assert_eq!(dir_names(&moved)?, names);
-        let copy = root.path().join("rocks-copy");
-        copy_tree(&moved, &copy)?;
-        assert_eq!(placement_row_count(&copy)?, 1);
-        Ok(())
-    }
-
-    fn plant_replacement(rocks: &Path) -> eyre::Result<()> {
-        fs::create_dir(rocks)?;
-        fs::write(rocks.join("CURRENT"), b"MANIFEST-000099\n")?;
-        fs::write(rocks.join("000099.log"), b"replacement-log")?;
-        fs::write(rocks.join("LOCK"), b"")?;
-        fs::write(rocks.join("KEEP"), b"keep")?;
-        Ok(())
-    }
-
-    fn schedule_memtable_flush(store: &RocksSubmoduleStore) -> eyre::Result<()> {
-        let mut opts = rocksdb::FlushOptions::default();
-        // The write-buffer path schedules this and returns. It does not wait.
-        opts.set_wait(false);
-        for cf in families() {
-            let handle = cf_handle(&store.db, cf)?;
-            store
-                .db
-                .flush_cf_opt(&handle, &opts)
-                .map_err(|err| eyre::eyre!("schedule flush: {err}"))?;
-        }
-        Ok(())
-    }
-
-    fn replacement_names() -> Vec<String> {
-        vec![
-            "000099.log".to_owned(),
-            "CURRENT".to_owned(),
-            "KEEP".to_owned(),
-            "LOCK".to_owned(),
-        ]
-    }
-
-    /// A queued flush that publishes shows up inside this window.
-    fn assert_replacement_stays_planted(rocks: &Path) -> eyre::Result<()> {
-        let started = Instant::now();
-        loop {
-            assert_eq!(
-                dir_names(rocks)?,
-                replacement_names(),
-                "replacement gained flush files"
-            );
-            assert_eq!(fs::read(rocks.join("CURRENT"))?, b"MANIFEST-000099\n");
-            if started.elapsed() >= Duration::from_millis(800) {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(40));
-        }
-    }
-
-    struct QueuedFlush {
-        root: irys_testing_utils::utils::tempfile::TempDir,
-        rocks: PathBuf,
-        store: RocksSubmoduleStore,
-    }
-
-    /// One durable row, one memtable row, and a non-blocking flush of that row.
-    /// The flush is queued while the open directory is still the original.
-    fn open_with_queued_flush(prefix: &str) -> eyre::Result<QueuedFlush> {
-        let root = temp_dir(prefix);
-        let rocks = root.path().join("rocks");
-        fs::create_dir(&rocks)?;
-        let store = RocksSubmoduleStore::open_converting(&rocks)?;
-        put_offset(&store, 0, 1)?;
-        flush_every_family(&store)?;
-        put_offset(&store, 2, 2)?;
-        schedule_memtable_flush(&store)?;
-        Ok(QueuedFlush { root, rocks, store })
-    }
-
-    /// The empty-directory arm. The flush is queued while the lock protects
-    /// the directory. The swap runs after that wait. The replacement must stay
-    /// the planted files, and both rows must open from the moved directory.
-    #[test]
-    fn queued_flush_drained_before_swap_does_not_publish_into_the_replacement() -> eyre::Result<()>
-    {
-        reset_background_drains();
-        let prepared = open_with_queued_flush("queued-flush-swap")?;
-        let rocks = prepared.rocks.clone();
-        let moved = prepared.root.path().join("rocks-moved");
-        let rocks_hook = rocks.clone();
-        let moved_hook = moved.clone();
-        let _hook = set_after_protected_drain(move || {
-            fs::rename(&rocks_hook, &moved_hook).expect("rename open directory");
-            plant_replacement(&rocks_hook).expect("plant replacement");
-        });
-        let err = prepared.store.seal_and_stamp().unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("replaced"), "{text}");
-        assert_replacement_stays_planted(&rocks)?;
-        assert!(!rocks.join("SCHEMA").is_file());
-        assert!(
-            !prepared
-                .root
-                .path()
-                .join(".rocks.close-scratch-marker")
-                .exists()
-        );
-        let copy = prepared.root.path().join("rocks-copy");
-        copy_tree(&moved, &copy)?;
-        assert_eq!(
-            placement_row_count(&copy)?,
-            2,
-            "queued flush did not finish in the original directory"
-        );
-        assert_eq!(
-            background_drains(),
-            1,
-            "refused close drained more than the protected wait"
-        );
-        Ok(())
-    }
-
-    /// The scratch-marker arm. Same queued flush, then the marker path is a
-    /// directory so the marker rename fails. Abandon must not publish.
-    #[test]
-    fn queued_flush_drained_before_marker_failure_does_not_publish() -> eyre::Result<()> {
-        reset_background_drains();
-        let prepared = open_with_queued_flush("queued-flush-marker")?;
-        let rocks = prepared.rocks.clone();
-        let moved = prepared.root.path().join("rocks-moved");
-        let rocks_hook = rocks.clone();
-        let moved_hook = moved.clone();
-        let marker = prepared.root.path().join(".rocks.close-scratch-marker");
-        let _hook = set_after_protected_drain(move || {
-            fs::rename(&rocks_hook, &moved_hook).expect("rename open directory");
-            plant_replacement(&rocks_hook).expect("plant replacement");
-            fs::create_dir(&marker).expect("marker path is a directory");
-        });
-        let err = prepared.store.seal_and_stamp().unwrap_err();
-        let text = format!("{err:#}");
-        assert!(
-            text.contains("close scratch marker"),
-            "marker failure must surface: {text}"
-        );
-        assert_replacement_stays_planted(&rocks)?;
-        assert!(!rocks.join("SCHEMA").is_file());
-        let copy = prepared.root.path().join("rocks-copy");
-        copy_tree(&moved, &copy)?;
-        assert_eq!(
-            placement_row_count(&copy)?,
-            2,
-            "queued flush did not finish in the original directory"
-        );
-        assert_eq!(
-            background_drains(),
-            1,
-            "marker failure drained more than the protected wait"
-        );
-        Ok(())
-    }
-
-    /// A flush scheduled after the directory is already swapped cannot be
-    /// waited on: that wait publishes. This seal must not drain.
-    #[test]
-    fn flush_queued_after_the_swap_is_not_drained() -> eyre::Result<()> {
-        reset_background_drains();
-        let prepared = open_with_queued_flush("queued-flush-after-swap")?;
-        let moved = prepared.root.path().join("rocks-moved");
-        fs::rename(&prepared.rocks, &moved)?;
-        plant_replacement(&prepared.rocks)?;
-        schedule_memtable_flush(&prepared.store)?;
-        let err = prepared.store.seal_and_stamp().unwrap_err();
-        assert!(format!("{err:#}").contains("replaced"), "{err:?}");
-        assert_eq!(
-            background_drains(),
-            0,
-            "draining after the swap publishes the queued flush"
-        );
-        Ok(())
-    }
-
-    /// The order the refuse path must still allow: the directory stays, the
-    /// queued flush is part of the sealed index, and SCHEMA is written.
-    #[test]
-    fn queued_flush_still_seals_when_the_directory_stays() -> eyre::Result<()> {
-        reset_background_drains();
-        let prepared = open_with_queued_flush("queued-flush-seal")?;
-        prepared.store.seal_and_stamp()?;
-        assert_eq!(
-            background_drains(),
-            2,
-            "a protected seal drains before the flush and after it"
-        );
-        assert_eq!(
-            fs::read_to_string(prepared.rocks.join(SCHEMA_FILE))?,
-            SUBMODULE_SCHEMA_ROCKS_V1
-        );
-        assert!(
-            !prepared
-                .root
-                .path()
-                .join(".rocks.close-scratch-marker")
-                .exists()
-        );
-        let copy = prepared.root.path().join("rocks-copy");
-        copy_tree(&prepared.rocks, &copy)?;
-        assert_eq!(placement_row_count(&copy)?, 2);
-        Ok(())
-    }
-
-    /// Several L0 flushes with auto compaction left on. Wait until the manifest
-    /// stops changing, then swap. A later change is a publish from the refused
-    /// close, not a compaction that finished in the original directory.
-    #[test]
-    fn probe_l0_compaction_does_not_publish_into_the_replacement() -> eyre::Result<()> {
-        let root = temp_dir("probe-l0-compact");
-        let rocks = root.path().join("rocks");
-        fs::create_dir(&rocks)?;
-        let store = RocksSubmoduleStore::open_converting(&rocks)?;
-        for offset in 0..8 {
-            put_offset(&store, offset, offset as u8)?;
-            flush_every_family(&store)?;
-        }
-        let settled = wait_until_manifest_settles(&store, &rocks)?;
-        let names = dir_names(&rocks)?;
-        let moved = root.path().join("rocks-moved");
-        fs::rename(&rocks, &moved)?;
-        plant_replacement(&rocks)?;
-        assert_eq!(
-            manifest_bytes(&moved)?,
-            settled,
-            "manifest changed before seal"
-        );
-        let err = store.seal_and_stamp().unwrap_err();
-        assert!(format!("{err:#}").contains("replaced"), "{err:?}");
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(800) {
-            assert_eq!(
-                manifest_bytes(&moved)?,
-                settled,
-                "compaction edited the moved manifest after seal; replacement={:?} moved={:?}",
-                dir_names(&rocks)?,
-                dir_names(&moved)?
-            );
-            assert_eq!(
-                dir_names(&moved)?,
-                names,
-                "moved directory gained or lost files"
-            );
-            std::thread::sleep(Duration::from_millis(40));
-        }
-        assert_eq!(fs::read(rocks.join("CURRENT"))?, b"MANIFEST-000099\n");
-        assert_eq!(
-            dir_names(&rocks)?,
-            replacement_names(),
-            "replacement gained files"
-        );
-        Ok(())
-    }
-
-    fn background_work_is_idle(store: &RocksSubmoduleStore) -> eyre::Result<bool> {
-        let mut busy = property_u64(&store.db, "rocksdb.num-running-compactions")?
-            .saturating_add(property_u64(&store.db, "rocksdb.num-running-flushes")?);
-        for cf in families() {
-            let handle = cf_handle(&store.db, cf)?;
-            for name in [
-                "rocksdb.compaction-pending",
-                "rocksdb.mem-table-flush-pending",
-            ] {
-                busy = busy.saturating_add(int_property_cf(&store.db, handle, name)?);
-            }
-        }
-        Ok(busy == 0)
-    }
-
-    /// Returns the manifest once no flush or compaction is running or queued
-    /// and the manifest bytes are unchanged across a quiet interval.
-    fn wait_until_manifest_settles(
-        store: &RocksSubmoduleStore,
-        path: &Path,
-    ) -> eyre::Result<Vec<u8>> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            if background_work_is_idle(store)? {
-                let before = manifest_bytes(path)?;
-                std::thread::sleep(Duration::from_millis(200));
-                if background_work_is_idle(store)? && manifest_bytes(path)? == before {
-                    return Ok(before);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        eyre::bail!("background work still running before the swap")
-    }
-
     /// Proofs at the start of each of three sub-spans, plus one just past the span.
     fn seed_three_subspans(store: &RocksSubmoduleStore) -> eyre::Result<(u32, u32)> {
         let limit = DELETE_SUBRANGE_OFFSETS;
@@ -10953,7 +9382,6 @@ mod tests {
             1,
             0,
             &[0, limit, 2 * limit, neighbor],
-            None,
         )?;
         Ok((span_end, neighbor))
     }
@@ -11041,17 +9469,7 @@ mod tests {
 
         let dropped = temp_dir("submodule_rocks_subrange_drop_commits");
         let store = RocksSubmoduleStore::open(dropped.path().join("index"))?;
-        place_span(
-            &store,
-            0,
-            span_end,
-            H256::repeat_byte(4),
-            0,
-            1,
-            0,
-            &proofs,
-            None,
-        )?;
+        place_span(&store, 0, span_end, H256::repeat_byte(4), 0, 1, 0, &proofs)?;
         let before = store.wal_sync_count();
         store.drop_presence_in_ranges(&[span])?;
         let commits = store.wal_sync_count() - before;
@@ -11062,17 +9480,7 @@ mod tests {
 
         let retained = temp_dir("submodule_rocks_subrange_retain_commits");
         let store = RocksSubmoduleStore::open(retained.path().join("index"))?;
-        place_span(
-            &store,
-            0,
-            span_end,
-            H256::repeat_byte(4),
-            0,
-            1,
-            0,
-            &proofs,
-            None,
-        )?;
+        place_span(&store, 0, span_end, H256::repeat_byte(4), 0, 1, 0, &proofs)?;
         let before = store.wal_sync_count();
         store.retain_entropy_crc_rows(&[span])?;
         let commits = store.wal_sync_count() - before;
@@ -11110,7 +9518,6 @@ mod tests {
                     1,
                     u32::try_from(index).unwrap_or(0),
                     &[start.0],
-                    None,
                 )?;
             }
             Ok(())
@@ -11221,6 +9628,670 @@ mod tests {
             .expect("checksum survives entropy retain");
         assert!(checksum.proof.is_none() && checksum.crc.is_some());
         assert_retired_content_family_is_empty(&store)?;
+        Ok(())
+    }
+
+    #[test]
+    fn open_refuses_unresolved_close_scratch_when_rocks_missing() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_close_scratch_missing");
+        let rocks_dir = dir.path().join("rocks");
+        let parked = dir.path().join(".rocks.close-scratch.1");
+        fs::create_dir_all(&parked)?;
+        fs::write(
+            dir.path().join(".rocks.close-scratch-marker"),
+            ".rocks.close-scratch.1\n",
+        )?;
+
+        let err = RocksSubmoduleStore::open(&rocks_dir)
+            .expect_err("missing rocks/ with unresolved close-scratch marker must be refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("unresolved close scratch"), "{text}");
+        assert!(text.contains(".rocks.close-scratch.1"), "{text}");
+        assert!(!rocks_dir.join("CURRENT").exists());
+        assert!(!rocks_dir.join("SCHEMA").exists());
+
+        let parked_err = RocksSubmoduleStore::open(&parked)
+            .expect_err("opening the parked scratch directory directly must be refused");
+        let parked_text = format!("{parked_err:#}");
+        assert!(parked_text.contains("close scratch"), "{parked_text}");
+        assert!(!parked.join("CURRENT").exists());
+        assert!(!parked.join("SCHEMA").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn open_refuses_unresolved_close_scratch_when_rocks_empty() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_close_scratch_empty");
+        let rocks_dir = dir.path().join("rocks");
+        let parked = dir.path().join(".rocks.close-scratch.2");
+        fs::create_dir_all(&rocks_dir)?;
+        fs::create_dir_all(&parked)?;
+        fs::write(
+            dir.path().join(".rocks.close-scratch-marker"),
+            ".rocks.close-scratch.2\n",
+        )?;
+
+        let err = RocksSubmoduleStore::open(&rocks_dir)
+            .expect_err("empty rocks/ with unresolved close-scratch marker must be refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("unresolved close scratch"), "{text}");
+        assert!(text.contains(".rocks.close-scratch.2"), "{text}");
+        assert!(!rocks_dir.join("CURRENT").exists());
+        assert!(!rocks_dir.join("SCHEMA").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_intervals_crud_coalesce_clear_and_read_only_probe() -> eyre::Result<()> {
+        use super::super::{ChunkIntervalRow, ChunkIntervalType};
+
+        let dir = temp_dir("submodule_rocks_chunk_intervals");
+        let rocks_dir = dir.path().join("rocks");
+        let store = RocksSubmoduleStore::open(&rocks_dir)?;
+
+        // Empty on fresh DB; metadata schema key stays completely disjoint.
+        assert!(store.chunk_intervals()?.is_empty());
+
+        // Replace + coalescing + read-your-own-writes inside one transaction.
+        store.update(|tx| {
+            tx.replace_chunk_intervals(&[
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(0),
+                    end: PartitionChunkOffset(3),
+                    chunk_type: ChunkIntervalType::Uninitialized,
+                },
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(4),
+                    end: PartitionChunkOffset(9),
+                    chunk_type: ChunkIntervalType::Uninitialized,
+                },
+            ])?;
+            assert_eq!(
+                tx.rows().chunk_intervals()?,
+                vec![ChunkIntervalRow {
+                    start: PartitionChunkOffset(0),
+                    end: PartitionChunkOffset(9),
+                    chunk_type: ChunkIntervalType::Uninitialized,
+                }]
+            );
+            Ok(())
+        })?;
+
+        // Incremental span updates split and coalesce neighbors.
+        store.update(|tx| {
+            tx.set_chunk_interval_spans(&[
+                (
+                    PartitionChunkOffset(2),
+                    PartitionChunkOffset(5),
+                    ChunkIntervalType::Entropy,
+                ),
+                (
+                    PartitionChunkOffset(3),
+                    PartitionChunkOffset(4),
+                    ChunkIntervalType::Data,
+                ),
+            ])?;
+            Ok(())
+        })?;
+        assert_eq!(
+            store.chunk_intervals()?,
+            vec![
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(0),
+                    end: PartitionChunkOffset(1),
+                    chunk_type: ChunkIntervalType::Uninitialized,
+                },
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(2),
+                    end: PartitionChunkOffset(2),
+                    chunk_type: ChunkIntervalType::Entropy,
+                },
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(3),
+                    end: PartitionChunkOffset(4),
+                    chunk_type: ChunkIntervalType::Data,
+                },
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(5),
+                    end: PartitionChunkOffset(5),
+                    chunk_type: ChunkIntervalType::Entropy,
+                },
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(6),
+                    end: PartitionChunkOffset(9),
+                    chunk_type: ChunkIntervalType::Uninitialized,
+                },
+            ]
+        );
+
+        // Read-only probe detects authority bit and Data/Entropy while closed.
+        drop(store);
+        assert_eq!(
+            RocksSubmoduleStore::read_only_chunk_labels(&rocks_dir)?,
+            ReadOnlyChunkLabels::Migrated { has_labels: true }
+        );
+
+        // `clear()` wipes chunk intervals while keeping the RocksDB schema row
+        // and chunk-interval authority bit.
+        let store = RocksSubmoduleStore::open(&rocks_dir)?;
+        assert!(store.has_chunk_intervals_authority()?);
+        store.clear()?;
+        assert!(store.chunk_intervals()?.is_empty());
+        assert!(store.has_chunk_intervals_authority()?);
+        drop(store);
+        assert_eq!(
+            RocksSubmoduleStore::read_only_chunk_labels(&rocks_dir)?,
+            ReadOnlyChunkLabels::Migrated { has_labels: false }
+        );
+
+        // Reopen succeeds (schema row and authority bit survived `clear()`).
+        let reopened = RocksSubmoduleStore::open(&rocks_dir)?;
+        assert!(reopened.chunk_intervals()?.is_empty());
+        assert!(reopened.has_chunk_intervals_authority()?);
+        Ok(())
+    }
+
+    #[test]
+    fn replace_chunk_intervals_rejects_invalid_rows_without_mutating_overlay() -> eyre::Result<()> {
+        use super::super::{ChunkIntervalRow, ChunkIntervalType};
+
+        let dir = temp_dir("submodule_rocks_chunk_intervals_invalid");
+        let rocks_dir = dir.path().join("rocks");
+        let store = RocksSubmoduleStore::open(&rocks_dir)?;
+        let initial = vec![ChunkIntervalRow {
+            start: PartitionChunkOffset(0),
+            end: PartitionChunkOffset(9),
+            chunk_type: ChunkIntervalType::Entropy,
+        }];
+        store.update(|tx| tx.replace_chunk_intervals(&initial))?;
+
+        let invalid_cases = [
+            (
+                "inverted",
+                vec![ChunkIntervalRow {
+                    start: PartitionChunkOffset(5),
+                    end: PartitionChunkOffset(3),
+                    chunk_type: ChunkIntervalType::Data,
+                }],
+                "inverted",
+            ),
+            (
+                "duplicate_start",
+                vec![
+                    ChunkIntervalRow {
+                        start: PartitionChunkOffset(2),
+                        end: PartitionChunkOffset(3),
+                        chunk_type: ChunkIntervalType::Data,
+                    },
+                    ChunkIntervalRow {
+                        start: PartitionChunkOffset(2),
+                        end: PartitionChunkOffset(5),
+                        chunk_type: ChunkIntervalType::Entropy,
+                    },
+                ],
+                "duplicate",
+            ),
+            (
+                "overlapping",
+                vec![
+                    ChunkIntervalRow {
+                        start: PartitionChunkOffset(0),
+                        end: PartitionChunkOffset(4),
+                        chunk_type: ChunkIntervalType::Data,
+                    },
+                    ChunkIntervalRow {
+                        start: PartitionChunkOffset(4),
+                        end: PartitionChunkOffset(7),
+                        chunk_type: ChunkIntervalType::Entropy,
+                    },
+                ],
+                "overlapping",
+            ),
+        ];
+
+        for (label, bad_rows, expected_msg) in invalid_cases {
+            store.update(|tx| {
+                let err = tx
+                    .replace_chunk_intervals(&bad_rows)
+                    .expect_err("invalid rows must be rejected");
+                assert!(
+                    err.to_string().contains(expected_msg),
+                    "{label}: unexpected error {err:#}"
+                );
+                // Overlay must remain untouched after a rejected replace.
+                assert_eq!(tx.rows().chunk_intervals()?, initial, "{label}");
+                Ok(())
+            })?;
+            assert_eq!(store.chunk_intervals()?, initial, "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn placement_scan_errors_on_malformed_interval_key() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_malformed_interval_key");
+        let rocks_dir = dir.path().join("rocks");
+        let store = RocksSubmoduleStore::open(&rocks_dir)?;
+        let handle = cf_handle(&store.db, Cf::Interval)?;
+        // 5-byte key sorts right between offset 5 and offset 6, inside `[0, 10]`.
+        store
+            .db
+            .put_cf(&handle, [0_u8, 0, 0, 5, 0], [0_u8; 4])
+            .wrap_err("seed malformed interval key")?;
+
+        let err = store
+            .view(|tx| tx.tx_intervals_in_range(PartitionChunkOffset(0), PartitionChunkOffset(10)))
+            .expect_err("malformed placement key must error instead of being skipped");
+        assert!(err.to_string().contains("invalid placement key"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_chunk_interval_key_returns_error_on_load_and_read_only_probe() -> eyre::Result<()>
+    {
+        use super::super::{ChunkIntervalRow, ChunkIntervalType};
+
+        for (label, bad_key) in [
+            ("short_key", vec![b'I', 0_u8]),
+            ("long_key", vec![b'I', 0_u8, 0, 0, 0, 1]),
+        ] {
+            let dir = temp_dir(&format!("submodule_rocks_bad_chunk_key_{label}"));
+            let rocks_dir = dir.path().join("rocks");
+            let store = RocksSubmoduleStore::open(&rocks_dir)?;
+            // Seed a valid interval after offset 0 so silent truncation would
+            // hide stored Data labels.
+            store.update(|tx| {
+                tx.replace_chunk_intervals(&[ChunkIntervalRow {
+                    start: PartitionChunkOffset(2),
+                    end: PartitionChunkOffset(5),
+                    chunk_type: ChunkIntervalType::Data,
+                }])
+            })?;
+            let handle = cf_handle(&store.db, Cf::Metadata)?;
+            store
+                .db
+                .put_cf(&handle, &bad_key, [0_u8; 5])
+                .wrap_err("seed malformed chunk interval key")?;
+
+            let load_err = store
+                .chunk_intervals()
+                .expect_err("malformed chunk interval key must error on load");
+            assert!(
+                load_err.to_string().contains("invalid chunk interval key"),
+                "{label}: {load_err:#}"
+            );
+
+            let touch_err = store
+                .view(|tx| {
+                    tx.chunk_intervals_cover(
+                        PartitionChunkOffset(0),
+                        PartitionChunkOffset(5),
+                        ChunkIntervalType::Data,
+                    )
+                })
+                .expect_err("malformed chunk interval key must error on touching scan");
+            assert!(
+                touch_err.to_string().contains("invalid chunk interval key"),
+                "{label}: {touch_err:#}"
+            );
+
+            drop(store);
+            let ro_err = RocksSubmoduleStore::read_only_chunk_labels(&rocks_dir)
+                .expect_err("malformed chunk interval key must error on read-only probe");
+            assert!(
+                ro_err.to_string().contains("invalid chunk interval key"),
+                "{label}: {ro_err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_interval_at_and_single_point_cover_match_snapshot_and_overlay() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_chunk_interval_at");
+        let store = RocksSubmoduleStore::open(dir.path().join("rocks"))?;
+        // Empty chunk intervals (non-interval Metadata keys still exist).
+        store.view(|tx| {
+            assert_eq!(tx.chunk_interval_at(PartitionChunkOffset(0))?, None);
+            assert!(!tx.chunk_intervals_cover(
+                PartitionChunkOffset(0),
+                PartitionChunkOffset(0),
+                ChunkIntervalType::Data,
+            )?);
+            Ok(())
+        })?;
+
+        store.update(|tx| {
+            tx.replace_chunk_intervals(&[
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(2),
+                    end: PartitionChunkOffset(5),
+                    chunk_type: ChunkIntervalType::Entropy,
+                },
+                ChunkIntervalRow {
+                    start: PartitionChunkOffset(8),
+                    end: PartitionChunkOffset(12),
+                    chunk_type: ChunkIntervalType::Data,
+                },
+            ])
+        })?;
+
+        store.view(|tx| {
+            assert_eq!(tx.chunk_interval_at(PartitionChunkOffset(0))?, None);
+            assert_eq!(tx.chunk_interval_at(PartitionChunkOffset(1))?, None);
+            assert_eq!(
+                tx.chunk_interval_at(PartitionChunkOffset(2))?
+                    .map(|r| r.chunk_type),
+                Some(ChunkIntervalType::Entropy)
+            );
+            assert_eq!(
+                tx.chunk_interval_at(PartitionChunkOffset(5))?
+                    .map(|r| r.chunk_type),
+                Some(ChunkIntervalType::Entropy)
+            );
+            assert_eq!(tx.chunk_interval_at(PartitionChunkOffset(6))?, None);
+            assert!(tx.chunk_intervals_cover(
+                PartitionChunkOffset(8),
+                PartitionChunkOffset(8),
+                ChunkIntervalType::Data,
+            )?);
+            assert!(tx.chunk_intervals_cover(
+                PartitionChunkOffset(12),
+                PartitionChunkOffset(12),
+                ChunkIntervalType::Data,
+            )?);
+            assert!(!tx.chunk_intervals_cover(
+                PartitionChunkOffset(13),
+                PartitionChunkOffset(13),
+                ChunkIntervalType::Data,
+            )?);
+            Ok(())
+        })?;
+
+        // Overlay visibility inside a write batch (splits, overwrites, and full clear).
+        store.update(|tx| {
+            tx.set_chunk_interval_spans(&[
+                (
+                    PartitionChunkOffset(3),
+                    PartitionChunkOffset(4),
+                    ChunkIntervalType::Data,
+                ),
+                (
+                    PartitionChunkOffset(9),
+                    PartitionChunkOffset(10),
+                    ChunkIntervalType::Interrupted,
+                ),
+            ])?;
+            assert!(tx.chunk_intervals_cover(
+                PartitionChunkOffset(2),
+                PartitionChunkOffset(2),
+                ChunkIntervalType::Entropy,
+            )?);
+            assert!(tx.chunk_intervals_cover(
+                PartitionChunkOffset(3),
+                PartitionChunkOffset(3),
+                ChunkIntervalType::Data,
+            )?);
+            assert!(tx.chunk_intervals_cover(
+                PartitionChunkOffset(5),
+                PartitionChunkOffset(5),
+                ChunkIntervalType::Entropy,
+            )?);
+            assert!(tx.chunk_intervals_cover(
+                PartitionChunkOffset(9),
+                PartitionChunkOffset(9),
+                ChunkIntervalType::Interrupted,
+            )?);
+            assert!(tx.chunk_intervals_cover(
+                PartitionChunkOffset(11),
+                PartitionChunkOffset(11),
+                ChunkIntervalType::Data,
+            )?);
+            tx.replace_chunk_intervals(&[])?;
+            assert_eq!(tx.chunk_interval_at(PartitionChunkOffset(3))?, None);
+            assert_eq!(tx.chunk_interval_at(PartitionChunkOffset(11))?, None);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn empty_commit_skips_wal_sync_when_clean_and_syncs_when_group_dirty() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_empty_commit");
+        let store = RocksSubmoduleStore::open(dir.path().join("rocks"))?;
+        store.set_wal_backstop(Duration::from_secs(60));
+        store.enable_group_commit(8)?;
+
+        let before = store.wal_sync_count();
+        store.update(|_| Ok(()))?;
+        assert_eq!(
+            store.wal_sync_count(),
+            before,
+            "empty update with clean group must not pay a WAL fsync"
+        );
+
+        // Unsynced group-commit registration leaves the WAL dirty; an empty
+        // synced update must still flush the WAL and cover the generation.
+        store.update_registration(|tx| {
+            let root = H256::repeat_byte(0x42);
+            tx.add_tx_leaf_binding(
+                root,
+                &TxLeafBinding {
+                    data_root: root,
+                    prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(root),
+                },
+            )?;
+            tx.add_tx_path_hash_to_offset_range(
+                PartitionChunkOffset(0),
+                PartitionChunkOffset(0),
+                Some(root),
+            )?;
+            tx.add_data_root_info(
+                DataCommitment(root),
+                &DataRootInfo {
+                    start_offset: RelativeChunkOffset(0),
+                    data_size: 32,
+                    data_root: DataRoot(root),
+                },
+            )
+        })?;
+        let published = store.published_generation();
+        assert!(store.durable_generation() < published);
+        let before_dirty = store.wal_sync_count();
+        store.update(|_| Ok(()))?;
+        assert_eq!(store.wal_sync_count(), before_dirty + 1);
+        assert!(store.durable_generation() >= published);
+        Ok(())
+    }
+
+    #[test]
+    fn presence_reconcile_methods_respect_wal_failure_guard() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_reconcile_wal_guard");
+        let store = RocksSubmoduleStore::open(dir.path().join("rocks"))?;
+        store.update(|tx| {
+            tx.write_packed_offset_rows(vec![PackedOffsetRow {
+                offset: PartitionChunkOffset(0),
+                crc: Some(1234),
+                proof: None,
+            }])?;
+            Ok(())
+        })?;
+        store.fail_next_synced_write();
+        let _ = store.set_reset_in_progress().unwrap_err();
+        assert!(store.wal_sync_failed());
+
+        let del_err = store
+            .delete_presence_ranges(&[(PartitionChunkOffset(0), PartitionChunkOffset(0))])
+            .unwrap_err();
+        assert!(del_err.to_string().contains("read-only"), "{del_err:#}");
+
+        let ret_err = store
+            .retain_entropy_crc_rows(&[(PartitionChunkOffset(0), PartitionChunkOffset(0))])
+            .unwrap_err();
+        assert!(ret_err.to_string().contains("read-only"), "{ret_err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_intervals_authority_cache_tracks_commit_failure_and_clear() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_authority_cache");
+        let store = RocksSubmoduleStore::open(dir.path().join("rocks"))?;
+        assert!(!store.has_chunk_intervals_authority()?);
+
+        // Failed synced write must NOT poison the authority cache.
+        store.fail_next_synced_write();
+        let _ = store
+            .update(|tx| {
+                tx.set_chunk_interval_spans(&[(
+                    PartitionChunkOffset(0),
+                    PartitionChunkOffset(3),
+                    ChunkIntervalType::Entropy,
+                )])
+            })
+            .unwrap_err();
+        assert!(!store.has_chunk_intervals_authority()?);
+        drop(store);
+
+        // Reopen cleanly, commit authority, verify cache + clear.
+        let store = RocksSubmoduleStore::open(dir.path().join("rocks"))?;
+        assert!(!store.has_chunk_intervals_authority()?);
+        store.update(|tx| {
+            tx.set_chunk_interval_spans(&[(
+                PartitionChunkOffset(0),
+                PartitionChunkOffset(3),
+                ChunkIntervalType::Entropy,
+            )])
+        })?;
+        assert!(store.has_chunk_intervals_authority()?);
+        store.clear_chunk_intervals_authority_for_test()?;
+        assert!(!store.has_chunk_intervals_authority()?);
+        #[expect(
+            clippy::redundant_closure_for_method_calls,
+            reason = "RocksRead<'_> lifetime parameter requires an HRTB closure"
+        )]
+        let on_disk_authority = store.view(|tx| tx.has_chunk_intervals_authority())?;
+        assert!(!on_disk_authority);
+        Ok(())
+    }
+
+    #[test]
+    fn offset_meta_presence_matches_dense_sparse_and_overlay() -> eyre::Result<()> {
+        let dir = temp_dir("submodule_rocks_offset_meta_presence");
+        let store = RocksSubmoduleStore::open(dir.path().join("rocks"))?;
+        store.update(|tx| {
+            let mut rows = Vec::new();
+            for offset in [0_u32, 1, 2, 5, 20, 21, 50] {
+                rows.push(PackedOffsetRow {
+                    offset: PartitionChunkOffset(offset),
+                    crc: Some(offset + 1),
+                    proof: None,
+                });
+            }
+            tx.write_packed_offset_rows(rows)?;
+            Ok(())
+        })?;
+        let query: Vec<PartitionChunkOffset> = [0_u32, 1, 2, 3, 4, 5, 19, 20, 21, 22, 49, 50, 51]
+            .into_iter()
+            .map(PartitionChunkOffset)
+            .collect();
+        let expected = vec![
+            true, true, true, false, false, true, false, true, true, false, false, true, false,
+        ];
+        store.view(|tx| {
+            assert_eq!(tx.offset_meta_presence(&query)?, expected);
+            for (&offset, &want) in query.iter().zip(&expected) {
+                assert_eq!(tx.has_offset_meta(offset)?, want);
+            }
+            Ok(())
+        })?;
+        // Verify overlay puts and deletes are respected too.
+        store.update(|tx| {
+            tx.write_packed_offset_rows(vec![PackedOffsetRow {
+                offset: PartitionChunkOffset(3),
+                crc: Some(99),
+                proof: None,
+            }])?;
+            tx.delete(Cf::OffsetMeta, &encode_key(PartitionChunkOffset(20)));
+            let mut want_overlay = expected.clone();
+            want_overlay[3] = true; // offset 3 added
+            want_overlay[7] = false; // offset 20 deleted
+            assert_eq!(tx.offset_meta_presence(&query)?, want_overlay);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn has_offset_meta_and_offset_meta_presence_reject_malformed_values() -> eyre::Result<()> {
+        let malformed_cases: &[(&str, &[u8])] = &[
+            ("too_short", &[1]),
+            ("bad_format", &[0x02, 0x99]),
+            ("unknown_flags", &[0x82, 0x01]),
+            ("no_flags", &[0x00, 0x01]),
+            ("truncated_crc", &[0xAA, 0x02, 0x01]),
+            ("empty_proof", &[0x01, 0x01]),
+            (
+                "extra_bytes_before_crc_only",
+                &[0xFF, 1, 2, 3, 4, 0x02, 0x01],
+            ),
+        ];
+        for (idx, (label, bad_bytes)) in malformed_cases.iter().enumerate() {
+            let dir = temp_dir(&format!("submodule_rocks_bad_offset_meta_{label}"));
+            let store = RocksSubmoduleStore::open(dir.path().join("rocks"))?;
+            let valid_offset = PartitionChunkOffset(0);
+            let bad_offset = PartitionChunkOffset(u32::try_from(idx + 2).unwrap());
+            store.update(|tx| {
+                tx.write_packed_offset_rows(vec![PackedOffsetRow {
+                    offset: valid_offset,
+                    crc: Some(42),
+                    proof: None,
+                }])?;
+                Ok(())
+            })?;
+            // Inject malformed value directly into Cf::OffsetMeta.
+            let handle = cf_handle(&store.db, Cf::OffsetMeta)?;
+            store
+                .db
+                .put_cf(&handle, encode_key(bad_offset), bad_bytes)
+                .wrap_err("seed malformed offset meta")?;
+
+            store.view(|tx| {
+                assert!(tx.has_offset_meta(valid_offset)?);
+                assert!(!tx.has_offset_meta(PartitionChunkOffset(1))?);
+                assert!(
+                    tx.has_offset_meta(bad_offset).is_err(),
+                    "{label}: has_offset_meta accepted malformed OffsetMeta"
+                );
+                assert!(
+                    tx.offset_meta_presence(&[valid_offset, bad_offset])
+                        .is_err(),
+                    "{label}: offset_meta_presence accepted malformed OffsetMeta"
+                );
+                Ok(())
+            })?;
+            // Overlay malformed value must also be rejected.
+            store.update(|tx| {
+                let overlay_offset = PartitionChunkOffset(100);
+                tx.put_bytes(
+                    Cf::OffsetMeta,
+                    &encode_key(overlay_offset),
+                    bad_bytes.to_vec(),
+                );
+                assert!(
+                    tx.has_offset_meta(overlay_offset).is_err(),
+                    "{label}: overlay has_offset_meta accepted malformed OffsetMeta"
+                );
+                assert!(
+                    tx.offset_meta_presence(&[valid_offset, overlay_offset])
+                        .is_err(),
+                    "{label}: overlay offset_meta_presence accepted malformed OffsetMeta"
+                );
+                // Clean overlay before commit so the update stays valid.
+                tx.delete(Cf::OffsetMeta, &encode_key(overlay_offset));
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 }

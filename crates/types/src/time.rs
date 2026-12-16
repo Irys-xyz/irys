@@ -8,9 +8,16 @@ use reth_db::table::{Decode, Encode};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::sync::OnceLock;
+use std::time::SystemTime;
+#[cfg(any(test, feature = "test-utils"))]
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 /// Zero-cost newtype wrapper for Unix timestamps in seconds
 ///
@@ -80,18 +87,6 @@ impl UnixTimestamp {
     #[inline]
     pub const fn as_secs(self) -> u64 {
         self.0
-    }
-
-    /// Saturating subtraction of duration in seconds
-    #[inline]
-    pub const fn saturating_sub_secs(self, secs: u64) -> Self {
-        Self(self.0.saturating_sub(secs))
-    }
-
-    /// Returns the saturated number of seconds between two timestamps
-    #[inline]
-    pub const fn saturating_seconds_since(self, other: Self) -> u64 {
-        self.0.saturating_sub(other.0)
     }
 }
 
@@ -207,31 +202,8 @@ impl UnixTimestampMs {
         UnixTimestamp::from_secs((self.0 / 1000) as u64)
     }
 
-    /// Creates from a UnixTimestamp (lossless - extends with zero milliseconds)
-    #[inline]
-    pub const fn from_timestamp(ts: UnixTimestamp) -> Self {
-        Self(ts.as_secs() as u128 * 1000)
-    }
-
-    /// Saturating subtraction of duration in milliseconds
-    #[inline]
-    pub const fn saturating_sub_millis(self, millis: u128) -> Self {
-        Self(self.0.saturating_sub(millis))
-    }
-
-    /// Saturating addition of duration in milliseconds
-    #[inline]
-    pub const fn saturating_add_millis(self, millis: u128) -> Self {
-        Self(self.0.saturating_add(millis))
-    }
-
-    /// Returns the saturated number of milliseconds between two timestamps
-    #[inline]
-    pub const fn saturating_millis_since(self, other: Self) -> u128 {
-        self.0.saturating_sub(other.0)
-    }
-
     /// Returns a mutable reference to the underlying bytes (for testing purposes)
+    #[cfg(test)]
     #[inline]
     pub fn as_mut_bytes(&mut self) -> &mut [u8] {
         bytemuck::bytes_of_mut(&mut self.0)
@@ -343,6 +315,7 @@ impl Decodable for UnixTimestampMs {
 /// Elapsed is measured with a monotonic `Instant` (not `SystemTime`) so it is
 /// immune to WSL2 CLOCK_REALTIME skew; the anchor and result are wall-clock,
 /// which is the correct domain for block timestamps / hardfork activation.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 pub struct TestClock {
     anchor_wall_ms: u64,
@@ -351,6 +324,7 @@ pub struct TestClock {
     offset_ms: AtomicU64,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl TestClock {
     /// `anchor_wall_ms`: virtual wall time at install (typically real `now()`).
     /// `factor`: acceleration multiplier (virtual ms per real ms); clamped to >= 1.
@@ -390,6 +364,7 @@ impl TestClock {
 #[derive(Clone, Debug)]
 pub enum Clock {
     Real,
+    #[cfg(any(test, feature = "test-utils"))]
     Test(Arc<TestClock>),
 }
 
@@ -401,6 +376,7 @@ impl Clock {
                     .duration_since(SystemTime::UNIX_EPOCH)?
                     .as_millis(),
             )),
+            #[cfg(any(test, feature = "test-utils"))]
             Self::Test(t) => Ok(t.now_ms()),
         }
     }
@@ -411,6 +387,7 @@ impl Clock {
     pub fn real_duration_for_virtual_ms(&self, virtual_ms: u64) -> std::time::Duration {
         match self {
             Self::Real => std::time::Duration::from_millis(virtual_ms),
+            #[cfg(any(test, feature = "test-utils"))]
             Self::Test(t) => std::time::Duration::from_millis((virtual_ms / t.factor()).max(1)),
         }
     }
@@ -591,25 +568,6 @@ mod property_tests {
             let from_json: UnixTimestamp = serde_json::from_str(&json).unwrap();
             prop_assert_eq!(original, from_json);
         }
-
-        /// Property: saturating_sub always succeeds and is <= original
-        #[test]
-        fn saturating_sub_monotonic(secs in any::<u64>(), duration in any::<u64>()) {
-            let ts = UnixTimestamp::from_secs(secs);
-            let result = ts.saturating_sub_secs(duration);
-
-            // Result should be <= original (monotonic)
-            prop_assert!(result <= ts);
-        }
-
-        /// Property: saturating_seconds_since is consistent with subtraction
-        #[test]
-        fn saturating_seconds_since_consistent(a in any::<u64>(), b in any::<u64>()) {
-            let ts_a = UnixTimestamp::from_secs(a);
-            let ts_b = UnixTimestamp::from_secs(b);
-
-            prop_assert_eq!(ts_a.saturating_seconds_since(ts_b), a.saturating_sub(b));
-        }
     }
 }
 
@@ -696,13 +654,6 @@ mod unix_timestamp_ms_property_tests {
             let ts = UnixTimestampMs::from_millis(millis);
             let expected_secs = (millis / 1000) as u64;
             prop_assert_eq!(ts.to_secs().as_secs(), expected_secs);
-        }
-
-        #[test]
-        fn from_timestamp_to_secs_roundtrip(secs in any::<u64>()) {
-            let original = UnixTimestamp::from_secs(secs);
-            let ms = UnixTimestampMs::from_timestamp(original);
-            prop_assert_eq!(ms.to_secs(), original);
         }
 
         /// Property: Our Compact impl produces identical output to native u128

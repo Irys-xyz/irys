@@ -1,5 +1,5 @@
-use irys_database::open_or_create_db;
-use irys_database::tables::{CacheTables, ConsensusTables};
+use crate::open_or_create_db;
+use crate::tables::{CacheTables, ConsensusTables};
 use reth_db::DatabaseEnv;
 use reth_db::mdbx::DatabaseArguments;
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::path::Path;
 // Only the test-gated convenience fns below need these; keep them out of
 // production builds where those fns are `cfg`-compiled away (avoids unused-import).
 #[cfg(any(test, feature = "test-utils"))]
-use irys_database::IrysDatabaseArgs as _;
+use crate::IrysDatabaseArgs as _;
 #[cfg(any(test, feature = "test-utils"))]
 use irys_types::DbSyncMode;
 
@@ -15,7 +15,7 @@ use irys_types::DbSyncMode;
 /// [`irys_types::TEST_DB_GEOMETRY_MAX_SIZE`] so the many concurrent unit-test
 /// consensus DBs don't each reserve reth's large default map and exhaust the
 /// process's virtual address space. **Production** opens the consensus DB via
-/// [`irys_database::consensus_db_args`] + [`open_or_create_irys_consensus_data_db_with_args`]
+/// [`crate::consensus_db_args`] + [`open_or_create_irys_consensus_data_db_with_args`]
 /// (the node in `chain.rs` and the CLI both do), which honors the configured
 /// `geometry_max_size`.
 ///
@@ -36,7 +36,7 @@ pub fn open_or_create_irys_consensus_data_db(
 
 /// Like [`open_or_create_irys_consensus_data_db`] but the caller supplies fully-
 /// built [`DatabaseArguments`] (sync mode, geometry, etc.) — typically via
-/// [`irys_database::consensus_db_args`] — so DB tuning lives in one place instead
+/// [`crate::consensus_db_args`] — so DB tuning lives in one place instead
 /// of being threaded through as individual parameters.
 pub fn open_or_create_irys_consensus_data_db_with_args(
     path: impl AsRef<Path>,
@@ -48,7 +48,7 @@ pub fn open_or_create_irys_consensus_data_db_with_args(
 /// Test-oriented convenience for opening the cache-side MDBX environment, with the
 /// same [`irys_types::TEST_DB_GEOMETRY_MAX_SIZE`] cap as
 /// [`open_or_create_irys_consensus_data_db`]. **Production** opens the cache DB via
-/// [`irys_database::cache_db_args`] + [`open_or_create_irys_cache_data_db_with_args`],
+/// [`crate::cache_db_args`] + [`open_or_create_irys_cache_data_db_with_args`],
 /// which honors the configured `cache_sync_mode` and `geometry_max_size`.
 ///
 /// Uses the wider growth/shrink geometry from `DatabaseArguments::irys_cache`
@@ -66,7 +66,7 @@ pub fn open_or_create_irys_cache_data_db(
 }
 
 /// Like [`open_or_create_irys_cache_data_db`] but the caller supplies fully-built
-/// [`DatabaseArguments`] — typically via [`irys_database::cache_db_args`].
+/// [`DatabaseArguments`] — typically via [`crate::cache_db_args`].
 pub fn open_or_create_irys_cache_data_db_with_args(
     path: impl AsRef<Path>,
     args: DatabaseArguments,

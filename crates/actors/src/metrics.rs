@@ -43,17 +43,9 @@ irys_utils::define_metrics! {
     counter DATA_SYNC_CHUNK_WRITE_FAILED("irys.data_sync.chunk_write_failed_total", "Data sync local write failures after a successful fetch (labelled by reason)");
     counter DATA_SYNC_CHUNK_BLOCKED("irys.data_sync.chunk_blocked_total", "Data sync offsets blocked from hot re-fetch (labelled by reason)");
     counter DATA_SYNC_CHUNK_UNBLOCKED("irys.data_sync.chunk_unblocked_total", "Data sync Blocked offsets re-queued after local index-ready probe (MissingDataRootIndex → Pending)");
-    gauge BODY_MIGRATION_PENDING_JOBS("irys.chunk_migration.body_pending_jobs", "Body-migration jobs the last pass left open. A pass that stops on the write budget has not read every job, so this is a lower bound until a pass reaches the last key");
-    gauge BODY_MIGRATION_OLDEST_PENDING_HEIGHT("irys.chunk_migration.body_oldest_pending_height", "Lowest block height among body-migration jobs the last pass read (0 when it read none). A pass that stops early has not seen later keys");
-    counter BODY_MIGRATION_CHUNKS_WRITTEN("irys.chunk_migration.body_chunks_written_total", "Chunk bodies the body worker enqueued to storage modules");
-    counter BODY_MIGRATION_JOBS_SETTLED("irys.chunk_migration.body_jobs_settled_total", "Body-migration jobs completed with every offset durable");
-    counter BODY_MIGRATION_JOBS_RETIRED("irys.chunk_migration.body_jobs_retired_total", "Body-migration jobs abandoned to data sync after repeated passes with no local source");
-    counter BODY_MIGRATION_THROTTLED("irys.chunk_migration.body_throttled_total", "Body-migration jobs cut short by a storage module's pending-write ceiling");
     counter DATA_SYNC_DURABILITY_STALLED("irys.data_sync.durability_stalled_total", "Data sync writes that did not become durable before the monotonic durability deadline");
     counter DATA_INDEX_HEAL_UNREPAIRED("irys.storage.index_heal_unrepaired_total", "Ledger SMs still gapped/uncertain after a heal pass (labelled by reason)");
     counter DATA_SYNC_FETCH_BY_SOURCE("irys.data_sync.fetch_by_source_total", "Data sync chunk fetches by source (assigned, ingress_proof, local_cache) and classified outcome");
-    counter DATA_SYNC_PENDING_BODY_SKIPPED("irys.data_sync.pending_body_skipped_total", "Data sync offsets left to a live body-migration job, counted once when the hold starts");
-    counter DATA_SYNC_PENDING_BODY_HOLD_EXPIRED("irys.data_sync.pending_body_hold_expired_total", "Data sync offsets released from a body-worker hold after the hold timed out without the row key moving");
     counter DATA_SYNC_FETCH_FAILURES("irys.data_sync.fetch_failures_total", "Data sync fetch failures by ledger, peer, and failure class");
     counter DATA_SYNC_ATTEMPTS("irys.data_sync.attempts_total", "Data sync scheduling attempts by ledger and fresh/retry class");
     counter DATA_SYNC_UNIQUE_OFFSETS_ATTEMPTED("irys.data_sync.unique_offsets_attempted_total", "Offsets attempted for the first time in the current in-memory scheduler lifecycle");
@@ -143,6 +135,7 @@ irys_utils::define_metrics! {
     counter SOFT_INTERNAL_DISCARD("irys.block.soft_internal_discard_total", "Blocks discarded from block_tree due to soft-internal validation failure (labelled by reason). Pairs with soft_internal_recovered_total to gauge whether gossip-driven recovery is sufficient.");
     counter SOFT_INTERNAL_RECOVERED("irys.block.soft_internal_recovered_total", "Blocks previously discarded as soft-internal that later reached Valid (labelled by the original discard reason). Pair with soft_internal_discard_total to gauge gossip-driven recovery rate.");
     counter VDF_REANCHOR_WATCHDOG_RETRIES("irys.block_tree.vdf_reanchor_watchdog_retries_total", "VDF re-anchor requests re-fired by the block-tree buffer-suspect watchdog (suspect persisted with changed inputs and no message-driven retry)");
+    gauge BLOCK_STREAM_HALTED("irys.block_stream.halted", "1 once the block-stream producer has halted; the follower stream is stale until restart");
 }
 
 // Defined separately: uses the "irys-chain" meter (not "irys-actors") but
@@ -155,62 +148,118 @@ static RETH_FCU_HEAD_HEIGHT: std::sync::LazyLock<opentelemetry::metrics::Gauge<u
             .build()
     });
 
-pub fn record_reth_fcu_head_height(height: u64) {
-    RETH_FCU_HEAD_HEIGHT.record(height, &[]);
+macro_rules! metric_fns {
+    ($(
+        $(#[$meta:meta])*
+        $kind:ident $vis:vis fn $name:ident => $metric:ident $(($label:literal))?;
+    )*) => {
+        $(metric_fns!(@one $(#[$meta])* $kind $vis $name $metric $(($label))?);)*
+    };
+    (@one $(#[$meta:meta])* inc $vis:vis $name:ident $metric:ident) => {
+        $(#[$meta])*
+        $vis fn $name() {
+            $metric.add(1, &[]);
+        }
+    };
+    (@one $(#[$meta:meta])* add $vis:vis $name:ident $metric:ident) => {
+        $(#[$meta])*
+        $vis fn $name(count: u64) {
+            $metric.add(count, &[]);
+        }
+    };
+    (@one $(#[$meta:meta])* inc_label $vis:vis $name:ident $metric:ident ($label:literal)) => {
+        $(#[$meta])*
+        $vis fn $name(val: &'static str) {
+            $metric.add(1, &[KeyValue::new($label, val)]);
+        }
+    };
+    (@one $(#[$meta:meta])* inc_ledger $vis:vis $name:ident $metric:ident) => {
+        $(#[$meta])*
+        $vis fn $name(ledger_id: u32) {
+            $metric.add(1, &[KeyValue::new("ledger", i64::from(ledger_id))]);
+        }
+    };
+    (@one $(#[$meta:meta])* gauge_u64 $vis:vis $name:ident $metric:ident) => {
+        $(#[$meta])*
+        $vis fn $name(value: u64) {
+            $metric.record(value, &[]);
+        }
+    };
+    (@one $(#[$meta:meta])* gauge_i64_clamped $vis:vis $name:ident $metric:ident) => {
+        $(#[$meta])*
+        $vis fn $name(value: i64) {
+            $metric.record(u64::try_from(value).unwrap_or(0), &[]);
+        }
+    };
+    (@one $(#[$meta:meta])* hist_f64 $vis:vis $name:ident $metric:ident) => {
+        $(#[$meta])*
+        $vis fn $name(ms: f64) {
+            $metric.record(ms, &[]);
+        }
+    };
 }
 
-static BLOCK_STREAM_HALTED: std::sync::LazyLock<opentelemetry::metrics::Gauge<u64>> =
-    std::sync::LazyLock::new(|| {
-        opentelemetry::global::meter("irys-actors")
-            .u64_gauge("irys.block_stream.halted")
-            .with_description(
-                "1 once the block-stream producer has halted; the follower stream is stale until restart",
-            )
-            .build()
-    });
+metric_fns! {
+    gauge_u64 pub fn record_reth_fcu_head_height => RETH_FCU_HEAD_HEIGHT;
+    inc pub(crate) fn record_block_produced => BLOCKS_PRODUCED;
+    inc pub(crate) fn record_block_producer_retry => BLOCK_PRODUCER_RETRIES;
+    add pub(crate) fn record_block_producer_rebuild => BLOCK_PRODUCER_REBUILDS;
+    inc_label pub(crate) fn record_block_producer_dropped => BLOCK_PRODUCER_DROPPED("reason");
+    inc pub(crate) fn record_reorg => REORGS;
+    gauge_u64 pub(crate) fn record_reorg_depth => REORG_DEPTH;
+    gauge_u64 pub(crate) fn record_canonical_tip_height => CANONICAL_TIP_HEIGHT;
+    gauge_i64_clamped pub(crate) fn record_block_tree_last_block_at_ms => BLOCK_TREE_LAST_BLOCK_AT_MS;
+    gauge_i64_clamped pub(crate) fn record_block_tree_last_reorg_at_ms => BLOCK_TREE_LAST_REORG_AT_MS;
+    inc pub(crate) fn record_vdf_reanchor_watchdog_retry => VDF_REANCHOR_WATCHDOG_RETRIES;
+    inc_label pub(crate) fn record_validation_task_force_aborted => VALIDATION_TASK_FORCE_ABORTED("stage");
+    inc pub(crate) fn record_validation_concurrent_cancel_requeued => VALIDATION_CONCURRENT_CANCEL_REQUEUED;
+    inc pub(crate) fn record_validation_concurrent_cancel_repeated => VALIDATION_CONCURRENT_CANCEL_REPEATED;
+    inc pub(crate) fn record_ingress_proof_kept_stored_copy => CACHE_INGRESS_PROOFS_KEPT_STORED_COPY;
+    inc_label pub(crate) fn record_block_discovery_error => BLOCK_DISCOVERY_ERRORS("error_type");
+    inc pub(crate) fn record_block_discovery_success => BLOCK_DISCOVERY_SUCCESS;
+    hist_f64 pub(crate) fn record_prevalidation_duration_ms => PREVALIDATION_DURATION_MS;
+    hist_f64 pub(crate) fn record_vdf_duration_ms => VDF_DURATION_MS;
+    hist_f64 pub(crate) fn record_vdf_step_wait_duration_ms => VDF_STEP_WAIT_DURATION_MS;
+    inc pub(crate) fn record_vdf_preemption => VDF_PREEMPTIONS;
+    inc_label pub(crate) fn record_validation_cancellation => VALIDATION_CANCELLATIONS("reason");
+    inc_label pub(crate) fn record_validation_node_fault_downgraded => VALIDATION_NODE_FAULTS_DOWNGRADED("cause");
+    hist_f64 pub(crate) fn record_parent_wait_duration_ms => PARENT_WAIT_DURATION_MS;
+    hist_f64 pub(crate) fn record_block_age_at_validation_ms => BLOCK_AGE_AT_VALIDATION_MS;
+    hist_f64 pub(crate) fn record_validation_full_duration_ms => VALIDATION_FULL_DURATION_MS;
+    hist_f64 pub(crate) fn record_producer_parent_wait_duration_ms => PRODUCER_PARENT_WAIT_DURATION_MS;
+    inc pub(crate) fn record_producer_parent_wait_target_switch => PRODUCER_PARENT_WAIT_TARGET_SWITCHES;
+    inc pub(crate) fn record_data_sync_chunk_fetched => DATA_SYNC_CHUNKS_FETCHED;
+    inc pub(crate) fn record_data_sync_durability_stalled => DATA_SYNC_DURABILITY_STALLED;
+    inc pub(crate) fn record_data_sync_chunk_failure => DATA_SYNC_CHUNK_FAILURES;
+    /// `reason` values: `missing_data_root_index` (via `ChunkBlockReason::as_metric_label`),
+    /// `no_writeable_offset`, `other`.
+    inc_label pub(crate) fn record_data_sync_chunk_write_failed => DATA_SYNC_CHUNK_WRITE_FAILED("reason");
+    /// `reason` values: `missing_data_root_index` (via `ChunkBlockReason::as_metric_label`).
+    inc_label pub(crate) fn record_data_sync_chunk_blocked => DATA_SYNC_CHUNK_BLOCKED("reason");
+    /// `reason` values: `soft_skip`, `gap_after_heal`, `partial_plan`, `not_ready`.
+    inc_label pub(crate) fn record_index_heal_unrepaired => DATA_INDEX_HEAL_UNREPAIRED("reason");
+    gauge_u64 pub(crate) fn record_data_sync_active_peers => DATA_SYNC_ACTIVE_PEERS;
+    inc_ledger pub(crate) fn record_data_sync_unique_offset_attempted => DATA_SYNC_UNIQUE_OFFSETS_ATTEMPTED;
+    inc_ledger pub(crate) fn record_data_sync_peers_exhausted => DATA_SYNC_PEERS_EXHAUSTED;
+    inc_label pub(crate) fn record_data_sync_delivery_route => DATA_SYNC_DELIVERY_ROUTE("route");
+    inc pub(crate) fn record_mining_solution_found => MINING_SOLUTIONS_FOUND;
+    inc pub(crate) fn record_data_tx_ingested => DATA_TX_INGESTED;
+    inc pub(crate) fn record_data_tx_unfunded => DATA_TX_UNFUNDED;
+    /// Update `irys.mempool.pending_submit_unresolvable_anchors` from the
+    /// 30-second anchor-resolution sweep. Negative counts (impossible in
+    /// practice) are clamped at zero.
+    gauge_i64_clamped pub(crate) fn set_anchor_unresolvable => MEMPOOL_PENDING_SUBMIT_UNRESOLVABLE_ANCHORS;
+    inc pub(crate) fn record_cached_data_root_evicted => CACHED_DATA_ROOT_EVICTED;
+    inc_label pub(crate) fn record_block_pre_validation_failed => BLOCK_PRE_VALIDATION_FAILED("reason");
+    inc_label pub(crate) fn record_block_validation_failed => BLOCK_VALIDATION_FAILED("reason");
+    inc_label pub fn record_chain_sync_block_rejected => CHAIN_SYNC_BLOCK_REJECTED("reason");
+    inc pub(crate) fn record_cache_txid_scrub_failed => CACHE_TXID_SCRUB_FAILED;
+    inc_label pub(crate) fn record_soft_internal_discard => SOFT_INTERNAL_DISCARD("reason");
+    inc_label pub(crate) fn record_soft_internal_recovered => SOFT_INTERNAL_RECOVERED("reason");
+}
 
 pub(crate) fn record_block_stream_halted() {
     BLOCK_STREAM_HALTED.record(1, &[]);
-}
-
-pub(crate) fn record_block_produced() {
-    BLOCKS_PRODUCED.add(1, &[]);
-}
-
-pub(crate) fn record_block_producer_retry() {
-    BLOCK_PRODUCER_RETRIES.add(1, &[]);
-}
-
-pub(crate) fn record_block_producer_rebuild(count: u64) {
-    BLOCK_PRODUCER_REBUILDS.add(count, &[]);
-}
-
-pub(crate) fn record_block_producer_dropped(reason: &'static str) {
-    BLOCK_PRODUCER_DROPPED.add(1, &[KeyValue::new("reason", reason)]);
-}
-
-pub(crate) fn record_reorg() {
-    REORGS.add(1, &[]);
-}
-
-pub(crate) fn record_reorg_depth(depth: u64) {
-    REORG_DEPTH.record(depth, &[]);
-}
-
-pub(crate) fn record_canonical_tip_height(height: u64) {
-    CANONICAL_TIP_HEIGHT.record(height, &[]);
-}
-
-pub(crate) fn record_block_tree_last_block_at_ms(ms: i64) {
-    BLOCK_TREE_LAST_BLOCK_AT_MS.record(u64::try_from(ms).unwrap_or(0), &[]);
-}
-
-pub(crate) fn record_block_tree_last_reorg_at_ms(ms: i64) {
-    BLOCK_TREE_LAST_REORG_AT_MS.record(u64::try_from(ms).unwrap_or(0), &[]);
-}
-
-pub(crate) fn record_vdf_reanchor_watchdog_retry() {
-    VDF_REANCHOR_WATCHDOG_RETRIES.add(1, &[]);
 }
 
 /// Record a snapshot of the validation queue. `vdf_pending_by_priority` MUST
@@ -227,25 +276,9 @@ pub(crate) fn record_validation_queue_snapshot(
     VALIDATION_QUEUE_OLDEST_AGE_MS.record(queue_oldest_age_ms, &[]);
 }
 
-pub(crate) fn record_validation_task_force_aborted(stage: &'static str) {
-    VALIDATION_TASK_FORCE_ABORTED.add(1, &[KeyValue::new("stage", stage)]);
-}
-
-pub(crate) fn record_validation_concurrent_cancel_requeued() {
-    VALIDATION_CONCURRENT_CANCEL_REQUEUED.add(1, &[]);
-}
-
-pub(crate) fn record_validation_concurrent_cancel_repeated() {
-    VALIDATION_CONCURRENT_CANCEL_REPEATED.add(1, &[]);
-}
-
 pub(crate) fn record_cache_stats(chunk_count: u64, chunk_size_bytes: u64) {
     CACHE_CHUNK_COUNT.record(chunk_count, &[]);
     CACHE_CHUNK_SIZE_BYTES.record(chunk_size_bytes, &[]);
-}
-
-pub(crate) fn record_ingress_proof_kept_stored_copy() {
-    CACHE_INGRESS_PROOFS_KEPT_STORED_COPY.add(1, &[]);
 }
 
 pub(crate) fn record_ingress_proof_sweep(
@@ -297,43 +330,6 @@ pub(crate) fn record_cache_prune_pass(tally: &crate::cache_service::PruneTally) 
     }
 }
 
-/// One body-worker pass: counters for what it did, gauges for what is left.
-pub(crate) fn record_body_migration_pass(
-    written: u64,
-    settled: u64,
-    retired: u64,
-    throttled: u64,
-    pending_jobs: u64,
-    oldest_pending_height: u64,
-) {
-    BODY_MIGRATION_CHUNKS_WRITTEN.add(written, &[]);
-    BODY_MIGRATION_JOBS_SETTLED.add(settled, &[]);
-    BODY_MIGRATION_JOBS_RETIRED.add(retired, &[]);
-    BODY_MIGRATION_THROTTLED.add(throttled, &[]);
-    BODY_MIGRATION_PENDING_JOBS.record(pending_jobs, &[]);
-    BODY_MIGRATION_OLDEST_PENDING_HEIGHT.record(oldest_pending_height, &[]);
-}
-
-pub(crate) fn record_block_discovery_error(error_type: &'static str) {
-    BLOCK_DISCOVERY_ERRORS.add(1, &[KeyValue::new("error_type", error_type)]);
-}
-
-pub(crate) fn record_block_discovery_success() {
-    BLOCK_DISCOVERY_SUCCESS.add(1, &[]);
-}
-
-pub(crate) fn record_prevalidation_duration_ms(ms: f64) {
-    PREVALIDATION_DURATION_MS.record(ms, &[]);
-}
-
-pub(crate) fn record_vdf_duration_ms(ms: f64) {
-    VDF_DURATION_MS.record(ms, &[]);
-}
-
-pub(crate) fn record_vdf_step_wait_duration_ms(ms: f64) {
-    VDF_STEP_WAIT_DURATION_MS.record(ms, &[]);
-}
-
 pub(crate) fn record_validation_stage_duration_ms(stage: &'static str, ms: f64) {
     VALIDATION_STAGE_DURATION_MS.record(ms, &[KeyValue::new("stage", stage)]);
 }
@@ -348,45 +344,9 @@ pub(crate) fn record_validation_result(stage: &'static str, result: &'static str
     );
 }
 
-pub(crate) fn record_vdf_preemption() {
-    VDF_PREEMPTIONS.add(1, &[]);
-}
-
-pub(crate) fn record_validation_cancellation(reason: &'static str) {
-    VALIDATION_CANCELLATIONS.add(1, &[KeyValue::new("reason", reason)]);
-}
-
-pub(crate) fn record_validation_node_fault_downgraded(cause: &'static str) {
-    VALIDATION_NODE_FAULTS_DOWNGRADED.add(1, &[KeyValue::new("cause", cause)]);
-}
-
-pub(crate) fn record_parent_wait_duration_ms(ms: f64) {
-    PARENT_WAIT_DURATION_MS.record(ms, &[]);
-}
-
-pub(crate) fn record_block_age_at_validation_ms(ms: f64) {
-    BLOCK_AGE_AT_VALIDATION_MS.record(ms, &[]);
-}
-
-pub(crate) fn record_validation_full_duration_ms(ms: f64) {
-    VALIDATION_FULL_DURATION_MS.record(ms, &[]);
-}
-
 pub(crate) fn record_reorg_priority_reevaluation(duration_ms: f64) {
     REORG_PRIORITY_REEVALUATIONS.add(1, &[]);
     REORG_REEVALUATE_DURATION_MS.record(duration_ms, &[]);
-}
-
-pub(crate) fn record_producer_parent_wait_duration_ms(ms: f64) {
-    PRODUCER_PARENT_WAIT_DURATION_MS.record(ms, &[]);
-}
-
-pub(crate) fn record_producer_parent_wait_target_switch() {
-    PRODUCER_PARENT_WAIT_TARGET_SWITCHES.add(1, &[]);
-}
-
-pub(crate) fn record_data_sync_chunk_fetched() {
-    DATA_SYNC_CHUNKS_FETCHED.add(1, &[]);
 }
 
 pub(crate) fn record_data_sync_chunk_stored() {
@@ -394,43 +354,10 @@ pub(crate) fn record_data_sync_chunk_stored() {
     DATA_SYNC_CHUNKS_COMPLETED.add(1, &[]);
 }
 
-pub(crate) fn record_data_sync_durability_stalled() {
-    DATA_SYNC_DURABILITY_STALLED.add(1, &[]);
-}
-
-pub(crate) fn record_data_sync_chunk_failure() {
-    DATA_SYNC_CHUNK_FAILURES.add(1, &[]);
-}
-
-/// `reason` values: `missing_data_root_index` (via `ChunkBlockReason::as_metric_label`),
-/// `no_writeable_offset`, `other`.
-pub(crate) fn record_data_sync_chunk_write_failed(reason: &'static str) {
-    DATA_SYNC_CHUNK_WRITE_FAILED.add(1, &[KeyValue::new("reason", reason)]);
-}
-
-/// `reason` values: `missing_data_root_index` (via `ChunkBlockReason::as_metric_label`).
-pub(crate) fn record_data_sync_chunk_blocked(reason: &'static str) {
-    DATA_SYNC_CHUNK_BLOCKED.add(1, &[KeyValue::new("reason", reason)]);
-}
-
-/// `reason` values:
-/// - `soft_skip` — plan/bounds uncertain
-/// - `gap_after_heal` — path-hash still gapped after migrate
-/// - `partial_plan` — some hole offsets unresolvable
-/// - `not_ready` — path-hash dense but `is_data_root_index_ready_at` fails
-///   (same predicate as data_sync re-arm; will retry)
-pub(crate) fn record_index_heal_unrepaired(reason: &'static str) {
-    DATA_INDEX_HEAL_UNREPAIRED.add(1, &[KeyValue::new("reason", reason)]);
-}
-
 pub(crate) fn record_data_sync_chunk_unblocked(count: u64) {
     if count > 0 {
         DATA_SYNC_CHUNK_UNBLOCKED.add(count, &[]);
     }
-}
-
-pub(crate) fn record_data_sync_active_peers(count: u64) {
-    DATA_SYNC_ACTIVE_PEERS.record(count, &[]);
 }
 
 /// `source`: `assigned` | `ingress_proof` | `local_cache`.
@@ -471,16 +398,6 @@ static FETCH_BY_SOURCE_TEST: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<(&'static str, &'static str), u64>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// An offset moved to `HeldByBodyWorker`. Counted once per transition, not per tick.
-pub(crate) fn record_data_sync_pending_body_skipped() {
-    DATA_SYNC_PENDING_BODY_SKIPPED.add(1, &[]);
-}
-
-/// An offset left a body-worker hold because the hold timed out.
-pub(crate) fn record_data_sync_pending_body_hold_expired() {
-    DATA_SYNC_PENDING_BODY_HOLD_EXPIRED.add(1, &[]);
-}
-
 pub(crate) fn record_data_sync_fetch_failure(
     ledger_id: u32,
     peer: irys_types::IrysAddress,
@@ -504,18 +421,6 @@ pub(crate) fn record_data_sync_attempt(ledger_id: u32, attempt: &'static str) {
             KeyValue::new("attempt", attempt),
         ],
     );
-}
-
-pub(crate) fn record_data_sync_unique_offset_attempted(ledger_id: u32) {
-    DATA_SYNC_UNIQUE_OFFSETS_ATTEMPTED.add(1, &[KeyValue::new("ledger", i64::from(ledger_id))]);
-}
-
-pub(crate) fn record_data_sync_peers_exhausted(ledger_id: u32) {
-    DATA_SYNC_PEERS_EXHAUSTED.add(1, &[KeyValue::new("ledger", i64::from(ledger_id))]);
-}
-
-pub(crate) fn record_data_sync_delivery_route(route: &'static str) {
-    DATA_SYNC_DELIVERY_ROUTE.add(1, &[KeyValue::new("route", route)]);
 }
 
 pub(crate) fn record_data_sync_hint_skipped(ledger_id: u32, chunks: u64) {
@@ -556,10 +461,6 @@ pub(crate) fn record_data_sync_scheduler_state(
     DATA_SYNC_SCAN_CURSOR.record(u64::from(state.scan_cursor), &labels);
 }
 
-pub(crate) fn record_mining_solution_found() {
-    MINING_SOLUTIONS_FOUND.add(1, &[]);
-}
-
 pub(crate) fn record_tx_path_derive_failed(reason: &'static str) {
     TX_PATH_DERIVE_FAILED.add(1, &[KeyValue::new("reason", reason)]);
     #[cfg(any(test, feature = "test-utils"))]
@@ -583,49 +484,6 @@ static TX_PATH_DERIVE_FAILED_FOR_TEST: std::sync::atomic::AtomicU64 =
 pub(crate) fn record_packing_workers(active: u64, semaphore_available: u64) {
     PACKING_ACTIVE_WORKERS.record(active, &[]);
     PACKING_SEMAPHORE_AVAILABLE.record(semaphore_available, &[]);
-}
-
-pub(crate) fn record_data_tx_ingested() {
-    DATA_TX_INGESTED.add(1, &[]);
-}
-
-pub(crate) fn record_data_tx_unfunded() {
-    DATA_TX_UNFUNDED.add(1, &[]);
-}
-
-/// Update `irys.mempool.pending_submit_unresolvable_anchors` from the
-/// 30-second anchor-resolution sweep. Negative counts (impossible in
-/// practice) are clamped at zero.
-pub(crate) fn set_anchor_unresolvable(count: i64) {
-    MEMPOOL_PENDING_SUBMIT_UNRESOLVABLE_ANCHORS.record(u64::try_from(count).unwrap_or(0), &[]);
-}
-
-pub(crate) fn record_cached_data_root_evicted() {
-    CACHED_DATA_ROOT_EVICTED.add(1, &[]);
-}
-
-pub(crate) fn record_block_pre_validation_failed(reason: &'static str) {
-    BLOCK_PRE_VALIDATION_FAILED.add(1, &[KeyValue::new("reason", reason)]);
-}
-
-pub(crate) fn record_block_validation_failed(reason: &'static str) {
-    BLOCK_VALIDATION_FAILED.add(1, &[KeyValue::new("reason", reason)]);
-}
-
-pub fn record_chain_sync_block_rejected(reason: &'static str) {
-    CHAIN_SYNC_BLOCK_REJECTED.add(1, &[KeyValue::new("reason", reason)]);
-}
-
-pub(crate) fn record_cache_txid_scrub_failed() {
-    CACHE_TXID_SCRUB_FAILED.add(1, &[]);
-}
-
-pub(crate) fn record_soft_internal_discard(reason: &'static str) {
-    SOFT_INTERNAL_DISCARD.add(1, &[KeyValue::new("reason", reason)]);
-}
-
-pub(crate) fn record_soft_internal_recovered(reason: &'static str) {
-    SOFT_INTERNAL_RECOVERED.add(1, &[KeyValue::new("reason", reason)]);
 }
 
 #[cfg(test)]

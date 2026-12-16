@@ -6,7 +6,6 @@ use crate::{
 };
 use core::fmt;
 use derive_more::{Add, From, Into};
-use eyre::eyre;
 use reth_codecs::Compact;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
@@ -32,6 +31,7 @@ pub enum ChunkFormat {
 }
 
 impl ChunkFormat {
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn as_packed(self) -> Option<PackedChunk> {
         match self {
             Self::Unpacked(_) => None,
@@ -39,6 +39,7 @@ impl ChunkFormat {
         }
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn as_unpacked(self) -> Option<UnpackedChunk> {
         match self {
             Self::Unpacked(unpacked_chunk) => Some(unpacked_chunk),
@@ -111,17 +112,6 @@ impl UnpackedChunk {
             Some(max_offset) => offset_u64 <= max_offset,
             None => offset_u64 == 0,
         }
-    }
-
-    /// Returns the end byte offset for this chunk, or None if calculation would overflow
-    /// or if the offset is invalid for the data_size.
-    pub fn end_byte_offset_checked(&self, chunk_size: u64) -> Option<u64> {
-        if self.data_size == 0 {
-            return Some(0);
-        }
-        crate::expected_chunk_byte_range(self.tx_offset, self.data_size, chunk_size)
-            .ok()
-            .map(|(_, max)| max - 1)
     }
 }
 
@@ -224,102 +214,6 @@ impl From<PackedChunk> for PackedChunkWire {
             packing_format: Some(chunk.packing.format_tag()),
             packing_iterations: chunk.packing.iterations(),
         }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-/// A "partial chunk" that allows you to build up a chunk piece by piece
-/// type alignment with the Packed and Unpacked chunk structs is enforced by the TryInto methods
-pub struct PartialChunk {
-    /// The data tree root from the transaction header.
-    /// The root, size, and consensus geometry define the data commitment.
-    pub data_root: Option<DataRoot>,
-    /// Total data size in bytes.
-    /// The size identifies the last chunk, which can be shorter than `CHUNK_SIZE`.
-    pub data_size: Option<u64>,
-    /// The chunk proof: the sibling hashes from the chunk to the data tree
-    /// root, then the size witness (data tree spec §5)
-    pub data_path: Option<Base64>,
-    /// Raw bytes to be stored, should be CHUNK_SIZE in length unless it is the
-    /// last chunk in the transaction
-    pub bytes: Option<Base64>,
-    /// the partition relative chunk offset
-    pub partition_relative_offset: Option<PartitionChunkOffset>,
-    /// the Address used to pack this chunk
-    // #[serde(with = "option_address_base58_stringify")]
-    pub packing_address: Option<IrysAddress>,
-    // Index of the chunk in the transaction starting with 0
-    pub tx_offset: Option<TxChunkOffset>,
-    /// The hash of the partition containing this chunk
-    pub partition_hash: Option<PartitionHash>,
-    /// Packing that produced the bytes, when this partial is a packed chunk.
-    pub packing: Option<PartitionPacking>,
-}
-
-impl PartialChunk {
-    /// Check if this partial chunk has enough fields populated to become an unpacked chunk
-    pub fn is_full_unpacked_chunk(&self) -> bool {
-        self.data_root.is_some()
-            && self.data_size.is_some()
-            && self.data_path.is_some()
-            && self.bytes.is_some()
-            && self.tx_offset.is_some()
-    }
-
-    pub fn is_full_packed_chunk(&self) -> bool {
-        self.is_full_unpacked_chunk()
-            && self.packing_address.is_some()
-            && self.partition_relative_offset.is_some()
-            && self.partition_hash.is_some()
-            && self.packing.is_some()
-    }
-}
-
-impl TryInto<UnpackedChunk> for PartialChunk {
-    type Error = eyre::Error;
-
-    fn try_into(self) -> Result<UnpackedChunk, Self::Error> {
-        let err_fn = |s: &str| {
-            eyre!(
-                "Partial chunk is missing required field {} for UnpackedChunk",
-                s
-            )
-        };
-
-        Ok(UnpackedChunk {
-            data_root: self.data_root.ok_or(err_fn("data_root"))?,
-            data_size: self.data_size.ok_or(err_fn("data_size"))?,
-            data_path: self.data_path.ok_or(err_fn("data_path"))?,
-            bytes: self.bytes.ok_or(err_fn("bytes"))?,
-            tx_offset: self.tx_offset.ok_or(err_fn("tx_offset"))?,
-        })
-    }
-}
-
-impl TryInto<PackedChunk> for PartialChunk {
-    type Error = eyre::Error;
-
-    fn try_into(self) -> Result<PackedChunk, Self::Error> {
-        let err_fn = |s: &str| {
-            eyre!(
-                "Partial chunk is missing required field {} for PackedChunk",
-                s
-            )
-        };
-
-        Ok(PackedChunk {
-            data_root: self.data_root.ok_or(err_fn("data_root"))?,
-            data_size: self.data_size.ok_or(err_fn("data_size"))?,
-            data_path: self.data_path.ok_or(err_fn("data_path"))?,
-            bytes: self.bytes.ok_or(err_fn("bytes"))?,
-            tx_offset: self.tx_offset.ok_or(err_fn("tx_offset"))?,
-            packing_address: self.packing_address.ok_or(err_fn("packing_address"))?,
-            partition_offset: self
-                .partition_relative_offset
-                .ok_or(err_fn("partition_relative_offset"))?,
-            partition_hash: self.partition_hash.ok_or(err_fn("partition_hash"))?,
-            packing: self.packing.ok_or(err_fn("packing"))?,
-        })
     }
 }
 
@@ -428,12 +322,6 @@ impl fmt::Display for TxChunkOffset {
     }
 }
 
-/// the Block relative chunk offset
-#[derive(
-    Default, Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, From, Into,
-)]
-pub struct BlockChunkOffset(u64);
-
 /// Used to track chunk offset ranges that span storage modules
 ///  a negative offset means the range began in a prior partition/storage module
 #[derive(
@@ -463,12 +351,6 @@ impl Deref for RelativeChunkOffset {
 impl DerefMut for RelativeChunkOffset {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
-    }
-}
-
-impl RelativeChunkOffset {
-    pub fn from_be_bytes(bytes: [u8; 4]) -> Self {
-        Self(i32::from_be_bytes(bytes))
     }
 }
 
@@ -597,24 +479,6 @@ mod tests {
             };
             assert_eq!(chunk.is_valid_offset(CHUNK_SIZE), expected);
         }
-
-        #[rstest]
-        #[case(1000, 5, None)]
-        #[case(CHUNK_SIZE * 3, 0, Some(CHUNK_SIZE - 1))]
-        #[case(CHUNK_SIZE * 3, 2, Some(CHUNK_SIZE * 3 - 1))]
-        #[case(0, 0, Some(0))]
-        fn end_byte_offset_checked_cases(
-            #[case] data_size: u64,
-            #[case] tx_offset: u32,
-            #[case] expected: Option<u64>,
-        ) {
-            let chunk = UnpackedChunk {
-                data_size,
-                tx_offset: TxChunkOffset(tx_offset),
-                ..Default::default()
-            };
-            assert_eq!(chunk.end_byte_offset_checked(CHUNK_SIZE), expected);
-        }
     }
 
     #[test]
@@ -634,12 +498,5 @@ mod tests {
         };
         let json = serde_json::to_value(&packed).unwrap();
         assert_eq!(json["dataRoot"], serde_json::to_value(root.0).unwrap());
-
-        let partial = PartialChunk {
-            data_root: Some(root),
-            ..Default::default()
-        };
-        let json = serde_json::to_value(&partial).unwrap();
-        assert_eq!(json["data_root"], serde_json::to_value(root.0).unwrap());
     }
 }

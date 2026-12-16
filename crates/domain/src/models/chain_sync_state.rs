@@ -54,23 +54,21 @@ pub struct SyncDiagnosticInfo {
 
 impl SyncDiagnosticInfo {
     pub fn new() -> Self {
-        Self {
-            total_block_validation_errors: 0,
-            last_block_validation_errors: VecDeque::new(),
-            last_vdf_step: None,
-            last_block_processing_errors: VecDeque::new(),
-            total_block_processing_errors: 0,
-            total_data_pull_errors: 0,
-            last_data_pull_errors: VecDeque::new(),
-            latest_successfully_processed_block_info: (BlockHash::default(), None),
-            active_validations: HashMap::new(),
+        Self::default()
+    }
+
+    fn record_error(total: &mut usize, recent: &mut VecDeque<(String, SystemTime)>, error: String) {
+        *total += 1;
+        recent.push_back((error, SystemTime::now()));
+        if recent.len() > MAX_LAST_BLOCK_VALIDATION_ERRORS {
+            recent.pop_front();
         }
     }
 
     /// Record that a block validation has started
     pub fn record_validation_started(&mut self, block_hash: BlockHash) {
-        let now = SystemTime::now();
-        self.active_validations.insert(block_hash, now);
+        self.active_validations
+            .insert(block_hash, SystemTime::now());
     }
 
     /// Record that a block validation has finished (success or failure)
@@ -88,46 +86,36 @@ impl SyncDiagnosticInfo {
         !self.active_validations.is_empty()
     }
 
-    /// Get all active validations with their start times
-    pub fn get_active_validations(&self) -> HashMap<BlockHash, SystemTime> {
-        self.active_validations.clone()
-    }
-
     pub fn record_block_validation_error(&mut self, error: String) {
-        self.total_block_validation_errors += 1;
-        let now = SystemTime::now();
-        self.last_block_validation_errors.push_back((error, now));
-        if self.last_block_validation_errors.len() > MAX_LAST_BLOCK_VALIDATION_ERRORS {
-            self.last_block_validation_errors.pop_front();
-        }
+        Self::record_error(
+            &mut self.total_block_validation_errors,
+            &mut self.last_block_validation_errors,
+            error,
+        );
     }
 
     pub fn record_vdf_step(&mut self, step_number: u64) {
-        let now = SystemTime::now();
-        self.last_vdf_step = Some((step_number, now));
+        self.last_vdf_step = Some((step_number, SystemTime::now()));
     }
 
     pub fn record_block_processing_error(&mut self, error: String) {
-        let now = SystemTime::now();
-        self.total_block_processing_errors += 1;
-        self.last_block_processing_errors.push_back((error, now));
-        if self.last_block_processing_errors.len() > MAX_LAST_BLOCK_VALIDATION_ERRORS {
-            self.last_block_processing_errors.pop_front();
-        }
+        Self::record_error(
+            &mut self.total_block_processing_errors,
+            &mut self.last_block_processing_errors,
+            error,
+        );
     }
 
     pub fn record_data_pull_error(&mut self, error: String) {
-        let now = SystemTime::now();
-        self.total_data_pull_errors += 1;
-        self.last_data_pull_errors.push_back((error, now));
-        if self.last_data_pull_errors.len() > MAX_LAST_BLOCK_VALIDATION_ERRORS {
-            self.last_data_pull_errors.pop_front();
-        }
+        Self::record_error(
+            &mut self.total_data_pull_errors,
+            &mut self.last_data_pull_errors,
+            error,
+        );
     }
 
     pub fn record_latest_processed_block_success(&mut self, block_hash: BlockHash) {
-        let now = SystemTime::now();
-        self.latest_successfully_processed_block_info = (block_hash, Some(now));
+        self.latest_successfully_processed_block_info = (block_hash, Some(SystemTime::now()));
     }
 
     /// Format diagnostic information as a human-readable string
@@ -135,77 +123,54 @@ impl SyncDiagnosticInfo {
         fn format_timestamp(time: &SystemTime) -> String {
             match time.duration_since(SystemTime::UNIX_EPOCH) {
                 Ok(duration) => {
-                    let secs = duration.as_secs();
-                    let millis = duration.subsec_millis();
                     // Format as Unix timestamp with milliseconds for precision
-                    format!("{}.{:03}", secs, millis)
+                    format!("{}.{:03}", duration.as_secs(), duration.subsec_millis())
                 }
                 Err(_) => "invalid_time".to_string(),
             }
         }
 
-        let mut output = String::new();
-        output.push_str("=== Chain Sync Diagnostics ===\n");
-
-        // Block validation errors
-        output.push_str(&format!(
-            "Total block validation errors: {}\n",
-            self.total_block_validation_errors
-        ));
-        if !self.last_block_validation_errors.is_empty() {
-            output.push_str(&format!(
-                "Last validation errors (most recent {}):\n",
-                MAX_LAST_BLOCK_VALIDATION_ERRORS
-            ));
-            for (error, timestamp) in self.last_block_validation_errors.iter().rev() {
+        fn push_error_section(
+            output: &mut String,
+            total_label: &str,
+            recent_label: &str,
+            total: usize,
+            recent: &VecDeque<(String, SystemTime)>,
+        ) {
+            output.push_str(&format!("{total_label}: {total}\n"));
+            if !recent.is_empty() {
                 output.push_str(&format!(
-                    "  - [{}] {}\n",
-                    format_timestamp(timestamp),
-                    error
+                    "{recent_label} (most recent {MAX_LAST_BLOCK_VALIDATION_ERRORS}):\n"
                 ));
+                for (error, timestamp) in recent.iter().rev() {
+                    output.push_str(&format!("  - [{}] {error}\n", format_timestamp(timestamp)));
+                }
             }
+            output.push('\n');
         }
-        output.push('\n');
 
-        // Block processing errors
-        output.push_str(&format!(
-            "Total block processing errors: {}\n",
-            self.total_block_processing_errors
-        ));
-        if !self.last_block_processing_errors.is_empty() {
-            output.push_str(&format!(
-                "Last processing errors (most recent {}):\n",
-                MAX_LAST_BLOCK_VALIDATION_ERRORS
-            ));
-            for (error, timestamp) in self.last_block_processing_errors.iter().rev() {
-                output.push_str(&format!(
-                    "  - [{}] {}\n",
-                    format_timestamp(timestamp),
-                    error
-                ));
-            }
-        }
-        output.push('\n');
-
-        // Data pull errors
-        output.push_str(&format!(
-            "Total data pull errors: {}\n",
-            self.total_data_pull_errors
-        ));
-        if !self.last_data_pull_errors.is_empty() {
-            output.push_str(&format!(
-                "Last data pull errors (most recent {}):\n",
-                MAX_LAST_BLOCK_VALIDATION_ERRORS
-            ));
-            for (error, timestamp) in self.last_data_pull_errors.iter().rev() {
-                output.push_str(&format!(
-                    "  - [{}] {}\n",
-                    format_timestamp(timestamp),
-                    error
-                ));
-            }
-        }
-        output.push('\n');
+        let mut output = String::from("=== Chain Sync Diagnostics ===\n");
+        push_error_section(
+            &mut output,
+            "Total block validation errors",
+            "Last validation errors",
+            self.total_block_validation_errors,
+            &self.last_block_validation_errors,
+        );
+        push_error_section(
+            &mut output,
+            "Total block processing errors",
+            "Last processing errors",
+            self.total_block_processing_errors,
+            &self.last_block_processing_errors,
+        );
+        push_error_section(
+            &mut output,
+            "Total data pull errors",
+            "Last data pull errors",
+            self.total_data_pull_errors,
+            &self.last_data_pull_errors,
+        );
 
         // VDF status
         output.push_str("VDF Status:\n");
@@ -262,11 +227,53 @@ pub struct ChainSyncState {
     trusted_sync: Arc<AtomicBool>,
     sync_target_height: Arc<AtomicUsize>,
     highest_processed_block: Arc<AtomicUsize>,
-    last_synced_block_hash: Arc<RwLock<Option<BlockHash>>>,
     switch_to_full_validation_at_height: Arc<RwLock<Option<usize>>>,
     gossip_broadcast_enabled: Arc<AtomicBool>,
     gossip_reception_enabled: Arc<AtomicBool>,
     diagnostic_info: Arc<RwLock<SyncDiagnosticInfo>>,
+}
+
+macro_rules! atomic_accessors {
+    ($(
+        $(#[$get_meta:meta])*
+        $getter:ident $(, $(#[$set_meta:meta])* $setter:ident)? => $field:ident : $ty:ty;
+    )*) => {
+        $(
+            $(#[$get_meta])*
+            pub fn $getter(&self) -> $ty {
+                self.$field.load(Ordering::Relaxed)
+            }
+            $(
+                $(#[$set_meta])*
+                pub fn $setter(&self, value: $ty) {
+                    self.$field.store(value, Ordering::Relaxed);
+                }
+            )?
+        )*
+    };
+}
+
+macro_rules! diagnostic_delegates {
+    ($(
+        $(#[$meta:meta])*
+        $mode:ident $name:ident ( $($arg:ident : $arg_ty:ty),* ) $(-> $ret:ty)? => $inner:ident;
+    )*) => {
+        $(
+            diagnostic_delegates!(@one $(#[$meta])* $mode $name ( $($arg : $arg_ty),* ) $(-> $ret)? => $inner);
+        )*
+    };
+    (@one $(#[$meta:meta])* write $name:ident ( $($arg:ident : $arg_ty:ty),* ) $(-> $ret:ty)? => $inner:ident) => {
+        $(#[$meta])*
+        pub fn $name(&self, $($arg : $arg_ty),*) $(-> $ret)? {
+            self.diagnostic_info.write().unwrap().$inner($($arg),*)
+        }
+    };
+    (@one $(#[$meta:meta])* read $name:ident ( $($arg:ident : $arg_ty:ty),* ) $(-> $ret:ty)? => $inner:ident) => {
+        $(#[$meta])*
+        pub fn $name(&self, $($arg : $arg_ty),*) $(-> $ret)? {
+            self.diagnostic_info.read().unwrap().$inner($($arg),*)
+        }
+    };
 }
 
 impl ChainSyncState {
@@ -277,12 +284,32 @@ impl ChainSyncState {
             trusted_sync: Arc::new(AtomicBool::new(is_trusted_sync)),
             sync_target_height: Arc::new(AtomicUsize::new(0)),
             highest_processed_block: Arc::new(AtomicUsize::new(0)),
-            last_synced_block_hash: Arc::new(RwLock::new(None)),
             switch_to_full_validation_at_height: Arc::new(RwLock::new(None)),
             gossip_broadcast_enabled: Arc::new(AtomicBool::new(true)),
             gossip_reception_enabled: Arc::new(AtomicBool::new(true)),
             diagnostic_info: Arc::new(RwLock::new(SyncDiagnosticInfo::new())),
         }
+    }
+
+    atomic_accessors! {
+        /// Returns whether the gossip service is currently syncing
+        is_syncing => syncing: bool;
+        /// Returns the current sync height
+        sync_target_height,
+        /// Sets the current sync height. During syncing, the gossip won't
+        /// accept blocks higher than this height
+        set_sync_target_height => sync_target_height: usize;
+        /// Highest pre-validated block height. Set by the irys_p2p::block_pool::BlockPool
+        highest_processed_block => highest_processed_block: usize;
+        /// Returns whether gossip broadcast is enabled
+        is_gossip_broadcast_enabled,
+        /// Sets whether gossip broadcast is enabled
+        set_gossip_broadcast_enabled => gossip_broadcast_enabled: bool;
+        /// Returns whether gossip reception is enabled
+        is_gossip_reception_enabled,
+        /// Sets whether gossip reception is enabled
+        set_gossip_reception_enabled => gossip_reception_enabled: bool;
+        is_trusted_sync, set_trusted_sync => trusted_sync: bool;
     }
 
     pub fn set_is_syncing(&self, is_syncing: bool) {
@@ -299,33 +326,12 @@ impl ChainSyncState {
         self.set_is_syncing(false);
     }
 
-    /// Returns whether the gossip service is currently syncing
-    pub fn is_syncing(&self) -> bool {
-        self.syncing.load(Ordering::Relaxed)
-    }
-
     /// Waits for the sync flag to be set to false.
     #[must_use]
     pub async fn wait_for_sync(&self) {
-        // If already synced, return immediately
-        if !self.is_syncing() {
-            return;
-        }
-
-        while self.syncing.load(Ordering::Relaxed) {
+        while self.is_syncing() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }
-
-    /// Sets the current sync height. During syncing, the gossip won't
-    /// accept blocks higher than this height
-    pub fn set_sync_target_height(&self, height: usize) {
-        self.sync_target_height.store(height, Ordering::Relaxed);
-    }
-
-    /// Returns the current sync height
-    pub fn sync_target_height(&self) -> usize {
-        self.sync_target_height.load(Ordering::Relaxed)
     }
 
     /// irys_p2p::block_pool::BlockPool marks block as processed once the
@@ -336,7 +342,8 @@ impl ChainSyncState {
             self.highest_processed_block
                 .store(height, Ordering::Relaxed);
 
-            if let Some(switch_height) = *self.switch_to_full_validation_at_height.read().unwrap()
+            let switch_guard = self.switch_to_full_validation_at_height.read().unwrap();
+            if let Some(switch_height) = *switch_guard
                 && self.is_trusted_sync()
                 && height >= switch_height
             {
@@ -345,22 +352,9 @@ impl ChainSyncState {
         }
     }
 
-    /// Mark a block as processed with its hash
-    pub fn mark_processed_with_hash(&self, height: usize, block_hash: BlockHash) {
-        self.mark_processed(height);
-        let mut hash_lock = self.last_synced_block_hash.write().unwrap();
-        *hash_lock = Some(block_hash);
-    }
-
-    /// Get the last synced block hash
-    pub fn last_synced_block_hash(&self) -> Option<BlockHash> {
-        *self.last_synced_block_hash.read().unwrap()
-    }
-
     /// Sets the height at which the node should switch to full validation.
     pub fn set_switch_to_full_validation_at_height(&self, height: Option<usize>) {
-        let mut lock = self.switch_to_full_validation_at_height.write().unwrap();
-        *lock = height;
+        *self.switch_to_full_validation_at_height.write().unwrap() = height;
     }
 
     /// Returns the height at which the node should switch to full validation.
@@ -369,38 +363,8 @@ impl ChainSyncState {
     }
 
     pub fn is_in_trusted_sync_range(&self, height: usize) -> bool {
-        if let Some(switch_height) = self.full_validation_switch_height() {
-            self.is_trusted_sync() && switch_height >= height
-        } else {
-            false
-        }
-    }
-
-    /// Highest pre-validated block height. Set by the irys_p2p::block_pool::BlockPool
-    pub fn highest_processed_block(&self) -> usize {
-        self.highest_processed_block.load(Ordering::Relaxed)
-    }
-
-    /// Sets whether gossip broadcast is enabled
-    pub fn set_gossip_broadcast_enabled(&self, enabled: bool) {
-        self.gossip_broadcast_enabled
-            .store(enabled, Ordering::Relaxed);
-    }
-
-    /// Returns whether gossip broadcast is enabled
-    pub fn is_gossip_broadcast_enabled(&self) -> bool {
-        self.gossip_broadcast_enabled.load(Ordering::Relaxed)
-    }
-
-    /// Sets whether gossip reception is enabled
-    pub fn set_gossip_reception_enabled(&self, enabled: bool) {
-        self.gossip_reception_enabled
-            .store(enabled, Ordering::Relaxed);
-    }
-
-    /// Returns whether gossip reception is enabled
-    pub fn is_gossip_reception_enabled(&self) -> bool {
-        self.gossip_reception_enabled.load(Ordering::Relaxed)
+        self.full_validation_switch_height()
+            .is_some_and(|switch_height| self.is_trusted_sync() && switch_height >= height)
     }
 
     /// Checks if more blocks can be scheduled for validation by checking the
@@ -409,19 +373,9 @@ impl ChainSyncState {
     pub fn is_queue_full(&self) -> bool {
         // We already past the sync target height, so there's nothing in the queue
         //  scheduled by the sync task specifically (gossip still can schedule blocks)
-        if self.highest_processed_block() > self.sync_target_height() {
-            return false;
-        }
-
-        self.sync_target_height() - self.highest_processed_block()
+        self.sync_target_height()
+            .saturating_sub(self.highest_processed_block())
             >= MAX_PROCESSING_BLOCKS_QUEUE_SIZE
-    }
-
-    /// Waits until the length of the validation queue is less than the maximum
-    /// allowed size. Cancels after 30 seconds.
-    pub async fn wait_for_an_empty_queue_slot(&self) -> Result<(), tokio::time::error::Elapsed> {
-        self.wait_for_an_empty_queue_slot_with_timeout(Duration::from_secs(30))
-            .await
     }
 
     /// Waits until the length of the validation queue is less than the maximum
@@ -564,84 +518,29 @@ impl ChainSyncState {
         }
     }
 
-    pub fn set_trusted_sync(&self, is_trusted_sync: bool) {
-        self.trusted_sync.store(is_trusted_sync, Ordering::Relaxed);
-    }
-
-    pub fn is_trusted_sync(&self) -> bool {
-        self.trusted_sync.load(Ordering::Relaxed)
-    }
-
     pub fn is_syncing_from_a_trusted_peer(&self) -> bool {
         self.is_syncing() && self.is_trusted_sync()
     }
 
-    // =========================================================================
-    // Diagnostic Recording Methods
-    // =========================================================================
-
-    /// Record a block validation error
-    pub fn record_block_validation_error(&self, error: String) {
-        let mut diagnostic = self.diagnostic_info.write().unwrap();
-        diagnostic.record_block_validation_error(error);
-    }
-
-    /// Record a block processing error
-    pub fn record_block_processing_error(&self, error: String) {
-        let mut diagnostic = self.diagnostic_info.write().unwrap();
-        diagnostic.record_block_processing_error(error);
-    }
-
-    /// Record a VDF step
-    pub fn record_vdf_step(&self, step_number: u64) {
-        let mut diagnostic = self.diagnostic_info.write().unwrap();
-        diagnostic.record_vdf_step(step_number);
-    }
-
-    /// Record a data pull error
-    pub fn record_data_pull_error(&self, error: String) {
-        let mut diagnostic = self.diagnostic_info.write().unwrap();
-        diagnostic.record_data_pull_error(error);
-    }
-
-    /// Record successful block processing
-    pub fn record_successful_block_processing(&self, block_hash: BlockHash) {
-        let mut diagnostic = self.diagnostic_info.write().unwrap();
-        diagnostic.record_latest_processed_block_success(block_hash);
-    }
-
-    /// Get a formatted diagnostic summary
-    pub fn get_diagnostic_summary(&self) -> String {
-        let diagnostic = self.diagnostic_info.read().unwrap();
-        diagnostic.format_summary()
-    }
-
-    // =========================================================================
-    // Active Validation Tracking Methods
-    // =========================================================================
-
-    /// Record that a block validation has started
-    pub fn record_validation_started(&self, block_hash: BlockHash) {
-        let mut diagnostic = self.diagnostic_info.write().unwrap();
-        diagnostic.record_validation_started(block_hash);
-    }
-
-    /// Record that a block validation has finished (success or failure)
-    pub fn record_validation_finished(&self, block_hash: &BlockHash) {
-        let mut diagnostic = self.diagnostic_info.write().unwrap();
-        diagnostic.record_validation_finished(block_hash);
-    }
-
-    /// Get the number of currently active validations
-    pub fn active_validations_count(&self) -> usize {
-        let diagnostic = self.diagnostic_info.read().unwrap();
-        diagnostic.active_validations_count()
-    }
-
-    /// Check if there are any active validations in progress
-    pub fn has_active_validations(&self) -> bool {
-        let diagnostic = self.diagnostic_info.read().unwrap();
-        diagnostic.has_active_validations()
+    diagnostic_delegates! {
+        /// Record a block validation error
+        write record_block_validation_error(error: String) => record_block_validation_error;
+        /// Record a block processing error
+        write record_block_processing_error(error: String) => record_block_processing_error;
+        /// Record a VDF step
+        write record_vdf_step(step_number: u64) => record_vdf_step;
+        /// Record a data pull error
+        write record_data_pull_error(error: String) => record_data_pull_error;
+        /// Record successful block processing
+        write record_successful_block_processing(block_hash: BlockHash) => record_latest_processed_block_success;
+        /// Get a formatted diagnostic summary
+        read get_diagnostic_summary() -> String => format_summary;
+        /// Record that a block validation has started
+        write record_validation_started(block_hash: BlockHash) => record_validation_started;
+        /// Record that a block validation has finished (success or failure)
+        write record_validation_finished(block_hash: &BlockHash) => record_validation_finished;
+        /// Get the number of currently active validations
+        read active_validations_count() -> usize => active_validations_count;
     }
 
     /// Check if the queue is full AND there are no active validations.

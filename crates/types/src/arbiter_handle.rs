@@ -38,17 +38,6 @@ impl ServiceSet {
         self
     }
 
-    /// Wait for all services to complete without consuming the ServiceSet.
-    /// Useful when you need to check state or perform operations after completion.
-    pub async fn wait(&mut self) {
-        futures::future::poll_fn(|cx| std::pin::Pin::new(&mut *self).poll(cx)).await
-    }
-
-    /// Check if the ServiceSet is currently shutting down
-    pub fn is_shutting_down(&self) -> bool {
-        matches!(self.state, ServiceSetState::ShuttingDown(_))
-    }
-
     /// Helper to initiate shutdown sequence
     fn initiate_shutdown(&mut self) {
         if let ServiceSetState::Polling(services) = &mut self.state {
@@ -169,6 +158,7 @@ impl TokioServiceHandle {
         &self.name
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn stop_and_join(self) {
         // Fire the shutdown signal
         self.shutdown_signal.fire();
@@ -418,12 +408,12 @@ mod tests {
         service_set.graceful_shutdown();
         // Verify state changed
         assert!(
-            service_set.is_shutting_down(),
+            matches!(service_set.state, ServiceSetState::ShuttingDown(_)),
             "ServiceSet should be in shutting down state"
         );
 
         // Poll to completion
-        service_set.wait().await;
+        (&mut service_set).await;
         drop(tx); // Close the channel
 
         // Assert: Services shutdown in correct order
@@ -447,25 +437,22 @@ mod tests {
         let mut service_set = ServiceSet::new(vec![service, other]);
 
         exit_trigger.send(()).expect("Failed to trigger exit");
-        tokio::time::timeout(Duration::from_secs(5), service_set.wait())
+        tokio::time::timeout(Duration::from_secs(5), &mut service_set)
             .await
             .expect("ServiceSet should complete after a service exits");
 
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            service_set.graceful_shutdown().wait(),
-        )
-        .await
-        .expect("graceful_shutdown after completion should return");
+        tokio::time::timeout(Duration::from_secs(5), service_set.graceful_shutdown())
+            .await
+            .expect("graceful_shutdown after completion should return");
     }
 
     #[tokio::test]
     async fn test_empty_service_set() {
         // Setup: Create an empty ServiceSet
-        let mut service_set = ServiceSet::new(vec![]);
+        let service_set = ServiceSet::new(vec![]);
 
         // Action: Poll the empty ServiceSet
-        let result = service_set.wait().now_or_never();
+        let result = service_set.now_or_never();
 
         // Assert: Should complete immediately
         assert!(

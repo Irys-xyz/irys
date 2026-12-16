@@ -55,10 +55,10 @@ use crate::validation::{
     send_block_and_read_state,
 };
 use irys_actors::{BlockProdStrategy as _, ProductionStrategy};
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_database::{db::DatabaseProviderCacheExt as _, store_external_ingress_proof_checked};
 use irys_reth_node_bridge::irys_reth::shadow_tx::{ShadowTransaction, TransactionPacket};
 use irys_types::ingress::generate_ingress_proof;
+use irys_types::submodules::StorageSubmodulesConfig;
 use irys_types::{
     DataLedger, DataTransaction, H256, IngressProofsList, NodeConfig, UnixTimestamp,
     hardfork_config::Cascade,

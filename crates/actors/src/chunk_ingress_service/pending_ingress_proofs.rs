@@ -91,7 +91,6 @@ impl PendingIngressProofs {
         anchor_expiry_depth: u64,
     ) -> Vec<PendingIngressProof> {
         self.discard_expired(canonical_tip_height, anchor_expiry_depth);
-
         let ids: Vec<_> = self
             .by_anchor
             .get(&anchor)
@@ -99,7 +98,7 @@ impl PendingIngressProofs {
             .flatten()
             .copied()
             .collect();
-        ids.into_iter().filter_map(|id| self.remove(id)).collect()
+        self.remove_all(ids)
     }
 
     pub(crate) fn take_for_tx(
@@ -109,29 +108,29 @@ impl PendingIngressProofs {
         anchor_expiry_depth: u64,
     ) -> Vec<PendingIngressProof> {
         self.discard_expired(canonical_tip_height, anchor_expiry_depth);
-        let ids = self
+        let ids: Vec<_> = self
             .by_tx
             .get(&tx_id)
             .into_iter()
             .flatten()
             .copied()
-            .collect::<Vec<_>>();
+            .collect();
+        self.remove_all(ids)
+    }
+
+    fn remove_all(&mut self, ids: Vec<H256>) -> Vec<PendingIngressProof> {
         ids.into_iter().filter_map(|id| self.remove(id)).collect()
     }
 
     fn discard_expired(&mut self, canonical_tip_height: u64, anchor_expiry_depth: u64) {
         let minimum_anchor_height = canonical_tip_height.saturating_sub(anchor_expiry_depth);
-        let expired = self
+        let expired: Vec<_> = self
             .by_id
             .iter()
-            .filter_map(
-                |(id, (_, _, anchor_height, parked_at_height))| match anchor_height {
-                    Some(height) if *height < minimum_anchor_height => Some(*id),
-                    None if *parked_at_height < minimum_anchor_height => Some(*id),
-                    _ => None,
-                },
-            )
-            .collect::<Vec<_>>();
+            .filter_map(|(id, (_, _, anchor_height, parked_at_height))| {
+                (anchor_height.unwrap_or(*parked_at_height) < minimum_anchor_height).then_some(*id)
+            })
+            .collect();
         for id in expired {
             self.remove(id);
         }
@@ -142,24 +141,10 @@ impl PendingIngressProofs {
         self.by_tx.entry(tx_id).or_default().insert(id);
     }
 
-    fn unindex(&mut self, id: H256, anchor: BlockHash, tx_id: H256) {
-        if let Some(ids) = self.by_anchor.get_mut(&anchor) {
-            ids.remove(&id);
-            if ids.is_empty() {
-                self.by_anchor.remove(&anchor);
-            }
-        }
-        if let Some(ids) = self.by_tx.get_mut(&tx_id) {
-            ids.remove(&id);
-            if ids.is_empty() {
-                self.by_tx.remove(&tx_id);
-            }
-        }
-    }
-
     fn remove(&mut self, id: H256) -> Option<PendingIngressProof> {
         let (proof, signer, _, parked_at_height) = self.by_id.remove(&id)?;
-        self.unindex(id, proof.anchor, proof.tx_id);
+        remove_from_set_index(&mut self.by_anchor, &proof.anchor, &id);
+        remove_from_set_index(&mut self.by_tx, &proof.tx_id, &id);
         if let Some(count) = self.by_signer_count.get_mut(&signer) {
             *count -= 1;
             if *count == 0 {
@@ -170,6 +155,15 @@ impl PendingIngressProofs {
             proof,
             parked_at_height,
         })
+    }
+}
+
+fn remove_from_set_index<K: Ord>(map: &mut BTreeMap<K, BTreeSet<H256>>, key: &K, id: &H256) {
+    if let Some(ids) = map.get_mut(key) {
+        ids.remove(id);
+        if ids.is_empty() {
+            map.remove(key);
+        }
     }
 }
 

@@ -7,6 +7,7 @@ pub(crate) mod metrics;
 pub mod pending_chunks;
 pub(crate) mod pending_ingress_proofs;
 
+pub(crate) use chunks::FETCHED_CHUNK_NO_LOCAL_PLACEMENT_MSG;
 pub use chunks::{AdvisoryChunkIngressError, ChunkIngressError, CriticalChunkIngressError};
 pub use http_admission::{HttpChunkEnqueueError, enqueue_http_chunk};
 pub use ingress_proofs::{
@@ -139,14 +140,10 @@ impl ChunkIngressMessage {
     /// `IngestChunk` with a reply. Saturation returns `Overloaded`: data sync
     /// requeues the offset, and gossip reports rate limiting to the peer.
     pub fn has_reply_channel(&self) -> bool {
-        match self {
-            Self::IngestChunk(_, reply, ..) => reply.is_some(),
-            Self::IngestIngressProof(_, _) => true,
-            Self::ProcessPendingChunks(_)
-            | Self::TryGenerateProofsForTxs(_)
-            | Self::ProcessPendingIngressProofs(_)
-            | Self::ProcessPendingIngressProofsForTx(_) => false,
-        }
+        matches!(
+            self,
+            Self::IngestChunk(_, Some(_), ..) | Self::IngestIngressProof(_, _)
+        )
     }
 }
 
@@ -158,19 +155,14 @@ pub struct ChunkIngressState {
     /// When `false`, HTTP enqueue must fail so shutdown drain cannot drop a
     /// chunk after `POST /v1/chunk` has already returned 200.
     pub http_ingress_open: Arc<Mutex<bool>>,
-    cache_watermark: CacheWatermark,
+    /// HTTP admission's rejection watermark on the chunk cache.
+    db: DatabaseProvider,
+    chunk_size: u64,
+    max_cache_size_bytes: u64,
     /// Lets a test hold a generation lease, so no background service replaces
     /// the proof that the test stored.
     #[cfg(any(test, feature = "test-utils"))]
     pub ingress_proof_generation_state: IngressProofGenerationState,
-}
-
-/// HTTP admission's rejection watermark on the chunk cache.
-#[derive(Debug, Clone)]
-struct CacheWatermark {
-    db: DatabaseProvider,
-    chunk_size: u64,
-    max_cache_size_bytes: u64,
 }
 
 impl ChunkIngressState {
@@ -196,11 +188,11 @@ impl ChunkIngressState {
     /// pending-drain writes, still land after it. A failed read answers
     /// `false`, so a transient read error does not close public ingest.
     pub fn cache_watermark_reached(&self) -> bool {
-        let watermark = &self.cache_watermark;
-        match watermark.db.view_cache_eyre(|tx| {
-            get_cache_size::<CachedChunks, _>(tx.inner(), watermark.chunk_size)
-        }) {
-            Ok((_, cached_bytes)) => cached_bytes >= watermark.max_cache_size_bytes,
+        match self
+            .db
+            .view_cache_eyre(|tx| get_cache_size::<CachedChunks, _>(tx.inner(), self.chunk_size))
+        {
+            Ok((_, cached_bytes)) => cached_bytes >= self.max_cache_size_bytes,
             Err(error) => {
                 warn!(%error, "Failed to read the chunk cache size for HTTP admission");
                 false
@@ -257,15 +249,10 @@ impl ChunkIngressServiceInner {
     /// Pick the semaphore that gates the given message variant. Chunk ingress
     /// uses the main semaphore; control-plane messages use the reserved lane.
     fn semaphore_for(&self, msg: &ChunkIngressMessage) -> Arc<Semaphore> {
-        match msg {
-            ChunkIngressMessage::IngestChunk(..) => self.message_handler_semaphore.clone(),
-            ChunkIngressMessage::IngestIngressProof(..)
-            | ChunkIngressMessage::ProcessPendingChunks(..)
-            | ChunkIngressMessage::TryGenerateProofsForTxs(..)
-            | ChunkIngressMessage::ProcessPendingIngressProofs(..)
-            | ChunkIngressMessage::ProcessPendingIngressProofsForTx(..) => {
-                self.control_plane_semaphore.clone()
-            }
+        if matches!(msg, ChunkIngressMessage::IngestChunk(..)) {
+            Arc::clone(&self.message_handler_semaphore)
+        } else {
+            Arc::clone(&self.control_plane_semaphore)
         }
     }
 }
@@ -392,8 +379,6 @@ impl ChunkIngressService {
     ) -> (TokioServiceHandle, ChunkIngressState) {
         info!("Spawning chunk ingress service");
 
-        let (shutdown_tx, shutdown_rx) = reth::tasks::shutdown::signal();
-
         let block_tree_read_guard = block_tree_read_guard.clone();
         let block_index_guard = block_index_guard.clone();
         let config = config.clone();
@@ -451,91 +436,92 @@ impl ChunkIngressService {
         let chunk_ingress_state = ChunkIngressState {
             pending_chunks: pending_chunks.clone(),
             http_ingress_open: Arc::clone(&http_ingress_open),
-            cache_watermark: CacheWatermark {
-                db: irys_db.clone(),
-                chunk_size: config.consensus.chunk_size,
-                max_cache_size_bytes: config.node_config.cache.max_cache_size_bytes,
-            },
+            db: irys_db.clone(),
+            chunk_size: config.consensus.chunk_size,
+            max_cache_size_bytes: config.node_config.cache.max_cache_size_bytes,
             #[cfg(any(test, feature = "test-utils"))]
             ingress_proof_generation_state: ingress_proof_generation_state.clone(),
         };
 
         let handle_for_inner = runtime_handle.clone();
-        let handle = runtime_handle.spawn(
-            async move {
-                let recent_valid_chunks = tokio::sync::RwLock::new(LruCache::new(
-                    NonZeroUsize::new(max_valid_chunks).unwrap(),
-                ));
-                let ingress_address = config.irys_signer().address();
-                let ingress_geometry = config.data_tree_geometry();
-                let backfill_db = irys_db.clone();
-                let retry_roots = match handle_for_inner
-                    .spawn_blocking(move || {
-                        irys_database::backfill_cached_ingress_chunk_roots(
-                            &backfill_db,
-                            ingress_address,
-                            &ingress_geometry,
-                        )
-                    })
-                    .await
-                {
-                    Ok(Ok(roots)) => roots,
-                    Ok(Err(error)) => {
-                        warn!(?error, "Failed to backfill cached ingress hashes");
-                        Default::default()
-                    }
-                    Err(error) => {
-                        warn!(?error, "Cached ingress-hash backfill task failed");
-                        Default::default()
-                    }
-                };
-                let chunk_data_writer = chunk_data_writer::ChunkDataWriter::spawn(
-                    irys_db.clone(),
-                    ingress_address,
-                    config.data_tree_geometry(),
-                    chunk_writer_buffer_size,
-                    &handle_for_inner,
-                );
-                let max_pending_ingress_proofs = config.mempool.max_pending_ingress_proofs;
+        let handle = crate::services::spawn_service_task(
+            "chunk_ingress_service",
+            &runtime_handle,
+            |shutdown| {
+                async move {
+                    let recent_valid_chunks = tokio::sync::RwLock::new(LruCache::new(
+                        NonZeroUsize::new(max_valid_chunks).unwrap(),
+                    ));
+                    let ingress_address = config.irys_signer().address();
+                    let ingress_geometry = config.data_tree_geometry();
+                    let backfill_db = irys_db.clone();
+                    let retry_roots = match handle_for_inner
+                        .spawn_blocking(move || {
+                            irys_database::backfill_cached_ingress_chunk_roots(
+                                &backfill_db,
+                                ingress_address,
+                                &ingress_geometry,
+                            )
+                        })
+                        .await
+                    {
+                        Ok(Ok(roots)) => roots,
+                        Ok(Err(error)) => {
+                            warn!(?error, "Failed to backfill cached ingress hashes");
+                            Default::default()
+                        }
+                        Err(error) => {
+                            warn!(?error, "Cached ingress-hash backfill task failed");
+                            Default::default()
+                        }
+                    };
+                    let chunk_data_writer = chunk_data_writer::ChunkDataWriter::spawn(
+                        irys_db.clone(),
+                        ingress_address,
+                        config.data_tree_geometry(),
+                        chunk_writer_buffer_size,
+                        &handle_for_inner,
+                    );
+                    let max_pending_ingress_proofs = config.mempool.max_pending_ingress_proofs;
 
-                let inner = Arc::new(ChunkIngressServiceInner {
-                    block_tree_read_guard,
-                    block_index_guard,
-                    config,
-                    exec: task_executor,
-                    irys_db,
-                    message_handler_semaphore: Arc::new(Semaphore::new(chunk_lane_tasks)),
-                    control_plane_semaphore: Arc::new(Semaphore::new(control_plane_tasks)),
-                    max_concurrent_tasks: u32::try_from(chunk_lane_tasks)
-                        .expect("clamped to u32::MAX above"),
-                    max_control_plane_tasks: u32::try_from(control_plane_tasks)
-                        .expect("clamped to u32::MAX above"),
-                    service_senders,
-                    storage_modules_guard,
-                    recent_valid_chunks,
-                    recent_placed_chunks: tokio::sync::RwLock::new(LruCache::new(
-                        RECENT_PLACED_CHUNKS_CAPACITY,
-                    )),
-                    pending_chunks,
-                    pending_ingress_proofs: Mutex::new(PendingIngressProofs::new(
-                        max_pending_ingress_proofs,
-                    )),
-                    chunk_data_writer,
-                    ingress_proof_generation_state,
-                    ingress_proof_readiness_scheduler: chunks::IngressProofReadinessScheduler::new(
-                    ),
-                    http_ingress_open,
-                    ingress_address,
-                });
-                inner.start_ingress_proof_readiness_workers(&handle_for_inner);
-                let service = Self {
-                    shutdown: shutdown_rx,
-                    msg_rx: rx,
-                    reorg_rx,
-                    inner,
-                };
-                let retry_inner = Arc::clone(&service.inner);
-                if let Err(error) = handle_for_inner
+                    let inner = Arc::new(ChunkIngressServiceInner {
+                        block_tree_read_guard,
+                        block_index_guard,
+                        config,
+                        exec: task_executor,
+                        irys_db,
+                        message_handler_semaphore: Arc::new(Semaphore::new(chunk_lane_tasks)),
+                        control_plane_semaphore: Arc::new(Semaphore::new(control_plane_tasks)),
+                        max_concurrent_tasks: u32::try_from(chunk_lane_tasks)
+                            .expect("clamped to u32::MAX above"),
+                        max_control_plane_tasks: u32::try_from(control_plane_tasks)
+                            .expect("clamped to u32::MAX above"),
+                        service_senders,
+                        storage_modules_guard,
+                        recent_valid_chunks,
+                        recent_placed_chunks: tokio::sync::RwLock::new(LruCache::new(
+                            RECENT_PLACED_CHUNKS_CAPACITY,
+                        )),
+                        pending_chunks,
+                        pending_ingress_proofs: Mutex::new(PendingIngressProofs::new(
+                            max_pending_ingress_proofs,
+                        )),
+                        chunk_data_writer,
+                        ingress_proof_generation_state,
+                        ingress_proof_readiness_scheduler:
+                            chunks::IngressProofReadinessScheduler::new(),
+                        http_ingress_open,
+                        ingress_address,
+                    });
+                    inner.start_ingress_proof_readiness_workers(&handle_for_inner);
+                    let service = Self {
+                        shutdown,
+                        msg_rx: rx,
+                        reorg_rx,
+                        inner,
+                    };
+                    let retry_inner = Arc::clone(&service.inner);
+                    if let Err(error) = handle_for_inner
                     .spawn_blocking(move || {
                         for data_commitment in retry_roots {
                             if let Err(error) =
@@ -553,19 +539,14 @@ impl ChunkIngressService {
                 {
                     warn!(?error, "Startup ingress-proof retry task failed");
                 }
-                service
-                    .start(handle_for_inner)
-                    .await
-                    .expect("ChunkIngressService encountered an irrecoverable error")
-            }
-            .instrument(tracing::info_span!("chunk_ingress_service")),
+                    service
+                        .start(handle_for_inner)
+                        .await
+                        .expect("ChunkIngressService encountered an irrecoverable error")
+                }
+                .instrument(tracing::info_span!("chunk_ingress_service"))
+            },
         );
-
-        let handle = TokioServiceHandle {
-            name: "chunk_ingress_service".to_string(),
-            handle,
-            shutdown_signal: shutdown_tx,
-        };
 
         (handle, chunk_ingress_state)
     }
@@ -620,17 +601,14 @@ impl ChunkIngressService {
                             let Some((msg, span)) = http_backlog.pop_front() else {
                                 continue 'service;
                             };
-                            let msg_type = msg.variant_name();
-                            let inner = Arc::clone(&self.inner);
-                            runtime_handle.spawn(async move {
-                                let _permit = permit;
-                                let task_info = format!("Chunk ingress message handler for {msg_type}");
-                                wait_with_progress(
-                                    inner.handle_message(msg),
-                                    20,
-                                    &task_info,
-                                ).await;
-                            }.instrument(span));
+                            Self::spawn_handler(
+                                &runtime_handle,
+                                &self.inner,
+                                permit,
+                                msg,
+                                span,
+                                "Chunk ingress message handler",
+                            );
                         }
                         Err(_) => {
                             error!("Chunk ingress semaphore closed while draining HTTP backlog; terminating service");
@@ -707,16 +685,14 @@ impl ChunkIngressService {
                                     }
                                 }
                             };
-                            let inner = Arc::clone(&self.inner);
-                            runtime_handle.spawn(async move {
-                                let _permit = permit;
-                                let task_info = format!("Chunk ingress message handler for {msg_type}");
-                                wait_with_progress(
-                                    inner.handle_message(msg),
-                                    20,
-                                    &task_info,
-                                ).await;
-                            }.instrument(span));
+                            Self::spawn_handler(
+                                &runtime_handle,
+                                &self.inner,
+                                permit,
+                                msg,
+                                span,
+                                "Chunk ingress message handler",
+                            );
                         }
                         None => {
                             warn!("ChunkIngressService receiver channel closed");
@@ -727,76 +703,42 @@ impl ChunkIngressService {
             }
         }
 
-        {
-            let mut open = self
-                .inner
-                .http_ingress_open
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *open = false;
-        }
+        *self
+            .inner
+            .http_ingress_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
 
         tracing::debug!(custom.amount_of_messages = ?self.msg_rx.len(), http_backlog = http_backlog.len(), "processing last in-bound messages before shutdown");
 
         // Phase 1: drain queued messages, spawning concurrently when permits are available
         while let Ok(traced) = self.msg_rx.try_recv() {
             let (msg, parent_span) = traced.into_parts();
-            let msg_type = msg.variant_name();
-            let span = tracing::info_span!(parent: &parent_span, "chunk_ingress_handle_message", msg_type = %msg_type);
-
-            let inner = Arc::clone(&self.inner);
-            let semaphore = inner.semaphore_for(&msg);
-            match semaphore.try_acquire_owned() {
-                Ok(permit) => {
-                    runtime_handle.spawn(
-                        async move {
-                            let _permit = permit;
-                            let task_info = format!("shutdown drain: {msg_type}");
-                            wait_with_progress(inner.handle_message(msg), 20, &task_info).await;
-                        }
-                        .instrument(span),
-                    );
-                }
-                Err(tokio::sync::TryAcquireError::Closed) => {
-                    error!("Semaphore closed during chunk ingress shutdown drain");
-                    Self::send_timeout_errors(msg);
-                    break;
-                }
-                Err(tokio::sync::TryAcquireError::NoPermits) => {
-                    let task_info = format!("shutdown drain (inline): {msg_type}");
-                    wait_with_progress(inner.handle_message(msg), 20, &task_info)
-                        .instrument(span)
-                        .await;
-                }
+            let span = tracing::info_span!(parent: &parent_span, "chunk_ingress_handle_message", msg_type = %msg.variant_name());
+            if !Self::drain_message_on_shutdown(
+                &runtime_handle,
+                &self.inner,
+                msg,
+                span,
+                "shutdown drain",
+            )
+            .await
+            {
+                break;
             }
         }
 
         while let Some((msg, span)) = http_backlog.pop_front() {
-            let msg_type = msg.variant_name();
-            let inner = Arc::clone(&self.inner);
-            let semaphore = inner.semaphore_for(&msg);
-            match semaphore.try_acquire_owned() {
-                Ok(permit) => {
-                    runtime_handle.spawn(
-                        async move {
-                            let _permit = permit;
-                            let task_info = format!("shutdown drain (http backlog): {msg_type}");
-                            wait_with_progress(inner.handle_message(msg), 20, &task_info).await;
-                        }
-                        .instrument(span),
-                    );
-                }
-                Err(tokio::sync::TryAcquireError::Closed) => {
-                    error!("Semaphore closed during HTTP backlog shutdown drain");
-                    Self::send_timeout_errors(msg);
-                    break;
-                }
-                Err(tokio::sync::TryAcquireError::NoPermits) => {
-                    let task_info = format!("shutdown drain (http backlog inline): {msg_type}");
-                    wait_with_progress(inner.handle_message(msg), 20, &task_info)
-                        .instrument(span)
-                        .await;
-                }
+            if !Self::drain_message_on_shutdown(
+                &runtime_handle,
+                &self.inner,
+                msg,
+                span,
+                "shutdown drain (http backlog)",
+            )
+            .await
+            {
+                break;
             }
         }
 
@@ -806,41 +748,20 @@ impl ChunkIngressService {
         // `acquire_many_owned` so permits are not lifetime-tied to the semaphore
         // arcs.
         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let chunk_acquire = self
-            .inner
-            .message_handler_semaphore
-            .clone()
-            .acquire_many_owned(self.inner.max_concurrent_tasks);
-        match tokio::time::timeout_at(drain_deadline, chunk_acquire).await {
-            Ok(Ok(permits)) => {
-                tracing::debug!("All chunk ingress handlers completed");
-                let _permits = permits;
-            }
-            Ok(Err(_)) => {
-                error!("Chunk-lane semaphore closed during chunk ingress shutdown drain");
-            }
-            Err(_) => {
-                warn!("Timed out waiting for in-flight chunk ingress handlers");
-            }
-        }
-
-        let control_acquire = self
-            .inner
-            .control_plane_semaphore
-            .clone()
-            .acquire_many_owned(self.inner.max_control_plane_tasks);
-        match tokio::time::timeout_at(drain_deadline, control_acquire).await {
-            Ok(Ok(permits)) => {
-                tracing::debug!("All control-plane handlers completed");
-                let _permits = permits;
-            }
-            Ok(Err(_)) => {
-                error!("Control-plane semaphore closed during chunk ingress shutdown drain");
-            }
-            Err(_) => {
-                warn!("Timed out waiting for in-flight control-plane handlers");
-            }
-        }
+        Self::drain_semaphore(
+            &self.inner.message_handler_semaphore,
+            self.inner.max_concurrent_tasks,
+            drain_deadline,
+            "chunk ingress",
+        )
+        .await;
+        Self::drain_semaphore(
+            &self.inner.control_plane_semaphore,
+            self.inner.max_control_plane_tasks,
+            drain_deadline,
+            "control-plane",
+        )
+        .await;
 
         // Stop idle workers and discard queued readiness work once all ingress
         // handlers have quiesced; an in-progress blocking check finishes alone.
@@ -850,30 +771,111 @@ impl ChunkIngressService {
         Ok(())
     }
 
-    /// Send explicit timeout errors through any oneshot channels in a message
-    /// before dropping it, so callers get a descriptive error instead of a
-    /// generic `RecvError` from a silently dropped sender.
-    fn send_timeout_errors(msg: ChunkIngressMessage) {
+    fn spawn_handler(
+        runtime_handle: &tokio::runtime::Handle,
+        inner: &Arc<ChunkIngressServiceInner>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        msg: ChunkIngressMessage,
+        span: tracing::Span,
+        label: &'static str,
+    ) {
+        let msg_type = msg.variant_name();
+        let inner = Arc::clone(inner);
+        runtime_handle.spawn(
+            async move {
+                let _permit = permit;
+                let task_info = format!("{label}: {msg_type}");
+                wait_with_progress(inner.handle_message(msg), 20, &task_info).await;
+            }
+            .instrument(span),
+        );
+    }
+
+    async fn drain_message_on_shutdown(
+        runtime_handle: &tokio::runtime::Handle,
+        inner: &Arc<ChunkIngressServiceInner>,
+        msg: ChunkIngressMessage,
+        span: tracing::Span,
+        label: &'static str,
+    ) -> bool {
+        let msg_type = msg.variant_name();
+        match inner.semaphore_for(&msg).try_acquire_owned() {
+            Ok(permit) => {
+                Self::spawn_handler(runtime_handle, inner, permit, msg, span, label);
+                true
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                error!("Semaphore closed during {label}");
+                Self::send_timeout_errors(msg);
+                false
+            }
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                let task_info = format!("{label} (inline): {msg_type}");
+                wait_with_progress(inner.handle_message(msg), 20, &task_info)
+                    .instrument(span)
+                    .await;
+                true
+            }
+        }
+    }
+
+    async fn drain_semaphore(
+        semaphore: &Arc<Semaphore>,
+        permits: u32,
+        deadline: tokio::time::Instant,
+        lane: &'static str,
+    ) {
+        match tokio::time::timeout_at(deadline, Arc::clone(semaphore).acquire_many_owned(permits))
+            .await
+        {
+            Ok(Ok(_permits)) => tracing::debug!("All {lane} handlers completed"),
+            Ok(Err(_)) => error!("{lane} semaphore closed during chunk ingress shutdown drain"),
+            Err(_) => warn!("Timed out waiting for in-flight {lane} handlers"),
+        }
+    }
+
+    fn reply_error(
+        msg: ChunkIngressMessage,
+        chunk_err: impl FnOnce() -> ChunkIngressError,
+        proof_err: impl FnOnce() -> IngressProofError,
+        record_overloaded_chunk_metric: bool,
+    ) {
         match msg {
-            ChunkIngressMessage::IngestChunk(_, Some(reply), ..) => {
-                let _ = reply.send(Err(ChunkIngressError::Critical(
-                    CriticalChunkIngressError::Other(
-                        "service overloaded: timed out waiting for handler permit".into(),
-                    ),
-                )));
+            ChunkIngressMessage::IngestChunk(_, reply, ..) => {
+                if record_overloaded_chunk_metric {
+                    // Record the saturation signal even when there is no reply
+                    // channel; otherwise dashboards miss fast-failed chunks.
+                    metrics::record_chunk_error(
+                        AdvisoryChunkIngressError::Overloaded.error_type(),
+                        true,
+                    );
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(chunk_err()));
+                }
             }
             ChunkIngressMessage::IngestIngressProof(_, reply) => {
-                let _ = reply.send(Err(IngressProofError::Other(
-                    "service overloaded: timed out waiting for handler permit".into(),
-                )));
+                let _ = reply.send(Err(proof_err()));
             }
             // No response channel — nothing to notify.
-            ChunkIngressMessage::IngestChunk(_, None, ..)
-            | ChunkIngressMessage::ProcessPendingChunks(_)
+            ChunkIngressMessage::ProcessPendingChunks(_)
             | ChunkIngressMessage::TryGenerateProofsForTxs(_)
             | ChunkIngressMessage::ProcessPendingIngressProofs(_)
             | ChunkIngressMessage::ProcessPendingIngressProofsForTx(_) => {}
         }
+    }
+
+    /// Send explicit timeout errors through any oneshot channels in a message
+    /// before dropping it, so callers get a descriptive error instead of a
+    /// generic `RecvError` from a silently dropped sender.
+    fn send_timeout_errors(msg: ChunkIngressMessage) {
+        const MSG: &str = "service overloaded: timed out waiting for handler permit";
+        Self::reply_error(
+            msg,
+            || CriticalChunkIngressError::Other(MSG.into()).into(),
+            || IngressProofError::Other(MSG.into()),
+            false,
+        );
     }
 
     /// Send `Overloaded` advisory errors through any oneshot channels in a
@@ -881,31 +883,12 @@ impl ChunkIngressService {
     /// for the service to clear. The advisory variant is score-neutral upstream,
     /// so peers are not penalised for hitting our backpressure.
     fn send_overloaded_errors(msg: ChunkIngressMessage) {
-        match msg {
-            ChunkIngressMessage::IngestChunk(_, reply, ..) => {
-                // Record the saturation signal even when there is no reply
-                // channel; otherwise dashboards miss fast-failed chunks.
-                metrics::record_chunk_error(
-                    AdvisoryChunkIngressError::Overloaded.error_type(),
-                    true,
-                );
-                if let Some(reply) = reply {
-                    let _ = reply.send(Err(ChunkIngressError::Advisory(
-                        AdvisoryChunkIngressError::Overloaded,
-                    )));
-                }
-            }
-            ChunkIngressMessage::IngestIngressProof(_, reply) => {
-                let _ = reply.send(Err(IngressProofError::Overloaded));
-            }
-            // Fire-and-forget control-plane variants don't reach this path in
-            // production (the recv loop parks for them instead), but the
-            // helper must remain total for tests and future callers.
-            ChunkIngressMessage::ProcessPendingChunks(_)
-            | ChunkIngressMessage::TryGenerateProofsForTxs(_)
-            | ChunkIngressMessage::ProcessPendingIngressProofs(_)
-            | ChunkIngressMessage::ProcessPendingIngressProofsForTx(_) => {}
-        }
+        Self::reply_error(
+            msg,
+            || AdvisoryChunkIngressError::Overloaded.into(),
+            || IngressProofError::Overloaded,
+            true,
+        );
     }
 }
 
@@ -1093,11 +1076,9 @@ mod overload_helpers_tests {
         ChunkIngressState {
             pending_chunks,
             http_ingress_open: Arc::new(Mutex::new(true)),
-            cache_watermark: CacheWatermark {
-                db,
-                chunk_size,
-                max_cache_size_bytes,
-            },
+            db,
+            chunk_size,
+            max_cache_size_bytes,
             ingress_proof_generation_state: IngressProofGenerationState::default(),
         }
     }
@@ -1138,7 +1119,6 @@ mod overload_helpers_tests {
                 metadata: DataTransactionMetadata::new(),
             });
             let outcome = state
-                .cache_watermark
                 .db
                 .update_cache_eyre(|tx| {
                     irys_database::cache_data_root(tx, &header, None, &geometry)?;

@@ -21,17 +21,14 @@ use actix_web::{
 };
 use irys_actors::{block_discovery::BlockDiscoveryFacade, mempool_service::MempoolFacade};
 use irys_domain::{PeerList, ScoreDecreaseReason, get_node_info};
-use irys_types::v1::GossipDataRequestV1;
 use irys_types::v2::GossipDataRequestV2;
 use irys_types::{
     BlockBody, BlockIndexItem, BlockIndexQuery, CommitmentTransaction, ConsensusConfig,
-    DEFAULT_BLOCK_INDEX_QUERY_LIMIT, DataTransactionHeader, GossipRequest, GossipRequestV2,
-    IngressProof, IrysAddress, IrysBlockHeader, IrysPeerId, MAX_BLOCK_INDEX_QUERY_LIMIT, NodeInfo,
-    PeerAddress, PeerListItem, PeerScore, ProtocolVersion, UnixTimestamp, UnpackedChunk,
-    parse_user_agent,
+    DEFAULT_BLOCK_INDEX_QUERY_LIMIT, DataTransactionHeader, GossipRequestV2, IngressProof,
+    IrysAddress, IrysBlockHeader, IrysPeerId, MAX_BLOCK_INDEX_QUERY_LIMIT, NodeInfo, PeerAddress,
+    PeerListItem, PeerScore, ProtocolVersion, UnixTimestamp, UnpackedChunk, parse_user_agent,
 };
 use rand::prelude::SliceRandom as _;
-use reth::builder::Block as _;
 use reth_ethereum_primitives::Block;
 use std::net::{IpAddr, TcpListener};
 use std::sync::Arc;
@@ -48,6 +45,104 @@ const DEFAULT_DUPLICATE_REQUEST_WINDOW: Duration = Duration::from_secs(10);
 /// The sender's gossip client times out at 5s and treats that as a dead peer.
 /// Packing can outlive this budget; the write keeps running after the answer.
 const CHUNK_GOSSIP_REPLY_BUDGET: Duration = Duration::from_secs(4);
+
+// ============================================================================
+// Temporary 1-release rolling-upgrade compatibility shim (V1 read-only GETs)
+//
+// Un-upgraded peers hardcode `GET /gossip/info`, `GET /gossip/block-index`,
+// and `GET /gossip/peer-list` using the V1 wire schemas. Keep these three
+// read-only routes until the network has rolled past V2-only peers; all other
+// V1 routes remain removed and `/gossip/protocol_version` still returns `[2]`.
+// ============================================================================
+
+/// V1 wire schema for `GET /gossip/info`.
+///
+/// Unlike [`wire_types::NodeInfoV2`], `peerCount` is serialized as a bare JSON
+/// integer (not a string); all other numeric fields use string encoding.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NodeInfoV1Shim {
+    version: String,
+    peer_count: u64,
+    #[serde(with = "irys_types::string_u64")]
+    chain_id: u64,
+    #[serde(with = "irys_types::string_u64")]
+    height: u64,
+    block_hash: irys_types::H256,
+    #[serde(with = "irys_types::string_u64")]
+    block_index_height: u64,
+    block_index_hash: irys_types::H256,
+    #[serde(with = "irys_types::string_u64")]
+    pending_blocks: u64,
+    is_syncing: bool,
+    #[serde(with = "irys_types::string_u64")]
+    current_sync_height: u64,
+    #[serde(with = "irys_types::string_u64")]
+    uptime_secs: u64,
+    mining_address: IrysAddress,
+    cumulative_difficulty: irys_types::U256,
+}
+
+impl From<NodeInfo> for NodeInfoV1Shim {
+    fn from(src: NodeInfo) -> Self {
+        Self {
+            version: src.version,
+            peer_count: src.peer_count,
+            chain_id: src.chain_id,
+            height: src.height,
+            block_hash: src.block_hash,
+            block_index_height: src.block_index_height,
+            block_index_hash: src.block_index_hash,
+            pending_blocks: src.pending_blocks,
+            is_syncing: src.is_syncing,
+            current_sync_height: src.current_sync_height,
+            uptime_secs: src.uptime_secs,
+            mining_address: src.mining_address,
+            cumulative_difficulty: src.cumulative_difficulty,
+        }
+    }
+}
+
+/// V1 wire schema for `GET /gossip/block-index`.
+///
+/// Unlike [`wire_types::BlockIndexItemV2`], includes `num_ledgers` and sorts
+/// `ledgers` in `DataLedger` positional order for pre-V2 peers.
+#[derive(Debug, Clone, serde::Serialize)]
+struct BlockIndexItemV1Shim {
+    block_hash: irys_types::H256,
+    num_ledgers: u8,
+    #[serde(serialize_with = "serialize_ledgers_positional_v1")]
+    ledgers: Vec<wire_types::LedgerIndexItem>,
+}
+
+impl From<BlockIndexItem> for BlockIndexItemV1Shim {
+    fn from(src: BlockIndexItem) -> Self {
+        Self {
+            block_hash: src.block_hash,
+            num_ledgers: src.num_ledgers,
+            ledgers: src.ledgers.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+fn serialize_ledgers_positional_v1<S>(
+    ledgers: &[wire_types::LedgerIndexItem],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq as _;
+
+    let mut sorted: Vec<&wire_types::LedgerIndexItem> = ledgers.iter().collect();
+    sorted.sort_by_key(|l| l.ledger as u32);
+
+    let mut seq = serializer.serialize_seq(Some(sorted.len()))?;
+    for item in sorted {
+        seq.serialize_element(item)?;
+    }
+    seq.end()
+}
 
 /// Handshake `peers` payload: unique advertised addresses, then shuffle+cap.
 fn handshake_peer_addresses(peer_list: &PeerList, cap: usize) -> Vec<PeerAddress> {
@@ -91,25 +186,19 @@ where
     }
 }
 
-/// Render a [`RejectionReason`] in the wire envelope matching the route's
-/// protocol version: v1 routes use the bare-string-compatible
-/// [`GossipResponse::Rejected`] envelope (so mainnet v1 peers can parse it);
-/// v2 routes use [`rejected_v2_json`] so the `HandshakeRequired` diagnostic
-/// payload survives for v2 peers (whose decoder accepts both shapes).
-fn rejection_response(wire: ProtocolVersion, reason: RejectionReason) -> HttpResponse {
-    match wire {
-        ProtocolVersion::V1 => HttpResponse::Ok().json(GossipResponse::<()>::Rejected(reason)),
-        ProtocolVersion::V2 => HttpResponse::Ok().json(rejected_v2_json(reason)),
-    }
+/// Render a [`RejectionReason`] in the V2 wire envelope so the
+/// `HandshakeRequired` diagnostic payload survives on the wire.
+fn rejection_response(reason: RejectionReason) -> HttpResponse {
+    HttpResponse::Ok().json(rejected_v2_json(reason))
 }
 
 /// A cache miss is `Accepted(None)`. A local failure is not: the fetcher
 /// would treat that as the peer no longer holding the chunk.
 fn chunk_fetch_response(
     result: GossipResult<Option<UnpackedChunk>>,
-) -> GossipResponse<Option<wire_types::UnpackedChunk>> {
+) -> GossipResponse<Option<UnpackedChunk>> {
     match result {
-        Ok(maybe) => GossipResponse::Accepted(maybe.map(wire_types::UnpackedChunk::from)),
+        Ok(maybe) => GossipResponse::Accepted(maybe),
         Err(GossipError::RateLimited) => GossipResponse::Rejected(RejectionReason::RateLimited),
         Err(error) => {
             warn!(%error, "chunk fetch failed");
@@ -127,6 +216,17 @@ fn stake_and_pledge_whitelist_response(result: GossipResult<Vec<IrysAddress>>) -
             tracing::error!("Failed to get the stake and pledge whitelist: {error}");
             HttpResponse::InternalServerError().finish()
         }
+    }
+}
+
+/// Maps `handle_get_data` / `handle_get_data_sync` errors to HTTP responses.
+fn map_data_request_error(error: GossipError, rate_limit_log: &str) -> HttpResponse {
+    if matches!(error, GossipError::RateLimited) {
+        debug!("{rate_limit_log}");
+        HttpResponse::Ok().json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited))
+    } else {
+        error!("Failed to handle get data request: {}", error);
+        HttpResponse::Ok().json(GossipResponse::<()>::Rejected(RejectionReason::InvalidData))
     }
 }
 
@@ -157,46 +257,12 @@ where
         }
     }
 
-    async fn handle_chunk_v1(
-        server: Data<Self>,
-        unpacked_chunk_json: web::Json<wire_types::GossipRequestV1<wire_types::UnpackedChunk>>,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        let v1_request: GossipRequest<UnpackedChunk> = unpacked_chunk_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let chunk_key = v1_request
-                .data
-                .chunk_key(&server.data_handler.config.data_tree_geometry());
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring chunk {:?}",
-                node_id, chunk_key
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_miner_address = v1_request.miner_address;
-
-        let peer = match Self::check_peer_v1(&server.peer_list, &req, source_miner_address) {
-            Ok(peer) => peer,
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let v2_request = v1_request.into_v2(peer.peer_id);
-        Self::drive_chunk_request(&server, v2_request, source_miner_address).await
-    }
-
-    /// Core v1 peer check (miner-address based). Returns the
-    /// [`RejectionReason`] on failure so the caller can pick the wire envelope
-    /// — v1 routes wrap it in the bare-string-compatible
-    /// [`GossipResponse::Rejected`] via [`Self::check_peer_v1`]; the
-    /// v2-routed-but-v1-shaped data handlers wrap it in [`rejected_v2_json`]
-    /// so the `HandshakeRequired` diagnostic survives for v2 peers.
-    fn check_peer_v1_reason(
+    /// Core V2 peer check - uses peer_id as primary identifier and verifies
+    /// that miner_address and origin IP match what we have stored.
+    fn check_peer_v2_reason(
         peer_list: &PeerList,
         req: &actix_web::HttpRequest,
+        peer_id: IrysPeerId,
         miner_address: IrysAddress,
     ) -> Result<PeerListItem, RejectionReason> {
         let Some(peer_address) = req.peer_addr() else {
@@ -204,525 +270,159 @@ where
             return Err(RejectionReason::UnableToVerifyOrigin);
         };
 
-        if let Some(peer) = peer_list.peer_by_mining_address(&miner_address) {
-            if peer.address.gossip.ip() != peer_address.ip() {
-                debug!(
-                    miner_address = %miner_address,
-                    expected_ip = %peer.address.gossip.ip(),
-                    actual_ip = %peer_address.ip(),
-                    "Rejecting gossip: IP mismatch requires handshake"
-                );
-                return Err(RejectionReason::HandshakeRequired(Some(
-                    HandshakeRequirementReason::RequestOriginDoesNotMatchExpected,
-                )));
-            }
-            Ok(peer)
-        } else {
-            debug!(
-                miner_address = %miner_address,
-                peer_ip = %peer_address.ip(),
-                "Rejecting gossip: unknown miner address requires handshake"
-            );
-            Err(RejectionReason::HandshakeRequired(Some(
-                HandshakeRequirementReason::MinerAddressIsUnknown,
-            )))
-        }
-    }
-
-    /// v1 wrapper around [`Self::check_peer_v1_reason`]: serializes rejections
-    /// via the bare-string-compatible v1 envelope.
-    fn check_peer_v1(
-        peer_list: &PeerList,
-        req: &actix_web::HttpRequest,
-        miner_address: IrysAddress,
-    ) -> Result<PeerListItem, HttpResponse> {
-        Self::check_peer_v1_reason(peer_list, req, miner_address)
-            .map_err(|reason| rejection_response(ProtocolVersion::V1, reason))
-    }
-
-    /// Check peer for V2 requests - uses peer_id as primary identifier
-    /// Also verifies that miner_address matches what we have stored
-    ///
-    /// Rejections are emitted via [`rejected_v2_json`] so the
-    /// `HandshakeRequired` diagnostic survives the wire — only v2 peers reach
-    /// this function (it's only called from `/gossip/v2/*` handlers), and v2
-    /// peers run code that can parse the newtype-form payload.
-    fn check_peer_v2(
-        peer_list: &PeerList,
-        req: &actix_web::HttpRequest,
-        peer_id: IrysPeerId,
-        miner_address: IrysAddress,
-    ) -> Result<PeerListItem, HttpResponse> {
-        let Some(peer_address) = req.peer_addr() else {
-            warn!("Failed to get peer address from gossip POST request");
-            return Err(
-                HttpResponse::Ok().json(rejected_v2_json(RejectionReason::UnableToVerifyOrigin))
-            );
-        };
-
-        // Try to look up by peer_id first, fallback to miner_address for V1 peers
-        let peer = peer_list
+        // Look up by peer_id first; fall back to miner_address so a peer that
+        // rotated its peer_id gets the mismatch diagnostic and triggers re-handshake.
+        let Some(peer) = peer_list
             .peer_by_id(&peer_id)
-            .or_else(|| peer_list.peer_by_mining_address(&miner_address));
-
-        if let Some(peer) = peer {
-            // Verify IP address matches
-            if peer.address.gossip.ip() != peer_address.ip() {
-                debug!(
-                    peer_id = %peer_id,
-                    miner_address = %miner_address,
-                    expected_ip = %peer.address.gossip.ip(),
-                    actual_ip = %peer_address.ip(),
-                    "Rejecting gossip: IP mismatch requires handshake"
-                );
-                return Err(HttpResponse::Ok().json(rejected_v2_json(
-                    RejectionReason::HandshakeRequired(Some(
-                        HandshakeRequirementReason::RequestOriginDoesNotMatchExpected,
-                    )),
-                )));
-            }
-
-            // Verify peer_id matches the stored one
-            let stored_peer_id = peer.peer_id;
-            if stored_peer_id != peer_id {
-                warn!(
-                    stored_peer_id = %stored_peer_id,
-                    received_peer_id = %peer_id,
-                    miner_address = %miner_address,
-                    "Peer ID mismatch - peer may have changed their peer_id, requires handshake"
-                );
-                return Err(HttpResponse::Ok().json(rejected_v2_json(
-                    RejectionReason::HandshakeRequired(Some(
-                        HandshakeRequirementReason::RequestOriginDoesNotMatchExpected,
-                    )),
-                )));
-            }
-
-            if peer.mining_address != miner_address {
-                warn!(
-                    peer_id = %peer_id,
-                    stored_miner_address = %peer.mining_address,
-                    received_miner_address = %miner_address,
-                    "Miner address mismatch - peer may have changed their mining address, requires handshake"
-                );
-                return Err(HttpResponse::Ok().json(rejected_v2_json(
-                    RejectionReason::HandshakeRequired(Some(
-                        HandshakeRequirementReason::RequestOriginDoesNotMatchExpected,
-                    )),
-                )));
-            }
-
-            Ok(peer)
-        } else {
+            .or_else(|| peer_list.peer_by_mining_address(&miner_address))
+        else {
             debug!(
                 peer_id = %peer_id,
                 miner_address = %miner_address,
                 peer_ip = %peer_address.ip(),
                 "Rejecting gossip: unknown peer requires handshake"
             );
-            Err(
-                HttpResponse::Ok().json(rejected_v2_json(RejectionReason::HandshakeRequired(
-                    Some(HandshakeRequirementReason::MinerAddressIsUnknown),
-                ))),
-            )
+            return Err(RejectionReason::HandshakeRequired(Some(
+                HandshakeRequirementReason::MinerAddressIsUnknown,
+            )));
+        };
+
+        let mismatch = RejectionReason::HandshakeRequired(Some(
+            HandshakeRequirementReason::RequestOriginDoesNotMatchExpected,
+        ));
+
+        // Verify IP address matches
+        if peer.address.gossip.ip() != peer_address.ip() {
+            debug!(
+                peer_id = %peer_id,
+                miner_address = %miner_address,
+                expected_ip = %peer.address.gossip.ip(),
+                actual_ip = %peer_address.ip(),
+                "Rejecting gossip: IP mismatch requires handshake"
+            );
+            return Err(mismatch);
         }
+
+        // Verify peer_id matches the stored one
+        if peer.peer_id != peer_id {
+            warn!(
+                stored_peer_id = %peer.peer_id,
+                received_peer_id = %peer_id,
+                miner_address = %miner_address,
+                "Peer ID mismatch - peer may have changed their peer_id, requires handshake"
+            );
+            return Err(mismatch);
+        }
+
+        if peer.mining_address != miner_address {
+            warn!(
+                peer_id = %peer_id,
+                stored_miner_address = %peer.mining_address,
+                received_miner_address = %miner_address,
+                "Miner address mismatch - peer may have changed their mining address, requires handshake"
+            );
+            return Err(mismatch);
+        }
+
+        Ok(peer)
     }
 
-    #[tracing::instrument(skip_all)]
-    async fn handle_block_header_v1(
-        server: Data<Self>,
-        irys_block_header_json: web::Json<wire_types::GossipRequestV1<wire_types::IrysBlockHeader>>,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        let v1_request: GossipRequest<IrysBlockHeader> = irys_block_header_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let block_hash = v1_request.data.block_hash;
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring block header {:?}",
-                node_id, block_hash
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_miner_address = v1_request.miner_address;
-        let Some(source_socket_addr) = req.peer_addr() else {
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::UnableToVerifyOrigin,
-            ));
-        };
-
-        let peer = match Self::check_peer_v1(&server.peer_list, &req, v1_request.miner_address) {
-            Ok(peer) => peer,
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let v2_request = v1_request.into_v2(peer.peer_id);
-        let source_peer_id = v2_request.peer_id;
-        let block_header = v2_request.data;
-
-        let this_node_id = server.data_handler.gossip_client.mining_address;
-        let block_hash = block_header.block_hash;
-        let block_height = block_header.height;
-        if block_header.poa.chunk.is_none() {
-            error!(
-                target = "p2p::server",
-                block.hash = ?block_hash,
-                "received a block without a POA chunk"
-            );
-        }
-
-        let block_header = Arc::new(block_header);
-        let runtime_handle = server.data_handler.runtime_handle.clone();
-        // Snapshot before spawn so the anchor-penalty decision reflects node
-        // state at message acceptance, not at error observation.
-        let is_syncing = server.data_handler.sync_state.is_syncing();
-        runtime_handle.spawn(
-            async move {
-                if let Err(error) = server
-                    .data_handler
-                    .handle_block_header(
-                        source_peer_id,
-                        source_miner_address,
-                        block_header,
-                        source_socket_addr,
-                    )
-                    .in_current_span()
-                    .await
-                {
-                    Self::handle_invalid_data(
-                        &source_miner_address,
-                        &error,
-                        &server.peer_list,
-                        is_syncing,
-                        &server.shutdown_token,
-                        &server.data_handler.config.consensus,
-                    );
-                    if !error.is_advisory() {
-                        error!(
-                            "Node {:?}: Failed to process the block {} height {}: {:?}",
-                            this_node_id, block_hash, block_height, error
-                        );
-                    }
-                } else {
-                    info!(
-                        "Node {:?}: Server handler handled block {} height {}",
-                        this_node_id, block_hash, block_height
-                    );
-                }
-            }
-            .in_current_span(),
-        );
-
-        debug!(
-            "Node {:?}: Started handling block {} height {} and returned ok response to the peer",
-            this_node_id, block_hash, block_height
-        );
-        HttpResponse::Ok().json(GossipResponse::Accepted(()))
+    /// Check peer for V2 requests - uses peer_id as primary identifier
+    /// Also verifies that miner_address and source IP match what we have stored.
+    ///
+    /// Rejections are emitted via [`rejected_v2_json`] so the
+    /// `HandshakeRequired` diagnostic survives the wire.
+    fn check_peer_v2(
+        peer_list: &PeerList,
+        req: &actix_web::HttpRequest,
+        peer_id: IrysPeerId,
+        miner_address: IrysAddress,
+    ) -> Result<PeerListItem, HttpResponse> {
+        Self::check_peer_v2_reason(peer_list, req, peer_id, miner_address)
+            .map_err(rejection_response)
     }
 
-    #[tracing::instrument(skip_all)]
-    async fn handle_block_body_v1(
-        server: Data<Self>,
-        block_body_request_json: web::Json<wire_types::GossipRequestV1<wire_types::BlockBody>>,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        let v1_request: GossipRequest<BlockBody> = block_body_request_json.0.into();
+    /// Common admission gate for V2 gossip push routes: checks reception
+    /// toggle, authenticates the sending peer via [`Self::check_peer_v2`], and
+    /// marks it online.
+    fn admit_gossip_request<T>(
+        server: &Data<Self>,
+        req: &actix_web::HttpRequest,
+        v2_request: GossipRequestV2<T>,
+        describe_ignored: impl FnOnce(&T) -> String,
+    ) -> Result<(GossipRequestV2<T>, std::net::SocketAddr), HttpResponse> {
         if !server.data_handler.sync_state.is_gossip_reception_enabled() {
             let node_id = server.data_handler.gossip_client.mining_address;
-            let block_hash = v1_request.data.block_hash;
             warn!(
-                "Node {}: Gossip reception is disabled, ignoring block body {:?}",
-                node_id, block_hash
+                "Node {}: Gossip reception is disabled, ignoring {}",
+                node_id,
+                describe_ignored(&v2_request.data)
             );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
+            return Err(HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
                 RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_miner_address = v1_request.miner_address;
-        let Some(source_socket_addr) = req.peer_addr() else {
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::UnableToVerifyOrigin,
-            ));
-        };
-
-        let peer = match Self::check_peer_v1(&server.peer_list, &req, v1_request.miner_address) {
-            Ok(peer) => peer,
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let v2_request = v1_request.into_v2(peer.peer_id);
-
-        let this_node_id = server.data_handler.gossip_client.mining_address;
-        let block_hash = v2_request.data.block_hash;
-
-        let handler = server.data_handler.clone();
-        let runtime_handle = handler.runtime_handle.clone();
-
-        // Snapshot before spawn so the anchor-penalty decision reflects node
-        // state at message acceptance, not at error observation.
-        let is_syncing = server.data_handler.sync_state.is_syncing();
-        runtime_handle.spawn(
-            async move {
-                if let Err(e) = handler
-                    .handle_block_body(v2_request, source_socket_addr)
-                    .await
-                {
-                    Self::handle_invalid_data(
-                        &source_miner_address,
-                        &e,
-                        &server.peer_list,
-                        is_syncing,
-                        &server.shutdown_token,
-                        &server.data_handler.config.consensus,
-                    );
-                    error!(
-                        "Node {:?}: Failed to process the block body {}: {:?}",
-                        this_node_id, block_hash, e
-                    );
-                } else {
-                    info!(
-                        "Node {:?}: Server handler handled block body {}",
-                        this_node_id, block_hash
-                    );
-                }
-            }
-            .in_current_span(),
-        );
-
-        debug!(
-            "Node {:?}: Started handling block body {} and returned ok response to the peer",
-            this_node_id, block_hash
-        );
-        HttpResponse::Ok().json(GossipResponse::Accepted(()))
-    }
-
-    async fn handle_execution_payload_v1(
-        server: Data<Self>,
-        irys_execution_payload_json: web::Json<wire_types::GossipRequestV1<Block>>,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        let v1_request: GossipRequest<Block> = irys_execution_payload_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let evm_block_hash = v1_request.data.seal_slow().hash();
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring the execution payload for block {:?}",
-                node_id, evm_block_hash
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_miner_address = v1_request.miner_address;
-
-        let peer = match Self::check_peer_v1(&server.peer_list, &req, v1_request.miner_address) {
-            Ok(peer) => peer,
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let v2_request = v1_request.into_v2(peer.peer_id);
-
-        let is_syncing = server.data_handler.sync_state.is_syncing();
-        if let Err(error) = server
-            .data_handler
-            .handle_execution_payload(v2_request)
-            .await
-        {
-            return Self::rejection_response_for_error(
-                &error,
-                &source_miner_address,
-                &server.peer_list,
-                is_syncing,
-                "send execution payload",
-                &server.shutdown_token,
-                &server.data_handler.config.consensus,
-            );
+            )));
         }
 
-        debug!("Gossip execution payload handled");
-        HttpResponse::Ok().json(GossipResponse::Accepted(()))
-    }
-
-    async fn handle_transaction_v1(
-        server: Data<Self>,
-        irys_transaction_header_json: web::Json<
-            wire_types::GossipRequestV1<wire_types::DataTransactionHeader>,
-        >,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        let v1_request: GossipRequest<DataTransactionHeader> =
-            irys_transaction_header_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let tx_id = v1_request.data.id;
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring transaction {:?}",
-                node_id, tx_id
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_miner_address = v1_request.miner_address;
-
-        let peer = match Self::check_peer_v1(&server.peer_list, &req, v1_request.miner_address) {
-            Ok(peer) => peer,
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let v2_request = v1_request.into_v2(peer.peer_id);
-
-        let is_syncing = server.data_handler.sync_state.is_syncing();
-        if let Err(error) = server.data_handler.handle_transaction(v2_request).await {
-            return Self::rejection_response_for_error(
-                &error,
-                &source_miner_address,
-                &server.peer_list,
-                is_syncing,
-                "send transaction",
-                &server.shutdown_token,
-                &server.data_handler.config.consensus,
-            );
-        }
-
-        debug!("Gossip data handled");
-        HttpResponse::Ok().json(GossipResponse::Accepted(()))
-    }
-
-    async fn handle_commitment_tx_v1(
-        server: Data<Self>,
-        commitment_tx_json: web::Json<
-            wire_types::GossipRequestV1<wire_types::CommitmentTransaction>,
-        >,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        let v1_request: GossipRequest<CommitmentTransaction> = commitment_tx_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let tx_id = v1_request.data.id();
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring the commitment transaction {:?}",
-                node_id, tx_id
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_miner_address = v1_request.miner_address;
-
-        let peer = match Self::check_peer_v1(&server.peer_list, &req, v1_request.miner_address) {
-            Ok(peer) => peer,
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let v2_request = v1_request.into_v2(peer.peer_id);
-
-        let is_syncing = server.data_handler.sync_state.is_syncing();
-        if let Err(error) = server.data_handler.handle_commitment_tx(v2_request).await {
-            return Self::rejection_response_for_error(
-                &error,
-                &source_miner_address,
-                &server.peer_list,
-                is_syncing,
-                "send commitment transaction",
-                &server.shutdown_token,
-                &server.data_handler.config.consensus,
-            );
-        }
-
-        debug!("Gossip data handled");
-        HttpResponse::Ok().json(GossipResponse::Accepted(()))
-    }
-
-    async fn handle_ingress_proof_v1(
-        server: Data<Self>,
-        proof_json: web::Json<wire_types::GossipRequestV1<wire_types::IngressProof>>,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        let v1_request: GossipRequest<IngressProof> = proof_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let data_root = v1_request.data.data_root;
-            let data_size = v1_request.data.data_size;
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring the ingress proof for data tree root {:?}, size {}",
-                node_id, data_root, data_size
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_miner_address = v1_request.miner_address;
-
-        let peer = match Self::check_peer_v1(&server.peer_list, &req, v1_request.miner_address) {
-            Ok(peer) => peer,
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let v2_request = v1_request.into_v2(peer.peer_id);
-
-        let is_syncing = server.data_handler.sync_state.is_syncing();
-        if let Err(error) = server.data_handler.handle_ingress_proof(v2_request).await {
-            return Self::rejection_response_for_error(
-                &error,
-                &source_miner_address,
-                &server.peer_list,
-                is_syncing,
-                "send ingress proof",
-                &server.shutdown_token,
-                &server.data_handler.config.consensus,
-            );
-        }
-
-        debug!("Gossip data handled");
-        HttpResponse::Ok().json(GossipResponse::Accepted(()))
-    }
-
-    // ============================================================================
-    // V2 Handlers - Use peer_id for identification
-    // ============================================================================
-
-    async fn handle_chunk_v2(
-        server: Data<Self>,
-        unpacked_chunk_json: web::Json<wire_types::GossipRequestV2<wire_types::UnpackedChunk>>,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        let v2_request: GossipRequestV2<UnpackedChunk> = unpacked_chunk_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let chunk_key = v2_request
-                .data
-                .chunk_key(&server.data_handler.config.data_tree_geometry());
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring chunk {:?}",
-                node_id, chunk_key
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_peer_id = v2_request.peer_id;
-        let source_miner_address = v2_request.miner_address;
-
-        match Self::check_peer_v2(
+        Self::check_peer_v2(
             &server.peer_list,
-            &req,
-            source_peer_id,
-            source_miner_address,
-        ) {
-            Ok(_) => {}
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
+            req,
+            v2_request.peer_id,
+            v2_request.miner_address,
+        )?;
+        let peer_addr = req
+            .peer_addr()
+            .ok_or_else(|| rejection_response(RejectionReason::UnableToVerifyOrigin))?;
+        server
+            .peer_list
+            .set_is_online(&v2_request.miner_address, true);
+        Ok((v2_request, peer_addr))
+    }
 
+    /// Runs a synchronous gossip push handler and maps any error into the
+    /// appropriate rejection/penalty response.
+    async fn run_sync_push<Fut>(
+        server: &Data<Self>,
+        source_miner_address: IrysAddress,
+        context: &str,
+        op: Fut,
+    ) -> HttpResponse
+    where
+        Fut: std::future::Future<Output = GossipResult<()>>,
+    {
+        let is_syncing = server.data_handler.sync_state.is_syncing();
+        if let Err(error) = op.await {
+            return Self::rejection_response_for_error(
+                &error,
+                &source_miner_address,
+                &server.peer_list,
+                is_syncing,
+                context,
+                &server.shutdown_token,
+                &server.data_handler.config.consensus,
+            );
+        }
+        debug!("Gossip data handled");
+        HttpResponse::Ok().json(GossipResponse::Accepted(()))
+    }
+
+    // ============================================================================
+    // V2 Gossip Push Handlers
+    // ============================================================================
+
+    async fn handle_chunk(
+        server: Data<Self>,
+        unpacked_chunk_json: web::Json<GossipRequestV2<UnpackedChunk>>,
+        req: actix_web::HttpRequest,
+    ) -> HttpResponse {
+        let (v2_request, _) =
+            match Self::admit_gossip_request(&server, &req, unpacked_chunk_json.0, |chunk| {
+                let chunk_key = chunk.chunk_key(&server.data_handler.config.data_tree_geometry());
+                format!("chunk {chunk_key:?}")
+            }) {
+                Ok(admitted) => admitted,
+                Err(response) => return response,
+            };
+        let source_miner_address = v2_request.miner_address;
         Self::drive_chunk_request(&server, v2_request, source_miner_address).await
     }
 
@@ -786,52 +486,38 @@ where
         }
     }
 
-    #[expect(
-        clippy::unused_async,
-        reason = "Actix-web handler signature requires handlers to be async"
-    )]
-    async fn handle_block_header_v2(
+    #[tracing::instrument(skip_all)]
+    async fn handle_block_header(
         server: Data<Self>,
-        irys_block_header_json: web::Json<wire_types::GossipRequestV2<wire_types::IrysBlockHeader>>,
+        irys_block_header_json: web::Json<GossipRequestV2<IrysBlockHeader>>,
         req: actix_web::HttpRequest,
     ) -> HttpResponse {
-        let v2_request: GossipRequestV2<IrysBlockHeader> = irys_block_header_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let block_hash = v2_request.data.block_hash;
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring block header {}",
-                node_id, block_hash
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
+        let (v2_request, source_socket_addr) =
+            match Self::admit_gossip_request(&server, &req, irys_block_header_json.0, |header| {
+                format!("block header {:?}", header.block_hash)
+            }) {
+                Ok(admitted) => admitted,
+                Err(response) => return response,
+            };
+
         let source_peer_id = v2_request.peer_id;
         let source_miner_address = v2_request.miner_address;
         let block_header = v2_request.data;
-        let Some(source_socket_addr) = req.peer_addr() else {
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::UnableToVerifyOrigin,
-            ));
-        };
-
-        if let Err(error_response) = Self::check_peer_v2(
-            &server.peer_list,
-            &req,
-            source_peer_id,
-            source_miner_address,
-        ) {
-            return error_response;
-        }
-        server.peer_list.set_is_online(&source_miner_address, true);
-
         let this_node_id = server.data_handler.gossip_client.mining_address;
         let block_hash = block_header.block_hash;
         let block_height = block_header.height;
-        let block_header = Arc::new(block_header);
+        if block_header.poa.chunk.is_none() {
+            error!(
+                target = "p2p::server",
+                block.hash = ?block_hash,
+                "received a block without a POA chunk"
+            );
+        }
 
+        let block_header = Arc::new(block_header);
         let runtime_handle = server.data_handler.runtime_handle.clone();
+        // Snapshot before spawn so the anchor-penalty decision reflects node
+        // state at message acceptance, not at error observation.
         let is_syncing = server.data_handler.sync_state.is_syncing();
         runtime_handle.spawn(
             async move {
@@ -843,6 +529,7 @@ where
                         block_header,
                         source_socket_addr,
                     )
+                    .in_current_span()
                     .await
                 {
                     Self::handle_invalid_data(
@@ -859,57 +546,44 @@ where
                             this_node_id, block_hash, block_height, error
                         );
                     }
+                } else {
+                    info!(
+                        "Node {:?}: Server handler handled block {} height {}",
+                        this_node_id, block_hash, block_height
+                    );
                 }
             }
             .in_current_span(),
         );
 
+        debug!(
+            "Node {:?}: Started handling block {} height {} and returned ok response to the peer",
+            this_node_id, block_hash, block_height
+        );
         HttpResponse::Ok().json(GossipResponse::Accepted(()))
     }
 
-    #[expect(
-        clippy::unused_async,
-        reason = "Actix-web handler signature requires handlers to be async"
-    )]
-    async fn handle_block_body_v2(
+    #[tracing::instrument(skip_all)]
+    async fn handle_block_body(
         server: Data<Self>,
-        block_body_request_json: web::Json<wire_types::GossipRequestV2<wire_types::BlockBody>>,
+        block_body_request_json: web::Json<GossipRequestV2<BlockBody>>,
         req: actix_web::HttpRequest,
     ) -> HttpResponse {
-        let v2_request: GossipRequestV2<BlockBody> = block_body_request_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let block_hash = v2_request.data.block_hash;
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring block body {}",
-                node_id, block_hash
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_peer_id = v2_request.peer_id;
+        let (v2_request, source_socket_addr) =
+            match Self::admit_gossip_request(&server, &req, block_body_request_json.0, |body| {
+                format!("block body {:?}", body.block_hash)
+            }) {
+                Ok(admitted) => admitted,
+                Err(response) => return response,
+            };
+
         let source_miner_address = v2_request.miner_address;
-        let Some(source_socket_addr) = req.peer_addr() else {
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::UnableToVerifyOrigin,
-            ));
-        };
-
-        if let Err(error_response) = Self::check_peer_v2(
-            &server.peer_list,
-            &req,
-            source_peer_id,
-            source_miner_address,
-        ) {
-            return error_response;
-        }
-        server.peer_list.set_is_online(&source_miner_address, true);
-
         let this_node_id = server.data_handler.gossip_client.mining_address;
         let block_hash = v2_request.data.block_hash;
 
         let runtime_handle = server.data_handler.runtime_handle.clone();
+        // Snapshot before spawn so the anchor-penalty decision reflects node
+        // state at message acceptance, not at error observation.
         let is_syncing = server.data_handler.sync_state.is_syncing();
         runtime_handle.spawn(
             async move {
@@ -932,225 +606,119 @@ where
                             this_node_id, block_hash, error
                         );
                     }
+                } else {
+                    info!(
+                        "Node {:?}: Server handler handled block body {}",
+                        this_node_id, block_hash
+                    );
                 }
             }
             .in_current_span(),
         );
 
+        debug!(
+            "Node {:?}: Started handling block body {} and returned ok response to the peer",
+            this_node_id, block_hash
+        );
         HttpResponse::Ok().json(GossipResponse::Accepted(()))
     }
 
-    async fn handle_execution_payload_v2(
+    async fn handle_execution_payload(
         server: Data<Self>,
-        irys_execution_payload_json: web::Json<wire_types::GossipRequestV2<Block>>,
+        irys_execution_payload_json: web::Json<GossipRequestV2<Block>>,
         req: actix_web::HttpRequest,
     ) -> HttpResponse {
-        let v2_request: GossipRequestV2<Block> = irys_execution_payload_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let block_hash = v2_request.data.hash_slow();
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring execution payload for block: {:?}",
-                node_id, block_hash
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_peer_id = v2_request.peer_id;
-        let source_miner_address = v2_request.miner_address;
-
-        match Self::check_peer_v2(
-            &server.peer_list,
+        let (v2_request, _) = match Self::admit_gossip_request(
+            &server,
             &req,
-            source_peer_id,
-            source_miner_address,
+            irys_execution_payload_json.0,
+            |payload| format!("execution payload for block {:?}", payload.hash_slow()),
         ) {
-            Ok(_) => {}
-            Err(error_response) => return error_response,
+            Ok(admitted) => admitted,
+            Err(response) => return response,
         };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let is_syncing = server.data_handler.sync_state.is_syncing();
-        if let Err(error) = server
-            .data_handler
-            .handle_execution_payload(v2_request)
-            .await
-        {
-            return Self::rejection_response_for_error(
-                &error,
-                &source_miner_address,
-                &server.peer_list,
-                is_syncing,
-                "send execution payload",
-                &server.shutdown_token,
-                &server.data_handler.config.consensus,
-            );
-        }
-
-        debug!("Gossip data handled");
-        HttpResponse::Ok().json(GossipResponse::Accepted(()))
+        let source_miner_address = v2_request.miner_address;
+        Self::run_sync_push(
+            &server,
+            source_miner_address,
+            "send execution payload",
+            server.data_handler.handle_execution_payload(v2_request),
+        )
+        .await
     }
 
-    async fn handle_transaction_v2(
+    async fn handle_transaction(
         server: Data<Self>,
-        irys_transaction_header_json: web::Json<
-            wire_types::GossipRequestV2<wire_types::DataTransactionHeader>,
-        >,
+        irys_transaction_header_json: web::Json<GossipRequestV2<DataTransactionHeader>>,
         req: actix_web::HttpRequest,
     ) -> HttpResponse {
-        let v2_request: GossipRequestV2<DataTransactionHeader> =
-            irys_transaction_header_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let tx_id = v2_request.data.id;
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring transaction {}",
-                node_id, tx_id
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_peer_id = v2_request.peer_id;
+        let (v2_request, _) =
+            match Self::admit_gossip_request(&server, &req, irys_transaction_header_json.0, |tx| {
+                format!("transaction {}", tx.id)
+            }) {
+                Ok(admitted) => admitted,
+                Err(response) => return response,
+            };
         let source_miner_address = v2_request.miner_address;
-
-        match Self::check_peer_v2(
-            &server.peer_list,
-            &req,
-            source_peer_id,
+        Self::run_sync_push(
+            &server,
             source_miner_address,
-        ) {
-            Ok(_) => {}
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let is_syncing = server.data_handler.sync_state.is_syncing();
-        if let Err(error) = server.data_handler.handle_transaction(v2_request).await {
-            return Self::rejection_response_for_error(
-                &error,
-                &source_miner_address,
-                &server.peer_list,
-                is_syncing,
-                "send data transaction header",
-                &server.shutdown_token,
-                &server.data_handler.config.consensus,
-            );
-        }
-
-        debug!("Gossip data handled");
-        HttpResponse::Ok().json(GossipResponse::Accepted(()))
+            "send data transaction header",
+            server.data_handler.handle_transaction(v2_request),
+        )
+        .await
     }
 
-    async fn handle_commitment_tx_v2(
+    async fn handle_commitment_tx(
         server: Data<Self>,
-        commitment_tx_json: web::Json<
-            wire_types::GossipRequestV2<wire_types::CommitmentTransaction>,
-        >,
+        commitment_tx_json: web::Json<GossipRequestV2<CommitmentTransaction>>,
         req: actix_web::HttpRequest,
     ) -> HttpResponse {
-        let v2_request: GossipRequestV2<CommitmentTransaction> = commitment_tx_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let commitment_tx_id = v2_request.data.id();
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring commitment transaction {}",
-                node_id, commitment_tx_id
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_peer_id = v2_request.peer_id;
+        let (v2_request, _) =
+            match Self::admit_gossip_request(&server, &req, commitment_tx_json.0, |tx| {
+                format!("commitment transaction {}", tx.id())
+            }) {
+                Ok(admitted) => admitted,
+                Err(response) => return response,
+            };
         let source_miner_address = v2_request.miner_address;
-
-        match Self::check_peer_v2(
-            &server.peer_list,
-            &req,
-            source_peer_id,
+        Self::run_sync_push(
+            &server,
             source_miner_address,
-        ) {
-            Ok(_) => {}
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let is_syncing = server.data_handler.sync_state.is_syncing();
-        if let Err(error) = server.data_handler.handle_commitment_tx(v2_request).await {
-            return Self::rejection_response_for_error(
-                &error,
-                &source_miner_address,
-                &server.peer_list,
-                is_syncing,
-                "send commitment transaction",
-                &server.shutdown_token,
-                &server.data_handler.config.consensus,
-            );
-        }
-
-        debug!("Gossip data handled");
-        HttpResponse::Ok().json(GossipResponse::Accepted(()))
+            "send commitment transaction",
+            server.data_handler.handle_commitment_tx(v2_request),
+        )
+        .await
     }
 
-    async fn handle_ingress_proof_v2(
+    async fn handle_ingress_proof(
         server: Data<Self>,
-        proof_json: web::Json<wire_types::GossipRequestV2<wire_types::IngressProof>>,
+        proof_json: web::Json<GossipRequestV2<IngressProof>>,
         req: actix_web::HttpRequest,
     ) -> HttpResponse {
-        let v2_request: GossipRequestV2<IngressProof> = proof_json.0.into();
-        if !server.data_handler.sync_state.is_gossip_reception_enabled() {
-            let node_id = server.data_handler.gossip_client.mining_address;
-            let data_root = v2_request.data.data_root;
-            let data_size = v2_request.data.data_size;
-            warn!(
-                "Node {}: Gossip reception is disabled, ignoring the ingress proof for data tree root {:?}, size {}",
-                node_id, data_root, data_size
-            );
-            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
-                RejectionReason::GossipDisabled,
-            ));
-        }
-        let source_peer_id = v2_request.peer_id;
+        let (v2_request, _) =
+            match Self::admit_gossip_request(&server, &req, proof_json.0, |proof| {
+                format!(
+                    "the ingress proof for data tree root {:?}, size {}",
+                    proof.data_root, proof.data_size
+                )
+            }) {
+                Ok(admitted) => admitted,
+                Err(response) => return response,
+            };
         let source_miner_address = v2_request.miner_address;
-
-        match Self::check_peer_v2(
-            &server.peer_list,
-            &req,
-            source_peer_id,
+        Self::run_sync_push(
+            &server,
             source_miner_address,
-        ) {
-            Ok(_) => {}
-            Err(error_response) => return error_response,
-        };
-        server.peer_list.set_is_online(&source_miner_address, true);
-
-        let is_syncing = server.data_handler.sync_state.is_syncing();
-        if let Err(error) = server.data_handler.handle_ingress_proof(v2_request).await {
-            return Self::rejection_response_for_error(
-                &error,
-                &source_miner_address,
-                &server.peer_list,
-                is_syncing,
-                "send ingress proof",
-                &server.shutdown_token,
-                &server.data_handler.config.consensus,
-            );
-        }
-
-        debug!("Gossip data handled");
-        HttpResponse::Ok().json(GossipResponse::Accepted(()))
+            "send ingress proof",
+            server.data_handler.handle_ingress_proof(v2_request),
+        )
+        .await
     }
 
-    // ============================================================================
-    // End V2 Handlers
-    // ============================================================================
-
-    /// Computes the health-check decision shared by the v1 and v2 handlers.
+    /// Computes the V2 health-check decision.
     /// Returns `Ok(is_gossip_enabled)` when the peer is allowed to query and
-    /// gossip is up, or `Err(reason)` for any rejection. Wire-shape choice
-    /// (v1-compat unit string vs v2 newtype envelope for `HandshakeRequired`)
-    /// is left to the caller.
+    /// gossip is up, or `Err(reason)` for any rejection.
     fn compute_health_check(
         server: &Data<Self>,
         req: &actix_web::HttpRequest,
@@ -1176,32 +744,8 @@ where
         }
     }
 
-    /// v1 handler: rejections go through the v1-compat [`Serialize`] impl on
-    /// [`RejectionReason`], which collapses `HandshakeRequired(_)` to the
-    /// bare unit-string `"HandshakeRequired"` so older peers can still parse
-    /// it. The diagnostic payload is intentionally dropped here — v1 peers
-    /// don't know the newtype form.
-    #[expect(
-        clippy::unused_async,
-        reason = "Actix-web handler signature requires handlers to be async"
-    )]
-    async fn handle_health_check_v1(
-        server: Data<Self>,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        match Self::compute_health_check(&server, &req) {
-            Ok(is_gossip_enabled) => {
-                HttpResponse::Ok().json(GossipResponse::Accepted(is_gossip_enabled))
-            }
-            Err(reason) => HttpResponse::Ok().json(GossipResponse::<()>::Rejected(reason)),
-        }
-    }
-
-    /// v2 handler: rejections go through [`rejected_v2_json`], which keeps
-    /// the `HandshakeRequired` `Option<HandshakeRequirementReason>` payload
-    /// on the wire as a newtype-variant object. v2 peers know how to parse
-    /// both shapes; v1 peers are routed to [`handle_health_check_v1`] and
-    /// never reach this code path.
+    /// V2 health check handler: rejections go through [`rejected_v2_json`],
+    /// keeping the `HandshakeRequired` diagnostic payload on the wire.
     #[expect(
         clippy::unused_async,
         reason = "Actix-web handler signature requires handlers to be async"
@@ -1214,7 +758,7 @@ where
             Ok(is_gossip_enabled) => {
                 HttpResponse::Ok().json(GossipResponse::Accepted(is_gossip_enabled))
             }
-            Err(reason) => HttpResponse::Ok().json(rejected_v2_json(reason)),
+            Err(reason) => rejection_response(reason),
         }
     }
 
@@ -1251,19 +795,20 @@ where
             Err(resp) => return resp,
         };
 
-        let wire_info: wire_types::NodeInfoV1 = node_info.into();
+        let wire_info: wire_types::NodeInfoV2 = node_info.into();
         HttpResponse::Ok()
             .content_type(ContentType::json())
             .json(GossipResponse::Accepted(wire_info))
     }
 
-    async fn handle_info_v2(server: Data<Self>) -> HttpResponse {
+    /// Temporary 1-release rolling-upgrade shim for `GET /gossip/info` (V1 schema).
+    async fn handle_info_v1_shim(server: Data<Self>) -> HttpResponse {
         let node_info = match Self::fetch_node_info(&server).await {
             Ok(info) => info,
             Err(resp) => return resp,
         };
 
-        let wire_info: wire_types::NodeInfoV2 = node_info.into();
+        let wire_info: NodeInfoV1Shim = node_info.into();
         HttpResponse::Ok()
             .content_type(ContentType::json())
             .json(GossipResponse::Accepted(wire_info))
@@ -1284,149 +829,30 @@ where
         clippy::unused_async,
         reason = "Actix-web handler signature requires handlers to be async"
     )]
-    async fn handle_handshake_v1(
-        server: Data<Self>,
-        req: actix_web::HttpRequest,
-        body: web::Json<wire_types::HandshakeRequestV1>,
-    ) -> HttpResponse {
-        type Resp = GossipResponse<wire_types::HandshakeResponseV1>;
-
-        let connection_info = req.connection_info();
-        let Some(source_addr_str) = connection_info.peer_addr() else {
-            return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::InvalidCredentials));
-        };
-        let Ok(source_addr) = source_addr_str.parse::<IpAddr>() else {
-            return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::InvalidCredentials));
-        };
-
-        let wire_req = body.into_inner();
-        let version_request: irys_types::HandshakeRequestV1 = wire_req.into();
-
-        if source_addr != version_request.address.gossip.ip() {
-            return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::InvalidCredentials));
-        }
-
-        if !ProtocolVersion::supported_versions().contains(&version_request.protocol_version) {
-            return HttpResponse::Ok().json(Resp::Rejected(
-                RejectionReason::UnsupportedProtocolVersion(
-                    version_request.protocol_version as u32,
-                ),
-            ));
-        }
-
-        // Hard reject peers on a different chain (see the V2 handler for the
-        // rationale): a chain_id mismatch means the peer is on a different
-        // network entirely, so we must never peer with it.
-        let our_chain_id = server.data_handler.config.consensus.chain_id;
-        if version_request.chain_id != our_chain_id {
-            warn!(
-                "Rejecting V1 handshake: chain ID mismatch ours={} theirs={} peer_addr={} mining_address={}",
-                our_chain_id, version_request.chain_id, source_addr, version_request.mining_address,
-            );
-            return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::ChainIdMismatch));
-        }
-
-        if !version_request.verify_signature() {
-            return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::InvalidCredentials));
-        }
-
-        let cap = server
-            .data_handler
-            .config
-            .node_config
-            .p2p_handshake
-            .server_peer_list_cap;
-        let peers = handshake_peer_addresses(&server.peer_list, cap);
-
-        let peer_address = version_request.address;
-        let mining_addr = version_request.mining_address;
-        let peer_id = IrysPeerId::from(mining_addr); // V1 compatibility: V1 peers don't have separate peer_id
-        let peer_list_entry = PeerListItem {
-            peer_id,
-            mining_address: mining_addr,
-            address: peer_address,
-            protocol_version: version_request.protocol_version,
-            reputation_score: PeerScore::new(PeerScore::INITIAL),
-            response_time: 0,
-            last_seen: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-            is_online: true,
-            software_version: Some(version_request.version.clone()),
-            consensus_config_hash: None,
-        };
-
-        let is_staked = server
-            .data_handler
-            .block_tree
-            .read()
-            .canonical_epoch_snapshot()
-            .is_staked(mining_addr);
-        server
-            .peer_list
-            .add_or_update_peer(peer_list_entry, is_staked);
-
-        let node_name = version_request
-            .user_agent
-            .and_then(|ua| parse_user_agent(&ua))
-            .map(|(name, _, _, _)| name)
-            .unwrap_or_default();
-
-        tracing::info!(
-            target = "handshake-node-info",
-            peer_id = %peer_id,
-            mining_address = %mining_addr,
-            gossip_addr = %peer_address.gossip,
-            peer_version = %version_request.version,
-            protocol_version = ?version_request.protocol_version,
-            "Peer handshake (v1)"
-        );
-
-        let response = wire_types::HandshakeResponseV1 {
-            version: irys_types::get_version().clone(),
-            protocol_version: version_request.protocol_version,
-            peers: peers.into_iter().map(Into::into).collect(),
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-            message: Some(format!("Welcome to the network {node_name}")),
-        };
-
-        HttpResponse::Ok()
-            .content_type(ContentType::json())
-            .json(GossipResponse::Accepted(response))
-    }
-
-    #[expect(
-        clippy::unused_async,
-        reason = "Actix-web handler signature requires handlers to be async"
-    )]
     async fn handle_handshake_v2(
         server: Data<Self>,
         req: actix_web::HttpRequest,
         body: web::Json<wire_types::HandshakeRequestV2>,
     ) -> HttpResponse {
-        type Resp = GossipResponse<wire_types::HandshakeResponseV2>;
-
+        let version_request: irys_types::HandshakeRequestV2 = body.into_inner().into();
         let connection_info = req.connection_info();
-        let Some(source_addr_str) = connection_info.peer_addr() else {
-            return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::InvalidCredentials));
+        let Some(source_addr) = connection_info
+            .peer_addr()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+        else {
+            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
+                RejectionReason::InvalidCredentials,
+            ));
         };
-        let Ok(source_addr) = source_addr_str.parse::<IpAddr>() else {
-            return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::InvalidCredentials));
-        };
-
-        let wire_req = body.into_inner();
-        let version_request: irys_types::HandshakeRequestV2 = wire_req.into();
 
         if source_addr != version_request.address.gossip.ip() {
-            return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::InvalidCredentials));
+            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
+                RejectionReason::InvalidCredentials,
+            ));
         }
 
         if !ProtocolVersion::supported_versions().contains(&version_request.protocol_version) {
-            return HttpResponse::Ok().json(Resp::Rejected(
+            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
                 RejectionReason::UnsupportedProtocolVersion(
                     version_request.protocol_version as u32,
                 ),
@@ -1448,7 +874,9 @@ where
                 version_request.mining_address,
                 version_request.peer_id,
             );
-            return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::ChainIdMismatch));
+            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
+                RejectionReason::ChainIdMismatch,
+            ));
         }
 
         if !version_request.verify_signature() {
@@ -1456,7 +884,9 @@ where
                 "V2 Handshake signature verification failed for mining_address: {}, peer_id: {}",
                 version_request.mining_address, version_request.peer_id
             );
-            return HttpResponse::Ok().json(Resp::Rejected(RejectionReason::InvalidCredentials));
+            return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
+                RejectionReason::InvalidCredentials,
+            ));
         }
         debug!(
             "V2 Handshake signature verified for mining_address: {}",
@@ -1482,22 +912,19 @@ where
             .p2p_handshake
             .server_peer_list_cap;
         let peers = handshake_peer_addresses(&server.peer_list, cap);
-
-        let peer_address = version_request.address;
-        let mining_addr = version_request.mining_address;
-        let peer_id = version_request.peer_id; // NEW: Extract peer_id from V2 request
+        let now_millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
 
         let peer_list_entry = PeerListItem {
-            peer_id,
-            mining_address: mining_addr,
-            address: peer_address,
+            peer_id: version_request.peer_id,
+            mining_address: version_request.mining_address,
+            address: version_request.address,
             protocol_version: version_request.protocol_version,
             reputation_score: PeerScore::new(PeerScore::INITIAL),
             response_time: 0,
-            last_seen: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
+            last_seen: now_millis,
             is_online: true,
             software_version: Some(version_request.version.clone()),
             consensus_config_hash: Some(version_request.consensus_config_hash),
@@ -1508,27 +935,27 @@ where
             .block_tree
             .read()
             .canonical_epoch_snapshot()
-            .is_staked(mining_addr);
-
-        // TODO: In future, use peer_id as the key instead of mining_addr
+            .is_staked(version_request.mining_address);
         server
             .peer_list
             .add_or_update_peer(peer_list_entry, is_staked);
 
         let node_name = version_request
             .user_agent
-            .and_then(|ua| parse_user_agent(&ua))
+            .as_deref()
+            .and_then(parse_user_agent)
             .map(|(name, _, _, _)| name)
             .unwrap_or_default();
 
         tracing::info!(
             target = "handshake-node-info",
-            peer_id = %peer_id,
-            mining_address = %mining_addr,
-            gossip_addr = %peer_address.gossip,
+            peer_id = %version_request.peer_id,
+            mining_address = %version_request.mining_address,
+            gossip_addr = %version_request.address.gossip,
             peer_version = %version_request.version,
             protocol_version = ?version_request.protocol_version,
-            "Peer handshake (v2)"
+            handshake_version = "V2",
+            "Peer handshake"
         );
 
         let response = wire_types::HandshakeResponseV2 {
@@ -1542,7 +969,6 @@ where
             message: Some(format!("Welcome to the network {node_name}")),
             consensus_config_hash: this_node_consensus_config_hash,
         };
-
         HttpResponse::Ok()
             .content_type(ContentType::json())
             .json(GossipResponse::Accepted(response))
@@ -1579,7 +1005,7 @@ where
     ) -> HttpResponse {
         match Self::query_block_index(&server, &query) {
             Ok(blocks) => {
-                let wire_blocks: Vec<wire_types::BlockIndexItemV1> =
+                let wire_blocks: Vec<wire_types::BlockIndexItemV2> =
                     blocks.into_iter().map(Into::into).collect();
                 HttpResponse::Ok().json(GossipResponse::Accepted(wire_blocks))
             }
@@ -1587,17 +1013,18 @@ where
         }
     }
 
+    /// Temporary 1-release rolling-upgrade shim for `GET /gossip/block-index` (V1 schema).
     #[expect(
         clippy::unused_async,
         reason = "Actix-web handler signature requires handlers to be async"
     )]
-    async fn handle_block_index_v2(
+    async fn handle_block_index_v1_shim(
         server: Data<Self>,
         query: web::Query<BlockIndexQuery>,
     ) -> HttpResponse {
         match Self::query_block_index(&server, &query) {
             Ok(blocks) => {
-                let wire_blocks: Vec<wire_types::BlockIndexItemV2> =
+                let wire_blocks: Vec<BlockIndexItemV1Shim> =
                     blocks.into_iter().map(Into::into).collect();
                 HttpResponse::Ok().json(GossipResponse::Accepted(wire_blocks))
             }
@@ -1738,7 +1165,6 @@ where
             GossipError::Network(_)
             | GossipError::CircuitBreakerOpen(_)
             | GossipError::InvalidPeer(_)
-            | GossipError::Cache(_)
             | GossipError::Internal(_)
             | GossipError::BlockPool(_)
             | GossipError::TransactionIsAlreadyHandled
@@ -1750,138 +1176,33 @@ where
     }
 
     #[tracing::instrument(skip_all)]
-    async fn handle_data_request_v1(
-        server: Data<Self>,
-        data_request: web::Json<wire_types::GossipRequestV1<wire_types::GossipDataRequestV1>>,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        let v1_request: GossipRequest<GossipDataRequestV1> = data_request.0.into();
-        let v2_data_request: GossipDataRequestV2 = v1_request.data.into();
-        let v2_request = GossipRequest {
-            miner_address: v1_request.miner_address,
-            data: v2_data_request,
-        };
-
-        Self::handle_data_request_inner(server, v2_request, req, ProtocolVersion::V1).await
-    }
-
-    #[tracing::instrument(skip_all)]
-    async fn handle_pull_data_v1(
-        server: Data<Self>,
-        data_request: web::Json<wire_types::GossipRequestV1<wire_types::GossipDataRequestV1>>,
-        req: actix_web::HttpRequest,
-    ) -> HttpResponse {
-        let v1_request: GossipRequest<GossipDataRequestV1> = data_request.0.into();
-        let request_for_logging = v1_request.clone();
-        let source_miner_address = v1_request.miner_address;
-        let v2_data_request: GossipDataRequestV2 = v1_request.data.into();
-
-        let peer = match Self::check_peer_v1(&server.peer_list, &req, source_miner_address) {
-            Ok(peer) => peer,
-            Err(error_response) => return error_response,
-        };
-
-        let v2_request = GossipRequestV2 {
-            peer_id: peer.peer_id,
-            miner_address: source_miner_address,
-            data: v2_data_request,
-        };
-
-        match server
-            .data_handler
-            .handle_get_data_sync(v2_request, DEFAULT_DUPLICATE_REQUEST_WINDOW)
-            .in_current_span()
-            .await
-        {
-            Ok(maybe_data) => match maybe_data {
-                Some(data_v2) => match data_v2.to_v1() {
-                    Some(data_v1) => {
-                        let wire_v1: wire_types::GossipDataV1 = data_v1.into();
-                        HttpResponse::Ok().json(GossipResponse::Accepted(Some(wire_v1)))
-                    }
-                    None => {
-                        error!(
-                            "Data handler returned an unexpected data for request {:?}: {:?}",
-                            request_for_logging, data_v2
-                        );
-                        HttpResponse::Ok()
-                            .json(GossipResponse::Accepted(None::<wire_types::GossipDataV1>))
-                    }
-                },
-                None => HttpResponse::Ok()
-                    .json(GossipResponse::Accepted(None::<wire_types::GossipDataV1>)),
-            },
-            Err(GossipError::RateLimited) => {
-                debug!("Rate limited data request from peer");
-                HttpResponse::Ok()
-                    .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited))
-            }
-            Err(error) => {
-                error!("Failed to handle get data request: {}", error);
-                HttpResponse::Ok()
-                    .json(GossipResponse::<()>::Rejected(RejectionReason::InvalidData))
-            }
-        }
-    }
-
-    /// Handles V2 data requests. Uses the V1 request wrapper (no peer_id) for
-    /// backward compatibility — data requests don't require peer identification.
-    #[tracing::instrument(skip_all)]
     async fn handle_data_request(
         server: Data<Self>,
-        data_request: web::Json<wire_types::GossipRequestV1<wire_types::GossipDataRequestV2>>,
+        data_request: web::Json<GossipRequestV2<GossipDataRequestV2>>,
         req: actix_web::HttpRequest,
     ) -> HttpResponse {
-        let v1_request: GossipRequest<irys_types::v2::GossipDataRequestV2> = data_request.0.into();
-        Self::handle_data_request_inner(server, v1_request, req, ProtocolVersion::V2).await
-    }
-
-    /// `wire` selects the rejection envelope: v2 GetData routes pass
-    /// [`ProtocolVersion::V2`] so `HandshakeRequired` keeps its diagnostic
-    /// payload; the v1 GetData route passes [`ProtocolVersion::V1`] for the
-    /// bare-string form mainnet v1 peers can parse.
-    async fn handle_data_request_inner(
-        server: Data<Self>,
-        v1_request: GossipRequest<irys_types::v2::GossipDataRequestV2>,
-        req: actix_web::HttpRequest,
-        wire: ProtocolVersion,
-    ) -> HttpResponse {
+        let v2_request = data_request.0;
         if !server.data_handler.sync_state.is_gossip_reception_enabled()
             || !server.data_handler.sync_state.is_gossip_broadcast_enabled()
         {
             let node_id = server.data_handler.gossip_client.mining_address;
-            let request_id = match &v1_request.data {
-                irys_types::v2::GossipDataRequestV2::BlockHeader(hash) => {
-                    format!("block header {:?}", hash)
-                }
-                irys_types::v2::GossipDataRequestV2::ExecutionPayload(hash) => {
-                    format!("execution payload for block {:?}", hash)
-                }
-                irys_types::v2::GossipDataRequestV2::Chunk(chunk_key) => {
-                    format!("chunk {:?}", chunk_key)
-                }
-                irys_types::v2::GossipDataRequestV2::BlockBody(block_hash) => {
-                    format!("block body {:?}", block_hash)
-                }
-                irys_types::v2::GossipDataRequestV2::Transaction(hash) => {
-                    format!("transaction {:?}", hash)
-                }
-            };
             warn!(
-                "Node {}: Gossip reception/broadcast is disabled, ignoring the get data request for {}",
-                node_id, request_id
+                "Node {}: Gossip reception/broadcast is disabled, ignoring the get data request for {:?}",
+                node_id, v2_request.data
             );
             return HttpResponse::Ok().json(GossipResponse::<()>::Rejected(
                 RejectionReason::GossipDisabled,
             ));
         }
-        let source_miner_address = v1_request.miner_address;
-        let peer = match Self::check_peer_v1_reason(&server.peer_list, &req, source_miner_address) {
+        let peer = match Self::check_peer_v2(
+            &server.peer_list,
+            &req,
+            v2_request.peer_id,
+            v2_request.miner_address,
+        ) {
             Ok(peer) => peer,
-            Err(reason) => return rejection_response(wire, reason),
+            Err(resp) => return resp,
         };
-
-        let v2_request = v1_request.into_v2(peer.peer_id);
 
         match server
             .data_handler
@@ -1889,58 +1210,37 @@ where
             .await
         {
             Ok(has_data) => HttpResponse::Ok().json(GossipResponse::Accepted(has_data)),
-            Err(GossipError::RateLimited) => {
-                debug!("Rate limited data request from peer");
-                HttpResponse::Ok()
-                    .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited))
-            }
-            Err(error) => {
-                error!("Failed to handle get data request: {}", error);
-                HttpResponse::Ok()
-                    .json(GossipResponse::<()>::Rejected(RejectionReason::InvalidData))
-            }
+            Err(error) => map_data_request_error(error, "Rate limited data request from peer"),
         }
     }
 
     #[tracing::instrument(skip_all)]
     async fn handle_pull_data(
         server: Data<Self>,
-        data_request: web::Json<wire_types::GossipRequestV1<wire_types::GossipDataRequestV2>>,
+        data_request: web::Json<GossipRequestV2<GossipDataRequestV2>>,
         req: actix_web::HttpRequest,
     ) -> HttpResponse {
-        let v1_request: GossipRequest<irys_types::v2::GossipDataRequestV2> = data_request.0.into();
-        let source_miner_address = v1_request.miner_address;
-
-        // v2-only route: keep the `HandshakeRequired` diagnostic payload on the
-        // wire so v2 peers (incl. testnet-3.0.0's strict decoder) can parse it.
-        let peer = match Self::check_peer_v1_reason(&server.peer_list, &req, source_miner_address) {
-            Ok(peer) => peer,
-            Err(reason) => return rejection_response(ProtocolVersion::V2, reason),
-        };
-
-        let v2_request = v1_request.into_v2(peer.peer_id);
-
-        match server
+        let v2_request = data_request.0;
+        if let Err(resp) = Self::check_peer_v2(
+            &server.peer_list,
+            &req,
+            v2_request.peer_id,
+            v2_request.miner_address,
+        ) {
+            return resp;
+        }
+        let maybe_data = match server
             .data_handler
             .handle_get_data_sync(v2_request, DEFAULT_DUPLICATE_REQUEST_WINDOW)
             .in_current_span()
             .await
-        {
-            Ok(maybe_data) => {
-                let wire_data: Option<wire_types::GossipDataV2> = maybe_data.map(Into::into);
-                HttpResponse::Ok().json(GossipResponse::Accepted(wire_data))
-            }
-            Err(GossipError::RateLimited) => {
-                debug!("Rate limited pull data request from peer");
-                HttpResponse::Ok()
-                    .json(GossipResponse::<()>::Rejected(RejectionReason::RateLimited))
-            }
-            Err(error) => {
-                error!("Failed to handle get data request: {}", error);
-                HttpResponse::Ok()
-                    .json(GossipResponse::<()>::Rejected(RejectionReason::InvalidData))
-            }
-        }
+            .map_err(|error| {
+                map_data_request_error(error, "Rate limited pull data request from peer")
+            }) {
+            Ok(data) => data,
+            Err(resp) => return resp,
+        };
+        HttpResponse::Ok().json(GossipResponse::Accepted(maybe_data))
     }
 
     async fn handle_chunk_announce_v2(
@@ -2059,31 +1359,31 @@ where
                 web::scope("/v2")
                     .route(
                         GossipRoutes::Transaction.as_str(),
-                        web::post().to(Self::handle_transaction_v2),
+                        web::post().to(Self::handle_transaction),
                     )
                     .route(
                         GossipRoutes::CommitmentTx.as_str(),
-                        web::post().to(Self::handle_commitment_tx_v2),
+                        web::post().to(Self::handle_commitment_tx),
                     )
                     .route(
                         GossipRoutes::Chunk.as_str(),
-                        web::post().to(Self::handle_chunk_v2),
+                        web::post().to(Self::handle_chunk),
                     )
                     .route(
                         GossipRoutes::Block.as_str(),
-                        web::post().to(Self::handle_block_header_v2),
+                        web::post().to(Self::handle_block_header),
                     )
                     .route(
                         GossipRoutes::BlockBody.as_str(),
-                        web::post().to(Self::handle_block_body_v2),
+                        web::post().to(Self::handle_block_body),
                     )
                     .route(
                         GossipRoutes::IngressProof.as_str(),
-                        web::post().to(Self::handle_ingress_proof_v2),
+                        web::post().to(Self::handle_ingress_proof),
                     )
                     .route(
                         GossipRoutes::ExecutionPayload.as_str(),
-                        web::post().to(Self::handle_execution_payload_v2),
+                        web::post().to(Self::handle_execution_payload),
                     )
                     .route(
                         GossipRoutes::GetData.as_str(),
@@ -2115,7 +1415,7 @@ where
                     )
                     .route(
                         GossipRoutes::Info.as_str(),
-                        web::get().to(Self::handle_info_v2),
+                        web::get().to(Self::handle_info),
                     )
                     .route(
                         GossipRoutes::PeerList.as_str(),
@@ -2123,68 +1423,24 @@ where
                     )
                     .route(
                         GossipRoutes::BlockIndex.as_str(),
-                        web::get().to(Self::handle_block_index_v2),
+                        web::get().to(Self::handle_block_index),
                     ),
             )
-            .route(
-                GossipRoutes::Transaction.as_str(),
-                web::post().to(Self::handle_transaction_v1),
-            )
-            .route(
-                GossipRoutes::CommitmentTx.as_str(),
-                web::post().to(Self::handle_commitment_tx_v1),
-            )
-            .route(
-                GossipRoutes::Chunk.as_str(),
-                web::post().to(Self::handle_chunk_v1),
-            )
-            .route(
-                GossipRoutes::Block.as_str(),
-                web::post().to(Self::handle_block_header_v1),
-            )
-            .route(
-                GossipRoutes::BlockBody.as_str(),
-                web::post().to(Self::handle_block_body_v1),
-            )
-            .route(
-                GossipRoutes::IngressProof.as_str(),
-                web::post().to(Self::handle_ingress_proof_v1),
-            )
-            .route(
-                GossipRoutes::ExecutionPayload.as_str(),
-                web::post().to(Self::handle_execution_payload_v1),
-            )
-            .route(
-                GossipRoutes::GetData.as_str(),
-                web::post().to(Self::handle_data_request_v1),
-            )
-            .route(
-                GossipRoutes::PullData.as_str(),
-                web::post().to(Self::handle_pull_data_v1),
-            )
-            .route(
-                GossipRoutes::Health.as_str(),
-                web::get().to(Self::handle_health_check_v1),
-            )
-            .route(
-                GossipRoutes::StakeAndPledgeWhitelist.as_str(),
-                web::get().to(Self::handle_stake_and_pledge_whitelist),
-            )
+            // Temporary 1-release rolling-upgrade compatibility shim for
+            // un-upgraded peers whose `GossipClient::{get_info,get_block_index,get_peer_list}`
+            // hardcode legacy V1 GET paths. All other V1 routes remain removed
+            // and `/gossip/protocol_version` still returns `[2]`.
             .route(
                 GossipRoutes::Info.as_str(),
-                web::get().to(Self::handle_info),
+                web::get().to(Self::handle_info_v1_shim),
+            )
+            .route(
+                GossipRoutes::BlockIndex.as_str(),
+                web::get().to(Self::handle_block_index_v1_shim),
             )
             .route(
                 GossipRoutes::PeerList.as_str(),
                 web::get().to(Self::handle_peer_list),
-            )
-            .route(
-                GossipRoutes::Version.as_str(),
-                web::post().to(Self::handle_handshake_v1),
-            )
-            .route(
-                GossipRoutes::BlockIndex.as_str(),
-                web::get().to(Self::handle_block_index),
             )
             .route(
                 GossipRoutes::ProtocolVersion.as_str(),
@@ -2269,20 +1525,15 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use tokio::sync::mpsc;
 
-    /// The v2-routed-but-v1-shaped data handlers (`get_data`/`pull_data`) must
-    /// reject through the v2 envelope so a `HandshakeRequired` rejection keeps
-    /// its diagnostic payload — a strict v2 decoder (e.g. a node on the
-    /// pre-fix #1084 build) can only parse the object form, not the bare
-    /// string. v1 routes must keep the bare-string form so mainnet v1 peers can
-    /// still parse it. Without this, a "simplification" back to a single
-    /// envelope would silently break one population.
+    /// Rejections on V2 routes must preserve the `HandshakeRequired` diagnostic
+    /// payload on the wire.
     #[tokio::test]
-    async fn rejection_response_uses_version_specific_envelope() {
+    async fn rejection_response_preserves_handshake_required_payload() {
         let reason = RejectionReason::HandshakeRequired(Some(
             HandshakeRequirementReason::MinerAddressIsUnknown,
         ));
 
-        let v2 = rejection_response(ProtocolVersion::V2, reason);
+        let v2 = rejection_response(reason);
         let v2_body = actix_web::body::to_bytes(v2.into_body())
             .await
             .expect("v2 body");
@@ -2291,17 +1542,6 @@ mod tests {
             v2_json,
             serde_json::json!({ "Rejected": { "HandshakeRequired": "MinerAddressIsUnknown" } }),
             "v2 routes must preserve the HandshakeRequired payload",
-        );
-
-        let v1 = rejection_response(ProtocolVersion::V1, reason);
-        let v1_body = actix_web::body::to_bytes(v1.into_body())
-            .await
-            .expect("v1 body");
-        let v1_json: serde_json::Value = serde_json::from_slice(&v1_body).expect("v1 json");
-        assert_eq!(
-            v1_json,
-            serde_json::json!({ "Rejected": "HandshakeRequired" }),
-            "v1 routes must flatten to the bare string mainnet v1 peers parse",
         );
     }
 
@@ -2713,5 +1953,221 @@ mod tests {
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn rolling_upgrade_v1_shim_wire_serialization_matches_v1_schema() {
+        use irys_types::{DataLedger, H256, LedgerIndexItem, U256};
+
+        let node_info = NodeInfo {
+            version: "1.2.3".to_string(),
+            peer_count: 7,
+            chain_id: 1270,
+            height: 42,
+            block_hash: H256::repeat_byte(0x11),
+            block_index_height: 40,
+            block_index_hash: H256::repeat_byte(0x22),
+            pending_blocks: 2,
+            is_syncing: false,
+            current_sync_height: 40,
+            uptime_secs: 900,
+            mining_address: IrysAddress::repeat_byte(0x33),
+            cumulative_difficulty: U256::from(12345_u64),
+            ..Default::default()
+        };
+
+        let v1_json = serde_json::to_value(NodeInfoV1Shim::from(node_info)).expect("v1 info json");
+        assert_eq!(
+            v1_json["peerCount"],
+            serde_json::json!(7),
+            "V1 NodeInfo must serialize peerCount as a bare integer"
+        );
+        assert_eq!(v1_json["chainId"], serde_json::json!("1270"));
+        assert_eq!(v1_json["height"], serde_json::json!("42"));
+        assert_eq!(v1_json["blockIndexHeight"], serde_json::json!("40"));
+        assert_eq!(v1_json["pendingBlocks"], serde_json::json!("2"));
+        assert_eq!(v1_json["isSyncing"], serde_json::json!(false));
+        assert_eq!(v1_json["currentSyncHeight"], serde_json::json!("40"));
+        assert_eq!(v1_json["uptimeSecs"], serde_json::json!("900"));
+        assert!(v1_json.get("protocolVersion").is_none());
+
+        // Intentionally supply Submit before Publish to verify positional sorting.
+        let index_item = BlockIndexItem {
+            block_hash: H256::repeat_byte(0x44),
+            num_ledgers: 2,
+            ledgers: vec![
+                LedgerIndexItem {
+                    total_chunks: 200,
+                    tx_root: H256::repeat_byte(0x55),
+                    ledger: DataLedger::Submit,
+                },
+                LedgerIndexItem {
+                    total_chunks: 100,
+                    tx_root: H256::repeat_byte(0x66),
+                    ledger: DataLedger::Publish,
+                },
+            ],
+        };
+        let v1_index_json =
+            serde_json::to_value(BlockIndexItemV1Shim::from(index_item)).expect("v1 index json");
+        assert_eq!(
+            v1_index_json["num_ledgers"],
+            serde_json::json!(2),
+            "V1 BlockIndexItem must include num_ledgers"
+        );
+        let ledgers = v1_index_json["ledgers"].as_array().expect("ledgers array");
+        assert_eq!(ledgers.len(), 2);
+        assert_eq!(ledgers[0]["ledger"], serde_json::json!("Publish"));
+        assert_eq!(ledgers[0]["total_chunks"], serde_json::json!("100"));
+        assert_eq!(ledgers[1]["ledger"], serde_json::json!("Submit"));
+        assert_eq!(ledgers[1]["total_chunks"], serde_json::json!("200"));
+    }
+
+    #[actix_web::test]
+    async fn rolling_upgrade_v1_shim_routes_serve_v1_payloads_and_keep_v2_only_protocol_version() {
+        use crate::tests::util::data_handler_stub;
+        use actix_web::{http::StatusCode, test};
+        use irys_domain::chain_sync_state::ChainSyncState;
+        use irys_types::{DataLedger, H256, LedgerIndexItem};
+
+        let temp_dir = TempDirBuilder::new().with_tracing().build();
+        let cache_dir = TempDirBuilder::new().build();
+        let node_config = NodeConfig::testing();
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = irys_database::DatabaseProvider::for_testing(temp_dir.path(), cache_dir.path())
+            .expect("test db");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let peer_list = PeerList::new(
+            &config,
+            &db,
+            PeerNetworkSender::new(tx),
+            tokio::sync::broadcast::channel::<irys_domain::PeerEvent>(16).0,
+        )
+        .expect("peer list");
+        let peer_addr = PeerAddress {
+            gossip: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9100)),
+            api: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9101)),
+            execution: RethPeerInfo::default(),
+        };
+        let miner = IrysAddress::new([0x21_u8; 20]);
+        peer_list.add_or_update_peer(
+            PeerListItem {
+                peer_id: IrysPeerId::from(miner),
+                mining_address: miner,
+                address: peer_addr,
+                reputation_score: PeerScore::new(PeerScore::INITIAL),
+                is_online: true,
+                protocol_version: ProtocolVersion::V2,
+                ..Default::default()
+            },
+            true,
+        );
+
+        let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        handler
+            .block_index
+            .read()
+            .push_item(
+                &BlockIndexItem {
+                    block_hash: H256::repeat_byte(0xAB),
+                    num_ledgers: 2,
+                    ledgers: vec![
+                        LedgerIndexItem {
+                            total_chunks: 50,
+                            tx_root: H256::zero(),
+                            ledger: DataLedger::Publish,
+                        },
+                        LedgerIndexItem {
+                            total_chunks: 80,
+                            tx_root: H256::zero(),
+                            ledger: DataLedger::Submit,
+                        },
+                    ],
+                },
+                0,
+            )
+            .expect("push block index item");
+
+        let server = GossipServer::new(handler, peer_list, 4, 1, CancellationToken::new());
+        let app = test::init_service(
+            App::new()
+                .app_data(Data::new(server))
+                .service(GossipServer::<MempoolStub, BlockDiscoveryStub>::routes()),
+        )
+        .await;
+
+        // 1. GET /gossip/info -> V1 NodeInfo with bare integer peerCount
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/gossip/info").to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(
+            body["Accepted"]["peerCount"],
+            serde_json::json!(1),
+            "/gossip/info must return bare integer peerCount"
+        );
+
+        // Contrast: GET /gossip/v2/info -> V2 NodeInfo with stringified peerCount
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/gossip/v2/info").to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["Accepted"]["peerCount"], serde_json::json!("1"));
+
+        // 2. GET /gossip/block-index -> V1 BlockIndexItem with num_ledgers
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/gossip/block-index?height=0&limit=10")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        let items = body["Accepted"].as_array().expect("block index array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0]["num_ledgers"],
+            serde_json::json!(2),
+            "/gossip/block-index must include num_ledgers"
+        );
+
+        // 3. GET /gossip/peer-list -> Accepted(Vec<PeerAddress>)
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/gossip/peer-list")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: GossipResponse<Vec<PeerAddress>> = test::read_body_json(resp).await;
+        assert!(matches!(body, GossipResponse::Accepted(peers) if peers == vec![peer_addr]));
+
+        // 4. GET /gossip/protocol_version still advertises V2 only ([2])
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/gossip/protocol_version")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let versions: Vec<u32> = test::read_body_json(resp).await;
+        assert_eq!(versions, vec![2]);
+
+        // 5. Other V1 routes remain removed (404)
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::post().uri("/gossip/block").to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

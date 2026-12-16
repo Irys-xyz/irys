@@ -1,7 +1,7 @@
 use crate::utils::IrysNodeTest;
-use irys_config::submodules::StorageSubmodulesConfig;
 use irys_domain::ChunkType;
 use irys_types::NodeConfig;
+use irys_types::submodules::StorageSubmodulesConfig;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info};
 

@@ -20,7 +20,7 @@ use irys_types::{
 
 #[test_log::test(tokio::test)]
 async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
-    use irys_config::StorageSubmodulesConfig;
+    use irys_types::StorageSubmodulesConfig;
     use irys_types::storage_pricing::ReplicaCount;
 
     struct SameBlockPromotionStrategy {
@@ -263,11 +263,11 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
 #[test_log::test(tokio::test)]
 async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges()
 -> eyre::Result<()> {
-    use irys_config::StorageSubmodulesConfig;
     use irys_database::{
         db::DatabaseProviderCacheExt as _,
         tables::{CompactCachedIngressProof, IngressProofs},
     };
+    use irys_types::StorageSubmodulesConfig;
     use irys_types::storage_pricing::ReplicaCount;
 
     let seconds_to_wait = 20;

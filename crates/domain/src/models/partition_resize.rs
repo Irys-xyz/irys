@@ -292,27 +292,9 @@ impl StorageModule {
                 .cut(ii(bound, PartitionChunkOffset(u32::MAX)))
                 .collect::<Vec<_>>();
         }
-        // Publish the epoch with the mask clear, as `reset` does, so a rewrite
-        // that snapshotted the pre-cut map does not restore the suffix.
-        {
-            let mut disk = self.lock_interval_disk();
-            self.interval_image_epoch.fetch_add(1, Ordering::SeqCst);
-            disk.mask = IntervalMask::new();
-            disk.dirty.clear();
-        }
-        self.persist_intervals_authoritative(true)?;
+        self.persist_intervals_to_db_locked(&_sync)?;
         let chunk_size = self.config.consensus.chunk_size;
         for (range, submodule) in self.submodules.iter() {
-            // A submodule wholly past the bound keeps an empty interval file:
-            // an empty slice would otherwise be stored as `Uninitialized`.
-            if range.start() >= bound {
-                let path = recover_mutex(&submodule.intervals_file).clone();
-                let empty = StorageIntervals::new();
-                let mut file = get_atomic_file(&path)?;
-                file.write_all(serde_json::to_string(&empty)?.as_bytes())?;
-                file.commit()?;
-                Self::splice_interval_slice(&mut self.lock_interval_disk().written, *range, &empty);
-            }
             // Presence, checksum, and coverage rows past the bound name bytes
             // that are about to be cut.
             if range.end() >= bound {
@@ -325,7 +307,7 @@ impl StorageModule {
             let keep = chunks
                 .saturating_sub(u64::from(range.start().0))
                 .min(u64::from(range.end().0) - u64::from(range.start().0) + 1);
-            let _exclusive = submodule.file.lock().unwrap();
+            let _exclusive = self.disk.lock_chunks(&submodule.file);
             let file = submodule.file.file();
             let length = keep
                 .checked_mul(chunk_size)

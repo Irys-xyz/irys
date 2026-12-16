@@ -57,6 +57,108 @@ impl std::fmt::Display for DatabaseMigrationError {
 
 impl std::error::Error for DatabaseMigrationError {}
 
+/// Defines the versioned Compact enum wrapper, serde/Compress/Decompress
+/// adapters, and physical `IrysDataTxHeaders` table view for a historical
+/// on-disk `DataTransactionHeaderV1` layout used by migrations.
+macro_rules! define_legacy_tx_header_table {
+    ($enum_name:ident, $inner_ty:ident, $compact_name:ident, $table_name:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
+        pub(super) enum $enum_name {
+            V1($inner_ty),
+        }
+
+        impl reth_codecs::Compact for $enum_name {
+            fn to_compact<B>(&self, buf: &mut B) -> usize
+            where
+                B: bytes::BufMut + AsMut<[u8]>,
+            {
+                match self {
+                    Self::V1(h) => irys_types::compact_with_discriminant(1, h, buf),
+                }
+            }
+
+            fn from_compact(buf: &[u8], _len: usize) -> (Self, &[u8]) {
+                let (disc, rest) = irys_types::split_discriminant(buf);
+                match disc {
+                    1 => {
+                        let (h, rest2) = $inner_ty::from_compact(rest, rest.len());
+                        (Self::V1(h), rest2)
+                    }
+                    other => panic!("Unsupported {} version: {}", stringify!($enum_name), other),
+                }
+            }
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub(super) struct $compact_name(pub $enum_name);
+
+        impl reth_codecs::Compact for $compact_name {
+            fn to_compact<B>(&self, buf: &mut B) -> usize
+            where
+                B: bytes::BufMut + AsMut<[u8]>,
+            {
+                self.0.to_compact(buf)
+            }
+
+            fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
+                let (h, rest) = $enum_name::from_compact(buf, len);
+                (Self(h), rest)
+            }
+        }
+
+        impl serde::Serialize for $compact_name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                let mut buf = Vec::new();
+                reth_codecs::Compact::to_compact(self, &mut buf);
+                serializer.serialize_bytes(&buf)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $compact_name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let bytes = <Vec<u8>>::deserialize(deserializer)?;
+                let (value, _) = reth_codecs::Compact::from_compact(&bytes, bytes.len());
+                Ok(value)
+            }
+        }
+
+        impl reth_db_api::table::Compress for $compact_name {
+            type Compressed = Vec<u8>;
+
+            fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
+                let _ = reth_codecs::Compact::to_compact(&self, buf);
+            }
+        }
+
+        impl reth_db_api::table::Decompress for $compact_name {
+            fn decompress(value: &[u8]) -> Result<Self, super::DatabaseError> {
+                let (obj, _) = reth_codecs::Compact::from_compact(value, value.len());
+                Ok(obj)
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, Default)]
+        pub(super) struct $table_name;
+
+        impl reth_db::table::Table for $table_name {
+            // Same physical table as `crate::tables::IrysDataTxHeaders` — pull the
+            // name from there so the two can never drift apart.
+            const NAME: &'static str =
+                <crate::tables::IrysDataTxHeaders as reth_db::table::Table>::NAME;
+            const DUPSORT: bool = false;
+            type Key = irys_types::H256;
+            type Value = $compact_name;
+        }
+    };
+}
+
 // Old DataTransactionHeaderV1 structure used in migration modules
 // This is kept for historical migration purposes only
 mod old_structures {
@@ -90,105 +192,12 @@ mod old_structures {
         pub promoted_height: Option<u64>,
     }
 
-    /// Old DataTransactionHeader enum (with discriminant)
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-    pub(super) enum DataTransactionHeaderOld {
-        V1(DataTransactionHeaderV1WithPromotedHeight),
-    }
-
-    impl Compact for DataTransactionHeaderOld {
-        fn to_compact<B>(&self, buf: &mut B) -> usize
-        where
-            B: bytes::BufMut + AsMut<[u8]>,
-        {
-            match self {
-                Self::V1(h) => irys_types::compact_with_discriminant(1, h, buf),
-            }
-        }
-
-        fn from_compact(buf: &[u8], _len: usize) -> (Self, &[u8]) {
-            let (disc, rest) = irys_types::split_discriminant(buf);
-            match disc {
-                1 => {
-                    let (h, rest2) =
-                        DataTransactionHeaderV1WithPromotedHeight::from_compact(rest, rest.len());
-                    (Self::V1(h), rest2)
-                }
-                other => panic!("Unsupported DataTransactionHeaderOld version: {}", other),
-            }
-        }
-    }
-
-    /// Wrapper for old format matching CompactTxHeader structure
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(super) struct CompactTxHeaderOld(pub DataTransactionHeaderOld);
-
-    impl Compact for CompactTxHeaderOld {
-        fn to_compact<B>(&self, buf: &mut B) -> usize
-        where
-            B: bytes::BufMut + AsMut<[u8]>,
-        {
-            self.0.to_compact(buf)
-        }
-
-        fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
-            let (h, rest) = DataTransactionHeaderOld::from_compact(buf, len);
-            (Self(h), rest)
-        }
-    }
-
-    // Manual Serialize/Deserialize via Compact encoding (since Compact doesn't automatically derive serde)
-    impl serde::Serialize for CompactTxHeaderOld {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: serde::Serializer,
-        {
-            let mut buf = Vec::new();
-            self.to_compact(&mut buf);
-            serializer.serialize_bytes(&buf)
-        }
-    }
-
-    impl<'de> serde::Deserialize<'de> for CompactTxHeaderOld {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            let bytes = <Vec<u8>>::deserialize(deserializer)?;
-            let (value, _) = Self::from_compact(&bytes, bytes.len());
-            Ok(value)
-        }
-    }
-
-    impl reth_db_api::table::Compress for CompactTxHeaderOld {
-        type Compressed = Vec<u8>;
-
-        fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
-            let _ = Compact::to_compact(&self, buf);
-        }
-    }
-
-    impl reth_db_api::table::Decompress for CompactTxHeaderOld {
-        fn decompress(value: &[u8]) -> Result<Self, super::DatabaseError> {
-            let (obj, _) = Compact::from_compact(value, value.len());
-            Ok(obj)
-        }
-    }
-
-    /// Old table definition for IrysDataTxHeaders (v1 format with promoted_height)
-    #[derive(Clone, Copy, Debug, Default)]
-    pub(super) struct IrysDataTxHeadersOld;
-
-    impl reth_db::table::Table for IrysDataTxHeadersOld {
-        // Same physical table as `crate::tables::IrysDataTxHeaders` — pull the
-        // name from there so the two can never drift apart.
-        const NAME: &'static str =
-            <crate::tables::IrysDataTxHeaders as reth_db::table::Table>::NAME;
-        const DUPSORT: bool = false;
-        type Key = H256;
-        type Value = CompactTxHeaderOld;
-    }
+    define_legacy_tx_header_table!(
+        DataTransactionHeaderOld,
+        DataTransactionHeaderV1WithPromotedHeight,
+        CompactTxHeaderOld,
+        IrysDataTxHeadersOld
+    );
 }
 
 // V2-on-disk DataTransactionHeader structures used by the v2_to_v3 migration.
@@ -221,104 +230,45 @@ mod v2_structures {
         pub perm_fee: Option<BoundedFee>,
     }
 
-    /// V2-on-disk DataTransactionHeader enum wrapper (discriminant + inner).
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-    pub(super) enum DataTransactionHeaderV2 {
-        V1(DataTransactionHeaderV1WithBundleFormat),
-    }
+    define_legacy_tx_header_table!(
+        DataTransactionHeaderV2,
+        DataTransactionHeaderV1WithBundleFormat,
+        CompactTxHeaderV2,
+        IrysDataTxHeadersV2
+    );
+}
 
-    impl Compact for DataTransactionHeaderV2 {
-        fn to_compact<B>(&self, buf: &mut B) -> usize
-        where
-            B: bytes::BufMut + AsMut<[u8]>,
-        {
-            match self {
-                Self::V1(h) => irys_types::compact_with_discriminant(1, h, buf),
-            }
-        }
-
-        fn from_compact(buf: &[u8], _len: usize) -> (Self, &[u8]) {
-            let (disc, rest) = irys_types::split_discriminant(buf);
-            match disc {
-                1 => {
-                    let (h, rest2) =
-                        DataTransactionHeaderV1WithBundleFormat::from_compact(rest, rest.len());
-                    (Self::V1(h), rest2)
-                }
-                other => panic!("Unsupported DataTransactionHeaderV2 version: {}", other),
-            }
-        }
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(super) struct CompactTxHeaderV2(pub DataTransactionHeaderV2);
-
-    impl Compact for CompactTxHeaderV2 {
-        fn to_compact<B>(&self, buf: &mut B) -> usize
-        where
-            B: bytes::BufMut + AsMut<[u8]>,
-        {
-            self.0.to_compact(buf)
-        }
-
-        fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
-            let (h, rest) = DataTransactionHeaderV2::from_compact(buf, len);
-            (Self(h), rest)
+/// Walks `Tab` in fixed-size batches to keep memory bounded during in-place
+/// table rewrites. Returns the total number of entries processed.
+fn walk_table_in_batches<Tab, TX, Item, E>(
+    tx: &TX,
+    batch_size: usize,
+    mut extract: impl FnMut(Tab::Key, Tab::Value) -> Item,
+    mut process_batch: impl FnMut(&TX, &[Item]) -> Result<(), E>,
+) -> Result<usize, E>
+where
+    Tab: reth_db::table::Table,
+    TX: DbTx,
+    E: From<DatabaseError>,
+{
+    use reth_db::cursor::DbCursorRO as _;
+    let mut cursor = tx.cursor_read::<Tab>()?;
+    let mut batch = Vec::new();
+    let mut total = 0;
+    for result in cursor.walk(None)? {
+        let (k, v) = result?;
+        batch.push(extract(k, v));
+        if batch.len() >= batch_size {
+            process_batch(tx, &batch)?;
+            total += batch.len();
+            batch.clear();
         }
     }
-
-    impl serde::Serialize for CompactTxHeaderV2 {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: serde::Serializer,
-        {
-            let mut buf = Vec::new();
-            self.to_compact(&mut buf);
-            serializer.serialize_bytes(&buf)
-        }
+    if !batch.is_empty() {
+        process_batch(tx, &batch)?;
+        total += batch.len();
     }
-
-    impl<'de> serde::Deserialize<'de> for CompactTxHeaderV2 {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            let bytes = <Vec<u8>>::deserialize(deserializer)?;
-            let (value, _) = Self::from_compact(&bytes, bytes.len());
-            Ok(value)
-        }
-    }
-
-    impl reth_db_api::table::Compress for CompactTxHeaderV2 {
-        type Compressed = Vec<u8>;
-
-        fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
-            let _ = Compact::to_compact(&self, buf);
-        }
-    }
-
-    impl reth_db_api::table::Decompress for CompactTxHeaderV2 {
-        fn decompress(value: &[u8]) -> Result<Self, super::DatabaseError> {
-            let (obj, _) = Compact::from_compact(value, value.len());
-            Ok(obj)
-        }
-    }
-
-    /// Table view of IrysDataTxHeaders that decodes V2 record bytes (bundle_format).
-    /// Same physical table NAME as the current `IrysDataTxHeaders`.
-    #[derive(Clone, Copy, Debug, Default)]
-    pub(super) struct IrysDataTxHeadersV2;
-
-    impl reth_db::table::Table for IrysDataTxHeadersV2 {
-        // Same physical table as `crate::tables::IrysDataTxHeaders` — pull the
-        // name from there so the two can never drift apart.
-        const NAME: &'static str =
-            <crate::tables::IrysDataTxHeaders as reth_db::table::Table>::NAME;
-        const DUPSORT: bool = false;
-        type Key = H256;
-        type Value = CompactTxHeaderV2;
-    }
+    Ok(total)
 }
 
 mod v1_to_v2 {
@@ -387,33 +337,16 @@ mod v1_to_v2 {
         );
 
         // Step 1: Migrate existing transaction headers (promoted_height from old format)
-        let mut old_cursor = tx.cursor_read::<old_structures::IrysDataTxHeadersOld>()?;
-        let mut entries_to_migrate = Vec::new();
         const BATCH_SIZE: usize = 10000;
-        let mut total_migrated = 0;
-
-        // Process records in fixed-size chunks to keep memory bounded
-        for result in old_cursor.walk(None)? {
-            let (tx_id, old_compact_header) = result?;
-
-            // Extract the old header with promoted_height
-            let old_structures::DataTransactionHeaderOld::V1(old_header) = old_compact_header.0;
-
-            entries_to_migrate.push((tx_id, old_header));
-
-            // Process and clear batch when it reaches BATCH_SIZE
-            if entries_to_migrate.len() >= BATCH_SIZE {
-                migrate_batch(tx, &entries_to_migrate)?;
-                total_migrated += entries_to_migrate.len();
-                entries_to_migrate.clear();
-            }
-        }
-
-        // Process any remaining entries in the final batch
-        if !entries_to_migrate.is_empty() {
-            migrate_batch(tx, &entries_to_migrate)?;
-            total_migrated += entries_to_migrate.len();
-        }
+        let total_migrated = walk_table_in_batches::<old_structures::IrysDataTxHeadersOld, _, _, _>(
+            tx,
+            BATCH_SIZE,
+            |tx_id, old_compact_header| {
+                let old_structures::DataTransactionHeaderOld::V1(old_header) = old_compact_header.0;
+                (tx_id, old_header)
+            },
+            migrate_batch,
+        )?;
 
         debug!(
             "Migrated {} transaction headers from old format",
@@ -552,7 +485,6 @@ mod v2_to_v3 {
         DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
         DataTransactionMetadata,
     };
-    use reth_db::cursor::DbCursorRO as _;
 
     fn migrate_batch<TX>(
         tx: &TX,
@@ -617,27 +549,16 @@ mod v2_to_v3 {
             "Migrating from v2 to v3: renaming bundle_format (Option<u64>) -> metadata_format (u8) on DataTransactionHeaderV1"
         );
 
-        let mut v2_cursor = tx.cursor_read::<v2_structures::IrysDataTxHeadersV2>()?;
-        let mut entries_to_migrate = Vec::new();
         const BATCH_SIZE: usize = 10000;
-        let mut total_migrated = 0;
-
-        for result in v2_cursor.walk(None)? {
-            let (tx_id, v2_compact_header) = result?;
-            let v2_structures::DataTransactionHeaderV2::V1(v2_inner) = v2_compact_header.0;
-            entries_to_migrate.push((tx_id, v2_inner));
-
-            if entries_to_migrate.len() >= BATCH_SIZE {
-                migrate_batch(tx, &entries_to_migrate)?;
-                total_migrated += entries_to_migrate.len();
-                entries_to_migrate.clear();
-            }
-        }
-
-        if !entries_to_migrate.is_empty() {
-            migrate_batch(tx, &entries_to_migrate)?;
-            total_migrated += entries_to_migrate.len();
-        }
+        let total_migrated = walk_table_in_batches::<v2_structures::IrysDataTxHeadersV2, _, _, _>(
+            tx,
+            BATCH_SIZE,
+            |tx_id, v2_compact_header| {
+                let v2_structures::DataTransactionHeaderV2::V1(v2_inner) = v2_compact_header.0;
+                (tx_id, v2_inner)
+            },
+            migrate_batch,
+        )?;
 
         crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
         debug!(
@@ -837,30 +758,34 @@ pub fn ensure_db_version_compatible(
 
     // -- Fail fast if the cache DB is from a newer binary --
     // Check before any consensus migration so we don't partially mutate state.
+    let newer_version_err = |kind: &str, version: u32| {
+        eyre::eyre!(
+            "{kind} database schema version {version} is newer than this binary supports \
+             (version {}). Use the newer binary or restore from backup.",
+            u32::from(DatabaseVersion::CURRENT)
+        )
+    };
+    let stamp_consensus = |target: DatabaseVersion| -> eyre::Result<()> {
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, target)?;
+            Ok(())
+        })
+    };
+
     let stored_cache_version = cache.view(crate::cache_database_schema_version)??;
     if let Some(cache_v) = stored_cache_version
         && cache_v > DatabaseVersion::CURRENT as u32
     {
-        eyre::bail!(
-            "Cache database schema version {} is newer than this binary supports \
-             (version {}). Use the newer binary or restore from backup.",
-            cache_v,
-            DatabaseVersion::CURRENT as u32
-        );
+        return Err(newer_version_err("Cache", cache_v));
     }
 
     // -- consensus side: drive forward through V1/V2/V3/V4/V5/V6 --
     let raw_consensus = consensus.view(crate::database_schema_version)??;
 
     let stored_consensus_version = match raw_consensus {
-        Some(raw) => Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
-            eyre::eyre!(
-                "Consensus database schema version {} is newer than this binary supports \
-                 (version {}). Use the newer binary or restore from backup.",
-                raw,
-                DatabaseVersion::CURRENT
-            )
-        })?),
+        Some(raw) => Some(
+            DatabaseVersion::from_u32(raw).ok_or_else(|| newer_version_err("Consensus", raw))?,
+        ),
         None => None,
     };
 
@@ -886,24 +811,18 @@ pub fn ensure_db_version_compatible(
     let mut version = match stored_consensus_version {
         Some(version) => version,
         None => {
-            if is_consensus_db_empty(consensus)? {
+            let initial = if is_consensus_db_empty(consensus)? {
                 debug!(
                     "Empty unstamped consensus DB — stamping CURRENT (V{}).",
                     DatabaseVersion::CURRENT as u32
                 );
-                consensus.update_eyre(|tx| {
-                    crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                    Ok(())
-                })?;
                 DatabaseVersion::CURRENT
             } else {
                 debug!("No consensus DB version stamp found — treating as V0, stamping V1.");
-                consensus.update_eyre(|tx| {
-                    crate::set_database_schema_version(tx, DatabaseVersion::V1)?;
-                    Ok(())
-                })?;
                 DatabaseVersion::V1
-            }
+            };
+            stamp_consensus(initial)?;
+            initial
         }
     };
 
@@ -916,10 +835,7 @@ pub fn ensure_db_version_compatible(
                 // Shouldn't happen (we stamp V1 above for unstamped DBs), but
                 // handle defensively in case a V0 value was written explicitly.
                 debug!("Explicit V0 stamp found — upgrading to V1.");
-                consensus.update_eyre(|tx| {
-                    crate::set_database_schema_version(tx, DatabaseVersion::V1)?;
-                    Ok(())
-                })?;
+                stamp_consensus(DatabaseVersion::V1)?;
                 version = DatabaseVersion::V1;
             }
             DatabaseVersion::V1 => {
@@ -967,18 +883,23 @@ pub fn ensure_db_version_compatible(
     // A missing cache stamp after consensus reaches CURRENT is not an error: the
     // operator may have intentionally deleted the cache database.
     let current_cache_version = cache.view(crate::cache_database_schema_version)??;
+    let clear_and_stamp_cache = |clear_data: bool| -> eyre::Result<()> {
+        cache.update_eyre(|tx| {
+            if clear_data {
+                v4_to_v5::clear_data_cache_tables(tx)?;
+            }
+            v5_to_v6::clear_ingress_cache_tables(tx)?;
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+            Ok(())
+        })
+    };
     match current_cache_version {
         None => {
             debug!(
                 "Clearing unstamped cache DB data tables and stamping V{}",
                 u32::from(DatabaseVersion::CURRENT)
             );
-            cache.update_eyre(|tx| {
-                v4_to_v5::clear_data_cache_tables(tx)?;
-                v5_to_v6::clear_ingress_cache_tables(tx)?;
-                crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                Ok(())
-            })?;
+            clear_and_stamp_cache(true)?;
         }
         Some(raw) => match DatabaseVersion::from_u32(raw) {
             Some(DatabaseVersion::CURRENT) => {}
@@ -998,28 +919,12 @@ pub fn ensure_db_version_compatible(
                     raw,
                     u32::from(DatabaseVersion::CURRENT)
                 );
-                cache.update_eyre(|tx| {
-                    v4_to_v5::clear_data_cache_tables(tx)?;
-                    v5_to_v6::clear_ingress_cache_tables(tx)?;
-                    crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                    Ok(())
-                })?;
+                clear_and_stamp_cache(true)?;
             }
             Some(DatabaseVersion::V5) => {
-                cache.update_eyre(|tx| {
-                    v5_to_v6::clear_ingress_cache_tables(tx)?;
-                    crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                    Ok(())
-                })?;
+                clear_and_stamp_cache(false)?;
             }
-            None => {
-                eyre::bail!(
-                    "Cache database schema version {} is newer than this binary supports \
-                     (version {}). Use the newer binary or restore from backup.",
-                    raw,
-                    u32::from(DatabaseVersion::CURRENT)
-                );
-            }
+            None => return Err(newer_version_err("Cache", raw)),
         },
     }
 
@@ -1066,8 +971,8 @@ mod v3_to_v4 {
         copy_and_clear_table::<CachedDataRoots, _>(consensus, cache, raw_row_bytes)?;
         copy_and_clear_dup::<CachedChunksIndex>(consensus, cache)?;
         copy_and_clear_table::<CachedChunks, _>(consensus, cache, raw_row_bytes)?;
-        clear_optional_dup::<legacy_cache_tables::CachedIngressLeaves>(consensus)?;
-        clear_optional_dup::<CachedIngressChunkRoots>(consensus)?;
+        clear_optional_table::<legacy_cache_tables::CachedIngressLeaves>(consensus)?;
+        clear_optional_table::<CachedIngressChunkRoots>(consensus)?;
         copy_and_clear_dup::<IngressProofs>(consensus, cache)?;
 
         // Stamp both sides V4. The consensus stamp is also written here so that
@@ -1086,19 +991,6 @@ mod v3_to_v4 {
         Ok(())
     }
 
-    fn clear_optional_dup<T>(env: &DatabaseEnv) -> eyre::Result<()>
-    where
-        T: reth_db_api::table::Table,
-    {
-        match env.update_eyre(|tx| {
-            tx.clear::<T>()?;
-            Ok(())
-        }) {
-            Err(error) if is_table_open_error(&error) => Ok(()),
-            other => other,
-        }
-    }
-
     fn copy_and_clear_table<T, F>(
         consensus: &DatabaseEnv,
         cache: &DatabaseEnv,
@@ -1111,7 +1003,7 @@ mod v3_to_v4 {
     {
         copy_table::<T, F>(consensus, cache, payload_bytes)?;
         sync_mdbx_env(cache)?;
-        clear_consensus::<T>(consensus)
+        clear_optional_table::<T>(consensus)
     }
 
     fn copy_and_clear_dup<T>(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> eyre::Result<()>
@@ -1122,7 +1014,7 @@ mod v3_to_v4 {
     {
         copy_dup_table::<T>(consensus, cache)?;
         sync_mdbx_env(cache)?;
-        clear_consensus::<T>(consensus)
+        clear_optional_table::<T>(consensus)
     }
 
     /// Copy a non-dupsort table row-by-row from consensus into cache, skipping
@@ -1281,11 +1173,9 @@ mod v3_to_v4 {
         Ok(total)
     }
 
-    fn clear_consensus<T: reth_db::table::Table + 'static>(
-        consensus: &DatabaseEnv,
-    ) -> eyre::Result<()> {
-        // If the table doesn't exist in the consensus DB, clearing is a no-op.
-        match consensus.update_eyre(|tx| {
+    fn clear_optional_table<T: reth_db_api::table::Table>(env: &DatabaseEnv) -> eyre::Result<()> {
+        // If the table doesn't exist in this DB, clearing is a no-op.
+        match env.update_eyre(|tx| {
             tx.clear::<T>()?;
             Ok(())
         }) {

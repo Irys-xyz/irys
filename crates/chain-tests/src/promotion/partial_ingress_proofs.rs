@@ -8,9 +8,9 @@ use irys_actors::{
 };
 use irys_api_client::ApiClientExt as _;
 use irys_chain::IrysNodeCtx;
-use irys_config::StorageSubmodulesConfig;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_domain::EpochSnapshot;
+use irys_types::StorageSubmodulesConfig;
 use irys_types::{
     CommitmentTransaction, DataLedger, DataTransaction, H256, IrysBlockHeader, LedgerChunkOffset,
     NodeConfig, ReplicaCount, ingress::generate_ingress_proof, irys::IrysSigner,

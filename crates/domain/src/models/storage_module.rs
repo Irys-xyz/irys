@@ -4,6 +4,7 @@
 //! A typical disk is one submodule per module. Several smaller drives can
 //! share one module.
 
+use std::collections::HashSet;
 use std::os::unix::fs::FileExt as _;
 
 use atomic_write_file::AtomicWriteFile;
@@ -11,24 +12,20 @@ use derive_more::derive::{Deref, DerefMut};
 use eyre::{Context as _, OptionExt as _, Result, ensure, eyre};
 #[cfg(feature = "bench")]
 use irys_database::submodule::RocksTuning;
-use irys_database::submodule::db::placement_overlaps_inclusive_span;
 #[cfg(test)]
 use irys_database::submodule::tables::SUBMODULE_SCHEMA_ROCKS_V1;
 use irys_database::submodule::{
-    DELETE_SUBRANGE_OFFSETS, PackingRecord, SubmoduleIndex, SubmoduleRead, SubmoduleStore as _,
-    install_process_rocks_resources, packing_params_valid_for_module,
-    tables::{
-        DataRootInfo, DataRootInfos, OffsetMeta, PackedOffsetRow, PendingBodyMigration, Placement,
-        TxLeafBinding,
-    },
+    ChunkIntervalRow, ChunkIntervalType, DELETE_SUBRANGE_OFFSETS, PackingRecord,
+    ReadOnlyChunkLabels, RocksRead, RocksSubmoduleStore, install_process_rocks_resources,
+    packing_params_valid_for_module,
+    tables::{DataRootInfo, DataRootInfos, OffsetMeta, PackedOffsetRow, Placement, TxLeafBinding},
 };
 use irys_packing::unpack;
 use irys_types::{
     Base64, ChunkBytes, ChunkDataPath, ChunkPathHash, Config, DataCommitment, DataLedger, DataRoot,
-    DataTransactionHeader, DataTransactionLedger, DatabaseConfig, H256, IrysAddress,
-    LedgerChunkOffset, LedgerChunkRange, PackedChunk, PartitionChunkOffset, PartitionChunkRange,
-    ProofDeserialize as _, RelativeChunkOffset, TxChunkOffset, TxPath, UnpackedChunk,
-    get_leaf_proof, ledger_chunk_offset_ie, max_chunk_offset,
+    DataTransactionHeader, DatabaseConfig, H256, IrysAddress, LedgerChunkOffset, LedgerChunkRange,
+    PackedChunk, PartitionChunkOffset, PartitionChunkRange, RelativeChunkOffset, TxChunkOffset,
+    TxPath, UnpackedChunk, ledger_chunk_offset_ie,
     partition::{PartitionAssignment, PartitionHash},
     partition_chunk_offset_ii,
     partition_packing::PartitionPacking,
@@ -44,7 +41,7 @@ use std::sync::Condvar;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
-    io::{Read as _, Seek as _, SeekFrom, Write as _},
+    io::Write as _,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
@@ -67,9 +64,6 @@ pub(crate) use disk_lane::SharedChunkFile;
 
 #[path = "chunk_crc.rs"]
 mod chunk_crc;
-
-#[path = "mid_write_intervals.rs"]
-mod mid_write_intervals;
 
 #[path = "recall_direct.rs"]
 mod recall_direct;
@@ -120,43 +114,6 @@ fn intersect_data_runs(ranges: Vec<(u32, u32)>, map: &StorageIntervals) -> Vec<(
     merge_inclusive_ranges(intersections)
 }
 
-/// Real data tree root and data commitment for a stored tx path, checked
-/// against the proof leaf.
-///
-/// `Ok(None)` when the tx-path bytes are absent. A missing binding, or a leaf
-/// that does not match the stored fold, is corruption.
-fn data_root_for_tx_path_hash(
-    tx: &dyn SubmoduleRead,
-    tx_path_hash: irys_types::TxPathHash,
-) -> eyre::Result<Option<(DataRoot, DataCommitment)>> {
-    index_read_metrics::note("tx_path");
-    let Some(tx_path) = tx.get_full_tx_path(tx_path_hash)? else {
-        return Ok(None);
-    };
-    index_read_metrics::note("tx_leaf");
-
-    let leaf = get_leaf_proof(&Base64::from(tx_path))?
-        .hash()
-        .map(H256::from)
-        .ok_or_eyre("Unable to parse tx_path leaf hash")?;
-
-    let binding = tx
-        .get_tx_leaf_binding(tx_path_hash)?
-        .ok_or_eyre("missing tx_path -> (data_root, prefix_hash) binding for stored tx_path")?;
-    // Re-verify via the single canonical fold (same formula block production/validation use).
-    let expected_leaf =
-        DataTransactionLedger::fold_tx_root_leaf(binding.data_root, binding.prefix_hash);
-    eyre::ensure!(
-        leaf == expected_leaf,
-        "tx_path leaf {leaf:?} != fold(stored data_root {:?}, prefix_hash {:?}) = {expected_leaf:?} \
-         — submodule corruption (binding out of sync with stored proof)",
-        binding.data_root,
-        binding.prefix_hash,
-    );
-
-    Ok(Some((DataRoot(binding.data_root), binding.data_commitment)))
-}
-
 /// Placement covering `offset`. Advances `index` past rows that already ended.
 fn covering_placement<'a>(
     placements: &'a [Placement],
@@ -173,11 +130,11 @@ fn covering_placement<'a>(
 
 /// Index rows for `[start, end]` resolved inside the caller's read transaction.
 ///
-/// A tx path, a data-commitment placement list, and a data path that several offsets
-/// share are loaded once. An offset with no tx path, no data path, or no
-/// stored path bytes is omitted.
+/// A placement list and a data path that several offsets share are loaded once.
+/// An offset with no placement, no data path, or no stored path bytes is
+/// omitted.
 fn metas_in_tx(
-    tx: &dyn SubmoduleRead,
+    tx: &RocksRead<'_>,
     start: PartitionChunkOffset,
     end: PartitionChunkOffset,
     chunk_size: u64,
@@ -193,62 +150,33 @@ fn metas_in_tx(
             index_read_metrics::note("data_commitment");
         }
     }
-    let mut tx_roots: HashMap<irys_types::TxPathHash, Option<(DataRoot, DataCommitment)>> =
-        HashMap::new();
-    let mut infos: HashMap<DataCommitment, DataRootInfos> = HashMap::new();
     let mut data_paths: HashMap<ChunkPathHash, Option<Base64>> = HashMap::new();
     let mut out = BTreeMap::new();
     let mut placement_index = 0;
     for (offset, hashes) in rows {
-        let Some(tx_path_hash) = hashes.tx_path_hash else {
+        if hashes.tx_path_hash.is_none() {
+            continue;
+        }
+        let Some(placement) = covering_placement(&placements, &mut placement_index, offset) else {
             continue;
         };
-        let covered = covering_placement(&placements, &mut placement_index, offset);
-        let (data_root, data_size, tx_start_offset) = if let Some(placement) = covered {
-            (
-                placement.data_root,
-                placement.data_size,
-                placement.tx_start_offset,
-            )
-        } else {
-            // No placement: missing path bytes are skipped. A data root with
-            // no info is an error.
-            let bound = if let Some(cached) = tx_roots.get(&tx_path_hash) {
-                *cached
-            } else {
-                let loaded = data_root_for_tx_path_hash(tx, tx_path_hash)?;
-                tx_roots.insert(tx_path_hash, loaded);
-                loaded
-            };
-            let Some((data_root, data_commitment)) = bound else {
-                continue;
-            };
-            let info = data_root_info_for_offset(tx, data_commitment, offset, &mut infos)?;
-            (data_root, info.data_size, info.start_offset)
-        };
+        let (data_root, data_size, tx_start_offset) = (
+            placement.data_root,
+            placement.data_size,
+            placement.tx_start_offset,
+        );
         let Some(data_path_hash) = hashes.data_path_hash else {
             continue;
         };
         // The checksum lives on this offset. A shared proof is cached by hash,
-        // so a cache hit still reads this offset when the engine stores one.
-        // MDBX has no checksum and keeps the single proof get.
-        // MDBX-SUBMODULE-INDEX: delete the else. MDBX has no checksum on the offset.
-        let stored = if tx.stores_offset_crc() {
-            tx.get_offset_meta(offset)?
-        } else {
-            None
-        };
+        // so a cache hit still reads this offset to fetch its checksum.
+        let stored = tx.get_offset_meta(offset)?;
         let checksum = stored.as_ref().and_then(|row| row.crc);
         let path_buff = if let Some(cached) = data_paths.get(&data_path_hash) {
             cached.clone()
         } else {
             index_read_metrics::note("data_path");
-            // MDBX-SUBMODULE-INDEX: delete the else. It is the MDBX proof read. RocksDB reads the proof from the offset row.
-            let loaded = if tx.stores_offset_crc() {
-                stored.and_then(|row| row.proof).map(Base64::from)
-            } else {
-                tx.get_data_path_by_offset(offset)?.map(Base64::from)
-            };
+            let loaded = stored.and_then(|row| row.proof).map(Base64::from);
             data_paths.insert(data_path_hash, loaded.clone());
             loaded
         };
@@ -284,33 +212,6 @@ pub type PlacedChunk = (DataCommitment, DataRoot, TxChunkOffset, u64);
 /// Index metadata of one stored data chunk: the data tree root, `data_size`,
 /// the data path, the tx chunk offset, and the offset checksum.
 type ChunkIndexMeta = (DataRoot, u64, Base64, TxChunkOffset, Option<u32>);
-
-/// The `DataRootInfo` of `data_commitment` that covers `partition_offset`.
-fn data_root_info_for_offset(
-    tx: &dyn SubmoduleRead,
-    data_commitment: DataCommitment,
-    partition_offset: PartitionChunkOffset,
-    cache: &mut HashMap<DataCommitment, DataRootInfos>,
-) -> eyre::Result<DataRootInfo> {
-    if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(data_commitment) {
-        index_read_metrics::note("data_commitment");
-        let mut loaded = tx
-            .get_data_root_infos_for_commitment(data_commitment)?
-            .unwrap_or_default();
-        loaded.0.sort_unstable();
-        entry.insert(loaded);
-    }
-    let infos = &cache[&data_commitment];
-    let index = infos
-        .0
-        .partition_point(|info| info.start_offset <= partition_offset.into())
-        .saturating_sub(1);
-    if index < infos.0.len() {
-        Ok(infos.0[index].clone())
-    } else {
-        Err(eyre!("could not find DataRootInfo for partition_offset"))
-    }
-}
 
 /// Chunk index of `partition_offset` in a placement that starts at
 /// `tx_start_offset`: `partition_offset - tx_start_offset`.
@@ -349,25 +250,16 @@ fn chunk_index_in_placement(
 }
 
 fn paths_in_tx(
-    tx: &dyn SubmoduleRead,
+    tx: &RocksRead<'_>,
     start: PartitionChunkOffset,
     end: PartitionChunkOffset,
 ) -> eyre::Result<BTreeMap<PartitionChunkOffset, (Option<TxPath>, Option<ChunkDataPath>)>> {
     index_read_metrics::note("offset_walk");
     let rows = tx.path_hashes_in_inclusive_range(start, end)?;
-    let mut tx_paths: HashMap<irys_types::TxPathHash, Option<TxPath>> = HashMap::new();
     let mut data_paths: HashMap<ChunkPathHash, Option<ChunkDataPath>> = HashMap::new();
     let mut out = BTreeMap::new();
     for (offset, hashes) in rows {
-        // RocksDB v1 exposes the data root in `tx_path_hash` and stores no tx path.
-        let tx_path = match hashes.tx_path_hash {
-            // MDBX-SUBMODULE-INDEX: delete this arm. Only MDBX stores tx-path bytes. RocksDB v1 derives them.
-            Some(hash) if tx.stores_tx_paths() => cached_bytes(&mut tx_paths, hash, || {
-                index_read_metrics::note("tx_path");
-                tx.get_full_tx_path(hash)
-            })?,
-            Some(_) | None => None,
-        };
+        // RocksDB v1 derives tx paths from the consensus DB and stores none.
         let data_path = match hashes.data_path_hash {
             Some(hash) => cached_bytes(&mut data_paths, hash, || {
                 index_read_metrics::note("data_path");
@@ -375,7 +267,7 @@ fn paths_in_tx(
             })?,
             None => None,
         };
-        out.insert(offset, (tx_path, data_path));
+        out.insert(offset, (None, data_path));
     }
     Ok(out)
 }
@@ -400,6 +292,161 @@ where
 // In-memory chunk data indexed by offset within partition
 type ChunkMap = BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>;
 
+/// Contiguous slice of chunks read in a single recall `pread`, backed by a
+/// pooled buffer returned to [`recall_direct::RecallBufferPool`] on drop.
+struct RecallPiece {
+    start: PartitionChunkOffset,
+    count: u32,
+    chunk_type: ChunkType,
+    chunk_len: usize,
+    bytes: recall_direct::RecallBytes,
+}
+
+impl RecallPiece {
+    fn contains(&self, offset: PartitionChunkOffset) -> bool {
+        let end = self.start.0.saturating_add(self.count);
+        offset.0 >= self.start.0 && offset.0 < end
+    }
+
+    fn chunk_bytes(&self, index: u32) -> &[u8] {
+        let start = index as usize * self.chunk_len;
+        &self.bytes.bytes()[start..start + self.chunk_len]
+    }
+}
+
+impl std::fmt::Debug for RecallPiece {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecallPiece")
+            .field("start", &self.start)
+            .field("count", &self.count)
+            .field("chunk_type", &self.chunk_type)
+            .field("chunk_len", &self.chunk_len)
+            .field("mode", &self.bytes.mode)
+            .finish()
+    }
+}
+
+/// Zero-copy collection of mining-recall chunks backed by pooled `pread`
+/// buffers, with an optional overlay for in-memory `pending_writes` and a
+/// small rejection set for CRC mismatches.
+///
+/// Dropping this batch automatically returns its pooled `pread` buffers to
+/// [`StorageModule`] for reuse on the next recall.
+#[derive(Debug, Default)]
+pub struct RecallBatch {
+    pieces: Vec<RecallPiece>,
+    overlays: BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>,
+    rejected: HashSet<PartitionChunkOffset>,
+}
+
+impl RecallBatch {
+    fn push_piece(&mut self, piece: RecallPiece) {
+        if piece.count > 0 {
+            self.pieces.push(piece);
+        }
+    }
+
+    fn insert_overlay(&mut self, offset: PartitionChunkOffset, data: (ChunkBytes, ChunkType)) {
+        // A pending write that landed after a disk read supersedes any CRC
+        // mismatch observed on the older disk bytes.
+        self.rejected.remove(&offset);
+        self.overlays.insert(offset, data);
+    }
+
+    fn reject_offset(&mut self, offset: PartitionChunkOffset) {
+        if !self.overlays.contains_key(&offset) && self.piece_contains(offset) {
+            self.rejected.insert(offset);
+        }
+    }
+
+    fn piece_contains(&self, offset: PartitionChunkOffset) -> bool {
+        self.pieces.iter().any(|piece| piece.contains(offset))
+    }
+
+    /// Number of valid (non-rejected) chunks in this batch.
+    pub fn len(&self) -> usize {
+        let piece_total: usize = self.pieces.iter().map(|piece| piece.count as usize).sum();
+        let rejected_in_pieces = self
+            .rejected
+            .iter()
+            .filter(|off| self.piece_contains(**off))
+            .count();
+        let overlay_only = self
+            .overlays
+            .keys()
+            .filter(|off| !self.piece_contains(**off))
+            .count();
+        piece_total - rejected_in_pieces + overlay_only
+    }
+
+    /// `true` when this batch holds no chunks.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Look up one chunk's bytes and type without copying.
+    pub fn get(&self, offset: &PartitionChunkOffset) -> Option<(&[u8], ChunkType)> {
+        if let Some((bytes, chunk_type)) = self.overlays.get(offset) {
+            return Some((bytes.as_slice(), *chunk_type));
+        }
+        if self.rejected.contains(offset) {
+            return None;
+        }
+        for piece in &self.pieces {
+            if piece.contains(*offset) {
+                return Some((
+                    piece.chunk_bytes(offset.0 - piece.start.0),
+                    piece.chunk_type,
+                ));
+            }
+        }
+        None
+    }
+
+    /// `true` when `offset` is present and not CRC-rejected.
+    pub fn contains_key(&self, offset: &PartitionChunkOffset) -> bool {
+        self.get(offset).is_some()
+    }
+
+    /// Borrowed `(offset, bytes, chunk_type)` entries in strictly ascending
+    /// [`PartitionChunkOffset`] order, with zero chunk-byte copies.
+    pub fn as_slices(&self) -> Vec<(PartitionChunkOffset, &[u8], ChunkType)> {
+        let mut slices = Vec::with_capacity(self.len());
+        if self.overlays.is_empty() && self.rejected.is_empty() {
+            for piece in &self.pieces {
+                for step in 0..piece.count {
+                    slices.push((
+                        PartitionChunkOffset(piece.start.0 + step),
+                        piece.chunk_bytes(step),
+                        piece.chunk_type,
+                    ));
+                }
+            }
+            return slices;
+        }
+        for piece in &self.pieces {
+            for step in 0..piece.count {
+                let offset = PartitionChunkOffset(piece.start.0 + step);
+                if self.rejected.contains(&offset) || self.overlays.contains_key(&offset) {
+                    continue;
+                }
+                slices.push((offset, piece.chunk_bytes(step), piece.chunk_type));
+            }
+        }
+        for (&offset, (bytes, chunk_type)) in &self.overlays {
+            slices.push((offset, bytes.as_slice(), *chunk_type));
+        }
+        slices.sort_unstable_by_key(|(offset, _, _)| *offset);
+        slices
+    }
+
+    /// Iterate borrowed `(offset, bytes, chunk_type)` entries in ascending
+    /// offset order.
+    pub fn iter(&self) -> impl Iterator<Item = (PartitionChunkOffset, &[u8], ChunkType)> {
+        self.as_slices().into_iter()
+    }
+}
+
 /// Mining recall. `chunks` are the packed bytes. `rows` are the offset records
 /// those bytes were checked against, including checksum-only rows.
 ///
@@ -407,7 +454,7 @@ type ChunkMap = BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>;
 /// reads the proofs from this map. This read does not check them.
 #[derive(Debug, Default)]
 pub struct RecallChunks {
-    pub chunks: BTreeMap<PartitionChunkOffset, (ChunkBytes, ChunkType)>,
+    pub chunks: RecallBatch,
     pub rows: BTreeMap<PartitionChunkOffset, OffsetMeta>,
 }
 
@@ -437,6 +484,15 @@ struct PendingWrites {
     /// and `queued_at`, so the next point pwrites it again. A newer enqueue
     /// for the same offset removes the entry so the new bytes are pwritten.
     written_ahead: BTreeMap<PartitionChunkOffset, WrittenAhead>,
+    /// Offsets whose latest durable commit was rejected because no placement
+    /// covered them yet, mapped to a monotonic retry sequence (`>= 1`; fresh
+    /// writes use `0`). Ordering by `(retry_seq, offset)` keeps fresh writes
+    /// ahead of retries and rotates skipped retries round-robin so 65+
+    /// uncovered runs never starve higher offsets once coverage arrives.
+    pub(super) skipped_uncovered: BTreeMap<PartitionChunkOffset, u64>,
+    /// Monotonic counter stamped onto `skipped_uncovered` entries on each
+    /// durable point that rejects at least one uncovered write.
+    uncovered_retry_seq: u64,
 }
 
 /// One parked pwrite. `priority` and `queued_at` are the values the chunk had
@@ -454,6 +510,14 @@ struct WrittenAhead {
     parked_at: Instant,
 }
 
+/// Offsets not committed by `commit_presence_and_intervals`.
+struct CommitPresenceOutcome {
+    /// Rejected by RocksDB because no placement interval covered them yet.
+    uncovered: BTreeSet<PartitionChunkOffset>,
+    /// Replaced in `pending.chunks` by a newer body (with no proof left).
+    replaced: BTreeSet<PartitionChunkOffset>,
+}
+
 impl Deref for PendingWrites {
     type Target = ChunkMap;
     fn deref(&self) -> &ChunkMap {
@@ -469,21 +533,84 @@ impl DerefMut for PendingWrites {
 
 impl PendingWrites {
     /// Stored priority, or Packing for entropy and Ingress for every other type.
+    fn priority_of(
+        &self,
+        offset: &PartitionChunkOffset,
+        chunk_type: ChunkType,
+    ) -> disk_lane::WritePriority {
+        self.priorities
+            .get(offset)
+            .copied()
+            .unwrap_or(match chunk_type {
+                ChunkType::Entropy => disk_lane::WritePriority::Packing,
+                _ => disk_lane::WritePriority::Ingress,
+            })
+    }
+
+    /// Stored priority, or Packing for entropy and Ingress for every other type.
     fn indexed(&self) -> Vec<(disk_lane::WritePriority, PartitionChunkOffset)> {
         self.chunks
             .iter()
-            .map(|(offset, state)| {
-                let priority = self
-                    .priorities
-                    .get(offset)
-                    .copied()
-                    .unwrap_or(match state.1 {
-                        ChunkType::Entropy => disk_lane::WritePriority::Packing,
-                        _ => disk_lane::WritePriority::Ingress,
-                    });
-                (priority, *offset)
-            })
+            .map(|(offset, state)| (self.priority_of(offset, state.1), *offset))
             .collect()
+    }
+
+    /// Retry epoch for ordering: `0` for fresh writes, `>= 1` for uncovered retries.
+    fn uncovered_retry_seq(&self, offset: &PartitionChunkOffset) -> u64 {
+        self.skipped_uncovered.get(offset).copied().unwrap_or(0)
+    }
+
+    /// Number of queued chunks not currently parked as uncovered retries.
+    fn fresh_len(&self) -> usize {
+        self.chunks
+            .keys()
+            .filter(|offset| !self.skipped_uncovered.contains_key(offset))
+            .count()
+    }
+
+    /// Oldest enqueue timestamp among queued chunks not marked as uncovered retries.
+    fn oldest_fresh_queued_at(&self) -> Option<Instant> {
+        self.queued_at
+            .iter()
+            .filter(|(offset, _)| !self.skipped_uncovered.contains_key(offset))
+            .map(|(_, at)| *at)
+            .min()
+    }
+
+    /// Pending bytes relevant to headroom/ceiling deferral decisions.
+    ///
+    /// When only uncovered retries remain, committing cannot free pending
+    /// memory until placement coverage arrives, so return `0` to preserve the
+    /// normal `min_durable_interval` retry spacing instead of spinning
+    /// immediate durable points under memory pressure.
+    fn deferral_pending_bytes(&self) -> u64 {
+        let has_fresh_packed = self
+            .keys()
+            .any(|offset| !self.skipped_uncovered.contains_key(offset));
+        let has_fresh_ahead = self
+            .written_ahead
+            .keys()
+            .any(|offset| !self.skipped_uncovered.contains_key(offset));
+        if has_fresh_packed || has_fresh_ahead || self.queued_unpacked_bytes > 0 {
+            self.total_bytes()
+        } else {
+            0
+        }
+    }
+
+    fn total_bytes(&self) -> u64 {
+        let packed = self
+            .values()
+            .map(|(bytes, _)| bytes.len() as u64)
+            .sum::<u64>();
+        let ahead = self
+            .written_ahead
+            .values()
+            .map(|ahead| ahead.bytes.len() as u64)
+            .sum::<u64>();
+        packed
+            .saturating_add(ahead)
+            .saturating_add(self.queued_unpacked_bytes)
     }
 }
 
@@ -529,76 +656,35 @@ impl LabelRuns<'_> {
     }
 }
 
-/// Offsets a crash must reload `Uninitialized` until the completion is stored,
-/// or until a clean shutdown writes the live map. On disk that is an
-/// `Interrupted` label in `intervals.json` or a `mid_write_intervals.json`
-/// record: `intervals.json` alone can still say `Entropy` or `Data` for a
-/// masked span. Every `intervals.json` replace projects the mask as
-/// `Interrupted`, which is what lets it truncate the log.
 type IntervalMask = NoditSet<PartitionChunkOffset, Interval<PartitionChunkOffset>>;
 
-/// Bytes of `Uninitialized` marked `Interrupted` ahead of one write, per
-/// submodule. A crash reloads that span as `Uninitialized`. The node packs
-/// or syncs those chunks again. The run just written is extra. Following
-/// `Entropy` is not marked: a crash would drop its placements.
-const INTERVAL_WRITE_AHEAD_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Last `intervals.json` image (`written`, including `Interrupted`) and the
-/// completions not in it yet. Load turns `Interrupted` into `Uninitialized`.
-/// An ahead mark lives only in `mask`, so the live map still says `Entropy`.
-///
-/// Mark `Interrupted` before `pwrite` (skip a span already marked). The same
-/// rewrite may mark up to 512 MiB of following `Uninitialized` in the
-/// submodule, stopping at live `Data` or `Entropy`. When nothing follows the
-/// batch to mark (an `Entropy` overwrite from data sync), the batch is
-/// appended to `mid_write_intervals.json` instead, and `intervals.json` is
-/// left alone. Open applies that list over `intervals.json` as
-/// `Uninitialized`. Each `intervals.json` replace projects the mask, so it
-/// covers every append made before its map copy and truncates them.
-/// Completions are stored after `fdatasync` and the presence commit, at most
-/// every `intervals_persist_secs`, or sooner on the next write-ahead that
-/// rewrites `intervals.json` (not one that appends to the log), `force_sync`,
-/// or shutdown. A failed `pwrite` leaves the file
-/// `Interrupted`. A CRC mismatch cuts the live label to `Uninitialized` and
-/// rewrites that submodule's `intervals.json` before the confirm returns.
-/// The rewrite keeps the ahead mask, so it does not publish `Entropy` over a
-/// span the file still has to treat as `Interrupted`. A crash reloads
-/// `Uninitialized`, and open drops the placement. Reset publishes
-/// `Uninitialized` after the index clear. The metadata marker covers a crash
-/// before that rewrite.
-///
-/// Period 0 rewrites on every sync and does not mark ahead. Queued or parked
-/// offsets stay `Interrupted`. Shutdown force-syncs, writes the live map, and
-/// drops the mask. A crash leaves the mask, so open treats it as
-/// `Uninitialized`. The checksum commits
-/// with the presence row, after `fdatasync` and before the completion label,
-/// while that mark still covers the bytes.
-#[derive(Debug)]
-struct IntervalDisk {
-    written: StorageIntervals,
-    mask: IntervalMask,
-    /// Submodule starts whose live types are ahead of `written`.
-    dirty: BTreeSet<PartitionChunkOffset>,
-    /// Monotonic time of the last completion rewrite. The first wait starts
-    /// at load, so opening a module does not rewrite the file.
-    last_completion: BTreeMap<PartitionChunkOffset, Instant>,
-    /// `mid_write_intervals.json` per submodule start. Every recorded span is
-    /// also in `mask` until its write is retired.
-    mid_write: BTreeMap<PartitionChunkOffset, mid_write_intervals::MidWriteLog>,
-    /// Sequence of the last append. A replace reads it before its map copy
-    /// and truncates only appends at or below it.
-    mid_write_seq: u64,
+fn chunk_type_to_db(chunk_type: ChunkType) -> ChunkIntervalType {
+    match chunk_type {
+        ChunkType::Uninitialized => ChunkIntervalType::Uninitialized,
+        ChunkType::Entropy => ChunkIntervalType::Entropy,
+        ChunkType::Data => ChunkIntervalType::Data,
+        ChunkType::Interrupted => ChunkIntervalType::Interrupted,
+    }
 }
 
-/// What a replace read before it copied the interval map. The replace
-/// commits only while the three epochs still match. `mid_seq` bounds the
-/// `mid_write_intervals.json` appends the stored image covers.
-#[derive(Clone, Copy, Debug)]
-struct ImageSnapshot {
-    epoch: u64,
-    crc_epoch: u64,
-    publish: u64,
-    mid_seq: u64,
+fn chunk_type_from_db(chunk_type: ChunkIntervalType) -> ChunkType {
+    match chunk_type {
+        ChunkIntervalType::Uninitialized => ChunkType::Uninitialized,
+        ChunkIntervalType::Entropy => ChunkType::Entropy,
+        ChunkIntervalType::Data => ChunkType::Data,
+        ChunkIntervalType::Interrupted => ChunkType::Interrupted,
+    }
+}
+
+fn storage_intervals_to_rows(intervals: &StorageIntervals) -> Vec<ChunkIntervalRow> {
+    intervals
+        .iter()
+        .map(|(interval, chunk_type)| ChunkIntervalRow {
+            start: interval.start(),
+            end: interval.end(),
+            chunk_type: chunk_type_to_db(*chunk_type),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -630,9 +716,7 @@ enum SyncFailurePoint {
     AssignmentFileWritten,
 }
 
-/// Test barrier. `AfterPresenceCopy` runs inside a durable point that holds
-/// `sync_in_progress`. `AfterIntervalSnapshot` does not: the writer has
-/// copied the interval map and has not taken the file lock.
+/// Test barrier inside a sync, reset, or read path.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[expect(
@@ -642,11 +726,6 @@ enum SyncFailurePoint {
 pub(crate) enum SyncPausePoint {
     /// Proofs are copied out of `pending`. The index write has not started.
     AfterPresenceCopy,
-    /// The interval map is copied. `intervals.json` is not locked yet.
-    AfterIntervalSnapshot,
-    /// A due completion has cloned the live map. The file replace has not
-    /// started. A checksum cut can land in this gap.
-    AfterCompletionClone,
     /// `reset` has cleared `pending` once. The interval map is still the
     /// pre-reset labels.
     AfterResetPendingClear,
@@ -692,6 +771,10 @@ pub(crate) enum SyncPausePoint {
     /// The chunk-file barrier is free. `fdatasync` has not started, so a
     /// recall can pass the barrier without waiting for that syscall.
     AfterChunkFileBarrier,
+    /// `is_data_chunk_durable_at` / `is_data_span_persisted` has checked
+    /// `pending_writes` and released the lock, before reading `intervals` and
+    /// the RocksDB snapshot.
+    AfterPendingCheck,
 }
 
 /// Test barrier in a registration. The wait holds neither `sync_in_progress`
@@ -1159,10 +1242,6 @@ pub struct StorageModule {
     /// offset row is loaded. The durable point can commit in that gap.
     #[cfg(test)]
     crc_check_pause: PauseGate<SyncPausePoint>,
-    /// Pauses one interval rewrite after the map copy and before the file lock.
-    /// The pause disarms itself, so `reset` does not wait on its own rewrite.
-    #[cfg(test)]
-    interval_image_pause: PauseGate<SyncPausePoint>,
     /// Pauses one registration after its rows are computed and before commit.
     #[cfg(any(test, feature = "test-utils"))]
     registration_pause: PauseGate<RegistrationPausePoint>,
@@ -1174,44 +1253,18 @@ pub struct StorageModule {
     last_pending_write: RwLock<Instant>,
     /// Tracks the storage state of each chunk across all submodules
     intervals: Arc<RwLock<StorageIntervals>>,
-    /// `intervals.json` image, write-ahead mask, and completion timers.
-    interval_disk: Mutex<IntervalDisk>,
-    /// Bumped when `reset` publishes a new interval map. A file rewrite that
-    /// read the map before the bump does not replace the reset image, and it
-    /// does not put the old write-ahead mask back.
-    interval_image_epoch: AtomicU64,
-    /// Held across an `intervals.json` replace. Lock order: this lock, then
-    /// `interval_disk`, then the submodule file mutex. Do not take it while
-    /// `intervals` or `interval_disk` is held. The map clone stays outside
-    /// the lock; the fsync is the section that has to be ordered.
-    interval_publish: Mutex<()>,
-    /// Bumped under [`Self::interval_publish`] when a checksum cut replaces
-    /// the file. A completion that cloned the map before the bump does not
-    /// commit that image and does not clear `dirty`. This is not
-    /// [`Self::interval_image_epoch`]: that bump makes
-    /// [`Self::persist_write_ahead`] skip its `Interrupted` mark.
-    crc_cut_epoch: AtomicU64,
-    /// Bumped inside the rollback mutation, under the intervals write lock,
-    /// together with the live-map flip, before the file replace. A completion
-    /// that cloned the map before the bump does not commit that image and
-    /// does not clear `dirty`. This is not [`Self::interval_image_epoch`] and
-    /// not [`Self::crc_cut_epoch`].
-    publish_generation: AtomicU64,
+    /// Offsets already durably marked `Interrupted` in RocksDB by
+    /// `persist_write_ahead` (or `persist_intervals_to_db_locked`) whose live
+    /// `self.intervals` label may still be `Entropy`/`Data` (coalesced queued
+    /// writes). Cleared as durable points or authoritative persists commit.
+    write_ahead_fenced: Mutex<IntervalMask>,
+    /// Defensive set of offsets marked `Uninitialized` in `self.intervals`
+    /// after a failed best-effort rollback restore whose RocksDB label could
+    /// still be `Entropy`/`Data`. `persist_write_ahead` never skips these.
+    unpersisted_uninitialized: Mutex<IntervalMask>,
     /// Bumped when an entropy `pwrite` lands. A disk read that captured an
     /// older value must not pack those bytes or cache them.
     entropy_write_epoch: AtomicU64,
-    /// Crash tests drop the module without storing batched completions.
-    #[cfg(test)]
-    suppress_interval_flush: AtomicBool,
-    /// `mid_write_intervals.json` appends that reached fdatasync.
-    #[cfg(test)]
-    mid_write_syncs: AtomicU64,
-    /// The next log truncate changes the file, then reports a failure.
-    #[cfg(test)]
-    fail_next_mid_write_truncate: AtomicBool,
-    /// `intervals.json` replaces that committed.
-    #[cfg(test)]
-    interval_image_commits: AtomicU64,
     /// `pause_data_writes` and `reset` bump this. A packed write that captured
     /// the previous value does not commit.
     index_write_generation: Arc<AtomicU64>,
@@ -1234,6 +1287,12 @@ pub struct StorageModule {
     /// Recall, packed writes, and entropy reads. Callers enqueue; this lane
     /// takes `chunks.dat`.
     disk: disk_lane::DiskGate,
+    /// Reusable page-aligned `pread` buffers for mining recall. Keeps recall
+    /// RSS bounded and avoids per-step `mmap`/page-fault/zero-fill overhead.
+    recall_buffers: Arc<recall_direct::RecallBufferPool>,
+    /// Lazy single-thread helper that pairs with the calling thread for
+    /// `RECALL_INFLIGHT == 2` waves without spawning OS threads per recall.
+    recall_worker: Mutex<Option<RecallIoWorker>>,
     /// Settled offsets whose bytes failed the crc check. The storage-module
     /// service drains this into the existing packing queue.
     crc_repairs: Mutex<BTreeSet<PartitionChunkOffset>>,
@@ -1554,17 +1613,26 @@ fn expected_packing_record(config: &Config, iterations: u32) -> PackingRecord {
     }
 }
 
-/// Refuse a submodule whose `intervals.json` labels stored chunks while
+/// Refuse a submodule whose stored chunk intervals (in RocksDB, or legacy
+/// `intervals.json` for a pre-migration directory) label stored chunks while
 /// `packing_params.toml` is missing.
 ///
-/// Labels with no packing identity would accept bytes packed for an unknown
-/// miner or partition. A fresh open writes the params file before
-/// `intervals.json`, so only a change from outside the node leaves this state.
-/// A missing or empty file, or one with only `Uninitialized` labels, holds no
-/// packed bytes. `mid_write_intervals.json` only turns spans back to
-/// `Uninitialized`, so this file alone bounds what open would load. The read
-/// does not create or change the file.
+/// Once RocksDB carries `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS`, RocksDB is the
+/// sole authority and any leftover legacy `intervals.json` is never consulted.
+/// Read-only: does not create or change any file.
 fn refuse_labels_without_packing_params(params_path: &Path) -> eyre::Result<()> {
+    let rocks_path = params_path.with_file_name("rocks");
+    match RocksSubmoduleStore::read_only_chunk_labels(&rocks_path)? {
+        ReadOnlyChunkLabels::Migrated { has_labels: true } => {
+            eyre::bail!(
+                "{} is missing, but {} labels stored chunks. Restore {PACKING_PARAMS_FILE_NAME}, or stop the node and clear this submodule directory (rocks, chunks.dat) so it can repack.",
+                params_path.display(),
+                rocks_path.display()
+            );
+        }
+        ReadOnlyChunkLabels::Migrated { has_labels: false } => return Ok(()),
+        ReadOnlyChunkLabels::LegacyNotMigrated => {}
+    }
     let intervals_path = params_path.with_file_name("intervals.json");
     let bytes = match fs::read(&intervals_path) {
         Ok(bytes) => bytes,
@@ -1652,7 +1720,7 @@ fn validate_existing_packing_params(
 #[derive(Debug)]
 pub struct StorageSubmodule {
     /// Submodule index. Callers open a read view or a write batch.
-    pub db: SubmoduleIndex,
+    pub db: RocksSubmoduleStore,
     /// This submodule's directory, resolved once at open (see
     /// [`submodule_dir`]). Every read or write of its files uses it.
     pub path: PathBuf,
@@ -1666,17 +1734,11 @@ pub struct StorageSubmodule {
     /// failed and recall stays on `file` (or the bench recall file). Serving,
     /// the entropy sweep, and packing validation never use this descriptor.
     recall_direct: Option<Arc<File>>,
-    /// Cached Metadata `crc_complete`. MDBX stays false: it stores no checksum.
+    /// Cached Metadata `crc_complete`.
     crc_complete: AtomicBool,
     /// Bench-only second file. `None` on every production open.
     #[cfg(feature = "bench")]
     split: Option<Arc<SplitBacking>>,
-    /// Mutex containing the interval file path
-    /// we create an [`AtomicWriteFile`] for each interval file update, to ensure we are never left with interrupted writes
-    intervals_file: Arc<Mutex<PathBuf>>,
-    /// `mid_write_intervals.json` beside `intervals_file`. The lock orders
-    /// appends and truncations. Lock order: this, then `interval_disk`.
-    mid_write_file: Mutex<PathBuf>,
 }
 
 pub fn get_atomic_file<P: AsRef<Path> + std::fmt::Debug>(path: P) -> eyre::Result<AtomicWriteFile> {
@@ -1894,6 +1956,29 @@ pub enum BatchEnqueueItem {
     DataRootNotFound,
 }
 
+/// Outcome of single-lookup ingress enqueue ([`StorageModule::enqueue_ingress_chunk`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngressEnqueueOutcome {
+    /// Chunk was queued onto this module's disk lane.
+    Queued,
+    /// No writeable entropy offsets on this module (unplaced, already written,
+    /// or currently in flight under another writer when `in_flight` is true).
+    NotWriteable { in_flight: bool },
+    /// Module has writeable offsets but is at its pending-memory ceiling.
+    AtMemoryCeiling,
+    /// Module has writeable offsets but data writes are currently paused.
+    WritesPaused,
+}
+
+/// Failure from [`StorageModule::enqueue_ingress_chunk`], preserving the
+/// distinction between an index-lookup failure (partial-write retryable) and
+/// a write-queue failure.
+#[derive(Debug)]
+pub enum IngressEnqueueError {
+    Lookup(eyre::Report),
+    Write(WriteDataChunkError),
+}
+
 // we can't put this in `types` due to dependency cycles
 #[derive(Debug, Clone, Deref, DerefMut)]
 pub struct StorageModules(pub StorageModuleVec);
@@ -1924,15 +2009,6 @@ struct RunCursor {
     chunk_type: ChunkType,
     chunk_count: usize,
     byte_len: u64,
-}
-
-/// One adjacent run gathered from the reorder buffer.
-struct CoalescedRun {
-    priority: disk_lane::WritePriority,
-    byte_len: u64,
-    oldest: Instant,
-    aged: bool,
-    items: Vec<(PartitionChunkOffset, (ChunkBytes, ChunkType))>,
 }
 
 /// Length and age of one packed run. The peek path uses this so it does not
@@ -1994,15 +2070,84 @@ fn recall_file_byte_offset(origin_chunks: u32, submodule_offset: u32, chunk_size
         .saturating_mul(chunk_size)
 }
 
+struct RecallPieceJob {
+    buffered: Arc<disk_lane::SharedChunkFile>,
+    direct: Option<Arc<File>>,
+    direct_requested: bool,
+    file_offset: u64,
+    nbytes: usize,
+    pool: Arc<recall_direct::RecallBufferPool>,
+    reply: std::sync::mpsc::SyncSender<std::io::Result<recall_direct::RecallBytes>>,
+}
+
+/// Persistent single-thread I/O helper for the second concurrent `pread` of a
+/// `RECALL_INFLIGHT == 2` mining recall wave. Spawned lazily on the first
+/// multi-piece recall and joined cleanly when [`StorageModule`] drops.
+#[derive(Debug)]
+struct RecallIoWorker {
+    tx: Option<std::sync::mpsc::SyncSender<RecallPieceJob>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RecallIoWorker {
+    fn spawn(module_id: usize) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RecallPieceJob>(1);
+        let handle = std::thread::Builder::new()
+            .name(format!("sm-recall-io-{module_id}"))
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let result = recall_direct::read_recall_piece(
+                        job.buffered.file(),
+                        job.direct.as_deref(),
+                        job.direct_requested,
+                        job.file_offset,
+                        job.nbytes,
+                        &job.pool,
+                    );
+                    let _ = job.reply.send(result);
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(
+        &self,
+        job: RecallPieceJob,
+    ) -> Result<(), std::sync::mpsc::SendError<RecallPieceJob>> {
+        self.tx
+            .as_ref()
+            .expect("recall worker sender exists until drop")
+            .send(job)
+    }
+}
+
+impl Drop for RecallIoWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Two `pread`s of one recall run share `buffered`. These reads do not wait
 /// for packed writes already in the kernel. `direct`, when present, is the
 /// `O_DIRECT` descriptor and is the only file mining recall reads when the
 /// range is 4096-byte aligned.
-/// Chunk bytes land in `chunk_map` after each wave joins. `note` records the
-/// mode of each `pread`.
+///
+/// Piece 0 runs on the calling thread while piece 1 runs concurrently on the
+/// module's lazy persistent [`RecallIoWorker`] (falling back to a scoped
+/// thread only if another recall holds the worker or thread spawn fails).
+/// Pooled piece buffers are attached directly to `recall_batch` with zero
+/// per-chunk copies. `note` records the mode of each `pread`.
+#[expect(clippy::too_many_arguments)]
 fn read_recall_run(
-    buffered: &File,
-    direct: Option<&File>,
+    module_id: usize,
+    buffered: &Arc<disk_lane::SharedChunkFile>,
+    direct: Option<&Arc<File>>,
     direct_requested: bool,
     start: PartitionChunkOffset,
     len: u64,
@@ -2012,7 +2157,9 @@ fn read_recall_run(
     chunk_size: u64,
     chunk_len: usize,
     max_chunks: u64,
-    chunk_map: &mut ChunkMap,
+    pool: &Arc<recall_direct::RecallBufferPool>,
+    worker: &Mutex<Option<RecallIoWorker>>,
+    recall_batch: &mut RecallBatch,
     note: &impl Fn(&'static str),
 ) -> eyre::Result<()> {
     let pieces = recall_piece_plan(len, max_chunks);
@@ -2028,36 +2175,120 @@ fn read_recall_run(
             batch.push((piece, file_offset, n, nbytes));
         }
         let pread_started = Instant::now();
-        let loaded = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(batch.len());
-            for (piece, file_offset, n, nbytes) in batch {
-                handles.push(scope.spawn(move || {
-                    let result = recall_direct::read_recall_piece(
-                        buffered,
-                        direct,
+        let loaded: Vec<(
+            PartitionChunkOffset,
+            u64,
+            std::io::Result<recall_direct::RecallBytes>,
+        )> = if batch.len() == 1 {
+            let (piece, file_offset, n, nbytes) = batch[0];
+            let result = recall_direct::read_recall_piece(
+                buffered.file(),
+                direct.map(Arc::as_ref),
+                direct_requested,
+                file_offset,
+                nbytes,
+                pool,
+            );
+            vec![(piece, n, result)]
+        } else if batch.len() == 2 {
+            let (p0, off0, n0, nbytes0) = batch[0];
+            let (p1, off1, n1, nbytes1) = batch[1];
+            let mut dispatched = None;
+            let mut worker_guard = worker.try_lock().ok();
+            if let Some(guard) = worker_guard.as_mut() {
+                if guard.is_none() {
+                    **guard = RecallIoWorker::spawn(module_id).ok();
+                }
+                if let Some(helper) = guard.as_ref() {
+                    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                    let job = RecallPieceJob {
+                        buffered: Arc::clone(buffered),
+                        direct: direct.cloned(),
                         direct_requested,
-                        file_offset,
-                        nbytes,
-                    );
-                    (piece, n, result)
-                }));
+                        file_offset: off1,
+                        nbytes: nbytes1,
+                        pool: Arc::clone(pool),
+                        reply: reply_tx,
+                    };
+                    if helper.submit(job).is_ok() {
+                        dispatched = Some(reply_rx);
+                    }
+                }
             }
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("recall read"))
-                .collect::<Vec<_>>()
-        });
+            if let Some(reply_rx) = dispatched {
+                let res0 = recall_direct::read_recall_piece(
+                    buffered.file(),
+                    direct.map(Arc::as_ref),
+                    direct_requested,
+                    off0,
+                    nbytes0,
+                    pool,
+                );
+                let res1 = reply_rx.recv().unwrap_or_else(|_| {
+                    Err(std::io::Error::other("recall worker exited unexpectedly"))
+                });
+                drop(worker_guard);
+                vec![(p0, n0, res0), (p1, n1, res1)]
+            } else {
+                drop(worker_guard);
+                std::thread::scope(|scope| {
+                    let h1 = scope.spawn(move || {
+                        recall_direct::read_recall_piece(
+                            buffered.file(),
+                            direct.map(Arc::as_ref),
+                            direct_requested,
+                            off1,
+                            nbytes1,
+                            pool,
+                        )
+                    });
+                    let res0 = recall_direct::read_recall_piece(
+                        buffered.file(),
+                        direct.map(Arc::as_ref),
+                        direct_requested,
+                        off0,
+                        nbytes0,
+                        pool,
+                    );
+                    let res1 = h1.join().expect("recall read");
+                    vec![(p0, n0, res0), (p1, n1, res1)]
+                })
+            }
+        } else {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(batch.len());
+                for (piece, file_offset, n, nbytes) in batch {
+                    handles.push(scope.spawn(move || {
+                        let result = recall_direct::read_recall_piece(
+                            buffered.file(),
+                            direct.map(Arc::as_ref),
+                            direct_requested,
+                            file_offset,
+                            nbytes,
+                            pool,
+                        );
+                        (piece, n, result)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("recall read"))
+                    .collect()
+            })
+        };
         index_read_metrics::note_recall_pread(pread_started.elapsed());
         for (piece, n, result) in loaded {
             let loaded =
                 result.wrap_err_with(|| format!("recall read at offset {piece} count {n}"))?;
             note(loaded.mode);
-            let buf = loaded.bytes();
-            for step in 0..n {
-                let at = step as usize * chunk_len;
-                let off = PartitionChunkOffset(piece.0 + step as u32);
-                chunk_map.insert(off, (buf[at..at + chunk_len].to_vec(), chunk_type));
-            }
+            let count = u32::try_from(n).wrap_err("recall piece count exceeds u32")?;
+            recall_batch.push_piece(RecallPiece {
+                start: piece,
+                count,
+                chunk_type,
+                chunk_len,
+                bytes: loaded,
+            });
         }
         next = end;
     }
@@ -2072,39 +2303,22 @@ fn rocks_index_present(rocks_dir: &Path) -> bool {
 fn open_submodule_index(
     module_dir: &Path,
     database: &DatabaseConfig,
-) -> eyre::Result<SubmoduleIndex> {
+) -> eyre::Result<RocksSubmoduleStore> {
     let path = module_dir.join("rocks");
     debug!("submodule_db_path: {:?}", path);
     let mdbx_dir = module_dir.join("db");
     let mdbx_dat = mdbx_dir.join("mdbx.dat");
-    // An empty Rocks index would hide the live MDBX rows. Node start moves
-    // db/ to RocksDB before a module opens, so only an open that skipped that
-    // step gets here.
-    // MDBX-SUBMODULE-INDEX: keep this refusal after the startup migration is deleted. A node that skips that release must not open an empty rocks/.
-    // db.migrated/ holds the rows from before the move. Without rocks/, an
-    // empty new index would hide them.
-    // MDBX-SUBMODULE-INDEX: delete this refusal with db.migrated/ once the rollback window is closed.
-    let migrated_dat = module_dir.join("db.migrated").join("mdbx.dat");
+    // An empty Rocks index would hide unmigrated MDBX rows from a node that
+    // skipped the MDBX-to-RocksDB migration release.
     let opened = if mdbx_dat.is_file() && !rocks_index_present(&path) {
         Err(eyre!(
-            "refusing to open {}: {} exists and was not moved to RocksDB. The node moves it when it starts. To move it by hand, stop the node and run `submodule-index-convert mdbx-to-rocks --verify` (see --help for --consensus-db and the partition geometry) from {} to {}.",
+            "refusing to open {}: {} exists and was not moved to RocksDB. Start an earlier release with MDBX migration support first, or clear this submodule directory to resync from scratch.",
             path.display(),
             mdbx_dat.display(),
-            mdbx_dir.display(),
-            path.display()
-        ))
-    } else if migrated_dat.is_file() && !rocks_index_present(&path) {
-        Err(eyre!(
-            "refusing to open {}: the live RocksDB index is missing, and {} holds this submodule's index from before the move to RocksDB. Restore {}, or rename the {} directory back to db and start again to convert it again. To start this submodule from empty, move {} out of the submodule directory.",
-            path.display(),
-            migrated_dat.display(),
-            path.display(),
-            module_dir.join("db.migrated").display(),
-            module_dir.join("db.migrated").display()
         ))
     } else {
         // The first submodule installs the process cache. The rest share it.
-        install_process_rocks_resources(database).and_then(|_| SubmoduleIndex::open_rocks(&path))
+        install_process_rocks_resources(database).and_then(|_| RocksSubmoduleStore::open(&path))
     };
 
     opened.map_err(|error| {
@@ -2123,13 +2337,10 @@ struct OpenedChunkFile {
     split: Option<Arc<SplitBacking>>,
 }
 
-/// Which submodule index `open_split` opens. Production `new` uses config.
+/// Which submodule index preset `open_split` opens. Production `new` uses config.
 #[cfg(feature = "bench")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// MDBX-SUBMODULE-INDEX: delete the Mdbx variant. The bench opens rocks/ only.
 pub enum BenchIndex {
-    /// `{dir}/db`.
-    Mdbx,
     /// `{dir}/rocks`, opened with this preset.
     Rocks(RocksTuning),
 }
@@ -2138,7 +2349,6 @@ pub enum BenchIndex {
 impl BenchIndex {
     pub fn engine_name(self) -> &'static str {
         match self {
-            Self::Mdbx => "mdbx",
             Self::Rocks(_) => "rocks",
         }
     }
@@ -2146,18 +2356,17 @@ impl BenchIndex {
     /// Directory name under the submodule path.
     pub fn dir_name(self) -> &'static str {
         match self {
-            Self::Mdbx => "db",
             Self::Rocks(_) => "rocks",
         }
     }
 }
 
-/// Refuse an index directory that already belongs to the other engine.
+/// Refuse an index directory that contains legacy MDBX files.
 ///
-/// An empty or missing directory is either engine. `mdbx.dat` is MDBX.
+/// An empty or missing directory is allowed. `mdbx.dat` is MDBX.
 /// `CURRENT` or `SCHEMA` is RocksDB.
 #[cfg(feature = "bench")]
-pub fn refuse_foreign_index(path: &Path, rocks: bool) -> eyre::Result<()> {
+pub fn refuse_foreign_index(path: &Path) -> eyre::Result<()> {
     let mdbx = path.join("mdbx.dat").is_file();
     let rocks_files = path.join("CURRENT").is_file() || path.join("SCHEMA").is_file();
     if mdbx && rocks_files {
@@ -2166,15 +2375,9 @@ pub fn refuse_foreign_index(path: &Path, rocks: bool) -> eyre::Result<()> {
             path.display()
         ));
     }
-    if rocks && mdbx {
+    if mdbx {
         return Err(eyre!(
             "refusing to open MDBX index {} with RocksDB",
-            path.display()
-        ));
-    }
-    if !rocks && rocks_files {
-        return Err(eyre!(
-            "refusing to open RocksDB index {} with MDBX",
             path.display()
         ));
     }
@@ -2223,23 +2426,6 @@ fn refuse_bench_index_mount(module_dir: &Path) -> eyre::Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(feature = "bench")]
-// MDBX-SUBMODULE-INDEX: delete this helper with the MDBX bench open.
-fn open_mdbx_index(path: &Path, config: &Config) -> eyre::Result<SubmoduleIndex> {
-    SubmoduleIndex::open_mdbx(
-        path,
-        // Args (incl. the test geometry cap) derived from the DatabaseConfig.
-        irys_database::submodule_db_args(&config.node_config.database)?,
-    )
-    .map_err(|error| {
-        eyre!(
-            "Failed to create or open submodule database: {} - {}",
-            path.display(),
-            error
-        )
-    })
 }
 
 // libc binds both `posix_fadvise` and `POSIX_FADV_RANDOM` on these targets.
@@ -2995,16 +3181,6 @@ impl StorageModule {
             // Submodule files agree, so the first one is the module's record.
             initial_recorded.get_or_insert(params);
 
-            let intervals_file_path = sub_base_path.join("intervals.json");
-
-            let submodules_intervals_file = PathBuf::from(&intervals_file_path);
-
-            ensure_default_intervals(
-                &submodule_interval,
-                &submodules_intervals_file,
-                &submodule_db,
-            )?;
-
             submodule_map
                 .insert_strict(
                     submodule_interval,
@@ -3016,10 +3192,6 @@ impl StorageModule {
                         #[cfg(feature = "bench")]
                         split: opened.split,
                         db: submodule_db.clone(),
-                        intervals_file: Arc::new(Mutex::new(submodules_intervals_file)),
-                        mid_write_file: Mutex::new(mid_write_intervals::mid_write_path(
-                            &sub_base_path,
-                        )),
                     },
                 )
                 .map_err(|e| {
@@ -3062,30 +3234,19 @@ impl StorageModule {
         let initial_recorded =
             initial_recorded.ok_or_eyre("a storage module needs at least one submodule")?;
 
-        // Attempt to load a global set of intervals from the submodules
-        let mut loaded_intervals: NoditMap<
+        // Attempt to load a global set of intervals from each submodule's RocksDB
+        // index (validating coverage BEFORE committing any legacy import or
+        // retiring legacy `intervals.json` / `mid_write_intervals.json` files).
+        let loaded_intervals: NoditMap<
             PartitionChunkOffset,
             Interval<PartitionChunkOffset>,
             ChunkType,
-        > = Self::load_intervals_from_submodules(&submodule_map, storage_module_info.id)?;
-        // An overwrite listed in `mid_write_intervals.json` may have been cut
-        // off mid-`pwrite`. Those offsets reload `Uninitialized` before the
-        // presence reconcile below, so they cannot be mined or served.
-        let mid_writes = Self::load_mid_write_logs(&submodule_map)?;
-        Self::apply_mid_write_spans(&mut loaded_intervals, &mid_writes, storage_module_info.id);
-
-        // A crash between the journal commit and the interval rewrite leaves
-        // the old suffix in the files; the resume below rewrites them.
-        if retained.is_some() {
-            let _ = loaded_intervals
-                .cut(partition_chunk_offset_ii!(
-                    u32::try_from(retained_chunks).expect("Value exceeds u32::MAX"),
-                    u32::MAX
-                ))
-                .collect::<Vec<_>>();
-        }
-
-        Self::ensure_partition_coverage(&loaded_intervals, retained_chunks)?;
+        > = Self::load_intervals_from_submodules(
+            &submodule_map,
+            storage_module_info.id,
+            retained.is_some(),
+            retained_chunks,
+        )?;
 
         // A bench split writes synthetic presence under Entropy after this
         // open returns. Reconciling here would delete a resumed prepopulate.
@@ -3174,37 +3335,22 @@ impl StorageModule {
             sync_pause: PauseGate::new(),
             #[cfg(test)]
             crc_check_pause: PauseGate::new(),
-            #[cfg(test)]
-            interval_image_pause: PauseGate::new(),
             #[cfg(any(test, feature = "test-utils"))]
             registration_pause: PauseGate::new(),
             #[cfg(test)]
             registration_drops: AtomicU64::new(0),
             last_pending_write: RwLock::new(Instant::now()),
             intervals: Arc::new(RwLock::new(loaded_intervals)),
-            interval_disk: Mutex::new(Self::load_interval_disk(
-                &submodule_map,
-                mid_writes,
-                config.node_config.storage.intervals_persist_secs > 0,
-            )),
-            interval_image_epoch: AtomicU64::new(0),
-            interval_publish: Mutex::new(()),
-            crc_cut_epoch: AtomicU64::new(0),
-            publish_generation: AtomicU64::new(0),
+            write_ahead_fenced: Mutex::new(IntervalMask::new()),
+            unpersisted_uninitialized: Mutex::new(IntervalMask::new()),
             entropy_write_epoch: AtomicU64::new(0),
-            #[cfg(test)]
-            suppress_interval_flush: AtomicBool::new(false),
-            #[cfg(test)]
-            mid_write_syncs: AtomicU64::new(0),
-            #[cfg(test)]
-            fail_next_mid_write_truncate: AtomicBool::new(false),
-            #[cfg(test)]
-            interval_image_commits: AtomicU64::new(0),
             index_write_generation,
             submodules: submodule_map,
             recent_chunk_times: Arc::new(RwLock::new(CircularBuffer::new(8_000))), // sample window 10s = 10s x 800 chunks/s = capacity 8_000
             config: config.clone(),
             disk: disk_lane::DiskGate::new(config.node_config.storage.recall_io_priority),
+            recall_buffers: Arc::new(recall_direct::RecallBufferPool::new(RECALL_INFLIGHT)),
+            recall_worker: Mutex::new(None),
             #[cfg(test)]
             recall_io: RecallIoAtoms::new(),
             crc_repairs: Mutex::new(BTreeSet::new()),
@@ -3246,7 +3392,7 @@ impl StorageModule {
         config: &Config,
         #[cfg(feature = "bench")] split: bool,
         #[cfg(feature = "bench")] index: Option<BenchIndex>,
-    ) -> eyre::Result<SubmoduleIndex> {
+    ) -> eyre::Result<RocksSubmoduleStore> {
         note_submodule_open("index");
         #[cfg(feature = "bench")]
         if split {
@@ -3256,23 +3402,18 @@ impl StorageModule {
             let path = sub_base_path.join(index.dir_name());
             // The bench directory is already under a `loadtest` component.
             // A bind keeps that path, so `lstat` and `st_dev` of `db`,
-            // `rocks`, and `intervals.json` decide before either open.
+            // `rocks`, and `intervals.json` decide before open.
             refuse_bench_index_mount(sub_base_path)?;
-            let rocks = matches!(index, BenchIndex::Rocks(_));
-            refuse_foreign_index(&path, rocks)?;
+            refuse_foreign_index(&path)?;
             debug!("submodule index path: {:?}", path);
-            return match index {
-                // MDBX-SUBMODULE-INDEX: delete this MDBX bench open.
-                BenchIndex::Mdbx => open_mdbx_index(&path, config),
-                BenchIndex::Rocks(tuning) => SubmoduleIndex::open_rocks_with(&path, tuning)
-                    .map_err(|error| {
-                        eyre!(
-                            "Failed to create or open submodule database: {} - {}",
-                            path.display(),
-                            error
-                        )
-                    }),
-            };
+            let BenchIndex::Rocks(tuning) = index;
+            return RocksSubmoduleStore::open_with_stats(&path, tuning).map_err(|error| {
+                eyre!(
+                    "Failed to create or open submodule database: {} - {}",
+                    path.display(),
+                    error
+                )
+            });
         }
         // Production open, including `new` compiled with the bench feature.
         // The free function opens RocksDB. It refuses an empty index beside
@@ -3717,6 +3858,9 @@ impl StorageModule {
         if self.disk.write_retry_pending() {
             return false;
         }
+        if self.deferred_write_window_remaining(&pending).is_some() {
+            return false;
+        }
         if self.disk.chunk_disk_idle() {
             return true;
         }
@@ -3778,67 +3922,36 @@ impl StorageModule {
     /// order so a pile of one-chunk migration writes cannot hide a long
     /// ingress run once the pending set is wider than the scan.
     fn write_run_metas(&self, pending: &PendingWrites, cap: u64) -> Vec<RunMeta> {
-        let chunk_size = self.config.consensus.chunk_size.max(1);
         let mut indexed = pending.indexed();
         indexed.sort_by_key(|(_, offset)| *offset);
         indexed.truncate(disk_lane::write_reorder_scan(
             self.config.node_config.storage.num_writes_before_sync,
         ));
-
-        let mut runs = Vec::new();
-        let mut current: Option<RunCursor> = None;
-        let mut current_priority: Option<disk_lane::WritePriority> = None;
-        let mut current_oldest: Option<Instant> = None;
-        for (priority, offset) in indexed {
-            let Some((bytes, chunk_type)) = pending.get(&offset) else {
-                continue;
-            };
-            let next_len = bytes.len() as u64;
-            let next_type = *chunk_type;
+        let items = indexed.into_iter().filter_map(|(priority, offset)| {
+            let (bytes, chunk_type) = pending.get(&offset)?;
             let queued_at = pending
                 .queued_at
                 .get(&offset)
                 .copied()
                 .unwrap_or_else(Instant::now);
-            let extend = current_priority == Some(priority)
-                && current.as_ref().is_some_and(|run| {
-                    self.can_extend_run(chunk_size, cap, run, offset, next_type, next_len)
-                });
-            if extend {
-                let run = current.as_mut().expect("extend checks the current run");
-                run.last = offset;
-                run.chunk_count += 1;
-                run.byte_len += next_len;
-                if let Some(oldest) = current_oldest.as_mut()
-                    && queued_at < *oldest
-                {
+            Some((priority, offset, *chunk_type, bytes.len() as u64, queued_at))
+        });
+        self.coalesce_write_runs(
+            items,
+            cap,
+            None,
+            |&(priority, offset, chunk_type, byte_len, _)| (offset, priority, chunk_type, byte_len),
+            |(_, _, _, _, queued_at)| queued_at,
+            |oldest, (_, _, _, _, queued_at)| {
+                if queued_at < *oldest {
                     *oldest = queued_at;
                 }
-                continue;
-            }
-            if let Some(cursor) = current.take() {
-                runs.push(RunMeta {
-                    byte_len: cursor.byte_len,
-                    oldest: current_oldest.unwrap_or_else(Instant::now),
-                });
-            }
-            current_priority = Some(priority);
-            current_oldest = Some(queued_at);
-            current = Some(RunCursor {
-                start: offset,
-                last: offset,
-                chunk_type: next_type,
-                chunk_count: 1,
-                byte_len: next_len,
-            });
-        }
-        if let Some(cursor) = current.take() {
-            runs.push(RunMeta {
+            },
+            |cursor, _, oldest| RunMeta {
                 byte_len: cursor.byte_len,
-                oldest: current_oldest.unwrap_or_else(Instant::now),
-            });
-        }
-        runs
+                oldest,
+            },
+        )
     }
 
     /// True when a *data* write for `offset` is queued but not yet flushed. A
@@ -3860,19 +3973,7 @@ impl StorageModule {
     /// migration pauses writing to this module once this reaches its ceiling
     /// (`storage.max_pending_write_bytes`).
     pub fn pending_write_bytes(&self) -> u64 {
-        let pending = self.pending_writes.read().unwrap();
-        let packed = pending
-            .values()
-            .map(|(bytes, _)| bytes.len() as u64)
-            .sum::<u64>();
-        let ahead = pending
-            .written_ahead
-            .values()
-            .map(|ahead| ahead.bytes.len() as u64)
-            .sum::<u64>();
-        packed
-            .saturating_add(ahead)
-            .saturating_add(pending.queued_unpacked_bytes)
+        self.pending_writes.read().unwrap().total_bytes()
     }
 
     /// True when `chunks`, `written_ahead`, or `occupancy` holds an offset in
@@ -4049,6 +4150,14 @@ impl StorageModule {
     }
 
     #[cfg(test)]
+    fn has_armed_sync_failure(&self, point: SyncFailurePoint) -> bool {
+        self.sync_failure
+            .lock()
+            .unwrap()
+            .is_some_and(|(armed, skip)| armed == point && skip == 0)
+    }
+
+    #[cfg(test)]
     fn inject_sync_failure(&self, point: SyncFailurePoint) -> eyre::Result<()> {
         let mut failure = self.sync_failure.lock().unwrap();
         if let Some((armed, skip)) = *failure
@@ -4115,48 +4224,6 @@ impl StorageModule {
     fn wait_if_crc_check_paused(&self) {
         self.crc_check_pause
             .wait_if(SyncPausePoint::AfterPresenceCopy);
-    }
-
-    /// The next interval-file rewrite waits after it copies the live map.
-    #[cfg(test)]
-    fn pause_next_interval_image(&self) {
-        self.interval_image_pause
-            .arm(SyncPausePoint::AfterIntervalSnapshot);
-    }
-
-    /// `true` when the interval rewrite reached its pause before `timeout`.
-    #[cfg(test)]
-    fn wait_for_interval_image_pause(&self, timeout: Duration) -> bool {
-        self.interval_image_pause.wait_arrived(timeout)
-    }
-
-    /// Let a paused interval rewrite continue.
-    #[cfg(test)]
-    fn release_interval_image_pause(&self) {
-        self.interval_image_pause.release();
-    }
-
-    /// One-shot. The first writer disarms the pause before it waits, so a
-    /// `reset` that rewrites the file while the test holds the writer does
-    /// not block on this gate. `reset` holds `sync_in_progress`.
-    #[cfg(test)]
-    fn wait_if_interval_image_paused(&self) {
-        self.interval_image_pause
-            .wait_if(SyncPausePoint::AfterIntervalSnapshot);
-    }
-
-    /// The next due completion waits after it clones the live map and before
-    /// it replaces `intervals.json`. The pause disarms itself.
-    #[cfg(test)]
-    fn pause_next_completion_clone(&self) {
-        self.interval_image_pause
-            .arm(SyncPausePoint::AfterCompletionClone);
-    }
-
-    #[cfg(test)]
-    fn wait_if_completion_clone_paused(&self) {
-        self.interval_image_pause
-            .wait_if(SyncPausePoint::AfterCompletionClone);
     }
 
     /// The next registration waits after its rows are computed.
@@ -4263,19 +4330,24 @@ impl StorageModule {
         })
     }
 
-    /// True when the offset's live interval is `Data` and no buffered write
-    /// supersedes it.
+    /// True when the offset is durably committed as `Data` in RocksDB (both
+    /// chunk-type interval `Data` and presence row in one consistent snapshot)
+    /// and no buffered write supersedes it.
     ///
-    /// The live interval label flips to `Data` when `pwrite` returns
-    /// (`note_write_run`). This stays false while the offset is still in
-    /// `pending.chunks` or `written_ahead`. A checksum index also requires a
-    /// stored offset row: a `Data` label with no presence commit is not durable.
+    /// Checking the RocksDB `Data` interval and presence row together inside
+    /// one snapshot prevents a concurrent entropy-to-data write (whose `pwrite`
+    /// has flipped the live map to `Data` while RocksDB still holds the
+    /// `Interrupted` crash fence and the old entropy CRC row) from appearing
+    /// durable/persisted before `fdatasync`.
     pub fn is_data_chunk_durable_at(&self, offset: PartitionChunkOffset) -> bool {
-        let pending = self.pending_writes.read().unwrap();
-        if pending.contains_key(&offset) || pending.written_ahead.contains_key(&offset) {
-            return false;
+        {
+            let pending = self.pending_writes.read().unwrap();
+            if pending.contains_key(&offset) || pending.written_ahead.contains_key(&offset) {
+                return false;
+            }
         }
-        drop(pending);
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterPendingCheck);
         let labeled_data = self
             .intervals
             .read()
@@ -4285,62 +4357,42 @@ impl StorageModule {
         if !labeled_data {
             return false;
         }
-        self.data_presence_committed(offset)
+        if !self.data_presence_and_interval_committed(offset) {
+            return false;
+        }
+        let pending = self.pending_writes.read().unwrap();
+        !(pending.contains_key(&offset) || pending.written_ahead.contains_key(&offset))
     }
 
-    /// `true` when `offset` has a presence row, or the index does not store
-    /// checksums. A read error is not durable. MDBX does not store a row for
-    /// a proof-less write, so the label is enough there.
-    fn data_presence_committed(&self, offset: PartitionChunkOffset) -> bool {
+    /// `true` when `offset` has both a committed `Data` chunk-type interval and
+    /// a presence row in the same RocksDB snapshot. A read error is not durable.
+    fn data_presence_and_interval_committed(&self, offset: PartitionChunkOffset) -> bool {
         let Ok((_, submodule)) = self.get_submodule_for_offset(offset) else {
             return false;
         };
-        // MDBX-SUBMODULE-INDEX: delete this arm. MDBX treats the interval label as presence because it stores no checksum row.
-        if !submodule.db.stores_offset_crc() {
-            return true;
-        }
-        match submodule.db.view(|tx| tx.get_offset_meta(offset)) {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
+        match submodule.db.view(|tx| {
+            Ok(
+                tx.chunk_intervals_cover(offset, offset, ChunkIntervalType::Data)?
+                    && tx.has_offset_meta(offset)?,
+            )
+        }) {
+            Ok(committed) => committed,
             Err(err) => {
-                warn!("offset presence read failed: {err}");
+                warn!("offset presence/interval read failed: {err}");
                 false
             }
         }
     }
 
-    /// [`Self::is_data_chunk_durable_at`], and `intervals.json` already stores
-    /// the offset as `Data`.
-    ///
-    /// The live label leads the file by up to `storage.intervals_persist_secs`.
-    /// A crash in that lag reloads the offset as `Uninitialized`, and open
-    /// drops its presence and placement rows. The bytes are on disk, but the
-    /// node no longer knows it holds them. Anything that discards another copy
-    /// of the chunk must wait for this, not for durability alone.
-    ///
-    /// An offset `mid_write_intervals.json` still lists is not persisted: a
-    /// crash reloads it `Uninitialized` whatever `intervals.json` says.
+    /// [`Self::is_data_chunk_durable_at`]. Because chunk-type intervals are
+    /// committed atomically in RocksDB alongside presence rows at the durable
+    /// point, a durable `Data` chunk is immediately persisted on disk.
     pub fn is_data_chunk_persisted_at(&self, offset: PartitionChunkOffset) -> bool {
-        if !self.is_data_chunk_durable_at(offset) {
-            return false;
-        }
-        let Ok((submodule, _)) = self.get_submodule_for_offset(offset) else {
-            return false;
-        };
-        let disk = self.lock_interval_disk();
-        let stored_data = disk
-            .written
-            .get_at_point(offset)
-            .is_some_and(|chunk_type| *chunk_type == ChunkType::Data);
-        stored_data
-            && !disk
-                .mid_write
-                .get(&submodule.start())
-                .is_some_and(|log| log.contains_point(offset))
+        self.is_data_chunk_durable_at(offset)
     }
 
     /// Transaction offsets whose every indexed local placement is fsynced
-    /// and stored as `Data` in `intervals.json`.
+    /// and committed as `Data` in RocksDB.
     #[cfg(test)]
     fn durable_tx_offsets_for_data_commitment(
         &self,
@@ -4354,14 +4406,14 @@ impl StorageModule {
         Ok(status.placed)
     }
 
-    /// Classifies local placements against their live interval ownership.
+    /// Classifies local placements against their committed durability.
     /// A candidate with no covering placement belongs to neither set.
     ///
     /// Cached-body reclamation uses this. The live label flips at `pwrite`,
-    /// and the file can lag by `intervals_persist_secs`. A crash in that lag
-    /// reloads the offset as `Uninitialized` and drops its rows. A fresh
-    /// upload may have no other replica, so the cache stays until the file
-    /// says `Data` ([`Self::is_data_chunk_persisted_at`]).
+    /// while RocksDB keeps `Interrupted` until `fdatasync` + atomic WAL commit.
+    /// A crash before that durable point reloads the offset as `Uninitialized`
+    /// and drops its rows, so the cache stays until RocksDB commits `Data` +
+    /// presence ([`Self::is_data_chunk_persisted_at`]).
     ///
     /// # Errors
     /// Returns index-read errors or an offset overflow.
@@ -4370,12 +4422,7 @@ impl StorageModule {
         data_commitment: DataCommitment,
         candidates: &BTreeSet<TxChunkOffset>,
     ) -> eyre::Result<ChunkPlacementStatus> {
-        // One short lock acquisition per offset rather than holding
-        // pending/intervals across the whole loop: this runs on the
-        // background prune path and must not stall chunk writes.
-        self.classify_tx_offset_placements(data_commitment, candidates, |offset| {
-            self.is_data_chunk_persisted_at(offset)
-        })
+        self.classify_tx_offset_placements(data_commitment, candidates, true)
     }
 
     /// True when one placement of `data_commitment` is `data_size` bytes, lies
@@ -4471,21 +4518,12 @@ impl StorageModule {
             .pending_writes
             .read()
             .map_err(|_| eyre!("pending_writes lock poisoned"))?;
-        let mut unavailable = pending
+        let unavailable = pending
             .keys()
             .chain(pending.written_ahead.keys())
             .map(|offset| (offset.0, offset.0))
             .collect::<Vec<_>>();
         drop(pending);
-        let disk = self.lock_interval_disk();
-        let owned = intersect_data_runs(owned, &disk.written);
-        unavailable.extend(
-            disk.mid_write
-                .values()
-                .flat_map(mid_write_intervals::MidWriteLog::spans)
-                .map(|span| (span.start().0, span.end().0)),
-        );
-        drop(disk);
         let owned = subtract_inclusive_ranges(owned, merge_inclusive_ranges(unavailable));
 
         let mut persisted = Vec::new();
@@ -4588,25 +4626,28 @@ impl StorageModule {
 
     /// [`Self::is_data_chunk_persisted_at`] for every offset of `span`, read
     /// per run instead of per offset: nothing in the span is pending or
-    /// written ahead, the live label and `intervals.json` both say `Data`,
-    /// no `mid_write_intervals.json` entry overlaps it, and every offset has
-    /// a presence row where the index stores one. A presence read error is
-    /// returned, not reported as "not persisted".
+    /// written ahead, the live label says `Data`, and a single RocksDB snapshot
+    /// per submodule confirms both committed `Data` intervals and presence rows
+    /// across the whole span. A RocksDB read error is returned, not reported as
+    /// "not persisted".
     fn is_data_span_persisted(&self, span: Interval<PartitionChunkOffset>) -> eyre::Result<bool> {
-        let pending = self
-            .pending_writes
-            .read()
-            .map_err(|_| eyre!("pending_writes lock poisoned"))?;
-        let queued = pending.range(span.start()..=span.end()).next().is_some()
-            || pending
-                .written_ahead
-                .range(span.start()..=span.end())
-                .next()
-                .is_some();
-        drop(pending);
-        if queued {
+        let span_is_pending = || -> eyre::Result<bool> {
+            let pending = self
+                .pending_writes
+                .read()
+                .map_err(|_| eyre!("pending_writes lock poisoned"))?;
+            Ok(pending.range(span.start()..=span.end()).next().is_some()
+                || pending
+                    .written_ahead
+                    .range(span.start()..=span.end())
+                    .next()
+                    .is_some())
+        };
+        if span_is_pending()? {
             return Ok(false);
         }
+        #[cfg(test)]
+        self.wait_if_sync_paused(SyncPausePoint::AfterPendingCheck);
         let intervals = self
             .intervals
             .read()
@@ -4615,25 +4656,20 @@ impl StorageModule {
             return Ok(false);
         }
         drop(intervals);
-        let disk = self.lock_interval_disk();
-        let stored = data_runs_cover(&disk.written, span)
-            && !disk.mid_write.values().any(|log| log.overlaps(span));
-        drop(disk);
-        if !stored {
-            return Ok(false);
-        }
         for (range, submodule) in self.submodules.overlapping(span) {
-            // MDBX-SUBMODULE-INDEX: delete this check. MDBX stores no presence row; the label is enough.
-            if !submodule.db.stores_offset_crc() {
-                continue;
-            }
             let start = range.start().max(span.start());
             let end = range.end().min(span.end());
-            if submodule.db.view(|tx| tx.offset_row_missing(start, end))? {
+            let committed = submodule.db.view(|tx| {
+                Ok(
+                    tx.chunk_intervals_cover(start, end, ChunkIntervalType::Data)?
+                        && !tx.offset_row_missing(start, end)?,
+                )
+            })?;
+            if !committed {
                 return Ok(false);
             }
         }
-        Ok(true)
+        Ok(!span_is_pending()?)
     }
 
     /// Candidate offsets of `data_commitment` that this module is assigned to
@@ -4644,7 +4680,7 @@ impl StorageModule {
         candidates: &BTreeSet<TxChunkOffset>,
     ) -> eyre::Result<BTreeSet<TxChunkOffset>> {
         Ok(self
-            .classify_tx_offset_placements(data_commitment, candidates, |_| true)?
+            .classify_tx_offset_placements(data_commitment, candidates, false)?
             .placed)
     }
 
@@ -4652,7 +4688,7 @@ impl StorageModule {
         &self,
         data_commitment: DataCommitment,
         candidates: &BTreeSet<TxChunkOffset>,
-        persisted: impl Fn(PartitionChunkOffset) -> bool,
+        check_persisted: bool,
     ) -> eyre::Result<ChunkPlacementStatus> {
         let mut status = ChunkPlacementStatus::default();
         if candidates.is_empty() {
@@ -4668,35 +4704,12 @@ impl StorageModule {
             .iter()
             .filter(|info| seen.insert((info.start_offset.0, info.data_size)))
         {
-            // Read ownership once per placement and submodule, not per candidate:
-            // a prune pass can classify a whole transaction.
-            let mut owners = BTreeMap::new();
-            if info.data_size > 0 && num_chunks_in_partition > 0 {
-                let start = i128::from(info.start_offset.0).max(0);
-                let end = (i128::from(info.start_offset.0)
-                    + i128::from(info.data_size.div_ceil(chunk_size))
-                    - 1)
-                .min(i128::from(num_chunks_in_partition) - 1);
-                if start <= end {
-                    let span = ii(
-                        PartitionChunkOffset(u32::try_from(start)?),
-                        PartitionChunkOffset(u32::try_from(end)?),
-                    );
-                    for (range, submodule) in self.submodules.overlapping(span) {
-                        let start = range.start().max(span.start());
-                        let end = range.end().min(span.end());
-                        submodule.db.view(|tx| {
-                            for row in tx.tx_intervals_in_range(start, end)? {
-                                owners.insert(
-                                    row.start.max(start),
-                                    (row.end.min(end), tx.interval_data_commitment(&row)?),
-                                );
-                            }
-                            Ok(())
-                        })?;
-                    }
-                }
+            if info.data_size == 0 || num_chunks_in_partition == 0 {
+                continue;
             }
+            // Candidates come from a `BTreeSet<TxChunkOffset>`, so mapped
+            // partition offsets are strictly ascending.
+            let mut mapped: Vec<(TxChunkOffset, PartitionChunkOffset)> = Vec::new();
             for tx_offset in candidates {
                 if status.unpersisted.contains(tx_offset) {
                     continue;
@@ -4715,18 +4728,185 @@ impl StorageModule {
                 }
                 let relative_offset = u32::try_from(relative_offset)
                     .map_err(|_| eyre::eyre!("partition-relative chunk offset exceeds u32"))?;
-                let offset = PartitionChunkOffset::from(relative_offset);
-                let owner = owners
-                    .range(..=offset)
-                    .next_back()
-                    .filter(|(_, (end, _))| offset <= *end)
-                    .map(|(_, (_, commitment))| *commitment);
+                mapped.push((*tx_offset, PartitionChunkOffset::from(relative_offset)));
+            }
+            if mapped.is_empty() {
+                continue;
+            }
+            let cand_min = mapped[0].1;
+            let cand_max = mapped[mapped.len() - 1].1;
+            let span = ii(cand_min, cand_max);
+
+            // Preserve the exact lock-free-I/O ordering of
+            // `is_data_chunk_durable_at` / `is_data_span_persisted`:
+            // 1. Short `pending_writes` pre-check (released before `intervals`).
+            // 2. Short `intervals` live-label check (released before RocksDB).
+            // 3. Single per-submodule `db.view` snapshot checking ownership,
+            //    committed `Data` chunk intervals, and `OffsetMeta` presence
+            //    together (preventing torn pre-fsync `Data` leaks).
+            // 4. Short `pending_writes` post-check to catch concurrent writes.
+            let mut live_eligible = if check_persisted {
+                let mut eligible = vec![true; mapped.len()];
+                {
+                    let pending = self.pending_writes.read().unwrap();
+                    let mut p_iter = pending.range(cand_min..=cand_max).peekable();
+                    let mut w_iter = pending.written_ahead.range(cand_min..=cand_max).peekable();
+                    for (flag, &(_, offset)) in eligible.iter_mut().zip(&mapped) {
+                        while p_iter.peek().is_some_and(|(k, _)| **k < offset) {
+                            p_iter.next();
+                        }
+                        while w_iter.peek().is_some_and(|(k, _)| **k < offset) {
+                            w_iter.next();
+                        }
+                        if p_iter.peek().is_some_and(|(k, _)| **k == offset)
+                            || w_iter.peek().is_some_and(|(k, _)| **k == offset)
+                        {
+                            *flag = false;
+                        }
+                    }
+                }
+                #[cfg(test)]
+                if eligible.iter().any(|&ok| ok) {
+                    self.wait_if_sync_paused(SyncPausePoint::AfterPendingCheck);
+                }
+                {
+                    let intervals = self.intervals.read().unwrap();
+                    let mut iv_iter = intervals.overlapping(span).peekable();
+                    for (flag, &(_, offset)) in eligible.iter_mut().zip(&mapped) {
+                        if !*flag {
+                            continue;
+                        }
+                        while iv_iter.peek().is_some_and(|(iv, _)| iv.end() < offset) {
+                            iv_iter.next();
+                        }
+                        *flag = iv_iter.peek().is_some_and(|(iv, kind)| {
+                            iv.start() <= offset && iv.end() >= offset && **kind == ChunkType::Data
+                        });
+                    }
+                }
+                eligible
+            } else {
+                Vec::new()
+            };
+
+            let mut owners: Vec<Option<DataCommitment>> = vec![None; mapped.len()];
+            let mut cursor = 0_usize;
+            for (range, submodule) in self.submodules.overlapping(span) {
+                while cursor < mapped.len() && mapped[cursor].1 < range.start() {
+                    cursor += 1;
+                }
+                let slice_start = cursor;
+                while cursor < mapped.len() && mapped[cursor].1 <= range.end() {
+                    cursor += 1;
+                }
+                if slice_start == cursor {
+                    continue;
+                }
+                let sub_start = mapped[slice_start].1;
+                let sub_end = mapped[cursor - 1].1;
+                let sub_mapped = &mapped[slice_start..cursor];
+                let sub_owners = &mut owners[slice_start..cursor];
+                let sub_eligible = if check_persisted {
+                    Some(&mut live_eligible[slice_start..cursor])
+                } else {
+                    None
+                };
+
+                submodule.db.view(|tx| {
+                    let placements = tx.placements_in_range(sub_start, sub_end)?;
+                    let mut p_idx = 0_usize;
+                    for (owner_slot, &(_, offset)) in sub_owners.iter_mut().zip(sub_mapped) {
+                        while p_idx < placements.len() && placements[p_idx].end < offset {
+                            p_idx += 1;
+                        }
+                        if let Some(placement) = placements.get(p_idx)
+                            && placement.start <= offset
+                            && placement.end >= offset
+                        {
+                            *owner_slot = Some(placement.data_commitment);
+                        }
+                    }
+
+                    if let Some(eligible) = sub_eligible {
+                        let mut owned_indices = Vec::new();
+                        for (i, (owner, flag)) in
+                            sub_owners.iter().zip(eligible.iter_mut()).enumerate()
+                        {
+                            if *flag && *owner == Some(data_commitment) {
+                                owned_indices.push(i);
+                            } else {
+                                *flag = false;
+                            }
+                        }
+                        if !owned_indices.is_empty() {
+                            let need_min = sub_mapped[owned_indices[0]].1;
+                            let need_max = sub_mapped[*owned_indices.last().expect("non-empty")].1;
+                            let chunk_rows = tx.chunk_intervals_in_range(need_min, need_max)?;
+                            let mut c_idx = 0_usize;
+                            let mut data_indices = Vec::with_capacity(owned_indices.len());
+                            let mut data_offsets = Vec::with_capacity(owned_indices.len());
+                            for i in owned_indices {
+                                let offset = sub_mapped[i].1;
+                                while c_idx < chunk_rows.len() && chunk_rows[c_idx].end < offset {
+                                    c_idx += 1;
+                                }
+                                let is_db_data = chunk_rows.get(c_idx).is_some_and(|row| {
+                                    row.start <= offset
+                                        && row.end >= offset
+                                        && row.chunk_type == ChunkIntervalType::Data
+                                });
+                                if is_db_data {
+                                    data_indices.push(i);
+                                    data_offsets.push(offset);
+                                } else {
+                                    eligible[i] = false;
+                                }
+                            }
+                            if !data_offsets.is_empty() {
+                                let present = tx.offset_meta_presence(&data_offsets)?;
+                                for (i, has_meta) in data_indices.into_iter().zip(present) {
+                                    if !has_meta {
+                                        eligible[i] = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+
+            if check_persisted && live_eligible.iter().any(|&ok| ok) {
+                let pending = self.pending_writes.read().unwrap();
+                let mut p_iter = pending.range(cand_min..=cand_max).peekable();
+                let mut w_iter = pending.written_ahead.range(cand_min..=cand_max).peekable();
+                for (flag, &(_, offset)) in live_eligible.iter_mut().zip(&mapped) {
+                    if !*flag {
+                        continue;
+                    }
+                    while p_iter.peek().is_some_and(|(k, _)| **k < offset) {
+                        p_iter.next();
+                    }
+                    while w_iter.peek().is_some_and(|(k, _)| **k < offset) {
+                        w_iter.next();
+                    }
+                    if p_iter.peek().is_some_and(|(k, _)| **k == offset)
+                        || w_iter.peek().is_some_and(|(k, _)| **k == offset)
+                    {
+                        *flag = false;
+                    }
+                }
+            }
+
+            for (idx, &(tx_offset, _)) in mapped.iter().enumerate() {
+                let owner = owners[idx];
                 if owner.is_some_and(|commitment| commitment != data_commitment) {
                     continue;
                 }
-                status.placed.insert(*tx_offset);
-                if owner.is_none() || !persisted(offset) {
-                    status.unpersisted.insert(*tx_offset);
+                status.placed.insert(tx_offset);
+                let is_persisted = !check_persisted || live_eligible[idx];
+                if owner.is_none() || !is_persisted {
+                    status.unpersisted.insert(tx_offset);
                 }
             }
         }
@@ -4791,6 +4971,8 @@ impl StorageModule {
         pending.pwrite_at.clear();
         pending.proofs.clear();
         pending.written_ahead.clear();
+        pending.skipped_uncovered.clear();
+        pending.uncovered_retry_seq = 0;
         self.entropy_cache.lock().unwrap().clear();
     }
 
@@ -4799,15 +4981,15 @@ impl StorageModule {
     /// Holds `sync_in_progress` for the whole call, and takes it before
     /// `pending_writes`. A durable point takes that lock first and copies
     /// proofs out of `pending`. The clear must not run in that gap: the
-    /// copied rows would land in the empty index. Interval files are written
-    /// here. Waiting on the lane deadlocks, because the lane takes
-    /// `sync_in_progress` to flush. [`Self::interval_image_epoch`] drops a
-    /// rewrite that snapshotted the map before this call.
+    /// copied rows would land in the empty index. Chunk intervals are persisted
+    /// directly under the held `sync_in_progress` lock (waiting on the lane
+    /// would deadlock, and holding `sync_in_progress` serializes against any
+    /// concurrent `persist_intervals_to_db`).
     ///
     /// The metadata marker is durable before the clear. A crash before the
     /// marker is dropped is finished on the next open. The in-memory map
     /// flips when the clear commits, so this process does not serve the old
-    /// bytes while the file still names them `Data`.
+    /// bytes while RocksDB still names them `Data`.
     ///
     /// This does not change the assignment. A caller that resets because the
     /// assignment changes must use [`Self::reset_with_assignment`], which
@@ -4830,14 +5012,15 @@ impl StorageModule {
         let mut state = self.assignment_state.write().unwrap();
         #[cfg(test)]
         self.note_sync_lock_probe();
-        let _sync_guard = self.lock_sync();
+        let sync_guard = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        self.wipe_for_reset_in_sync(&mut state, drop_marker)
+        self.wipe_for_reset_in_sync(&sync_guard, &mut state, drop_marker)
     }
 
     /// Wipe while the caller holds the assignment write lock and `sync_in_progress`.
     fn wipe_for_reset_in_sync(
         &self,
+        sync: &std::sync::MutexGuard<'_, ()>,
         state: &mut ModuleAssignmentState,
         drop_marker: bool,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
@@ -4882,7 +5065,7 @@ impl StorageModule {
         self.clear_chunk_crc_complete()?;
 
         for (_, submodule) in self.submodules.iter() {
-            submodule.db.update(|tx| tx.clear())?;
+            submodule.db.clear()?;
         }
 
         let storage_interval = {
@@ -4896,24 +5079,13 @@ impl StorageModule {
                 .expect("Failed to create new interval, should never happen as interval is empty!");
             storage_interval
         };
-        // Publish the epoch with the mask clear. A rewrite that already read
-        // the old map fails its epoch check and does not restore that mask.
-        {
-            let mut disk = self.lock_interval_disk();
-            self.interval_image_epoch.fetch_add(1, Ordering::SeqCst);
-            disk.mask = IntervalMask::new();
-            disk.dirty.clear();
-        }
         #[cfg(test)]
         self.inject_sync_failure(SyncFailurePoint::AfterResetClear)?;
 
         // Not `write_intervals_to_submodules`: that waits for the lane, and
         // the lane needs `sync_in_progress`, which this call holds.
-        // Always replace the files. A lane rewrite may already hold the file
-        // lock with a pre-reset snapshot; this waits for that lock and writes
-        // `Uninitialized` after it.
-        self.persist_intervals_authoritative(true)
-            .wrap_err("Could not update submodule interval files")?;
+        self.persist_intervals_to_db_locked(sync)
+            .wrap_err("Could not update submodule chunk intervals")?;
         // A body drain can pass the first clear, pack, and insert `Data`
         // after this map is `Uninitialized`. `commit_packed` does not read
         // the map. Drop that insert. Leave `data_writes_paused` alone: a
@@ -4992,9 +5164,9 @@ impl StorageModule {
         let mut state = self.assignment_state.write().unwrap();
         #[cfg(test)]
         self.note_sync_lock_probe();
-        let _sync = self.lock_sync();
+        let sync = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        self.reset_in_sync(&mut state, next, update_height, true)
+        self.reset_in_sync(&sync, &mut state, next, update_height, true)
     }
 
     /// Replace the RocksDB packing record with the one the file now records.
@@ -5016,12 +5188,13 @@ impl StorageModule {
     /// assignment write lock and `sync_in_progress`.
     fn reset_in_sync(
         &self,
+        sync: &std::sync::MutexGuard<'_, ()>,
         state: &mut ModuleAssignmentState,
         next: Option<PartitionAssignment>,
         update_height: u64,
         may_stamp: bool,
     ) -> eyre::Result<Interval<PartitionChunkOffset>> {
-        let interval = self.wipe_for_reset_in_sync(state, false)?;
+        let interval = self.wipe_for_reset_in_sync(sync, state, false)?;
         self.store_assignment(state, next, update_height, may_stamp)?;
         // The reset marker is still set, so this replaces a packing record
         // that belonged to the old assignment. A crash before this returns
@@ -5184,9 +5357,9 @@ impl StorageModule {
     ) -> Result<Interval<PartitionChunkOffset>, DriveFault> {
         #[cfg(test)]
         self.note_sync_lock_probe();
-        let _sync = self.lock_sync();
+        let sync = self.lock_sync();
         let _abort = AbortOnTransitionPanic(self);
-        match self.reset_in_sync(state, next, height, stamp_v2) {
+        match self.reset_in_sync(&sync, state, next, height, stamp_v2) {
             Ok(interval) => Ok(interval),
             Err(cause) => self.drive_fault_under_lock(self.drive_fault(operation, cause)),
         }
@@ -5493,11 +5666,34 @@ impl StorageModule {
     fn durable_query(&self, force: bool, batch_ingress: bool) -> DurableDeferQuery {
         let interval = self.min_durable_interval();
         let last = self.load_last_durable_at();
+        let (oldest_fresh, pending_bytes) = {
+            let pending = self.pending_writes.read().unwrap();
+            (
+                pending.oldest_fresh_queued_at(),
+                pending.deferral_pending_bytes(),
+            )
+        };
+        let since_last = last.map(|last| {
+            let mut waited = last.elapsed();
+            // A leftover fresh chunk queued before the last durable point (e.g.
+            // the 65th run after a 64-run capped window stamped `last_durable_at`)
+            // must not be pushed through a second full durability interval.
+            // Uncovered retries are excluded so they wait a normal interval
+            // rather than spinning immediate durable points.
+            if !interval.is_zero()
+                && waited < interval
+                && let Some(oldest) = oldest_fresh
+                && oldest < last
+            {
+                waited = waited.max(oldest.elapsed());
+            }
+            waited
+        });
         DurableDeferQuery {
             force,
             interval,
-            since_last: last.map(|last| last.elapsed()),
-            pending_bytes: self.pending_write_bytes(),
+            since_last,
+            pending_bytes,
             ceiling_bytes: self.pending_memory_ceiling_bytes(),
             headroom_bytes: self.durable_headroom_bytes(),
             headroom_open: self.headroom_open.load(Ordering::Relaxed),
@@ -5531,6 +5727,7 @@ impl StorageModule {
             .written_ahead
             .values()
             .map(|ahead| ahead.parked_at)
+            .chain(pending.queued_at.values().copied())
             .min()
             .unwrap_or_else(Instant::now);
         let ingress = batch_ingress
@@ -5540,6 +5737,100 @@ impl StorageModule {
                 .any(|ahead| ahead.priority == disk_lane::WritePriority::Ingress);
         drop(pending);
         (ingress && opened.saturating_duration_since(last) >= interval).then(|| opened.elapsed())
+    }
+
+    /// Remaining wait before a small packed write that would need a write-ahead
+    /// RocksDB WAL sync should flush on the disk lane.
+    ///
+    /// When `min_durable_interval_ms > 0` and the lane is inside an active
+    /// deferral window (within `interval` of `last_durable_at`, or while an
+    /// ingress gather window is already open in `written_ahead`), flushing 1-2
+    /// `Data` chunks per pass forces a `sync = true` WAL fsync on every tiny
+    /// `pwrite`. Holding small runs in `pending.chunks` until the durable point
+    /// is due, a full run / sync threshold / headroom line is reached, or an
+    /// explicit flush runs coalesces both the write-ahead WAL sync and the
+    /// `pwrite` without increasing memory usage or durable latency.
+    fn deferred_write_window_remaining(&self, pending: &PendingWrites) -> Option<Duration> {
+        if !self.disk.lane_running() {
+            return None;
+        }
+        let interval = self.min_durable_interval();
+        if interval.is_zero() {
+            return None;
+        }
+        // Only hold writes that pay a write-ahead WAL sync (`Data` overwrites).
+        // `Uninitialized -> Entropy` packing performs zero write-ahead WAL syncs
+        // and keeps streaming immediately.
+        if !pending
+            .values()
+            .any(|(_, chunk_type)| *chunk_type == ChunkType::Data)
+        {
+            return None;
+        }
+        let threshold = self.config.node_config.storage.num_writes_before_sync;
+        let fresh_count = pending.fresh_len();
+        if fresh_count as u64 >= threshold || fresh_count >= disk_lane::INFLIGHT_WRITES {
+            return None;
+        }
+        let chunk = self.config.consensus.chunk_size.max(1);
+        if fresh_count > 0
+            && self.has_full_write_run(pending, disk_lane::WRITE_RUN_MAX_BYTES.max(chunk))
+        {
+            return None;
+        }
+        let oldest_queued = pending.oldest_fresh_queued_at();
+        if let Some(oldest) = oldest_queued
+            && oldest.elapsed() >= interval
+        {
+            return None;
+        }
+        let last = self.load_last_durable_at()?;
+        let since_last = last.elapsed();
+        // After an idle stretch with nothing parked yet, let the first write
+        // pwrite into `written_ahead` so it opens the ingress gather window.
+        if since_last >= interval && pending.written_ahead.is_empty() {
+            return None;
+        }
+        let batch_ingress = pending.iter().any(|(offset, state)| {
+            pending.priority_of(offset, state.1) == disk_lane::WritePriority::Ingress
+        });
+        let gather_age = if since_last >= interval {
+            let opened = pending
+                .written_ahead
+                .values()
+                .map(|ahead| ahead.parked_at)
+                .min()?;
+            let ingress = batch_ingress
+                || pending
+                    .written_ahead
+                    .values()
+                    .any(|ahead| ahead.priority == disk_lane::WritePriority::Ingress);
+            (ingress && opened.saturating_duration_since(last) >= interval)
+                .then(|| opened.elapsed())
+        } else {
+            None
+        };
+        let query = DurableDeferQuery {
+            force: false,
+            interval,
+            since_last: Some(since_last),
+            pending_bytes: pending.deferral_pending_bytes(),
+            ceiling_bytes: self.pending_memory_ceiling_bytes(),
+            headroom_bytes: self.durable_headroom_bytes(),
+            headroom_open: self.headroom_open.load(Ordering::Relaxed),
+            recall_flush_owed: self.disk.recall_flush_is_owed(),
+            gather_age,
+        };
+        let decision = durable_point_decision(query);
+        if decision.cause.is_some() {
+            return None;
+        }
+        let waited = query.gather_age.or(query.since_last)?;
+        let mut remaining = interval.saturating_sub(waited);
+        if let Some(oldest) = oldest_queued {
+            remaining = remaining.min(interval.saturating_sub(oldest.elapsed()));
+        }
+        (!remaining.is_zero()).then_some(remaining)
     }
 
     fn durable_cause(&self, force: bool) -> Option<DurablePointCause> {
@@ -5642,7 +5933,7 @@ impl StorageModule {
         let Some(cause) = self.durable_cause(false) else {
             return Ok(());
         };
-        self.finish_durable_point(false, &[], Vec::new(), &BTreeSet::new(), cause)
+        self.finish_durable_point(&[], &BTreeSet::new(), cause)
     }
 
     fn park_written_ahead(
@@ -5761,20 +6052,18 @@ impl StorageModule {
         Ok(())
     }
 
-    /// Fdatasync, presence commit, interval completion, then drop the fence.
+    /// Fdatasync, atomic presence + chunk-interval commit, then drop the fence.
     /// `write_batch` was pwritten by this call. Parked bytes from earlier
     /// windows join the same point. The caller holds `sync_in_progress`.
     /// `cause` is the decision that started this point. A non-empty point
     /// counts once, after the sync succeeds.
     fn finish_durable_point(
         &self,
-        force: bool,
         write_batch: &[(
             PartitionChunkOffset,
             (ChunkBytes, ChunkType),
             disk_lane::WritePriority,
         )],
-        mut runs: Vec<WriteRun>,
         touched_starts: &BTreeSet<PartitionChunkOffset>,
         cause: DurablePointCause,
     ) -> eyre::Result<()> {
@@ -5787,9 +6076,6 @@ impl StorageModule {
         let parked = !ahead.is_empty();
         let mut durable_batch = write_batch.to_vec();
         durable_batch.extend(ahead.iter().cloned());
-        let ahead_runs = self.plan_write_runs(&ahead, self.config.consensus.chunk_size.max(1));
-        runs.extend(ahead_runs);
-        let durable_runs = runs;
         let mut touched = touched_starts.clone();
         for (offset, _, _) in &ahead {
             let (interval, _) = self.get_submodule_for_offset(*offset)?;
@@ -5798,12 +6084,9 @@ impl StorageModule {
 
         // fdatasync this write batch before any row that says the chunk is
         // present. A crash after the bytes land and before that row is safe:
-        // intervals and the index still say the chunk is absent.
-        // A recall window syncs only the files it wrote.
-        // A failed sync can drop the dirty pages and the next sync can return
-        // success, so parked bytes go back on the pwrite queue. Bytes pwritten
-        // in this call are still in `pending.chunks` and are pwritten again
-        // with that queue.
+        // RocksDB chunk intervals still say `Interrupted` (reloaded as
+        // `Uninitialized`). A failed sync can drop dirty pages and the next
+        // sync can return success, so parked bytes go back on the pwrite queue.
         if let Err(error) = self.sync_touched_chunk_files(&touched) {
             error!("Failed to sync data to disk: {error}");
             super::index_read_metrics::note_chunk_fsync_failure();
@@ -5811,51 +6094,50 @@ impl StorageModule {
             return Err(error);
         }
 
-        // One durable index batch per submodule in this gap. It holds the
-        // data-path rows for the chunks just synced. A synced RocksDB write
-        // also covers registrations still waiting on group commit.
+        // One atomic durable index batch per submodule in this gap: commits
+        // presence/CRC rows AND completed chunk-type intervals together. A
+        // synced RocksDB write also covers registrations waiting on group commit.
         let index_started = Instant::now();
-        let uncovered = self.commit_presence_rows(&durable_batch)?;
+        let outcome = self.commit_presence_and_intervals(&durable_batch)?;
         // fdatasync has returned and no chunk command is in the kernel.
         // This commit is HDD-idle time on the lane thread.
         if self.disk.no_chunk_command() {
             index_read_metrics::note_disk_idle("durable_point", index_started.elapsed());
         }
-        // A proof with no covering interval was not stored. Put those offsets
-        // back to Uninitialized before the completion file is written, and
-        // leave them queued. A crash must not reload Data with no proof.
-        let skipped: BTreeSet<PartitionChunkOffset> = uncovered.into_iter().collect();
+        // Live `self.intervals` was already synced per committed submodule in
+        // `commit_presence_and_intervals` (including flipping uncovered/replaced
+        // offsets to `Uninitialized` and restoring committed parked labels).
+        let skipped: BTreeSet<PartitionChunkOffset> = outcome
+            .uncovered
+            .union(&outcome.replaced)
+            .copied()
+            .collect();
         if !skipped.is_empty() {
             index_read_metrics::note_uncovered_data_path(skipped.len() as u64);
-            let mut intervals = self
-                .intervals
-                .write()
-                .map_err(|e| eyre::eyre!("Failed to acquire write lock on intervals: {}", e))?;
-            for offset in &skipped {
-                Self::cut_then_insert_interval_if_touching(
-                    &mut intervals,
-                    *offset,
-                    ChunkType::Uninitialized,
-                );
-            }
         }
-
-        #[cfg(test)]
-        self.inject_sync_failure(SyncFailurePoint::BeforeIntervalCommit)?;
-
-        // Completions are true only after the fdatasync and the presence
-        // commit above. A batched completion waits for the persist period
-        // unless this sync was forced. Period 0 writes the live map now.
-        self.persist_interval_completion(force, &durable_runs, &touched)
-            .wrap_err("Could not update submodule interval files, if this is a component test with storage_module that drops after the test, this error is benign")?;
 
         // Remove only the exact values written by this snapshot. A concurrent
         // producer may have replaced an entry while the disk I/O was running;
         // that newer value must remain queued for the next batch. An offset
-        // whose proof was not stored stays queued with that proof.
+        // whose proof was not stored stays queued with that proof, with its
+        // retry clock refreshed and marked as an uncovered retry so it neither
+        // spins immediate durable points nor starves fresh higher-offset runs.
+        let retry_at = Instant::now();
         let mut pending = self.pending_writes.write().unwrap();
+        let retry_seq = if outcome.uncovered.is_empty() {
+            0
+        } else {
+            pending.uncovered_retry_seq = pending.uncovered_retry_seq.saturating_add(1);
+            pending.uncovered_retry_seq
+        };
         for (chunk_offset, state, _) in write_batch {
             if skipped.contains(chunk_offset) {
+                if outcome.uncovered.contains(chunk_offset)
+                    && pending.get(chunk_offset) == Some(state)
+                {
+                    pending.queued_at.insert(*chunk_offset, retry_at);
+                    pending.skipped_uncovered.insert(*chunk_offset, retry_seq);
+                }
                 continue;
             }
             if pending.get(chunk_offset) == Some(state) {
@@ -5864,6 +6146,7 @@ impl StorageModule {
                 pending.remove(chunk_offset);
                 pending.queued_at.remove(chunk_offset);
                 pending.proofs.remove(chunk_offset);
+                pending.skipped_uncovered.remove(chunk_offset);
                 if priority == Some(disk_lane::WritePriority::Ingress)
                     && let Some(pwrite_at) = pwrite_at
                 {
@@ -5873,6 +6156,15 @@ impl StorageModule {
         }
         for (chunk_offset, state, _) in &ahead {
             if skipped.contains(chunk_offset) {
+                if outcome.uncovered.contains(chunk_offset)
+                    && let Some(parked) = pending.written_ahead.get_mut(chunk_offset)
+                    && parked.bytes == state.0
+                    && parked.chunk_type == state.1
+                {
+                    parked.queued_at = retry_at;
+                    parked.parked_at = retry_at;
+                    pending.skipped_uncovered.insert(*chunk_offset, retry_seq);
+                }
                 continue;
             }
             if pending
@@ -5885,6 +6177,7 @@ impl StorageModule {
                     .remove(chunk_offset)
                     .expect("matched above");
                 pending.proofs.remove(chunk_offset);
+                pending.skipped_uncovered.remove(chunk_offset);
                 if parked.priority == disk_lane::WritePriority::Ingress
                     && let Some(pwrite_at) = parked.pwrite_at
                 {
@@ -5967,13 +6260,7 @@ impl StorageModule {
                             .iter()
                             .filter(|(offset, _)| interval.contains_point(**offset))
                             .map(|(offset, state)| {
-                                let priority = pending.priorities.get(offset).copied().unwrap_or(
-                                    match state.1 {
-                                        ChunkType::Entropy => disk_lane::WritePriority::Packing,
-                                        _ => disk_lane::WritePriority::Ingress,
-                                    },
-                                );
-                                (*offset, state.clone(), priority)
+                                (*offset, state.clone(), pending.priority_of(offset, state.1))
                             })
                             .collect();
 
@@ -5991,14 +6278,9 @@ impl StorageModule {
             pending_writes
         };
 
-        if write_batch.is_empty() {
-            if let Some(cause) = self.durable_cause(force) {
-                self.finish_durable_point(force, &[], Vec::new(), &BTreeSet::new(), cause)?;
-            }
-            return self.flush_forced_interval_completions(force);
-        }
-
-        let mut runs = if coalesce {
+        let mut runs = if write_batch.is_empty() {
+            Vec::new()
+        } else if coalesce {
             self.plan_ranked_runs(&write_batch, run_cap)
         } else {
             self.plan_write_runs(&write_batch, run_cap)
@@ -6008,9 +6290,9 @@ impl StorageModule {
         }
         if runs.is_empty() {
             if let Some(cause) = self.durable_cause(force) {
-                self.finish_durable_point(force, &[], Vec::new(), &BTreeSet::new(), cause)?;
+                self.finish_durable_point(&[], &BTreeSet::new(), cause)?;
             }
-            return self.flush_forced_interval_completions(force);
+            return Ok(());
         }
         if max_runs.is_some() {
             let kept: BTreeSet<PartitionChunkOffset> = runs
@@ -6020,8 +6302,8 @@ impl StorageModule {
             write_batch.retain(|(offset, _, _)| kept.contains(offset));
         }
 
-        // Only the submodules this batch writes. An untouched `intervals.json`
-        // stays as it was, and its `chunks.dat` is not synced again.
+        // Only the submodules this batch writes. Untouched submodules are not
+        // updated and their `chunks.dat` files are not synced again.
         let mut touched_starts = BTreeSet::new();
         for run in &runs {
             let (interval, _) = self.get_submodule_for_offset(run.start)?;
@@ -6031,41 +6313,66 @@ impl StorageModule {
         #[cfg(test)]
         self.disk.record_commit_thread();
 
-        let mut intervals = self
-            .intervals
-            .write()
-            .map_err(|e| eyre::eyre!("Failed to acquire write lock on intervals: {}", e))?;
+        let pre_flip: Vec<(PartitionChunkOffset, Option<ChunkType>)> = {
+            let mut intervals = self
+                .intervals
+                .write()
+                .map_err(|e| eyre::eyre!("Failed to acquire write lock on intervals: {}", e))?;
 
-        // The live map records this batch as Interrupted before the bytes
-        // change. An ahead span stays out of the live map: it is only an
-        // on-disk mask, so mining and migration still see Entropy.
-        for (chunk_offset, _, _) in write_batch.iter() {
-            Self::cut_then_insert_interval_if_touching(
-                &mut intervals,
-                *chunk_offset,
-                ChunkType::Interrupted,
-            );
+            // Capture pre-transition labels before marking the batch Interrupted
+            // so `persist_write_ahead` can skip offsets already Uninitialized or
+            // Interrupted in RocksDB, and restore them if the WAL sync fails.
+            let mut captured = Vec::with_capacity(write_batch.len());
+            // The live map records this batch as Interrupted before the bytes
+            // change. An ahead span stays out of the live map: it is only an
+            // on-disk mask, so mining and migration still see Entropy.
+            for (chunk_offset, _, _) in write_batch.iter() {
+                captured.push((
+                    *chunk_offset,
+                    intervals.get_at_point(*chunk_offset).copied(),
+                ));
+                Self::cut_then_insert_interval_if_touching(
+                    &mut intervals,
+                    *chunk_offset,
+                    ChunkType::Interrupted,
+                );
+            }
+            captured
+        };
+
+        if let Err(err) = self
+            .persist_write_ahead(&touched_starts, &pre_flip)
+            .wrap_err("Could not persist write-ahead Interrupted chunk intervals")
+        {
+            // No bytes were written yet. Restore the pre-flip live labels so
+            // `self.intervals` never holds `Interrupted` while RocksDB still
+            // holds `Entropy` or `Data`.
+            if let Ok(mut intervals) = self.intervals.write() {
+                for (offset, prev) in pre_flip {
+                    if let Some(prev) = prev
+                        && intervals.get_at_point(offset).copied() == Some(ChunkType::Interrupted)
+                    {
+                        Self::cut_then_insert_interval_if_touching(&mut intervals, offset, prev);
+                    }
+                }
+            }
+            return Err(err);
         }
-
-        drop(intervals);
-
-        self.persist_write_ahead(&runs, &touched_starts)
-            .wrap_err("Could not update submodule interval files, if this is a component test with storage_module that drops after the test, this error is benign")?;
 
         let len = write_batch.len();
 
-        // One capped pwrite per adjacent run. The lane keeps a few of those
-        // calls in flight. A mining recall queued between batches starts
-        // before the next batch. The hold covers the flush so an entropy
-        // read does not cut in, and it ends before this function returns.
+        // One capped pwrite per adjacent run. The lane runs up to
+        // `INFLIGHT_WRITES` in parallel; no-lane callers pass `1` to keep
+        // sequential error propagation and recall checks between runs. The hold
+        // covers the flush so an entropy read does not cut in, and it ends
+        // before this function returns.
         let _write_hold = self.disk.hold_writes();
-        if self.disk.lane_running() {
-            self.write_runs_window(&runs)?;
+        let max_inflight = if self.disk.lane_running() {
+            disk_lane::INFLIGHT_WRITES
         } else {
-            for run in &runs {
-                self.write_run(run)?;
-            }
-        }
+            1
+        };
+        self.write_runs_window(&runs, max_inflight)?;
 
         // Hold the fdatasync and the presence commit when the previous point
         // is younger than `min_durable_interval_ms` and pending bytes are
@@ -6079,7 +6386,7 @@ impl StorageModule {
             self.park_written_ahead(&write_batch);
             return Ok(());
         };
-        self.finish_durable_point(force, &write_batch, runs, &touched_starts, cause)?;
+        self.finish_durable_point(&write_batch, &touched_starts, cause)?;
 
         debug!(
             "sync_pending_chunks took {:.3}s for {} chunks",
@@ -6090,33 +6397,31 @@ impl StorageModule {
         Ok(())
     }
 
-    /// Write checksums, and data-path rows, for `write_batch`.
+    /// Atomically commit presence/CRC rows and completed chunk-type intervals
+    /// into each touched submodule's RocksDB index.
     ///
-    /// Call this only after `chunks.dat` has been fdatasync'd and before the
-    /// completion label. A data chunk stores its queued proof and the checksum
-    /// of the packed bytes. A data chunk with no queued proof keeps a proof
-    /// already stored at that offset and replaces the checksum. An entropy
-    /// chunk stores the checksum only and drops a proof. A proof with no
-    /// covering interval is not stored, and neither is its checksum. A data
-    /// snapshot whose queued body no longer matches, and that has no proof,
-    /// is not stored either: the caller puts that offset back to
-    /// `Uninitialized` and leaves the new body queued. `write_chunk` of
-    /// `Data` does not queue a proof; when the queued body still matches,
-    /// that snapshot completes as `Data`. MDBX stores proofs only. The
-    /// returned offsets were not stored.
-    fn commit_presence_rows(
+    /// Call this only after `chunks.dat` has been `fdatasync`'d. A data chunk
+    /// stores its queued proof (or preserves an existing proof on `write_chunk`)
+    /// and the checksum of the packed bytes. An entropy chunk stores the
+    /// checksum only and drops any proof. A proof with no covering interval is
+    /// not stored, and its chunk interval is recorded as `Uninitialized`. A
+    /// data snapshot whose queued body no longer matches (with no proof) is
+    /// likewise marked `Uninitialized` and left queued. Returns offsets that
+    /// were not stored.
+    fn commit_presence_and_intervals(
         &self,
         write_batch: &[(
             PartitionChunkOffset,
             (ChunkBytes, ChunkType),
             disk_lane::WritePriority,
         )],
-    ) -> eyre::Result<Vec<PartitionChunkOffset>> {
-        let mut by_start: BTreeMap<PartitionChunkOffset, Vec<PackedOffsetRow>> = BTreeMap::new();
-        let mut replaced = Vec::new();
-        // Entropy rows carry no proof. A data row from `write_chunk` also
-        // has no proof, and that row must keep the path already stored.
-        let mut entropy_offsets: BTreeSet<PartitionChunkOffset> = BTreeSet::new();
+    ) -> eyre::Result<CommitPresenceOutcome> {
+        type SubmoduleBatch = (
+            Vec<PackedOffsetRow>,
+            BTreeMap<PartitionChunkOffset, ChunkIntervalType>,
+        );
+        let mut by_start: BTreeMap<PartitionChunkOffset, SubmoduleBatch> = BTreeMap::new();
+        let mut replaced = BTreeSet::new();
         {
             let pending = self.pending_writes.read().unwrap();
             for (offset, (bytes, chunk_type), _) in write_batch {
@@ -6124,6 +6429,9 @@ impl StorageModule {
                     continue;
                 }
                 let (interval, submodule) = self.get_submodule_for_offset(*offset)?;
+                let entry = by_start
+                    .entry(PartitionChunkOffset(*interval.start()))
+                    .or_default();
                 let mut proof = if *chunk_type == ChunkType::Data {
                     pending.proofs.get(offset).map(|(_, path)| path.clone())
                 } else {
@@ -6131,10 +6439,7 @@ impl StorageModule {
                 };
                 // `write_chunk` does not queue a proof. Replacing the row
                 // with a checksum alone would delete a proof stored earlier.
-                if *chunk_type == ChunkType::Data
-                    && proof.is_none()
-                    && submodule.db.stores_offset_crc()
-                {
+                if *chunk_type == ChunkType::Data && proof.is_none() {
                     proof = submodule
                         .db
                         .view(|tx| tx.get_offset_meta(*offset))?
@@ -6147,85 +6452,147 @@ impl StorageModule {
                     && proof.is_none()
                     && !Self::queued_body_matches(&pending, *offset, bytes, *chunk_type)
                 {
-                    replaced.push(*offset);
+                    replaced.insert(*offset);
+                    entry.1.insert(*offset, ChunkIntervalType::Uninitialized);
                     continue;
                 }
-                if *chunk_type == ChunkType::Entropy {
-                    entropy_offsets.insert(*offset);
-                }
-                by_start
-                    .entry(PartitionChunkOffset(*interval.start()))
-                    .or_default()
-                    .push(PackedOffsetRow {
-                        offset: *offset,
-                        crc: Some(chunk_crc::checksum(bytes)),
-                        proof,
-                    });
+                entry.0.push(PackedOffsetRow {
+                    offset: *offset,
+                    crc: Some(chunk_crc::checksum(bytes)),
+                    proof,
+                });
+                entry.1.insert(*offset, chunk_type_to_db(*chunk_type));
             }
         }
         // The copies are no longer tied to `pending`. A test can run `reset`
         // in this gap. The caller still holds `sync_in_progress`.
         #[cfg(test)]
-        if !by_start.is_empty() {
+        if by_start.values().any(|(rows, _)| !rows.is_empty()) {
             self.wait_if_sync_paused(SyncPausePoint::AfterPresenceCopy);
         }
-        let mut uncovered = replaced;
-        for (start, rows) in by_start {
-            let (_, submodule) = self.get_submodule_for_offset(start)?;
-            // MDBX-SUBMODULE-INDEX: delete this arm. MDBX stores proofs only and drops an entropy path.
-            if !submodule.db.stores_offset_crc() {
-                // MDBX stores proofs only. An entropy row has no proof.
-                // Leaving the previous data path would serve those bytes
-                // under it. Drop that path. A data row with no proof is
-                // `write_chunk`: it does not replace the stored path. A data
-                // row that has a proof still commits it. The tx interval stays.
-                let drops: Vec<(PartitionChunkOffset, PartitionChunkOffset)> = rows
-                    .iter()
-                    .filter(|row| entropy_offsets.contains(&row.offset))
-                    .map(|row| (row.offset, row.offset))
-                    .collect();
-                if !drops.is_empty() {
-                    submodule.db.drop_presence_in_ranges(&drops)?;
-                }
-                let proved: Vec<_> = rows.into_iter().filter(|row| row.proof.is_some()).collect();
-                if proved.is_empty() {
-                    continue;
-                }
-                let missed = submodule
-                    .db
-                    .update(|tx| tx.write_packed_offset_rows(proved))?;
-                uncovered.extend(missed);
-                continue;
-            }
-            // A written checksum can close a gap only while some checksum
-            // submodule is still incomplete, and only at or after the
-            // recorded hole in that submodule. A write before the hole
-            // stores `crc: Some` and does not open a hole in the prefix, so
-            // the latch stays set. No recorded hole: any checksum write may
-            // settle the module. Once every such submodule is complete, a
-            // write does not open a gap, so the latch stays set.
-            // `clear_chunk_crc_complete` arms the next scan.
-            let scan_still_open = self.submodules.iter().any(|(_, submodule)| {
-                submodule.db.stores_offset_crc() && !submodule.crc_complete.load(Ordering::SeqCst)
-            });
+        #[cfg(test)]
+        let split_for_interval_fail = self
+            .has_armed_sync_failure(SyncFailurePoint::BeforeIntervalCommit)
+            || self.has_armed_sync_failure(SyncFailurePoint::BeforeIntervalImageCommit);
+        #[cfg(not(test))]
+        let split_for_interval_fail = false;
+
+        let mut uncovered = BTreeSet::new();
+        for (start, (rows, mut labels)) in by_start {
+            let (submodule_interval, submodule) = self.get_submodule_for_offset(start)?;
+            let scan_still_open = self
+                .submodules
+                .iter()
+                .any(|(_, submodule)| !submodule.crc_complete.load(Ordering::SeqCst));
             if !rows.is_empty()
                 && scan_still_open
                 && self.checksum_write_can_close_crc_gap(start, &rows)
             {
                 self.crc_scan_done.store(false, Ordering::SeqCst);
             }
-            let missed = submodule
-                .db
-                .update(|tx| tx.write_packed_offset_rows(rows))?;
+            if split_for_interval_fail {
+                let missed = submodule
+                    .db
+                    .update(|tx| tx.write_packed_offset_rows(rows))?;
+                uncovered.extend(missed);
+                continue;
+            }
+            let missed = match submodule.db.update(|tx| {
+                let missed = if rows.is_empty() {
+                    Vec::new()
+                } else {
+                    tx.write_packed_offset_rows(rows)?
+                };
+                for offset in &missed {
+                    labels.insert(*offset, ChunkIntervalType::Uninitialized);
+                }
+                let spans = Self::coalesce_label_map(&labels);
+                tx.set_chunk_interval_spans(&spans)?;
+                Ok(missed)
+            }) {
+                Ok(missed) => missed,
+                Err(err) => {
+                    // A failed completion commit has an uncertain durable
+                    // outcome (e.g. a WAL write error that may replay later).
+                    // Invalidate cached fences for this submodule so no later
+                    // write assumes an old `Interrupted` fence still stands.
+                    let _ = recover_mutex(&self.write_ahead_fenced).cut(*submodule_interval);
+                    return Err(err);
+                }
+            };
+            // Sync live `self.intervals` immediately upon each submodule's
+            // commit (lock order: `sync_in_progress -> intervals`). In a split
+            // store, if a later submodule fails, already-committed submodules
+            // keep their live labels in sync with RocksDB (so e.g. a parked
+            // retry that committed durable `Data` cannot stay live
+            // `Uninitialized` and let a later overwrite skip its WAL fence).
+            {
+                let mut intervals = self
+                    .intervals
+                    .write()
+                    .map_err(|e| eyre::eyre!("Failed to acquire write lock on intervals: {}", e))?;
+                for (&offset, &kind) in &labels {
+                    let live_type = chunk_type_from_db(kind);
+                    if intervals.get_at_point(offset).copied() != Some(live_type) {
+                        Self::cut_then_insert_interval_if_touching(
+                            &mut intervals,
+                            offset,
+                            live_type,
+                        );
+                    }
+                }
+            }
+            {
+                let mut fenced = recover_mutex(&self.write_ahead_fenced);
+                let mut unpersisted = recover_mutex(&self.unpersisted_uninitialized);
+                for &offset in labels.keys() {
+                    let point = ii(offset, offset);
+                    let _ = fenced.cut(point);
+                    let _ = unpersisted.cut(point);
+                }
+            }
             uncovered.extend(missed);
         }
-        Ok(uncovered)
+        #[cfg(test)]
+        if split_for_interval_fail {
+            self.inject_sync_failure(SyncFailurePoint::BeforeIntervalCommit)?;
+            self.inject_sync_failure(SyncFailurePoint::BeforeIntervalImageCommit)?;
+        }
+        Ok(CommitPresenceOutcome {
+            uncovered,
+            replaced,
+        })
     }
 
-    /// Write each submodule's slice of the live interval map.
+    fn coalesce_label_map(
+        labels: &BTreeMap<PartitionChunkOffset, ChunkIntervalType>,
+    ) -> Vec<(
+        PartitionChunkOffset,
+        PartitionChunkOffset,
+        ChunkIntervalType,
+    )> {
+        let mut spans: Vec<(
+            PartitionChunkOffset,
+            PartitionChunkOffset,
+            ChunkIntervalType,
+        )> = Vec::new();
+        for (&offset, &kind) in labels {
+            if let Some(last) = spans.last_mut()
+                && last.2 == kind
+                && last.1.0.checked_add(1) == Some(offset.0)
+            {
+                last.1 = offset;
+                continue;
+            }
+            spans.push((offset, offset, kind));
+        }
+        spans
+    }
+
+    /// Write each submodule's slice of the live interval map into RocksDB.
     /// An empty slice is stored as one `Uninitialized` span covering that submodule.
     pub fn write_intervals_to_submodules(&self) -> eyre::Result<()> {
-        // A running lane writes the files itself. This caller waits. A stopped
+        // A running lane persists intervals itself. This caller waits. A stopped
         // lane, and the lane thread, write here.
         if self.disk.lane_running()
             && !self.disk.on_lane_thread()
@@ -6233,682 +6600,203 @@ impl StorageModule {
         {
             return Ok(());
         }
-        self.persist_intervals_authoritative(false)
+        self.persist_intervals_to_db()
     }
 
-    fn intervals_persist_period(&self) -> Duration {
-        Duration::from_secs(self.config.node_config.storage.intervals_persist_secs)
-    }
-
-    /// `0` keeps both `intervals.json` rewrites on every sync.
-    fn intervals_batched(&self) -> bool {
-        self.config.node_config.storage.intervals_persist_secs > 0
-    }
-
-    fn interval_flush_suppressed(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.suppress_interval_flush.load(Ordering::Relaxed)
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
-    }
-
-    #[cfg(test)]
-    fn suppress_interval_flush_for_test(&self) {
-        self.suppress_interval_flush.store(true, Ordering::Relaxed);
-    }
-
-    fn lock_interval_disk(&self) -> std::sync::MutexGuard<'_, IntervalDisk> {
-        recover_mutex(&self.interval_disk)
-    }
-
-    fn load_interval_image_epoch(&self) -> u64 {
-        self.interval_image_epoch.load(Ordering::SeqCst)
-    }
-
-    fn lock_interval_publish(&self) -> std::sync::MutexGuard<'_, ()> {
-        recover_mutex(&self.interval_publish)
-    }
-
-    fn load_crc_cut_epoch(&self) -> u64 {
-        self.crc_cut_epoch.load(Ordering::SeqCst)
-    }
-
-    fn load_publish_generation(&self) -> u64 {
-        self.publish_generation.load(Ordering::SeqCst)
-    }
-
-    /// `false` when `reset` published a newer map after this snapshot was taken.
-    /// The caller must not replace the file or restore that snapshot's mask.
-    fn interval_snapshot_current(&self, snapshot_epoch: u64) -> bool {
-        let current = snapshot_epoch == self.load_interval_image_epoch();
-        if !current {
-            debug!("skipping interval rewrite snapshotted before reset");
-        }
-        current
-    }
-
-    /// `false` when a checksum cut published after this snapshot was copied.
-    /// The caller must not commit the pre-cut image or clear `dirty`.
-    fn crc_cut_snapshot_current(&self, snapshot_crc_epoch: u64) -> bool {
-        let current = snapshot_crc_epoch == self.load_crc_cut_epoch();
-        if !current {
-            debug!("skipping interval rewrite snapshotted before a checksum cut");
-        }
-        current
-    }
-
-    /// `false` when rollback published a newer map after this snapshot was copied.
-    /// The caller must not commit the pre-rollback image or clear `dirty`.
-    fn publish_snapshot_current(&self, snapshot_publish: u64) -> bool {
-        let current = snapshot_publish == self.load_publish_generation();
-        if !current {
-            debug!("skipping interval rewrite snapshotted before rollback");
-        }
-        current
-    }
-
-    fn interval_image_acceptable(
-        &self,
-        snapshot_epoch: u64,
-        snapshot_crc_epoch: u64,
-        snapshot_publish: u64,
-    ) -> bool {
-        self.interval_snapshot_current(snapshot_epoch)
-            && self.crc_cut_snapshot_current(snapshot_crc_epoch)
-            && self.publish_snapshot_current(snapshot_publish)
-    }
-
-    /// Time until a dirty completion may be rewritten. `None` when batching
-    /// is off, the flush is suppressed, or nothing is waiting.
-    fn interval_flush_remaining(&self) -> Option<Duration> {
-        if !self.intervals_batched() || self.interval_flush_suppressed() {
-            return None;
-        }
-        let period = self.intervals_persist_period();
-        let disk = self.lock_interval_disk();
-        if disk.dirty.is_empty() {
-            return None;
-        }
-        let mut soonest: Option<Duration> = None;
-        for start in &disk.dirty {
-            let elapsed = disk
-                .last_completion
-                .get(start)
-                .map(Instant::elapsed)
-                .unwrap_or(period);
-            let remain = period.saturating_sub(elapsed);
-            soonest = Some(match soonest {
-                Some(current) => current.min(remain),
-                None => remain,
-            });
-        }
-        soonest
-    }
-
-    fn flush_forced_interval_completions(&self, force: bool) -> eyre::Result<()> {
-        if force {
-            self.flush_interval_completions_locked(true)?;
-        }
-        Ok(())
-    }
-
-    /// Store `Interrupted` for this batch before chunk bytes change.
+    /// Store `Interrupted` in RocksDB for this batch before chunk bytes change.
     ///
-    /// Period `0` rewrites the live map, which is already `Interrupted` for
-    /// the batch. Offsets parked by an earlier point are stored as
-    /// `Interrupted` too. A positive period also marks up to
-    /// [`INTERVAL_WRITE_AHEAD_BYTES`] of following `Uninitialized` in the
-    /// same submodule. That ahead range is not written
-    /// into the live map. The mask is updated only after the file replace
-    /// succeeds, or immediately when the file already has those labels.
+    /// Offsets whose pre-transition state is already `Uninitialized` or
+    /// `Interrupted` in RocksDB (or already covered by `write_ahead_fenced`)
+    /// need no crash fence and perform zero WAL syncs — notably every
+    /// `Uninitialized -> Entropy` packing batch.
     ///
-    /// When nothing follows the batch to mark (an `Entropy` overwrite, or the
-    /// submodule end), the batch is appended to `mid_write_intervals.json`
-    /// and fsynced instead, and the mask is updated after that append.
-    /// `intervals.json` is not rewritten, its pending completions keep
-    /// waiting for the persist period, and the live map is not cloned. A span
-    /// the mask or that log already holds skips the append, as
-    /// [`Self::runs_covered`] does.
+    /// When at least one offset in the batch requires a fence, any additional
+    /// `Entropy`/`Data` offsets already queued in `pending_writes.chunks` are
+    /// coalesced into the same synced RocksDB write (without mutating their
+    /// live `self.intervals` label) so multi-window bursts share one WAL sync.
+    ///
+    /// A crash during `pwrite`, before `fdatasync`, or before the durable-point
+    /// RocksDB commit reloads these offsets as `Uninitialized` and reconciles
+    /// any stale presence or placement rows.
     fn persist_write_ahead(
         &self,
-        runs: &[WriteRun],
-        touched: &BTreeSet<PartitionChunkOffset>,
+        touched_starts: &BTreeSet<PartitionChunkOffset>,
+        pre_flip: &[(PartitionChunkOffset, Option<ChunkType>)],
     ) -> eyre::Result<()> {
-        if !self.intervals_batched() {
-            return self.write_intervals_files(Some(touched), None);
+        // Check each touched submodule's sticky WAL failure latch BEFORE any
+        // `pwrite`, including the zero-WAL fast path, so a read-only index
+        // never permits unfenced writes into `chunks.dat`.
+        for &sub_start in touched_starts {
+            let (_, submodule) = self.get_submodule_for_offset(sub_start)?;
+            submodule.db.ensure_writable()?;
         }
-        let snapshot_mid_seq = self.load_mid_write_seq();
-        if self.append_write_ahead_if_unextended(runs)? {
-            return Ok(());
-        }
-        // Read both epochs and the publish generation before the map. A later
-        // reset fails this snapshot instead of letting it put the old mask
-        // back. A checksum cut fails it the same way, without using
-        // `interval_image_epoch`: that bump would take the success return
-        // below and skip this `Interrupted` mark. The publish generation is
-        // not part of that early return for the same reason. The replace
-        // further down does consult it.
-        let snapshot_epoch = self.load_interval_image_epoch();
-        let snapshot_crc_epoch = self.load_crc_cut_epoch();
-        let snapshot_publish = self.load_publish_generation();
-        // The file already says Interrupted for a covered batch. Return before
-        // cloning the interval map: that clone is the whole fragment list, and
-        // this runs on the durable-point path. The lock is not held across the
-        // clone below.
-        {
-            let disk = self.lock_interval_disk();
-            if !self.interval_snapshot_current(snapshot_epoch)
-                || Self::runs_covered(&disk.mask, runs)
-            {
-                return Ok(());
-            }
-        }
-        let memory = recover_read(&self.intervals).clone();
-        let chunk = self.config.consensus.chunk_size.max(1);
-        let budget = INTERVAL_WRITE_AHEAD_BYTES / chunk;
-        let mut disk = self.lock_interval_disk();
-        if !self.interval_snapshot_current(snapshot_epoch) {
-            return Ok(());
-        }
-        let covered = Self::runs_covered(&disk.mask, runs);
-        // The file already says Interrupted for this batch. A rewrite here
-        // would only publish retired completions, and those wait for the
-        // persist period so a contiguous frontier does not rewrite every gap.
-        if covered {
-            return Ok(());
-        }
-        let mut mask = disk.mask.clone();
-        for run in runs {
-            let submodule = *self.get_submodule_for_offset(run.start)?.0;
-            Self::extend_write_ahead(&mut mask, &memory, run, submodule, budget);
-        }
-        let projection = Self::project_interval_file(&memory, &mask)?;
-        let needs_write = self.projection_differs(&disk.written, projection.as_ref(), touched);
-        if !needs_write {
-            // The file already has these Interrupted labels. Remember them so
-            // the next batch inside the span does not rewrite.
-            disk.mask = mask;
-            return Ok(());
-        }
-        drop(disk);
-        self.write_interval_image(
-            projection.as_ref(),
-            Some(touched),
-            ImageSnapshot {
-                epoch: snapshot_epoch,
-                crc_epoch: snapshot_crc_epoch,
-                publish: snapshot_publish,
-                mid_seq: snapshot_mid_seq,
-            },
-            false,
-        )?;
-        let mut disk = self.lock_interval_disk();
-        // The replace already dropped the publish lock. A cut that landed
-        // after it rewrote the file; installing this mask would claim those
-        // spans are already `Interrupted`.
-        if self.interval_image_acceptable(snapshot_epoch, snapshot_crc_epoch, snapshot_publish) {
-            disk.mask = mask;
-        }
-        Ok(())
-    }
-
-    /// Append the batch to `mid_write_intervals.json` when the look-ahead
-    /// would mark nothing past it. `true` when the batch is now covered (or
-    /// already was): the caller must not rewrite `intervals.json`. `false`
-    /// when the look-ahead extends, so the caller rewrites `intervals.json`
-    /// with the ahead span, and one rewrite covers the next pack.
-    ///
-    /// Whether the walk would mark anything is one probe per run: the point
-    /// after it. The mask and the live map are not cloned.
-    fn append_write_ahead_if_unextended(&self, runs: &[WriteRun]) -> eyre::Result<bool> {
-        let snapshot_epoch = self.load_interval_image_epoch();
-        let mut run_spans = Vec::with_capacity(runs.len());
-        for run in runs {
-            let (submodule, _) = self.get_submodule_for_offset(run.start)?;
-            let (start, end) = Self::run_bounds(run);
-            run_spans.push((*submodule, ii(start, end)));
-        }
-        // The point after each run inside its submodule, with its live label.
-        // Read before `interval_disk`: the two locks are not nested.
-        let next_points: Vec<_> = {
-            let memory = recover_read(&self.intervals);
-            run_spans
+        let mut needed: Vec<PartitionChunkOffset> = {
+            let mut fenced = recover_mutex(&self.write_ahead_fenced);
+            let unpersisted = recover_mutex(&self.unpersisted_uninitialized);
+            pre_flip
                 .iter()
-                .filter_map(|(submodule, span)| {
-                    let next = span.end().up().filter(|next| *next <= submodule.end())?;
-                    Some((next, memory.get_at_point(next).copied()))
+                .filter_map(|&(offset, prev)| {
+                    if unpersisted.contains_point(offset) {
+                        return Some(offset);
+                    }
+                    if matches!(
+                        prev,
+                        Some(ChunkType::Uninitialized | ChunkType::Interrupted)
+                    ) {
+                        // Already fenced on disk (Uninitialized/Interrupted in RocksDB).
+                        // Record in `write_ahead_fenced` so a retry after a failed
+                        // `fdatasync` (when `self.intervals` was flipped by `pwrite`
+                        // while RocksDB still holds `Uninitialized`) also skips WAL sync.
+                        fenced.insert_merge_touching_or_overlapping(ii(offset, offset));
+                        return None;
+                    }
+                    if fenced.contains_point(offset) {
+                        return None;
+                    }
+                    Some(offset)
                 })
                 .collect()
         };
-        {
-            let disk = self.lock_interval_disk();
-            if !self.interval_snapshot_current(snapshot_epoch) {
-                return Ok(true);
-            }
-            let covered = run_spans.iter().all(|(submodule, span)| {
-                disk.mask.contains_interval(*span)
-                    || disk
-                        .mid_write
-                        .get(&submodule.start())
-                        .is_some_and(|log| log.covers(*span))
-            });
-            // The stop rules of `extend_write_ahead`'s first step: a masked
-            // point, a point in this batch, no label, `Data`, or `Entropy`
-            // ends the walk before it marks anything.
-            let extends = !covered
-                && next_points.iter().any(|(next, label)| {
-                    !disk.mask.contains_point(*next)
-                        && !run_spans.iter().any(|(_, span)| span.contains_point(*next))
-                        && label.is_some_and(|label| {
-                            !matches!(label, ChunkType::Data | ChunkType::Entropy)
-                        })
-                });
-            if extends {
-                return Ok(false);
-            }
+        if needed.is_empty() {
+            return Ok(());
         }
-        let mut by_submodule: BTreeMap<PartitionChunkOffset, Vec<Interval<PartitionChunkOffset>>> =
-            BTreeMap::new();
-        for (submodule, span) in run_spans {
-            by_submodule
-                .entry(submodule.start())
-                .or_default()
-                .push(span);
-        }
-        for (start, spans) in by_submodule {
-            let (_, submodule) = self.get_submodule_for_offset(start)?;
-            // Held across the coverage check, the append, and the record, so
-            // a truncation cannot drop a span between them.
-            let path = recover_mutex(&submodule.mid_write_file);
-            let (needed, force_dir_sync) = {
-                let mut disk = self.lock_interval_disk();
-                if !self.interval_snapshot_current(snapshot_epoch) {
-                    return Ok(true);
-                }
-                // No append has succeeded since open or the last truncate, so
-                // the file's directory entry may not be durable yet.
-                let force_dir_sync = disk
-                    .mid_write
-                    .get(&start)
-                    .is_none_or(mid_write_intervals::MidWriteLog::is_empty);
-                let mut needed = Vec::new();
-                let mut rearmed = Vec::new();
-                for span in &spans {
-                    if disk.mask.contains_interval(*span) {
-                        continue;
-                    }
-                    let logged = disk
-                        .mid_write
-                        .get(&start)
-                        .is_some_and(|log| log.covers(*span));
-                    if logged {
-                        rearmed.push(*span);
-                    } else {
-                        needed.push(*span);
-                    }
-                }
-                if !rearmed.is_empty() {
-                    // The file already lists these spans. A fresh sequence
-                    // keeps a replace that read an older one from truncating
-                    // them while this write is in flight.
-                    disk.mid_write_seq += 1;
-                    let seq = disk.mid_write_seq;
-                    if let Some(log) = disk.mid_write.get_mut(&start) {
-                        log.rearm(seq, &rearmed);
-                    }
-                    for span in &rearmed {
-                        disk.mask.insert_merge_touching_or_overlapping(*span);
-                    }
-                }
-                (needed, force_dir_sync)
-            };
-            if needed.is_empty() {
-                continue;
-            }
-            let _dir_synced =
-                mid_write_intervals::append_mid_write(&path, &needed, force_dir_sync)?;
-            #[cfg(test)]
-            self.mid_write_syncs.fetch_add(1, Ordering::SeqCst);
-            let mut disk = self.lock_interval_disk();
-            disk.mid_write_seq += 1;
-            let seq = disk.mid_write_seq;
-            disk.mid_write
-                .entry(start)
-                .or_default()
-                .record(seq, &needed);
-            if self.interval_snapshot_current(snapshot_epoch) {
-                for span in &needed {
-                    disk.mask.insert_merge_touching_or_overlapping(*span);
-                }
-            }
-        }
-        Ok(true)
-    }
 
-    fn load_mid_write_seq(&self) -> u64 {
-        self.lock_interval_disk().mid_write_seq
-    }
-
-    /// Drop the appends at or below `snapshot_mid_seq` from `start`'s log.
-    /// The caller just stored an `intervals.json` image for that submodule,
-    /// copied after `snapshot_mid_seq` was read, with the mask projected
-    /// `Interrupted`, so the image covers those appends.
-    ///
-    /// A failed truncate may already have changed the file (a truncate whose
-    /// fsync failed, a rename whose directory fsync failed). The entries stay
-    /// for the next attempt, so offsets stay unpersisted, but they stop
-    /// covering writes: the next write inside them appends again.
-    fn compact_mid_write(
-        &self,
-        start: PartitionChunkOffset,
-        submodule: &StorageSubmodule,
-        snapshot_mid_seq: u64,
-    ) {
-        let due = self
-            .lock_interval_disk()
-            .mid_write
-            .get(&start)
-            .is_some_and(|log| log.has_entries_through(snapshot_mid_seq));
-        if !due {
-            return;
-        }
-        let path = recover_mutex(&submodule.mid_write_file);
-        let keep = {
-            let disk = self.lock_interval_disk();
-            let Some(log) = disk.mid_write.get(&start) else {
-                return;
-            };
-            if !log.has_entries_through(snapshot_mid_seq) {
-                return;
-            }
-            log.spans_after(snapshot_mid_seq)
+        // Coalesce any other queued packed writes that will also need an
+        // `Interrupted` fence in this durable window so subsequent runs in the
+        // same burst skip their own WAL sync. Their live label stays intact
+        // until their own `pwrite` begins, preserving PoA recall visibility.
+        let extra_queued: Vec<PartitionChunkOffset> = {
+            // Lock order: `intervals`, then `pending_writes`.
+            let intervals = self
+                .intervals
+                .read()
+                .map_err(|e| eyre::eyre!("Failed to acquire read lock on intervals: {}", e))?;
+            let pending = self.pending_writes.read().unwrap();
+            let fenced = recover_mutex(&self.write_ahead_fenced);
+            let unpersisted = recover_mutex(&self.unpersisted_uninitialized);
+            pending
+                .keys()
+                .copied()
+                .filter(|&offset| {
+                    if unpersisted.contains_point(offset) {
+                        return true;
+                    }
+                    !fenced.contains_point(offset)
+                        && matches!(
+                            intervals.get_at_point(offset).copied(),
+                            Some(ChunkType::Entropy | ChunkType::Data)
+                        )
+                })
+                .collect()
         };
-        let rewritten = mid_write_intervals::rewrite_mid_write(&path, &keep);
-        #[cfg(test)]
-        let rewritten = rewritten.and_then(|()| {
-            if self
-                .fail_next_mid_write_truncate
-                .swap(false, Ordering::SeqCst)
+        needed.extend(extra_queued);
+        needed.sort_unstable();
+        needed.dedup();
+
+        let mut by_sub: BTreeMap<
+            PartitionChunkOffset,
+            Vec<(
+                PartitionChunkOffset,
+                PartitionChunkOffset,
+                ChunkIntervalType,
+            )>,
+        > = BTreeMap::new();
+        for offset in needed {
+            let (interval, _) = self.get_submodule_for_offset(offset)?;
+            let spans = by_sub.entry(interval.start()).or_default();
+            if let Some(last) = spans.last_mut()
+                && last.1.0.checked_add(1) == Some(offset.0)
             {
-                eyre::bail!("injected mid-write truncate failure after the file changed");
+                last.1 = offset;
+            } else {
+                spans.push((offset, offset, ChunkIntervalType::Interrupted));
             }
-            Ok(())
-        });
-        let mut disk = self.lock_interval_disk();
-        let Some(log) = disk.mid_write.get_mut(&start) else {
-            return;
-        };
-        if let Err(err) = rewritten {
-            warn!(
-                storage_module.id = self.id,
-                "could not truncate {}: {err:#}",
-                mid_write_intervals::MID_WRITE_INTERVALS_FILE
-            );
-            log.distrust_through(snapshot_mid_seq);
-            return;
         }
-        log.retain_after(snapshot_mid_seq);
-        if log.is_empty() {
-            disk.mid_write.remove(&start);
-        }
-    }
-
-    /// [`Self::compact_mid_write`] for every submodule.
-    fn compact_all_mid_write(&self, snapshot_mid_seq: u64) {
-        for (interval, submodule) in self.submodules.iter() {
-            self.compact_mid_write(interval.start(), submodule, snapshot_mid_seq);
-        }
-    }
-
-    /// Drop the write-ahead mask for runs whose bytes and presence rows are
-    /// durable. The file still says `Interrupted` until a completion rewrite.
-    fn retire_write_ahead(&self, runs: &[WriteRun]) -> eyre::Result<()> {
-        if !self.intervals_batched() {
-            return Ok(());
-        }
-        let mut cuts = Vec::with_capacity(runs.len());
-        for run in runs {
-            let (start, end) = Self::run_bounds(run);
-            let submodule_start = self.get_submodule_for_offset(run.start)?.0.start();
-            cuts.push((start, end, submodule_start));
-        }
-        let mut disk = self.lock_interval_disk();
-        for (start, end, submodule_start) in cuts {
-            let _ = disk.mask.cut(ii(start, end));
-            disk.dirty.insert(submodule_start);
+        for (sub_start, spans) in by_sub {
+            let (_, submodule) = self.get_submodule_for_offset(sub_start)?;
+            submodule
+                .db
+                .update(|tx| tx.set_chunk_interval_spans(&spans))?;
+            let mut fenced = recover_mutex(&self.write_ahead_fenced);
+            let mut unpersisted = recover_mutex(&self.unpersisted_uninitialized);
+            for &(start, end, _) in &spans {
+                let span = ii(start, end);
+                fenced.insert_merge_touching_or_overlapping(span);
+                let _ = unpersisted.cut(span);
+            }
         }
         Ok(())
     }
 
-    fn persist_interval_completion(
+    /// Persist the full live interval map to each submodule's RocksDB index.
+    ///
+    /// Serialized under `sync_in_progress` so a concurrent durable point's
+    /// `Interrupted` crash fence (or a reset/rollback) can never be overwritten
+    /// by a stale snapshot taken before `fdatasync`.
+    pub(super) fn persist_intervals_to_db(&self) -> eyre::Result<()> {
+        let sync = self.lock_sync();
+        self.persist_intervals_to_db_locked(&sync)
+    }
+
+    /// Persist the full live interval map to each submodule's RocksDB index
+    /// while the caller already holds `sync_in_progress`.
+    /// Offsets still in `pending.chunks` or `pending.written_ahead` are stored
+    /// as `Interrupted` so a crash never reloads non-durable bytes as `Data`.
+    pub(super) fn persist_intervals_to_db_locked(
         &self,
-        force: bool,
-        runs: &[WriteRun],
-        touched: &BTreeSet<PartitionChunkOffset>,
+        _sync: &std::sync::MutexGuard<'_, ()>,
     ) -> eyre::Result<()> {
-        if self.intervals_batched() {
-            self.retire_write_ahead(runs)?;
-            self.flush_interval_completions_locked(force)?;
-        } else {
-            // These runs are fsynced and presence-committed. Pending still
-            // holds them until the caller drops the fence. Exclude them so
-            // the file stores the live label. Every other queued or parked
-            // offset stays `Interrupted`.
-            let durable_now = Self::offsets_in_runs(runs);
-            self.write_intervals_files(Some(touched), Some(&durable_now))?;
-        }
-        Ok(())
-    }
-
-    /// Rewrite dirty completions. `force` ignores the persist period. The
-    /// ahead mask stays, so this does not publish `Entropy` over a span that
-    /// a crash must still treat as `Uninitialized`.
-    fn flush_interval_completions_locked(&self, force: bool) -> eyre::Result<()> {
-        if self.interval_flush_suppressed() || !self.intervals_batched() {
-            return Ok(());
-        }
-        let period = self.intervals_persist_period();
-        let snapshot_epoch = self.load_interval_image_epoch();
-        let snapshot_crc_epoch = self.load_crc_cut_epoch();
-        let snapshot_publish = self.load_publish_generation();
-        let snapshot_mid_seq = self.load_mid_write_seq();
-        // Due-ness does not need the interval map. A lane pass with nothing
-        // due must not clone that map: after a crash it is the fragment list.
-        let due_starts = {
-            let disk = self.lock_interval_disk();
-            if !self.interval_snapshot_current(snapshot_epoch) {
-                return Ok(());
-            }
-            Self::due_completion_starts(&disk, &self.submodules, period, force)
-        };
-        if due_starts.is_empty() {
-            return Ok(());
-        }
-        let memory = recover_read(&self.intervals).clone();
-        let disk = self.lock_interval_disk();
-        if !self.interval_snapshot_current(snapshot_epoch) {
-            return Ok(());
-        }
-        // A reset can clear `dirty` while the map is cloned.
-        let touched = Self::due_completion_starts(&disk, &self.submodules, period, force);
-        if touched.is_empty() {
-            return Ok(());
-        }
-        let projection = Self::project_interval_file(&memory, &disk.mask)?;
-        drop(disk);
-        // The clone is done and the interval lock is released. A checksum cut
-        // can publish before this image reaches the file.
-        #[cfg(test)]
-        self.wait_if_completion_clone_paused();
-        self.write_interval_image(
-            &projection,
-            Some(&touched),
-            ImageSnapshot {
-                epoch: snapshot_epoch,
-                crc_epoch: snapshot_crc_epoch,
-                publish: snapshot_publish,
-                mid_seq: snapshot_mid_seq,
-            },
-            false,
-        )
-    }
-
-    fn due_completion_starts(
-        disk: &IntervalDisk,
-        submodules: &SubmoduleMap,
-        period: Duration,
-        force: bool,
-    ) -> BTreeSet<PartitionChunkOffset> {
-        let mut touched = BTreeSet::new();
-        for (interval, _) in submodules.iter() {
-            let start = interval.start();
-            if !disk.dirty.contains(&start) {
-                continue;
-            }
-            let due = disk
-                .last_completion
-                .get(&start)
-                .is_none_or(|then| then.elapsed() >= period);
-            if force || due {
-                touched.insert(start);
-            }
-        }
-        touched
-    }
-
-    /// Write the live map and replace the ahead mask. Offsets still in
-    /// `pending.chunks` or `pending.written_ahead` stay `Interrupted` in the
-    /// file and stay in the mask, so a later completion flush does not
-    /// publish them as `Data`. Shutdown calls this after a successful
-    /// `force_sync`, when nothing is pending, so the image equals the live
-    /// map. Reset and rollback set the live map to `Uninitialized` first.
-    ///
-    /// Lock order: `interval_image_epoch`, `intervals` (released),
-    /// `pending_writes` (released), then `interval_disk`. The locks are not
-    /// nested. `intervals` is snapshotted before `pending_writes`, so a park
-    /// that lands between the two is still projected as `Interrupted`.
-    ///
-    /// `force_replace` writes every submodule file even when the tracked image
-    /// already matches. `reset` sets it so an in-flight rewrite cannot commit
-    /// a pre-reset snapshot after this call returns.
-    fn persist_intervals_authoritative(&self, force_replace: bool) -> eyre::Result<()> {
-        if self.interval_flush_suppressed() {
-            return Ok(());
-        }
-        let snapshot_epoch = self.load_interval_image_epoch();
-        let snapshot_crc_epoch = self.load_crc_cut_epoch();
-        let snapshot_publish = self.load_publish_generation();
-        let snapshot_mid_seq = self.load_mid_write_seq();
         let mut memory = recover_read(&self.intervals).clone();
         let nondurable = self.snapshot_nondurable_offsets();
-        Self::overlay_nondurable_as_interrupted(&mut memory, &nondurable);
-        // The map copy is done. The file lock is later, inside
-        // `write_interval_image`. A test can `reset` in this gap. The pause
-        // disarms before it waits, so this call from `reset` does not stop.
-        #[cfg(test)]
-        self.wait_if_interval_image_paused();
-        {
-            let disk = self.lock_interval_disk();
-            // A snapshot from before `reset` must not clear a mask that reset,
-            // or a later write-ahead, already published.
-            if !self.interval_snapshot_current(snapshot_epoch) {
-                return Ok(());
-            }
-            if !force_replace && disk.written == memory {
-                drop(disk);
-                // The file already has this image. Remember the nondurable
-                // spans so the next batch inside them does not rewrite.
-                self.install_authoritative_mask(
-                    &nondurable,
-                    snapshot_epoch,
-                    snapshot_crc_epoch,
-                    snapshot_publish,
-                );
-                // That image covers every earlier mid-write append.
-                if self.interval_image_acceptable(
-                    snapshot_epoch,
-                    snapshot_crc_epoch,
-                    snapshot_publish,
-                ) {
-                    self.compact_all_mid_write(snapshot_mid_seq);
-                }
-                return Ok(());
-            }
+        for offset in &nondurable {
+            Self::cut_then_insert_interval_if_touching(
+                &mut memory,
+                *offset,
+                ChunkType::Interrupted,
+            );
         }
-        self.write_interval_image(
-            &memory,
-            None,
-            ImageSnapshot {
-                epoch: snapshot_epoch,
-                crc_epoch: snapshot_crc_epoch,
-                publish: snapshot_publish,
-                mid_seq: snapshot_mid_seq,
-            },
-            force_replace,
-        )?;
-        // The mask means the file already says `Interrupted`. Install it
-        // only after the replace commits. A failed replace leaves the old
-        // mask, so the next write-ahead still rewrites those spans.
-        self.install_authoritative_mask(
-            &nondurable,
-            snapshot_epoch,
-            snapshot_crc_epoch,
-            snapshot_publish,
-        );
+        let retained = self.retained_chunks.load(Ordering::Acquire);
+        let reconcile_sub_fence = |submodule_interval: Interval<PartitionChunkOffset>| {
+            let mut fenced = recover_mutex(&self.write_ahead_fenced);
+            let mut unpersisted = recover_mutex(&self.unpersisted_uninitialized);
+            let _ = fenced.cut(submodule_interval);
+            let _ = unpersisted.cut(submodule_interval);
+            for &offset in nondurable.range(submodule_interval.start()..=submodule_interval.end()) {
+                fenced.insert_merge_touching_or_overlapping(ii(offset, offset));
+            }
+        };
+        for (submodule_interval, submodule) in self.submodules.iter() {
+            #[cfg(test)]
+            self.inject_sync_failure(SyncFailurePoint::BeforeIntervalImageCommit)?;
+            let rows = if u64::from(submodule_interval.start().0) >= retained {
+                Vec::new()
+            } else {
+                let Some(slice) = Self::interval_slice(&memory, *submodule_interval) else {
+                    continue;
+                };
+                storage_intervals_to_rows(&slice)
+            };
+            if submodule.db.has_chunk_intervals_authority()?
+                && submodule.db.chunk_intervals()? == rows
+            {
+                reconcile_sub_fence(*submodule_interval);
+                continue;
+            }
+            if let Err(err) = submodule.db.update(|tx| tx.replace_chunk_intervals(&rows)) {
+                // Uncertain replacement commit: drop cached fences for this
+                // submodule while preserving `unpersisted_uninitialized`.
+                let _ = recover_mutex(&self.write_ahead_fenced).cut(*submodule_interval);
+                return Err(err);
+            }
+            // Reconcile per-submodule immediately upon commit so a failure on a
+            // subsequent submodule never leaves an already-committed submodule
+            // with stale `write_ahead_fenced` entries.
+            reconcile_sub_fence(*submodule_interval);
+        }
         Ok(())
     }
 
-    fn install_authoritative_mask(
-        &self,
-        nondurable: &BTreeSet<PartitionChunkOffset>,
-        snapshot_epoch: u64,
-        snapshot_crc_epoch: u64,
-        snapshot_publish: u64,
-    ) {
-        let mut disk = self.lock_interval_disk();
-        if !self.interval_image_acceptable(snapshot_epoch, snapshot_crc_epoch, snapshot_publish) {
-            return;
-        }
-        disk.mask = Self::mask_for_offsets(nondurable);
-        disk.dirty.clear();
-    }
-
-    /// Rewrite `intervals.json` from the live map. Offsets still queued or
-    /// parked are stored as `Interrupted`, except `durable_now`: those runs
-    /// are already fsynced and presence-committed, and pending still holds
-    /// them until the caller drops the fence. `only` limits the write to
-    /// those submodule starts. `None` rewrites every submodule. Period `0`
-    /// uses this. Batching uses [`Self::write_interval_image`] on a projection.
-    ///
-    /// Lock order matches [`Self::persist_intervals_authoritative`].
-    fn write_intervals_files(
-        &self,
-        only: Option<&BTreeSet<PartitionChunkOffset>>,
-        durable_now: Option<&BTreeSet<PartitionChunkOffset>>,
-    ) -> eyre::Result<()> {
-        let snapshot = ImageSnapshot {
-            epoch: self.load_interval_image_epoch(),
-            crc_epoch: self.load_crc_cut_epoch(),
-            publish: self.load_publish_generation(),
-            mid_seq: self.load_mid_write_seq(),
-        };
-        let mut memory = recover_read(&self.intervals).clone();
-        let mut nondurable = self.snapshot_nondurable_offsets();
-        if let Some(durable_now) = durable_now {
-            for offset in durable_now {
-                nondurable.remove(offset);
-            }
-        }
-        Self::overlay_nondurable_as_interrupted(&mut memory, &nondurable);
-        self.write_interval_image(&memory, only, snapshot, false)
-    }
-
-    /// `pending.chunks` and `pending.written_ahead`. Caller released
-    /// `intervals` first. This does not take `interval_disk`.
+    /// `pending.chunks` and `pending.written_ahead`. Caller released `intervals` first.
     fn snapshot_nondurable_offsets(&self) -> BTreeSet<PartitionChunkOffset> {
         let pending = recover_read(&self.pending_writes);
         let mut offsets = BTreeSet::new();
@@ -6917,265 +6805,6 @@ impl StorageModule {
         offsets
     }
 
-    fn overlay_nondurable_as_interrupted(
-        image: &mut StorageIntervals,
-        nondurable: &BTreeSet<PartitionChunkOffset>,
-    ) {
-        for offset in nondurable {
-            Self::cut_then_insert_interval_if_touching(image, *offset, ChunkType::Interrupted);
-        }
-    }
-
-    fn mask_for_offsets(offsets: &BTreeSet<PartitionChunkOffset>) -> IntervalMask {
-        let mut mask = IntervalMask::new();
-        for offset in offsets {
-            mask.insert_merge_touching_or_overlapping(ii(*offset, *offset));
-        }
-        mask
-    }
-
-    fn offsets_in_runs(runs: &[WriteRun]) -> BTreeSet<PartitionChunkOffset> {
-        runs.iter()
-            .flat_map(|run| run.offsets.iter().copied())
-            .collect()
-    }
-
-    /// Atomic replace of each selected submodule file. Temp names stay
-    /// `.intervals.json.*` / `intervals.json.*`. An unchanged slice is not
-    /// rewritten. A successful replace updates `written` and the completion
-    /// timer for that submodule.
-    ///
-    /// `snapshot_epoch` is the value read before `image` was copied. `reset`
-    /// bumps that epoch after it publishes `Uninitialized`. `snapshot_crc_epoch`
-    /// is the checksum-cut epoch read at the same time. `snapshot_publish` is
-    /// the publish generation read before the copy. Rollback bumps that
-    /// generation with the live-map flip. A replace whose epoch
-    /// no longer matches does not write the file and does not change `written`
-    /// or the dirty set. `Ok` here is not proof that this image was stored.
-    ///
-    /// The publish lock covers the replace. A checksum cut holds it across
-    /// its own bump and replace, so this snapshot cannot commit afterwards.
-    fn write_interval_image(
-        &self,
-        image: &StorageIntervals,
-        only: Option<&BTreeSet<PartitionChunkOffset>>,
-        snapshot: ImageSnapshot,
-        force_replace: bool,
-    ) -> eyre::Result<()> {
-        let _publish = self.lock_interval_publish();
-        self.write_interval_image_locked(image, only, snapshot, force_replace)
-    }
-
-    /// A stored or already-matching slice also truncates that submodule's
-    /// `mid_write_intervals.json` appends at or below `snapshot.mid_seq`.
-    fn write_interval_image_locked(
-        &self,
-        image: &StorageIntervals,
-        only: Option<&BTreeSet<PartitionChunkOffset>>,
-        snapshot: ImageSnapshot,
-        force_replace: bool,
-    ) -> eyre::Result<()> {
-        let ImageSnapshot {
-            epoch: snapshot_epoch,
-            crc_epoch: snapshot_crc_epoch,
-            publish: snapshot_publish,
-            mid_seq: snapshot_mid_seq,
-        } = snapshot;
-        for (submodule_interval, submodule) in self.submodules.iter() {
-            if !self.interval_image_acceptable(snapshot_epoch, snapshot_crc_epoch, snapshot_publish)
-            {
-                return Ok(());
-            }
-            let start = submodule_interval.start();
-            if only.is_some_and(|starts| !starts.contains(&start)) {
-                continue;
-            }
-            // Truncation wrote this submodule's empty file. An empty slice
-            // would otherwise be stored as `Uninitialized` over the whole span.
-            if u64::from(start.0) >= self.retained_chunks.load(Ordering::Acquire) {
-                self.lock_interval_disk().dirty.remove(&start);
-                continue;
-            }
-            let Some(slice) = Self::interval_slice_cow(image, *submodule_interval) else {
-                continue;
-            };
-            let unchanged = !force_replace && {
-                let disk = self.lock_interval_disk();
-                Self::interval_slice_cow(&disk.written, *submodule_interval).as_ref()
-                    == Some(&slice)
-            };
-            if unchanged {
-                let mut disk = self.lock_interval_disk();
-                // The epoch check and the dirty-bit clear share this lock.
-                // `reset` bumps the epoch under the same lock, so a stale
-                // snapshot cannot drop a dirty bit published after the bump.
-                if !self.interval_image_acceptable(
-                    snapshot_epoch,
-                    snapshot_crc_epoch,
-                    snapshot_publish,
-                ) {
-                    return Ok(());
-                }
-                disk.dirty.remove(&start);
-                drop(disk);
-                self.compact_mid_write(start, submodule, snapshot_mid_seq);
-                continue;
-            }
-            let path = recover_mutex(&submodule.intervals_file);
-            // `reset` bumps the epoch before it takes this file lock. A
-            // snapshot from before that bump must not replace the new image.
-            // A checksum cut bumps `crc_cut_epoch` under the publish lock
-            // this caller already holds, so a pre-cut snapshot stops here.
-            if !self.interval_image_acceptable(snapshot_epoch, snapshot_crc_epoch, snapshot_publish)
-            {
-                return Ok(());
-            }
-            #[cfg(test)]
-            self.inject_sync_failure(SyncFailurePoint::BeforeIntervalImageCommit)?;
-            let mut file = get_atomic_file(path.clone())?;
-            // `file` is a temporary file. `commit` renames it over the
-            // original after fsync, then fsyncs the directory.
-            file.write_all(serde_json::to_string(slice.as_ref())?.as_bytes())?;
-            file.commit()?;
-            drop(path);
-            let mut disk = self.lock_interval_disk();
-            if !self.interval_image_acceptable(snapshot_epoch, snapshot_crc_epoch, snapshot_publish)
-            {
-                return Ok(());
-            }
-            Self::splice_interval_slice(&mut disk.written, *submodule_interval, slice.as_ref());
-            disk.dirty.remove(&start);
-            disk.last_completion.insert(start, Instant::now());
-            drop(disk);
-            #[cfg(test)]
-            self.interval_image_commits.fetch_add(1, Ordering::SeqCst);
-            self.compact_mid_write(start, submodule, snapshot_mid_seq);
-        }
-        Ok(())
-    }
-
-    fn projection_differs(
-        &self,
-        written: &StorageIntervals,
-        projection: &StorageIntervals,
-        touched: &BTreeSet<PartitionChunkOffset>,
-    ) -> bool {
-        for (interval, _) in self.submodules.iter() {
-            if !touched.contains(&interval.start()) {
-                continue;
-            }
-            let file_slice = Self::interval_slice_cow(written, *interval);
-            let next_slice = Self::interval_slice_cow(projection, *interval);
-            if file_slice != next_slice {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn project_interval_file<'a>(
-        memory: &'a StorageIntervals,
-        mask: &IntervalMask,
-    ) -> eyre::Result<std::borrow::Cow<'a, StorageIntervals>> {
-        // An empty mask is the live map. Borrow it. One submodule per
-        // partition would otherwise clone the fragment list to copy it.
-        if mask.iter().next().is_none() {
-            return Ok(std::borrow::Cow::Borrowed(memory));
-        }
-        let mut projected = memory.clone();
-        for interval in mask.iter().copied() {
-            let _ = projected.cut(interval);
-            projected
-                .insert_merge_touching_if_values_equal(interval, ChunkType::Interrupted)
-                .map_err(|error| eyre!("failed to overlay interrupted interval: {error:?}"))?;
-        }
-        Ok(std::borrow::Cow::Owned(projected))
-    }
-
-    /// Insert `run`, then walk forward. Stop at `Data` or `Entropy`, at the
-    /// submodule boundary, when the budget is spent, or when the next point
-    /// is already masked. Do not jump the mask: that would add another
-    /// 512 MiB on every later commit and rewrite every gap. The run itself
-    /// is still inserted: those bytes are about to change. Following
-    /// `Entropy` is not marked. A crash reloads `Interrupted` as
-    /// `Uninitialized` and drops placements there, and this run did not write
-    /// those bytes. `Uninitialized` ahead is still marked: it has no packed
-    /// bytes, and one rewrite covers the next pack.
-    fn extend_write_ahead(
-        mask: &mut IntervalMask,
-        memory: &StorageIntervals,
-        run: &WriteRun,
-        submodule: Interval<PartitionChunkOffset>,
-        budget_chunks: u64,
-    ) {
-        let (start, end) = Self::run_bounds(run);
-        mask.insert_merge_touching_or_overlapping(ii(start, end));
-        let Some(mut cursor) = end.up() else {
-            return;
-        };
-        let mut remaining = budget_chunks;
-        while remaining > 0 && cursor <= submodule.end() {
-            if mask.contains_point(cursor) {
-                break;
-            }
-            let Ok((interval, chunk_type)) = memory.get_key_value_at_point(cursor) else {
-                break;
-            };
-            // Data and Entropy stay labelled. Marking them Interrupted would
-            // make a crash reload them as Uninitialized. Data bytes are
-            // already stored. Entropy can hold a placement before its bytes
-            // are replaced. Uninitialized has no packed bytes.
-            if matches!(*chunk_type, ChunkType::Data | ChunkType::Entropy) {
-                break;
-            }
-            let mut span_end = interval.end().min(submodule.end());
-            if let Some(hit) = mask.overlapping(ii(cursor, span_end)).next().copied() {
-                if hit.start() <= cursor {
-                    break;
-                }
-                let Some(before) = hit.start().down() else {
-                    break;
-                };
-                span_end = before;
-            }
-            if span_end < cursor {
-                break;
-            }
-            let span = u64::from(span_end.0 - cursor.0) + 1;
-            let take = span.min(remaining);
-            let extra = u32::try_from(take - 1).unwrap_or(u32::MAX);
-            let taken_end = PartitionChunkOffset(cursor.0.saturating_add(extra).min(span_end.0));
-            let actual = u64::from(taken_end.0 - cursor.0) + 1;
-            mask.insert_merge_touching_or_overlapping(ii(cursor, taken_end));
-            remaining -= actual;
-            let Some(next) = taken_end.up() else {
-                break;
-            };
-            cursor = next;
-        }
-    }
-
-    fn runs_covered(mask: &IntervalMask, runs: &[WriteRun]) -> bool {
-        runs.iter().all(|run| {
-            let (start, end) = Self::run_bounds(run);
-            mask.contains_interval(ii(start, end))
-        })
-    }
-
-    fn run_bounds(run: &WriteRun) -> (PartitionChunkOffset, PartitionChunkOffset) {
-        let start = run.offsets.iter().copied().min().unwrap_or(run.start);
-        let end = run.offsets.iter().copied().max().unwrap_or(run.start);
-        (start, end)
-    }
-
-    /// The submodule's slice of `image`. Empty overlap becomes one
-    /// `Uninitialized` range so the file always spans the submodule.
-    /// `None` when clipped intervals overlap.
-    ///
-    /// A map that already lies inside `range` is that slice. One submodule
-    /// per partition hits that path. [`Self::interval_slice`] clones it.
-    /// [`Self::interval_slice_cow`] borrows it. Clipping by copying the map
-    /// and rebuilding a tree is O(n log n) in the fragment count.
     fn interval_lies_within(
         image: &StorageIntervals,
         range: Interval<PartitionChunkOffset>,
@@ -7188,16 +6817,6 @@ impl StorageModule {
         }
     }
 
-    fn interval_slice_cow<'a>(
-        image: &'a StorageIntervals,
-        range: Interval<PartitionChunkOffset>,
-    ) -> Option<std::borrow::Cow<'a, StorageIntervals>> {
-        if Self::interval_lies_within(image, range) {
-            return Some(std::borrow::Cow::Borrowed(image));
-        }
-        Self::interval_slice(image, range).map(std::borrow::Cow::Owned)
-    }
-
     fn interval_slice(
         image: &StorageIntervals,
         range: Interval<PartitionChunkOffset>,
@@ -7205,7 +6824,6 @@ impl StorageModule {
         if Self::interval_lies_within(image, range) {
             return Some(image.clone());
         }
-
         let mut slice = StorageIntervals::new();
         for (interval, chunk_type) in image.overlapping(range) {
             let start = interval.start().max(range.start());
@@ -7220,153 +6838,175 @@ impl StorageModule {
         Some(slice)
     }
 
-    fn splice_interval_slice(
-        written: &mut StorageIntervals,
-        range: Interval<PartitionChunkOffset>,
-        slice: &StorageIntervals,
-    ) {
-        let _ = written.cut(range);
-        for (interval, chunk_type) in slice.iter() {
-            let _ = written.insert_merge_touching_if_values_equal(*interval, *chunk_type);
-        }
-    }
-
-    /// Raw file image. `Interrupted` stays `Interrupted` and seeds the mask.
-    /// The live map is built separately and normalizes those ranges.
-    /// With batching on, `mid_writes` seeds the same mask: the log still says
-    /// those spans are `Interrupted` until a replace folds them into
-    /// `intervals.json`. Period `0` never retires a mask span, so a log span
-    /// masked there would be projected `Interrupted` over its later durable
-    /// `Data`. Its write-ahead stores the pending batch on every sync, and
-    /// the loaded spans are already `Uninitialized` in the live map.
-    fn load_interval_disk(
-        submodules: &SubmoduleMap,
-        mid_writes: BTreeMap<PartitionChunkOffset, Vec<Interval<PartitionChunkOffset>>>,
-        batched: bool,
-    ) -> IntervalDisk {
-        let mut written = StorageIntervals::new();
-        let mut mask = IntervalMask::new();
-        let mut last_completion = BTreeMap::new();
-        let now = Instant::now();
-        for (submodule_interval, submodule) in submodules.iter() {
-            last_completion.insert(submodule_interval.start(), now);
-            let path = recover_mutex(&submodule.intervals_file);
-            let Ok(raw) = read_intervals_file(&path) else {
-                continue;
-            };
-            for (interval, chunk_type) in raw {
-                if chunk_type == ChunkType::Interrupted {
-                    mask.insert_merge_touching_or_overlapping(interval);
-                }
-                let _ = written.insert_merge_touching_if_values_equal(interval, chunk_type);
-            }
-        }
-        let mut mid_write = BTreeMap::new();
-        for (start, spans) in mid_writes {
-            if spans.is_empty() {
-                continue;
-            }
-            if batched {
-                for span in &spans {
-                    mask.insert_merge_touching_or_overlapping(*span);
-                }
-            }
-            let mut log = mid_write_intervals::MidWriteLog::default();
-            log.record(0, &spans);
-            mid_write.insert(start, log);
-        }
-        IntervalDisk {
-            written,
-            mask,
-            dirty: BTreeSet::new(),
-            last_completion,
-            mid_write,
-            mid_write_seq: 0,
-        }
-    }
-
-    /// Each submodule's `mid_write_intervals.json` spans, clipped to that
-    /// submodule. A torn tail is ignored and cut off the file.
-    fn load_mid_write_logs(
-        submodules: &SubmoduleMap,
-    ) -> eyre::Result<BTreeMap<PartitionChunkOffset, Vec<Interval<PartitionChunkOffset>>>> {
-        let mut logs = BTreeMap::new();
-        for (submodule_interval, submodule) in submodules.iter() {
-            let path = recover_mutex(&submodule.mid_write_file);
-            let spans: Vec<_> = mid_write_intervals::read_mid_write_file(&path)?
-                .into_iter()
-                .filter_map(|span| {
-                    let start = span.start().max(submodule_interval.start());
-                    let end = span.end().min(submodule_interval.end());
-                    (start <= end).then(|| ii(start, end))
-                })
-                .collect();
-            if !spans.is_empty() {
-                logs.insert(submodule_interval.start(), spans);
-            }
-        }
-        Ok(logs)
-    }
-
-    /// Relabel every listed offset `Uninitialized`. Labels outside the list,
-    /// `Entropy` placements included, stay as `intervals.json` stored them.
-    fn apply_mid_write_spans(
-        intervals: &mut StorageIntervals,
-        mid_writes: &BTreeMap<PartitionChunkOffset, Vec<Interval<PartitionChunkOffset>>>,
-        module_id: usize,
-    ) {
-        let mut applied = 0_usize;
-        for span in mid_writes.values().flatten() {
-            let _ = intervals.cut(*span);
-            let _ =
-                intervals.insert_merge_touching_if_values_equal(*span, ChunkType::Uninitialized);
-            applied += 1;
-        }
-        if applied > 0 {
-            error!(
-                "Found {applied} interrupted writes in {} for storage module {module_id}",
-                mid_write_intervals::MID_WRITE_INTERVALS_FILE
-            );
-        }
-    }
-
-    /// Merge every submodule `intervals.json` into one map.
+    /// Load every submodule's chunk-type intervals from RocksDB (importing a
+    /// legacy `intervals.json` + `mid_write_intervals.json` once before setting
+    /// `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS`, then retiring those JSON files).
     ///
-    /// `Interrupted` becomes `Uninitialized`. A file that cannot be read or
-    /// parsed returns an error that names that path.
+    /// Validation runs across ALL submodules (including out-of-range legacy
+    /// intervals/mid-write spans and whole-partition coverage) BEFORE committing
+    /// any RocksDB authority transition or deleting legacy JSON files, so a
+    /// misconfigured upgrade fails cleanly without losing the legacy files or
+    /// crash fence.
+    ///
+    /// Once `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` is set on a submodule's RocksDB
+    /// `FeatureFlags`, RocksDB is the sole authority: legacy JSON files are
+    /// never consulted again (even when an intentional full partition truncation
+    /// leaves zero interval rows).
+    ///
+    /// `Interrupted` becomes `Uninitialized`. A submodule with existing tx
+    /// placements but no stored chunk intervals is refused so open cannot
+    /// silently wipe its placements.
     fn load_intervals_from_submodules(
         submodules: &SubmoduleMap,
         module_id: usize,
+        has_resize_journal: bool,
+        retained_chunks: u64,
     ) -> eyre::Result<StorageIntervals> {
         let mut global_intervals = StorageIntervals::new();
         let mut interrupted_count = 0;
+        let mut pending_commits: Vec<(&StorageSubmodule, Vec<ChunkIntervalRow>)> = Vec::new();
 
-        for (_, submodule) in submodules.iter() {
-            let file = submodule
-                .intervals_file
-                .lock()
-                .expect("to lock the submodule intervals file mutex");
-            let submodule_intervals = read_intervals_file(&file)?;
+        // Phase 1: read and validate every submodule without mutating RocksDB
+        // or deleting legacy files.
+        for (submodule_interval, submodule) in submodules.iter() {
+            let migrated = submodule.db.has_chunk_intervals_authority()?;
+            let mut rows = submodule.db.chunk_intervals()?;
+            let truncated_empty =
+                has_resize_journal && u64::from(submodule_interval.start().0) >= retained_chunks;
 
-            for (interval, chunk_type) in submodule_intervals {
-                let set_chunk_type = match chunk_type {
+            let mut needs_commit = false;
+            if !migrated {
+                if let Some(legacy) = import_legacy_intervals_json(&submodule.path)? {
+                    rows = legacy;
+                    needs_commit = true;
+                } else if truncated_empty {
+                    pending_commits.push((submodule, Vec::new()));
+                    continue;
+                } else {
+                    // Starting from scratch labels the whole span Uninitialized,
+                    // which would drop every placement under it. Refuse if the
+                    // index already holds tx intervals.
+                    let indexed = submodule.db.view(|tx| {
+                        tx.tx_intervals_in_range(
+                            submodule_interval.start(),
+                            submodule_interval.end(),
+                        )
+                    })?;
+                    if !indexed.is_empty() {
+                        return Err(eyre!(
+                            "chunk intervals in {} are missing or empty, but the submodule index holds {} tx intervals. Starting would label the span Uninitialized and drop them. Stop the node and clear this submodule directory (index, intervals.json, chunks.dat) so it can repack.",
+                            submodule.path.display(),
+                            indexed.len()
+                        ));
+                    }
+                    let default_row = ChunkIntervalRow {
+                        start: submodule_interval.start(),
+                        end: submodule_interval.end(),
+                        chunk_type: ChunkIntervalType::Uninitialized,
+                    };
+                    rows.push(default_row);
+                    needs_commit = true;
+                }
+            } else if rows.is_empty() {
+                if truncated_empty {
+                    continue;
+                }
+                let indexed = submodule.db.view(|tx| {
+                    tx.tx_intervals_in_range(submodule_interval.start(), submodule_interval.end())
+                })?;
+                if !indexed.is_empty() {
+                    return Err(eyre!(
+                        "chunk intervals in {} are missing or empty, but the submodule index holds {} tx intervals. Starting would label the span Uninitialized and drop them. Stop the node and clear this submodule directory (index, intervals.json, chunks.dat) so it can repack.",
+                        submodule.path.display(),
+                        indexed.len()
+                    ));
+                }
+                let default_row = ChunkIntervalRow {
+                    start: submodule_interval.start(),
+                    end: submodule_interval.end(),
+                    chunk_type: ChunkIntervalType::Uninitialized,
+                };
+                rows.push(default_row);
+                needs_commit = true;
+            }
+
+            let mut saw_interrupted = false;
+            let mut normalized_rows = Vec::with_capacity(rows.len());
+            let source_kind = if migrated {
+                "chunk interval"
+            } else {
+                "legacy chunk interval"
+            };
+            for row in rows {
+                if row.start < submodule_interval.start() || row.end > submodule_interval.end() {
+                    return Err(eyre!(
+                        "{source_kind} [{}, {}] in {} lies outside configured submodule range [{}, {}]",
+                        row.start.0,
+                        row.end.0,
+                        submodule.path.display(),
+                        submodule_interval.start().0,
+                        submodule_interval.end().0,
+                    ));
+                }
+                let set_chunk_type = match chunk_type_from_db(row.chunk_type) {
                     // One summary below. A line per span stalls open when a
-                    // crash left hundreds of thousands of Interrupted points.
+                    // crash left many Interrupted points.
                     ChunkType::Interrupted => {
                         interrupted_count += 1;
+                        saw_interrupted = true;
                         ChunkType::Uninitialized
                     }
-                    ChunkType::Entropy | ChunkType::Data | ChunkType::Uninitialized => chunk_type,
+                    ChunkType::Entropy | ChunkType::Data | ChunkType::Uninitialized => {
+                        chunk_type_from_db(row.chunk_type)
+                    }
                 };
+                normalized_rows.push(ChunkIntervalRow {
+                    start: row.start,
+                    end: row.end,
+                    chunk_type: chunk_type_to_db(set_chunk_type),
+                });
                 global_intervals
-                    .insert_merge_touching_if_values_equal(interval, set_chunk_type)
+                    .insert_merge_touching_if_values_equal(ii(row.start, row.end), set_chunk_type)
                     .map_err(|error| {
                         eyre!(
-                            "failed to insert interval from {}: {error:?}. {INTERVALS_FILE_REMEDY}",
-                            file.display()
+                            "failed to insert chunk interval from {}: {error:?}",
+                            submodule.path.display()
                         )
                     })?;
             }
+            // Persist normalized `Uninitialized` rows when migrating, seeding,
+            // or when an already-migrated submodule reloaded `Interrupted` rows
+            // so a parked module does not re-log interrupted writes on every restart.
+            if needs_commit || saw_interrupted {
+                pending_commits.push((submodule, normalized_rows));
+            }
+        }
+
+        // A crash between the resize journal commit and the interval rewrite
+        // leaves the old suffix stored; the resize resume rewrites it.
+        if has_resize_journal {
+            let _ = global_intervals
+                .cut(partition_chunk_offset_ii!(
+                    u32::try_from(retained_chunks).expect("Value exceeds u32::MAX"),
+                    u32::MAX
+                ))
+                .collect::<Vec<_>>();
+        }
+
+        Self::ensure_partition_coverage(&global_intervals, retained_chunks)?;
+
+        // Phase 2: all validation passed — durably commit any migrated,
+        // normalized, or initial chunk-interval images (stamping
+        // `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS`) and retire legacy JSON files
+        // across all submodules (cleaning up stale files left by a crash right
+        // after authority commit; zero fsyncs when already absent).
+        for (submodule, commit_rows) in pending_commits {
+            submodule
+                .db
+                .update(|tx| tx.replace_chunk_intervals(&commit_rows))?;
+        }
+        for (_, submodule) in submodules.iter() {
+            retire_legacy_interval_files(&submodule.path)?;
         }
 
         if interrupted_count > 0 {
@@ -7386,7 +7026,7 @@ impl StorageModule {
     /// the index. On a checksum index, an `Entropy` span keeps a checksum-only
     /// row and drops a proof row: that checksum described data bytes, and
     /// this pass does not read `chunks.dat`. `Uninitialized` drops every row.
-    /// MDBX and schema v2 drop every non-`Data` row.
+    /// Reconcile non-`Data` presence rows: keep entropy checksums, drop everything else.
     fn reconcile_presence(
         submodules: &SubmoduleMap,
         intervals: &StorageIntervals,
@@ -7396,28 +7036,22 @@ impl StorageModule {
             if spans.is_empty() {
                 continue;
             }
-            if submodule.db.stores_offset_crc() {
-                let mut entropy = Vec::new();
-                let mut dropped = Vec::new();
-                for span in spans {
-                    if intervals.get_at_point(span.0).copied() == Some(ChunkType::Entropy) {
-                        entropy.push(span);
-                    } else {
-                        dropped.push(span);
-                    }
+            let mut entropy = Vec::new();
+            let mut dropped = Vec::new();
+            for span in spans {
+                if intervals.get_at_point(span.0).copied() == Some(ChunkType::Entropy) {
+                    entropy.push(span);
+                } else {
+                    dropped.push(span);
                 }
-                if !entropy.is_empty() {
-                    let stats = submodule.db.retain_entropy_crc_rows(&entropy)?;
-                    Self::note_reconciled(submodule, &stats, &entropy);
-                }
-                if !dropped.is_empty() {
-                    let stats = submodule.db.drop_presence_in_ranges(&dropped)?;
-                    Self::note_reconciled(submodule, &stats, &dropped);
-                }
-            // MDBX-SUBMODULE-INDEX: delete this else arm. MDBX drops every non-Data presence row. RocksDB v1 keeps an entropy checksum.
-            } else {
-                let stats = submodule.db.drop_presence_in_ranges(&spans)?;
-                Self::note_reconciled(submodule, &stats, &spans);
+            }
+            if !entropy.is_empty() {
+                let stats = submodule.db.retain_entropy_crc_rows(&entropy)?;
+                Self::note_reconciled(submodule, &stats, &entropy);
+            }
+            if !dropped.is_empty() {
+                let stats = submodule.db.drop_presence_in_ranges(&dropped)?;
+                Self::note_reconciled(submodule, &stats, &dropped);
             }
         }
         Ok(())
@@ -7445,8 +7079,8 @@ impl StorageModule {
 
     /// Finish a reset that crashed after the marker was written.
     ///
-    /// The index is cleared again. That submodule's interval file becomes
-    /// `Uninitialized` for its whole span. Then the marker is dropped.
+    /// The index is cleared and its chunk intervals reset to `Uninitialized`
+    /// atomically. Then the marker is dropped.
     fn finish_pending_resets(submodules: &SubmoduleMap) -> eyre::Result<()> {
         for (interval, submodule) in submodules.iter() {
             if !submodule.db.reset_in_progress()? {
@@ -7456,14 +7090,16 @@ impl StorageModule {
             // `clear` drops the partition binding and leaves the marker.
             submodule.db.set_chunk_crc_complete(false)?;
             submodule.crc_complete.store(false, Ordering::SeqCst);
-            submodule.db.update(|tx| tx.clear())?;
-            let path = recover_mutex(&submodule.intervals_file).clone();
-            let mut map = StorageIntervals::new();
-            map.insert_strict(*interval, ChunkType::Uninitialized)
-                .map_err(|err| eyre::eyre!("reset interval span: {err:?}"))?;
-            let mut file = get_atomic_file(&path)?;
-            file.write_all(serde_json::to_string(&map)?.as_bytes())?;
-            file.commit()?;
+            let reset_row = ChunkIntervalRow {
+                start: interval.start(),
+                end: interval.end(),
+                chunk_type: ChunkIntervalType::Uninitialized,
+            };
+            submodule.db.update(|tx| {
+                tx.clear()?;
+                tx.replace_chunk_intervals(&[reset_row])
+            })?;
+            retire_legacy_interval_files(&submodule.path)?;
             submodule.db.clear_reset_in_progress()?;
         }
         Ok(())
@@ -7598,17 +7234,21 @@ impl StorageModule {
         // Entropy-class read: mining recalls and an in-progress flush go first.
         self.disk.yield_to_recall();
         self.disk.yield_to_writes();
-        Ok(self.read_chunks_inner(chunk_range, false, true)?.0)
+        Ok(self.read_chunks_inner(chunk_range, true)?.0)
     }
 
-    fn read_chunks_inner(
+    /// Plan disk runs for `chunk_range`, snapshotting `intervals` once and
+    /// `pending_writes` once (rather than per offset). Pending chunks already
+    /// in memory are forwarded to `on_pending` and split disk runs so a hole
+    /// is never filled from the next chunk.
+    fn plan_read_runs(
         &self,
         chunk_range: Interval<PartitionChunkOffset>,
-        recall: bool,
-        check_crc: bool,
-    ) -> eyre::Result<(ChunkMap, BTreeMap<PartitionChunkOffset, OffsetMeta>)> {
-        let mut chunk_map = ChunkMap::new();
-
+        mut on_pending: impl FnMut(PartitionChunkOffset, (ChunkBytes, ChunkType)),
+    ) -> (
+        Vec<(Interval<PartitionChunkOffset>, ChunkType)>,
+        Vec<(PartitionChunkOffset, u64, ChunkType)>,
+    ) {
         // Snapshot only the relevant interval metadata. Physical reads and
         // pending-write lookups must not hold the global interval lock.
         let overlapping = self
@@ -7624,26 +7264,46 @@ impl StorageModule {
         // each chunks.dat barrier and reads at once. Any other read holds the
         // file lock across the runs on that file.
         let mut disk_runs: Vec<(PartitionChunkOffset, u64, ChunkType)> = Vec::new();
-        let mut visited: Vec<PartitionChunkOffset> = Vec::new();
+        let pending = self.pending_writes.read().unwrap();
+        let pending_empty = pending.chunks.is_empty();
 
-        for (interval, interval_chunk_type) in overlapping {
+        for &(interval, interval_chunk_type) in &overlapping {
             let start = *chunk_range.start().max(interval.start());
             let end = *chunk_range.end().min(interval.end());
+
+            if interval_chunk_type == ChunkType::Uninitialized {
+                if !pending_empty {
+                    for (&offset, (bytes, chunk_type)) in pending
+                        .chunks
+                        .range(PartitionChunkOffset(start)..=PartitionChunkOffset(end))
+                    {
+                        on_pending(offset, (bytes.clone(), *chunk_type));
+                    }
+                }
+                continue;
+            }
+
+            if pending_empty {
+                let span = partition_chunk_offset_ii!(start, end);
+                for (sub_range, _) in self.submodules.overlapping(span) {
+                    let s = *sub_range.start().max(span.start());
+                    let e = *sub_range.end().min(span.end());
+                    let len = u64::from(e - s) + 1;
+                    disk_runs.push((PartitionChunkOffset(s), len, interval_chunk_type));
+                }
+                continue;
+            }
 
             let mut run_start: Option<PartitionChunkOffset> = None;
             let mut run_len = 0_u64;
             for chunk_offset in start..=end {
                 let partition_chunk_offset = PartitionChunkOffset::from(chunk_offset);
-                visited.push(partition_chunk_offset);
-
-                let pending = self.pending_writes.read().unwrap();
                 let pending_chunk = pending
                     .get(&partition_chunk_offset)
                     .map(|(bytes, chunk_type)| (bytes.clone(), *chunk_type));
-                drop(pending);
 
-                match (pending_chunk, interval_chunk_type) {
-                    (Some(chunk_data), _) => {
+                match pending_chunk {
+                    Some(chunk_data) => {
                         // Pending bytes are still in memory. No durable crc
                         // entry exists for them yet, so this read does not
                         // check a checksum.
@@ -7655,19 +7315,9 @@ impl StorageModule {
                             ));
                             run_len = 0;
                         }
-                        chunk_map.insert(partition_chunk_offset, chunk_data);
+                        on_pending(partition_chunk_offset, chunk_data);
                     }
-                    (None, ChunkType::Uninitialized) => {
-                        if run_len > 0 {
-                            disk_runs.push((
-                                run_start.take().expect("run length has a start"),
-                                run_len,
-                                interval_chunk_type,
-                            ));
-                            run_len = 0;
-                        }
-                    }
-                    (None, _) => {
+                    None => {
                         let crosses_file = run_start.is_some_and(|start| {
                             !self.same_chunks_file(start, partition_chunk_offset)
                         });
@@ -7694,25 +7344,72 @@ impl StorageModule {
                 ));
             }
         }
+        drop(pending);
+        (overlapping, disk_runs)
+    }
 
-        let caller = if recall {
-            index_read_metrics::RECALL
-        } else {
-            index_read_metrics::caller()
-        };
-        let rows = self.read_disk_runs(&disk_runs, &mut chunk_map, recall, check_crc, caller)?;
-
-        // A chunk that landed in pending while the disk read held the file
-        // lock must win over the bytes just read.
+    /// Overlay any chunk that landed in `pending_writes` while the disk read
+    /// ran, using one lock acquisition and range queries over `overlapping`.
+    fn overlay_post_read_pending(
+        &self,
+        chunk_range: Interval<PartitionChunkOffset>,
+        overlapping: &[(Interval<PartitionChunkOffset>, ChunkType)],
+        mut on_pending: impl FnMut(PartitionChunkOffset, (ChunkBytes, ChunkType)),
+    ) {
         let pending = self.pending_writes.read().unwrap();
-        for offset in visited {
-            if let Some((bytes, chunk_type)) = pending.get(&offset) {
-                chunk_map.insert(offset, (bytes.clone(), *chunk_type));
+        if pending.chunks.is_empty() {
+            return;
+        }
+        for &(interval, _) in overlapping {
+            let start = chunk_range.start().max(interval.start());
+            let end = chunk_range.end().min(interval.end());
+            for (&offset, (bytes, chunk_type)) in pending.chunks.range(start..=end) {
+                on_pending(offset, (bytes.clone(), *chunk_type));
             }
         }
-        drop(pending);
+    }
 
+    fn read_chunks_inner(
+        &self,
+        chunk_range: Interval<PartitionChunkOffset>,
+        check_crc: bool,
+    ) -> eyre::Result<(ChunkMap, BTreeMap<PartitionChunkOffset, OffsetMeta>)> {
+        let mut chunk_map = ChunkMap::new();
+        let (overlapping, disk_runs) = self.plan_read_runs(chunk_range, |offset, data| {
+            chunk_map.insert(offset, data);
+        });
+        let caller = index_read_metrics::caller();
+        let rows = self.read_disk_runs(&disk_runs, &mut chunk_map, check_crc, caller)?;
+        // A chunk that landed in pending while the disk read held the file
+        // lock must win over the bytes just read.
+        self.overlay_post_read_pending(chunk_range, &overlapping, |offset, data| {
+            chunk_map.insert(offset, data);
+        });
         Ok((chunk_map, rows))
+    }
+
+    /// Zero-copy mining-recall read path backed by [`Self::recall_buffers`].
+    pub(super) fn read_recall_inner(
+        &self,
+        chunk_range: Interval<PartitionChunkOffset>,
+        check_crc: bool,
+    ) -> eyre::Result<(RecallBatch, BTreeMap<PartitionChunkOffset, OffsetMeta>)> {
+        let mut batch = RecallBatch::default();
+        let (overlapping, disk_runs) = self.plan_read_runs(chunk_range, |offset, data| {
+            batch.insert_overlay(offset, data);
+        });
+        let rows = self.read_recall_disk_runs(
+            &disk_runs,
+            &mut batch,
+            check_crc,
+            index_read_metrics::RECALL,
+        )?;
+        // A chunk that landed in pending while the disk read ran must win
+        // over the bytes just read (and supersedes any CRC mismatch on them).
+        self.overlay_post_read_pending(chunk_range, &overlapping, |offset, data| {
+            batch.insert_overlay(offset, data);
+        });
+        Ok((batch, rows))
     }
 
     /// True when both offsets live in the same `chunks.dat`.
@@ -7726,15 +7423,11 @@ impl StorageModule {
         left_span.start() == right_span.start()
     }
 
-    /// Read every planned run. A mining recall passes the `chunks.dat` barrier
-    /// and starts its `pread`s without waiting for in-flight writes. Any other
-    /// read takes the file lock, waits for those writes, then issues one
-    /// `pread`.
+    /// Read every planned non-recall run under the file lock.
     fn read_disk_runs(
         &self,
         runs: &[(PartitionChunkOffset, u64, ChunkType)],
         chunk_map: &mut ChunkMap,
-        recall: bool,
         check_crc: bool,
         caller: &'static str,
     ) -> eyre::Result<BTreeMap<PartitionChunkOffset, OffsetMeta>> {
@@ -7762,7 +7455,7 @@ impl StorageModule {
             });
             #[cfg(feature = "bench")]
             let file_arc = if let Some((recall_file, write_file, ..)) = &split_files {
-                if recall || runs[index].2 != ChunkType::Data {
+                if runs[index].2 != ChunkType::Data {
                     Arc::clone(recall_file)
                 } else {
                     Arc::clone(write_file)
@@ -7775,121 +7468,170 @@ impl StorageModule {
             #[cfg(feature = "bench")]
             drop(fallback);
             let mut group = Vec::new();
-            if recall {
-                // `file_arc` is the buffered descriptor. Mining recall uses
-                // `recall_direct` when that descriptor is open and the range
-                // is 4096-byte aligned. A dirty buffered page for the same
-                // range is written back by the kernel before the direct read,
-                // so `written_ahead` bytes (pwritten, not yet fdatasync'd)
-                // come back as the new bytes. `pending.chunks` is overlaid
-                // after this function returns.
-                drop(
-                    file_arc
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                let buffered = file_arc.file();
-                let direct = submodule.recall_direct.as_deref();
-                let direct_requested = self.config.node_config.storage.recall_direct_io;
+            let file = self.disk.lock_chunks(&file_arc);
+            while index < runs.len() {
+                let (start, len, chunk_type) = runs[index];
+                let (run_interval, _) = self
+                    .submodules
+                    .get_key_value_at_point(start)
+                    .expect("disk run starts at a mapped offset");
+                if *run_interval.start() != origin {
+                    break;
+                }
                 #[cfg(feature = "bench")]
-                let origin_chunks = split_files
-                    .as_ref()
-                    .map(|(_, _, _, _, origin)| *origin)
-                    .unwrap_or(0);
-                #[cfg(not(feature = "bench"))]
-                let origin_chunks = 0;
-                while index < runs.len() {
-                    let (start, len, chunk_type) = runs[index];
-                    let (run_interval, _) = self
-                        .submodules
-                        .get_key_value_at_point(start)
-                        .expect("disk run starts at a mapped offset");
-                    if *run_interval.start() != origin {
+                if let Some((recall_file, write_file, ..)) = &split_files {
+                    let run_write = chunk_type == ChunkType::Data;
+                    let opened_write = Arc::ptr_eq(&file_arc, write_file);
+                    let opened_recall = Arc::ptr_eq(&file_arc, recall_file);
+                    if run_write != opened_write || (!run_write && !opened_recall) {
                         break;
                     }
-                    read_recall_run(
-                        buffered,
-                        direct,
-                        direct_requested,
-                        start,
-                        len,
-                        chunk_type,
-                        run_interval.start(),
-                        origin_chunks,
-                        chunk_size,
-                        chunk_len,
-                        max_chunks,
-                        chunk_map,
-                        &|mode| self.record_recall_io(mode),
-                    )?;
-                    group.push((start, len, chunk_type));
-                    index += 1;
                 }
-            } else {
-                let file = self.disk.lock_chunks(&file_arc);
-                while index < runs.len() {
-                    let (start, len, chunk_type) = runs[index];
-                    let (run_interval, _) = self
-                        .submodules
-                        .get_key_value_at_point(start)
-                        .expect("disk run starts at a mapped offset");
-                    if *run_interval.start() != origin {
-                        break;
-                    }
+                let mut done = 0_u64;
+                while done < len {
+                    let n = (len - done).min(max_chunks);
+                    let piece = PartitionChunkOffset(start.0 + done as u32);
+                    let relative = *(piece - run_interval.start());
+                    let file_offset = u64::from(relative) * chunk_size;
                     #[cfg(feature = "bench")]
-                    if let Some((recall_file, write_file, ..)) = &split_files {
-                        let run_write = chunk_type == ChunkType::Data;
-                        let opened_write = Arc::ptr_eq(&file_arc, write_file);
-                        let opened_recall = Arc::ptr_eq(&file_arc, recall_file);
-                        if run_write != opened_write || (!run_write && !opened_recall) {
-                            break;
-                        }
+                    let file_offset = if chunk_type == ChunkType::Data
+                        && let Some((_, _, write_origin, write_chunks, _)) = split_files.as_ref()
+                    {
+                        split_backing::map_write_offset(
+                            *write_origin,
+                            *write_chunks,
+                            relative,
+                            chunk_size,
+                        )?
+                    } else if let Some((_, _, _, _, origin)) = split_files.as_ref() {
+                        recall_file_byte_offset(*origin, relative, chunk_size)
+                    } else {
+                        file_offset
+                    };
+                    let mut buf = vec![0_u8; n as usize * chunk_len];
+                    file.read_exact_at(&mut buf, file_offset)
+                        .wrap_err_with(|| format!("recall read at offset {piece} count {n}"))?;
+                    #[cfg(test)]
+                    self.disk.source_preads.fetch_add(1, Ordering::SeqCst);
+                    for step in 0..n {
+                        let at = step as usize * chunk_len;
+                        let off = PartitionChunkOffset(piece.0 + step as u32);
+                        chunk_map.insert(off, (buf[at..at + chunk_len].to_vec(), chunk_type));
                     }
-                    let mut done = 0_u64;
-                    while done < len {
-                        let n = (len - done).min(max_chunks);
-                        let piece = PartitionChunkOffset(start.0 + done as u32);
-                        let relative = *(piece - run_interval.start());
-                        let file_offset = u64::from(relative) * chunk_size;
-                        #[cfg(feature = "bench")]
-                        let file_offset = if chunk_type == ChunkType::Data
-                            && let Some((_, _, write_origin, write_chunks, _)) =
-                                split_files.as_ref()
-                        {
-                            split_backing::map_write_offset(
-                                *write_origin,
-                                *write_chunks,
-                                relative,
-                                chunk_size,
-                            )?
-                        } else if let Some((_, _, _, _, origin)) = split_files.as_ref() {
-                            recall_file_byte_offset(*origin, relative, chunk_size)
-                        } else {
-                            file_offset
-                        };
-                        let mut buf = vec![0_u8; n as usize * chunk_len];
-                        file.read_exact_at(&mut buf, file_offset)
-                            .wrap_err_with(|| format!("recall read at offset {piece} count {n}"))?;
-                        #[cfg(test)]
-                        self.disk.source_preads.fetch_add(1, Ordering::SeqCst);
-                        for step in 0..n {
-                            let at = step as usize * chunk_len;
-                            let off = PartitionChunkOffset(piece.0 + step as u32);
-                            chunk_map.insert(off, (buf[at..at + chunk_len].to_vec(), chunk_type));
-                        }
-                        done += n;
-                    }
-                    group.push((start, len, chunk_type));
-                    index += 1;
+                    done += n;
                 }
-                drop(file);
+                group.push((start, len, chunk_type));
+                index += 1;
             }
+            drop(file);
             // The chunk-file lock is not held. A mismatch takes the interval
             // lock, which must not nest under the file lock.
             if check_crc && self.crc_covers_file(&file_arc) {
-                // Recall still holds `begin_recall`. Confirming under
-                // `sync_in_progress` here deadlocks with `yield_to_recall`.
-                rows.extend(self.reject_settled_crc(&group, chunk_map, caller, recall)?);
+                rows.extend(self.reject_settled_crc(&group, chunk_map, caller)?);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Read every planned mining-recall run directly into pooled buffers on
+    /// `batch` without waiting for in-flight writes and without per-chunk
+    /// copies.
+    fn read_recall_disk_runs(
+        &self,
+        runs: &[(PartitionChunkOffset, u64, ChunkType)],
+        batch: &mut RecallBatch,
+        check_crc: bool,
+        caller: &'static str,
+    ) -> eyre::Result<BTreeMap<PartitionChunkOffset, OffsetMeta>> {
+        let mut rows = BTreeMap::new();
+        let chunk_size = self.config.consensus.chunk_size;
+        let chunk_len = chunk_size as usize;
+        let max_chunks = self.config.consensus.num_chunks_in_recall_range.max(1);
+        let mut index = 0;
+        while index < runs.len() {
+            let (origin_interval, submodule) = self
+                .submodules
+                .get_key_value_at_point(runs[index].0)
+                .expect("disk run starts at a mapped offset");
+            let origin = *origin_interval.start();
+            let fallback = Arc::clone(&submodule.file);
+            #[cfg(feature = "bench")]
+            let split_files = submodule.split.as_ref().map(|split| {
+                (
+                    Arc::clone(&split.recall),
+                    Arc::clone(&split.write),
+                    split.write_origin,
+                    split.write_chunks,
+                    split.recall_origin,
+                )
+            });
+            #[cfg(feature = "bench")]
+            let file_arc = if let Some((recall_file, ..)) = &split_files {
+                Arc::clone(recall_file)
+            } else {
+                Arc::clone(&fallback)
+            };
+            #[cfg(not(feature = "bench"))]
+            let file_arc = fallback;
+            #[cfg(feature = "bench")]
+            drop(fallback);
+            let mut group = Vec::new();
+            // `file_arc` is the buffered descriptor. Mining recall uses
+            // `recall_direct` when that descriptor is open and the range
+            // is 4096-byte aligned. A dirty buffered page for the same
+            // range is written back by the kernel before the direct read,
+            // so `written_ahead` bytes (pwritten, not yet fdatasync'd)
+            // come back as the new bytes. `pending.chunks` is overlaid
+            // after this function returns.
+            drop(
+                file_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let direct = submodule.recall_direct.as_ref();
+            let direct_requested = self.config.node_config.storage.recall_direct_io;
+            #[cfg(feature = "bench")]
+            let origin_chunks = split_files
+                .as_ref()
+                .map(|(_, _, _, _, origin)| *origin)
+                .unwrap_or(0);
+            #[cfg(not(feature = "bench"))]
+            let origin_chunks = 0;
+            while index < runs.len() {
+                let (start, len, chunk_type) = runs[index];
+                let (run_interval, _) = self
+                    .submodules
+                    .get_key_value_at_point(start)
+                    .expect("disk run starts at a mapped offset");
+                if *run_interval.start() != origin {
+                    break;
+                }
+                read_recall_run(
+                    self.id,
+                    &file_arc,
+                    direct,
+                    direct_requested,
+                    start,
+                    len,
+                    chunk_type,
+                    run_interval.start(),
+                    origin_chunks,
+                    chunk_size,
+                    chunk_len,
+                    max_chunks,
+                    &self.recall_buffers,
+                    &self.recall_worker,
+                    batch,
+                    &|mode| self.record_recall_io(mode),
+                )?;
+                group.push((start, len, chunk_type));
+                index += 1;
+            }
+            // The chunk-file lock is not held. Recall still holds
+            // `begin_recall`: confirming under `sync_in_progress` here
+            // deadlocks with `yield_to_recall`, so mismatches are queued.
+            if check_crc && self.crc_covers_file(&file_arc) {
+                rows.extend(self.reject_settled_crc_recall(&group, batch, caller)?);
             }
         }
         Ok(rows)
@@ -7925,21 +7667,45 @@ impl StorageModule {
     /// omits the chunk and queues it. Any other caller confirms under
     /// `sync_in_progress` before `note_crc_mismatch`. A false suspect is
     /// put back from the fresh read.
-    fn reject_settled_crc(
+    /// Snapshot unsettled offsets (`pending.chunks` or `written_ahead`) within
+    /// `[min..=max]` under a single `pending_writes` read lock. Returns `None`
+    /// in the common settled case with zero allocations.
+    fn snapshot_unsettled_in_range(
+        &self,
+        min: PartitionChunkOffset,
+        max: PartitionChunkOffset,
+    ) -> Option<HashSet<PartitionChunkOffset>> {
+        let pending = self.pending_writes.read().unwrap();
+        if pending.chunks.is_empty() && pending.written_ahead.is_empty() {
+            return None;
+        }
+        let mut unsettled = HashSet::new();
+        for &off in pending.chunks.range(min..=max).map(|(off, _)| off) {
+            unsettled.insert(off);
+        }
+        for &off in pending.written_ahead.keys() {
+            if off >= min && off <= max {
+                unsettled.insert(off);
+            }
+        }
+        (!unsettled.is_empty()).then_some(unsettled)
+    }
+
+    /// Shared CRC verification helper over `runs`. `lookup` borrows the read
+    /// bytes for each offset without copying.
+    fn scan_settled_crc_mismatches<'a>(
         &self,
         runs: &[(PartitionChunkOffset, u64, ChunkType)],
-        chunk_map: &mut ChunkMap,
         caller: &'static str,
-        recall: bool,
-    ) -> eyre::Result<BTreeMap<PartitionChunkOffset, OffsetMeta>> {
+        lookup: impl Fn(PartitionChunkOffset) -> Option<&'a [u8]>,
+    ) -> eyre::Result<(
+        BTreeMap<PartitionChunkOffset, OffsetMeta>,
+        Vec<(PartitionChunkOffset, ChunkType)>,
+    )> {
         let Some(&(first, _, _)) = runs.first() else {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), Vec::new()));
         };
         let (_, submodule) = self.get_submodule_for_offset(first)?;
-        // MDBX-SUBMODULE-INDEX: delete this arm. MDBX has no checksum to reject.
-        if !submodule.db.stores_offset_crc() {
-            return Ok(BTreeMap::new());
-        }
         let mut min = u32::MAX;
         let mut max = 0_u32;
         let mut any = false;
@@ -7955,7 +7721,7 @@ impl StorageModule {
             max = max.max(end);
         }
         if !any {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), Vec::new()));
         }
         #[cfg(test)]
         self.wait_if_crc_check_paused();
@@ -7964,6 +7730,8 @@ impl StorageModule {
         })?;
         let by_offset: BTreeMap<_, _> = stored.into_iter().collect();
         let complete = submodule.crc_complete.load(Ordering::SeqCst);
+        let unsettled =
+            self.snapshot_unsettled_in_range(PartitionChunkOffset(min), PartitionChunkOffset(max));
         let mut mismatches = Vec::new();
         for &(start, len, chunk_type) in runs {
             if !matches!(chunk_type, ChunkType::Data | ChunkType::Entropy) || len == 0 {
@@ -7971,10 +7739,10 @@ impl StorageModule {
             }
             for step in 0..len {
                 let off = PartitionChunkOffset(start.0 + step as u32);
-                if self.crc_bytes_are_unsettled(off) {
+                if unsettled.as_ref().is_some_and(|set| set.contains(&off)) {
                     continue;
                 }
-                let Some((bytes, _)) = chunk_map.get(&off) else {
+                let Some(bytes) = lookup(off) else {
                     continue;
                 };
                 let crc = by_offset.get(&off).and_then(|meta| meta.crc);
@@ -7985,20 +7753,44 @@ impl StorageModule {
                 }
             }
         }
+        Ok((by_offset, mismatches))
+    }
+
+    fn reject_settled_crc(
+        &self,
+        runs: &[(PartitionChunkOffset, u64, ChunkType)],
+        chunk_map: &mut ChunkMap,
+        caller: &'static str,
+    ) -> eyre::Result<BTreeMap<PartitionChunkOffset, OffsetMeta>> {
+        let (by_offset, mismatches) = self.scan_settled_crc_mismatches(runs, caller, |off| {
+            chunk_map.get(&off).map(|(bytes, _)| bytes.as_slice())
+        })?;
         for (offset, _) in &mismatches {
             chunk_map.remove(offset);
         }
         for (offset, kind) in mismatches {
-            if recall {
-                recover_mutex(&self.crc_suspects).insert(offset);
-                continue;
-            }
             match self.confirm_crc_mismatch(offset, kind, caller)? {
                 CrcConfirm::NotConfirmed(bytes) => {
                     chunk_map.insert(offset, (bytes, kind));
                 }
                 CrcConfirm::Confirmed | CrcConfirm::Unsettled => {}
             }
+        }
+        Ok(by_offset)
+    }
+
+    fn reject_settled_crc_recall(
+        &self,
+        runs: &[(PartitionChunkOffset, u64, ChunkType)],
+        batch: &mut RecallBatch,
+        caller: &'static str,
+    ) -> eyre::Result<BTreeMap<PartitionChunkOffset, OffsetMeta>> {
+        let (by_offset, mismatches) = self.scan_settled_crc_mismatches(runs, caller, |off| {
+            batch.get(&off).map(|(bytes, _)| bytes)
+        })?;
+        for (offset, _) in &mismatches {
+            batch.reject_offset(*offset);
+            recover_mutex(&self.crc_suspects).insert(*offset);
         }
         Ok(by_offset)
     }
@@ -8038,24 +7830,15 @@ impl StorageModule {
         }
         let bytes = self.pread_settled_chunk(offset)?;
         let (_, submodule) = self.get_submodule_for_offset(offset)?;
-        // MDBX-SUBMODULE-INDEX: delete the else. MDBX has no checksum, so the value is None.
-        let crc = if submodule.db.stores_offset_crc() {
-            submodule
-                .db
-                .view(|tx| tx.get_offset_meta(offset))?
-                .and_then(|row| row.crc)
-        } else {
-            None
-        };
+        let crc = submodule
+            .db
+            .view(|tx| tx.get_offset_meta(offset))?
+            .and_then(|row| row.crc);
         // A `write_chunk` can land in `pending` during the pread. The pwrite
         // cannot: it needs this lock. The bytes above are still the previous
         // generation. Treat the offset as not yet the durable pair.
         if self.crc_bytes_are_unsettled(offset) {
             return Ok(CrcConfirm::Unsettled);
-        }
-        // MDBX-SUBMODULE-INDEX: delete this arm. MDBX does not confirm a checksum.
-        if !submodule.db.stores_offset_crc() {
-            return Ok(CrcConfirm::NotConfirmed(bytes));
         }
         let complete = submodule.crc_complete.load(Ordering::SeqCst);
         match chunk_crc::classify(crc, &bytes, complete) {
@@ -8229,22 +8012,20 @@ impl StorageModule {
             let slice_end = (*interval.end()).min(end_off);
             let base = (cursor - start.0) as usize;
             let steps = (slice_end - cursor) as usize + 1;
-            if submodule.db.stores_offset_crc() {
-                let stored = submodule
-                    .db
-                    .view(|tx| tx.offset_metas_in_range(off, PartitionChunkOffset(slice_end)))?;
-                let by_offset: BTreeMap<_, _> = stored.into_iter().collect();
-                let complete = submodule.crc_complete.load(Ordering::SeqCst);
-                for step in 0..steps {
-                    let idx = base + step;
-                    if !settled[idx] {
-                        continue;
-                    }
-                    let chunk_off = PartitionChunkOffset(cursor + step as u32);
-                    let at = idx * chunk_len;
-                    let crc = by_offset.get(&chunk_off).and_then(|meta| meta.crc);
-                    verdicts[idx] = chunk_crc::classify(crc, &buf[at..at + chunk_len], complete);
+            let stored = submodule
+                .db
+                .view(|tx| tx.offset_metas_in_range(off, PartitionChunkOffset(slice_end)))?;
+            let by_offset: BTreeMap<_, _> = stored.into_iter().collect();
+            let complete = submodule.crc_complete.load(Ordering::SeqCst);
+            for step in 0..steps {
+                let idx = base + step;
+                if !settled[idx] {
+                    continue;
                 }
+                let chunk_off = PartitionChunkOffset(cursor + step as u32);
+                let at = idx * chunk_len;
+                let crc = by_offset.get(&chunk_off).and_then(|meta| meta.crc);
+                verdicts[idx] = chunk_crc::classify(crc, &buf[at..at + chunk_len], complete);
             }
             if slice_end == end_off || slice_end == u32::MAX {
                 break;
@@ -8274,10 +8055,6 @@ impl StorageModule {
             return Ok(chunk_crc::CrcVerdict::Skip);
         }
         let (_, submodule) = self.get_submodule_for_offset(offset)?;
-        // MDBX-SUBMODULE-INDEX: delete this arm. MDBX returns Skip because it stores no checksum.
-        if !submodule.db.stores_offset_crc() {
-            return Ok(chunk_crc::CrcVerdict::Skip);
-        }
         let crc = submodule
             .db
             .view(|tx| tx.get_offset_meta(offset))?
@@ -8326,10 +8103,18 @@ impl StorageModule {
                 ChunkType::Uninitialized,
             );
         }
-        // The file replace follows the live cut. A crash after the replace
-        // reloads the cut even if this process dies before the repair is queued.
-        if let Err(err) = self.publish_crc_cut(offset) {
-            // The replace did not commit. Restore the label this cut replaced
+        // The RocksDB interval update follows the live cut. A crash after the
+        // commit reloads the cut even if this process dies before repair queues.
+        let persist = (|| -> eyre::Result<()> {
+            #[cfg(test)]
+            self.inject_sync_failure(SyncFailurePoint::BeforeIntervalImageCommit)?;
+            let (_, submodule) = self.get_submodule_for_offset(offset)?;
+            submodule.db.update(|tx| {
+                tx.set_chunk_interval_spans(&[(offset, offset, ChunkIntervalType::Uninitialized)])
+            })
+        })();
+        if let Err(err) = persist {
+            // The commit did not land. Restore the label this cut replaced
             // when it is still the cut, so a writer that landed another label
             // is left alone. The caller holds `sync_in_progress`, which a
             // label update also needs.
@@ -8341,48 +8126,13 @@ impl StorageModule {
             }
             return Err(err);
         }
+        {
+            let point = ii(offset, offset);
+            let _ = recover_mutex(&self.write_ahead_fenced).cut(point);
+            let _ = recover_mutex(&self.unpersisted_uninitialized).cut(point);
+        }
         recover_mutex(&self.crc_repairs).insert(offset);
         self.entropy_cache.lock().unwrap().invalidate(offset);
-        Ok(())
-    }
-
-    /// Store the live map for the submodule that holds `offset`.
-    ///
-    /// Pending and parked offsets stay `Interrupted`. Spans in the ahead mask
-    /// stay `Interrupted` too. This does not replace the mask and does not
-    /// bump [`Self::interval_image_epoch`]: that bump makes
-    /// [`Self::persist_write_ahead`] skip its `Interrupted` mark.
-    fn publish_crc_cut(&self, offset: PartitionChunkOffset) -> eyre::Result<()> {
-        let snapshot_epoch = self.load_interval_image_epoch();
-        let snapshot_publish = self.load_publish_generation();
-        let snapshot_mid_seq = self.load_mid_write_seq();
-        let mut memory = recover_read(&self.intervals).clone();
-        let nondurable = self.snapshot_nondurable_offsets();
-        Self::overlay_nondurable_as_interrupted(&mut memory, &nondurable);
-        let mask = self.lock_interval_disk().mask.clone();
-        let projection = Self::project_interval_file(&memory, &mask)?;
-        let (interval, _) = self.get_submodule_for_offset(offset)?;
-        let touched = BTreeSet::from([interval.start()]);
-        let _publish = self.lock_interval_publish();
-        // The bump is under the same lock as the replace. A completion that
-        // cloned before this point fails its epoch check and does not commit.
-        // A failed replace rolls the bump back before this lock is released,
-        // so that completion does not observe a cut the file does not have.
-        let crc_epoch = self.crc_cut_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Err(err) = self.write_interval_image_locked(
-            &projection,
-            Some(&touched),
-            ImageSnapshot {
-                epoch: snapshot_epoch,
-                crc_epoch,
-                publish: snapshot_publish,
-                mid_seq: snapshot_mid_seq,
-            },
-            false,
-        ) {
-            let _ = self.crc_cut_epoch.fetch_sub(1, Ordering::SeqCst);
-            return Err(err);
-        }
         Ok(())
     }
 
@@ -8469,14 +8219,6 @@ impl StorageModule {
         if self.crc_scan_done.load(Ordering::SeqCst) {
             return;
         }
-        // MDBX-SUBMODULE-INDEX: delete this return. It skips the checksum scan when every submodule index is MDBX.
-        if !self
-            .submodules
-            .iter()
-            .any(|(_, submodule)| submodule.db.stores_offset_crc())
-        {
-            return;
-        }
         {
             let intervals = self.intervals.read().unwrap();
             let settled = intervals
@@ -8494,10 +8236,6 @@ impl StorageModule {
         }
         let resume = self.crc_gap_if_current();
         for (interval, submodule) in self.submodules.iter() {
-            // MDBX-SUBMODULE-INDEX: delete this continue. An MDBX index stores no checksum.
-            if !submodule.db.stores_offset_crc() {
-                continue;
-            }
             let sub_start = u64::from(interval.start().0);
             if resume.is_some_and(|(gap_sub, _)| sub_start < gap_sub) {
                 continue;
@@ -8549,10 +8287,6 @@ impl StorageModule {
             }
         }
         for (_, submodule) in self.submodules.iter() {
-            // MDBX-SUBMODULE-INDEX: delete this continue. An MDBX index stores no checksum.
-            if !submodule.db.stores_offset_crc() {
-                continue;
-            }
             if let Err(error) = submodule.db.set_chunk_crc_complete(true) {
                 tracing::warn!(
                     module_id = self.id,
@@ -8585,9 +8319,8 @@ impl StorageModule {
         if submodule_start == u64::MAX || offset == u64::MAX {
             return None;
         }
-        let covers = self.submodules.iter().any(|(interval, submodule)| {
-            submodule.db.stores_offset_crc()
-                && u64::from(interval.start().0) == submodule_start
+        let covers = self.submodules.iter().any(|(interval, _)| {
+            u64::from(interval.start().0) == submodule_start
                 && offset >= u64::from(interval.start().0)
                 && offset <= u64::from(interval.end().0)
         });
@@ -8615,7 +8348,7 @@ impl StorageModule {
     /// next scan starts. A present prefix is not decoded again: the next
     /// probe begins at the first offset the previous probe did not cover.
     fn first_missing_checksum(
-        index: &SubmoduleIndex,
+        index: &RocksSubmoduleStore,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
     ) -> Option<PartitionChunkOffset> {
@@ -8666,10 +8399,6 @@ impl StorageModule {
     fn chunk_crc_complete_for_test(&self) -> bool {
         let mut any = false;
         for (_, submodule) in self.submodules.iter() {
-            // MDBX-SUBMODULE-INDEX: delete this continue. An MDBX index stores no checksum.
-            if !submodule.db.stores_offset_crc() {
-                continue;
-            }
             any = true;
             if !submodule.crc_complete.load(Ordering::SeqCst) {
                 return false;
@@ -9121,6 +8850,7 @@ impl StorageModule {
             _ => disk_lane::WritePriority::Ingress,
         };
         pending.written_ahead.remove(&chunk_offset);
+        pending.skipped_uncovered.remove(&chunk_offset);
         pending.insert(chunk_offset, (bytes, chunk_type));
         pending.priorities.insert(chunk_offset, priority);
         pending.queued_at.insert(chunk_offset, Instant::now());
@@ -9280,7 +9010,7 @@ impl StorageModule {
         state: &mut ModuleAssignmentState,
         start: PartitionChunkOffset,
         end: PartitionChunkOffset,
-        data_commitments: &[DataCommitment],
+        _data_commitments: &[DataCommitment],
     ) -> eyre::Result<()> {
         state.bump();
         #[cfg(test)]
@@ -9299,20 +9029,18 @@ impl StorageModule {
         #[cfg(test)]
         self.inject_sync_failure(SyncFailurePoint::AfterRollbackIntervalImage)?;
         self.clear_offset_index_in_range(start, end)?;
-        self.clear_data_root_infos_in_range(start, end, data_commitments)?;
-        self.purge_pending_body_migrations_in_range(start, end)?;
         Ok(())
     }
 
-    /// Label `spans` `Uninitialized` in the live map and replace every
-    /// interval file with that map. `Ok` means the image is durable. An error
-    /// puts the previous map back, except that each `unfenced` offset (a
-    /// write whose fence the caller already dropped) stays `Uninitialized`,
-    /// so the caller must not clear the index.
+    /// Label `spans` `Uninitialized` in the live map and persist those
+    /// `Uninitialized` spans to each affected submodule's RocksDB index. `Ok`
+    /// means the intervals are durable. An error puts the previous map back,
+    /// except that each `unfenced` offset (a write whose fence the caller
+    /// already dropped) stays `Uninitialized`, so the caller must not clear
+    /// the index.
     ///
     /// The caller holds the assignment write lock and `sync_in_progress`
-    /// (`_sync` is that guard). This does not wait on the disk lane: the lane
-    /// takes `sync_in_progress` to flush.
+    /// (`_sync` is that guard).
     fn publish_uninitialized_spans(
         &self,
         _sync: &std::sync::MutexGuard<'_, ()>,
@@ -9322,9 +9050,6 @@ impl StorageModule {
         let previous_map = {
             let mut guard = self.intervals.write().unwrap();
             let previous = guard.clone();
-            // The bump and the flip share this lock. A reader clones either
-            // the old map at the old generation or the new map at the new one.
-            self.publish_generation.fetch_add(1, Ordering::SeqCst);
             // One label covers each inclusive span. One cut splits the
             // neighbors. The insert merges with touching `Uninitialized`.
             let mut intervals = RollbackSpanEdits {
@@ -9339,67 +9064,47 @@ impl StorageModule {
             previous
         };
 
-        // Read after the bump, after the intervals lock is released.
-        let snapshot_epoch = self.load_interval_image_epoch();
-        let snapshot_crc_epoch = self.load_crc_cut_epoch();
-        let snapshot_publish = self.load_publish_generation();
-        let snapshot_mid_seq = self.load_mid_write_seq();
-        let mut memory = recover_read(&self.intervals).clone();
-        let nondurable = self.snapshot_nondurable_offsets();
-        Self::overlay_nondurable_as_interrupted(&mut memory, &nondurable);
-        // Not `write_intervals_to_submodules`: that waits on the lane, and a
-        // suppressed flush would skip the replace. `force_replace` still
-        // commits when the tracked image already matches.
-        if let Err(err) = self.write_interval_image(
-            &memory,
-            None,
-            ImageSnapshot {
-                epoch: snapshot_epoch,
-                crc_epoch: snapshot_crc_epoch,
-                publish: snapshot_publish,
-                mid_seq: snapshot_mid_seq,
-            },
-            true,
-        ) {
-            self.restore_rollback_intervals(previous_map, unfenced);
+        let persist = (|| -> eyre::Result<()> {
+            for (submodule_interval, submodule) in self.submodules.iter() {
+                let sub_spans: Vec<_> = spans
+                    .iter()
+                    .filter_map(|span| {
+                        let start = span.start().max(submodule_interval.start());
+                        let end = span.end().min(submodule_interval.end());
+                        (start <= end).then_some((start, end, ChunkIntervalType::Uninitialized))
+                    })
+                    .collect();
+                if sub_spans.is_empty() {
+                    continue;
+                }
+                #[cfg(test)]
+                self.inject_sync_failure(SyncFailurePoint::BeforeIntervalImageCommit)?;
+                submodule
+                    .db
+                    .update(|tx| tx.set_chunk_interval_spans(&sub_spans))?;
+                let mut fenced = recover_mutex(&self.write_ahead_fenced);
+                let mut unpersisted = recover_mutex(&self.unpersisted_uninitialized);
+                for &(start, end, _) in &sub_spans {
+                    let span = ii(start, end);
+                    let _ = fenced.cut(span);
+                    let _ = unpersisted.cut(span);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = persist {
+            self.restore_rollback_intervals(_sync, previous_map, unfenced);
             return Err(err);
         }
-        // `Ok` is also a snapshot that did not replace the file. Do not
-        // clear proofs over the previous image.
-        if !self.interval_image_acceptable(snapshot_epoch, snapshot_crc_epoch, snapshot_publish) {
-            self.restore_rollback_intervals(previous_map, unfenced);
-            eyre::bail!("rollback interval image was not published");
-        }
-        self.install_authoritative_mask(
-            &nondurable,
-            snapshot_epoch,
-            snapshot_crc_epoch,
-            snapshot_publish,
-        );
         Ok(())
     }
 
-    /// Put the pre-rollback map back and bump the publish generation again,
-    /// in the same intervals-lock section. The generation never goes back:
-    /// putting the old value back would let a later publish reach the value
-    /// a writer copied from the failed image, and that writer could then
-    /// store that image over the later publish. A writer that copied before
-    /// the failed publish fails its check too; its dirty bits stay, so a
-    /// later flush writes the restored map.
-    ///
-    /// A failed publish can leave an earlier submodule's file committed as
-    /// `Uninitialized`, so every file is then written from the restored map
-    /// and a restart on the same assignment does not drop labels and rows the
-    /// module still holds. Best effort: a failure there leaves
-    /// `Uninitialized` on file, which open reconciles by dropping those rows
-    /// (data that must be synced again, never stale data).
-    ///
-    /// Each `unfenced` offset stays `Uninitialized`: its write lost its
-    /// fence, so its bytes may be a partial overwrite of the old data. It
-    /// must not read as `Data` over the old presence row, in memory or on
-    /// file.
+    /// Put the pre-rollback map back in memory and persist the restored map
+    /// best-effort so an earlier submodule does not stay `Uninitialized` after
+    /// a multi-submodule failure. Each `unfenced` offset stays `Uninitialized`.
     fn restore_rollback_intervals(
         &self,
+        sync: &std::sync::MutexGuard<'_, ()>,
         previous_map: StorageIntervals,
         unfenced: &BTreeSet<PartitionChunkOffset>,
     ) {
@@ -9413,12 +9118,18 @@ impl StorageModule {
                     ChunkType::Uninitialized,
                 );
             }
-            self.publish_generation.fetch_add(1, Ordering::SeqCst);
         }
-        if let Err(err) = self.persist_intervals_authoritative(true) {
+        if let Err(err) = self.persist_intervals_to_db_locked(sync) {
+            let mut fenced = recover_mutex(&self.write_ahead_fenced);
+            let mut unpersisted = recover_mutex(&self.unpersisted_uninitialized);
+            for &offset in unfenced {
+                let point = ii(offset, offset);
+                let _ = fenced.cut(point);
+                unpersisted.insert_merge_touching_or_overlapping(point);
+            }
             error!(
                 storage_module.id = self.id,
-                "interval files could not be restored after a failed publish; a restart drops the affected labels and rows: {err:#}"
+                "chunk intervals could not be restored after a failed publish; a restart drops the affected labels and rows: {err:#}"
             );
         }
     }
@@ -9456,6 +9167,9 @@ impl StorageModule {
             pending
                 .written_ahead
                 .retain(|offset, _| *offset < start || *offset > end);
+            pending
+                .skipped_uncovered
+                .retain(|offset, _| *offset < start || *offset > end);
             self.entropy_cache
                 .lock()
                 .unwrap()
@@ -9466,10 +9180,9 @@ impl StorageModule {
 
     /// Clears the per-offset tx-path and data-path offset-index entries in the
     /// inclusive partition range `[start, end]`, so orphaned chunk offsets no
-    /// longer resolve to a tx/data path.
+    /// longer resolve to a tx/data path or data-root placement.
     ///
-    /// Used by network-partition rollback alongside
-    /// [`Self::clear_data_root_infos_in_range`]. Walks each submodule covering
+    /// Used by network-partition rollback. Walks each submodule covering
     /// the range once. Each commit covers at most [`DELETE_SUBRANGE_OFFSETS`]
     /// offsets of that submodule's slice.
     pub fn clear_offset_index_in_range(
@@ -9493,8 +9206,9 @@ impl StorageModule {
                     slice_end
                 };
                 submodule.db.update(|tx| {
-                    // Removing coverage makes heal see a hole. Deleting the path
-                    // rows makes a later read miss the data path.
+                    // Removing coverage makes heal see a hole and drops the
+                    // interval-owned data-root rows. Deleting the path rows
+                    // makes a later read miss the data path.
                     tx.clear_paths_in_inclusive_range(
                         PartitionChunkOffset::from(piece),
                         PartitionChunkOffset::from(piece_end),
@@ -9514,100 +9228,25 @@ impl StorageModule {
         Ok(())
     }
 
-    /// Removes the `DataRootInfo` placements whose on-disk extent
-    /// `[start_offset, start_offset + ceil(data_size / chunk_size) - 1]`
-    /// intersects the inclusive range `[start, end]`, for each of `data_commitments`,
-    /// leaving placements that lie entirely outside the range intact.
-    ///
-    /// Used by network-partition rollback to un-index only the *orphaned*
-    /// placement of a data_commitment. A data_commitment shared with a still-canonical
-    /// block (a Submit→Publish promotion, or a duplicate upload of identical
-    /// data) keeps its canonical placement, whose extent sits outside the
-    /// orphaned range. Walks each submodule covering the range once, so it
-    /// does not depend on the per-chunk offset.
-    pub fn clear_data_root_infos_in_range(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-        data_commitments: &[DataCommitment],
-    ) -> eyre::Result<()> {
-        let range_start = *start;
-        let range_end = *end;
-        let mut cursor = range_start;
-        while cursor <= range_end {
-            let (interval, submodule) =
-                self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
-            let submodule_end = *interval.end();
-            submodule.db.update(|tx| {
-                // RocksDB v1 data-commitment rows belong to their intervals. Clearing
-                // the interval removes the row. Trimming the info list here
-                // would delete rows whose interval fragments remain.
-                if tx.intervals_own_data_root_rows() {
-                    return Ok(());
-                }
-                // MDBX-SUBMODULE-INDEX: delete this loop with the MDBX engine. Production opens RocksDB, which returns above.
-                for data_commitment in data_commitments {
-                    let Some(infos) = tx.get_data_root_infos_for_commitment(*data_commitment)?
-                    else {
-                        continue;
-                    };
-                    let mut remaining = Vec::new();
-                    for di in infos.0 {
-                        // Keep the placement iff its full on-disk extent
-                        // [start_offset, start_offset + ceil(data_size / chunk_size) - 1]
-                        // does NOT intersect the orphaned range. Matching on
-                        // start_offset alone would leave a stale entry for a
-                        // placement that begins before the range (e.g. a
-                        // cross-partition placement in a higher module, whose
-                        // start_offset is negative) but extends into it.
-                        let overlaps = placement_overlaps_inclusive_span(
-                            &di,
-                            start,
-                            end,
-                            self.config.consensus.chunk_size,
-                        )?;
-                        if !overlaps {
-                            remaining.push(di);
-                        }
-                    }
-                    tx.set_data_root_infos_for_commitment(
-                        *data_commitment,
-                        DataRootInfos(remaining),
-                    )?;
-                }
-                Ok(())
-            })?;
-            // Advance to the next submodule covering the range.
-            if submodule_end >= range_end {
-                break;
-            }
-            cursor = submodule_end + 1;
-        }
-        Ok(())
-    }
-
-    /// Publish RocksDB index gauges for every submodule. MDBX indexes do nothing.
+    /// Publish RocksDB index gauges for every submodule.
     pub fn report_index_metrics(&self) {
         for (_, submodule) in self.submodules.iter() {
             submodule.db.report_metrics();
         }
     }
 
-    /// MDBX registrations per sync. RocksDB does not sync on this count.
-    /// Chunk migration syncs each touched submodule once per block. The
-    /// WAL backstop or shutdown covers a group that is still open.
+    /// Registration batch size passed to `enable_group_commit`.
+    /// RocksDB does not sync on this count: chunk migration syncs each touched
+    /// submodule once per block, and the WAL backstop or shutdown covers a
+    /// group that is still open.
     const ROCKS_INDEX_TXS_PER_SYNC: u32 = 8;
 
     /// Make index registration commits visible without an fsync on every call.
     ///
-    /// MDBX syncs every `txs_per_sync` registrations, on the next durable
-    /// index write, or after 50 ms. RocksDB ignores the count. A registration
-    /// stays unsynced until the next synced write on that database, the
-    /// configured WAL backstop, or clean shutdown. [`Self::new`] turns this
-    /// on for a RocksDB index and sets the backstop from
-    /// `storage.index_wal_backstop_ms`. An MDBX index does not call it, so
-    /// each of its registrations is durable before it returns.
-    /// `txs_per_sync` of 0 is rejected.
+    /// RocksDB ignores the count: a registration stays unsynced until the next
+    /// synced write on that database, the configured WAL backstop, or clean
+    /// shutdown. [`Self::new`] turns this on and sets the backstop from
+    /// `storage.index_wal_backstop_ms`. `txs_per_sync` of 0 is rejected.
     pub fn enable_index_group_commit(&self, txs_per_sync: u32) -> eyre::Result<()> {
         for (_, submodule) in self.submodules.iter() {
             submodule.db.enable_group_commit(txs_per_sync)?;
@@ -9618,9 +9257,8 @@ impl StorageModule {
     /// Make this module's visible index rows durable.
     ///
     /// One synced WAL write per submodule that still has unsynced rows.
-    /// A clean submodule does not sync. MDBX with group commit off returns
-    /// without a sync: each registration was already durable. Do not call
-    /// this while holding an index write lock.
+    /// A clean submodule does not sync. Do not call this while holding an
+    /// index write lock.
     pub fn sync_index_registrations(&self) -> eyre::Result<()> {
         for (_, submodule) in self.submodules.iter() {
             submodule.db.sync_group()?;
@@ -9630,10 +9268,7 @@ impl StorageModule {
 
     /// Index one tx into every overlapping submodule.
     ///
-    /// The same transaction records a `PendingBodyMigrationsByOffset` row, so
-    /// the body is owed once the index is visible (see
-    /// [`Self::settle_pending_body_migration`]). `block_height` is the
-    /// canonical block whose migration is indexing the tx.
+    /// `block_height` is the canonical block whose migration is indexing the tx.
     ///
     /// # Errors
     /// Returns error if chunk range doesn't overlap with storage module range.
@@ -9724,12 +9359,8 @@ impl StorageModule {
                 if let (Some(ledger), Some(tx_index)) = (ledger, tx_index) {
                     tx.note_placement_origin(ledger.get_id(), block_height, tx_index)?;
                 }
-                // Because each submodule index receives a copy of the path, we need to clone it
-                tx.add_full_tx_path(tx_path_hash, tx_path.clone())?;
                 // Record the (data_root, prefix_hash) this tx_path leaf folds from, so the
-                // real data_root can be recovered on read (the leaf now stores the folded
-                // hash_all_sha256([data_root, prefix_hash]), not the raw data_root) and the
-                // proof leaf re-verified against it.
+                // real data_root can be recovered on read.
                 tx.add_tx_leaf_binding(
                     tx_path_hash,
                     &TxLeafBinding {
@@ -9752,22 +9383,6 @@ impl StorageModule {
                         data_root: data_tx.data_root,
                     };
                     tx.add_data_root_info(data_commitment, &info)?;
-                    // Same txn as the index, so "indexed" can never be true while
-                    // "bodies owed" is unrecorded. The body worker drains and
-                    // deletes this row; `range.start()` is the key it uses,
-                    // clipped to this submodule (the DataRootInfo above keeps the
-                    // unclipped tx start).
-                    tx.add_pending_body_migration(
-                        range.start(),
-                        &PendingBodyMigration {
-                            data_commitment,
-                            data_root: data_tx.data_root,
-                            data_size: data_tx.data_size,
-                            start_offset,
-                            block_height,
-                            attempts: 0,
-                        },
-                    )?;
                 }
                 Ok(())
             })?;
@@ -9815,10 +9430,6 @@ impl StorageModule {
     /// Does not read `partition_assignment`. The caller passes the ledger
     /// range of the assignment the rows were computed for.
     ///
-    /// The `PendingBodyMigrationsByOffset` key for each submodule is the start of
-    /// this slice clipped to that submodule's interval; the body worker recovers
-    /// the same range from the row's `start_offset` + `data_size`.
-    ///
     /// # Errors
     /// Returns error if `chunk_range` doesn't overlap `storage_range`.
     fn partition_overlap_in(
@@ -9864,247 +9475,6 @@ impl StorageModule {
             .checked_add(chunks)
             .ok_or_else(|| eyre!("ledger slot end overflow"))?;
         Ok(LedgerChunkRange(ledger_chunk_offset_ie!(start, end)))
-    }
-
-    /// Outstanding body-migration jobs grouped by submodule, each group in
-    /// ascending offset order, paired with that submodule's partition interval
-    /// so the worker can clip each job's range to the disk that owns it. Every
-    /// submodule is its own IO domain, so groups may be drained in parallel.
-    pub fn pending_body_migration_batches(
-        &self,
-    ) -> eyre::Result<
-        Vec<(
-            Interval<PartitionChunkOffset>,
-            Vec<(PartitionChunkOffset, PendingBodyMigration)>,
-        )>,
-    > {
-        let mut batches = Vec::with_capacity(self.submodules.len());
-        for (interval, submodule) in self.submodules.iter() {
-            let rows = submodule
-                .db
-                .view(|tx| tx.pending_body_migrations_from(None, None))?;
-            batches.push((*interval, rows));
-        }
-        Ok(batches)
-    }
-
-    /// Every outstanding body-migration job across this module's submodules, in
-    /// ascending partition-offset order. Empty on a caught-up node.
-    pub fn pending_body_migrations(
-        &self,
-    ) -> eyre::Result<Vec<(PartitionChunkOffset, PendingBodyMigration)>> {
-        Ok(self
-            .pending_body_migration_batches()?
-            .into_iter()
-            .flat_map(|(_, rows)| rows)
-            .collect())
-    }
-
-    /// Partition intervals of this module's submodules, ascending.
-    pub fn submodule_intervals(&self) -> Vec<Interval<PartitionChunkOffset>> {
-        self.submodules
-            .iter()
-            .map(|(interval, _)| *interval)
-            .collect()
-    }
-
-    /// At most `limit` jobs at or after `start` in the submodule that contains
-    /// `submodule_at`. `start` of `None` is that submodule's first key.
-    ///
-    /// The body worker pages with this. [`Self::pending_body_migrations`]
-    /// still returns every row.
-    pub fn pending_body_migrations_page(
-        &self,
-        submodule_at: PartitionChunkOffset,
-        start: Option<PartitionChunkOffset>,
-        limit: usize,
-    ) -> eyre::Result<Vec<(PartitionChunkOffset, PendingBodyMigration)>> {
-        let (_interval, submodule) = self.get_submodule_for_offset(submodule_at)?;
-        submodule
-            .db
-            .view(|tx| tx.pending_body_migrations_from(start, Some(limit)))
-    }
-
-    /// Inclusive partition offsets a live body-migration job still owns.
-    ///
-    /// The span starts at the **current row key**. A resume moves that key
-    /// forward, so the durable prefix is not part of the span. The end matches
-    /// the body worker: `min(tx end, submodule end)`. Touching spans are merged.
-    ///
-    /// Each submodule contributes at most [`PENDING_BODY_COVERAGE_ROWS`] rows,
-    /// the same page the body worker reads. Jobs past that page are not held;
-    /// data sync fetches them from peers. This does not call
-    /// [`Self::pending_body_migration_batches`].
-    pub fn pending_body_coverage_ranges(&self) -> eyre::Result<Vec<(u32, u32)>> {
-        self.pending_body_coverage_ranges_limited(PENDING_BODY_COVERAGE_ROWS)
-    }
-
-    fn pending_body_coverage_ranges_limited(
-        &self,
-        row_cap: usize,
-    ) -> eyre::Result<Vec<(u32, u32)>> {
-        let chunk_size = self.config.consensus.chunk_size;
-        let row_cap = row_cap.max(1);
-        let mut ranges = Vec::new();
-        for interval in self.submodule_intervals() {
-            let interval_end = i64::from(*interval.end());
-            let rows = self.pending_body_migrations_page(
-                PartitionChunkOffset::from(*interval.start()),
-                None,
-                row_cap,
-            )?;
-            for (key, job) in rows {
-                if let Some(range) = body_job_coverage(key, &job, interval_end, chunk_size) {
-                    ranges.push(range);
-                }
-            }
-        }
-        Ok(merge_inclusive_ranges(ranges))
-    }
-    /// Delete the job at `key` once every offset it covers is durable (or the
-    /// job is being retired). Returns whether a row was removed.
-    ///
-    /// Only a row whose `data_commitment` **and** `block_height` match is removed: a
-    /// late settle from an orphaned migration must not delete the replacement
-    /// at the same offset. Refuses while data writes are paused so a mid-pass
-    /// rollback cannot look like a successful drain.
-    pub fn settle_pending_body_migration(
-        &self,
-        key: PartitionChunkOffset,
-        data_commitment: DataCommitment,
-        block_height: u64,
-    ) -> eyre::Result<bool> {
-        if self.data_writes_paused() {
-            return Ok(false);
-        }
-        let (_interval, submodule) = self
-            .submodules
-            .get_key_value_at_point(key)
-            .map_err(|_| eyre::eyre!("No submodule found for Partition Offset {:?}", key))?;
-        let removed =
-            submodule
-                .db
-                .update_covered(|tx| match tx.get_pending_body_migration(key)? {
-                    Some(job)
-                        if job.data_commitment == data_commitment
-                            && job.block_height == block_height =>
-                    {
-                        tx.del_pending_body_migration(key)
-                    }
-                    _ => Ok(false),
-                })?;
-        // The delete is visible now. On RocksDB it stays unsynced until the
-        // next synced write, the WAL backstop, or shutdown. Losing it leaves
-        // the job row, and the body worker retries the same data_commitment and
-        // block_height. MDBX commits this durably.
-        Ok(removed)
-    }
-
-    /// Move the job at `from` to `to` once a prefix of its offsets is durable.
-    ///
-    /// The value is unchanged. The delete and the put commit in one batch, so
-    /// a crash keeps the old key or the new key. A lost move repeats the
-    /// durable prefix. Returns the key the job lives at after the call:
-    /// `to` when the move landed, `from` when the row is gone, writes are
-    /// paused, `to` is another submodule, or `to` already holds a different job.
-    pub fn advance_pending_body_migration(
-        &self,
-        from: PartitionChunkOffset,
-        to: PartitionChunkOffset,
-        job: &PendingBodyMigration,
-    ) -> eyre::Result<PartitionChunkOffset> {
-        if self.data_writes_paused() || from == to {
-            return Ok(from);
-        }
-        let from_submodule = {
-            let (interval, _) = self.get_submodule_for_offset(from)?;
-            *interval.start()
-        };
-        let to_submodule = {
-            let (interval, _) = self.get_submodule_for_offset(to)?;
-            *interval.start()
-        };
-        if from_submodule != to_submodule {
-            return Ok(from);
-        }
-        let (_interval, submodule) = self.get_submodule_for_offset(from)?;
-        submodule.db.update_covered(|tx| {
-            match tx.get_pending_body_migration(from)? {
-                Some(existing) if Self::same_pending_job(&existing, job) => {}
-                _ => return Ok(from),
-            }
-            match tx.get_pending_body_migration(to)? {
-                Some(existing) if Self::same_pending_job(&existing, job) => {
-                    tx.del_pending_body_migration(from)?;
-                    Ok(to)
-                }
-                Some(_) => Ok(from),
-                None => {
-                    tx.del_pending_body_migration(from)?;
-                    tx.add_pending_body_migration(to, job)?;
-                    Ok(to)
-                }
-            }
-        })
-    }
-
-    /// Identity of a placement. Attempts change as the worker stalls, so they
-    /// do not decide whether two rows are the same job.
-    fn same_pending_job(left: &PendingBodyMigration, right: &PendingBodyMigration) -> bool {
-        left.data_commitment == right.data_commitment
-            && left.block_height == right.block_height
-            && left.data_size == right.data_size
-            && left.start_offset == right.start_offset
-    }
-
-    /// Delete outstanding body-migration jobs keyed in `[start, end]` (partition
-    /// relative) across the submodules covering that range. Network-partition
-    /// recovery calls this alongside `clear_data_root_infos_in_range`: the
-    /// offsets are being unassigned, so the bodies they owed are moot and the
-    /// worker must not write them. Returns the number of rows removed.
-    pub fn purge_pending_body_migrations_in_range(
-        &self,
-        start: PartitionChunkOffset,
-        end: PartitionChunkOffset,
-    ) -> eyre::Result<usize> {
-        let mut removed = 0;
-        for (_interval, submodule) in self.submodules.overlapping(ii(start, end)) {
-            removed += submodule
-                .db
-                .update(|tx| tx.del_pending_body_migrations_in_range(start, end))?;
-        }
-        Ok(removed)
-    }
-
-    /// Record one drain pass that attempted the job at `key` and made no
-    /// progress. Returns the new attempt count, or `None` if the row is gone,
-    /// belongs to another job, or data writes are paused.
-    pub fn bump_pending_body_migration_attempts(
-        &self,
-        key: PartitionChunkOffset,
-        data_commitment: DataCommitment,
-        block_height: u64,
-    ) -> eyre::Result<Option<u32>> {
-        if self.data_writes_paused() {
-            return Ok(None);
-        }
-        let (_interval, submodule) = self
-            .submodules
-            .get_key_value_at_point(key)
-            .map_err(|_| eyre::eyre!("No submodule found for Partition Offset {:?}", key))?;
-        submodule
-            .db
-            .update_covered(|tx| match tx.get_pending_body_migration(key)? {
-                Some(mut job)
-                    if job.data_commitment == data_commitment
-                        && job.block_height == block_height =>
-                {
-                    job.attempts = job.attempts.saturating_add(1);
-                    tx.add_pending_body_migration(key, &job)?;
-                    Ok(Some(job.attempts))
-                }
-                _ => Ok(None),
-            })
     }
 
     pub fn get_writeable_offsets(
@@ -10555,7 +9925,7 @@ impl StorageModule {
         self.disk.yield_to_recall();
         self.disk.yield_to_writes();
         let (mut bodies, _) =
-            self.read_chunks_inner(partition_chunk_offset_ii!(start, end), false, false)?;
+            self.read_chunks_inner(partition_chunk_offset_ii!(start, end), false)?;
         // The checksum rows above were loaded before this read. A durable
         // point can commit a new pair in the gap. The match arm re-reads the
         // checksum under `sync_in_progress` before it serves the old bytes.
@@ -10572,6 +9942,17 @@ impl StorageModule {
         let partition_hash = assignment.partition_hash;
         let packing = assignment.packing;
         let caller = index_read_metrics::caller();
+        let make_chunk = |offset, data_root, data_size, data_path, bytes, tx_offset| PackedChunk {
+            data_root,
+            data_size,
+            data_path,
+            bytes: Base64::from(bytes),
+            partition_offset: offset,
+            tx_offset,
+            packing_address,
+            partition_hash,
+            packing,
+        };
         let mut out = BTreeMap::new();
         for (offset, meta) in metas {
             let Some((mut bytes, kind)) = bodies.remove(&offset) else {
@@ -10587,124 +9968,87 @@ impl StorageModule {
             }
             let (mut data_root, mut data_size, mut data_path, mut tx_offset, crc) = meta;
             let (_, submodule) = self.get_submodule_for_offset(offset)?;
-            if submodule.db.stores_offset_crc() {
-                let complete = submodule.crc_complete.load(Ordering::SeqCst);
-                match chunk_crc::classify(crc, &bytes, complete) {
-                    chunk_crc::CrcVerdict::Mismatch => {
-                        match self.confirm_crc_mismatch(offset, kind, caller)? {
-                            // A commit landed after the row was read: serve the
-                            // fresh bytes only with the row committed with them.
-                            CrcConfirm::NotConfirmed(fresh) => {
-                                let Some((root, size, path, tx, fresh_crc)) =
-                                    self.chunk_index_metas(offset, offset)?.remove(&offset)
-                                else {
-                                    continue;
-                                };
-                                if matches!(
-                                    chunk_crc::classify(fresh_crc, &fresh, complete),
-                                    chunk_crc::CrcVerdict::Mismatch
-                                ) {
-                                    continue;
-                                }
-                                (data_root, data_size, data_path, tx_offset) =
-                                    (root, size, path, tx);
-                                bytes = fresh;
+            let complete = submodule.crc_complete.load(Ordering::SeqCst);
+            match chunk_crc::classify(crc, &bytes, complete) {
+                chunk_crc::CrcVerdict::Mismatch => {
+                    match self.confirm_crc_mismatch(offset, kind, caller)? {
+                        // A commit landed after the row was read: serve the
+                        // fresh bytes only with the row committed with them.
+                        CrcConfirm::NotConfirmed(fresh) => {
+                            let Some((root, size, path, tx, fresh_crc)) =
+                                self.chunk_index_metas(offset, offset)?.remove(&offset)
+                            else {
+                                continue;
+                            };
+                            if matches!(
+                                chunk_crc::classify(fresh_crc, &fresh, complete),
+                                chunk_crc::CrcVerdict::Mismatch
+                            ) {
+                                continue;
                             }
-                            CrcConfirm::Confirmed | CrcConfirm::Unsettled => continue,
+                            (data_root, data_size, data_path, tx_offset) = (root, size, path, tx);
+                            bytes = fresh;
                         }
-                    }
-                    chunk_crc::CrcVerdict::Unknown => {
-                        // The proof above was loaded before `yield_to_writes`.
-                        // A commit can replace the bytes while this read waits.
-                        // Serve only the pair read while the sync lock is held.
-                        // Count unknown only when that pair still has no checksum.
-                        // An omitted offset, and a row that now has one, are not
-                        // chunks served without a stored checksum.
-                        match self.reload_unchecksummed_chunk(offset)? {
-                            Some((fresh, root, size, path, tx, fresh_crc)) => {
-                                if fresh_crc.is_none() {
-                                    chunk_crc::note_unknown(caller);
-                                }
-                                (data_root, data_size, data_path, tx_offset) =
-                                    (root, size, path, tx);
-                                bytes = fresh;
-                            }
-                            None => continue,
-                        }
-                    }
-                    chunk_crc::CrcVerdict::Skip => {}
-                    chunk_crc::CrcVerdict::Match => {
-                        // The body was copied before this checksum was
-                        // checked. A later commit can keep the checksum and
-                        // replace the path. Serve these bytes only while
-                        // both still match. The lock is held through the
-                        // insert, then dropped: the next offset may confirm
-                        // or reload, and both take this lock.
-                        let sync = self.lock_sync();
-                        let row = submodule.db.view(|tx| tx.get_offset_meta(offset))?;
-                        let stored = row.as_ref().and_then(|row| row.crc);
-                        let path_matches = row.as_ref().and_then(|row| row.proof.as_deref())
-                            == Some(data_path.0.as_slice());
-                        if stored == crc && path_matches {
-                            out.insert(
-                                offset,
-                                PackedChunk {
-                                    data_root,
-                                    data_size,
-                                    data_path,
-                                    bytes: Base64::from(bytes),
-                                    partition_offset: offset,
-                                    tx_offset,
-                                    packing_address,
-                                    partition_hash,
-                                    packing,
-                                },
-                            );
-                            continue;
-                        }
-                        drop(sync);
-                        match self.reload_unchecksummed_chunk(offset)? {
-                            Some((fresh, root, size, path, tx, fresh_crc)) => {
-                                if matches!(
-                                    chunk_crc::classify(fresh_crc, &fresh, complete),
-                                    chunk_crc::CrcVerdict::Mismatch
-                                ) {
-                                    continue;
-                                }
-                                (data_root, data_size, data_path, tx_offset) =
-                                    (root, size, path, tx);
-                                bytes = fresh;
-                            }
-                            None => continue,
-                        }
+                        CrcConfirm::Confirmed | CrcConfirm::Unsettled => continue,
                     }
                 }
-            } else {
-                // The path above was loaded before `yield_to_writes`. This
-                // engine stores no checksum, so a later commit can replace
-                // the path with no checksum change. Serve only the pair read
-                // while `sync_in_progress` is held.
-                match self.reload_unchecksummed_chunk(offset)? {
-                    Some((fresh, root, size, path, tx, _crc)) => {
-                        (data_root, data_size, data_path, tx_offset) = (root, size, path, tx);
-                        bytes = fresh;
+                chunk_crc::CrcVerdict::Unknown => {
+                    // The proof above was loaded before `yield_to_writes`.
+                    // A commit can replace the bytes while this read waits.
+                    // Serve only the pair read while the sync lock is held.
+                    // Count unknown only when that pair still has no checksum.
+                    // An omitted offset, and a row that now has one, are not
+                    // chunks served without a stored checksum.
+                    match self.reload_unchecksummed_chunk(offset)? {
+                        Some((fresh, root, size, path, tx, fresh_crc)) => {
+                            if fresh_crc.is_none() {
+                                chunk_crc::note_unknown(caller);
+                            }
+                            (data_root, data_size, data_path, tx_offset) = (root, size, path, tx);
+                            bytes = fresh;
+                        }
+                        None => continue,
                     }
-                    None => continue,
+                }
+                chunk_crc::CrcVerdict::Skip => {}
+                chunk_crc::CrcVerdict::Match => {
+                    // The body was copied before this checksum was
+                    // checked. A later commit can keep the checksum and
+                    // replace the path. Serve these bytes only while
+                    // both still match. The lock is held through the
+                    // insert, then dropped: the next offset may confirm
+                    // or reload, and both take this lock.
+                    let sync = self.lock_sync();
+                    let row = submodule.db.view(|tx| tx.get_offset_meta(offset))?;
+                    let stored = row.as_ref().and_then(|row| row.crc);
+                    let path_matches = row.as_ref().and_then(|row| row.proof.as_deref())
+                        == Some(data_path.0.as_slice());
+                    if stored == crc && path_matches {
+                        out.insert(
+                            offset,
+                            make_chunk(offset, data_root, data_size, data_path, bytes, tx_offset),
+                        );
+                        continue;
+                    }
+                    drop(sync);
+                    match self.reload_unchecksummed_chunk(offset)? {
+                        Some((fresh, root, size, path, tx, fresh_crc)) => {
+                            if matches!(
+                                chunk_crc::classify(fresh_crc, &fresh, complete),
+                                chunk_crc::CrcVerdict::Mismatch
+                            ) {
+                                continue;
+                            }
+                            (data_root, data_size, data_path, tx_offset) = (root, size, path, tx);
+                            bytes = fresh;
+                        }
+                        None => continue,
+                    }
                 }
             }
             out.insert(
                 offset,
-                PackedChunk {
-                    data_root,
-                    data_size,
-                    data_path,
-                    bytes: Base64::from(bytes),
-                    partition_offset: offset,
-                    tx_offset,
-                    packing_address,
-                    partition_hash,
-                    packing,
-                },
+                make_chunk(offset, data_root, data_size, data_path, bytes, tx_offset),
             );
         }
         // A checksum reload inserts bytes after the check above. One more
@@ -10850,7 +10194,7 @@ impl StorageModule {
     /// `partition_offset - DataRootInfo.start_offset` for the placement that covers
     /// the offset, and the offset must fall inside `data_size`.
     fn resolve_placement(
-        tx: &mut dyn SubmoduleRead,
+        tx: &RocksRead<'_>,
         partition_offset: PartitionChunkOffset,
         chunk_size: u64,
     ) -> eyre::Result<Option<PlacedChunk>> {
@@ -10893,7 +10237,7 @@ impl StorageModule {
         fetch_from_db: S,
     ) -> eyre::Result<R>
     where
-        S: FnOnce(&mut dyn SubmoduleRead) -> eyre::Result<R>,
+        S: FnOnce(&RocksRead<'_>) -> eyre::Result<R>,
     {
         let (_, submodule) = self.get_submodule_for_offset(chunk_offset)?;
         submodule.db.view(fetch_from_db)
@@ -10901,11 +10245,10 @@ impl StorageModule {
 
     /// All half-open path-hash holes `[gap_start, gap_end)` in `[start, end)`.
     ///
-    /// Walks each submodule once. Used by index heal to re-migrate only blocks
-    /// that overlap holes (not the full SM tail after the first gap).
-    ///
-    /// For a single first-hole lookup at the DB layer, see
-    /// [`irys_database::submodule::first_missing_path_hash_offset_in_tx`].
+    /// Walks each submodule once via
+    /// [`irys_database::submodule::RocksRead::missing_path_hash_ranges`].
+    /// Used by index heal to re-migrate only blocks that overlap holes (not
+    /// the full SM tail after the first gap).
     pub fn missing_path_hash_ranges(
         &self,
         start: PartitionChunkOffset,
@@ -10984,6 +10327,68 @@ impl StorageModule {
             .map_err(|e| eyre!("Unable to get submodule for offset {:?}", &e))
     }
 
+    /// Coalesces an ordered sequence of chunk items into contiguous write runs
+    /// bounded by `cap`, splitting on priority, chunk type, offset gap,
+    /// submodule boundary, or `cap`. Stops early once `max_runs` runs have been
+    /// emitted when `max_runs` is `Some`.
+    fn coalesce_write_runs<Item, Acc, Out>(
+        &self,
+        items: impl IntoIterator<Item = Item>,
+        cap: u64,
+        max_runs: Option<usize>,
+        mut meta: impl FnMut(
+            &Item,
+        ) -> (
+            PartitionChunkOffset,
+            disk_lane::WritePriority,
+            ChunkType,
+            u64,
+        ),
+        mut init: impl FnMut(Item) -> Acc,
+        mut extend: impl FnMut(&mut Acc, Item),
+        mut finish: impl FnMut(RunCursor, disk_lane::WritePriority, Acc) -> Out,
+    ) -> Vec<Out> {
+        if max_runs == Some(0) {
+            return Vec::new();
+        }
+        let chunk_size = self.config.consensus.chunk_size.max(1);
+        let mut runs = Vec::new();
+        let mut current: Option<(disk_lane::WritePriority, RunCursor, Acc)> = None;
+        for item in items {
+            let (offset, priority, chunk_type, byte_len) = meta(&item);
+            let can_extend = current.as_ref().is_some_and(|(cur_priority, cursor, _)| {
+                *cur_priority == priority
+                    && self.can_extend_run(chunk_size, cap, cursor, offset, chunk_type, byte_len)
+            });
+            if can_extend {
+                let (_, cursor, acc) = current.as_mut().expect("extend checks the current run");
+                cursor.last = offset;
+                cursor.chunk_count += 1;
+                cursor.byte_len += byte_len;
+                extend(acc, item);
+            } else {
+                if let Some((cur_priority, cursor, acc)) = current.take() {
+                    runs.push(finish(cursor, cur_priority, acc));
+                    if max_runs.is_some_and(|limit| runs.len() >= limit) {
+                        return runs;
+                    }
+                }
+                let cursor = RunCursor {
+                    start: offset,
+                    last: offset,
+                    chunk_type,
+                    chunk_count: 1,
+                    byte_len,
+                };
+                current = Some((priority, cursor, init(item)));
+            }
+        }
+        if let Some((cur_priority, cursor, acc)) = current.take() {
+            runs.push(finish(cursor, cur_priority, acc));
+        }
+        runs
+    }
+
     /// Chunks already packed, in flush order, that fill at most `max_runs` pwrites.
     fn select_pending_window(
         &self,
@@ -10998,56 +10403,35 @@ impl StorageModule {
         if max_runs == 0 {
             return Vec::new();
         }
-        let chunk_size = self.config.consensus.chunk_size.max(1);
         let mut indexed = pending.indexed();
-        indexed.sort_by_key(|(priority, offset)| (*priority, *offset));
-
-        let mut out = Vec::new();
-        let mut completed = 0_usize;
-        let mut current: Option<RunCursor> = None;
-        let mut current_priority: Option<disk_lane::WritePriority> = None;
-        for (priority, offset) in indexed {
-            let Some((bytes, chunk_type)) = pending.get(&offset) else {
-                continue;
-            };
-            let next_len = bytes.len() as u64;
-            let next_type = *chunk_type;
-            if current_priority != Some(priority) {
-                if current.take().is_some() {
-                    completed += 1;
-                    if completed >= max_runs {
-                        break;
-                    }
-                }
-                current_priority = Some(priority);
-            }
-            let extend = current.as_ref().is_some_and(|run| {
-                self.can_extend_run(chunk_size, cap, run, offset, next_type, next_len)
-            });
-            let start_new = !extend;
-            if extend {
-                let run = current.as_mut().expect("extend checks the current run");
-                run.last = offset;
-                run.chunk_count += 1;
-                run.byte_len += next_len;
-            } else if current.is_some() {
-                completed += 1;
-                if completed >= max_runs {
-                    break;
-                }
-            }
-            if start_new {
-                current = Some(RunCursor {
-                    start: offset,
-                    last: offset,
-                    chunk_type: next_type,
-                    chunk_count: 1,
-                    byte_len: next_len,
-                });
-            }
-            out.push((offset, (bytes.clone(), next_type), priority));
-        }
-        out
+        // Fresh writes (`retry_seq == 0`) always precede uncovered retries, and
+        // skipped retries rotate round-robin by `(retry_seq, offset)` so 65+
+        // uncovered runs cannot starve higher offsets once coverage arrives.
+        indexed.sort_by_key(|(priority, offset)| {
+            (pending.uncovered_retry_seq(offset), *priority, *offset)
+        });
+        let items = indexed.into_iter().filter_map(|(priority, offset)| {
+            let (bytes, chunk_type) = pending.get(&offset)?;
+            Some((priority, offset, bytes, *chunk_type))
+        });
+        self.coalesce_write_runs(
+            items,
+            cap,
+            Some(max_runs),
+            |&(priority, offset, bytes, chunk_type)| {
+                (offset, priority, chunk_type, bytes.len() as u64)
+            },
+            |(priority, offset, bytes, chunk_type)| {
+                vec![(offset, (bytes.clone(), chunk_type), priority)]
+            },
+            |acc, (priority, offset, bytes, chunk_type)| {
+                acc.push((offset, (bytes.clone(), chunk_type), priority));
+            },
+            |_, _, acc| acc,
+        )
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Pending chunks inside a reorder scan, joined into runs of at most `cap`
@@ -11072,85 +10456,47 @@ impl StorageModule {
         }
         let chunk_size = self.config.consensus.chunk_size.max(1);
         let mut indexed = pending.indexed();
-        indexed.sort_by_key(|(_, offset)| *offset);
+        // Fresh writes (`retry_seq == 0`) always precede uncovered retries, and
+        // skipped retries rotate round-robin by `(retry_seq, offset)` so 65+
+        // uncovered runs cannot starve higher offsets once coverage arrives.
+        indexed.sort_by_key(|(_, offset)| (pending.uncovered_retry_seq(offset), *offset));
         indexed.truncate(scan_chunks);
-
-        let mut runs: Vec<CoalescedRun> = Vec::new();
-        let mut current: Option<RunCursor> = None;
-        let mut current_priority: Option<disk_lane::WritePriority> = None;
-        let mut current_oldest: Option<Instant> = None;
-        let mut current_items: Vec<(PartitionChunkOffset, (ChunkBytes, ChunkType))> = Vec::new();
-        for (priority, offset) in indexed {
-            let Some((bytes, chunk_type)) = pending.get(&offset) else {
-                continue;
-            };
-            let next_len = bytes.len() as u64;
-            let next_type = *chunk_type;
+        let items = indexed.into_iter().filter_map(|(priority, offset)| {
+            let (bytes, chunk_type) = pending.get(&offset)?;
             let queued_at = pending
                 .queued_at
                 .get(&offset)
                 .copied()
                 .unwrap_or_else(Instant::now);
-            let extend = current_priority == Some(priority)
-                && current.as_ref().is_some_and(|run| {
-                    self.can_extend_run(chunk_size, cap, run, offset, next_type, next_len)
-                });
-            if extend {
-                let run = current.as_mut().expect("extend checks the current run");
-                run.last = offset;
-                run.chunk_count += 1;
-                run.byte_len += next_len;
-                if let Some(oldest) = current_oldest.as_mut()
-                    && queued_at < *oldest
-                {
+            Some((priority, offset, *chunk_type, bytes.len() as u64, queued_at))
+        });
+        let mut runs = self.coalesce_write_runs(
+            items,
+            cap,
+            None,
+            |&(priority, offset, chunk_type, byte_len, _)| (offset, priority, chunk_type, byte_len),
+            |(_, offset, _, _, queued_at)| (queued_at, vec![offset]),
+            |(oldest, offsets), (_, offset, _, _, queued_at)| {
+                if queued_at < *oldest {
                     *oldest = queued_at;
                 }
-                current_items.push((offset, (bytes.clone(), next_type)));
-                continue;
-            }
-            if let Some(cursor) = current.take() {
-                runs.push(CoalescedRun {
-                    priority: current_priority.expect("a run has a priority"),
-                    byte_len: cursor.byte_len,
-                    oldest: current_oldest.unwrap_or_else(Instant::now),
-                    aged: false,
-                    items: std::mem::take(&mut current_items),
-                });
-            }
-            current_priority = Some(priority);
-            current_oldest = Some(queued_at);
-            current = Some(RunCursor {
-                start: offset,
-                last: offset,
-                chunk_type: next_type,
-                chunk_count: 1,
-                byte_len: next_len,
-            });
-            current_items.push((offset, (bytes.clone(), next_type)));
-        }
-        if let Some(cursor) = current.take() {
-            runs.push(CoalescedRun {
-                priority: current_priority.expect("a run has a priority"),
-                byte_len: cursor.byte_len,
-                oldest: current_oldest.unwrap_or_else(Instant::now),
-                aged: false,
-                items: current_items,
-            });
-        }
+                offsets.push(offset);
+            },
+            |cursor, priority, (oldest, offsets)| (cursor.byte_len, oldest, priority, offsets),
+        );
 
         let grace = disk_lane::reorder_grace(chunk_size);
-        for run in &mut runs {
-            run.aged = run.oldest.elapsed() >= grace;
-        }
         if hold_young {
-            runs.retain(|run| run.byte_len >= cap || run.aged);
+            runs.retain(|(byte_len, oldest, _, _)| *byte_len >= cap || oldest.elapsed() >= grace);
         }
         runs.truncate(max_runs);
 
         let mut out = Vec::new();
-        for run in runs {
-            for (offset, state) in run.items {
-                out.push((offset, state, run.priority));
+        for (_, _, priority, offsets) in runs {
+            for offset in offsets {
+                if let Some(state) = pending.get(&offset) {
+                    out.push((offset, state.clone(), priority));
+                }
             }
         }
         out
@@ -11186,52 +10532,25 @@ impl StorageModule {
         >,
         cap: u64,
     ) -> Vec<WriteRun> {
-        let chunk_size = self.config.consensus.chunk_size.max(1);
-        let mut runs = Vec::new();
-        let mut current: Option<WriteRun> = None;
-        let mut current_priority: Option<disk_lane::WritePriority> = None;
-        for (offset, (bytes, chunk_type), priority) in batch {
-            let can_extend = current_priority == Some(*priority)
-                && current.as_ref().is_some_and(|run| {
-                    let Some(last) = run.offsets.last().copied() else {
-                        return false;
-                    };
-                    self.can_extend_run(
-                        chunk_size,
-                        cap,
-                        &RunCursor {
-                            start: run.start,
-                            last,
-                            chunk_type: run.chunk_type,
-                            chunk_count: run.offsets.len(),
-                            byte_len: run.bytes.len() as u64,
-                        },
-                        *offset,
-                        *chunk_type,
-                        bytes.len() as u64,
-                    )
-                });
-            if can_extend {
-                let run = current.as_mut().expect("extend checks the current run");
+        self.coalesce_write_runs(
+            batch,
+            cap,
+            None,
+            |&(offset, (bytes, chunk_type), priority)| {
+                (*offset, *priority, *chunk_type, bytes.len() as u64)
+            },
+            |(offset, (bytes, chunk_type), _)| WriteRun {
+                start: *offset,
+                chunk_type: *chunk_type,
+                bytes: bytes.clone(),
+                offsets: vec![*offset],
+            },
+            |run, (offset, (bytes, _), _)| {
                 run.bytes.extend_from_slice(bytes);
                 run.offsets.push(*offset);
-            } else {
-                if let Some(run) = current.take() {
-                    runs.push(run);
-                }
-                current_priority = Some(*priority);
-                current = Some(WriteRun {
-                    start: *offset,
-                    chunk_type: *chunk_type,
-                    bytes: bytes.clone(),
-                    offsets: vec![*offset],
-                });
-            }
-        }
-        if let Some(run) = current.take() {
-            runs.push(run);
-        }
-        runs
+            },
+            |_, _, run| run,
+        )
     }
 
     /// Flush order is priority, then ascending offset. `cap` bounds one
@@ -11260,40 +10579,6 @@ impl StorageModule {
             runs.extend(self.plan_ranked_runs(items, cap));
         }
         runs
-    }
-
-    /// Caller already holds the write gate. This drops the file lock before it
-    /// waits, so a queued mining recall starts before the next run.
-    fn write_run(&self, run: &WriteRun) -> eyre::Result<()> {
-        let (file_arc, file_offset, submodule_offset) = self.locate_io(run.start, true)?;
-        let start_time = Instant::now();
-
-        let write_result = (|| -> eyre::Result<()> {
-            loop {
-                self.disk.yield_to_recall();
-                let file = self.disk.lock_chunks(&file_arc);
-                if self.disk.recall_holds() {
-                    drop(file);
-                    continue;
-                }
-                file.write_all_at(run.bytes.as_slice(), file_offset)
-                    .map_err(|e| {
-                        error!(
-                            "Failed to write chunk @ chunk_offset {} submodule_offset {}: {}",
-                            run.start, submodule_offset, e
-                        );
-                        eyre::eyre!(
-                            "Failed to write chunk @ chunk_offset {} submodule_offset {}: {}",
-                            run.start,
-                            submodule_offset,
-                            e
-                        )
-                    })?;
-                drop(file);
-                return Ok(());
-            }
-        })();
-        self.note_write_run(run, start_time, write_result)
     }
 
     /// Stamp the pwrite return and record ingress packed-to-pwrite latency.
@@ -11595,18 +10880,7 @@ impl StorageModule {
         let pending = self.pending_writes.read().unwrap();
         let pending_chunks = pending.len().saturating_add(pending.written_ahead.len());
         let occupancy = pending.occupancy.len();
-        let packed = pending
-            .values()
-            .map(|(bytes, _)| bytes.len() as u64)
-            .sum::<u64>();
-        let ahead = pending
-            .written_ahead
-            .values()
-            .map(|ahead| ahead.bytes.len() as u64)
-            .sum::<u64>();
-        let pending_bytes = packed
-            .saturating_add(ahead)
-            .saturating_add(pending.queued_unpacked_bytes);
+        let pending_bytes = pending.total_bytes();
         drop(pending);
         BenchQueueSnapshot {
             pending_chunks,
@@ -11660,7 +10934,7 @@ impl RollbackSpanEdits<'_> {
 impl Drop for StorageModule {
     fn drop(&mut self) {
         // A crash test closes the files here. The durable point stays unfinished,
-        // so intervals.json keeps the Interrupted mark and reload does not check crc.
+        // so RocksDB keeps the Interrupted mark and reload does not check crc.
         #[cfg(test)]
         if self.abandon_on_drop.load(Ordering::SeqCst) {
             return;
@@ -11681,7 +10955,7 @@ impl Drop for StorageModule {
         // flush can leave live `Data` for bytes that are not durable yet.
         match self.force_sync_pending_chunks() {
             Ok(()) => {
-                if let Err(e) = self.persist_intervals_authoritative(false) {
+                if let Err(e) = self.persist_intervals_to_db() {
                     error!(
                         "Unable to persist intervals while dropping SM {} - {:?}",
                         &self.id, &e
@@ -11708,145 +10982,136 @@ pub struct BenchQueueSnapshot {
     pub sweep_slots: usize,
 }
 
-/// Mark `[0, chunks)` as `Entropy` in `intervals.json`.
-///
-/// A file that already holds `Data` or `Entropy` is left in place so a rerun
-/// keeps durable chunks. An empty file, a missing file, or a file that is only
-/// `Uninitialized` / `Interrupted` is replaced. The real packer does not run.
 #[cfg(feature = "bench")]
-pub fn write_entropy_intervals(path: &Path, chunks: u32) -> eyre::Result<()> {
-    if chunks == 0 {
-        return Err(eyre!("partition chunk count is 0"));
-    }
-    if path.exists() {
-        match read_intervals_file(path) {
-            Ok(existing) => {
-                let keep = existing.iter().any(|(_, chunk_type)| {
-                    matches!(chunk_type, ChunkType::Data | ChunkType::Entropy)
-                });
-                if keep {
-                    return Ok(());
-                }
-            }
-            Err(error) => {
-                let len = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-                if len > 0 {
-                    return Err(error)
-                        .wrap_err("intervals.json is not empty and could not be read");
-                }
+impl StorageModule {
+    /// Mark `[0, chunks)` as `Entropy` in memory and RocksDB when the module
+    /// has no `Data` or `Entropy` intervals yet (fresh bench directory). A
+    /// rerun that already holds `Data` or `Entropy` keeps its intervals.
+    pub fn ensure_entropy_intervals_for_bench(&self, chunks: u32) -> eyre::Result<()> {
+        ensure!(chunks > 0, "partition chunk count is 0");
+        {
+            let intervals = self.intervals.read().unwrap();
+            if intervals
+                .iter()
+                .any(|(_, chunk_type)| matches!(chunk_type, ChunkType::Data | ChunkType::Entropy))
+            {
+                return Ok(());
             }
         }
-    } else if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        let end = chunks - 1;
+        let span = partition_chunk_offset_ii!(0, end);
+        {
+            let mut intervals = self.intervals.write().unwrap();
+            *intervals = StorageIntervals::new();
+            intervals
+                .insert_strict(span, ChunkType::Entropy)
+                .map_err(|error| eyre!("failed to build entropy intervals: {error:?}"))?;
+        }
+        self.persist_intervals_to_db()
     }
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .wrap_err_with(|| format!("Failed to create intervals file at {}", path.display()))?;
-
-    let mut intervals = StorageIntervals::new();
-    let end = chunks - 1;
-    intervals
-        .insert_merge_touching_if_values_equal(
-            partition_chunk_offset_ii!(0, end),
-            ChunkType::Entropy,
-        )
-        .map_err(|error| eyre!("failed to build entropy intervals: {error:?}"))?;
-    let mut file = get_atomic_file(path)?;
-    file.write_all(serde_json::to_string(&intervals)?.as_bytes())?;
-    file.commit()?;
-    Ok(())
 }
 
-fn ensure_default_intervals(
-    submodule_interval: &Interval<PartitionChunkOffset>,
-    intervals_path: &Path,
-    index: &SubmoduleIndex,
-) -> eyre::Result<()> {
-    let empty = match fs::metadata(intervals_path) {
-        Ok(meta) => meta.len() == 0,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+/// Legacy `intervals.json` (+ optional `mid_write_intervals.json`) import on
+/// first open after upgrade to RocksDB-stored chunk intervals.
+///
+/// Mid-write spans are applied unclipped onto `parsed` so callers validate
+/// coverage against the configured submodule range before committing RocksDB
+/// authority or retiring legacy files.
+fn import_legacy_intervals_json(
+    sub_base_path: &Path,
+) -> eyre::Result<Option<Vec<ChunkIntervalRow>>> {
+    let intervals_path = sub_base_path.join("intervals.json");
+    let contents = match fs::read_to_string(&intervals_path) {
+        Ok(contents) if !contents.is_empty() => contents,
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            return Err(err).wrap_err_with(|| intervals_file_error(intervals_path, "stat"));
+            return Err(err).wrap_err_with(|| {
+                format!(
+                    "Failed to read legacy intervals.json at {}",
+                    intervals_path.display()
+                )
+            });
         }
     };
-    if !empty {
-        return Ok(());
-    }
-    // A default file labels the whole span Uninitialized, and open then drops
-    // every placement under it. Only a module with no tx intervals may start
-    // from scratch.
-    let indexed = index.view(|tx| {
-        tx.tx_intervals_in_range(submodule_interval.start(), submodule_interval.end())
-    })?;
-    if !indexed.is_empty() {
-        return Err(eyre!(
-            "intervals.json at {} is missing or empty, but the submodule index holds {} tx intervals. Starting would label the span Uninitialized and drop them. Restore intervals.json, or stop the node and clear this submodule directory (index, intervals.json, chunks.dat) so it can repack.",
-            intervals_path.display(),
-            indexed.len()
-        ));
-    }
-    let mut intervals = StorageIntervals::new();
-    intervals
-        .insert_merge_touching_if_values_equal(*submodule_interval, ChunkType::Uninitialized)
-        .expect("to insert a default interval to the submodule intervals");
-    let mut file = get_atomic_file(intervals_path)?;
-    file.write_all(serde_json::to_string(&intervals)?.as_bytes())?;
-    file.commit()?;
-    Ok(())
-}
-
-/// Operator steps when `intervals.json` cannot be read. The open error names
-/// the file. The same steps are in `docs/60-indexes/06-storage-module-indexes.md`.
-const INTERVALS_FILE_REMEDY: &str = "Stop the node, move this intervals.json aside, and clear this submodule directory (index, intervals.json, chunks.dat) so it can repack. See docs/60-indexes/06-storage-module-indexes.md.";
-
-fn intervals_file_error(path: &Path, action: &str) -> String {
-    format!(
-        "Failed to {action} intervals.json at {}. {INTERVALS_FILE_REMEDY}",
-        path.display()
-    )
-}
-
-/// Reads and deserializes intervals from storage state file
-///
-/// Loads the stored interval mapping that tracks chunk states.
-/// Expects a JSON-formatted file containing StorageIntervals.
-/// A read or parse failure names `path` and how to reset that module.
-pub fn read_intervals_file(path: &Path) -> eyre::Result<StorageIntervals> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .wrap_err_with(|| intervals_file_error(path, "open"))?;
-
-    let size = file
-        .metadata()
-        .wrap_err_with(|| intervals_file_error(path, "stat"))?
-        .len() as usize;
-
-    if size == 0 {
-        return Err(eyre!(
-            "Intervals file is empty at {}. {INTERVALS_FILE_REMEDY}",
-            path.display()
-        ));
-    }
-
-    let mut contents = String::with_capacity(size);
-    file.seek(SeekFrom::Start(0))
-        .wrap_err_with(|| intervals_file_error(path, "seek"))?;
-    file.read_to_string(&mut contents)
-        .wrap_err_with(|| intervals_file_error(path, "read"))?;
-    let intervals = serde_json::from_str(&contents).wrap_err_with(|| {
+    let mut parsed: StorageIntervals = serde_json::from_str(&contents).wrap_err_with(|| {
         format!(
-            "intervals.json at {} is corrupt. {INTERVALS_FILE_REMEDY}",
-            path.display()
+            "legacy intervals.json at {} is corrupt; stop the node and clear this submodule directory (index, intervals.json, chunks.dat) so it can repack",
+            intervals_path.display()
         )
     })?;
-    Ok(intervals)
+    // Apply any legacy `mid_write_intervals.json` lines as `Interrupted`
+    // (normalized to `Uninitialized` on load) so interrupted overwrites are
+    // never promoted across an upgrade. Only `NotFound` means the log is
+    // absent; any other read error aborts the upgrade rather than committing
+    // potentially stale labels. A torn last line (no trailing `\n`) is ignored,
+    // matching the original log semantics.
+    let mid_write_path = sub_base_path.join("mid_write_intervals.json");
+    match fs::read(&mid_write_path) {
+        Ok(bytes) => {
+            for raw_line in bytes.split_inclusive(|&b| b == b'\n') {
+                let Some(line) = raw_line.strip_suffix(b"\n") else {
+                    continue;
+                };
+                if let Some((crc_hex, rest)) = line.split_at_checked(8)
+                    && let Some(json) = rest.strip_prefix(b" ")
+                    && let Ok(hex) = std::str::from_utf8(crc_hex)
+                    && let Ok(crc) = u32::from_str_radix(hex, 16)
+                    && crc32c::crc32c(json) == crc
+                    && let Ok(labelled) = serde_json::from_slice::<StorageIntervals>(json)
+                {
+                    for (span, _) in labelled {
+                        let _ = parsed.cut(span);
+                        let _ = parsed
+                            .insert_merge_touching_if_values_equal(span, ChunkType::Interrupted);
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).wrap_err_with(|| {
+                format!(
+                    "Failed to read legacy mid_write_intervals.json at {}",
+                    mid_write_path.display()
+                )
+            });
+        }
+    }
+    Ok(Some(storage_intervals_to_rows(&parsed)))
+}
+
+/// Remove retired legacy `intervals.json` and `mid_write_intervals.json` files
+/// after RocksDB has durably committed chunk intervals and the
+/// `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` authority bit.
+fn retire_legacy_interval_files(sub_base_path: &Path) -> eyre::Result<()> {
+    let mut removed = false;
+    for name in ["intervals.json", "mid_write_intervals.json"] {
+        let path = sub_base_path.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).wrap_err_with(|| {
+                    format!(
+                        "Failed to remove retired legacy interval file {}",
+                        path.display()
+                    )
+                });
+            }
+        }
+    }
+    if removed {
+        File::open(sub_base_path)
+            .and_then(|dir| dir.sync_all())
+            .wrap_err_with(|| {
+                format!(
+                    "Failed to sync submodule directory {} after retiring legacy interval files",
+                    sub_base_path.display()
+                )
+            })?;
+    }
+    Ok(())
 }
 
 /// Retrieves all the storage modules overlapped by a range in a given ledger
@@ -11905,37 +11170,6 @@ pub const fn checked_add_i32_u64(a: i32, b: u64) -> Option<u64> {
         let a_u64 = a as u64;
         b.checked_add(a_u64)
     }
-}
-
-/// Pending-body rows one coverage read decodes per submodule.
-///
-/// Matches the body worker's page. A data-sync tick must not load the rest
-/// of the table.
-const PENDING_BODY_COVERAGE_ROWS: usize = 64;
-
-/// Inclusive `[key, min(tx end, submodule end)]` for one body-migration job.
-/// Same span the body worker drains. `None` when the job covers no offset.
-///
-/// `key` is the current row key. After a resume it is past the durable prefix.
-fn body_job_coverage(
-    key: PartitionChunkOffset,
-    job: &PendingBodyMigration,
-    interval_end: i64,
-    chunk_size: u64,
-) -> Option<(u32, u32)> {
-    if chunk_size == 0 {
-        return None;
-    }
-    // Last index plus one is the chunk count. The count must fit in `i64`.
-    let num_chunks =
-        i64::try_from(max_chunk_offset(job.data_size, chunk_size)?.checked_add(1)?).ok()?;
-    let tx_start = i64::from(*job.start_offset);
-    let first = i64::from(*key);
-    let last = (tx_start + num_chunks - 1).min(interval_end);
-    if last < first {
-        return None;
-    }
-    Some((u32::try_from(first).ok()?, u32::try_from(last).ok()?))
 }
 
 fn merge_inclusive_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
@@ -12294,6 +11528,7 @@ mod tests {
     }
 
     fn read_prefix(path: &Path, len: usize) -> eyre::Result<Vec<u8>> {
+        use std::io::Read as _;
         let mut file = File::open(path)?;
         let mut buf = vec![0_u8; len];
         file.read_exact(&mut buf)?;
@@ -13111,30 +12346,13 @@ mod tests {
         Ok(())
     }
 
-    /// `db/` with no schema row. Node open of this directory stamps the schema,
-    /// so a later byte compare shows whether open ran.
-    fn write_unstamped_mdbx(module_dir: &Path) -> eyre::Result<PathBuf> {
-        use irys_database::open_or_create_db;
-        use irys_database::submodule::tables::SubmoduleTables;
-
+    /// `db/` with a dummy `mdbx.dat` file so a later byte compare shows
+    /// whether opening `rocks/` touches `db/`.
+    fn write_dummy_mdbx(module_dir: &Path) -> eyre::Result<PathBuf> {
         let db_dir = module_dir.join("db");
-        let args = irys_database::submodule_db_args(&index_database())?;
-        let env = open_or_create_db(&db_dir, SubmoduleTables::ALL, args)?;
-        drop(env);
+        fs::create_dir_all(&db_dir)?;
+        fs::write(db_dir.join("mdbx.dat"), b"legacy-mdbx")?;
         Ok(db_dir)
-    }
-
-    fn mdbx_schema_row(db_dir: &Path) -> eyre::Result<Option<Vec<u8>>> {
-        use irys_database::metadata::MetadataKey;
-        use irys_database::open_or_create_db;
-        use irys_database::submodule::tables::{Metadata, SubmoduleTables};
-        use reth_db::Database as _;
-        use reth_db::transaction::DbTx as _;
-
-        let args = irys_database::submodule_db_args(&index_database())?;
-        let env = open_or_create_db(db_dir, SubmoduleTables::ALL, args)?;
-        let tx = env.tx()?;
-        Ok(tx.get::<Metadata>(MetadataKey::DBSchemaVersion)?)
     }
 
     fn directory_fingerprint(dir: &Path) -> eyre::Result<BTreeMap<String, (u64, [u8; 32])>> {
@@ -13198,8 +12416,8 @@ mod tests {
         drop(index);
 
         // db/ is added after rocks/ exists. The node must not build rocks/ on
-        // top of a live MDBX index, and it must not read this db/.
-        let db_dir = write_unstamped_mdbx(&module_dir)?;
+        // top of a live MDBX index, and it must not read or touch this db/.
+        let db_dir = write_dummy_mdbx(&module_dir)?;
         let before = directory_fingerprint(&db_dir)?;
 
         let again = open_submodule_index(&module_dir, &index_database())?;
@@ -13210,7 +12428,6 @@ mod tests {
         drop(again);
 
         assert_eq!(directory_fingerprint(&db_dir)?, before);
-        assert_eq!(mdbx_schema_row(&db_dir)?, None);
         assert_eq!(
             fs::read_to_string(module_dir.join("rocks").join("SCHEMA"))?,
             SUBMODULE_SCHEMA_ROCKS_V1
@@ -13292,12 +12509,9 @@ mod tests {
                 .is_empty()
         );
 
-        // A synced write that is not the chunk commit. RocksDB v1 has no
-        // path-hash family, and clearing the interval here would drop the
-        // registration this write is meant to cover.
-        submodule.db.update(|tx| {
-            tx.add_data_path_hash_to_offset_index(offset, Some(H256::repeat_byte(1)))
-        })?;
+        // A synced write that is not the chunk commit covers the earlier
+        // unsynced registration without opening the prune gate.
+        submodule.db.update(|_| Ok(()))?;
         assert!(submodule.db.durable_generation() >= published);
         assert_eq!(submodule.db.wal_backstop_sync_count(), 0);
         assert!(submodule.db.wal_sync_count() > syncs_before);
@@ -13319,19 +12533,18 @@ mod tests {
         Ok(())
     }
 
-    /// The prune gate waits for `intervals.json`, not only the durable point.
-    /// With batched completions a durable chunk is still `Interrupted` in the
-    /// file. A crash then forgets it: it reloads `Uninitialized` with its
-    /// placement dropped. Its cached body may be the only copy, so the gate
-    /// stays closed until the completion rewrite.
+    /// The prune gate waits for the atomic durable commit (presence row +
+    /// `Data` chunk interval in RocksDB). A parked chunk that has not reached
+    /// a durable point stays closed, and a crash forgets it. Once durable, the
+    /// gate opens immediately and survives a crash.
     #[test]
     fn prune_gate_waits_for_the_persisted_completion() -> eyre::Result<()> {
-        let (_tmp, config, storage) = open_presence_module_with("prune_gate_persisted", 3600)?;
+        let (tmp, config, storage) = parked_interval_module("prune_gate_persisted", 0)?;
         let data_root = H256::repeat_byte(5);
-        let offset = PartitionChunkOffset::from(0);
+        let parked = park_one_data_chunk(&storage)?;
         let candidates = BTreeSet::from([TxChunkOffset::from(0)]);
         let register = |storage: &StorageModule| -> eyre::Result<()> {
-            let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+            let (_, submodule) = storage.get_submodule_for_offset(parked)?;
             submodule.db.update_registration(|tx| {
                 tx.add_tx_leaf_binding(
                     data_root,
@@ -13341,11 +12554,11 @@ mod tests {
                         data_commitment: DataCommitment(data_root),
                     },
                 )?;
-                tx.add_tx_path_hash_to_offset_range(offset, offset, Some(data_root))?;
+                tx.add_tx_path_hash_to_offset_range(parked, parked, Some(data_root))?;
                 tx.add_data_root_info(
                     DataCommitment(data_root),
                     &DataRootInfo {
-                        start_offset: RelativeChunkOffset(0),
+                        start_offset: RelativeChunkOffset(parked.0 as i32),
                         data_size: 32,
                         data_root: DataRoot(data_root),
                     },
@@ -13354,22 +12567,20 @@ mod tests {
         };
 
         register(&storage)?;
-        assert!(storage.write_chunk(offset, vec![9_u8; 32], ChunkType::Data));
-        storage.sync_pending_chunks()?;
-        assert!(storage.is_data_chunk_durable_at(offset));
-        assert!(!storage.is_data_chunk_persisted_at(offset));
+        assert!(!storage.is_data_chunk_durable_at(parked));
+        assert!(!storage.is_data_chunk_persisted_at(parked));
         assert!(
             storage
                 .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
                 .is_empty()
         );
 
-        // Crash before the completion rewrite: the node forgets the chunk.
-        storage.suppress_interval_flush_for_test();
+        // Crash before the durable point: the node forgets the parked chunk.
+        storage.abandon_on_drop_for_test();
         drop(storage);
-        let storage = reopen_presence(&config)?;
+        let storage = reopen_parked_interval(&config)?;
         assert_eq!(
-            storage.get_chunk_type(&offset),
+            storage.get_chunk_type(&parked),
             Some(ChunkType::Uninitialized)
         );
         assert!(
@@ -13379,22 +12590,24 @@ mod tests {
                 .is_empty()
         );
 
-        // Written again, the gate opens once the file says `Data`.
+        // Written again and forced durable: RocksDB commits presence + `Data`
+        // atomically, so the gate opens immediately and survives crash.
         register(&storage)?;
-        assert!(storage.write_chunk(offset, vec![9_u8; 32], ChunkType::Data));
-        storage.sync_pending_chunks()?;
-        assert!(
-            storage
-                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
-                .is_empty()
-        );
-        storage.flush_interval_completions_locked(true)?;
-        assert!(storage.is_data_chunk_persisted_at(offset));
+        assert!(storage.write_chunk(parked, vec![9_u8; 32], ChunkType::Data));
+        storage.force_sync_pending_chunks()?;
+        assert!(storage.is_data_chunk_persisted_at(parked));
         assert_eq!(
             storage
                 .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?,
             candidates
         );
+        storage.abandon_on_drop_for_test();
+        drop(storage);
+        let storage = reopen_parked_interval(&config)?;
+        assert_eq!(storage.get_chunk_type(&parked), Some(ChunkType::Data));
+        assert!(storage.is_data_chunk_persisted_at(parked));
+        drop(storage);
+        drop(tmp);
         Ok(())
     }
 
@@ -13510,9 +12723,9 @@ mod tests {
     }
 
     /// A span is persisted only once every offset has passed the same steps
-    /// as [`StorageModule::is_data_chunk_persisted_at`]: queued, fsynced
-    /// with the file still behind, then written to `intervals.json`. A
-    /// missing presence row takes it back out.
+    /// as [`StorageModule::is_data_chunk_persisted_at`]: queued, then committed
+    /// atomically to RocksDB (presence row + `Data` interval). A missing
+    /// presence row takes it back out.
     #[test]
     fn data_span_persisted_follows_the_per_offset_gate() -> eyre::Result<()> {
         let (_tmp, _config, storage) = open_presence_module_with("span_persisted", 3600)?;
@@ -13532,13 +12745,6 @@ mod tests {
 
         storage.sync_pending_chunks()?;
         assert!(storage.is_data_chunk_durable_at(PartitionChunkOffset::from(1)));
-        assert!(
-            !storage.is_data_span_persisted(span)?,
-            "fsynced, but intervals.json does not say Data yet"
-        );
-        assert_eq!(storage.is_data_span_persisted(span)?, per_offset(&storage));
-
-        storage.flush_interval_completions_locked(true)?;
         assert!(storage.is_data_span_persisted(span)?);
         assert_eq!(storage.is_data_span_persisted(span)?, per_offset(&storage));
         assert!(
@@ -13870,34 +13076,7 @@ mod tests {
         Ok(())
     }
 
-    /// A span `mid_write_intervals.json` still lists is not persisted, even
-    /// after the write is durable. Completions stay in the log until the
-    /// persist period, so a successful sync is enough to hold both states.
-    #[test]
-    fn data_span_persisted_rejects_a_logged_mid_write() -> eyre::Result<()> {
-        let (_tmp, _config, storage) = entropy_batch_module("span_mid_write", 30)?;
-        let offset = PartitionChunkOffset::from(3);
-        assert!(storage.write_chunk(offset, vec![7_u8; 32], ChunkType::Data));
-        storage.sync_pending_chunks()?;
-        assert!(storage.is_data_chunk_durable_at(offset));
-        assert_eq!(
-            mid_write_spans(&storage)?,
-            vec![partition_chunk_offset_ii!(3, 3)]
-        );
-        assert!(
-            storage
-                .lock_interval_disk()
-                .mid_write
-                .values()
-                .any(|log| log.overlaps(partition_chunk_offset_ii!(2, 4)))
-        );
-        assert!(!storage.is_data_span_persisted(partition_chunk_offset_ii!(3, 3))?);
-        assert!(!storage.is_data_chunk_persisted_at(offset));
-        Ok(())
-    }
-
     struct SeededIndex {
-        tx_hash: H256,
         data_root: H256,
         info: DataRootInfo,
     }
@@ -14181,27 +13360,13 @@ mod tests {
             prefix_hash: H256::repeat_byte(1),
             data_commitment: DataCommitment(data_root),
         };
-        // Readiness re-checks the tx-path leaf against fold(data_root, prefix_hash).
-        // A leaf-only proof is the shortest bytes that check accepts.
-        let folded = DataTransactionLedger::fold_tx_root_leaf(data_root, leaf.prefix_hash);
-        let mut tx_path = folded.0.to_vec();
-        tx_path.extend_from_slice(&[0_u8; 32]);
         let info = DataRootInfo {
             start_offset: RelativeChunkOffset(1),
             data_size: 64,
             data_root: DataRoot(data_root),
         };
-        let pending = PendingBodyMigration {
-            data_commitment: DataCommitment(data_root),
-            data_root: DataRoot(data_root),
-            data_size: 64,
-            start_offset: RelativeChunkOffset(1),
-            block_height: 7,
-            attempts: 1,
-        };
         let (_, submodule) = module.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         submodule.db.update(|tx| {
-            tx.add_full_tx_path(tx_hash, tx_path.clone())?;
             tx.add_tx_leaf_binding(tx_hash, &leaf)?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(1),
@@ -14214,15 +13379,10 @@ mod tests {
                 (PartitionChunkOffset::from(3), H256::repeat_byte(3), vec![3]),
                 (PartitionChunkOffset::from(6), H256::repeat_byte(6), vec![6]),
             ])?;
-            tx.add_pending_body_migration(PartitionChunkOffset::from(3), &pending)?;
             Ok(())
         })?;
         assert_index_consistent(module)?;
-        Ok(SeededIndex {
-            tx_hash,
-            data_root,
-            info,
-        })
+        Ok(SeededIndex { data_root, info })
     }
 
     fn data_path_at(module: &StorageModule, offset: u32) -> eyre::Result<Option<Vec<u8>>> {
@@ -14256,9 +13416,9 @@ mod tests {
     }
 
     /// RocksDB v1: a filled placement stays consistent across a second
-    /// registration, an in-range pending move, and a settle.
+    /// registration and writes zero rows to the retired pending-body family.
     #[test]
-    fn rocks_settle_advance_and_reregister_stay_consistent() -> eyre::Result<()> {
+    fn rocks_reregister_stays_consistent() -> eyre::Result<()> {
         let tmp_dir = TempDirBuilder::new()
             .prefix("rocks_body_audit")
             .with_tracing()
@@ -14274,75 +13434,24 @@ mod tests {
         let height = 11_u64;
         storage_module.index_transaction_data(&header, &vec![1, 2, 3, 4], range, height)?;
         assert_index_consistent(&storage_module)?;
-        // Same tx again: the interval, data-commitment row, and pending job stay owned.
+        // Same tx again: the interval and data-root row stay owned.
         storage_module.index_transaction_data(&header, &vec![1, 2, 3, 4], range, height)?;
         assert_index_consistent(&storage_module)?;
-
-        let jobs = storage_module.pending_body_migrations()?;
-        assert_eq!(jobs.len(), 1);
-        let moved = storage_module.advance_pending_body_migration(
-            jobs[0].0,
-            PartitionChunkOffset::from(3),
-            &jobs[0].1,
-        )?;
-        assert_eq!(moved, PartitionChunkOffset::from(3));
-        assert_index_consistent(&storage_module)?;
-
-        assert!(storage_module.settle_pending_body_migration(
-            PartitionChunkOffset::from(3),
-            header.data_commitment(&storage_module.config.data_tree_geometry()),
-            height
-        )?);
-        assert!(storage_module.pending_body_migrations()?.is_empty());
-        assert_index_consistent(&storage_module)?;
+        for (_, submodule) in storage_module.submodules.iter() {
+            assert_eq!(submodule.db.retired_pending_body_migration_count()?, 0);
+        }
         Ok(())
     }
 
-    /// Uninitialized `[3, 5]` drops pending and splits the tx interval.
-    /// Entropy `[6, 7]` keeps the tx remnant. The data-commitment extent is `[1, 2]`.
+    /// Uninitialized `[3, 5]` splits the tx interval.
+    /// Entropy `[6, 7]` keeps the tx remnant. The data-root extent is `[1, 2]`.
     fn assert_entropy_hole_kept(module: &StorageModule, seeded: &SeededIndex) -> eyre::Result<()> {
         let (_, submodule) = module.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
-        assert!(
-            submodule
-                .db
-                .view(|tx| tx.get_full_tx_path(seeded.tx_hash))?
-                .is_none()
-        );
-        assert!(
-            submodule
-                .db
-                .view(|tx| tx.get_tx_leaf_binding(seeded.tx_hash))?
-                .is_none()
-        );
         assert_eq!(
             submodule.db.view(
                 |tx| tx.get_data_root_infos_for_commitment(DataCommitment(seeded.data_root))
             )?,
             Some(DataRootInfos(vec![seeded.info.clone()]))
-        );
-        assert!(
-            submodule
-                .db
-                .view(|tx| tx.get_pending_body_migration(PartitionChunkOffset::from(3)))?
-                .is_none()
-        );
-        assert!(
-            submodule
-                .db
-                .view(|tx| tx.get_tx_path_by_offset(PartitionChunkOffset::from(3)))?
-                .is_none()
-        );
-        assert!(
-            submodule
-                .db
-                .view(|tx| tx.get_tx_path_by_offset(PartitionChunkOffset::from(2)))?
-                .is_none()
-        );
-        assert!(
-            submodule
-                .db
-                .view(|tx| tx.get_tx_path_by_offset(PartitionChunkOffset::from(6)))?
-                .is_none()
         );
         let at_two = submodule
             .db
@@ -14371,40 +13480,26 @@ mod tests {
         Ok(())
     }
 
-    /// A fully `Uninitialized` span drops intervals, placements, pending jobs,
-    /// and the tx path once nothing in the submodule names it.
+    /// A fully `Uninitialized` span drops intervals and placements.
     fn assert_uninitialized_coverage_dropped(
         module: &StorageModule,
         seeded: &SeededIndex,
     ) -> eyre::Result<()> {
         let (_, submodule) = module.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
-        assert!(
-            submodule
-                .db
-                .view(|tx| tx.get_full_tx_path(seeded.tx_hash))?
-                .is_none()
-        );
-        assert!(
-            submodule
-                .db
-                .view(|tx| tx.get_tx_leaf_binding(seeded.tx_hash))?
-                .is_none()
-        );
         for offset in [2_u32, 3, 6] {
             assert!(
                 submodule
                     .db
-                    .view(|tx| tx.get_tx_path_by_offset(PartitionChunkOffset::from(offset)))?
-                    .is_none(),
+                    .view(|tx| {
+                        tx.tx_intervals_in_range(
+                            PartitionChunkOffset::from(offset),
+                            PartitionChunkOffset::from(offset),
+                        )
+                    })?
+                    .is_empty(),
                 "offset {offset}"
             );
         }
-        assert!(
-            submodule
-                .db
-                .view(|tx| tx.get_pending_body_migration(PartitionChunkOffset::from(3)))?
-                .is_none()
-        );
         let infos = submodule
             .db
             .view(|tx| tx.get_data_root_infos_for_commitment(DataCommitment(seeded.data_root)))?;
@@ -14427,35 +13522,28 @@ mod tests {
             map.insert_merge_touching_if_values_equal(partition_chunk_offset_ii!(start, end), kind)
                 .expect("interval span");
         }
-        let path = submodule_interval_path(module, 0);
-        let mut file = get_atomic_file(&path)?;
-        file.write_all(serde_json::to_string(&map)?.as_bytes())?;
-        file.commit()?;
+        let rows = storage_intervals_to_rows(&map);
+        let submodule = module.submodules.iter().next().expect("submodule").1;
+        submodule
+            .db
+            .update(|tx| tx.replace_chunk_intervals(&rows))?;
         Ok(())
     }
 
     #[test]
     fn missing_or_empty_intervals_file_refuses_an_indexed_module() -> eyre::Result<()> {
-        for empty_file in [false, true] {
-            for_each_index_engine("intervals_missing", |config, storage| {
-                seed_mixed_index(&storage)?;
-                storage.suppress_interval_flush_for_test();
-                let path = submodule_interval_path(&storage, 0);
-                drop(storage);
-                if empty_file {
-                    fs::write(&path, b"")?;
-                } else {
-                    fs::remove_file(&path)?;
-                }
-                let Err(err) = reopen_presence(config) else {
-                    eyre::bail!("open relabelled an indexed span as Uninitialized");
-                };
-                assert!(format!("{err:#}").contains("missing or empty"), "{err:#}");
-                // Refusing leaves the index for the operator to restore.
-                fs::write(&path, b"")?;
-                Ok(())
-            })?;
-        }
+        for_each_index_engine("intervals_missing", |config, storage| {
+            seed_mixed_index(&storage)?;
+            let submodule = storage.submodules.iter().next().expect("submodule").1;
+            submodule.db.update(|tx| tx.replace_chunk_intervals(&[]))?;
+            storage.abandon_on_drop_for_test();
+            drop(storage);
+            let Err(err) = reopen_presence(config) else {
+                eyre::bail!("open relabelled an indexed span as Uninitialized");
+            };
+            assert!(format!("{err:#}").contains("missing or empty"), "{err:#}");
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -14472,7 +13560,7 @@ mod tests {
                 ],
             )?;
             // Shutdown must not rewrite the crash image.
-            storage.suppress_interval_flush_for_test();
+            storage.abandon_on_drop_for_test();
             drop(storage);
 
             let reloaded = reopen_presence(config)?;
@@ -14502,24 +13590,9 @@ mod tests {
     fn offline_uninitialized_edit_drops_presence() -> eyre::Result<()> {
         for_each_index_engine("presence_offline_edit", |config, storage| {
             let seeded = seed_mixed_index(&storage)?;
-            {
-                let mut intervals = storage.intervals.write().unwrap();
-                *intervals = StorageIntervals::new();
-                intervals
-                    .insert_merge_touching_if_values_equal(
-                        partition_chunk_offset_ii!(0, 7),
-                        ChunkType::Data,
-                    )
-                    .expect("data span");
-            }
-            storage.write_intervals_to_submodules()?;
-            let path = submodule_interval_path(&storage, 0);
+            write_interval_spans(&storage, &[(0, 7, ChunkType::Uninitialized)])?;
+            storage.abandon_on_drop_for_test();
             drop(storage);
-
-            let text = fs::read_to_string(&path)?;
-            assert!(text.contains("\"Data\""), "{text}");
-            let edited = text.replace("\"Data\"", "\"Uninitialized\"");
-            fs::write(&path, edited)?;
 
             let reloaded = reopen_presence(config)?;
             assert_eq!(
@@ -14579,7 +13652,7 @@ mod tests {
                     }
                     _ => {}
                 }
-                storage.suppress_interval_flush_for_test();
+                storage.abandon_on_drop_for_test();
                 drop(storage);
 
                 let reloaded = reopen_presence(config)?;
@@ -14599,20 +13672,13 @@ mod tests {
                 assert!(
                     reloaded_sub
                         .db
-                        .view(|tx| tx.get_full_tx_path(seeded.tx_hash))?
-                        .is_none()
-                );
-                assert!(
-                    reloaded_sub
-                        .db
-                        .view(|tx| tx.get_tx_path_by_offset(PartitionChunkOffset::from(2)))?
-                        .is_none()
-                );
-                assert!(
-                    reloaded_sub
-                        .db
-                        .view(|tx| tx.get_pending_body_migration(PartitionChunkOffset::from(3)))?
-                        .is_none()
+                        .view(|tx| {
+                            tx.tx_intervals_in_range(
+                                PartitionChunkOffset::from(2),
+                                PartitionChunkOffset::from(2),
+                            )
+                        })?
+                        .is_empty()
                 );
                 let infos = reloaded_sub.db.view(|tx| {
                     tx.get_data_root_infos_for_commitment(DataCommitment(seeded.data_root))
@@ -14700,14 +13766,9 @@ mod tests {
                     data_commitment: DataCommitment(data_root),
                 };
                 // RocksDB v1 writes the interval only when this batch also stores
-                // the leaf. That interval is what lets a pre-clear proof commit
-                // on RocksDB. MDBX stores the proof either way.
-                let folded = DataTransactionLedger::fold_tx_root_leaf(data_root, leaf.prefix_hash);
-                let mut tx_path = folded.0.to_vec();
-                tx_path.extend_from_slice(&[0_u8; 32]);
+                // the leaf. That interval is what lets a pre-clear proof commit.
                 let (_, submodule) = storage.get_submodule_for_offset(offset)?;
                 submodule.db.update(|tx| {
-                    tx.add_full_tx_path(tx_hash, tx_path.clone())?;
                     tx.add_tx_leaf_binding(tx_hash, &leaf)?;
                     tx.add_tx_path_hash_to_offset_range(
                         PartitionChunkOffset::from(1),
@@ -14811,8 +13872,8 @@ mod tests {
                 assert!(
                     submodule
                         .db
-                        .view(|tx| tx.get_tx_path_by_offset(offset))?
-                        .is_none()
+                        .view(|tx| tx.tx_intervals_in_range(offset, offset))?
+                        .is_empty()
                 );
                 assert_index_consistent(&storage)?;
                 assert!(!storage.reset_incomplete());
@@ -14834,12 +13895,8 @@ mod tests {
             prefix_hash: H256::repeat_byte(1),
             data_commitment: DataCommitment(data_root),
         };
-        let folded = DataTransactionLedger::fold_tx_root_leaf(data_root, leaf.prefix_hash);
-        let mut tx_path = folded.0.to_vec();
-        tx_path.extend_from_slice(&[0_u8; 32]);
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         submodule.db.update(|tx| {
-            tx.add_full_tx_path(tx_hash, tx_path)?;
             tx.add_tx_leaf_binding(tx_hash, &leaf)?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(1),
@@ -15954,7 +15011,7 @@ mod tests {
     }
 
     fn file_spans(storage: &StorageModule, nth: usize) -> eyre::Result<Vec<(u32, u32, ChunkType)>> {
-        let map = read_intervals_file(&submodule_interval_path(storage, nth))?;
+        let map = submodule_stored_intervals(storage, nth)?;
         Ok(map
             .iter()
             .map(|(interval, kind)| (interval.start().0, interval.end().0, *kind))
@@ -15971,6 +15028,7 @@ mod tests {
         expected_files: &[Vec<(u32, u32, ChunkType)>],
     ) -> eyre::Result<()> {
         paint_live_intervals(storage, before);
+        storage.write_intervals_to_submodules()?;
         let edits_before = storage.rollback_interval_edits.load(Ordering::SeqCst);
         storage.rollback_unassigned_range(
             PartitionChunkOffset::from(start),
@@ -16048,12 +15106,6 @@ mod tests {
                 )?
                 .0
                 .is_empty()
-        );
-        assert!(
-            storage
-                .pending_body_migrations()?
-                .iter()
-                .any(|(pending, _)| pending.0 == 0)
         );
         Ok((
             bytes,
@@ -16173,7 +15225,6 @@ mod tests {
         let (tmp, config, storage) = open_assigned_module(&prefix, 30)?;
         let (bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let offset = PartitionChunkOffset::from(0);
-        let publish_before = storage.publish_generation.load(Ordering::SeqCst);
         storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
         let failed = storage
             .rollback_unassigned_range(offset, PartitionChunkOffset::from(3), &[data_commitment])
@@ -16192,11 +15243,6 @@ mod tests {
             "{engine:?}: a failed replace left the live map uninitialized"
         );
         assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Data));
-        assert_eq!(
-            storage.publish_generation.load(Ordering::SeqCst),
-            publish_before + 2,
-            "{engine:?}: a failed replace must move the generation on, never back"
-        );
 
         storage.abandon_on_drop_for_test();
         drop(storage);
@@ -16211,12 +15257,6 @@ mod tests {
                 .collect_data_root_infos(data_commitment)?
                 .0
                 .is_empty()
-        );
-        assert!(
-            storage
-                .pending_body_migrations()?
-                .iter()
-                .any(|(pending, _)| pending.0 == 0)
         );
         assert!(
             !span_covers(&storage.get_intervals(ChunkType::Uninitialized), 0),
@@ -16276,13 +15316,6 @@ mod tests {
                 .is_empty(),
             "{engine:?}: open left the placement"
         );
-        assert!(
-            storage
-                .pending_body_migrations()?
-                .iter()
-                .all(|(pending, _)| pending.0 != 0),
-            "{engine:?}: open left the body job"
-        );
         assert!(pack, "{engine:?}: reopen did not hand the span to packing");
         assert!(storage.generate_full_chunk(offset)?.is_none());
         assert!(!storage.is_data_chunk_durable_at(offset));
@@ -16301,9 +15334,6 @@ mod tests {
         let (tmp, _config, storage) = open_assigned_module(&prefix, 30)?;
         let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
         let edits_before = storage.rollback_interval_edits.load(Ordering::SeqCst);
-        let image_epoch = storage.interval_image_epoch.load(Ordering::SeqCst);
-        let crc_epoch = storage.crc_cut_epoch.load(Ordering::SeqCst);
-        let publish_before = storage.publish_generation.load(Ordering::SeqCst);
         storage.rollback_unassigned_range(
             PartitionChunkOffset::from(0),
             PartitionChunkOffset::from(3),
@@ -16320,31 +15350,10 @@ mod tests {
                 .0
                 .is_empty()
         );
-        assert!(
-            storage
-                .pending_body_migrations()?
-                .iter()
-                .all(|(pending, _)| pending.0 != 0)
-        );
         assert!(span_covers(
             &storage.get_intervals(ChunkType::Uninitialized),
             0
         ));
-        assert_eq!(
-            storage.interval_image_epoch.load(Ordering::SeqCst),
-            image_epoch,
-            "{engine:?}: rollback reused the reset epoch"
-        );
-        assert_eq!(
-            storage.crc_cut_epoch.load(Ordering::SeqCst),
-            crc_epoch,
-            "{engine:?}: rollback reused the checksum-cut epoch"
-        );
-        assert_eq!(
-            storage.publish_generation.load(Ordering::SeqCst),
-            publish_before + 1,
-            "{engine:?}: rollback did not bump the publish generation"
-        );
         drop(storage);
         drop(tmp);
         Ok(())
@@ -16438,10 +15447,6 @@ mod tests {
                 .0
                 .is_empty(),
             "the old placement stayed"
-        );
-        assert!(
-            storage.pending_body_migrations()?.is_empty(),
-            "the old body job stayed"
         );
         assert!(
             storage
@@ -16548,7 +15553,6 @@ mod tests {
                 .0
                 .is_empty()
         );
-        assert!(storage.pending_body_migrations()?.is_empty());
         assert!(!storage.has_pending_writes());
         assert!(!storage.reset_incomplete());
         assert_eq!(storage.partition_assignment(), Some(next));
@@ -16558,20 +15562,11 @@ mod tests {
         assert_eq!(stored.slot, Some(1));
         assert_eq!(stored.last_updated_height, Some(7));
 
-        // Idempotent: nothing left to uninitialize, no image published.
-        let intervals_before = fs::read(tmp.path().join("hdd0").join("intervals.json"))?;
+        // Idempotent: nothing left to uninitialize, stored intervals unchanged.
+        let intervals_before = file_spans(&storage, 0)?;
         let params_before = fs::read(&params_path)?;
-        let publish_before = storage.publish_generation.load(Ordering::SeqCst);
         assert_eq!(storage.hold(DriveAction::Keep(next), 7, false)?, Held::Kept);
-        assert_eq!(
-            storage.publish_generation.load(Ordering::SeqCst),
-            publish_before,
-            "a repeat published another interval image"
-        );
-        assert_eq!(
-            fs::read(tmp.path().join("hdd0").join("intervals.json"))?,
-            intervals_before
-        );
+        assert_eq!(file_spans(&storage, 0)?, intervals_before);
         assert_eq!(fs::read(&params_path)?, params_before);
         check(&storage, &entropy, &metas)?;
         drop(storage);
@@ -16590,7 +15585,6 @@ mod tests {
             partition_hash: H256::repeat_byte(0x99),
             ..publish_slot_one(&storage)
         };
-        let publish_before = storage.publish_generation.load(Ordering::SeqCst);
         let params_path = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
         let params_before = fs::read(&params_path)?;
         let err = leave_slot(&storage, other, 7).expect_err("another partition is refused");
@@ -16600,10 +15594,6 @@ mod tests {
         );
         assert_eq!(storage.partition_assignment(), Some(held));
         assert_eq!(fs::read(&params_path)?, params_before);
-        assert_eq!(
-            storage.publish_generation.load(Ordering::SeqCst),
-            publish_before
-        );
         assert_eq!(live_label(&storage, 0), Some(ChunkType::Data));
         assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Data));
         assert!(data_path_at(&storage, 0)?.is_some());
@@ -16614,7 +15604,6 @@ mod tests {
                 .0
                 .is_empty()
         );
-        assert!(!storage.pending_body_migrations()?.is_empty());
         drop(storage);
         drop(tmp);
         Ok(())
@@ -17506,7 +16495,7 @@ mod tests {
             format!("{err:#}").contains("BeforeIntervalImageCommit"),
             "{err:#}"
         );
-        let first = read_intervals_file(&submodule_interval_path(&storage, 0))?;
+        let first = submodule_stored_intervals(&storage, 0)?;
         assert_eq!(
             first.get_at_point(PartitionChunkOffset::from(0)).copied(),
             Some(ChunkType::Data),
@@ -17615,8 +16604,6 @@ mod tests {
             let files_before = [
                 fs::read(tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME))?,
                 fs::read(&path).unwrap_or_default(),
-                fs::read(tmp.path().join("hdd0").join("intervals.json"))?,
-                fs::read(tmp.path().join("hdd1").join("intervals.json"))?,
             ];
             for assignment in [None, Some(slot)] {
                 let err = two_submodules(tmp.path(), &config, assignment)
@@ -17634,8 +16621,6 @@ mod tests {
             let files_after = [
                 fs::read(tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME))?,
                 fs::read(&path).unwrap_or_default(),
-                fs::read(tmp.path().join("hdd0").join("intervals.json"))?,
-                fs::read(tmp.path().join("hdd1").join("intervals.json"))?,
             ];
             assert_eq!(
                 files_after, files_before,
@@ -17670,8 +16655,6 @@ mod tests {
         let files_before = [
             fs::read(tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME))?,
             fs::read(&path)?,
-            fs::read(tmp.path().join("hdd0").join("intervals.json"))?,
-            fs::read(tmp.path().join("hdd1").join("intervals.json"))?,
         ];
         let parked = two_submodules(tmp.path(), &config, None)
             .expect_err("files that differ only in iterations are refused");
@@ -17707,8 +16690,6 @@ mod tests {
         let files_after = [
             fs::read(tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME))?,
             fs::read(&path)?,
-            fs::read(tmp.path().join("hdd0").join("intervals.json"))?,
-            fs::read(tmp.path().join("hdd1").join("intervals.json"))?,
         ];
         assert_eq!(files_after, files_before, "a refused open changed a file");
         drop(tmp);
@@ -17884,42 +16865,6 @@ mod tests {
         Ok(())
     }
 
-    /// A failed rollback publish must not hand its generation value back: a
-    /// writer that copied the failed image at that generation would pass its
-    /// check after a later publish reached the same value, and store the
-    /// stale image over it.
-    #[test]
-    fn failed_publish_generation_is_never_reused() -> eyre::Result<()> {
-        let (tmp, _config, storage) = open_assigned_module("rollback_generation_monotonic", 30)?;
-        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
-        let publish_before = storage.publish_generation.load(Ordering::SeqCst);
-        storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
-        let _ = storage
-            .rollback_unassigned_range(
-                PartitionChunkOffset::from(0),
-                PartitionChunkOffset::from(3),
-                &[data_commitment],
-            )
-            .expect_err("the interval replace was injected to fail");
-        // A writer that copied the failed image holds this generation.
-        let stale_publish = publish_before + 1;
-        let epoch = storage.load_interval_image_epoch();
-        let crc_epoch = storage.load_crc_cut_epoch();
-
-        storage.rollback_unassigned_range(
-            PartitionChunkOffset::from(0),
-            PartitionChunkOffset::from(3),
-            &[data_commitment],
-        )?;
-        assert!(
-            !storage.interval_image_acceptable(epoch, crc_epoch, stale_publish),
-            "a snapshot of the failed publish passes after a later publish"
-        );
-        drop(storage);
-        drop(tmp);
-        Ok(())
-    }
-
     /// A submodule file of a newer version is refused at open, before any
     /// label, index row or file changes, even when the assignment asks for
     /// a slot exit.
@@ -17928,14 +16873,13 @@ mod tests {
         let (tmp, config, storage) = open_assigned_module("keep_entropy_newer_version", 30)?;
         let _ = seed_slot_exit(&storage)?;
         let next = publish_slot_one(&storage);
+        let intervals_before = file_spans(&storage, 0)?;
         drop(storage);
         let params_path = tmp.path().join("hdd0").join(PACKING_PARAMS_FILE_NAME);
         let mut params = PackingParams::from_toml(&params_path)?;
         params.version = Some(PACKING_PARAMS_VERSION + 1);
         params.write_to_disk(&params_path)?;
         let params_before = fs::read(&params_path)?;
-        let intervals_path = tmp.path().join("hdd0").join("intervals.json");
-        let intervals_before = fs::read(&intervals_path)?;
 
         let mut info = crc_hold_info(tmp.path(), &config);
         info.partition_assignment = Some(next);
@@ -17950,11 +16894,16 @@ mod tests {
             params_before,
             "the file was rewritten"
         );
+        // Restore the version and verify stored chunk intervals were untouched.
+        params.version = Some(PACKING_PARAMS_VERSION);
+        params.write_to_disk(&params_path)?;
+        let reopened = reopen_assigned(&config, tmp.path())?;
         assert_eq!(
-            fs::read(&intervals_path)?,
+            file_spans(&reopened, 0)?,
             intervals_before,
             "labels changed"
         );
+        drop(reopened);
         drop(tmp);
         Ok(())
     }
@@ -18071,58 +17020,6 @@ mod tests {
             libc::close(read_end);
             libc::close(write_end);
         }
-    }
-
-    /// A completion that copied the map before rollback must not write that
-    /// `Data` image back over the `Uninitialized` file.
-    #[test]
-    fn stale_interval_snapshot_cannot_restore_data_after_rollback() -> eyre::Result<()> {
-        let engine = "RocksDB";
-        let prefix = format!("rollback_stale_image_{engine:?}");
-        let (tmp, _config, storage) = open_assigned_module(&prefix, 30)?;
-        let (_bytes, data_commitment) = settle_proved_prefix(&storage)?;
-        let storage = Arc::new(storage);
-        storage.pause_next_interval_image();
-        let writer = Arc::clone(&storage);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| -> eyre::Result<()> {
-            struct Release<'a>(&'a StorageModule);
-            impl Drop for Release<'_> {
-                fn drop(&mut self) {
-                    self.0.release_interval_image_pause();
-                }
-            }
-            let _release = Release(&storage);
-            scope.spawn(move || {
-                let _ = done_tx.send(writer.write_intervals_to_submodules());
-            });
-            assert!(
-                storage.wait_for_interval_image_pause(Duration::from_secs(5)),
-                "{engine:?}: the interval rewrite did not pause"
-            );
-            storage.rollback_unassigned_range(
-                PartitionChunkOffset::from(0),
-                PartitionChunkOffset::from(3),
-                &[data_commitment],
-            )?;
-            assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Uninitialized));
-            assert!(data_path_at(&storage, 0)?.is_none());
-            storage.release_interval_image_pause();
-            done_rx
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| eyre::eyre!("{engine:?}: the paused rewrite did not finish"))??;
-            assert_eq!(
-                file_label(&storage, 0)?,
-                Some(ChunkType::Uninitialized),
-                "{engine:?}: a pre-rollback snapshot republished Data"
-            );
-            assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
-            assert!(data_path_at(&storage, 0)?.is_none());
-            Ok(())
-        })?;
-        drop(storage);
-        drop(tmp);
-        Ok(())
     }
 
     /// One inclusive rollback span is one cut and one insert. The labels match
@@ -18294,16 +17191,15 @@ mod tests {
     struct RegistrationRows {
         placement: bool,
         infos: usize,
-        jobs: usize,
     }
 
     impl RegistrationRows {
         fn is_empty(&self) -> bool {
-            !self.placement && self.infos == 0 && self.jobs == 0
+            !self.placement && self.infos == 0
         }
 
         fn is_present(&self) -> bool {
-            self.placement && self.infos == 1 && self.jobs == 1
+            self.placement && self.infos == 1
         }
     }
 
@@ -18313,7 +17209,6 @@ mod tests {
                 .debug_struct("RegistrationRows")
                 .field("placement", &self.placement)
                 .field("infos", &self.infos)
-                .field("jobs", &self.jobs)
                 .finish()
         }
     }
@@ -18355,12 +17250,7 @@ mod tests {
             .collect_data_root_infos(index_one_commitment(storage))?
             .0
             .len();
-        let jobs = storage.pending_body_migrations()?.len();
-        Ok(RegistrationRows {
-            placement,
-            infos,
-            jobs,
-        })
+        Ok(RegistrationRows { placement, infos })
     }
 
     /// Commitment of the tx [`index_one`] indexes.
@@ -18477,18 +17367,16 @@ mod tests {
 
     #[cfg(feature = "bench")]
     #[test]
-    fn refuse_foreign_index_rejects_the_other_engine() {
+    fn refuse_foreign_index_rejects_mdbx_directory() {
         let dir = TempDirBuilder::new().prefix("index_engine_guard").build();
         let empty = dir.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
-        refuse_foreign_index(&empty, false).unwrap();
-        refuse_foreign_index(&empty, true).unwrap();
+        refuse_foreign_index(&empty).unwrap();
 
         let mdbx = dir.path().join("mdbx");
         std::fs::create_dir_all(&mdbx).unwrap();
         std::fs::write(mdbx.join("mdbx.dat"), b"x").unwrap();
-        refuse_foreign_index(&mdbx, false).unwrap();
-        let rocks_on_mdbx = refuse_foreign_index(&mdbx, true).unwrap_err();
+        let rocks_on_mdbx = refuse_foreign_index(&mdbx).unwrap_err();
         assert!(
             rocks_on_mdbx.to_string().contains("MDBX"),
             "{rocks_on_mdbx}"
@@ -18497,17 +17385,13 @@ mod tests {
         let rocks = dir.path().join("rocks");
         std::fs::create_dir_all(&rocks).unwrap();
         std::fs::write(rocks.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
-        refuse_foreign_index(&rocks, true).unwrap();
-        let mdbx_on_rocks = refuse_foreign_index(&rocks, false).unwrap_err();
-        assert!(
-            mdbx_on_rocks.to_string().contains("RocksDB"),
-            "{mdbx_on_rocks}"
-        );
+        refuse_foreign_index(&rocks).unwrap();
 
-        let schema = dir.path().join("schema");
-        std::fs::create_dir_all(&schema).unwrap();
-        std::fs::write(schema.join("SCHEMA"), b"not-this-release\n").unwrap();
-        assert!(refuse_foreign_index(&schema, false).is_err());
+        let mixed = dir.path().join("mixed");
+        std::fs::create_dir_all(&mixed).unwrap();
+        std::fs::write(mixed.join("mdbx.dat"), b"x").unwrap();
+        std::fs::write(mixed.join("SCHEMA"), b"rocks-v1\n").unwrap();
+        assert!(refuse_foreign_index(&mixed).is_err());
     }
 
     #[cfg(feature = "bench")]
@@ -18517,8 +17401,6 @@ mod tests {
         let sub = tmp.path().join("sub");
         std::fs::create_dir_all(sub.join("rocks"))?;
         std::fs::write(sub.join("rocks").join("mdbx.dat"), b"not-rocks")?;
-        std::fs::create_dir_all(sub.join("db"))?;
-        std::fs::write(sub.join("db").join("CURRENT"), b"MANIFEST-000001\n")?;
 
         let recall_path = tmp.path().join("recall");
         let write_path = tmp.path().join("write");
@@ -18541,11 +17423,6 @@ mod tests {
         )
         .expect_err("rocks must refuse an mdbx directory");
         assert!(rocks_err.to_string().contains("MDBX"), "{rocks_err}");
-
-        // MDBX-SUBMODULE-INDEX: delete this MDBX bench open.
-        let mdbx_err = StorageModule::open_split(&info, &config, split, BenchIndex::Mdbx)
-            .expect_err("mdbx must refuse a rocks directory");
-        assert!(mdbx_err.to_string().contains("RocksDB"), "{mdbx_err}");
         Ok(())
     }
 
@@ -18559,9 +17436,9 @@ mod tests {
         assert!(super::bench_index_device_differs(0, 1));
     }
 
-    /// Recall and write files for one bench split, then open MDBX.
+    /// Recall and write files for one bench split, then open RocksDB.
     #[cfg(feature = "bench")]
-    fn try_open_split_mdbx(tmp: &Path) -> eyre::Result<StorageModule> {
+    fn try_open_split_rocks(tmp: &Path) -> eyre::Result<StorageModule> {
         let recall_path = tmp.join("recall");
         let write_path = tmp.join("write");
         fs::write(&recall_path, vec![0_u8; 128])?;
@@ -18574,12 +17451,17 @@ mod tests {
         let split = Arc::new(SplitBacking::open(recall, write, 0, 4)?);
         let config = testing_config(tmp, 32, 4);
         let info = one_span(3, "sub", None);
-        StorageModule::open_split(&info, &config, split, BenchIndex::Mdbx)
+        StorageModule::open_split(
+            &info,
+            &config,
+            split,
+            BenchIndex::Rocks(RocksTuning::baseline()),
+        )
     }
 
     /// `db`, `rocks`, and `intervals.json` must not be symlinks, including
     /// a link whose target stays inside the submodule directory. Open must
-    /// refuse before it creates `db`.
+    /// refuse before it creates `rocks`.
     #[cfg(feature = "bench")]
     #[test]
     fn open_split_refuses_index_path_symlinks() -> eyre::Result<()> {
@@ -18594,7 +17476,7 @@ mod tests {
         fs::write(live_db.join("marker"), b"keep")?;
         // Relative target, so the link stays inside `sub/`.
         std::os::unix::fs::symlink("live-db", db_sub.join("db"))?;
-        match try_open_split_mdbx(db_tmp.path()) {
+        match try_open_split_rocks(db_tmp.path()) {
             Ok(_) => failures.push("db symlink inside the module was opened".to_string()),
             Err(error) => {
                 let message = error.to_string();
@@ -18603,8 +17485,8 @@ mod tests {
                 }
             }
         }
-        if live_db.join("mdbx.dat").exists() {
-            failures.push("db symlink wrote mdbx.dat through the link".to_string());
+        if db_sub.join("rocks").join("CURRENT").exists() {
+            failures.push("db symlink still created rocks".to_string());
         }
         assert_eq!(fs::read(live_db.join("marker"))?, b"keep");
 
@@ -18617,7 +17499,7 @@ mod tests {
         fs::create_dir_all(&live_rocks)?;
         fs::write(live_rocks.join("marker"), b"keep")?;
         std::os::unix::fs::symlink(&live_rocks, rocks_sub.join("rocks"))?;
-        match try_open_split_mdbx(rocks_tmp.path()) {
+        match try_open_split_rocks(rocks_tmp.path()) {
             Ok(_) => failures.push("rocks symlink was opened".to_string()),
             Err(error) => {
                 let message = error.to_string();
@@ -18626,8 +17508,8 @@ mod tests {
                 }
             }
         }
-        if rocks_sub.join("db").join("mdbx.dat").exists() {
-            failures.push("rocks symlink still created db".to_string());
+        if live_rocks.join("CURRENT").exists() {
+            failures.push("rocks symlink wrote CURRENT through the link".to_string());
         }
         assert_eq!(fs::read(live_rocks.join("marker"))?, b"keep");
 
@@ -18647,7 +17529,7 @@ mod tests {
         let live_intervals = intervals_tmp.path().join("outside-intervals.json");
         fs::write(&live_intervals, &interval_bytes)?;
         std::os::unix::fs::symlink(&live_intervals, intervals_sub.join("intervals.json"))?;
-        match try_open_split_mdbx(intervals_tmp.path()) {
+        match try_open_split_rocks(intervals_tmp.path()) {
             Ok(_) => failures.push("intervals.json symlink was opened".to_string()),
             Err(error) => {
                 let message = error.to_string();
@@ -18656,8 +17538,8 @@ mod tests {
                 }
             }
         }
-        if intervals_sub.join("db").join("mdbx.dat").exists() {
-            failures.push("intervals.json symlink still created db".to_string());
+        if intervals_sub.join("rocks").join("CURRENT").exists() {
+            failures.push("intervals.json symlink still created rocks".to_string());
         }
         assert_eq!(fs::read(&live_intervals)?, interval_bytes);
         assert!(
@@ -18690,15 +17572,14 @@ mod tests {
         assert_eq!(super::recall_piece_plan(3, 1), vec![(0, 1), (1, 1), (2, 1)]);
     }
 
-    /// Indexing a tx that starts before this module and straddles all three
-    /// submodules must leave one job row per submodule, keyed on that
-    /// submodule's clipped start, all carrying the *unclipped* (negative) tx
-    /// start. Resolve removes exactly those rows, only for the matching
-    /// data_commitment and block_height, and leaves the index itself untouched.
+    /// Indexing a tx via `index_transaction_data_in` across multiple submodules
+    /// records placements and `DataRootInfo` rows with the unclipped negative
+    /// `start_offset` and writes zero rows to the retired `PendingBodyMigrations`
+    /// column family.
     #[test]
-    fn index_writes_one_body_job_per_submodule_and_resolve_clears_them() -> eyre::Result<()> {
+    fn index_transaction_data_in_writes_zero_pending_body_migrations() -> eyre::Result<()> {
         let tmp_dir = TempDirBuilder::new()
-            .prefix("pending_body_index_test")
+            .prefix("index_zero_pending_body_test")
             .with_tracing()
             .build();
         let config = testing_config(tmp_dir.path(), 32, 20);
@@ -18733,309 +17614,40 @@ mod tests {
         let tx_range = LedgerChunkRange(ledger_chunk_offset_ii!(15, 31));
         let block_height = 29_875;
 
-        storage_module.index_transaction_data(
+        storage_module.index_transaction_data_in(
             &data_tx,
             &vec![5, 6, 7, 8],
             tx_range,
             block_height,
+            Some(DataLedger::Submit),
+            Some(0),
         )?;
 
-        let jobs = storage_module.pending_body_migrations()?;
-        let keys: Vec<_> = jobs.iter().map(|(key, _)| *key).collect();
-        assert_eq!(
-            keys,
-            vec![
-                PartitionChunkOffset::from(0),
-                PartitionChunkOffset::from(5),
-                PartitionChunkOffset::from(10),
-            ],
-            "one row per overlapping submodule, keyed on its clipped start"
-        );
-        for (_, job) in &jobs {
-            assert_eq!(
-                *job,
-                PendingBodyMigration {
-                    data_commitment: data_tx
-                        .data_commitment(&storage_module.config.data_tree_geometry()),
-                    data_root: data_tx.data_root,
-                    data_size,
-                    start_offset: RelativeChunkOffset(-5),
-                    block_height,
-                    attempts: 0,
-                }
-            );
-        }
-
-        // Batches follow submodule order and carry each submodule's interval.
-        let batches = storage_module.pending_body_migration_batches()?;
-        assert_eq!(batches.len(), 3);
-        assert_eq!(batches[1].0, partition_chunk_offset_ii!(5, 9));
-        assert_eq!(batches[1].1.len(), 1);
-
-        // Wrong data_commitment: nothing settled, nothing bumped.
-        let key = PartitionChunkOffset::from(5);
-        assert!(!storage_module.settle_pending_body_migration(
-            key,
-            DataCommitment(H256::random()),
-            block_height
-        )?);
-        assert_eq!(
-            storage_module.bump_pending_body_migration_attempts(
-                key,
-                DataCommitment(H256::random()),
-                block_height
-            )?,
-            None
-        );
-        assert_eq!(storage_module.pending_body_migrations()?.len(), 3);
-
-        // Wrong block_height: same. A late settle from an orphaned height
-        // must not take the replacement row at this offset.
-        assert!(!storage_module.settle_pending_body_migration(
-            key,
-            data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
-            block_height + 1
-        )?);
-        assert_eq!(
-            storage_module.bump_pending_body_migration_attempts(
-                key,
-                data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
-                block_height + 1
-            )?,
-            None
-        );
-        assert_eq!(storage_module.pending_body_migrations()?.len(), 3);
-
-        // While paused, even a matching identity is left alone so a mid-pass
-        // rollback cannot look like a successful drain.
-        storage_module.pause_data_writes();
-        assert!(!storage_module.settle_pending_body_migration(
-            key,
-            data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
-            block_height
-        )?);
-        assert_eq!(
-            storage_module.bump_pending_body_migration_attempts(
-                key,
-                data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
-                block_height
-            )?,
-            None
-        );
-        assert_eq!(storage_module.pending_body_migrations()?.len(), 3);
-        storage_module.resume_data_writes();
-
-        // A no-progress pass is counted on the row, not by deleting it.
-        assert_eq!(
-            storage_module.bump_pending_body_migration_attempts(
-                key,
-                data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
-                block_height
-            )?,
-            Some(1)
-        );
-        assert_eq!(storage_module.pending_body_migrations()?[1].1.attempts, 1);
-
-        // Recovery purge is range-scoped: unassigning partition offsets [5, 19]
-        // drops the two rows keyed there and leaves the first submodule's.
-        assert_eq!(
-            storage_module.purge_pending_body_migrations_in_range(
-                PartitionChunkOffset::from(5),
-                PartitionChunkOffset::from(19),
-            )?,
-            2
-        );
-        let keys: Vec<_> = storage_module
-            .pending_body_migrations()?
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
-        assert_eq!(keys, vec![PartitionChunkOffset::from(0)]);
-        // Put them back so the settle path below is exercised on all three.
-        storage_module.index_transaction_data(
-            &data_tx,
-            &vec![5, 6, 7, 8],
-            tx_range,
-            block_height,
-        )?;
-        assert_eq!(storage_module.pending_body_migrations()?.len(), 3);
-
-        // Right data_commitment and height: each key settles once; index still answers.
-        for key in [0, 5, 10] {
-            assert!(storage_module.settle_pending_body_migration(
-                PartitionChunkOffset::from(key),
-                data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
-                block_height
-            )?);
-        }
-        assert!(storage_module.pending_body_migrations()?.is_empty());
-        assert_eq!(
-            storage_module.partition_offsets_for_commitment_chunk(
-                data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
-                TxChunkOffset::from(5)
-            )?,
-            Some(vec![PartitionChunkOffset::from(0)]),
-            "tx chunk 5 sits at partition offset 0 (start_offset -5); index survives settle"
-        );
-
-        // Settling again is a no-op.
-        assert!(!storage_module.settle_pending_body_migration(
-            PartitionChunkOffset::from(0),
-            data_tx.data_commitment(&storage_module.config.data_tree_geometry()),
-            block_height
-        )?);
-        assert_index_consistent(&storage_module)?;
-        Ok(())
-    }
-
-    /// Moving a job re-keys the same value. A different job at the destination
-    /// stays, and so does the source. A paused module does not move the row.
-    #[test]
-    fn advance_pending_body_migration_rekeys_and_refuses_a_conflict() -> eyre::Result<()> {
-        let tmp_dir = TempDirBuilder::new()
-            .prefix("pending_body_advance_test")
-            .with_tracing()
-            .build();
-        let chunk_size = 32_u64;
-        let config = testing_config(tmp_dir.path(), chunk_size, 20);
-        let storage_module =
-            StorageModule::new(&one_span(19, "hdd0", Some(submit_assignment(0))), &config)?;
-        let height = 4_u64;
-        let place = |root: H256, at: u64| {
-            let header = data_header(root, chunk_size);
-            storage_module.index_transaction_data(
-                &header,
-                &vec![at as u8],
-                LedgerChunkRange(ledger_chunk_offset_ii!(at, at)),
-                height,
-            )
-        };
-        let geometry = storage_module.config.data_tree_geometry();
-        let root_a = H256::repeat_byte(1);
-        let root_b = H256::repeat_byte(2);
-        place(root_a, 0)?;
-        place(root_b, 1)?;
-        assert_index_consistent(&storage_module)?;
-        let jobs = storage_module.pending_body_migrations()?;
-        let job_a = jobs[0].1.clone();
-        assert_eq!(jobs[0].0, PartitionChunkOffset::from(0));
-
-        let stayed = storage_module.advance_pending_body_migration(
-            PartitionChunkOffset::from(0),
-            PartitionChunkOffset::from(0),
-            &job_a,
-        )?;
-        assert_eq!(stayed, PartitionChunkOffset::from(0));
-
-        let moved = storage_module.advance_pending_body_migration(
-            PartitionChunkOffset::from(0),
-            PartitionChunkOffset::from(4),
-            &job_a,
-        )?;
-        assert_eq!(moved, PartitionChunkOffset::from(4));
-        let jobs = storage_module.pending_body_migrations()?;
-        assert_eq!(
-            jobs.iter().map(|(key, _)| key.0).collect::<Vec<_>>(),
-            vec![1, 4]
-        );
-        assert_eq!(jobs[1].1, job_a);
-
-        let job_b = jobs[0].1.clone();
-        let refused = storage_module.advance_pending_body_migration(
-            PartitionChunkOffset::from(1),
-            PartitionChunkOffset::from(4),
-            &job_b,
-        )?;
-        assert_eq!(refused, PartitionChunkOffset::from(1));
+        let commitment = data_tx.data_commitment(&storage_module.config.data_tree_geometry());
         assert_eq!(
             storage_module
-                .pending_body_migrations()?
-                .iter()
-                .map(|(key, job)| (key.0, job.data_commitment))
-                .collect::<Vec<_>>(),
-            vec![
-                (
-                    1,
-                    data_header(root_b, chunk_size).data_commitment(&geometry)
-                ),
-                (
-                    4,
-                    data_header(root_a, chunk_size).data_commitment(&geometry)
-                ),
-            ]
+                .partition_offsets_for_commitment_chunk(commitment, TxChunkOffset::from(5))?,
+            Some(vec![PartitionChunkOffset::from(0)]),
+            "tx chunk 5 sits at partition offset 0 (start_offset -5)"
         );
-
-        storage_module.pause_data_writes();
-        let paused = storage_module.advance_pending_body_migration(
-            PartitionChunkOffset::from(1),
-            PartitionChunkOffset::from(3),
-            &job_b,
-        )?;
-        assert_eq!(paused, PartitionChunkOffset::from(1));
-        storage_module.resume_data_writes();
-        assert_eq!(storage_module.pending_body_migrations()?.len(), 2);
-        Ok(())
-    }
-
-    /// Coverage starts at the current row key. A resume drops the durable
-    /// prefix. A read stops after `row_cap` rows in that submodule.
-    #[test]
-    fn coverage_follows_the_advanced_key_and_stops_at_the_page() -> eyre::Result<()> {
-        let tmp_dir = TempDirBuilder::new()
-            .prefix("pending_body_coverage_key_test")
-            .with_tracing()
-            .build();
-        let chunk_size = 32_u64;
-        let config = testing_config(tmp_dir.path(), chunk_size, 20);
-        let storage_module =
-            StorageModule::new(&one_span(19, "hdd0", Some(submit_assignment(0))), &config)?;
-        let height = 9_u64;
-        let root = H256::repeat_byte(7);
-        let header = data_header(root, chunk_size * 6);
-        storage_module.index_transaction_data(
-            &header,
-            &vec![1, 2, 3, 4, 5, 6],
-            LedgerChunkRange(ledger_chunk_offset_ii!(0, 5)),
-            height,
-        )?;
-        assert_eq!(
-            storage_module.pending_body_coverage_ranges()?,
-            vec![(0, 5)],
-            "the row key is the span start"
-        );
-
-        let job = storage_module.pending_body_migrations()?[0].1.clone();
-        let moved = storage_module.advance_pending_body_migration(
-            PartitionChunkOffset::from(0),
-            PartitionChunkOffset::from(3),
-            &job,
-        )?;
-        assert_eq!(moved, PartitionChunkOffset::from(3));
-        assert_eq!(
-            storage_module.pending_body_coverage_ranges()?,
-            vec![(3, 5)],
-            "the durable prefix is outside the span"
-        );
-
-        // A later job is visible when the cap includes it, and absent when the
-        // cap is the first row only.
-        let later = H256::repeat_byte(8);
-        let later_header = data_header(later, chunk_size);
-        storage_module.index_transaction_data(
-            &later_header,
-            &vec![9],
-            LedgerChunkRange(ledger_chunk_offset_ii!(8, 8)),
-            height,
-        )?;
-        assert_eq!(
-            storage_module.pending_body_coverage_ranges()?,
-            vec![(3, 5), (8, 8)]
-        );
-        assert_eq!(
-            storage_module.pending_body_coverage_ranges_limited(1)?,
-            vec![(3, 5)],
-            "rows past the page are not loaded"
-        );
+        for (start, expected_end) in [(0_u32, 4_u32), (5, 9), (10, 11)] {
+            let (_, submodule) =
+                storage_module.get_submodule_for_offset(PartitionChunkOffset::from(start))?;
+            let placement = submodule
+                .db
+                .view(|tx| tx.placement_at(PartitionChunkOffset::from(start)))?
+                .expect("placement row");
+            assert_eq!(placement.data_commitment, commitment);
+            assert_eq!(placement.start, PartitionChunkOffset::from(start));
+            assert_eq!(placement.end, PartitionChunkOffset::from(expected_end));
+            assert_eq!(placement.tx_start_offset, RelativeChunkOffset(-5));
+            assert_eq!(
+                submodule.db.retired_pending_body_migration_count()?,
+                0,
+                "index_transaction_data_in must write zero PendingBodyMigrations rows"
+            );
+        }
+        assert_index_consistent(&storage_module)?;
         Ok(())
     }
 
@@ -20884,6 +19496,8 @@ mod tests {
         let intervals = StorageModule::load_intervals_from_submodules(
             &storage_module.submodules,
             storage_module.id,
+            false,
+            storage_module.partition_chunks(),
         )?;
 
         {
@@ -20903,6 +19517,8 @@ mod tests {
         let intervals = StorageModule::load_intervals_from_submodules(
             &storage_module.submodules,
             storage_module.id,
+            false,
+            storage_module.partition_chunks(),
         )?;
 
         {
@@ -21177,6 +19793,21 @@ mod tests {
         });
         let storage = StorageModule::new(&one_span(last, "sub", None), &config)?;
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        // Seed one OffsetMeta row in each of the 3 subranges so every subrange
+        // produces a non-empty delete batch rather than a skipped no-op commit.
+        submodule.db.update(|tx| {
+            tx.write_packed_offset_rows(
+                [0_u32, limit, limit * 2]
+                    .into_iter()
+                    .map(|offset| PackedOffsetRow {
+                        offset: PartitionChunkOffset::from(offset),
+                        crc: Some(offset + 1),
+                        proof: None,
+                    })
+                    .collect(),
+            )?;
+            Ok(())
+        })?;
         let before = submodule.db.wal_sync_count();
         storage.clear_offset_index_in_range(
             PartitionChunkOffset::from(0),
@@ -21736,46 +20367,43 @@ mod tests {
         Ok(())
     }
 
-    fn file_intervals(module: &StorageModule) -> eyre::Result<StorageIntervals> {
-        read_intervals_file(&submodule_interval_path(module, 0))
-    }
-
-    fn mid_write_file_path(module: &StorageModule, nth: usize) -> std::path::PathBuf {
-        module
-            .submodules
-            .iter()
-            .nth(nth)
-            .expect("submodule")
-            .1
-            .mid_write_file
-            .lock()
-            .expect("mid-write path")
-            .clone()
-    }
-
-    /// Spans `mid_write_intervals.json` of the first submodule lists on disk.
-    fn mid_write_spans(
+    fn submodule_stored_intervals(
         module: &StorageModule,
-    ) -> eyre::Result<Vec<Interval<PartitionChunkOffset>>> {
-        mid_write_intervals::read_mid_write_file(&mid_write_file_path(module, 0))
+        nth: usize,
+    ) -> eyre::Result<StorageIntervals> {
+        let submodule = module.submodules.iter().nth(nth).expect("submodule").1;
+        let rows = submodule.db.chunk_intervals()?;
+        let mut map = StorageIntervals::new();
+        for row in rows {
+            map.insert_merge_touching_if_values_equal(
+                ii(row.start, row.end),
+                chunk_type_from_db(row.chunk_type),
+            )
+            .map_err(|err| eyre!("overlapping chunk interval row in RocksDB: {err:?}"))?;
+        }
+        Ok(map)
     }
 
-    /// A crash now reloads `offset` as `Uninitialized`: `intervals.json` says
-    /// `Interrupted`, or `mid_write_intervals.json` lists it.
+    fn file_intervals(module: &StorageModule) -> eyre::Result<StorageIntervals> {
+        submodule_stored_intervals(module, 0)
+    }
+
+    /// A crash now reloads `offset` as `Uninitialized`: RocksDB stores `Interrupted`.
     fn fenced_on_disk(module: &StorageModule, offset: u32) -> eyre::Result<bool> {
         let offset = PartitionChunkOffset::from(offset);
-        let interrupted =
-            file_intervals(module)?.get_at_point(offset).copied() == Some(ChunkType::Interrupted);
-        let listed = mid_write_spans(module)?
-            .iter()
-            .any(|span| span.contains_point(offset));
-        Ok(interrupted || listed)
+        Ok(file_intervals(module)?.get_at_point(offset).copied() == Some(ChunkType::Interrupted))
     }
 
     #[test]
     fn corrupt_intervals_file_names_its_path() -> eyre::Result<()> {
         let (tmp, config, storage) = interval_batch_module("corrupt_intervals", 0)?;
-        let path = submodule_interval_path(&storage, 0);
+        let submodule = storage.submodules.iter().next().expect("submodule").1;
+        let path = submodule.path.join("intervals.json");
+        // Clear RocksDB chunk intervals and unset the authority feature bit to
+        // simulate a pre-upgrade submodule directory that falls back to
+        // importing legacy `intervals.json`.
+        submodule.db.clear_chunk_intervals_authority_for_test()?;
+        storage.abandon_on_drop_for_test();
         drop(storage);
         fs::write(&path, b"not-json{{")?;
         let opened = StorageModule::new(&one_span(10, "sub", None), &config);
@@ -22059,7 +20687,7 @@ mod tests {
             file_intervals(&storage)?.get_at_point(parked).copied(),
             Some(ChunkType::Interrupted)
         );
-        storage.suppress_interval_flush_for_test();
+        storage.abandon_on_drop_for_test();
         drop(storage);
 
         let reloaded = reopen_parked_interval(&config)?;
@@ -22128,60 +20756,6 @@ mod tests {
     }
 
     #[test]
-    fn batched_completion_lags_the_file_until_shutdown() -> eyre::Result<()> {
-        let (tmp, config, storage) = interval_batch_module("intervals_batch_crash", 30)?;
-        assert!(storage.write_chunk(
-            PartitionChunkOffset::from(0),
-            vec![7_u8; 32],
-            ChunkType::Data,
-        ));
-        storage.sync_pending_chunks()?;
-        assert!(storage.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
-        let path = submodule_interval_path(&storage, 0);
-        let before = fs::read(&path)?;
-        let file = file_intervals(&storage)?;
-        assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(0)).copied(),
-            Some(ChunkType::Interrupted)
-        );
-        assert!(
-            file.iter()
-                .all(|(_, chunk_type)| *chunk_type != ChunkType::Data)
-        );
-        // The ahead mark covers the rest of this small submodule. A second
-        // sync inside it must not rewrite the file.
-        assert!(storage.write_chunk(
-            PartitionChunkOffset::from(1),
-            vec![8_u8; 32],
-            ChunkType::Data,
-        ));
-        storage.sync_pending_chunks()?;
-        assert!(storage.is_data_chunk_durable_at(PartitionChunkOffset::from(1)));
-        assert_eq!(fs::read(&path)?, before);
-        assert_eq!(
-            storage.get_chunk_type(&PartitionChunkOffset::from(2)),
-            Some(ChunkType::Uninitialized)
-        );
-
-        storage.suppress_interval_flush_for_test();
-        drop(storage);
-
-        let reloaded = StorageModule::new(&one_span(10, "sub", None), &config)?;
-        assert_eq!(
-            reloaded.get_chunk_type(&PartitionChunkOffset::from(0)),
-            Some(ChunkType::Uninitialized)
-        );
-        assert_eq!(
-            reloaded.get_chunk_type(&PartitionChunkOffset::from(1)),
-            Some(ChunkType::Uninitialized)
-        );
-        assert!(reloaded.get_intervals(ChunkType::Data).is_empty());
-        drop(reloaded);
-        drop(tmp);
-        Ok(())
-    }
-
-    #[test]
     fn clean_shutdown_persists_completions_and_keeps_entropy() -> eyre::Result<()> {
         let (tmp, config, storage) = interval_batch_module("intervals_batch_shutdown", 30)?;
         {
@@ -22205,10 +20779,13 @@ mod tests {
             storage.get_chunk_type(&PartitionChunkOffset::from(1)),
             Some(ChunkType::Entropy)
         );
-        let file = file_intervals(&storage)?;
-        assert!(fenced_on_disk(&storage, 0)?);
+        let stored = file_intervals(&storage)?;
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(1)).copied(),
+            stored.get_at_point(PartitionChunkOffset::from(0)).copied(),
+            Some(ChunkType::Data)
+        );
+        assert_eq!(
+            stored.get_at_point(PartitionChunkOffset::from(1)).copied(),
             Some(ChunkType::Entropy)
         );
         drop(storage);
@@ -22227,353 +20804,43 @@ mod tests {
         Ok(())
     }
 
-    /// `interval_batch_module` with every offset already `Entropy`, stored.
-    fn entropy_batch_module(
-        prefix: &str,
-        persist_secs: u64,
-    ) -> eyre::Result<(
-        irys_testing_utils::utils::tempfile::TempDir,
-        Config,
-        StorageModule,
-    )> {
-        let (tmp, config, storage) = interval_batch_module(prefix, persist_secs)?;
-        {
-            let mut intervals = storage.intervals.write().unwrap();
-            *intervals = StorageIntervals::new();
-            intervals
-                .insert_merge_touching_if_values_equal(
-                    partition_chunk_offset_ii!(0, 10),
-                    ChunkType::Entropy,
-                )
-                .expect("entropy span");
-        }
-        storage.write_intervals_to_submodules()?;
-        Ok((tmp, config, storage))
-    }
-
-    fn image_commits(storage: &StorageModule) -> u64 {
-        storage.interval_image_commits.load(Ordering::SeqCst)
-    }
-
-    fn mid_write_syncs(storage: &StorageModule) -> u64 {
-        storage.mid_write_syncs.load(Ordering::SeqCst)
-    }
-
-    /// An `Entropy` overwrite appends its span to `mid_write_intervals.json`
-    /// and fsyncs it before the payload write. `intervals.json` is not
-    /// replaced. The pwrite is injected to fail, so the log entry is proof
-    /// the append ran first.
+    /// Upgrading a pre-RocksDB-intervals submodule directory imports legacy
+    /// `intervals.json` and applies valid `mid_write_intervals.json` lines as
+    /// `Interrupted` (normalized to `Uninitialized` on load), while ignoring a
+    /// torn trailing log line without a newline.
     #[test]
-    fn entropy_overwrite_logs_the_run_before_pwrite_without_rewriting_intervals() -> eyre::Result<()>
-    {
-        let (_tmp, _config, storage) = entropy_batch_module("mid_write_append", 30)?;
-        let path = submodule_interval_path(&storage, 0);
-        let stored = fs::read(&path)?;
-        let commits = image_commits(&storage);
-        let offset = PartitionChunkOffset::from(3);
-        assert!(storage.write_chunk(offset, vec![7_u8; 32], ChunkType::Data));
-        storage.disk.fail_next_pwrites(1);
-        let _ = storage.sync_pending_chunks();
-        assert_eq!(mid_write_syncs(&storage), 1, "one fsynced append");
-        assert_eq!(
-            mid_write_spans(&storage)?,
-            vec![partition_chunk_offset_ii!(3, 3)],
-            "the span was logged before the failed pwrite"
-        );
-        assert_eq!(fs::read(&path)?, stored, "intervals.json was replaced");
-        assert_eq!(image_commits(&storage), commits);
-
-        // The retry pwrites the same run. The mask still holds it.
-        storage.sync_pending_chunks()?;
-        assert!(storage.is_data_chunk_durable_at(offset));
-        assert_eq!(mid_write_syncs(&storage), 1, "the retry appended again");
-        assert_eq!(fs::read(&path)?, stored, "the completion rewrote early");
-        assert_eq!(image_commits(&storage), commits);
-        assert!(
-            !storage.is_data_chunk_persisted_at(offset),
-            "a logged offset reloads Uninitialized, so it is not persisted"
-        );
-        assert_eq!(
-            storage.get_chunk_type(&PartitionChunkOffset::from(4)),
-            Some(ChunkType::Entropy)
-        );
-        Ok(())
-    }
-
-    /// The first write retires, so the mask no longer holds its span. The
-    /// log still does, and a second write inside it does not append.
-    #[test]
-    fn write_inside_a_logged_span_does_not_append_again() -> eyre::Result<()> {
-        let (_tmp, _config, storage) = entropy_batch_module("mid_write_covered", 30)?;
-        for offset in [3_u32, 4] {
-            assert!(storage.write_chunk(
-                PartitionChunkOffset::from(offset),
-                vec![7_u8; 32],
-                ChunkType::Data,
-            ));
-        }
-        storage.sync_pending_chunks()?;
-        assert_eq!(mid_write_syncs(&storage), 1);
-        assert_eq!(
-            mid_write_spans(&storage)?,
-            vec![partition_chunk_offset_ii!(3, 4)]
-        );
-        assert!(
-            !storage
-                .lock_interval_disk()
-                .mask
-                .contains_point(PartitionChunkOffset::from(4)),
-            "the completed run is still masked"
-        );
-
-        let offset = PartitionChunkOffset::from(4);
-        assert!(storage.write_chunk(offset, vec![8_u8; 32], ChunkType::Data));
-        storage.sync_pending_chunks()?;
-        assert!(storage.is_data_chunk_durable_at(offset));
-        assert_eq!(mid_write_syncs(&storage), 1, "a logged span appended again");
-        assert_eq!(
-            mid_write_spans(&storage)?,
-            vec![partition_chunk_offset_ii!(3, 4)]
-        );
-        Ok(())
-    }
-
-    /// A replace that read the log sequence before a later append must keep
-    /// that append: its image was copied before the span was in flight.
-    #[test]
-    fn compaction_keeps_appends_after_the_image_snapshot() -> eyre::Result<()> {
-        let (_tmp, _config, storage) = entropy_batch_module("mid_write_snapshot", 30)?;
-        assert!(storage.write_chunk(
-            PartitionChunkOffset::from(3),
-            vec![7_u8; 32],
-            ChunkType::Data,
-        ));
-        storage.sync_pending_chunks()?;
-        let snapshot = storage.load_mid_write_seq();
-        assert!(storage.write_chunk(
-            PartitionChunkOffset::from(6),
-            vec![7_u8; 32],
-            ChunkType::Data,
-        ));
-        storage.sync_pending_chunks()?;
-        assert_eq!(mid_write_syncs(&storage), 2);
-
-        let (interval, submodule) = storage.submodules.iter().next().expect("submodule");
-        storage.compact_mid_write(interval.start(), submodule, snapshot);
-        assert_eq!(
-            mid_write_spans(&storage)?,
-            vec![partition_chunk_offset_ii!(6, 6)],
-            "the later append was truncated"
-        );
-        let disk = storage.lock_interval_disk();
-        let log = disk.mid_write.get(&interval.start()).expect("log");
-        assert_eq!(log.recorded_spans(), vec![partition_chunk_offset_ii!(6, 6)]);
-        Ok(())
-    }
-
-    /// Each fold point rewrites `intervals.json` once, stores the completed
-    /// `Data`, and truncates `mid_write_intervals.json`. Shutdown is the
-    /// sequence `Drop` runs: a forced sync, then the authoritative persist.
-    #[rstest]
-    #[case::persist_timer("timer")]
-    #[case::force_sync("force_sync")]
-    #[case::shutdown("shutdown")]
-    fn fold_points_rewrite_intervals_once_and_truncate_the_log(
-        #[case] point: &str,
-    ) -> eyre::Result<()> {
-        let (tmp, config, storage) = entropy_batch_module(&format!("mid_write_fold_{point}"), 30)?;
-        let offset = PartitionChunkOffset::from(3);
-        assert!(storage.write_chunk(offset, vec![7_u8; 32], ChunkType::Data));
-        storage.sync_pending_chunks()?;
-        assert_eq!(mid_write_spans(&storage)?.len(), 1);
-        let commits = image_commits(&storage);
-        match point {
-            "timer" => {
-                storage.flush_interval_completions_locked(false)?;
-                assert_eq!(image_commits(&storage), commits, "folded before the period");
-                // Age the completion past the period instead of sleeping, so
-                // a slow runner cannot make it due early.
-                let start = *storage.submodules.iter().next().expect("submodule").0;
-                let aged = Instant::now()
-                    .checked_sub(Duration::from_secs(31))
-                    .expect("monotonic clock is past 31s");
-                storage
-                    .lock_interval_disk()
-                    .last_completion
-                    .insert(start.start(), aged);
-                storage.flush_interval_completions_locked(false)?;
-            }
-            "force_sync" => storage.force_sync_pending_chunks()?,
-            "shutdown" => {
-                storage.force_sync_pending_chunks()?;
-                storage.persist_intervals_authoritative(false)?;
-            }
-            other => unreachable!("{other}"),
-        }
-        assert_eq!(image_commits(&storage), commits + 1, "{point}: one rewrite");
-        assert_eq!(file_label(&storage, 3)?, Some(ChunkType::Data));
-        assert_eq!(file_label(&storage, 4)?, Some(ChunkType::Entropy));
-        assert_eq!(
-            fs::metadata(mid_write_file_path(&storage, 0))?.len(),
-            0,
-            "{point}: the log was not truncated"
-        );
-        assert!(storage.lock_interval_disk().mid_write.is_empty());
-        assert!(storage.is_data_chunk_persisted_at(offset));
-        drop(storage);
-
-        let reopened = StorageModule::new(&one_span(10, "sub", None), &config)?;
-        assert_eq!(reopened.get_chunk_type(&offset), Some(ChunkType::Data));
-        assert_eq!(
-            reopened.get_chunk_type(&PartitionChunkOffset::from(4)),
-            Some(ChunkType::Entropy)
-        );
-        drop(reopened);
-        drop(tmp);
-        Ok(())
-    }
-
-    /// The truncate after a fold changes the file and then fails. The old
-    /// entry stays (the offset is still not persisted), but it no longer
-    /// covers writes: a second write of that offset appends again.
-    #[test]
-    fn failed_truncate_stops_the_log_covering_writes() -> eyre::Result<()> {
-        let (_tmp, _config, storage) = entropy_batch_module("mid_write_bad_truncate", 30)?;
-        let offset = PartitionChunkOffset::from(3);
-        assert!(storage.write_chunk(offset, vec![7_u8; 32], ChunkType::Data));
-        storage.sync_pending_chunks()?;
-        assert_eq!(mid_write_syncs(&storage), 1);
-        storage
-            .fail_next_mid_write_truncate
-            .store(true, Ordering::SeqCst);
-        storage.force_sync_pending_chunks()?;
-        assert_eq!(file_label(&storage, 3)?, Some(ChunkType::Data));
-        assert!(
-            mid_write_spans(&storage)?.is_empty(),
-            "the file was truncated"
-        );
-        assert!(
-            !storage.is_data_chunk_persisted_at(offset),
-            "an entry whose truncate failed was treated as folded"
-        );
-
-        assert!(storage.write_chunk(offset, vec![8_u8; 32], ChunkType::Data));
-        storage.sync_pending_chunks()?;
-        assert_eq!(
-            mid_write_syncs(&storage),
-            2,
-            "a distrusted entry covered the second write"
-        );
-        assert_eq!(
-            mid_write_spans(&storage)?,
-            vec![partition_chunk_offset_ii!(3, 3)]
-        );
-        Ok(())
-    }
-
-    /// A write inside a logged span takes a fresh sequence. A replace that
-    /// read the older one keeps the span in the file while it is in flight.
-    #[test]
-    fn rearmed_span_survives_a_replace_that_read_an_older_sequence() -> eyre::Result<()> {
-        let (_tmp, _config, storage) = entropy_batch_module("mid_write_rearm", 30)?;
-        let offset = PartitionChunkOffset::from(3);
-        assert!(storage.write_chunk(offset, vec![7_u8; 32], ChunkType::Data));
-        storage.sync_pending_chunks()?;
-        let older = storage.load_mid_write_seq();
-        assert!(storage.write_chunk(offset, vec![8_u8; 32], ChunkType::Data));
-        storage.sync_pending_chunks()?;
-        assert_eq!(mid_write_syncs(&storage), 1, "the covered write appended");
-        assert!(storage.load_mid_write_seq() > older, "no fresh sequence");
-
-        let (interval, submodule) = storage.submodules.iter().next().expect("submodule");
-        storage.compact_mid_write(interval.start(), submodule, older);
-        assert_eq!(
-            mid_write_spans(&storage)?,
-            vec![partition_chunk_offset_ii!(3, 3)],
-            "a replace that read the older sequence truncated the rearmed span"
-        );
-        let disk = storage.lock_interval_disk();
-        let log = disk.mid_write.get(&interval.start()).expect("log");
-        assert!(log.covers(partition_chunk_offset_ii!(3, 3)));
-        Ok(())
-    }
-
-    /// Period 0 never retires a mask span. A logged span loaded there must
-    /// not be masked, or a later replace would store it `Interrupted` over
-    /// durable `Data`.
-    #[test]
-    fn period_zero_open_does_not_mask_logged_spans() -> eyre::Result<()> {
-        let (tmp, config, storage) = entropy_batch_module("mid_write_open_period_0", 0)?;
-        let log = mid_write_file_path(&storage, 0);
-        drop(storage);
-        mid_write_intervals::append_mid_write(&log, &[partition_chunk_offset_ii!(2, 2)], false)?;
-
-        let reopened = StorageModule::new(&one_span(10, "sub", None), &config)?;
-        let offset = PartitionChunkOffset::from(2);
-        assert_eq!(
-            reopened.get_chunk_type(&offset),
-            Some(ChunkType::Uninitialized)
-        );
-        assert!(
-            !reopened.lock_interval_disk().mask.contains_point(offset),
-            "period 0 masked a logged span"
-        );
-        assert!(reopened.write_chunk(offset, vec![7_u8; 32], ChunkType::Data));
-        reopened.sync_pending_chunks()?;
-        assert_eq!(file_label(&reopened, 2)?, Some(ChunkType::Data));
-        assert!(
-            mid_write_spans(&reopened)?.is_empty(),
-            "the replace kept the log"
-        );
-        assert!(reopened.lock_interval_disk().mask.iter().next().is_none());
-        drop(reopened);
-        drop(tmp);
-        Ok(())
-    }
-
-    /// A real drop folds the log too.
-    #[test]
-    fn clean_drop_folds_the_mid_write_log() -> eyre::Result<()> {
-        let (tmp, config, storage) = entropy_batch_module("mid_write_drop", 30)?;
-        assert!(storage.write_chunk(
-            PartitionChunkOffset::from(3),
-            vec![7_u8; 32],
-            ChunkType::Data,
-        ));
-        storage.sync_pending_chunks()?;
-        let log = mid_write_file_path(&storage, 0);
-        drop(storage);
-        assert_eq!(fs::metadata(&log)?.len(), 0, "drop left the log");
-        let reopened = StorageModule::new(&one_span(10, "sub", None), &config)?;
-        assert_eq!(
-            reopened.get_chunk_type(&PartitionChunkOffset::from(3)),
-            Some(ChunkType::Data)
-        );
-        drop(reopened);
-        drop(tmp);
-        Ok(())
-    }
-
-    /// Open with a log that no `intervals.json` replace folded in. Listed
-    /// offsets reload `Uninitialized` and seed the mask. Data and Entropy
-    /// outside the log keep their labels, and the tx placement stays.
-    /// Open does not rewrite either file.
-    #[test]
-    fn open_applies_the_mid_write_log_over_intervals() -> eyre::Result<()> {
-        let (tmp, config, storage, data_root) = indexed_entropy_module("mid_write_open")?;
+    fn legacy_intervals_json_and_mid_write_log_upgrade_import() -> eyre::Result<()> {
+        let (tmp, config, storage, data_root) = indexed_entropy_module("legacy_upgrade_import")?;
         assert!(storage.write_chunk(
             PartitionChunkOffset::from(0),
             vec![7_u8; 32],
             ChunkType::Data,
         ));
         storage.sync_pending_chunks()?;
-        let log = mid_write_file_path(&storage, 0);
-        let intervals_path = submodule_interval_path(&storage, 0);
+        let legacy_map = file_intervals(&storage)?;
+        let submodule = storage.submodules.iter().next().expect("submodule").1;
+        let sub_dir = submodule.path.clone();
+        // Clear RocksDB chunk intervals and unset the authority feature bit so
+        // open takes the one-time legacy upgrade path.
+        submodule.db.clear_chunk_intervals_authority_for_test()?;
+        storage.abandon_on_drop_for_test();
         drop(storage);
-        assert_eq!(fs::metadata(&log)?.len(), 0);
-        // A crash after this append, mid-`pwrite`, with no fold after it.
-        mid_write_intervals::append_mid_write(&log, &[partition_chunk_offset_ii!(2, 3)], false)?;
-        let stored = fs::read(&intervals_path)?;
+
+        fs::write(
+            sub_dir.join("intervals.json"),
+            serde_json::to_vec(&legacy_map)?,
+        )?;
+        // One valid mid-write line covering [2, 3] followed by a torn tail covering 5.
+        let mut mid = StorageIntervals::new();
+        mid.insert_strict(partition_chunk_offset_ii!(2, 3), ChunkType::Interrupted)
+            .expect("mid span");
+        let mid_json = serde_json::to_vec(&mid)?;
+        let crc = crc32c::crc32c(&mid_json);
+        let mut log_bytes = format!("{crc:08x} ").into_bytes();
+        log_bytes.extend_from_slice(&mid_json);
+        log_bytes.push(b'\n');
+        log_bytes.extend_from_slice(b"0000abcd [[{\"start\":5,\"en");
+        fs::write(sub_dir.join("mid_write_intervals.json"), &log_bytes)?;
 
         let reopened = StorageModule::new(&indexed_entropy_info(&config), &config)?;
         assert_eq!(live_label(&reopened, 0), Some(ChunkType::Data));
@@ -22588,119 +20855,550 @@ mod tests {
             );
         }
         assert_indexed_entropy(&reopened, data_root)?;
-        assert!(
-            reopened
-                .lock_interval_disk()
-                .mask
-                .contains_interval(partition_chunk_offset_ii!(2, 3)),
-            "the log did not seed the mask"
-        );
-        assert_eq!(
-            fs::read(&intervals_path)?,
-            stored,
-            "open rewrote intervals.json"
-        );
-        assert_eq!(
-            mid_write_spans(&reopened)?,
-            vec![partition_chunk_offset_ii!(2, 3)]
-        );
+        // Imported rows and the incompatible authority bit are now durable in
+        // RocksDB (with `Interrupted` normalized to `Uninitialized`), and the
+        // legacy JSON files have been retired.
+        assert_eq!(file_label(&reopened, 0)?, Some(ChunkType::Data));
+        assert_eq!(file_label(&reopened, 2)?, Some(ChunkType::Uninitialized));
+        assert_eq!(file_label(&reopened, 5)?, Some(ChunkType::Entropy));
+        let reopened_sub = reopened.submodules.iter().next().expect("submodule").1;
+        assert!(reopened_sub.db.has_chunk_intervals_authority()?);
+        assert!(!sub_dir.join("intervals.json").exists());
+        assert!(!sub_dir.join("mid_write_intervals.json").exists());
         drop(reopened);
         drop(tmp);
         Ok(())
     }
 
-    /// A torn last line is ignored and cut off. The good line before it applies.
+    /// A non-`NotFound` I/O error reading `mid_write_intervals.json` during
+    /// legacy upgrade must abort open without committing stale `intervals.json`
+    /// labels or setting the RocksDB authority bit.
     #[test]
-    fn torn_mid_write_tail_is_ignored() -> eyre::Result<()> {
-        let (tmp, config, storage) = entropy_batch_module("mid_write_torn", 30)?;
-        let log = mid_write_file_path(&storage, 0);
-        storage.suppress_interval_flush_for_test();
+    fn legacy_upgrade_propagates_mid_write_log_io_error() -> eyre::Result<()> {
+        let (tmp, config, storage, _data_root) =
+            indexed_entropy_module("legacy_upgrade_mid_write_err")?;
+        let legacy_map = file_intervals(&storage)?;
+        let submodule = storage.submodules.iter().next().expect("submodule").1;
+        let sub_dir = submodule.path.clone();
+        submodule.db.clear_chunk_intervals_authority_for_test()?;
+        storage.abandon_on_drop_for_test();
         drop(storage);
-        mid_write_intervals::append_mid_write(&log, &[partition_chunk_offset_ii!(2, 2)], false)?;
-        let good_len = fs::metadata(&log)?.len();
-        let mut file = OpenOptions::new().append(true).open(&log)?;
-        file.write_all(b"0000abcd [[{\"start\":5,\"en")?;
-        drop(file);
 
-        let reopened = StorageModule::new(&one_span(10, "sub", None), &config)?;
-        assert_eq!(
-            reopened.get_chunk_type(&PartitionChunkOffset::from(2)),
-            Some(ChunkType::Uninitialized)
-        );
-        assert_eq!(
-            reopened.get_chunk_type(&PartitionChunkOffset::from(5)),
-            Some(ChunkType::Entropy),
-            "the torn line was applied"
-        );
-        assert_eq!(
-            fs::metadata(&log)?.len(),
-            good_len,
-            "the torn tail was kept"
-        );
-        drop(reopened);
+        fs::write(
+            sub_dir.join("intervals.json"),
+            serde_json::to_vec(&legacy_map)?,
+        )?;
+        // A directory at `mid_write_intervals.json` causes EISDIR on `fs::read`
+        // regardless of process privileges.
+        fs::create_dir(sub_dir.join("mid_write_intervals.json"))?;
+
+        let err = StorageModule::new(&indexed_entropy_info(&config), &config)
+            .expect_err("unreadable mid_write_intervals.json must abort legacy import");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mid_write_intervals.json"), "{msg}");
+
+        // RocksDB must not have committed the stale legacy image or authority bit.
+        let db = irys_database::submodule::RocksSubmoduleStore::open(sub_dir.join("rocks"))?;
+        assert!(!db.has_chunk_intervals_authority()?);
+        assert!(db.chunk_intervals()?.is_empty());
+        drop(db);
         drop(tmp);
         Ok(())
     }
 
-    /// Packing into `Uninitialized` still marks up to 512 MiB ahead in
-    /// `intervals.json` with one rewrite. The next pack inside that span
-    /// skips it, and nothing is appended to the log.
+    /// Upgrading a legacy directory with a misconfigured smaller partition must
+    /// fail coverage validation BEFORE committing RocksDB authority or deleting
+    /// `intervals.json` / `mid_write_intervals.json`. Retrying with the real
+    /// partition size then preserves the interrupted crash fence beyond the
+    /// smaller boundary.
     #[test]
-    fn uninitialized_pack_still_marks_ahead_in_intervals() -> eyre::Result<()> {
-        let (_tmp, _config, storage) = interval_batch_module("mid_write_pack", 30)?;
-        let commits = image_commits(&storage);
+    fn legacy_upgrade_smaller_partition_fails_without_committing_authority_or_retiring_files()
+    -> eyre::Result<()> {
+        let (tmp, config, storage, data_root) =
+            indexed_entropy_module("legacy_upgrade_smaller_partition")?;
         assert!(storage.write_chunk(
             PartitionChunkOffset::from(0),
-            vec![1_u8; 32],
-            ChunkType::Entropy,
+            vec![7_u8; 32],
+            ChunkType::Data,
         ));
         storage.sync_pending_chunks()?;
-        assert_eq!(image_commits(&storage), commits + 1);
-        let file = file_intervals(&storage)?;
-        for offset in 0..=10 {
-            assert_eq!(
-                file.get_at_point(PartitionChunkOffset::from(offset))
-                    .copied(),
-                Some(ChunkType::Interrupted),
-                "offset {offset} is not marked ahead"
+        let legacy_map = file_intervals(&storage)?;
+        let submodule = storage.submodules.iter().next().expect("submodule").1;
+        let sub_dir = submodule.path.clone();
+        submodule.db.clear_chunk_intervals_authority_for_test()?;
+        storage.abandon_on_drop_for_test();
+        drop(storage);
+
+        let intervals_path = sub_dir.join("intervals.json");
+        let mid_write_path = sub_dir.join("mid_write_intervals.json");
+        let intervals_bytes = serde_json::to_vec(&legacy_map)?;
+        fs::write(&intervals_path, &intervals_bytes)?;
+
+        // Mid-write crash fence at [8, 9], strictly past the smaller 6-chunk boundary [0, 5].
+        let mut mid = StorageIntervals::new();
+        mid.insert_strict(partition_chunk_offset_ii!(8, 9), ChunkType::Interrupted)
+            .expect("mid span");
+        let mid_json = serde_json::to_vec(&mid)?;
+        let crc = crc32c::crc32c(&mid_json);
+        let mut log_bytes = format!("{crc:08x} ").into_bytes();
+        log_bytes.extend_from_slice(&mid_json);
+        log_bytes.push(b'\n');
+        fs::write(&mid_write_path, &log_bytes)?;
+
+        // Attempt upgrade with a smaller configured partition (6 chunks instead of 11).
+        let smaller_config = testing_config_tuned(tmp.path(), 32, 6, |node| {
+            node.storage = StorageSyncConfig {
+                num_writes_before_sync: 1,
+                intervals_persist_secs: 30,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            };
+        });
+        let smaller_info = one_span(
+            5,
+            "sub",
+            Some(submit_slot(&smaller_config, H256::repeat_byte(0x5A), 0)),
+        );
+        let err = StorageModule::new(&smaller_info, &smaller_config)
+            .expect_err("smaller configured partition must refuse legacy upgrade");
+        assert!(
+            format!("{err:#}").contains("outside configured submodule range"),
+            "{err:#}"
+        );
+
+        // RocksDB authority must NOT be committed and legacy files must stay intact.
+        {
+            let db = irys_database::submodule::RocksSubmoduleStore::open(sub_dir.join("rocks"))?;
+            assert!(
+                !db.has_chunk_intervals_authority()?,
+                "failed upgrade committed RocksDB authority"
+            );
+            assert!(
+                db.chunk_intervals()?.is_empty(),
+                "failed upgrade wrote chunk intervals into RocksDB"
             );
         }
-        assert!(storage.write_chunk(
-            PartitionChunkOffset::from(1),
-            vec![2_u8; 32],
-            ChunkType::Entropy,
-        ));
-        storage.sync_pending_chunks()?;
-        assert_eq!(
-            image_commits(&storage),
-            commits + 1,
-            "a covered pack rewrote"
-        );
-        assert_eq!(mid_write_syncs(&storage), 0);
-        assert!(mid_write_spans(&storage)?.is_empty());
+        assert_eq!(fs::read(&intervals_path)?, intervals_bytes);
+        assert_eq!(fs::read(&mid_write_path)?, log_bytes);
+
+        // Retrying with the real 11-chunk config succeeds and preserves the [8, 9] crash fence.
+        let reopened = StorageModule::new(&indexed_entropy_info(&config), &config)?;
+        assert_eq!(live_label(&reopened, 0), Some(ChunkType::Data));
+        assert_eq!(live_label(&reopened, 5), Some(ChunkType::Entropy));
+        assert_eq!(live_label(&reopened, 8), Some(ChunkType::Uninitialized));
+        assert_eq!(live_label(&reopened, 9), Some(ChunkType::Uninitialized));
+        assert_eq!(live_label(&reopened, 10), Some(ChunkType::Entropy));
+        assert_indexed_entropy(&reopened, data_root)?;
+        let reopened_sub = reopened.submodules.iter().next().expect("submodule").1;
+        assert!(reopened_sub.db.has_chunk_intervals_authority()?);
+        assert!(!intervals_path.exists());
+        assert!(!mid_write_path.exists());
+        drop(reopened);
+        drop(tmp);
         Ok(())
     }
 
-    /// Period 0 still replaces `intervals.json` on every sync and never logs.
+    /// Even when a partition resize journal is present (`has_resize_journal`),
+    /// shifting submodule boundaries while keeping the same total partition
+    /// geometry must fail legacy upgrade validation BEFORE committing RocksDB
+    /// authority or retiring `intervals.json` / `mid_write_intervals.json`.
     #[test]
-    fn period_zero_rewrites_on_every_sync_without_the_log() -> eyre::Result<()> {
-        let (_tmp, _config, storage) = entropy_batch_module("mid_write_period_0", 0)?;
-        for offset in [3_u32, 6] {
-            let commits = image_commits(&storage);
-            assert!(storage.write_chunk(
+    fn legacy_upgrade_with_resize_journal_rejects_shifted_submodule_boundaries() -> eyre::Result<()>
+    {
+        use irys_types::{
+            UnixTimestamp, hardfork_config::Fission, partition_resize::PartitionResizeState,
+        };
+
+        let tmp = TempDirBuilder::new()
+            .prefix("legacy_upgrade_resize_shifted_bounds")
+            .build();
+        let mut node = NodeConfig::testing();
+        node.base_directory = tmp.path().to_path_buf();
+        let c = node.consensus.get_mut();
+        c.chunk_size = 32;
+        c.num_chunks_in_partition = 10;
+        c.hardforks.fission = Some(Fission {
+            activation_timestamp: UnixTimestamp::from_secs(0),
+            partition_chunks: 8,
+            recall_chunks: 1,
+            target_ingress_bytes_per_second: 1,
+            minimum_partition_ids: 0,
+            entropy_packing_iterations: c.entropy_packing_iterations,
+            activation_difficulty: None,
+        });
+        let config = Config::new_with_random_peer_id(node);
+        let state = PartitionResizeState {
+            params: config.consensus.hardforks.fission.unwrap(),
+            activation_height: 0,
+            activation_hash: H256::repeat_byte(9),
+            sampling_origin: 1,
+            preserved_id_floor: 3,
+            reference_partition_chunks: 10,
+        };
+        let original_info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: None,
+            submodules: vec![
+                (partition_chunk_offset_ii!(0, 4), "hdd0".into()),
+                (partition_chunk_offset_ii!(5, 9), "hdd1".into()),
+            ],
+        };
+
+        // Create the resized module so the resize journal exists on disk, then
+        // reset both RocksDB stores back to pre-upgrade state with legacy JSON
+        // files matching the original `[0..=4]` and `[5..=9]` layout.
+        let module =
+            StorageModule::new_with_finalized_resize(&original_info, &config, Some(state))?;
+        for offset in 0..8_u32 {
+            assert!(module.write_chunk(
                 PartitionChunkOffset::from(offset),
-                vec![7_u8; 32],
-                ChunkType::Data,
+                vec![offset as u8; 32],
+                ChunkType::Entropy,
             ));
-            storage.sync_pending_chunks()?;
-            assert!(
-                image_commits(&storage) > commits,
-                "offset {offset}: the sync did not rewrite"
-            );
-            assert_eq!(file_label(&storage, offset)?, Some(ChunkType::Data));
         }
-        assert_eq!(mid_write_syncs(&storage), 0);
-        assert!(mid_write_spans(&storage)?.is_empty());
+        module.force_sync_pending_chunks()?;
+        for (_, sub) in module.submodules.iter() {
+            sub.db.clear_chunk_intervals_authority_for_test()?;
+        }
+        module.abandon_on_drop_for_test();
+        drop(module);
+
+        let sub0_dir = tmp.path().join("hdd0");
+        let sub1_dir = tmp.path().join("hdd1");
+        let mut map0 = StorageIntervals::new();
+        map0.insert_strict(partition_chunk_offset_ii!(0, 4), ChunkType::Entropy)
+            .expect("sub0 span");
+        let mut map1 = StorageIntervals::new();
+        map1.insert_strict(partition_chunk_offset_ii!(5, 9), ChunkType::Entropy)
+            .expect("sub1 span");
+        let bytes0 = serde_json::to_vec(&map0)?;
+        let bytes1 = serde_json::to_vec(&map1)?;
+        fs::write(sub0_dir.join("intervals.json"), &bytes0)?;
+        fs::write(sub1_dir.join("intervals.json"), &bytes1)?;
+
+        // Shift submodule boundaries (`0..=3` + `4..=9`) with unchanged total geometry (`0..=9`).
+        let shifted_info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: None,
+            submodules: vec![
+                (partition_chunk_offset_ii!(0, 3), "hdd0".into()),
+                (partition_chunk_offset_ii!(4, 9), "hdd1".into()),
+            ],
+        };
+        let err = StorageModule::new_with_finalized_resize(&shifted_info, &config, Some(state))
+            .expect_err(
+                "shifted submodule boundaries must fail legacy upgrade even with resize journal",
+            );
+        assert!(
+            format!("{err:#}").contains("outside configured submodule range"),
+            "{err:#}"
+        );
+
+        // Neither submodule may have committed RocksDB authority or retired its legacy file.
+        for (dir, expected_bytes) in [(&sub0_dir, &bytes0), (&sub1_dir, &bytes1)] {
+            let db = irys_database::submodule::RocksSubmoduleStore::open(dir.join("rocks"))?;
+            assert!(
+                !db.has_chunk_intervals_authority()?,
+                "failed shifted upgrade committed RocksDB authority in {}",
+                dir.display()
+            );
+            assert!(
+                db.chunk_intervals()?.is_empty(),
+                "failed shifted upgrade wrote chunk intervals in {}",
+                dir.display()
+            );
+            assert_eq!(fs::read(dir.join("intervals.json"))?, *expected_bytes);
+        }
+
+        // Retrying with the original submodule boundaries succeeds and retires the legacy files.
+        let reopened =
+            StorageModule::new_with_finalized_resize(&original_info, &config, Some(state))?;
+        assert_eq!(
+            reopened.get_intervals(ChunkType::Entropy),
+            vec![partition_chunk_offset_ii!(0, 7)]
+        );
+        for (_, sub) in reopened.submodules.iter() {
+            assert!(sub.db.has_chunk_intervals_authority()?);
+        }
+        assert!(!sub0_dir.join("intervals.json").exists());
+        assert!(!sub1_dir.join("intervals.json").exists());
+        drop(reopened);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// Once `ROCKS_V1_INCOMPAT_CHUNK_INTERVALS` is set, RocksDB is the sole
+    /// authority: a truncated empty submodule never re-imports a stale
+    /// `intervals.json`, and `refuse_labels_without_packing_params` ignores
+    /// stale legacy JSON when RocksDB holds no stored labels.
+    #[test]
+    fn migrated_submodule_ignores_stale_legacy_intervals_json() -> eyre::Result<()> {
+        let (tmp, config, storage) = interval_batch_module("migrated_ignores_legacy", 0)?;
+        let submodule = storage.submodules.iter().next().expect("submodule").1;
+        let sub_dir = submodule.path.clone();
+        // Simulate a fully truncated submodule whose RocksDB interval image is
+        // intentionally empty while the authority bit stays set.
+        submodule.db.update(|tx| tx.replace_chunk_intervals(&[]))?;
+        assert!(submodule.db.has_chunk_intervals_authority()?);
+        assert!(submodule.db.chunk_intervals()?.is_empty());
+        // Plant a stale legacy `intervals.json` labelling Data.
+        let mut stale = StorageIntervals::new();
+        stale
+            .insert_strict(partition_chunk_offset_ii!(0, 10), ChunkType::Data)
+            .expect("stale data span");
+        fs::write(sub_dir.join("intervals.json"), serde_json::to_vec(&stale)?)?;
+
+        // Loading with resize journal past retained_chunks=0 must stay empty
+        // and must NOT re-import the stale `intervals.json`.
+        let loaded = StorageModule::load_intervals_from_submodules(
+            &storage.submodules,
+            storage.id,
+            true,
+            0,
+        )?;
+        assert!(loaded.is_empty(), "stale intervals.json was re-imported");
+        assert!(submodule.db.chunk_intervals()?.is_empty());
+
+        storage.abandon_on_drop_for_test();
+        drop(storage);
+
+        // With `packing_params.toml` removed, read-only preflight must trust
+        // the migrated RocksDB (which has no stored labels) and ignore the
+        // stale `intervals.json`.
+        fs::remove_file(sub_dir.join(PACKING_PARAMS_FILE_NAME))?;
+        let reopened = StorageModule::new(&one_span(10, "sub", None), &config)?;
+        assert_eq!(
+            reopened.get_chunk_type(&PartitionChunkOffset::from(0)),
+            Some(ChunkType::Uninitialized)
+        );
+        drop(reopened);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A concurrent `write_intervals_to_submodules()` must serialize behind
+    /// `sync_in_progress` and cannot overwrite an in-flight durable point's
+    /// `Interrupted` crash fence with a stale `Data`/`Entropy` snapshot.
+    #[test]
+    fn persist_intervals_serializes_behind_inflight_durable_point() -> eyre::Result<()> {
+        let (tmp, _config, storage) = crc_hold_module("persist_behind_sync", 0)?;
+        let offset = PartitionChunkOffset::from(0);
+        assert!(storage.write_chunk(offset, vec![0xEE; 32], ChunkType::Entropy));
+        storage.force_sync_pending_chunks()?;
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Entropy));
+
+        let storage = Arc::new(storage);
+        assert!(storage.write_chunk(offset, vec![0xDD; 32], ChunkType::Data));
+        storage.pause_next_sync_at(SyncPausePoint::AfterPwrite);
+
+        let sync_mod = Arc::clone(&storage);
+        let (sync_tx, sync_rx) = std::sync::mpsc::channel();
+        let sync_worker = std::thread::spawn(move || {
+            let _ = sync_tx.send(sync_mod.sync_pending_chunks());
+        });
+        assert!(
+            storage.wait_for_sync_pause(Duration::from_secs(5)),
+            "durable point did not pause after pwrite"
+        );
+        // The crash fence is durable in RocksDB while `sync_in_progress` is held.
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Interrupted));
+
+        let persist_mod = Arc::clone(&storage);
+        let (persist_tx, persist_rx) = std::sync::mpsc::channel();
+        let persist_worker = std::thread::spawn(move || {
+            let _ = persist_tx.send(persist_mod.write_intervals_to_submodules());
+        });
+        assert!(
+            matches!(
+                persist_rx.recv_timeout(Duration::from_millis(150)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "persist_intervals_to_db bypassed sync_in_progress while a durable point held the crash fence"
+        );
+        // Crash fence is still intact in RocksDB before `fdatasync`.
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Interrupted));
+
+        storage.release_sync_pause();
+        sync_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|err| eyre!("durable point did not finish: {err}"))??;
+        persist_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|err| eyre!("persist did not finish: {err}"))??;
+        sync_worker
+            .join()
+            .map_err(|_| eyre!("sync worker panicked"))?;
+        persist_worker
+            .join()
+            .map_err(|_| eyre!("persist worker panicked"))?;
+
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Data));
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A concurrent `write_intervals_to_submodules()` racing with rollback
+    /// cannot republish a stale `Data` snapshot over the `Uninitialized` image.
+    #[test]
+    fn stale_interval_snapshot_cannot_restore_data_after_rollback() -> eyre::Result<()> {
+        let (tmp, _config, storage) = open_assigned_module("rollback_stale_image", 30)?;
+        let (_bytes, data_root) = settle_proved_prefix(&storage)?;
+        let storage = Arc::new(storage);
+        let offset = PartitionChunkOffset::from(0);
+
+        // Hold `sync_in_progress` via a paused sync while queuing a concurrent
+        // `write_intervals_to_submodules()` and rollback.
+        let _sync = storage.lock_sync();
+        let writer = Arc::clone(&storage);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let persist_worker = std::thread::spawn(move || {
+            let _ = done_tx.send(writer.write_intervals_to_submodules());
+        });
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(100)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "write_intervals_to_submodules did not block on sync_in_progress"
+        );
+        // Roll back while holding `sync_in_progress`; once `_sync` drops, the
+        // waiting `write_intervals_to_submodules` must snapshot the post-rollback
+        // `Uninitialized` state instead of restoring `Data`.
+        storage.publish_uninitialized_spans(
+            &_sync,
+            &[partition_chunk_offset_ii!(0, 3)],
+            &BTreeSet::new(),
+        )?;
+        storage.clear_offset_index_in_range(offset, PartitionChunkOffset::from(3))?;
+        drop(_sync);
+
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| eyre!("blocked interval persist did not finish"))??;
+        persist_worker
+            .join()
+            .map_err(|_| eyre!("persist worker panicked"))?;
+        assert_eq!(
+            file_label(&storage, 0)?,
+            Some(ChunkType::Uninitialized),
+            "a concurrent persist republished Data over rollback"
+        );
+        assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
+        assert!(data_path_at(&storage, 0)?.is_none());
+        let _ = data_root;
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A persisted-data check paused between releasing `pending_writes` and
+    /// reading the live interval must NOT accept a concurrent entropy-to-data
+    /// write whose `pwrite` flipped the live map to `Data` while RocksDB still
+    /// holds the `Interrupted` crash fence and the old entropy CRC row.
+    #[test]
+    fn persisted_checks_reject_concurrent_entropy_to_data_pwrite_before_fsync() -> eyre::Result<()>
+    {
+        let (tmp, _config, storage) = parked_interval_module("persisted_entropy_race", 0)?;
+        let chunk_size = storage.config.consensus.chunk_size as usize;
+        // Commit offset 0 as Entropy (with its entropy CRC row in OffsetMeta)
+        // and consume the immediate durable slot so the next write parks.
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(0),
+            vec![0x11; chunk_size],
+            ChunkType::Entropy,
+        ));
+        storage.sync_pending_chunks()?;
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Entropy));
+        assert!(
+            storage
+                .offset_meta_for_test(PartitionChunkOffset::from(0))?
+                .is_some(),
+            "entropy chunk must have an OffsetMeta CRC row"
+        );
+
+        let storage = Arc::new(storage);
+        let offset = PartitionChunkOffset::from(0);
+
+        for check_span in [false, true] {
+            // Re-establish committed Entropy on the second pass.
+            if check_span {
+                storage.force_sync_pending_chunks()?;
+                assert!(storage.write_chunk(offset, vec![0x11; chunk_size], ChunkType::Entropy));
+                storage.force_sync_pending_chunks()?;
+                assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Entropy));
+            }
+            storage.pause_next_sync_at(SyncPausePoint::AfterPendingCheck);
+            let reader_mod = Arc::clone(&storage);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let res = if check_span {
+                    reader_mod.is_data_span_persisted(partition_chunk_offset_ii!(0, 0))
+                } else {
+                    Ok(reader_mod.is_data_chunk_persisted_at(offset))
+                };
+                let _ = tx.send(res);
+            });
+            assert!(
+                storage.wait_for_sync_pause(Duration::from_secs(5)),
+                "reader did not pause after pending_writes check"
+            );
+
+            // Overwrite Entropy with Data: write-ahead commits `Interrupted`,
+            // `pwrite` flips the live map to `Data`, and `min_durable_interval_ms`
+            // parks the write before `fdatasync` while the old entropy CRC row
+            // remains in `OffsetMeta`.
+            assert!(storage.write_chunk(offset, vec![0xDD; chunk_size], ChunkType::Data));
+            storage.sync_pending_chunks()?;
+            assert_eq!(live_label(&storage, 0), Some(ChunkType::Data));
+            assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Interrupted));
+            assert!(
+                storage.offset_meta_for_test(offset)?.is_some(),
+                "old entropy CRC row is still present in OffsetMeta"
+            );
+
+            storage.release_sync_pause();
+            let persisted = rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|err| eyre!("reader thread timed out: {err}"))??;
+            reader.join().map_err(|_| eyre!("reader panicked"))?;
+            assert!(
+                !persisted,
+                "check_span={check_span}: persisted check accepted non-durable Data backed only by an old entropy CRC row"
+            );
+        }
+
+        drop(storage);
+        drop(tmp);
+        Ok(())
+    }
+
+    /// A RocksDB directory with stored `Data`/`Entropy` chunk intervals and no
+    /// `packing_params.toml` is refused at open before touching the DB.
+    #[test]
+    fn rocks_labels_without_packing_params_are_refused() -> eyre::Result<()> {
+        let (tmp, config, storage) = interval_batch_module("rocks_labels_no_params", 0)?;
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(0),
+            vec![0xAB; 32],
+            ChunkType::Entropy,
+        ));
+        storage.force_sync_pending_chunks()?;
+        let sub_dir = storage
+            .submodules
+            .iter()
+            .next()
+            .expect("submodule")
+            .1
+            .path
+            .clone();
+        drop(storage);
+
+        fs::remove_file(sub_dir.join(PACKING_PARAMS_FILE_NAME))?;
+        let err = StorageModule::new(&one_span(10, "sub", None), &config)
+            .expect_err("RocksDB labels without packing_params.toml must be refused");
+        assert!(err.to_string().contains("labels stored chunks"), "{err:#}");
+        drop(tmp);
         Ok(())
     }
 
@@ -22764,9 +21462,6 @@ mod tests {
             .db
             .view(|tx| tx.tx_intervals_in_range(offset, offset))?;
         assert!(!rows.is_empty(), "tx interval at offset 5 is missing");
-        let jobs = storage.pending_body_migrations()?;
-        assert_eq!(jobs.len(), 1, "pending body job count");
-        assert_eq!(jobs[0].0, offset);
         let infos = storage.collect_data_root_infos(
             data_header(data_root, storage.config.consensus.chunk_size)
                 .data_commitment(&storage.config.data_tree_geometry()),
@@ -22775,9 +21470,9 @@ mod tests {
         Ok(())
     }
 
-    /// After fdatasync and the presence commit, a kill must keep entropy the
-    /// run did not write. The run itself stays `Interrupted` until the
-    /// completion period, so reopen still treats that offset as unpacked.
+    /// After fdatasync and the atomic RocksDB presence+interval commit, a kill
+    /// keeps both the committed `Data` run and untouched `Entropy` with its
+    /// index rows intact.
     #[test]
     fn crash_reload_of_write_ahead_keeps_indexed_entropy() -> eyre::Result<()> {
         let engine = "RocksDB";
@@ -22788,9 +21483,10 @@ mod tests {
         storage.sync_pending_chunks()?;
         assert!(storage.is_data_chunk_durable_at(written));
         assert_eq!(live_label(&storage, 5), Some(ChunkType::Entropy));
-        assert!(
-            fenced_on_disk(&storage, 0)?,
-            "{engine:?}: the run fence was published before the completion period"
+        assert_eq!(
+            file_label(&storage, 0)?,
+            Some(ChunkType::Data),
+            "{engine:?}: the atomic durable commit did not store Data"
         );
         assert_eq!(
             file_label(&storage, 5)?,
@@ -22803,8 +21499,8 @@ mod tests {
         let reopened = StorageModule::new(&indexed_entropy_info(&config), &config)?;
         assert_eq!(
             live_label(&reopened, 0),
-            Some(ChunkType::Uninitialized),
-            "{engine:?}: reopen published the run before its completion"
+            Some(ChunkType::Data),
+            "{engine:?}: reopen forgot an atomically committed Data chunk"
         );
         assert_eq!(
             live_label(&reopened, 5),
@@ -22958,23 +21654,24 @@ mod tests {
         ));
         storage.sync_pending_chunks()?;
         assert!(storage.is_data_chunk_durable_at(PartitionChunkOffset::from(5)));
+        storage.fail_next_sync_at(SyncFailurePoint::BeforeDataFsync);
         assert!(storage.write_chunk(
             PartitionChunkOffset::from(0),
             vec![1_u8; 32],
             ChunkType::Data,
         ));
-        storage.sync_pending_chunks()?;
-        let file = file_intervals(&storage)?;
+        assert!(storage.sync_pending_chunks().is_err());
+        let stored = file_intervals(&storage)?;
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(0)).copied(),
-            Some(ChunkType::Interrupted)
+            stored.get_at_point(PartitionChunkOffset::from(0)).copied(),
+            Some(ChunkType::Uninitialized)
         );
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(4)).copied(),
-            Some(ChunkType::Interrupted)
+            stored.get_at_point(PartitionChunkOffset::from(4)).copied(),
+            Some(ChunkType::Uninitialized)
         );
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(5)).copied(),
+            stored.get_at_point(PartitionChunkOffset::from(5)).copied(),
             Some(ChunkType::Data)
         );
         assert_eq!(
@@ -22982,8 +21679,8 @@ mod tests {
             Some(ChunkType::Uninitialized)
         );
         assert_eq!(
-            file.get_at_point(PartitionChunkOffset::from(6)).copied(),
-            Some(ChunkType::Interrupted)
+            stored.get_at_point(PartitionChunkOffset::from(6)).copied(),
+            Some(ChunkType::Uninitialized)
         );
         Ok(())
     }
@@ -23031,8 +21728,8 @@ mod tests {
         );
         assert_eq!(
             file_intervals(&storage)?.get_at_point(offset).copied(),
-            Some(ChunkType::Interrupted),
-            "write-ahead trusted a mask the failed replace never stored"
+            Some(ChunkType::Uninitialized),
+            "write-ahead over Uninitialized must stay Uninitialized rather than promoting Data"
         );
 
         storage.abandon_on_drop_for_test();
@@ -23183,7 +21880,7 @@ mod tests {
         let file = file_intervals(&storage)?;
         assert_eq!(
             file.get_at_point(PartitionChunkOffset::from(0)).copied(),
-            Some(ChunkType::Interrupted)
+            Some(ChunkType::Uninitialized)
         );
         assert!(
             file.iter()
@@ -23390,13 +22087,7 @@ mod tests {
         }
 
         let (_, submodule) = storage.get_submodule_for_offset(parked_offset)?;
-        // `path` is the relative submodule directory. The file lives beside
-        // `intervals.json`, under the node base directory.
-        let path = submodule
-            .intervals_file
-            .lock()
-            .expect("intervals path")
-            .with_file_name("chunks.dat");
+        let path = submodule.path.join("chunks.dat");
         {
             use std::os::unix::fs::FileExt as _;
             let file = OpenOptions::new().write(true).open(&path)?;
@@ -24185,24 +22876,23 @@ mod tests {
         chunk_bytes(&map, offset)
     }
 
+    fn recall_chunk_bytes(batch: &RecallBatch, offset: u32) -> eyre::Result<Vec<u8>> {
+        batch
+            .get(&PartitionChunkOffset::from(offset))
+            .map(|(bytes, _)| bytes.to_vec())
+            .ok_or_else(|| eyre!("offset {offset} was omitted"))
+    }
+
     fn recalled_chunk(storage: &StorageModule, offset: u32) -> eyre::Result<Vec<u8>> {
         let recalled = storage.read_recall_chunks(partition_chunk_offset_ii!(offset, offset))?;
-        chunk_bytes(&recalled.chunks, offset)
+        recall_chunk_bytes(&recalled.chunks, offset)
     }
 
     /// `Ok(true)` when an explicit open of this module's `chunks.dat` is
     /// rejected with `EINVAL`. That is the filesystem, not a missed flag.
     fn direct_open_rejected(storage: &StorageModule) -> eyre::Result<bool> {
         let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
-        let intervals = submodule
-            .intervals_file
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let chunks = intervals
-            .parent()
-            .ok_or_else(|| eyre!("intervals.json has no directory"))?
-            .join("chunks.dat");
+        let chunks = submodule.path.join("chunks.dat");
         match recall_direct::open_recall_direct(&chunks)? {
             None => {
                 eprintln!(
@@ -24278,9 +22968,65 @@ mod tests {
                     ChunkType::Data,
                 ));
                 let recalled = storage.read_recall_chunks(partition_chunk_offset_ii!(0, 1))?;
-                assert_eq!(chunk_bytes(&recalled.chunks, 0)?, synced);
-                assert_eq!(chunk_bytes(&recalled.chunks, 1)?, pending);
+                assert_eq!(recall_chunk_bytes(&recalled.chunks, 0)?, synced);
+                assert_eq!(recall_chunk_bytes(&recalled.chunks, 1)?, pending);
                 assert_eq!(storage.recall_io_counts_for_test(), (2, 0, 0));
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn recall_batch_reuses_buffers_and_preserves_overlay_and_slice_order() -> eyre::Result<()> {
+        for_each_recall_io(
+            "recall_pool_reuse",
+            true,
+            RECALL_DIRECT_CHUNK,
+            0,
+            |storage| {
+                let c0 = chunk_fill(0x10, RECALL_DIRECT_CHUNK);
+                let c1 = chunk_fill(0x20, RECALL_DIRECT_CHUNK);
+                write_synced(storage, 0, c0.clone())?;
+                write_synced(storage, 1, c1.clone())?;
+
+                // First 2-piece recall populates both slots of the buffer pool on drop.
+                assert_eq!(storage.recall_buffers.pooled_count(), 0);
+                let first = storage.read_recall_chunks(partition_chunk_offset_ii!(0, 1))?;
+                assert_eq!(first.chunks.len(), 2);
+                let slices = first.chunks.as_slices();
+                assert_eq!(
+                    slices
+                        .iter()
+                        .map(|(off, bytes, ty)| (off.0, bytes.to_vec(), *ty))
+                        .collect::<Vec<_>>(),
+                    vec![(0, c0.clone(), ChunkType::Data), (1, c1, ChunkType::Data)]
+                );
+                drop(first);
+                assert_eq!(
+                    storage.recall_buffers.pooled_count(),
+                    RECALL_INFLIGHT,
+                    "dropping a 2-piece recall batch must return both buffers to the pool"
+                );
+
+                // Overlay offset 1 in pending_writes and verify ordering, len, and get().
+                let pending = chunk_fill(0x99, RECALL_DIRECT_CHUNK);
+                assert!(storage.write_chunk(
+                    PartitionChunkOffset::from(1),
+                    pending.clone(),
+                    ChunkType::Data,
+                ));
+                let second = storage.read_recall_chunks(partition_chunk_offset_ii!(0, 1))?;
+                assert_eq!(second.chunks.len(), 2);
+                let second_slices = second.chunks.as_slices();
+                assert_eq!(
+                    second_slices
+                        .iter()
+                        .map(|(off, bytes, ty)| (off.0, bytes.to_vec(), *ty))
+                        .collect::<Vec<_>>(),
+                    vec![(0, c0, ChunkType::Data), (1, pending, ChunkType::Data)]
+                );
+                drop(second);
+                assert_eq!(storage.recall_buffers.pooled_count(), RECALL_INFLIGHT);
                 Ok(())
             },
         )
@@ -24762,32 +23508,17 @@ mod tests {
         Ok(())
     }
 
-    fn submodule_interval_path(module: &StorageModule, nth: usize) -> std::path::PathBuf {
-        module
-            .submodules
-            .iter()
-            .nth(nth)
-            .expect("submodule")
-            .1
-            .intervals_file
-            .lock()
-            .expect("intervals path")
-            .clone()
-    }
-
     fn two_disk_fixture(
         prefix: &str,
         writes_before_sync: u64,
     ) -> eyre::Result<(irys_testing_utils::tempfile::TempDir, StorageModule)> {
         let tmp_dir = TempDirBuilder::new().prefix(prefix).with_tracing().build();
-        // These tests read intervals.json as soon as sync returns.
         let config = testing_config_tuned(tmp_dir.path(), 32, 10, |node| {
             node.storage = StorageSyncConfig {
                 num_writes_before_sync: writes_before_sync,
                 max_pending_write_bytes: None,
                 entropy_sweep_interval_millis: 60_000,
                 entropy_sweep_max_bytes: 32,
-                // These tests read intervals.json as soon as sync returns.
                 intervals_persist_secs: 0,
                 min_durable_interval_ms: 0,
                 ..StorageSyncConfig::default()
@@ -24810,8 +23541,7 @@ mod tests {
     #[test]
     fn interval_file_follows_the_written_submodule() -> eyre::Result<()> {
         let (_tmp, storage) = two_disk_fixture("interval_touched", 1)?;
-        let untouched = submodule_interval_path(&storage, 1);
-        std::fs::write(&untouched, b"untouched-marker")?;
+        let untouched_before = submodule_stored_intervals(&storage, 1)?;
         storage.write_chunk(
             PartitionChunkOffset::from(0),
             vec![7_u8; 32],
@@ -24823,12 +23553,12 @@ mod tests {
             storage.disk.last_commit_thread_id(),
             Some(std::thread::current().id())
         );
-        let written = read_intervals_file(&submodule_interval_path(&storage, 0))?;
+        let written = submodule_stored_intervals(&storage, 0)?;
         assert_eq!(
             written.get_at_point(PartitionChunkOffset::from(0)).copied(),
             Some(ChunkType::Data)
         );
-        assert_eq!(std::fs::read(&untouched)?, b"untouched-marker");
+        assert_eq!(submodule_stored_intervals(&storage, 1)?, untouched_before);
         Ok(())
     }
 
@@ -24836,10 +23566,9 @@ mod tests {
     fn lane_persists_intervals_for_an_external_flush() -> eyre::Result<()> {
         // An idle disk writes the young chunk on the lane thread. The
         // external force waits on that same thread. The other submodule
-        // file stays as it was.
+        // stays as it was.
         let (_tmp, storage) = two_disk_fixture("interval_lane", 10_000)?;
-        let untouched = submodule_interval_path(&storage, 1);
-        std::fs::write(&untouched, b"untouched-marker")?;
+        let untouched_before = submodule_stored_intervals(&storage, 1)?;
         storage.write_chunk(
             PartitionChunkOffset::from(0),
             vec![7_u8; 32],
@@ -24861,12 +23590,15 @@ mod tests {
         let lane_id = lane.module.disk.lane_thread_id().expect("lane thread");
         assert_eq!(lane.module.disk.last_commit_thread_id(), Some(lane_id));
         assert_ne!(lane_id, std::thread::current().id());
-        let written = read_intervals_file(&submodule_interval_path(&lane.module, 0))?;
+        let written = submodule_stored_intervals(&lane.module, 0)?;
         assert_eq!(
             written.get_at_point(PartitionChunkOffset::from(0)).copied(),
             Some(ChunkType::Data)
         );
-        assert_eq!(std::fs::read(&untouched)?, b"untouched-marker");
+        assert_eq!(
+            submodule_stored_intervals(&lane.module, 1)?,
+            untouched_before
+        );
         Ok(())
     }
 
@@ -25092,7 +23824,7 @@ mod tests {
         storage.sync_pending_chunks()?;
         assert!(storage.is_data_chunk_durable_at(PartitionChunkOffset::from(1)));
         assert!(!storage.has_pending_writes());
-        let written = read_intervals_file(&submodule_interval_path(&storage, 0))?;
+        let written = submodule_stored_intervals(&storage, 0)?;
         assert_eq!(
             written.get_at_point(PartitionChunkOffset::from(1)).copied(),
             Some(ChunkType::Data)
@@ -25126,10 +23858,10 @@ mod tests {
         assert_eq!(storage.durable_point_counts().immediate_interval, 1);
         assert_eq!(storage.durable_point_counts().deferred_interval, 0);
         assert_eq!(storage.read_chunk_internal(deferred)?, vec![2_u8; 32]);
-        let intervals = read_intervals_file(&submodule_interval_path(&storage, 0))?;
+        let intervals = submodule_stored_intervals(&storage, 0)?;
         assert_eq!(
             intervals.get_at_point(deferred).copied(),
-            Some(ChunkType::Interrupted)
+            Some(ChunkType::Uninitialized)
         );
 
         wait_monotonic(stamped, interval);
@@ -25137,7 +23869,7 @@ mod tests {
         assert!(stamped.elapsed() >= interval);
         assert!(storage.is_data_chunk_durable_at(deferred));
         assert!(!storage.has_pending_writes());
-        let completed = read_intervals_file(&submodule_interval_path(&storage, 0))?;
+        let completed = submodule_stored_intervals(&storage, 0)?;
         assert_eq!(
             completed.get_at_point(deferred).copied(),
             Some(ChunkType::Data)
@@ -25205,18 +23937,21 @@ mod tests {
             irys_types::DEFAULT_DURABLE_HEADROOM_PERMILLE,
         )?;
         let deferred = park_second_chunk(&storage)?;
-        let path = submodule_interval_path(&storage, 0);
+        let sub_dir = storage
+            .submodules
+            .iter()
+            .next()
+            .expect("submodule")
+            .1
+            .path
+            .clone();
         let started = Instant::now();
         drop(storage);
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "drop waited out the durable interval"
         );
-        let written = read_intervals_file(&path)?;
-        assert_eq!(
-            written.get_at_point(deferred).copied(),
-            Some(ChunkType::Data)
-        );
+        assert_eq!(interval_label(&sub_dir, deferred.0)?, Some(ChunkType::Data));
         Ok(())
     }
 
@@ -25655,18 +24390,19 @@ mod tests {
             .db
             .view(|tx| tx.tx_intervals_in_range(offset, offset))?;
         eyre::ensure!(!rows.is_empty(), "tx row was not stored");
-        if submodule.db.stores_offset_crc() {
-            submodule.db.set_chunk_crc_complete(true)?;
-        }
+        submodule.db.set_chunk_crc_complete(true)?;
         drop(storage);
         Ok((tmp, config, sub))
     }
 
     fn interval_label(sub: &Path, offset: u32) -> eyre::Result<Option<ChunkType>> {
-        let intervals = read_intervals_file(&sub.join("intervals.json"))?;
-        Ok(intervals
-            .get_at_point(PartitionChunkOffset::from(offset))
-            .copied())
+        let db = irys_database::submodule::RocksSubmoduleStore::open(sub.join("rocks"))?;
+        let rows = db.chunk_intervals()?;
+        let offset = PartitionChunkOffset::from(offset);
+        Ok(rows
+            .into_iter()
+            .find(|row| row.start <= offset && offset <= row.end)
+            .map(|row| chunk_type_from_db(row.chunk_type)))
     }
 
     fn config_with_chain_id(config: &Config, chain_id: u64) -> Config {
@@ -25722,12 +24458,10 @@ mod tests {
                     !index.reset_in_progress()?,
                     "{engine:?}: refused ledger exit left a reset marker"
                 );
-                if index.stores_offset_crc() {
-                    assert!(
-                        index.chunk_crc_complete()?,
-                        "{engine:?}: refused ledger exit cleared crc_complete"
-                    );
-                }
+                assert!(
+                    index.chunk_crc_complete()?,
+                    "{engine:?}: refused ledger exit cleared crc_complete"
+                );
                 let rows = index.view(|tx| {
                     tx.tx_intervals_in_range(
                         PartitionChunkOffset::from(0),
@@ -25754,12 +24488,10 @@ mod tests {
             {
                 let (_, submodule) =
                     reopened.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
-                if submodule.db.stores_offset_crc() {
-                    assert!(
-                        submodule.db.chunk_crc_complete()?,
-                        "{engine:?}: matching reopen lost crc_complete"
-                    );
-                }
+                assert!(
+                    submodule.db.chunk_crc_complete()?,
+                    "{engine:?}: matching reopen lost crc_complete"
+                );
             }
             drop(reopened);
 
@@ -25949,7 +24681,7 @@ mod tests {
         Ok(())
     }
 
-    fn assert_kept(storage: &StorageModule, sub: &Path, why: &str) -> eyre::Result<()> {
+    fn assert_kept(storage: &StorageModule, _sub: &Path, why: &str) -> eyre::Result<()> {
         let offset = PartitionChunkOffset::from(0);
         assert_eq!(
             storage.read_chunk_internal(offset)?,
@@ -25961,7 +24693,7 @@ mod tests {
             Some(ChunkType::Data),
             "{why}: the label was wiped"
         );
-        assert_eq!(interval_label(sub, 0)?, Some(ChunkType::Data), "{why}");
+        assert_eq!(file_label(storage, 0)?, Some(ChunkType::Data), "{why}");
         assert_eq!(
             tx_rows_in(storage, 0, 0)?,
             1,
@@ -25977,7 +24709,7 @@ mod tests {
         Ok(())
     }
 
-    fn assert_wiped(storage: &StorageModule, sub: &Path, why: &str) -> eyre::Result<()> {
+    fn assert_wiped(storage: &StorageModule, _sub: &Path, why: &str) -> eyre::Result<()> {
         let offset = PartitionChunkOffset::from(0);
         assert_eq!(
             storage.get_chunk_type(&offset),
@@ -25985,7 +24717,7 @@ mod tests {
             "{why}: the label stayed"
         );
         assert_eq!(
-            interval_label(sub, 0)?,
+            file_label(storage, 0)?,
             Some(ChunkType::Uninitialized),
             "{why}"
         );
@@ -26193,9 +24925,10 @@ mod tests {
 
             let new_root = H256::repeat_byte(0xB2);
             let new_commitment = index_root_on_slot(&opened, new_root, 1)?;
-            let jobs = opened.pending_body_migrations()?;
-            assert_eq!(jobs.len(), 1, "{engine:?}: the new root has no body job");
-            assert_eq!(jobs[0].1.data_commitment, new_commitment);
+            assert!(
+                !opened.collect_data_root_infos(new_commitment)?.0.is_empty(),
+                "{engine:?}: the new root has no placement"
+            );
             assert!(
                 !opened.is_data_chunk_persisted_at(offset),
                 "{engine:?}: the new root was stored before its body"
@@ -26218,7 +24951,7 @@ mod tests {
             opened.force_sync_pending_chunks()?;
             assert_eq!(opened.read_chunk_internal(offset)?, body);
             assert_eq!(opened.get_chunk_type(&offset), Some(ChunkType::Data));
-            assert_eq!(interval_label(&sub, 0)?, Some(ChunkType::Data));
+            assert_eq!(file_label(&opened, 0)?, Some(ChunkType::Data));
             assert!(
                 opened.is_data_chunk_persisted_at(offset),
                 "{engine:?}: the new body is not persisted"
@@ -26674,44 +25407,6 @@ mod tests {
 
     /// A covered write-ahead used to clone the interval map before it noticed
     /// the mask already held the batch.
-    #[test]
-    fn covered_write_ahead_skips_the_interval_clone() -> eyre::Result<()> {
-        let count = 100_000_u32;
-        let map = fragmented_intervals(count);
-        let started = std::time::Instant::now();
-        let _cloned = map.clone();
-        let clone_cost = started.elapsed();
-
-        let (_tmp, _config, storage) = open_presence_module_with("covered_ahead", 30)?;
-        *storage.intervals.write().unwrap() = map;
-        {
-            let mut disk = storage.lock_interval_disk();
-            disk.mask.insert_merge_touching_or_overlapping(ii(
-                PartitionChunkOffset(0),
-                PartitionChunkOffset(0),
-            ));
-        }
-        let run = WriteRun {
-            start: PartitionChunkOffset(0),
-            chunk_type: ChunkType::Entropy,
-            bytes: vec![1_u8; 32],
-            offsets: vec![PartitionChunkOffset(0)],
-        };
-        let started = std::time::Instant::now();
-        storage.persist_write_ahead(&[run], &std::collections::BTreeSet::new())?;
-        let cost = started.elapsed();
-        let limit = clone_cost
-            .checked_div(2)
-            .unwrap_or(clone_cost)
-            .max(std::time::Duration::from_millis(1));
-        assert!(
-            cost < limit,
-            "covered persist {cost:?} clone {clone_cost:?} limit {limit:?}"
-        );
-        eprintln!("covered persist {cost:?} clone {clone_cost:?} limit {limit:?}");
-        Ok(())
-    }
-
     /// An open with no assignment parks the module, as startup opens every
     /// drive: the partition it holds may still be the miner's. The packing
     /// file, labels and index stay. Opening again with the same partition
@@ -26823,35 +25518,6 @@ mod tests {
                 vec![partition_chunk_offset_ii!(0, 0)],
                 "{engine:?}: a refused open dropped the entropy labels"
             );
-        }
-        Ok(())
-    }
-
-    /// An idle completion flush must not clone the interval map. The caller
-    /// holds the write lock, so a clone blocks until that lock drops.
-    #[test]
-    fn idle_interval_flush_does_not_lock_the_map() -> eyre::Result<()> {
-        let (_tmp, _config, storage) = open_presence_module_with("idle_flush", 30)?;
-        let intervals = Arc::clone(&storage.intervals);
-        let guard = intervals.write().unwrap();
-        let returned = std::thread::scope(|scope| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            scope.spawn(move || {
-                let result = storage.flush_interval_completions_locked(false);
-                let _ = tx.send(result);
-            });
-            // Release the map after the wait so a flush that cloned it can
-            // finish. The timeout is the result that matters.
-            let returned = rx.recv_timeout(Duration::from_secs(2));
-            drop(guard);
-            returned
-        });
-        match returned {
-            Ok(result) => result?,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                eyre::bail!("idle flush waited on the interval map while no completion was due");
-            }
-            Err(err) => return Err(eyre!(err)),
         }
         Ok(())
     }
@@ -27106,7 +25772,6 @@ mod tests {
                 - 1)
             .min(i64::try_from(storage.partition_chunks())? - 1),
         )?);
-        storage.clear_data_root_infos_in_range(start, end, &[commitment])?;
         for (range, submodule) in storage.submodules.overlapping(ii(start, end)) {
             submodule.db.update(|tx| {
                 tx.clear_tx_coverage_in_ranges(&[(start.max(range.start()), end.min(range.end()))])
@@ -27716,93 +26381,10 @@ mod tests {
         Ok(())
     }
 
-    /// A due completion clones the live map, then a checksum cut publishes
-    /// `Uninitialized`, then the completion commits. The committed file must
-    /// stay `Uninitialized`. Period 0 does not clone: batching is off, so the
-    /// flush returns before the pause. A crash after either order reloads
-    /// `Uninitialized` and open drops the placement.
-    #[rstest]
-    #[case::period_0(0_u64)]
-    #[case::period_30(30_u64)]
-    fn crc_cut_beats_completion_cloned_before_the_cut(
-        #[case] persist_secs: u64,
-    ) -> eyre::Result<()> {
-        let prefix = format!("crc_cut_vs_flush_{persist_secs}");
-        let (tmp, config, storage, ..) = settle_data_offset(&prefix, persist_secs)?;
-        let storage = Arc::new(storage);
-        let offset = PartitionChunkOffset::from(0);
-        {
-            let mut disk = storage.lock_interval_disk();
-            disk.dirty.insert(PartitionChunkOffset::from(0));
-            disk.last_completion.clear();
-        }
-        storage.pause_next_completion_clone();
-        if persist_secs == 0 {
-            storage.flush_interval_completions_locked(true)?;
-            assert!(
-                !storage.wait_for_interval_image_pause(Duration::from_millis(200)),
-                "period 0 cloned a completion"
-            );
-            storage.note_crc_mismatch(offset, ChunkType::Data, "test")?;
-        } else {
-            let flush_mod = Arc::clone(&storage);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let flush_worker = std::thread::spawn(move || {
-                let _ = tx.send(flush_mod.flush_interval_completions_locked(true));
-            });
-            assert!(
-                storage.wait_for_interval_image_pause(Duration::from_secs(5)),
-                "the completion did not clone"
-            );
-            let noted = storage.note_crc_mismatch(offset, ChunkType::Data, "test");
-            storage.release_interval_image_pause();
-            let flushed = rx.recv_timeout(Duration::from_secs(10));
-            noted?;
-            flushed.map_err(|err| eyre!("completion flush did not finish: {err}"))??;
-            // The worker sends before its closure drops its clone.
-            flush_worker
-                .join()
-                .map_err(|_| eyre!("completion flush thread panicked"))?;
-        }
-        assert_eq!(
-            file_label(&storage, 0)?,
-            Some(ChunkType::Uninitialized),
-            "a stale completion published Data"
-        );
-        assert!(
-            !storage.is_data_chunk_persisted_at(offset),
-            "persisted check trusts the pre-cut image"
-        );
-        let storage =
-            Arc::try_unwrap(storage).map_err(|_| eyre!("flush still holds the module"))?;
-        storage.abandon_on_drop_for_test();
-        drop(storage);
-
-        let reopened = reopen_crc_module(tmp.path(), &config)?;
-        assert_eq!(
-            reopened.get_chunk_type(&offset),
-            Some(ChunkType::Uninitialized),
-            "reopen reloaded Data"
-        );
-        assert_eq!(
-            file_label(&reopened, 0)?,
-            Some(ChunkType::Uninitialized),
-            "reopen file is not Uninitialized"
-        );
-        assert_not_served_as_data(&reopened, offset)?;
-        assert!(
-            !reopened.is_data_root_index_ready_at(offset),
-            "open kept the placement"
-        );
-        drop(reopened);
-        drop(tmp);
-        Ok(())
-    }
-
-    /// A failed `intervals.json` replace must not leave the live label
+    /// A failed RocksDB interval commit must not leave the live label
     /// `Uninitialized` with an empty repair set. The next note publishes the
-    /// cut and queues the repair. The file stays on the previous label until
-    /// that publish commits.
+    /// cut and queues the repair. The stored label stays on the previous label
+    /// until that publish commits.
     #[rstest]
     #[case::period_0(0_u64)]
     #[case::period_30(30_u64)]
@@ -27810,7 +26392,6 @@ mod tests {
         let prefix = format!("crc_publish_fail_{persist_secs}");
         let (tmp, _config, storage, ..) = settle_data_offset(&prefix, persist_secs)?;
         let offset = PartitionChunkOffset::from(0);
-        let epoch_before = storage.crc_cut_epoch.load(Ordering::SeqCst);
         storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
         let failed = storage
             .note_crc_mismatch(offset, ChunkType::Data, "test")
@@ -27833,11 +26414,6 @@ mod tests {
             storage.take_crc_repair_ranges().is_empty(),
             "a failed replace queued a repair"
         );
-        assert_eq!(
-            storage.crc_cut_epoch.load(Ordering::SeqCst),
-            epoch_before,
-            "a failed replace left the checksum-cut epoch bumped"
-        );
 
         storage.note_crc_mismatch(offset, ChunkType::Data, "test")?;
         assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
@@ -27849,11 +26425,6 @@ mod tests {
         assert_eq!(
             storage.take_crc_repair_ranges(),
             vec![partition_chunk_offset_ii!(0, 0)]
-        );
-        assert_eq!(
-            storage.crc_cut_epoch.load(Ordering::SeqCst),
-            epoch_before + 1,
-            "the committed cut did not bump the checksum-cut epoch"
         );
         drop(storage);
         drop(tmp);
@@ -27881,7 +26452,6 @@ mod tests {
         assert_eq!(live_label(&storage, 0), Some(ChunkType::Entropy));
         assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Entropy));
         assert!(storage.take_crc_repair_ranges().is_empty());
-        assert_eq!(storage.crc_cut_epoch.load(Ordering::SeqCst), 0);
 
         storage.note_crc_mismatch(offset, ChunkType::Entropy, "test")?;
         assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
@@ -27890,99 +26460,6 @@ mod tests {
             storage.take_crc_repair_ranges(),
             vec![partition_chunk_offset_ii!(0, 0)]
         );
-        drop(storage);
-        drop(tmp);
-        Ok(())
-    }
-
-    /// A completion cloned before a failed cut still has the pre-cut epoch.
-    /// The failed replace must not make that completion skip. A later
-    /// successful cut still wins over a completion cloned before it.
-    #[test]
-    fn failed_crc_publish_does_not_invalidate_a_cloned_completion() -> eyre::Result<()> {
-        let (tmp, _config, storage, ..) = settle_data_offset("crc_publish_fail_completion", 30)?;
-        let storage = Arc::new(storage);
-        let offset = PartitionChunkOffset::from(0);
-        {
-            let mut disk = storage.lock_interval_disk();
-            disk.dirty.insert(PartitionChunkOffset::from(0));
-            disk.last_completion.clear();
-        }
-        storage.pause_next_completion_clone();
-        let flush_mod = Arc::clone(&storage);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let first_flush = std::thread::spawn(move || {
-            let _ = tx.send(flush_mod.flush_interval_completions_locked(true));
-        });
-        assert!(
-            storage.wait_for_interval_image_pause(Duration::from_secs(5)),
-            "the completion did not clone"
-        );
-        storage.fail_next_sync_at(SyncFailurePoint::BeforeIntervalImageCommit);
-        let failed = storage
-            .note_crc_mismatch(offset, ChunkType::Data, "test")
-            .expect_err("the interval replace was injected to fail");
-        assert!(
-            format!("{failed:#}").contains("BeforeIntervalImageCommit"),
-            "{failed:#}"
-        );
-        assert_eq!(live_label(&storage, 0), Some(ChunkType::Data));
-        assert_eq!(storage.crc_cut_epoch.load(Ordering::SeqCst), 0);
-        storage.release_interval_image_pause();
-        let flushed = rx
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|err| eyre!("completion flush did not finish: {err}"));
-        // The worker sends before its closure drops its clone.
-        first_flush
-            .join()
-            .map_err(|_| eyre!("completion flush thread panicked"))?;
-        flushed??;
-        assert_eq!(
-            file_label(&storage, 0)?,
-            Some(ChunkType::Data),
-            "the completion skipped after a failed cut"
-        );
-        assert_eq!(live_label(&storage, 0), Some(ChunkType::Data));
-        assert!(storage.take_crc_repair_ranges().is_empty());
-
-        {
-            let mut disk = storage.lock_interval_disk();
-            disk.dirty.insert(PartitionChunkOffset::from(0));
-            disk.last_completion.clear();
-        }
-        storage.pause_next_completion_clone();
-        let flush_mod = Arc::clone(&storage);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let second_flush = std::thread::spawn(move || {
-            let _ = tx.send(flush_mod.flush_interval_completions_locked(true));
-        });
-        assert!(
-            storage.wait_for_interval_image_pause(Duration::from_secs(5)),
-            "the second completion did not clone"
-        );
-        storage.note_crc_mismatch(offset, ChunkType::Data, "test")?;
-        storage.release_interval_image_pause();
-        let flushed = rx
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|err| eyre!("second completion flush did not finish: {err}"));
-        // The worker sends before its closure drops its clone.
-        second_flush
-            .join()
-            .map_err(|_| eyre!("completion flush thread panicked"))?;
-        flushed??;
-        assert_eq!(
-            file_label(&storage, 0)?,
-            Some(ChunkType::Uninitialized),
-            "a stale completion published Data over the committed cut"
-        );
-        assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
-        assert_eq!(
-            storage.take_crc_repair_ranges(),
-            vec![partition_chunk_offset_ii!(0, 0)]
-        );
-        // Both joins finished above. Take the module back only after the clones drop.
-        let storage =
-            Arc::try_unwrap(storage).map_err(|_| eyre!("a flush worker still holds the module"))?;
         drop(storage);
         drop(tmp);
         Ok(())
@@ -28120,8 +26597,9 @@ mod tests {
             Some(ChunkType::Uninitialized),
             "open did not convert Interrupted"
         );
-        assert!(
-            fenced_on_disk(&reopened, 0)?,
+        assert_eq!(
+            file_label(&reopened, 0)?,
+            Some(ChunkType::Uninitialized),
             "the completion rewrite ran before the crash"
         );
         assert_not_served_as_data(&reopened, offset)?;
@@ -28458,6 +26936,1065 @@ mod tests {
         assert_eq!(recorded, on_disk()?);
         assert_eq!(recorded.partition_hash, None);
         assert_eq!(recorded.trusted_assigned_height(), Some(11));
+        Ok(())
+    }
+
+    #[test]
+    fn uninitialized_to_entropy_packing_performs_zero_write_ahead_wal_syncs() -> eyre::Result<()> {
+        let (_tmp, _config, storage) = interval_batch_module("uninit_pack_zero_wa", 0)?;
+        let (_, submodule) = storage.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let before = submodule.db.wal_sync_count();
+
+        // Fail before data fsync so only `persist_write_ahead` runs.
+        // Pre-transition label is `Uninitialized`, so zero WAL syncs should occur.
+        storage.fail_next_sync_at(SyncFailurePoint::BeforeDataFsync);
+        for offset in 0..4_u32 {
+            assert!(storage.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![0xAA; 32],
+                ChunkType::Entropy,
+            ));
+        }
+        assert!(storage.sync_pending_chunks().is_err());
+        assert_eq!(
+            submodule.db.wal_sync_count(),
+            before,
+            "Uninitialized -> Entropy must perform zero write-ahead WAL syncs"
+        );
+
+        // Now let the durable point succeed: exactly 1 WAL sync (commit_presence_and_intervals).
+        storage.sync_pending_chunks()?;
+        assert_eq!(
+            submodule.db.wal_sync_count(),
+            before + 1,
+            "full Uninitialized -> Entropy sync should use only the 1 durable commit WAL sync"
+        );
+
+        // Overwriting Entropy -> Data with a failed write-ahead WAL sync must
+        // restore `self.intervals` back to `Entropy` (never leaving `Interrupted`
+        // in memory while RocksDB still holds `Entropy`).
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(0),
+            vec![0xBB; 32],
+            ChunkType::Data,
+        ));
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(1),
+            vec![0xCC; 32],
+            ChunkType::Data,
+        ));
+        // Coalesced write-ahead across capped windows: write 2 non-adjacent
+        // chunks with max_runs = Some(1) so run 1 fences BOTH queued chunks in
+        // 1 WAL sync, and run 2 performs ZERO write-ahead WAL syncs.
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(3),
+            vec![0xDD; 32],
+            ChunkType::Data,
+        ));
+        let before_overwrite = submodule.db.wal_sync_count();
+        // Window 1 (offset 0..=1): 1 write-ahead WAL sync (fencing 0, 1, and queued 3) + 1 durable commit WAL sync.
+        storage.commit_pending_runs(false, Some(1), false)?;
+        assert_eq!(submodule.db.wal_sync_count(), before_overwrite + 2);
+        // Offset 3 stayed live `Entropy` until its own pwrite, while RocksDB already fenced it.
+        assert_eq!(live_label(&storage, 3), Some(ChunkType::Entropy));
+        assert_eq!(file_label(&storage, 3)?, Some(ChunkType::Interrupted));
+        // Window 2 (offset 3): already fenced -> 0 write-ahead WAL syncs, only 1 durable commit WAL sync!
+        storage.commit_pending_runs(false, Some(1), false)?;
+        assert_eq!(submodule.db.wal_sync_count(), before_overwrite + 3);
+        assert_eq!(file_label(&storage, 3)?, Some(ChunkType::Data));
+
+        // Finally verify write-ahead WAL failure restores pre-flip live label.
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(2),
+            vec![0xEE; 32],
+            ChunkType::Data,
+        ));
+        submodule.db.fail_next_synced_write();
+        assert!(storage.sync_pending_chunks().is_err());
+        assert_eq!(
+            live_label(&storage, 2),
+            Some(ChunkType::Entropy),
+            "failed persist_write_ahead must restore pre-flip Entropy label"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batched_chunk_placement_status_matches_per_offset_and_blocks_torn_pre_fsync_data()
+    -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("batched_placement_status")
+            .build();
+        let chunk_size = 32_u64;
+        let config = testing_config_tuned(tmp.path(), chunk_size, 12, |node| {
+            node.storage = StorageSyncConfig {
+                num_writes_before_sync: 1,
+                intervals_persist_secs: 0,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            };
+        });
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                partition_hash: H256::repeat_byte(0x41),
+                miner_address: config.node_config.miner_address(),
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(0),
+                packing: PartitionPacking::legacy(&config.consensus),
+            }),
+            submodules: vec![
+                (partition_chunk_offset_ii!(0, 5), "sub0".into()),
+                (partition_chunk_offset_ii!(6, 11), "sub1".into()),
+            ],
+        };
+        let storage = Arc::new(StorageModule::new(&info, &config)?);
+
+        // Pack all 12 chunks as Entropy first.
+        for offset in 0..12_u32 {
+            assert!(storage.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![0x10; chunk_size as usize],
+                ChunkType::Entropy,
+            ));
+        }
+        storage.force_sync_pending_chunks()?;
+
+        // Register our tx across both submodules [1, 8] (8 chunks) and a foreign tx at [9, 10].
+        let root = H256::repeat_byte(0x55);
+        let data_size = 8 * chunk_size;
+        let commitment = presence_commitment(&storage, root, data_size);
+        storage.index_transaction_data(
+            &data_header(root, data_size),
+            &vec![1, 2, 3, 4],
+            LedgerChunkRange(ledger_chunk_offset_ii!(1, 8)),
+            10,
+        )?;
+        // Also overwrite offset 4 in RocksDB with a foreign placement to verify foreign filtering.
+        let foreign_root = H256::repeat_byte(0x66);
+        let (_, sub0) = storage.get_submodule_for_offset(PartitionChunkOffset::from(4))?;
+        sub0.db.update(|tx| {
+            tx.clear_paths_in_inclusive_range(
+                PartitionChunkOffset::from(4),
+                PartitionChunkOffset::from(4),
+            )?;
+            tx.add_tx_leaf_binding(
+                foreign_root,
+                &TxLeafBinding {
+                    data_root: foreign_root,
+                    prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(foreign_root),
+                },
+            )?;
+            tx.add_tx_path_hash_to_offset_range(
+                PartitionChunkOffset::from(4),
+                PartitionChunkOffset::from(4),
+                Some(foreign_root),
+            )?;
+            tx.add_data_root_info(
+                DataCommitment(foreign_root),
+                &DataRootInfo {
+                    start_offset: RelativeChunkOffset(4),
+                    data_size: chunk_size,
+                    data_root: DataRoot(foreign_root),
+                },
+            )
+        })?;
+
+        // Persist Data on offsets 1, 2, 6, 7 (spanning both submodules); leave 3 as Entropy;
+        // write 8 as Data then remove its OffsetMeta row; queue 5 as pending Data (unsynced).
+        for offset in [1_u32, 2, 6, 7, 8] {
+            assert!(storage.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![0x22; chunk_size as usize],
+                ChunkType::Data,
+            ));
+        }
+        storage.force_sync_pending_chunks()?;
+        storage.set_offset_crc_for_test(PartitionChunkOffset::from(8), None)?;
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(5),
+            vec![0x33; chunk_size as usize],
+            ChunkType::Data,
+        ));
+
+        let candidates: BTreeSet<TxChunkOffset> = (0..8_u32).map(TxChunkOffset::from).collect();
+        let status = storage.chunk_placement_status(commitment, &candidates)?;
+        // tx offset 3 maps to partition offset 4 (foreign owner) -> excluded from `placed`.
+        let expected_placed: BTreeSet<TxChunkOffset> = [0_u32, 1, 2, 4, 5, 6, 7]
+            .into_iter()
+            .map(TxChunkOffset::from)
+            .collect();
+        assert_eq!(status.placed, expected_placed);
+        // Persisted: partition offsets 1 (tx 0), 2 (tx 1), 6 (tx 5), 7 (tx 6).
+        // Unpersisted: partition offsets 3 (tx 2: Entropy), 5 (tx 4: pending), 8 (tx 7: missing OffsetMeta).
+        for tx_off in &status.placed {
+            let part = PartitionChunkOffset::from(1 + u32::from(*tx_off));
+            assert_eq!(
+                !status.unpersisted.contains(tx_off),
+                storage.is_data_chunk_persisted_at(part),
+                "batched status diverged from is_data_chunk_persisted_at at tx_off {tx_off} (part {part})"
+            );
+        }
+        assert_eq!(
+            status.unpersisted,
+            [2_u32, 4, 7].into_iter().map(TxChunkOffset::from).collect()
+        );
+
+        // Torn pre-fsync `Data` leak check via SyncPausePoint::AfterPendingCheck:
+        // Pause `chunk_placement_status` right after its pending pre-check on tx_off 2 (part 3),
+        // then pwrite part 3 to `Data` (with `min_durable_interval_ms` / `BeforeDataFsync` so
+        // live label is `Data` while RocksDB still holds `Interrupted` + old entropy OffsetMeta).
+        let single_cand: BTreeSet<TxChunkOffset> = [TxChunkOffset::from(2)].into_iter().collect();
+        storage.pause_next_sync_at(SyncPausePoint::AfterPendingCheck);
+        let reader_mod = Arc::clone(&storage);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send(reader_mod.chunk_placement_status(commitment, &single_cand));
+        });
+        assert!(storage.wait_for_sync_pause(Duration::from_secs(5)));
+
+        storage.fail_next_sync_at(SyncFailurePoint::BeforeDataFsync);
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(3),
+            vec![0xDD; chunk_size as usize],
+            ChunkType::Data,
+        ));
+        assert!(storage.sync_pending_chunks().is_err());
+        assert_eq!(live_label(&storage, 3), Some(ChunkType::Data));
+        assert_eq!(file_label(&storage, 3)?, Some(ChunkType::Interrupted));
+
+        storage.release_sync_pause();
+        let torn_status = rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|err| eyre!("reader thread timed out: {err}"))??;
+        reader.join().expect("reader thread joined");
+        assert!(
+            torn_status.unpersisted.contains(&TxChunkOffset::from(2)),
+            "batched chunk_placement_status leaked torn pre-fsync Data"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migrated_out_of_bounds_chunk_interval_is_rejected_on_open() -> eyre::Result<()> {
+        let (tmp, config, storage, _data_root) = indexed_entropy_module("migrated_oob_interval")?;
+        let submodule = storage.submodules.iter().next().expect("submodule").1;
+        // Write an out-of-range chunk interval [0, 20] into a submodule configured for [0, 10].
+        submodule.db.update(|tx| {
+            tx.replace_chunk_intervals(&[ChunkIntervalRow {
+                start: PartitionChunkOffset::from(0),
+                end: PartitionChunkOffset::from(20),
+                chunk_type: ChunkIntervalType::Entropy,
+            }])
+        })?;
+        assert!(submodule.db.has_chunk_intervals_authority()?);
+        storage.abandon_on_drop_for_test();
+        drop(storage);
+
+        let err = StorageModule::new(&indexed_entropy_info(&config), &config)
+            .expect_err("out-of-bounds migrated RocksDB chunk interval must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("lies outside configured submodule range"),
+            "{msg}"
+        );
+        drop(tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn migrated_open_and_finish_pending_resets_retire_orphaned_legacy_json_files()
+    -> eyre::Result<()> {
+        let (tmp, config, storage, _data_root) = indexed_entropy_module("migrated_retire_legacy")?;
+        let submodule = storage.submodules.iter().next().expect("submodule").1;
+        let sub_dir = submodule.path.clone();
+        assert!(submodule.db.has_chunk_intervals_authority()?);
+        storage.abandon_on_drop_for_test();
+        drop(storage);
+
+        // Simulate a crash right after RocksDB authority commit, leaving stale legacy JSON files.
+        let intervals_path = sub_dir.join("intervals.json");
+        let mid_write_path = sub_dir.join("mid_write_intervals.json");
+        fs::write(&intervals_path, b"stale")?;
+        fs::write(&mid_write_path, b"stale")?;
+
+        let reopened = StorageModule::new(&indexed_entropy_info(&config), &config)?;
+        assert!(
+            !intervals_path.exists(),
+            "stale intervals.json was not retired"
+        );
+        assert!(
+            !mid_write_path.exists(),
+            "stale mid_write_intervals.json was not retired"
+        );
+
+        // Also test `finish_pending_resets` retiring orphaned legacy files.
+        let reopened_sub = reopened.submodules.iter().next().expect("submodule").1;
+        reopened_sub.db.set_reset_in_progress()?;
+        reopened.abandon_on_drop_for_test();
+        drop(reopened);
+        fs::write(&intervals_path, b"stale-reset")?;
+        fs::write(&mid_write_path, b"stale-reset")?;
+
+        let after_reset = StorageModule::new(&indexed_entropy_info(&config), &config)?;
+        assert!(
+            !intervals_path.exists(),
+            "reset did not retire intervals.json"
+        );
+        assert!(
+            !mid_write_path.exists(),
+            "reset did not retire mid_write_intervals.json"
+        );
+        drop(after_reset);
+        drop(tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn migrated_open_normalizes_interrupted_rows_to_uninitialized_in_rocksdb() -> eyre::Result<()> {
+        let (tmp, config, storage, _data_root) =
+            indexed_entropy_module("migrated_normalize_interrupted")?;
+        let submodule = storage.submodules.iter().next().expect("submodule").1;
+        submodule.db.update(|tx| {
+            tx.set_chunk_interval_spans(&[(
+                PartitionChunkOffset::from(0),
+                PartitionChunkOffset::from(2),
+                ChunkIntervalType::Interrupted,
+            )])
+        })?;
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Interrupted));
+        storage.abandon_on_drop_for_test();
+        drop(storage);
+
+        let reopened = StorageModule::new(&indexed_entropy_info(&config), &config)?;
+        assert_eq!(live_label(&reopened, 0), Some(ChunkType::Uninitialized));
+        assert_eq!(
+            file_label(&reopened, 0)?,
+            Some(ChunkType::Uninitialized),
+            "already-migrated open must persist normalized Uninitialized rows"
+        );
+        // A parked restart without writes must see zero Interrupted rows in RocksDB.
+        reopened.abandon_on_drop_for_test();
+        drop(reopened);
+        let reopened_again = StorageModule::new(&indexed_entropy_info(&config), &config)?;
+        let sub = reopened_again
+            .submodules
+            .iter()
+            .next()
+            .expect("submodule")
+            .1;
+        assert!(
+            sub.db
+                .chunk_intervals()?
+                .iter()
+                .all(|row| row.chunk_type != ChunkIntervalType::Interrupted),
+            "second open must not see stale Interrupted rows"
+        );
+        drop(reopened_again);
+        drop(tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn parked_write_restores_live_data_label_after_uncovered_retry_and_fences_overwrite()
+    -> eyre::Result<()> {
+        let (_tmp, storage) = durable_spacing_module(
+            "parked_uncovered_restore_live",
+            60_000,
+            None,
+            irys_types::DEFAULT_DURABLE_HEADROOM_PERMILLE,
+        )?;
+        let offset = PartitionChunkOffset::from(0);
+        let seed_offset = PartitionChunkOffset::from(1);
+        // Pack offset 0 as Entropy and commit offset 1 to stamp `last_durable_at`.
+        assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Entropy));
+        assert!(storage.write_chunk(seed_offset, vec![0x22; 32], ChunkType::Entropy));
+        storage.force_sync_pending_chunks()?;
+        assert_eq!(live_label(&storage, 0), Some(ChunkType::Entropy));
+
+        // Queue a Data write + proof at offset 0 with NO placement coverage yet,
+        // and park it in `written_ahead` inside the 60s deferral window.
+        let proof = vec![0xAB; 64];
+        let proof_hash = H256(irys_types::hash_sha256(&proof));
+        assert!(storage.write_chunk(offset, vec![0xDD; 32], ChunkType::Data));
+        storage
+            .pending_writes
+            .write()
+            .unwrap()
+            .proofs
+            .insert(offset, (proof_hash, proof));
+        storage.sync_pending_chunks()?;
+        assert!(
+            storage
+                .pending_writes
+                .read()
+                .unwrap()
+                .written_ahead
+                .contains_key(&offset),
+            "offset 0 must be parked in written_ahead"
+        );
+
+        // Durable point rejects offset 0 as uncovered: live + RocksDB flip to
+        // Uninitialized while the parked entry remains in `written_ahead`.
+        storage.force_sync_pending_chunks()?;
+        assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Uninitialized));
+        assert!(
+            storage
+                .pending_writes
+                .read()
+                .unwrap()
+                .written_ahead
+                .contains_key(&offset),
+            "uncovered parked entry must stay queued in written_ahead"
+        );
+
+        // Restore placement coverage at offset 0 and retry durable point (no pwrite).
+        let root = H256::repeat_byte(0x44);
+        let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+        submodule.db.update(|tx| {
+            tx.add_tx_leaf_binding(
+                root,
+                &TxLeafBinding {
+                    data_root: root,
+                    prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(root),
+                },
+            )?;
+            tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
+            tx.add_data_root_info(
+                DataCommitment(root),
+                &DataRootInfo {
+                    start_offset: RelativeChunkOffset(0),
+                    data_size: 32,
+                    data_root: DataRoot(root),
+                },
+            )
+        })?;
+        storage.force_sync_pending_chunks()?;
+        assert_eq!(
+            file_label(&storage, 0)?,
+            Some(ChunkType::Data),
+            "parked retry must commit Data in RocksDB"
+        );
+        assert_eq!(
+            live_label(&storage, 0),
+            Some(ChunkType::Data),
+            "parked retry must restore live Data label in self.intervals"
+        );
+        assert!(storage.is_data_chunk_durable_at(offset));
+
+        // Subsequent Entropy overwrite MUST perform a write-ahead WAL fence.
+        let wal_before = submodule.db.wal_sync_count();
+        storage.fail_next_sync_at(SyncFailurePoint::BeforeDataFsync);
+        assert!(storage.write_chunk(offset, vec![0x33; 32], ChunkType::Entropy));
+        assert!(storage.force_sync_pending_chunks().is_err());
+        assert_eq!(
+            submodule.db.wal_sync_count(),
+            wal_before + 1,
+            "overwrite of restored durable Data must pay a write-ahead WAL fence"
+        );
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Interrupted));
+        Ok(())
+    }
+
+    #[test]
+    fn sticky_wal_failure_blocks_pwrite_even_when_write_ahead_fenced() -> eyre::Result<()> {
+        let (_tmp, _config, storage) = interval_batch_module("wal_fail_blocks_pwrite", 0)?;
+        let offset = PartitionChunkOffset::from(0);
+        let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+
+        // Write initial bytes [0x11; 32] on an Uninitialized offset (zero-WAL
+        // write-ahead fast path), and fail the completion WAL sync.
+        assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Data));
+        submodule.db.fail_next_synced_write();
+        assert!(storage.sync_pending_chunks().is_err());
+        assert!(submodule.db.wal_sync_failed());
+        assert!(
+            !recover_mutex(&storage.write_ahead_fenced).contains_point(offset),
+            "failed completion commit must invalidate cached write_ahead_fenced"
+        );
+        assert_eq!(storage.read_chunk_internal(offset)?, vec![0x11; 32]);
+
+        // Even if the offset were marked in `write_ahead_fenced`, the sticky
+        // WAL failure gate in `persist_write_ahead` must reject BEFORE `pwrite`.
+        recover_mutex(&storage.write_ahead_fenced)
+            .insert_merge_touching_or_overlapping(ii(offset, offset));
+        assert!(storage.write_chunk(offset, vec![0x22; 32], ChunkType::Data));
+        let err = storage
+            .sync_pending_chunks()
+            .expect_err("sticky WAL failure must reject retry before pwrite");
+        assert!(format!("{err:#}").contains("read-only"), "{err:#}");
+        assert_eq!(
+            storage.read_chunk_internal(offset)?,
+            vec![0x11; 32],
+            "pwrite must not touch chunks.dat after a sticky WAL failure"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_split_store_persist_reconciles_committed_submodule_fence() -> eyre::Result<()> {
+        let tmp = TempDirBuilder::new()
+            .prefix("partial_split_persist_fence")
+            .build();
+        let chunk_size = 32_u64;
+        let config = testing_config_tuned(tmp.path(), chunk_size, 8, |node| {
+            node.storage = StorageSyncConfig {
+                num_writes_before_sync: 1,
+                intervals_persist_secs: 0,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            };
+        });
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: None,
+            submodules: vec![
+                (partition_chunk_offset_ii!(0, 3), "sub0".into()),
+                (partition_chunk_offset_ii!(4, 7), "sub1".into()),
+            ],
+        };
+        let storage = StorageModule::new(&info, &config)?;
+        for offset in 0..8_u32 {
+            assert!(storage.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![0x10; chunk_size as usize],
+                ChunkType::Entropy,
+            ));
+        }
+        storage.force_sync_pending_chunks()?;
+
+        // Queue non-adjacent Data writes at 0 and 2 in sub0; run 1 (offset 0)
+        // coalesces offset 2 into sub0's `write_ahead_fenced` while offset 2
+        // stays live `Entropy`.
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(0),
+            vec![0xAA; chunk_size as usize],
+            ChunkType::Data,
+        ));
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(2),
+            vec![0xBB; chunk_size as usize],
+            ChunkType::Data,
+        ));
+        storage.commit_pending_runs(false, Some(1), false)?;
+        assert_eq!(live_label(&storage, 2), Some(ChunkType::Entropy));
+        assert_eq!(file_label(&storage, 2)?, Some(ChunkType::Interrupted));
+        assert!(
+            recover_mutex(&storage.write_ahead_fenced)
+                .contains_point(PartitionChunkOffset::from(2))
+        );
+
+        // Drop pending write at offset 2 without writing it, and mutate sub1's
+        // live map so `persist_intervals_to_db` must write BOTH sub0 and sub1.
+        storage.drop_pending_writes_in_range(
+            PartitionChunkOffset::from(2),
+            PartitionChunkOffset::from(2),
+        );
+        {
+            let mut intervals = storage.intervals.write().unwrap();
+            StorageModule::cut_then_insert_interval_if_touching(
+                &mut intervals,
+                PartitionChunkOffset::from(4),
+                ChunkType::Uninitialized,
+            );
+        }
+        // Fail sub1's commit while sub0 succeeds (restoring offset 2 to Entropy).
+        let (_, sub1) = storage.get_submodule_for_offset(PartitionChunkOffset::from(4))?;
+        sub1.db.fail_next_synced_write();
+        assert!(storage.persist_intervals_to_db().is_err());
+
+        // Sub0 already restored offset 2 to Entropy in RocksDB, so its cached
+        // fence MUST have been reconciled despite sub1 failing.
+        assert_eq!(file_label(&storage, 2)?, Some(ChunkType::Entropy));
+        assert!(
+            !recover_mutex(&storage.write_ahead_fenced)
+                .contains_point(PartitionChunkOffset::from(2)),
+            "committed sub0 must not keep stale write_ahead_fenced after sub1 failed"
+        );
+
+        // A subsequent overwrite of offset 2 in sub0 must write a real WAL fence.
+        storage.fail_next_sync_at(SyncFailurePoint::BeforeDataFsync);
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(2),
+            vec![0xCC; chunk_size as usize],
+            ChunkType::Data,
+        ));
+        assert!(storage.sync_pending_chunks().is_err());
+        assert_eq!(
+            file_label(&storage, 2)?,
+            Some(ChunkType::Interrupted),
+            "sub0 overwrite must persist a fresh Interrupted fence"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sixty_five_non_adjacent_writes_do_not_wait_multiple_intervals_on_lane() -> eyre::Result<()> {
+        let interval_ms = 250_u64;
+        let tmp = TempDirBuilder::new().prefix("lane_65_non_adjacent").build();
+        let config = testing_config_tuned(tmp.path(), 32, 200, |node| {
+            node.storage = StorageSyncConfig {
+                num_writes_before_sync: 100,
+                intervals_persist_secs: 0,
+                min_durable_interval_ms: interval_ms,
+                durable_headroom_permille: irys_types::DEFAULT_DURABLE_HEADROOM_PERMILLE,
+                ..StorageSyncConfig::default()
+            };
+        });
+        let storage = Arc::new(StorageModule::new(&one_span(199, "sub", None), &config)?);
+        // Seed one durable chunk so `last_durable_at` is stamped now.
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(0),
+            vec![1_u8; 32],
+            ChunkType::Data
+        ));
+        storage.force_sync_pending_chunks()?;
+        assert!(storage.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
+
+        let lane = LaneGuard::start(Arc::clone(&storage))?;
+        let started = Instant::now();
+        // Enqueue 65 non-adjacent Data writes (above INFLIGHT_WRITES=64, below
+        // num_writes_before_sync=100 and headroom).
+        let offsets: Vec<PartitionChunkOffset> = (1..=65_u32)
+            .map(|i| PartitionChunkOffset::from(i * 2))
+            .collect();
+        for (i, &offset) in offsets.iter().enumerate() {
+            assert!(lane.module.write_chunk(
+                offset,
+                vec![u8::try_from((i % 250) + 2).unwrap(); 32],
+                ChunkType::Data,
+            ));
+        }
+        lane.module.sync_pending_chunks()?;
+
+        wait_until_drained(
+            &lane.module,
+            Duration::from_secs(5),
+            "65 non-adjacent writes never drained",
+        );
+        let elapsed = started.elapsed();
+        for &offset in &offsets {
+            assert!(
+                lane.module.is_data_chunk_durable_at(offset),
+                "offset {offset} did not become durable"
+            );
+        }
+        assert!(
+            elapsed < Duration::from_millis(interval_ms * 2 - 50),
+            "65 non-adjacent writes waited {elapsed:?} across multiple {interval_ms}ms intervals"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_split_store_parked_retry_restores_committed_submodule_live_label_and_fences_overwrite()
+    -> eyre::Result<()> {
+        let chunk_size = 32_u64;
+        let tmp = TempDirBuilder::new()
+            .prefix("split_parked_retry_partial")
+            .build();
+        let config = testing_config_tuned(tmp.path(), chunk_size, 8, |node| {
+            node.storage = StorageSyncConfig {
+                num_writes_before_sync: 1,
+                intervals_persist_secs: 0,
+                min_durable_interval_ms: 60_000,
+                durable_headroom_permille: irys_types::DEFAULT_DURABLE_HEADROOM_PERMILLE,
+                ..StorageSyncConfig::default()
+            };
+        });
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: None,
+            submodules: vec![
+                (partition_chunk_offset_ii!(0, 3), "sub0".into()),
+                (partition_chunk_offset_ii!(4, 7), "sub1".into()),
+            ],
+        };
+        let storage = StorageModule::new(&info, &config)?;
+        // Seed both submodules with Entropy and stamp `last_durable_at`.
+        for off in 0..8_u32 {
+            assert!(storage.write_chunk(
+                PartitionChunkOffset::from(off),
+                vec![0x11; chunk_size as usize],
+                ChunkType::Entropy,
+            ));
+        }
+        storage.force_sync_pending_chunks()?;
+
+        // Park uncovered Data writes with proofs at sub0 (offset 0) and sub1 (offset 4).
+        let off0 = PartitionChunkOffset::from(0);
+        let off4 = PartitionChunkOffset::from(4);
+        let proof = vec![0xAB; 64];
+        let proof_hash = H256(irys_types::hash_sha256(&proof));
+        for &off in &[off0, off4] {
+            assert!(storage.write_chunk(off, vec![0xDD; chunk_size as usize], ChunkType::Data));
+            storage
+                .pending_writes
+                .write()
+                .unwrap()
+                .proofs
+                .insert(off, (proof_hash, proof.clone()));
+        }
+        storage.sync_pending_chunks()?;
+        {
+            let pending = storage.pending_writes.read().unwrap();
+            assert!(pending.written_ahead.contains_key(&off0));
+            assert!(pending.written_ahead.contains_key(&off4));
+        }
+
+        // Reject both parked writes as uncovered -> both flip live + RocksDB to
+        // Uninitialized while remaining parked in `written_ahead`.
+        storage.force_sync_pending_chunks()?;
+        assert_eq!(live_label(&storage, 0), Some(ChunkType::Uninitialized));
+        assert_eq!(live_label(&storage, 4), Some(ChunkType::Uninitialized));
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Uninitialized));
+        assert_eq!(
+            submodule_stored_intervals(&storage, 1)?
+                .get_at_point(off4)
+                .copied(),
+            Some(ChunkType::Uninitialized)
+        );
+
+        // Restore placement coverage in both submodules.
+        for (i, &off) in [off0, off4].iter().enumerate() {
+            let root = H256::repeat_byte(u8::try_from(0x50 + i).unwrap());
+            let (_, sub) = storage.get_submodule_for_offset(off)?;
+            sub.db.update(|tx| {
+                tx.add_tx_leaf_binding(
+                    root,
+                    &TxLeafBinding {
+                        data_root: root,
+                        prefix_hash: H256::zero(),
+                        data_commitment: DataCommitment(root),
+                    },
+                )?;
+                tx.add_tx_path_hash_to_offset_range(off, off, Some(root))?;
+                tx.add_data_root_info(
+                    DataCommitment(root),
+                    &DataRootInfo {
+                        start_offset: RelativeChunkOffset(0),
+                        data_size: chunk_size,
+                        data_root: DataRoot(root),
+                    },
+                )
+            })?;
+        }
+
+        // Fail sub1's commit while sub0 commits durable Data on the parked retry.
+        let (_, sub1) = storage.get_submodule_for_offset(off4)?;
+        sub1.db.fail_next_synced_write();
+        assert!(storage.force_sync_pending_chunks().is_err());
+
+        // Sub0 committed durable Data; its live label MUST be restored to Data
+        // even though sub1 failed, and its cached fence must be cleared.
+        assert_eq!(file_label(&storage, 0)?, Some(ChunkType::Data));
+        assert_eq!(
+            live_label(&storage, 0),
+            Some(ChunkType::Data),
+            "sub0 live label must not remain Uninitialized over durable Data after sub1 failed"
+        );
+        assert!(!recover_mutex(&storage.write_ahead_fenced).contains_point(off0));
+
+        // A replacement overwrite of sub0 offset 0 MUST write a fresh WAL fence
+        // before pwrite rather than skipping it as Uninitialized.
+        storage.fail_next_sync_at(SyncFailurePoint::BeforeDataFsync);
+        assert!(storage.write_chunk(off0, vec![0xEE; chunk_size as usize], ChunkType::Entropy));
+        assert!(storage.force_sync_pending_chunks().is_err());
+        assert_eq!(
+            file_label(&storage, 0)?,
+            Some(ChunkType::Interrupted),
+            "replacement write over committed sub0 Data must persist an Interrupted WAL fence"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sixty_four_uncovered_lower_offsets_do_not_starve_valid_65th_run_or_spin_durable_points()
+    -> eyre::Result<()> {
+        let interval_ms = 250_u64;
+        let chunk_size = 32_u64;
+        let tmp = TempDirBuilder::new()
+            .prefix("lane_64_uncovered_no_starve")
+            .build();
+        let config = testing_config_tuned(tmp.path(), chunk_size, 256, |node| {
+            node.storage = StorageSyncConfig {
+                num_writes_before_sync: 100,
+                intervals_persist_secs: 0,
+                min_durable_interval_ms: interval_ms,
+                durable_headroom_permille: irys_types::DEFAULT_DURABLE_HEADROOM_PERMILLE,
+                ..StorageSyncConfig::default()
+            };
+        });
+        let storage = Arc::new(StorageModule::new(&one_span(255, "sub", None), &config)?);
+        // Seed one durable chunk so `last_durable_at` is stamped.
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(0),
+            vec![1_u8; chunk_size as usize],
+            ChunkType::Data,
+        ));
+        storage.force_sync_pending_chunks()?;
+
+        // Register placement coverage ONLY for higher offset 200 (not for 2..=128).
+        let valid_offset = PartitionChunkOffset::from(200);
+        let root = H256::repeat_byte(0x65);
+        let (_, sub) = storage.get_submodule_for_offset(valid_offset)?;
+        sub.db.update(|tx| {
+            tx.add_tx_leaf_binding(
+                root,
+                &TxLeafBinding {
+                    data_root: root,
+                    prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(root),
+                },
+            )?;
+            tx.add_tx_path_hash_to_offset_range(valid_offset, valid_offset, Some(root))?;
+            tx.add_data_root_info(
+                DataCommitment(root),
+                &DataRootInfo {
+                    start_offset: RelativeChunkOffset(0),
+                    data_size: chunk_size,
+                    data_root: DataRoot(root),
+                },
+            )
+        })?;
+
+        let lane = LaneGuard::start(Arc::clone(&storage))?;
+        let proof = vec![0xCD; 64];
+        let proof_hash = H256(irys_types::hash_sha256(&proof));
+        let started = Instant::now();
+
+        // Enqueue 64 uncovered non-adjacent lower offsets (2, 4, ..., 128) + valid 65th run (200).
+        for i in 1..=64_u32 {
+            let offset = PartitionChunkOffset::from(i * 2);
+            assert!(lane.module.write_chunk(
+                offset,
+                vec![u8::try_from((i % 250) + 2).unwrap(); chunk_size as usize],
+                ChunkType::Data,
+            ));
+            lane.module
+                .pending_writes
+                .write()
+                .unwrap()
+                .proofs
+                .insert(offset, (proof_hash, proof.clone()));
+        }
+        assert!(lane.module.write_chunk(
+            valid_offset,
+            vec![0x77; chunk_size as usize],
+            ChunkType::Data,
+        ));
+        lane.module
+            .pending_writes
+            .write()
+            .unwrap()
+            .proofs
+            .insert(valid_offset, (proof_hash, proof));
+        lane.module.sync_pending_chunks()?;
+
+        // Valid higher-offset 65th run must become durable promptly, not starve behind
+        // the 64 uncovered lower offsets.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !lane.module.is_data_chunk_durable_at(valid_offset) {
+            assert!(
+                Instant::now() < deadline,
+                "valid 65th run at offset {valid_offset} starved behind 64 uncovered lower offsets"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let valid_elapsed = started.elapsed();
+        assert!(
+            valid_elapsed < Duration::from_millis(interval_ms * 3),
+            "valid 65th run took too long ({valid_elapsed:?}) behind uncovered writes"
+        );
+
+        // Wait well past any immediate in-flight pass, then verify the remaining
+        // 64 uncovered writes do not spin immediate back-to-back durable points.
+        std::thread::sleep(Duration::from_millis(40));
+        let before = lane.module.durable_point_counts();
+        let before_total = before.immediate_interval
+            + before.deferred_interval
+            + before.immediate_headroom
+            + before.immediate_ceiling
+            + before.immediate_forced;
+        std::thread::sleep(Duration::from_millis(interval_ms - 80));
+        let after = lane.module.durable_point_counts();
+        let after_total = after.immediate_interval
+            + after.deferred_interval
+            + after.immediate_headroom
+            + after.immediate_ceiling
+            + after.immediate_forced;
+        let delta = after_total - before_total;
+        assert!(
+            delta <= 1,
+            "64 uncovered writes spun {delta} durable points inside a single {interval_ms}ms interval"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sixty_five_uncovered_runs_rotate_fairly_when_only_65th_gains_coverage() -> eyre::Result<()> {
+        let chunk_size = 32_u64;
+        let tmp = TempDirBuilder::new()
+            .prefix("uncovered_65_fair_rotation")
+            .build();
+        let config = testing_config_tuned(tmp.path(), chunk_size, 256, |node| {
+            node.storage = StorageSyncConfig {
+                num_writes_before_sync: 1,
+                intervals_persist_secs: 0,
+                min_durable_interval_ms: 0,
+                ..StorageSyncConfig::default()
+            };
+        });
+        let storage = StorageModule::new(&one_span(255, "sub", None), &config)?;
+        let proof = vec![0xCD; 64];
+        let proof_hash = H256(irys_types::hash_sha256(&proof));
+
+        // Enqueue 65 non-adjacent uncovered Data writes (2, 4, ..., 130).
+        let offsets: Vec<PartitionChunkOffset> = (1..=65_u32)
+            .map(|i| PartitionChunkOffset::from(i * 2))
+            .collect();
+        for (i, &offset) in offsets.iter().enumerate() {
+            assert!(storage.write_chunk(
+                offset,
+                vec![u8::try_from((i % 250) + 2).unwrap(); chunk_size as usize],
+                ChunkType::Data,
+            ));
+            storage
+                .pending_writes
+                .write()
+                .unwrap()
+                .proofs
+                .insert(offset, (proof_hash, proof.clone()));
+        }
+
+        // Two capped 64-run windows mark ALL 65 runs as `skipped_uncovered`.
+        storage.commit_pending_runs(true, Some(disk_lane::INFLIGHT_WRITES), true)?;
+        storage.commit_pending_runs(true, Some(disk_lane::INFLIGHT_WRITES), true)?;
+        {
+            let pending = storage.pending_writes.read().unwrap();
+            assert_eq!(
+                pending.skipped_uncovered.len(),
+                65,
+                "all 65 uncovered runs must be in the retry group"
+            );
+            assert_eq!(pending.fresh_len(), 0);
+        }
+
+        // Restore placement coverage ONLY for the 65th (highest) offset.
+        let target = *offsets.last().unwrap();
+        let root = H256::repeat_byte(0x99);
+        let (_, sub) = storage.get_submodule_for_offset(target)?;
+        sub.db.update(|tx| {
+            tx.add_tx_leaf_binding(
+                root,
+                &TxLeafBinding {
+                    data_root: root,
+                    prefix_hash: H256::zero(),
+                    data_commitment: DataCommitment(root),
+                },
+            )?;
+            tx.add_tx_path_hash_to_offset_range(target, target, Some(root))?;
+            tx.add_data_root_info(
+                DataCommitment(root),
+                &DataRootInfo {
+                    start_offset: RelativeChunkOffset(0),
+                    data_size: chunk_size,
+                    data_root: DataRoot(root),
+                },
+            )
+        })?;
+
+        // Round-robin rotation within the retry group must reach and commit the
+        // 65th run within 2 bounded 64-run passes (never starving behind 0..64).
+        for _ in 0..2 {
+            storage.commit_pending_runs(true, Some(disk_lane::INFLIGHT_WRITES), true)?;
+            if storage.is_data_chunk_durable_at(target) {
+                break;
+            }
+        }
+        assert!(
+            storage.is_data_chunk_durable_at(target),
+            "65th uncovered run at {target} starved behind 64 lower uncovered retries"
+        );
+        assert!(
+            !storage
+                .pending_writes
+                .read()
+                .unwrap()
+                .skipped_uncovered
+                .contains_key(&target)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn uncovered_only_work_above_memory_headroom_still_defers() -> eyre::Result<()> {
+        let interval_ms = 250_u64;
+        let chunk_size = 32_u64;
+        let tmp = TempDirBuilder::new()
+            .prefix("uncovered_above_headroom_defers")
+            .build();
+        let config = testing_config_tuned(tmp.path(), chunk_size, 32, |node| {
+            node.storage = StorageSyncConfig {
+                num_writes_before_sync: 100,
+                intervals_persist_secs: 0,
+                min_durable_interval_ms: interval_ms,
+                // Headroom = 0 bytes so any non-zero pending byte count is above headroom.
+                durable_headroom_permille: 0,
+                ..StorageSyncConfig::default()
+            };
+        });
+        let storage = Arc::new(StorageModule::new(&one_span(31, "sub", None), &config)?);
+        assert_eq!(storage.durable_headroom_bytes(), 0);
+        // Seed one durable chunk so `last_durable_at` is stamped.
+        assert!(storage.write_chunk(
+            PartitionChunkOffset::from(0),
+            vec![1_u8; chunk_size as usize],
+            ChunkType::Data,
+        ));
+        storage.force_sync_pending_chunks()?;
+
+        // Enqueue uncovered Data writes above headroom (and even above ceiling if large).
+        let proof = vec![0xEF; 64];
+        let proof_hash = H256(irys_types::hash_sha256(&proof));
+        for i in 1..=4_u32 {
+            let offset = PartitionChunkOffset::from(i);
+            assert!(storage.write_chunk(offset, vec![0xAA; chunk_size as usize], ChunkType::Data,));
+            storage
+                .pending_writes
+                .write()
+                .unwrap()
+                .proofs
+                .insert(offset, (proof_hash, proof.clone()));
+        }
+        // First durable point marks them as uncovered retries and latches headroom_open=false.
+        storage.force_sync_pending_chunks()?;
+        storage.headroom_open.store(false, Ordering::Relaxed);
+        assert!(storage.pending_write_bytes() > storage.durable_headroom_bytes());
+
+        // With only uncovered retries left (`fresh_len == 0`), deferral MUST hold
+        // for the normal `min_durable_interval` instead of spinning immediately.
+        let lane = LaneGuard::start(Arc::clone(&storage))?;
+        {
+            let pending = lane.module.pending_writes.read().unwrap();
+            assert_eq!(pending.fresh_len(), 0);
+            let rem = lane.module.deferred_write_window_remaining(&pending);
+            assert!(
+                rem.is_some_and(|d| !d.is_zero()),
+                "uncovered-only work above headroom must defer, got {rem:?}"
+            );
+        }
+        let before = lane.module.durable_point_counts().immediate();
+        std::thread::sleep(Duration::from_millis(interval_ms - 100));
+        let after = lane.module.durable_point_counts().immediate();
+        assert_eq!(
+            after - before,
+            0,
+            "uncovered-only work above headroom spun immediate durable points inside interval"
+        );
         Ok(())
     }
 }

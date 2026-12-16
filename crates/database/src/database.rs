@@ -161,67 +161,8 @@ mod compact_ingress_leaf_tests {
         Ok(())
     }
 
-    /// The count is per signer and per root, and an invalid `data_size` is
-    /// `false`, not an error.
     #[test]
-    fn ingress_chunk_root_count_complete_needs_one_leaf_per_chunk() -> eyre::Result<()> {
-        let (_dir, db) = open_test_db()?;
-        let data_commitment = DataCommitment(H256::random());
-        let signer = IrysAddress::random();
-        let other_signer = IrysAddress::random();
-        // Two 32-byte chunks.
-        let complete = |tx: &_, address| {
-            ingress_chunk_root_count_complete(tx, data_commitment, address, 64, 32)
-        };
-
-        db.update_cache_eyre(|tx| {
-            assert!(!complete(tx.inner(), signer)?);
-            store_signer_chunk_root(
-                tx,
-                data_commitment,
-                signer,
-                TxChunkOffset::from(0),
-                H256::random(),
-            )?;
-            store_signer_chunk_root(
-                tx,
-                data_commitment,
-                other_signer,
-                TxChunkOffset::from(1),
-                H256::random(),
-            )?;
-            assert!(
-                !complete(tx.inner(), signer)?,
-                "the other signer's leaf does not count"
-            );
-            store_signer_chunk_root(
-                tx,
-                data_commitment,
-                signer,
-                TxChunkOffset::from(1),
-                H256::random(),
-            )?;
-            assert!(complete(tx.inner(), signer)?);
-            assert!(!ingress_chunk_root_count_complete(
-                tx.inner(),
-                data_commitment,
-                signer,
-                96,
-                32
-            )?);
-            assert!(!ingress_chunk_root_count_complete(
-                tx.inner(),
-                data_commitment,
-                signer,
-                0,
-                32
-            )?);
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn unassigned_node_signs_its_widest_complete_range() -> eyre::Result<()> {
+    fn complete_roots_in_range_skips_the_gap_before_it() -> eyre::Result<()> {
         let (_dir, db) = open_test_db()?;
         let data_commitment = DataCommitment(H256::random());
         let address = IrysAddress::random();
@@ -251,10 +192,6 @@ mod compact_ingress_leaf_tests {
         })?;
 
         db.view_cache_eyre(|tx| {
-            assert_eq!(
-                widest_complete_chunk_root_range(tx.inner(), data_commitment, address, 160, 32)?,
-                Some((2, 5))
-            );
             let roots = complete_ingress_chunk_roots_in_range(
                 tx.inner(),
                 data_commitment,
@@ -758,14 +695,22 @@ mod compact_ingress_leaf_tests {
     }
 }
 
+fn build_irys_db_args(
+    sync_mode: DbSyncMode,
+    growth_step_mb: usize,
+    shrink_threshold_mb: usize,
+) -> eyre::Result<DatabaseArguments> {
+    Ok(DatabaseArguments::new(ClientVersion::default())
+        .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
+        // see https://github.com/isar/libmdbx/blob/0e8cb90d0622076ce8862e5ffbe4f5fcaa579006/mdbx.h#L3608
+        .with_growth_step((growth_step_mb * MEGABYTE).into())
+        .with_shrink_threshold((shrink_threshold_mb * MEGABYTE).try_into()?)
+        .with_sync_mode(Some(sync_mode.into())))
+}
+
 impl IrysDatabaseArgs for DatabaseArguments {
     fn irys_default(sync_mode: DbSyncMode) -> eyre::Result<DatabaseArguments> {
-        Ok(Self::new(ClientVersion::default())
-            .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
-            // see https://github.com/isar/libmdbx/blob/0e8cb90d0622076ce8862e5ffbe4f5fcaa579006/mdbx.h#L3608
-            .with_growth_step((10 * MEGABYTE).into())
-            .with_shrink_threshold((20 * MEGABYTE).try_into()?)
-            .with_sync_mode(Some(sync_mode.into())))
+        build_irys_db_args(sync_mode, 10, 20)
     }
 
     fn irys_testing() -> eyre::Result<DatabaseArguments> {
@@ -777,16 +722,21 @@ impl IrysDatabaseArgs for DatabaseArguments {
     }
 
     fn irys_cache(sync_mode: DbSyncMode) -> eyre::Result<DatabaseArguments> {
-        Ok(Self::new(ClientVersion::default())
-            .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
-            // see https://github.com/isar/libmdbx/blob/0e8cb90d0622076ce8862e5ffbe4f5fcaa579006/mdbx.h#L3608
-            .with_growth_step((50 * MEGABYTE).into())
-            .with_shrink_threshold((100 * MEGABYTE).try_into()?)
-            // Cache preset adjusts geometry for larger write batches (bigger growth
-            // step / shrink threshold). Durability semantics are determined by the
-            // caller-provided sync_mode, not by this preset.
-            .with_sync_mode(Some(sync_mode.into())))
+        // Cache preset adjusts geometry for larger write batches (bigger growth
+        // step / shrink threshold). Durability semantics are determined by the
+        // caller-provided sync_mode, not by this preset.
+        build_irys_db_args(sync_mode, 50, 100)
     }
+}
+
+fn with_optional_geometry_cap(
+    mut args: DatabaseArguments,
+    max_size: Option<usize>,
+) -> DatabaseArguments {
+    if let Some(max_size) = max_size {
+        args = args.with_geometry_max_size(Some(max_size));
+    }
+    args
 }
 
 /// Builds [`DatabaseArguments`] for the **main consensus** database from a
@@ -797,38 +747,20 @@ impl IrysDatabaseArgs for DatabaseArguments {
 pub fn consensus_db_args(
     db_config: &irys_types::DatabaseConfig,
 ) -> eyre::Result<DatabaseArguments> {
-    let mut args = DatabaseArguments::irys_default(db_config.sync_mode)?;
-    if let Some(max_size) = db_config.geometry_max_size {
-        args = args.with_geometry_max_size(Some(max_size));
-    }
-    Ok(args)
+    Ok(with_optional_geometry_cap(
+        DatabaseArguments::irys_default(db_config.sync_mode)?,
+        db_config.geometry_max_size,
+    ))
 }
 
 /// Builds [`DatabaseArguments`] for the **cache** database from a
 /// [`irys_types::DatabaseConfig`]: the `irys_cache` preset with `cache_sync_mode`,
 /// capped by `geometry_max_size` exactly as [`consensus_db_args`] is.
 pub fn cache_db_args(db_config: &irys_types::DatabaseConfig) -> eyre::Result<DatabaseArguments> {
-    let mut args = DatabaseArguments::irys_cache(db_config.cache_sync_mode)?;
-    if let Some(max_size) = db_config.geometry_max_size {
-        args = args.with_geometry_max_size(Some(max_size));
-    }
-    Ok(args)
-}
-
-// MDBX-SUBMODULE-INDEX: delete this function with the MDBX submodule engine. Consensus keeps consensus_db_args.
-/// Builds [`DatabaseArguments`] for a **storage submodule** database from a
-/// [`irys_types::DatabaseConfig`]. Production reserves 2 TiB; `geometry_max_size`
-/// (set by test configs) overrides that with a small cap.
-pub fn submodule_db_args(
-    db_config: &irys_types::DatabaseConfig,
-) -> eyre::Result<DatabaseArguments> {
-    let max_size = db_config
-        .geometry_max_size
-        .unwrap_or(2 * irys_types::TERABYTE);
-    Ok(
-        DatabaseArguments::irys_default(db_config.sync_mode)?
-            .with_geometry_max_size(Some(max_size)),
-    )
+    Ok(with_optional_geometry_cap(
+        DatabaseArguments::irys_cache(db_config.cache_sync_mode)?,
+        db_config.geometry_max_size,
+    ))
 }
 
 /// Opens up an existing database or creates a new one at the specified path. Creates tables if
@@ -844,14 +776,6 @@ pub fn open_or_create_db<P: AsRef<Path>, T: TableSet + TableInfo>(
     let db = init_db_for::<P, T>(path, args)?.with_metrics_and_tables(tables);
 
     Ok(db)
-}
-
-pub fn open_or_create_cache_db<P: AsRef<Path>, T: TableSet + TableInfo>(
-    path: P,
-    tables: &[T],
-    sync_mode: DbSyncMode,
-) -> eyre::Result<DatabaseEnv> {
-    open_or_create_db(path, tables, DatabaseArguments::irys_cache(sync_mode)?)
 }
 
 /// Inserts a [`IrysBlockHeader`] into [`IrysBlockHeaders`]
@@ -1580,6 +1504,32 @@ pub fn cached_chunk_is_held(
     Ok(tx.get::<CachedChunks>(*expected_chunk_key)?.is_some())
 }
 
+fn validated_cached_data_root(
+    tx: &crate::scoped_tx::ScopedTx<crate::scoped_tx::Cache>,
+    data_commitment: DataCommitment,
+    tx_offset: TxChunkOffset,
+    geometry: &Geometry,
+) -> eyre::Result<Option<CachedDataRoot>> {
+    let Some(cdr) = cached_data_root_by_commitment(tx, data_commitment)? else {
+        return Ok(None);
+    };
+    let Ok(chunk_count) =
+        crate::db_cache::data_size_to_chunk_count(cdr.data_size, geometry.chunk_size())
+    else {
+        return Ok(None);
+    };
+    if *tx_offset >= chunk_count {
+        debug!(
+            %data_commitment,
+            tx_offset = %tx_offset,
+            data_size = cdr.data_size,
+            "data commitment offset is past the cached data size"
+        );
+        return Ok(None);
+    }
+    Ok(Some(cdr))
+}
+
 /// Announcement metadata for `(data_commitment, tx_offset)` from the chunk cache
 /// index without reading the 256 KiB chunk body from [`CachedChunks`].
 ///
@@ -1592,24 +1542,11 @@ pub fn cached_chunk_announcement(
     tx_offset: TxChunkOffset,
     geometry: &Geometry,
 ) -> eyre::Result<Option<irys_types::gossip::v2::ChunkAnnouncement>> {
-    let Some(cached_data_root) = cached_data_root_by_commitment(tx, data_commitment)? else {
+    let Some(cached_data_root) =
+        validated_cached_data_root(tx, data_commitment, tx_offset, geometry)?
+    else {
         return Ok(None);
     };
-    let Ok(chunk_count) = crate::db_cache::data_size_to_chunk_count(
-        cached_data_root.data_size,
-        geometry.chunk_size(),
-    ) else {
-        return Ok(None);
-    };
-    if *tx_offset >= chunk_count {
-        debug!(
-            %data_commitment,
-            tx_offset = %tx_offset,
-            data_size = cached_data_root.data_size,
-            "data commitment offset is past the cached data size"
-        );
-        return Ok(None);
-    }
     let Some(meta) = cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)? else {
         return Ok(None);
     };
@@ -1633,23 +1570,9 @@ pub fn cached_unpacked_chunk(
     tx_offset: TxChunkOffset,
     geometry: &Geometry,
 ) -> eyre::Result<Option<UnpackedChunk>> {
-    let Some(cdr) = cached_data_root_by_commitment(tx, data_commitment)? else {
+    let Some(cdr) = validated_cached_data_root(tx, data_commitment, tx_offset, geometry)? else {
         return Ok(None);
     };
-    let Ok(chunk_count) =
-        crate::db_cache::data_size_to_chunk_count(cdr.data_size, geometry.chunk_size())
-    else {
-        return Ok(None);
-    };
-    if *tx_offset >= chunk_count {
-        debug!(
-            %data_commitment,
-            tx_offset = %tx_offset,
-            data_size = cdr.data_size,
-            "data commitment offset is past the cached data size"
-        );
-        return Ok(None);
-    }
     let Some((_meta, cached)) = cached_chunk_by_chunk_offset(tx, data_commitment, tx_offset)?
     else {
         return Ok(None);
@@ -1686,33 +1609,6 @@ pub fn cached_ingress_chunk_root<T: DbTx>(
     Ok(cursor
         .seek_by_key_subkey(key, *tx_offset)?
         .filter(|leaf| leaf.tx_offset == tx_offset))
-}
-
-/// `true` when `address` has one compact chunk root per chunk of `data_size`.
-///
-/// A count check only, for a cheap filter: [`complete_ingress_chunk_roots`] still
-/// checks every offset. A `data_size` with no valid chunk count is `false`.
-pub fn ingress_chunk_root_count_complete<T>(
-    tx: &T,
-    data_commitment: DataCommitment,
-    address: IrysAddress,
-    data_size: u64,
-    chunk_size: u64,
-) -> eyre::Result<bool>
-where
-    T: DbTx,
-    T::DupCursor<CachedIngressChunkRoots>: IrysDupCursorExt<CachedIngressChunkRoots>,
-{
-    let Ok(expected_count) = crate::db_cache::data_size_to_chunk_count(data_size, chunk_size)
-    else {
-        return Ok(false);
-    };
-    let key = CachedIngressChunkRootKey {
-        data_commitment,
-        address,
-    };
-    let mut cursor = tx.cursor_dup_read::<CachedIngressChunkRoots>()?;
-    Ok(cursor.dup_count(key)?.unwrap_or(0) == expected_count)
 }
 
 /// Loads a complete, gap-free compact signer-bound chunk-root sequence.
@@ -1780,51 +1676,6 @@ where
         roots.push(leaf);
     }
     Ok(Some(roots))
-}
-
-/// Returns the widest gap-free transaction-relative range for which `address`
-/// has compact signer-bound chunk roots. Equal-width runs choose the lower start.
-pub fn widest_complete_chunk_root_range<T>(
-    tx: &T,
-    data_commitment: DataCommitment,
-    address: IrysAddress,
-    data_size: u64,
-    chunk_size: u64,
-) -> eyre::Result<Option<(u32, u32)>>
-where
-    T: DbTx,
-    T::DupCursor<CachedIngressChunkRoots>: IrysDupCursorExt<CachedIngressChunkRoots>,
-{
-    let chunk_count = crate::db_cache::data_size_to_chunk_count(data_size, chunk_size)?;
-    let key = CachedIngressChunkRootKey {
-        data_commitment,
-        address,
-    };
-    let mut cursor = tx.cursor_dup_read::<CachedIngressChunkRoots>()?;
-    let mut walker = cursor.walk_dup(Some(key), None)?;
-    let mut widest = None;
-    let mut run_start = None;
-    let mut previous = None;
-
-    while let Some((walked_key, leaf)) = walker.next().transpose()? {
-        if walked_key != key {
-            break;
-        }
-        let offset = u32::from(leaf.tx_offset);
-        if offset >= chunk_count {
-            break;
-        }
-        if previous.is_none_or(|previous_offset| offset != previous_offset + 1) {
-            run_start = Some(offset);
-        }
-        previous = Some(offset);
-        let start = run_start.expect("a visited leaf starts a run");
-        let end = offset + 1;
-        if widest.is_none_or(|(widest_start, widest_end)| end - start > widest_end - widest_start) {
-            widest = Some((start, end));
-        }
-    }
-    Ok(widest)
 }
 
 /// Persists one validated signer-bound chunk root idempotently. The key
@@ -2182,12 +2033,12 @@ pub fn ingress_proofs_by_tx(
     Ok(proofs)
 }
 
-pub fn ingress_proofs_by_tx_signer(
-    read_tx: &crate::scoped_tx::ScopedTx<crate::scoped_tx::Cache>,
+fn collect_ingress_proofs_by_tx_signer<TX: DbTx>(
+    tx: &TX,
     tx_id: H256,
     address: IrysAddress,
-) -> eyre::Result<Vec<CompactCachedIngressProof>> {
-    let mut cursor = read_tx.cursor_dup_read::<IngressProofs>()?;
+) -> Result<Vec<CompactCachedIngressProof>, DatabaseError> {
+    let mut cursor = tx.cursor_dup_read::<IngressProofs>()?;
     let walker = cursor.walk_dup(
         Some(tx_id),
         Some(IngressProofSubKey {
@@ -2206,6 +2057,18 @@ pub fn ingress_proofs_by_tx_signer(
     Ok(proofs)
 }
 
+pub fn ingress_proofs_by_tx_signer(
+    read_tx: &crate::scoped_tx::ScopedTx<crate::scoped_tx::Cache>,
+    tx_id: H256,
+    address: IrysAddress,
+) -> eyre::Result<Vec<CompactCachedIngressProof>> {
+    Ok(collect_ingress_proofs_by_tx_signer(
+        read_tx.inner(),
+        tx_id,
+        address,
+    )?)
+}
+
 /// Deletes all ingress proof rows for a specific (transaction, address) pair,
 /// leaving proofs from other signers intact.
 /// Returns `true` if any row was deleted, `false` if no matching row was found.
@@ -2220,22 +2083,7 @@ pub(crate) fn delete_ingress_proof_by_signer(
     tx_id: H256,
     address: IrysAddress,
 ) -> eyre::Result<bool> {
-    let mut cursor = tx.cursor_dup_read::<IngressProofs>()?;
-    let walker = cursor.walk_dup(
-        Some(tx_id),
-        Some(IngressProofSubKey {
-            address,
-            chunk_start: 0,
-        }),
-    )?;
-    let mut existing_proofs = Vec::new();
-    for entry in walker {
-        let (_, proof) = entry?;
-        if proof.address != address {
-            break;
-        }
-        existing_proofs.push(proof);
-    }
+    let existing_proofs = collect_ingress_proofs_by_tx_signer(tx.inner(), tx_id, address)?;
     let deleted = !existing_proofs.is_empty();
     for existing in existing_proofs {
         tx.delete::<IngressProofs>(tx_id, Some(existing))?;
@@ -2283,31 +2131,6 @@ pub enum StoreOutcome {
     Replaced,
     DroppedAsDuplicate,
     RejectedOverLimit,
-}
-
-pub fn store_ingress_proof(
-    db: &DatabaseProvider,
-    ingress_proof: &IngressProof,
-    signer: &IrysSigner,
-    geometry: &irys_types::data_tree::Geometry,
-    new_anchor_height: Option<u64>,
-    minimum_valid_anchor_height: u64,
-    reanchor_margin: u64,
-    anchor_height: impl Fn(H256) -> eyre::Result<Option<u64>>,
-) -> eyre::Result<StoreOutcome> {
-    use crate::db::DatabaseProviderCacheExt as _;
-    db.update_cache_eyre(|rw_tx| {
-        store_ingress_proof_checked(
-            rw_tx,
-            ingress_proof,
-            signer,
-            geometry,
-            new_anchor_height,
-            minimum_valid_anchor_height,
-            reanchor_margin,
-            anchor_height,
-        )
-    })
 }
 
 pub fn store_ingress_proof_checked(
@@ -2360,23 +2183,7 @@ fn store_ingress_proof_for_address_checked(
         "Ingress proof transaction fields do not match CachedDataRoots"
     );
     let tx_id = ingress_proof.tx_id;
-
-    let mut cursor = tx.cursor_dup_read::<IngressProofs>()?;
-    let walker = cursor.walk_dup(
-        Some(tx_id),
-        Some(IngressProofSubKey {
-            address,
-            chunk_start: 0,
-        }),
-    )?;
-    let mut existing_proofs = Vec::new();
-    for entry in walker {
-        let (_, proof) = entry?;
-        if proof.address != address {
-            break;
-        }
-        existing_proofs.push(proof);
-    }
+    let existing_proofs = collect_ingress_proofs_by_tx_signer(tx.inner(), tx_id, address)?;
 
     let stored_anchor_heights = existing_proofs
         .iter()
@@ -2685,6 +2492,19 @@ pub fn block_index_num_blocks<T: DbTx>(tx: &T) -> eyre::Result<u64> {
     Ok(u64::try_from(count)?)
 }
 
+fn delete_table_range<T: Table, TX: DbTxMut, R: RangeBounds<T::Key>>(
+    tx: &TX,
+    range: R,
+) -> eyre::Result<()> {
+    let mut cursor = tx.cursor_write::<T>()?;
+    let mut range_walker = cursor.walk_range(range)?;
+    while let Some(result) = range_walker.next() {
+        result?;
+        range_walker.delete_current()?;
+    }
+    Ok(())
+}
+
 /// Deletes block index entries for all heights in the given range from both tables.
 ///
 /// Used for rollback operations. Removes entries from both [`IrysBlockIndexItems`]
@@ -2693,25 +2513,8 @@ pub fn delete_block_index_range<T: DbTxMut, U: RangeBounds<BlockHeight> + Clone>
     tx: &T,
     range: U,
 ) -> eyre::Result<()> {
-    // Delete from IrysBlockIndexItems
-    let mut cursor = tx.cursor_write::<IrysBlockIndexItems>()?;
-    let mut range_walker = cursor.walk_range(range.clone())?;
-    while let Some(result) = range_walker.next() {
-        let (_height, _item) = result?;
-        range_walker.delete_current()?;
-    }
-    drop(range_walker);
-    drop(cursor);
-
-    // Delete from MigratedBlockHashes
-    let mut cursor = tx.cursor_write::<MigratedBlockHashes>()?;
-    let mut range_walker = cursor.walk_range(range)?;
-    while let Some(result) = range_walker.next() {
-        let (_height, _hash) = result?;
-        range_walker.delete_current()?;
-    }
-
-    Ok(())
+    delete_table_range::<IrysBlockIndexItems, _, _>(tx, range.clone())?;
+    delete_table_range::<MigratedBlockHashes, _, _>(tx, range)
 }
 
 pub fn walk_all<T: Table, TX: DbTx>(
@@ -2722,28 +2525,40 @@ pub fn walk_all<T: Table, TX: DbTx>(
     Ok(walker.collect::<Result<Vec<_>, _>>()?)
 }
 
+fn put_schema_version<Tab: Table<Key = MetadataKey, Value = Vec<u8>>, T: DbTxMut>(
+    tx: &T,
+    version: DatabaseVersion,
+) -> Result<(), DatabaseError> {
+    tx.put::<Tab>(
+        MetadataKey::DBSchemaVersion,
+        u32::from(version).to_le_bytes().to_vec(),
+    )
+}
+
+fn read_schema_version<Tab: Table<Key = MetadataKey, Value = Vec<u8>>, T: DbTx>(
+    tx: &T,
+    label: &str,
+) -> Result<Option<u32>, DatabaseError> {
+    let Some(bytes) = tx.get::<Tab>(MetadataKey::DBSchemaVersion)? else {
+        return Ok(None);
+    };
+    let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
+        DatabaseError::Other(format!(
+            "{label} schema version metadata does not have exactly 4 bytes"
+        ))
+    })?;
+    Ok(Some(u32::from_le_bytes(arr)))
+}
+
 pub fn set_database_schema_version<T: DbTxMut>(
     tx: &T,
     version: DatabaseVersion,
 ) -> Result<(), DatabaseError> {
-    tx.put::<Metadata>(
-        MetadataKey::DBSchemaVersion,
-        (version as u32).to_le_bytes().to_vec(),
-    )
+    put_schema_version::<Metadata, _>(tx, version)
 }
 
 pub fn database_schema_version<T: DbTx>(tx: &mut T) -> Result<Option<u32>, DatabaseError> {
-    if let Some(bytes) = tx.get::<Metadata>(MetadataKey::DBSchemaVersion)? {
-        let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
-            DatabaseError::Other(
-                "Db schema version metadata does not have exactly 4 bytes".to_string(),
-            )
-        })?;
-
-        Ok(Some(u32::from_le_bytes(arr)))
-    } else {
-        Ok(None)
-    }
+    read_schema_version::<Metadata, _>(tx, "Db")
 }
 
 /// The finalized block last sent to the execution layer.
@@ -2931,13 +2746,7 @@ pub fn prune_block_stream_below<T: DbTxMut>(tx: &T, keep_from_seq: u64) -> eyre:
     if keep_from_seq == 0 {
         return Ok(());
     }
-    let mut cursor = tx.cursor_write::<IrysBlockStreamEvents>()?;
-    let mut range_walker = cursor.walk_range(0..keep_from_seq)?;
-    while let Some(result) = range_walker.next() {
-        result?;
-        range_walker.delete_current()?;
-    }
-    Ok(())
+    delete_table_range::<IrysBlockStreamEvents, _, _>(tx, 0..keep_from_seq)
 }
 
 /// Set the schema version in the cache database's `CacheMetadata` table.
@@ -2945,24 +2754,12 @@ pub fn set_cache_database_schema_version<T: DbTxMut>(
     tx: &T,
     version: DatabaseVersion,
 ) -> Result<(), DatabaseError> {
-    tx.put::<CacheMetadata>(
-        MetadataKey::DBSchemaVersion,
-        u32::from(version).to_le_bytes().to_vec(),
-    )
+    put_schema_version::<CacheMetadata, _>(tx, version)
 }
 
 /// Read the schema version from the cache database's `CacheMetadata` table.
 pub fn cache_database_schema_version<T: DbTx>(tx: &mut T) -> Result<Option<u32>, DatabaseError> {
-    if let Some(bytes) = tx.get::<CacheMetadata>(MetadataKey::DBSchemaVersion)? {
-        let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
-            DatabaseError::Other(
-                "Cache DB schema version metadata does not have exactly 4 bytes".to_string(),
-            )
-        })?;
-        Ok(Some(u32::from_le_bytes(arr)))
-    } else {
-        Ok(None)
-    }
+    read_schema_version::<CacheMetadata, _>(tx, "Cache DB")
 }
 
 #[cfg(test)]

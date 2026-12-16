@@ -5,12 +5,12 @@
 //! recall does not hold the disk: `recall_holds` stays clear and every IO
 //! that otherwise waits for a recall shares the disk with its preads.
 //!
-//! Presence rows and packed checksums are written only after this gap's
-//! `fdatasync`. `min_durable_interval_ms` can defer that pair. `0`, force,
-//! shutdown, drop, and the pending-byte headroom or ceiling do not. Recall
-//! does not wait on a deferred pair. `intervals.json` gets an `Interrupted`
-//! mark before the `pwrite`s. A completion is rewritten with the next
-//! write-ahead, on the persist interval, or on shutdown.
+//! Presence rows, packed checksums, and completed chunk-type intervals are
+//! committed atomically to RocksDB only after this gap's `fdatasync`.
+//! `min_durable_interval_ms` can defer that commit; `0`, force, shutdown, drop,
+//! and the pending-byte headroom or ceiling do not. Recall does not wait on a
+//! deferred commit. RocksDB records `Interrupted` for the written runs before
+//! the `pwrite`s so a crash before `fdatasync` reloads them as `Uninitialized`.
 //!
 //! Reset, a partition-hash change, `pause_data_writes`, and a write at the
 //! offset drop cached read-ahead pads. The generation has to match.
@@ -26,13 +26,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use irys_database::submodule::SubmoduleStore as _;
 use irys_packing::packing_xor_vec_u8;
 use irys_types::{ChunkDataPath, ChunkPathHash, PartitionChunkOffset, UnpackedChunk};
 use nodit::Interval;
 use std::os::unix::fs::FileExt as _;
 
-use super::{BatchEnqueueItem, ChunkType, StorageModule, WriteDataChunkError, WriteRun};
+use super::{
+    BatchEnqueueItem, ChunkType, IngressEnqueueError, IngressEnqueueOutcome, StorageModule,
+    WriteDataChunkError, WriteRun,
+};
 
 /// How long a caller waits for its entropy read before it gives up.
 const SWEEP_WAIT: Duration = Duration::from_secs(30);
@@ -44,7 +46,7 @@ const WRITE_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const INFLIGHT_DISK_OPS: usize = 3;
 /// Commands one storage module may have in the kernel at once. This is the
 /// block-queue depth. The service-time budget can stop earlier.
-const INFLIGHT_WRITES: usize = 64;
+pub(super) const INFLIGHT_WRITES: usize = 64;
 /// Pending chunks sorted by offset before one flush. A larger
 /// `num_writes_before_sync` widens the scan so later chunks are still joined.
 pub(super) const WRITE_REORDER_CHUNKS: usize = 1_000;
@@ -331,6 +333,17 @@ struct OccupiedChunk {
     waited: bool,
     notify: Option<SweepNotify>,
     selected: Vec<SelectedOffset>,
+}
+
+enum OccupyOutcome {
+    /// Reserved one or more entropy offsets for packing.
+    Occupied(OccupiedChunk),
+    /// No eligible live `Entropy` placement existed on this module.
+    NotWriteable,
+    /// At least one placement had a live `Entropy` interval, yet none could
+    /// be reserved (for example, pending packed `Data` is waiting to flush or
+    /// funding changed concurrently).
+    BlockedEntropy,
 }
 
 enum OccupyFailure {
@@ -1195,6 +1208,24 @@ impl DiskGate {
         self.try_submit(limit, true, next_bytes)
     }
 
+    /// Wait until exclusive I/O and in-flight ops finish, then reserve one read
+    /// slot of `next_bytes`. Returns `false` immediately if a mining recall or
+    /// packed-write hold takes priority before or during the wait.
+    fn submit_read_blocking(&self, next_bytes: u64) -> bool {
+        let mut guard = self.lock_wake();
+        loop {
+            if self.recall_holds() || self.writes_active() {
+                return false;
+            }
+            if !self.submit_blocked(1, true, next_bytes) {
+                self.disk_ops.fetch_add(1, Ordering::SeqCst);
+                self.inflight_bytes.fetch_add(next_bytes, Ordering::SeqCst);
+                return true;
+            }
+            guard = self.wake.wait(guard);
+        }
+    }
+
     fn try_submit_write(&self, limit: usize, next_bytes: u64) -> bool {
         self.try_submit(limit, false, next_bytes)
     }
@@ -1279,11 +1310,11 @@ impl DiskGate {
         }
     }
 
-    /// Block until `next_bytes` can be submitted, or a recall holds the disk.
-    /// The check and the wait share the wake lock.
-    fn wait_for_write_slot(&self, next_bytes: u64) {
+    /// Block until `next_bytes` can be submitted within `limit`, or a recall
+    /// holds the disk. The check and the wait share the wake lock.
+    fn wait_for_write_slot(&self, limit: usize, next_bytes: u64) {
         let mut guard = self.lock_wake();
-        while !self.recall_holds() && self.submit_blocked(INFLIGHT_WRITES, false, next_bytes) {
+        while !self.recall_holds() && self.submit_blocked(limit, false, next_bytes) {
             guard = self.wake.wait(guard);
         }
     }
@@ -1414,7 +1445,7 @@ impl StorageModule {
     ) -> eyre::Result<super::RecallChunks> {
         let (chunks, rows) = {
             let _recall = self.disk.begin_recall();
-            self.read_chunks_inner(chunk_range, true, true)?
+            self.read_recall_inner(chunk_range, true)?
         };
         if let Err(error) = self.flush_after_recall() {
             tracing::error!(
@@ -1470,9 +1501,9 @@ impl StorageModule {
         }
         self.fold_memory_entropy();
         if self.disk.lane_running() {
-            self.sweep_inflight();
+            let _ = self.sweep_spans(INFLIGHT_WRITES, false);
         } else {
-            self.sweep_one();
+            let _ = self.sweep_one();
         }
     }
 
@@ -1501,6 +1532,103 @@ impl StorageModule {
         self.enqueue_unpacked_batch(chunks, WritePriority::Ingress)
     }
 
+    /// Single-lookup ingress enqueue for [`ModuleWritePolicy::Enqueue`].
+    ///
+    /// Resolves `partition_offsets_for_commitment_chunk` once and reuses those
+    /// offsets for occupancy / ceiling / pause / enqueue checks, eliminating
+    /// the duplicate RocksDB reads previously incurred by calling
+    /// `get_writeable_offsets`, `has_in_flight_index_for`, and
+    /// `enqueue_ingress_batch` separately.
+    pub fn enqueue_ingress_chunk(
+        &self,
+        chunk: &UnpackedChunk,
+    ) -> Result<IngressEnqueueOutcome, IngressEnqueueError> {
+        let Some(partition_offsets) = super::index_read_metrics::trace_index_read(
+            super::index_read_metrics::PLACEMENT,
+            || {
+                self.partition_offsets_for_commitment_chunk(
+                    chunk.data_commitment(&self.config.data_tree_geometry()),
+                    chunk.tx_offset,
+                )
+            },
+        )
+        .map_err(IngressEnqueueError::Lookup)?
+        else {
+            return Ok(IngressEnqueueOutcome::NotWriteable { in_flight: false });
+        };
+
+        if partition_offsets.is_empty() {
+            return Ok(IngressEnqueueOutcome::NotWriteable { in_flight: false });
+        }
+
+        // Preserve exact ceiling / pause semantics: modules with no writeable
+        // entropy offsets for this chunk return `NotWriteable` rather than
+        // reporting `AtMemoryCeiling` or `WritesPaused`.
+        let at_ceiling = self.pending_write_bytes() >= self.pending_memory_ceiling_bytes();
+        let writes_paused = self.data_writes_paused();
+        if at_ceiling || writes_paused {
+            let (has_writeable, in_flight) = self.inspect_offset_writeability(&partition_offsets);
+            if !has_writeable {
+                return Ok(IngressEnqueueOutcome::NotWriteable { in_flight });
+            }
+            return Ok(if at_ceiling {
+                IngressEnqueueOutcome::AtMemoryCeiling
+            } else {
+                IngressEnqueueOutcome::WritesPaused
+            });
+        }
+
+        match self.occupy_unpacked_with_offsets(
+            chunk,
+            partition_offsets,
+            WritePriority::Ingress,
+            false,
+            None,
+        ) {
+            Ok(OccupyOutcome::Occupied(occupied)) => match self.push_occupied(vec![occupied]) {
+                Ok(_) => Ok(IngressEnqueueOutcome::Queued),
+                Err(WriteDataChunkError::WritesPaused) => Ok(IngressEnqueueOutcome::WritesPaused),
+                Err(error) => Err(IngressEnqueueError::Write(error)),
+            },
+            Ok(OccupyOutcome::NotWriteable) => {
+                Ok(IngressEnqueueOutcome::NotWriteable { in_flight: false })
+            }
+            Ok(OccupyOutcome::BlockedEntropy) | Err(OccupyFailure::InFlight) => {
+                Ok(IngressEnqueueOutcome::NotWriteable { in_flight: true })
+            }
+            Err(OccupyFailure::Write(WriteDataChunkError::WritesPaused)) => {
+                Ok(IngressEnqueueOutcome::WritesPaused)
+            }
+            Err(OccupyFailure::Write(error)) => Err(IngressEnqueueError::Write(error)),
+        }
+    }
+
+    fn inspect_offset_writeability(
+        &self,
+        partition_offsets: &[PartitionChunkOffset],
+    ) -> (bool, bool) {
+        let intervals = self.intervals.read().unwrap();
+        let entropy_offsets: Vec<_> = partition_offsets
+            .iter()
+            .copied()
+            .filter(|offset| {
+                intervals
+                    .get_at_point(*offset)
+                    .is_some_and(|ty| *ty == ChunkType::Entropy)
+            })
+            .collect();
+        drop(intervals);
+        let pending = self.pending_writes.read().unwrap();
+        let has_writeable = entropy_offsets
+            .iter()
+            .any(|offset| !pending.occupancy.contains_key(offset));
+        let in_flight = !has_writeable
+            && partition_offsets
+                .iter()
+                .any(|offset| pending.occupancy.contains_key(offset));
+        (has_writeable, in_flight)
+    }
+
     pub(super) fn enqueue_unpacked(
         &self,
         chunk: &UnpackedChunk,
@@ -1518,11 +1646,11 @@ impl StorageModule {
         notify: Option<SweepNotify>,
     ) -> Result<Option<u64>, WriteDataChunkError> {
         match self.occupy_unpacked(chunk, priority, waited, notify) {
-            Ok(Some(occupied)) => {
+            Ok(OccupyOutcome::Occupied(occupied)) => {
                 let groups = self.push_occupied(vec![occupied])?;
                 Ok(groups.into_iter().next())
             }
-            Ok(None) => Ok(None),
+            Ok(OccupyOutcome::NotWriteable | OccupyOutcome::BlockedEntropy) => Ok(None),
             Err(OccupyFailure::InFlight) => Err(WriteDataChunkError::Backpressure),
             Err(OccupyFailure::Write(error)) => Err(error),
         }
@@ -1538,7 +1666,7 @@ impl StorageModule {
         let mut items = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             match self.occupy_unpacked(chunk, priority, false, None) {
-                Ok(Some(occupied)) => {
+                Ok(OccupyOutcome::Occupied(occupied)) => {
                     let offsets = occupied
                         .selected
                         .iter()
@@ -1547,7 +1675,9 @@ impl StorageModule {
                     held.push(occupied);
                     items.push(BatchEnqueueItem::Queued(offsets));
                 }
-                Ok(None) => items.push(BatchEnqueueItem::NotQueued),
+                Ok(OccupyOutcome::NotWriteable | OccupyOutcome::BlockedEntropy) => {
+                    items.push(BatchEnqueueItem::NotQueued);
+                }
                 // Nothing was reserved. The caller retries this body.
                 Err(OccupyFailure::InFlight) => items.push(BatchEnqueueItem::NotQueued),
                 Err(OccupyFailure::Write(WriteDataChunkError::DataRootNotFound)) => {
@@ -1576,7 +1706,7 @@ impl StorageModule {
         priority: WritePriority,
         waited: bool,
         notify: Option<SweepNotify>,
-    ) -> Result<Option<OccupiedChunk>, OccupyFailure> {
+    ) -> Result<OccupyOutcome, OccupyFailure> {
         if self.data_writes_paused() {
             return Err(OccupyFailure::Write(WriteDataChunkError::WritesPaused));
         }
@@ -1595,12 +1725,19 @@ impl StorageModule {
             }
             Err(error) => return Err(OccupyFailure::Write(error.into())),
         };
+        self.occupy_unpacked_with_offsets(chunk, partition_offsets, priority, waited, notify)
+    }
+
+    fn occupy_unpacked_with_offsets(
+        &self,
+        chunk: &UnpackedChunk,
+        partition_offsets: Vec<PartitionChunkOffset>,
+        priority: WritePriority,
+        waited: bool,
+        notify: Option<SweepNotify>,
+    ) -> Result<OccupyOutcome, OccupyFailure> {
         #[cfg(test)]
         self.wait_if_sync_paused(super::SyncPausePoint::AfterOccupyResolved);
-
-        let data_path = Arc::new(chunk.data_path.0.clone());
-        let path_hash = UnpackedChunk::hash_data_path(&data_path);
-        let unpacked = Arc::new(chunk.bytes.0.clone());
 
         let chunk_size = self.config.consensus.chunk_size;
         let num_chunks_in_partition = self.partition_chunks();
@@ -1734,11 +1871,21 @@ impl StorageModule {
                 ));
             }
             if selected.is_empty() {
-                return Ok(None);
+                return Ok(if !disk_entropy.is_empty() {
+                    OccupyOutcome::BlockedEntropy
+                } else {
+                    OccupyOutcome::NotWriteable
+                });
             }
-            let queued = unpacked.len() as u64 * selected.len() as u64;
+            let queued = chunk.bytes.0.len() as u64 * selected.len() as u64;
             pending.queued_unpacked_bytes = pending.queued_unpacked_bytes.saturating_add(queued);
         }
+
+        // Only clone the 256 KiB body and hash the proof once at least one
+        // offset was actually reserved (and outside `pending_writes`).
+        let data_path = Arc::new(chunk.data_path.0.clone());
+        let path_hash = UnpackedChunk::hash_data_path(&data_path);
+        let unpacked = Arc::new(chunk.bytes.0.clone());
 
         // Not queued yet. A newer entropy write can durable-point in this gap.
         #[cfg(any(test, feature = "test-utils"))]
@@ -1746,7 +1893,7 @@ impl StorageModule {
             .entropy_pack_pause
             .wait_if(EntropyPackPause::AfterEntropyCopied);
 
-        Ok(Some(OccupiedChunk {
+        Ok(OccupyOutcome::Occupied(OccupiedChunk {
             unpacked,
             data_path,
             path_hash,
@@ -1873,13 +2020,10 @@ impl StorageModule {
             if let Some(result) = self.take_group_result(group) {
                 return result;
             }
-            let wake_by = self
-                .read_grace_remaining()
-                .filter(|delay| !delay.is_zero())
-                .and_then(|delay| Instant::now().checked_add(delay))
-                .map(|at| at.min(deadline))
-                .unwrap_or(deadline);
-            self.wait_until_epoch_advances(seen, wake_by);
+            if self.can_sweep_now() {
+                continue;
+            }
+            self.wait_for_sweep_wake(seen, deadline);
         }
     }
 
@@ -1968,21 +2112,38 @@ impl StorageModule {
             if self.entropy_idle() {
                 return;
             }
+            if self.can_sweep_now() {
+                continue;
+            }
             // A young short span is not eligible yet. Sleep only until the
             // grace ends, then issue it. The sweep give-up is still the bound
             // when the span never becomes eligible.
-            let wake_by = self
-                .read_grace_remaining()
-                .filter(|delay| !delay.is_zero())
-                .and_then(|delay| Instant::now().checked_add(delay))
-                .map(|at| at.min(overall))
-                .unwrap_or(overall);
-            self.wait_until_epoch_advances(seen, wake_by);
+            self.wait_for_sweep_wake(seen, overall);
             if Instant::now() >= overall {
                 tracing::warn!("entropy queue did not drain");
                 return;
             }
         }
+    }
+
+    /// True if the disk and sweep lock are free and queued entropy work is
+    /// already eligible. Checked after sampling the wake epoch so a blocker
+    /// clearing between `sweep_one` returning `false` and sampling `seen`
+    /// cannot cause a lost wake.
+    fn can_sweep_now(&self) -> bool {
+        self.disk.chunk_disk_idle()
+            && self.disk.sweep_lock_free()
+            && (self.memory_entropy_can_fold() || self.has_ready_disk_span())
+    }
+
+    fn wait_for_sweep_wake(&self, seen: u64, deadline: Instant) {
+        let wake_by = self
+            .read_grace_remaining()
+            .filter(|delay| !delay.is_zero())
+            .and_then(|delay| Instant::now().checked_add(delay))
+            .map(|at| at.min(deadline))
+            .unwrap_or(deadline);
+        self.wait_until_epoch_advances(seen, wake_by);
     }
 
     /// Pack a reread that was blocked on rows a force flush just committed,
@@ -2172,6 +2333,17 @@ impl StorageModule {
     /// A short span waits out the read grace. Recall and a packed-write hold
     /// still gate it.
     fn sweep_one(&self) -> bool {
+        self.sweep_spans(1, true)
+    }
+
+    /// Entropy preads up to `max_inflight` (bounded by the service budget), in
+    /// offset order. A short span is included once it is past the read grace or
+    /// it already meets the batch target. Recall, a packed-write hold, and the
+    /// in-flight budget still stop the pass. Synchronous callers (`synchronous
+    /// = true`) wait for exclusive file I/O instead of returning early so they
+    /// cannot miss its release wake. XOR and index submits run only after the
+    /// preads return.
+    fn sweep_spans(&self, max_inflight: usize, synchronous: bool) -> bool {
         let Some(_busy) = self.disk.try_sweep_busy() else {
             return false;
         };
@@ -2179,80 +2351,10 @@ impl StorageModule {
             return false;
         }
         let chunk_size = self.config.consensus.chunk_size.max(1);
-        let Some(span) = self.take_ready_span() else {
-            return false;
-        };
-        if self.span_blocked_on_pending(&span) {
-            self.restore_span(span);
-            return false;
-        }
-        if self.disk.recall_holds() || self.disk.writes_active() {
-            self.restore_span(span);
-            return false;
-        }
-
-        let start = span[0].offset;
-        let read_end = self.issued_read_end(&span);
-        let chunk_len = chunk_size as usize;
-        let span_chunks = (read_end.0 - start.0 + 1) as usize;
-        let (file_arc, file_offset) = match self.locate_io(start, true) {
-            Ok((file, offset, _)) => (file, offset),
-            Err(error) => {
-                let error = WriteDataChunkError::Other(error);
-                self.fail_span(span, &error);
-                return true;
-            }
-        };
-        let mut buf = vec![0_u8; span_chunks.saturating_mul(chunk_len)];
-        // A recall or flush that arrived after the span was taken goes
-        // first. Put the span back and let the caller wait, so this sweep
-        // does not sit inside a recall that never goes idle.
-        if self.disk.writes_active() || self.disk.recall_holds() {
-            self.restore_span(span);
-            return false;
-        }
-        let file = self.disk.lock_chunks(&file_arc);
-        if self.disk.recall_holds() || self.disk.writes_active() {
-            drop(file);
-            self.restore_span(span);
-            return false;
-        }
-        self.note_issued_entropy_pread(span.len(), buf.len() as u64);
-        if let Err(error) = file.read_exact_at(&mut buf, file_offset) {
-            drop(file);
-            let error = WriteDataChunkError::Other(eyre::eyre!(
-                "entropy sweep at offset {start} count {span_chunks}: {error}"
-            ));
-            self.fail_span(span, &error);
-            return true;
-        }
-        // The pread has returned. A pause or a later span's XOR is not part
-        // of this span's queue time.
-        let read_done = Instant::now();
-        // Captured before the file lock drops. A later entropy pwrite needs
-        // that lock, so it cannot land and then hide behind this value.
-        let entropy_epoch = self.entropy_write_epoch.load(Ordering::SeqCst);
-        drop(file);
-        #[cfg(test)]
-        self.wait_if_sync_paused(super::SyncPausePoint::AfterEntropyPread);
-        self.finish_span_read(span, start, &buf, entropy_epoch, read_done);
-        true
-    }
-
-    /// Entropy preads up to the service budget, in offset order. A short span
-    /// is included once it is past the read grace or it already meets the
-    /// batch target. Recall, a packed-write hold, and the in-flight budget
-    /// still stop the pass. The lane thread XORs and submits the index only
-    /// after those calls return.
-    fn sweep_inflight(&self) {
-        if self.disk.recall_holds() || self.disk.writes_active() {
-            return;
-        }
-        let chunk_size = self.config.consensus.chunk_size.max(1);
         let mut spans = Vec::new();
         let mut read_ends = Vec::new();
-        let mut guards = Vec::with_capacity(INFLIGHT_WRITES);
-        while spans.len() < INFLIGHT_WRITES {
+        let mut guards = Vec::with_capacity(max_inflight);
+        while spans.len() < max_inflight {
             if self.disk.recall_holds() || self.disk.writes_active() {
                 break;
             }
@@ -2271,7 +2373,12 @@ impl StorageModule {
                 span[span.len() - 1].offset
             };
             let bytes = span_command_bytes(span[0].offset.0, read_end.0, chunk_size);
-            if !self.disk.try_submit_read(INFLIGHT_WRITES, bytes) {
+            let submitted = if synchronous {
+                self.disk.submit_read_blocking(bytes)
+            } else {
+                self.disk.try_submit_read(max_inflight, bytes)
+            };
+            if !submitted {
                 self.restore_span(span);
                 break;
             }
@@ -2283,21 +2390,35 @@ impl StorageModule {
             });
         }
         if spans.is_empty() {
-            return;
+            return false;
         }
-        let results = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(spans.len());
-            for ((span, read_end), guard) in spans.iter().zip(read_ends).zip(guards) {
-                handles.push(scope.spawn(move || {
-                    let _guard = guard;
-                    self.read_span_inflight(span, read_end)
-                }));
+        let results = if spans.len() == 1 {
+            let read_end = read_ends.pop().expect("single read_end");
+            let guard = guards.pop().expect("single guard");
+            let result = {
+                let _guard = guard;
+                self.read_span_inflight(&spans[0], read_end)
+            };
+            #[cfg(test)]
+            if synchronous && result.is_ok() {
+                self.wait_if_sync_paused(super::SyncPausePoint::AfterEntropyPread);
             }
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("entropy pread"))
-                .collect::<Vec<_>>()
-        });
+            vec![result]
+        } else {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(spans.len());
+                for ((span, read_end), guard) in spans.iter().zip(read_ends).zip(guards) {
+                    handles.push(scope.spawn(move || {
+                        let _guard = guard;
+                        self.read_span_inflight(span, read_end)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("entropy pread"))
+                    .collect::<Vec<_>>()
+            })
+        };
         for (span, result) in spans.into_iter().zip(results) {
             match result {
                 Ok(load) => self.finish_span_read(
@@ -2310,6 +2431,12 @@ impl StorageModule {
                 Err(error) => self.fail_span(span, &error),
             }
         }
+        true
+    }
+
+    #[cfg(test)]
+    fn sweep_inflight(&self) {
+        let _ = self.sweep_spans(INFLIGHT_WRITES, false);
     }
 
     fn read_span_inflight(
@@ -3193,6 +3320,7 @@ impl StorageModule {
             }
             pending.insert(offset, (packed, ChunkType::Data));
             pending.priorities.insert(offset, priority);
+            pending.skipped_uncovered.remove(&offset);
             self.entropy_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3421,17 +3549,24 @@ impl StorageModule {
         self.disk.queue().slots.len()
     }
 
-    /// Lane path. Up to `INFLIGHT_WRITES` pwrites share the module file.
-    /// A recall that holds the disk stops new submits. Calls already
-    /// submitted keep running.
-    pub(super) fn write_runs_window(&self, runs: &[WriteRun]) -> eyre::Result<()> {
+    /// Up to `max_inflight` (clamped to `1..=INFLIGHT_WRITES`) pwrites share
+    /// the module file. No-lane callers pass `1`, preserving sequential failure
+    /// propagation and recall preemption between runs; the lane passes
+    /// `INFLIGHT_WRITES`. A recall that holds the disk stops new submits; calls
+    /// already submitted keep running.
+    pub(super) fn write_runs_window(
+        &self,
+        runs: &[WriteRun],
+        max_inflight: usize,
+    ) -> eyre::Result<()> {
+        let limit = max_inflight.clamp(1, INFLIGHT_WRITES);
         self.disk.wait_until_idle();
         let mut next = 0;
         while next < runs.len() {
-            let mut guards = Vec::with_capacity(INFLIGHT_WRITES);
-            while guards.len() < INFLIGHT_WRITES && next + guards.len() < runs.len() {
+            let mut guards = Vec::with_capacity(limit);
+            while guards.len() < limit && next + guards.len() < runs.len() {
                 let bytes = runs[next + guards.len()].bytes.len() as u64;
-                if self.disk.recall_holds() || !self.disk.try_submit_write(INFLIGHT_WRITES, bytes) {
+                if self.disk.recall_holds() || !self.disk.try_submit_write(limit, bytes) {
                     break;
                 }
                 guards.push(OpGuard {
@@ -3444,7 +3579,7 @@ impl StorageModule {
                     self.disk.yield_to_recall();
                 } else {
                     let bytes = runs[next].bytes.len() as u64;
-                    self.disk.wait_for_write_slot(bytes);
+                    self.disk.wait_for_write_slot(limit, bytes);
                 }
                 continue;
             }
@@ -3453,23 +3588,30 @@ impl StorageModule {
             // A worker panic must return here. `commit_pending_runs` still
             // holds `sync_in_progress`. Unwinding that guard poisons it, and
             // later flushes and `reset` cannot take the lock.
-            let results = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(reserved);
-                for (run, guard) in batch.iter().zip(guards) {
-                    handles.push(scope.spawn(move || {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.pwrite_run_inflight(run, guard)
-                        }))
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|handle| match handle.join() {
-                        Ok(Ok(result)) => result,
-                        Ok(Err(_)) | Err(_) => Err(eyre::eyre!("chunk write panicked")),
-                    })
-                    .collect::<Vec<_>>()
-            });
+            let run_one = |run: &WriteRun, guard: OpGuard<'_>| match std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| self.pwrite_run_inflight(run, guard)),
+            ) {
+                Ok(result) => result,
+                Err(_) => Err(eyre::eyre!("chunk write panicked")),
+            };
+            let results = if reserved == 1 {
+                let guard = guards.pop().expect("single guard");
+                vec![run_one(&batch[0], guard)]
+            } else {
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(reserved);
+                    for (run, guard) in batch.iter().zip(guards) {
+                        handles.push(scope.spawn(move || run_one(run, guard)));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|handle| match handle.join() {
+                            Ok(result) => result,
+                            Err(_) => Err(eyre::eyre!("chunk write panicked")),
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
             next += reserved;
             for result in results {
                 result?;
@@ -3685,6 +3827,9 @@ impl StorageModule {
         if let Some(remain) = self.disk.write_retry_remaining() {
             return Some(remain);
         }
+        if let Some(remain) = self.deferred_write_window_remaining(&pending) {
+            return Some(remain);
+        }
         if self.disk.chunk_disk_idle() {
             return Some(Duration::ZERO);
         }
@@ -3743,13 +3888,12 @@ impl StorageModule {
         }
     }
 
-    /// Soonest of the write grace, the read grace, and a due interval
-    /// completion. `None` only when nothing is waiting on a timer.
+    /// Soonest of the write grace, the read grace, and a deferred durable point.
+    /// `None` only when nothing is waiting on a timer.
     fn lane_grace_remaining(&self) -> Option<Duration> {
         [
             self.write_grace_remaining(),
             self.read_grace_remaining(),
-            self.interval_flush_remaining(),
             self.durable_point_remaining(),
         ]
         .into_iter()
@@ -3768,12 +3912,6 @@ impl StorageModule {
             || self.pending_run_ready()
             || self.has_ready_disk_span()
         {
-            return true;
-        }
-        // A due interval completion rewrites even when no chunk is queued.
-        // Zero remaining must count as ready: `wait_until_lane_event` treats
-        // a zero grace as "wait for a notify".
-        if self.interval_flush_remaining() == Some(Duration::ZERO) {
             return true;
         }
         // A deferred durable point becomes ready when its interval elapses,
@@ -3804,22 +3942,9 @@ impl StorageModule {
         if self.disk.recall_holds() {
             return;
         }
-        // Completion rewrites wait out an active recall, so a recall that is
-        // already waiting is not blocked on the interval file.
-        if let Err(error) = self.flush_interval_completions_locked(false) {
-            tracing::error!(
-                "Couldn't rewrite intervals for storage_module {}: {error}",
-                self.id
-            );
-        }
-        // A recall can arrive during the interval rewrite. It owns the disk
-        // before this pass writes or reads entropy.
-        if self.disk.recall_holds() {
-            return;
-        }
-        // An external flush or interval rewrite runs here, before this pass
+        // An external flush or interval write runs here, before this pass
         // chooses a chunk command. A recall above skips it until the `pread`
-        // returns, so the mining read is not cut by the file update.
+        // returns, so the mining read is not cut by the index update.
         self.service_lane_handoff();
         // Capture this before the flush clears it. Entropy stays behind an
         // owed recall flush so the waiting recall gets the disk next.
@@ -3902,7 +4027,7 @@ impl StorageModule {
                 }
             }
             if request.persist
-                && let Err(cause) = self.persist_intervals_authoritative(false)
+                && let Err(cause) = self.persist_intervals_to_db()
             {
                 tracing::error!(
                     "Couldn't write intervals for storage_module {}: {cause}",
@@ -3925,7 +4050,7 @@ impl StorageModule {
         self.service_lane_handoff();
         match self.force_sync_pending_chunks() {
             Ok(()) => {
-                if let Err(error) = self.persist_intervals_authoritative(false) {
+                if let Err(error) = self.persist_intervals_to_db() {
                     tracing::error!(
                         "Couldn't persist intervals for storage module {} on disk lane stop: {error}",
                         self.id
@@ -7280,6 +7405,222 @@ mod tests {
             .count();
         assert_eq!(queue_samples, 1, "{stages:?}");
         assert_eq!(packed_samples, 1, "{stages:?}");
+        Ok(())
+    }
+
+    /// Synchronous entropy reads (`drive_group` and `drain_entropy_queue`) wait
+    /// out concurrent exclusive file I/O instead of returning early and missing
+    /// the release wake.
+    #[test]
+    fn synchronous_sweep_does_not_miss_exclusive_io_release() -> eyre::Result<()> {
+        let (_tmp, module) = span_fixture("sync_sweep_excl_io", 4, 4, 0)?;
+        let offset0 = PartitionChunkOffset::from(0);
+        let offset1 = PartitionChunkOffset::from(1);
+        assert!(module.write_chunk(offset0, vec![0x11; 32], super::super::ChunkType::Entropy));
+        assert!(module.write_chunk(offset1, vec![0x22; 32], super::super::ChunkType::Entropy));
+        module.sync_pending_chunks_inner(true)?;
+
+        // Part 1: drive_group while exclusive I/O is active and then released.
+        let mut slot0 = sweep_slot(0);
+        let group0 = slot0.group;
+        slot0.unpacked = Arc::new(vec![0x01; 32]);
+        slot0.byte_len = 32;
+        {
+            let mut queue = module.disk.queue();
+            queue.groups.insert(
+                group0,
+                super::SweepGroup {
+                    remaining: 1,
+                    failed: None,
+                    waited: true,
+                    notify: None,
+                },
+            );
+            module
+                .pending_writes
+                .write()
+                .unwrap()
+                .occupancy
+                .insert(slot0.offset, slot0.generation);
+            queue.insert_slot(slot0);
+        }
+        let (file, _, _) = module.locate_io(offset0, true)?;
+        let exclusive = module.disk.lock_chunks(&file);
+        let started = Instant::now();
+        thread::scope(|scope| -> eyre::Result<()> {
+            let worker = scope.spawn(|| module.drive_group(group0));
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while module.disk.sweep_lock_free() && Instant::now() < wait_deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                !module.disk.sweep_lock_free(),
+                "drive_group did not enter sweep_one under exclusive I/O"
+            );
+            drop(exclusive);
+            worker.join().expect("drive_group thread")?;
+            Ok(())
+        })?;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drive_group stalled waiting for exclusive I/O release: {:?}",
+            started.elapsed()
+        );
+        {
+            let pending = module.pending_writes.read().unwrap();
+            let (bytes, kind) = pending.get(&offset0).expect("offset0 packed");
+            assert_eq!(*kind, super::super::ChunkType::Data);
+            assert_eq!(bytes[0], 0x10);
+        }
+
+        // Part 2: drain_entropy_queue while exclusive I/O is active and then released.
+        let mut slot1 = sweep_slot(1);
+        slot1.group = 2;
+        slot1.unpacked = Arc::new(vec![0x02; 32]);
+        slot1.byte_len = 32;
+        let rx1 = arm_slot_group(&module, slot1);
+        let exclusive = module.disk.lock_chunks(&file);
+        let started = Instant::now();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| module.drain_entropy_queue());
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while module.disk.sweep_lock_free() && Instant::now() < wait_deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                !module.disk.sweep_lock_free(),
+                "drain_entropy_queue did not enter sweep_one under exclusive I/O"
+            );
+            drop(exclusive);
+            worker.join().expect("drain_entropy_queue thread");
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drain_entropy_queue stalled waiting for exclusive I/O release: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            module.entropy_idle(),
+            "drain_entropy_queue returned with unpacked entropy still queued"
+        );
+        rx1.blocking_recv().expect("slot1 finished")?;
+        let pending = module.pending_writes.read().unwrap();
+        let (bytes, kind) = pending.get(&offset1).expect("offset1 packed");
+        assert_eq!(*kind, super::super::ChunkType::Data);
+        assert_eq!(bytes[0], 0x20);
+        Ok(())
+    }
+
+    /// Without a disk lane, `write_runs_window` executes runs sequentially so
+    /// a failure on the first run stops before touching any later disjoint run.
+    #[test]
+    fn no_lane_write_stops_at_first_failed_run() -> eyre::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+
+        let (_tmp, module) = span_fixture("nolane_seq_fail", 4, 4, 0)?;
+        let offset0 = PartitionChunkOffset::from(0);
+        let offset2 = PartitionChunkOffset::from(2);
+        assert!(module.write_chunk(offset0, vec![0xAA; 32], super::super::ChunkType::Entropy));
+        assert!(module.write_chunk(offset2, vec![0xBB; 32], super::super::ChunkType::Entropy));
+        assert!(!module.disk.lane_running());
+
+        module.disk.fail_next_pwrites(1);
+        let err = module
+            .sync_pending_chunks_inner(true)
+            .expect_err("first run failure must abort no-lane commit");
+        assert!(err.to_string().contains("injected pwrite failure"), "{err}");
+
+        // Second disjoint run must never have written its bytes to chunks.dat.
+        let (file, file_offset, _) = module.locate_io(offset2, true)?;
+        let mut on_disk = vec![0xFF; 32];
+        file.file().read_exact_at(&mut on_disk, file_offset)?;
+        assert_eq!(
+            on_disk,
+            vec![0x00; 32],
+            "second disjoint run mutated chunks.dat after first run failed"
+        );
+        // Both chunks remain pending and offset2 was not promoted to Entropy.
+        let pending = module.pending_writes.read().unwrap();
+        assert!(pending.get(&offset0).is_some());
+        assert!(pending.get(&offset2).is_some());
+        assert_ne!(
+            module
+                .intervals
+                .read()
+                .unwrap()
+                .get_at_point(offset2)
+                .copied(),
+            Some(super::super::ChunkType::Entropy)
+        );
+        Ok(())
+    }
+
+    /// A concurrent `pause_data_writes()` between `occupy_unpacked_with_offsets`
+    /// and `push_occupied` must return `IngressEnqueueOutcome::WritesPaused`,
+    /// never a critical `IngressEnqueueError::Write`.
+    #[test]
+    fn enqueue_ingress_chunk_reports_writes_paused_when_paused_before_push() -> eyre::Result<()> {
+        let (_tmp, module) = span_fixture("ingress_pause_race", 4, 4, 0)?;
+        let module = Arc::new(module);
+        let offset = PartitionChunkOffset::from(0);
+        assert!(module.write_chunk(offset, vec![0xAA; 32], super::super::ChunkType::Entropy));
+        module.force_sync_pending_chunks()?;
+        let chunk = index_unpacked_byte(&module)?;
+
+        module
+            .disk
+            .entropy_pack_pause
+            .arm(super::EntropyPackPause::AfterEntropyCopied);
+        let module_for_thread = Arc::clone(&module);
+        let worker = std::thread::spawn(move || module_for_thread.enqueue_ingress_chunk(&chunk));
+
+        assert!(
+            module
+                .disk
+                .entropy_pack_pause
+                .wait_arrived(Duration::from_secs(5)),
+            "enqueue did not reach AfterEntropyCopied"
+        );
+        module.pause_data_writes();
+        module.disk.entropy_pack_pause.release();
+
+        let outcome = worker
+            .join()
+            .expect("enqueue thread")
+            .expect("concurrent pause must map to WritesPaused, not Write error");
+        assert_eq!(outcome, super::super::IngressEnqueueOutcome::WritesPaused);
+        Ok(())
+    }
+
+    /// When a live `Entropy` interval already has packed `Data` sitting in
+    /// `pending.chunks` (occupancy released, durable point not yet committed),
+    /// `enqueue_ingress_chunk` must classify it as `in_flight: true` so
+    /// ingress does not suppress retries via a replay key.
+    #[test]
+    fn enqueue_ingress_chunk_classifies_pending_packed_data_over_entropy_as_in_flight()
+    -> eyre::Result<()> {
+        let (_tmp, module) = span_fixture("ingress_pending_data_in_flight", 4, 4, 0)?;
+        let offset = PartitionChunkOffset::from(0);
+        assert!(module.write_chunk(offset, vec![0xAA; 32], super::super::ChunkType::Entropy));
+        module.force_sync_pending_chunks()?;
+        let chunk = index_unpacked_byte(&module)?;
+
+        // Simulate post-pack state: occupancy released, packed Data inserted in
+        // pending.chunks, live interval still Entropy before durable point.
+        {
+            let mut pending = module.pending_writes.write().unwrap();
+            pending
+                .chunks
+                .insert(offset, (vec![0x33; 32], super::super::ChunkType::Data));
+        }
+
+        let outcome = module
+            .enqueue_ingress_chunk(&chunk)
+            .expect("enqueue_ingress_chunk");
+        assert_eq!(
+            outcome,
+            super::super::IngressEnqueueOutcome::NotWriteable { in_flight: true }
+        );
         Ok(())
     }
 }

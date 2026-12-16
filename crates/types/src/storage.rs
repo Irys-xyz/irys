@@ -1,10 +1,9 @@
 use std::{
     fmt,
     ops::{Add, AddAssign, Deref, DerefMut, Rem},
-    path::PathBuf,
 };
 
-use crate::{ConsensusConfig, RelativeChunkOffset};
+use crate::RelativeChunkOffset;
 use derive_more::{Add, Div, From, Into, Mul, Sub};
 pub use nodit::{
     DiscreteFinite, InclusiveInterval, Interval,
@@ -114,11 +113,6 @@ impl DiscreteFinite for PartitionChunkOffset {
     }
     fn down(self) -> Option<Self> {
         self.0.checked_sub(1).map(PartitionChunkOffset)
-    }
-}
-impl PartitionChunkOffset {
-    pub fn from_be_bytes(bytes: [u8; 4]) -> Self {
-        Self(u32::from_be_bytes(bytes))
     }
 }
 impl Deref for PartitionChunkOffset {
@@ -272,11 +266,6 @@ impl Deref for LedgerChunkOffset {
         &self.0
     }
 }
-impl LedgerChunkOffset {
-    pub fn from_be_bytes(bytes: [u8; 8]) -> Self {
-        Self(u64::from_be_bytes(bytes))
-    }
-}
 
 impl Add<u32> for LedgerChunkOffset {
     type Output = Self;
@@ -410,91 +399,6 @@ impl InclusiveInterval<LedgerChunkOffset> for LedgerChunkRange {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-/// Storage provider config
-pub struct PartitionStorageProviderConfig {
-    /// vec of intervals to storage module configurations
-    pub sm_paths_offsets: Vec<(Interval<u32>, StorageModuleConfig)>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-
-pub struct StorageModuleConfig {
-    pub directory_path: PathBuf,
-    pub size_bytes: u64,
-}
-
-impl StorageModuleConfig {
-    pub fn new(config: &ConsensusConfig) -> Self {
-        Self {
-            directory_path: "/tmp".into(),
-            size_bytes: 100 * config.chunk_size,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IntervalState {
-    // common fields:
-    pub chunk_state: ChunkState,
-}
-
-impl IntervalState {
-    pub fn new(chunk_state: ChunkState) -> Self {
-        Self { chunk_state }
-    }
-
-    pub fn packed() -> Self {
-        Self {
-            chunk_state: ChunkState::Packed,
-        }
-    }
-}
-
-// wrapper struct so we can "contain" the custom Eq impl that works off the state enum
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct IntervalStateWrapped {
-    pub inner: IntervalState,
-}
-
-impl Deref for IntervalStateWrapped {
-    type Target = IntervalState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for IntervalStateWrapped {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-impl IntervalStateWrapped {
-    pub fn new(state: IntervalState) -> Self {
-        Self { inner: state }
-    }
-}
-
-impl PartialEq for IntervalStateWrapped {
-    fn eq(&self, other: &Self) -> bool {
-        // compare the state enum variant, not inner state
-        std::mem::discriminant(&self.inner.chunk_state)
-            == std::mem::discriminant(&other.inner.chunk_state)
-    }
-}
-
-impl Eq for IntervalStateWrapped {}
-
-#[derive(Clone, Debug, Copy, Serialize, Deserialize)]
-pub enum ChunkState {
-    Unpacked,
-    Packed,
-    Data,
-    Writing,
-}
-
 /// Splits an interval into n equal-sized intervals
 ///
 /// # Arguments
@@ -502,7 +406,7 @@ pub enum ChunkState {
 /// * `step` - Number of elements in each chunk
 ///
 /// # Returns
-/// * `Result<Vec<Interval>, IntervalSplitError>` - Vector of split chunks
+/// * `eyre::Result<Vec<PartitionChunkRange>>` - Vector of split chunks
 ///
 /// # Examples
 /// ```

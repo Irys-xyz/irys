@@ -1,7 +1,6 @@
 use crate::utils::{IrysNodeTest, TimeMode};
 use irys_chain::IrysNodeCtx;
-use irys_storage::ii;
-use irys_types::{H256, IrysBlockHeader, NodeConfig, NodeMode, SyncMode};
+use irys_types::{H256, IrysBlockHeader, NodeConfig, NodeMode, SyncMode, ii};
 use std::time::{Duration, Instant};
 
 const SECONDS_TO_WAIT: usize = 30;

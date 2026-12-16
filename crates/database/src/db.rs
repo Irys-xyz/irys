@@ -556,22 +556,24 @@ mod tests {
     fn scoped_env_updates_hold_and_release_writer_gate(
         #[case] method: EnvWriteMethod,
     ) -> eyre::Result<()> {
-        use crate::submodule::db::{put_reset_marker, read_reset_marker};
+        use crate::metadata::MetadataKey;
+        use crate::tables::{ConsensusTables, Metadata};
+        use reth_db::transaction::DbTxMut as _;
 
         let tmp = irys_testing_utils::TempDirBuilder::new().build();
-        let env = crate::Env::<crate::Submodule>::new(Arc::new(
-            crate::submodule::create_or_open_submodule_db(
-                tmp.path(),
-                DatabaseArguments::irys_testing()?,
-            )?,
-        ));
+        let env = crate::Env::<crate::Consensus>::new(Arc::new(crate::open_or_create_db(
+            tmp.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?));
         let gate = writer_gate_for(&env);
         let write = |tx: &<DatabaseEnv as Database>::TXMut| {
             assert!(matches!(
                 gate.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             ));
-            put_reset_marker(tx)
+            tx.put::<Metadata>(MetadataKey::SubmoduleResetInProgress, vec![1_u8])?;
+            Ok(())
         };
         match method {
             EnvWriteMethod::Scoped => env.update_scoped(write)??,
@@ -586,7 +588,9 @@ mod tests {
         }
         assert!(gate.try_lock().is_ok(), "writer gate was not released");
         assert_eq!(
-            env.view_eyre(read_reset_marker)?,
+            env.view_eyre(|tx| Ok(tx
+                .get::<Metadata>(MetadataKey::SubmoduleResetInProgress)?
+                .is_some()))?,
             method != EnvWriteMethod::Rollback
         );
         Ok(())

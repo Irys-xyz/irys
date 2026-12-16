@@ -9,28 +9,30 @@
 //! PoA validation uses that function with no height gate, so a block from
 //! before the prefix-hash fold and a block from after it take the same leaf.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use eyre::eyre;
 use irys_types::{
-    Base64, ChunkDataPath, DataCommitment, DataLedger, DataRoot, DataTransactionHeader,
-    DataTransactionLedger, H256, HASH_SIZE, Helpers as _, Node, PartitionChunkOffset, Proof,
-    ProofDeserialize as _, TxChunkOffset, TxPath, TxRootLeaf,
+    Base64, DataCommitment, DataLedger, DataRoot, DataTransactionHeader, DataTransactionLedger,
+    H256, HASH_SIZE, Helpers as _, Node, Proof, ProofDeserialize as _, TxChunkOffset, TxRootLeaf,
     data_tree::{Geometry, data_commitment, verify_data_chunk},
     expected_chunk_byte_range, generate_tx_root, generate_tx_root_leaves, hash_sha256,
     validate_path,
 };
 use reth_db::DatabaseEnv;
-use reth_db::cursor::DbCursorRO as _;
 use reth_db::transaction::DbTx;
 
 use crate::db::IrysDatabaseExt as _;
-use crate::submodule::{SubmoduleIndex, SubmoduleStore as _};
-use crate::tables::{IrysBlockIndexItems, MigratedBlockHashes};
+// Imports of the bench-only functions below.
 use crate::{
     block_header_by_hash, block_index_item_by_height, block_index_latest_height,
     block_ledger_tx_headers, tx_header_by_txid,
+};
+#[cfg(any(test, feature = "bench"))]
+use {
+    crate::tables::{IrysBlockIndexItems, MigratedBlockHashes},
+    reth_db::cursor::DbCursorRO as _,
+    std::collections::BTreeMap,
 };
 
 /// Whether this binary can decode `IrysDataTxHeaders` for a schema stamp.
@@ -82,6 +84,7 @@ pub struct DerivedTxPath {
 /// A migrated block that appended chunks to one ledger.
 ///
 /// `start` is inclusive and `end` is exclusive, both ledger chunk offsets.
+#[cfg(any(test, feature = "bench"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LedgerSpan {
     /// Ledger that grew at this height.
@@ -405,20 +408,6 @@ pub fn consensus_is_behind(err: &eyre::Report) -> bool {
     err.downcast_ref::<DeriveError>().is_some()
 }
 
-/// Chunk count of `ledger` at the latest migrated height.
-///
-/// An empty block index is an error. A ledger with no row at that height is
-/// an error. An offset is covered only when it is strictly below this total,
-/// the same bound [`locate_block`] uses.
-pub(crate) fn ledger_frontier(db: &DatabaseEnv, ledger: DataLedger) -> eyre::Result<u64> {
-    db.view_eyre(|tx| {
-        let anchor = block_index_latest_height(tx)?.ok_or_else(|| eyre!("block index is empty"))?;
-        let anchor_item = block_index_item_by_height(tx, &anchor)?;
-        ledger_total(&anchor_item.ledgers, ledger)
-            .ok_or_else(|| eyre!("ledger {ledger} is inactive at anchor height {anchor}"))
-    })
-}
-
 /// Tx headers for `ids`, in order. With a pool the ids are cut into one
 /// contiguous share per pool thread; each share is one read transaction.
 pub fn fetch_tx_headers(
@@ -455,6 +444,7 @@ pub fn fetch_tx_headers(
 /// The tx set is not the block's ledger, so the block `tx_root` is not checked.
 /// The chosen leaf is still checked against that tx's fold. Repeated ids read
 /// the same row again.
+#[cfg(any(test, feature = "bench"))]
 pub fn derive_tx_path_synthetic(
     db: &DatabaseEnv,
     tx_ids: &[H256],
@@ -465,6 +455,7 @@ pub fn derive_tx_path_synthetic(
 }
 
 /// [`derive_tx_path_synthetic`] with the tx-header reads spread over `pool`.
+#[cfg(any(test, feature = "bench"))]
 pub fn derive_tx_path_synthetic_with(
     db: &DatabaseEnv,
     tx_ids: &[H256],
@@ -507,6 +498,7 @@ pub fn derive_tx_path_synthetic_with(
 ///
 /// A height with no row for a ledger counts as total 0, matching block-bounds
 /// search. A missing height, or a total that shrinks, is an error.
+#[cfg(any(test, feature = "bench"))]
 pub fn collect_data_spans(db: &DatabaseEnv) -> eyre::Result<Vec<LedgerSpan>> {
     db.view_eyre(|tx| {
         let mut hashes = Vec::new();
@@ -532,28 +524,6 @@ pub fn collect_data_spans(db: &DatabaseEnv) -> eyre::Result<Vec<LedgerSpan>> {
             }
         }
         spans_from_index(&hashes, &mut rows_by_height)
-    })
-}
-
-/// Mining's one-offset path read: interval row, tx-path bytes, data-path bytes.
-///
-/// An offset with a tx-path interval but no data-path hash yields `(None, None)`,
-/// because `path_hashes_in_inclusive_range` omits that offset.
-pub fn read_stored_tx_data_path(
-    index: &SubmoduleIndex,
-    offset: PartitionChunkOffset,
-) -> eyre::Result<(Option<TxPath>, Option<ChunkDataPath>)> {
-    index.view(|read| {
-        let rows = read.path_hashes_in_inclusive_range(offset, offset)?;
-        let Some((_, hashes)) = rows.into_iter().next() else {
-            return Ok((None, None));
-        };
-        let tx_path = match hashes.tx_path_hash {
-            Some(path_hash) => read.get_full_tx_path(path_hash)?,
-            None => None,
-        };
-        let data_path = read.get_data_path_by_offset(offset)?;
-        Ok((tx_path, data_path))
     })
 }
 
@@ -773,6 +743,7 @@ fn assign_tx_index(
     )
 }
 
+#[cfg(any(test, feature = "bench"))]
 fn spans_from_index(
     hashes: &[(u64, H256)],
     rows_by_height: &mut BTreeMap<u64, Vec<irys_types::LedgerIndexItem>>,
@@ -967,10 +938,9 @@ pub fn tx_path_hash(proof: &[u8]) -> H256 {
 mod tests {
     use super::{
         consensus_is_behind, derive_tx_path_at_offset, derive_tx_path_synthetic, proof_for_headers,
-        read_stored_tx_data_path, resolve_proof_at, tx_header_schema, tx_path_hash,
+        resolve_proof_at, tx_header_schema,
     };
     use crate::db::IrysDatabaseExt as _;
-    use crate::submodule::{SubmoduleIndex, SubmoduleStore as _};
     use crate::tables::ConsensusTables;
     use crate::{
         IrysDatabaseArgs as _, insert_block_header, insert_block_index_items_for_block,
@@ -981,8 +951,8 @@ mod tests {
     use irys_types::data_tree::Geometry;
     use irys_types::{
         Base64, DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List,
-        IrysBlockHeader, PartitionChunkOffset, Proof, TxChunkOffset, expected_chunk_byte_range,
-        generate_tx_root, generate_tx_root_leaves, resolve_proofs, validate_path,
+        IrysBlockHeader, Proof, TxChunkOffset, expected_chunk_byte_range, generate_tx_root,
+        generate_tx_root_leaves, resolve_proofs, validate_path,
     };
     use reth_db::mdbx::DatabaseArguments;
 
@@ -1592,60 +1562,6 @@ mod tests {
     }
 
     #[test]
-    // MDBX-SUBMODULE-INDEX: delete this test. It stores a tx path in an MDBX submodule index. RocksDB v1 derives the path and does not store it.
-    fn stored_tx_path_matches_merklize_bytes() {
-        // These two writes are what migration commits for the tx path. The
-        // data-path rows are what the body worker adds before mining's read
-        // returns both paths.
-        let headers = [tx_at(1, 32), tx_at(2, 64), tx_at(3, 32)];
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(&headers);
-        let (root, derived) = proof_for_headers(&headers, 1).expect("proof");
-        assert_eq!(root, proofs_root(&headers));
-        assert_eq!(derived, proofs[1]);
-
-        let dir = TempDirBuilder::new().build();
-        let index_dir = dir.path().join("submodule-db.copy");
-        std::fs::create_dir_all(&index_dir).expect("index dir");
-        let index = SubmoduleIndex::open_mdbx(
-            &index_dir,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open index");
-        let path_hash = tx_path_hash(&proofs[1].proof);
-        let start = PartitionChunkOffset(1);
-        let end = PartitionChunkOffset(2);
-        index
-            .update(|write| {
-                write.add_full_tx_path(path_hash, proofs[1].proof.clone())?;
-                write.add_tx_path_hash_to_offset_range(start, end, Some(path_hash))?;
-                Ok(())
-            })
-            .expect("write tx path");
-
-        let stored = index
-            .view(|read| read.get_tx_path_by_offset(start))
-            .expect("read")
-            .expect("interval hit");
-        assert_eq!(stored, proofs[1].proof);
-        let missing = read_stored_tx_data_path(&index, start).expect("mining read");
-        assert!(missing.0.is_none());
-        assert!(missing.1.is_none());
-
-        let data_path = vec![7_u8, 8, 9];
-        let data_hash = H256::from(irys_types::hash_sha256(&data_path));
-        index
-            .update(|write| {
-                write.add_full_data_path(start, data_path.clone())?;
-                write.add_data_path_hash_to_offset_index(start, Some(data_hash))?;
-                Ok(())
-            })
-            .expect("write data path");
-        let (tx_path, data) = read_stored_tx_data_path(&index, start).expect("mining read");
-        assert_eq!(tx_path.expect("tx path"), proofs[1].proof);
-        assert_eq!(data.expect("data path"), data_path);
-    }
-
-    #[test]
     fn parallel_header_fetch_matches_serial_order() {
         let dir = TempDirBuilder::new().build();
         let db = open_or_create_db(
@@ -1733,62 +1649,6 @@ mod tests {
         block.block_hash = hid(99);
         let missing = derive_tx_path_synthetic(&db, &ids, &block.block_hash, 0);
         assert!(missing.is_err());
-    }
-
-    #[test]
-    // MDBX-SUBMODULE-INDEX: delete this test. It stores a tx path in an MDBX submodule index. The derive against the consensus database stays.
-    fn derived_equals_stored_equals_merklize() {
-        let headers = [tx_at(1, 32), tx_at(2, 64), tx_at(3, 32)];
-        let (root, proofs) = DataTransactionLedger::merklize_tx_root(&headers);
-        let dir = TempDirBuilder::new().build();
-        let db = open_or_create_db(
-            dir.path(),
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open db");
-        let blocks = [
-            block_with(0, &[], 0, &[], 0),
-            block_with(1, &headers, 4, &[], 0),
-        ];
-        db.update_eyre(|tx| {
-            for header in &headers {
-                insert_tx_header(tx, header)?;
-            }
-            for block in &blocks {
-                insert_block_header(tx, block)?;
-                insert_block_index_items_for_block(tx, block)?;
-            }
-            Ok(())
-        })
-        .expect("write chain");
-
-        let index_dir = dir.path().join("submodule-db.copy");
-        std::fs::create_dir_all(&index_dir).expect("index dir");
-        let index = SubmoduleIndex::open_mdbx(
-            &index_dir,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("open index");
-        let start = PartitionChunkOffset(1);
-        let path_hash = tx_path_hash(&proofs[1].proof);
-        let data_path = vec![7_u8, 8, 9];
-        let data_hash = H256::from(irys_types::hash_sha256(&data_path));
-        index
-            .update(|write| {
-                write.add_full_tx_path(path_hash, proofs[1].proof.clone())?;
-                write.add_tx_path_hash_to_offset_range(start, start, Some(path_hash))?;
-                write.add_full_data_path(start, data_path)?;
-                write.add_data_path_hash_to_offset_index(start, Some(data_hash))?;
-                Ok(())
-            })
-            .expect("write stored path");
-
-        let derived = derive_tx_path_at_offset(&db, DataLedger::Publish, 1, 32).expect("derive");
-        let (stored, _) = read_stored_tx_data_path(&index, start).expect("stored");
-        assert_eq!(derived.tx_root, root);
-        assert_eq!(derived.proof.proof, proofs[1].proof);
-        assert_eq!(stored.expect("stored tx path"), proofs[1].proof);
     }
 
     #[test]
