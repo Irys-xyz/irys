@@ -116,7 +116,7 @@ pub mod v1 {
         pub fn data_type_and_id(&self) -> String {
             match self {
                 Self::Chunk(chunk) => {
-                    format!("chunk data root {}", chunk.data_tree_root)
+                    format!("chunk data root {}", chunk.data_root)
                 }
                 Self::Transaction(tx) => {
                     format!("transaction {}", tx.id)
@@ -136,7 +136,7 @@ pub mod v1 {
                 Self::IngressProof(ingress_proof) => {
                     format!(
                         "ingress proof for data tree root: {:?}, size: {} from {:?}",
-                        ingress_proof.data_tree_root,
+                        ingress_proof.data_root,
                         ingress_proof.data_size,
                         ingress_proof.recover_signer()
                     )
@@ -173,9 +173,9 @@ pub mod v1 {
 
 pub mod v2 {
     use crate::{
-        BlockBody, BlockHash, ChunkKey, ChunkPathHash, CommitmentTransaction,
-        DataTransactionHeader, DataTreeRoot, GossipCacheKey, H256, IngressProof, IrysBlockHeader,
-        TxChunkOffset, UnpackedChunk,
+        BlockBody, BlockHash, ChunkKey, ChunkPathHash, CommitmentTransaction, DataRoot,
+        DataTransactionHeader, GossipCacheKey, H256, IngressProof, IrysBlockHeader, TxChunkOffset,
+        UnpackedChunk,
     };
     use alloy_primitives::B256;
     use reth_ethereum_primitives::Block;
@@ -188,7 +188,7 @@ pub mod v2 {
     /// The proof hash prevents claims for different proofs from sharing one fetch.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ChunkAnnouncement {
-        pub data_tree_root: DataTreeRoot,
+        pub data_root: DataRoot,
         pub data_size: u64,
         pub tx_offset: TxChunkOffset,
         pub chunk_path_hash: ChunkPathHash,
@@ -197,7 +197,7 @@ pub mod v2 {
     impl From<&UnpackedChunk> for ChunkAnnouncement {
         fn from(chunk: &UnpackedChunk) -> Self {
             Self {
-                data_tree_root: chunk.data_tree_root,
+                data_root: chunk.data_root,
                 data_size: chunk.data_size,
                 tx_offset: chunk.tx_offset,
                 chunk_path_hash: chunk.chunk_path_hash(),
@@ -223,7 +223,7 @@ pub mod v2 {
                 Self::ChunkAnnouncement(ann) => {
                     format!(
                         "chunk announcement {} offset {} ({})",
-                        ann.data_tree_root, ann.tx_offset, ann.chunk_path_hash
+                        ann.data_root, ann.tx_offset, ann.chunk_path_hash
                     )
                 }
             }
@@ -267,7 +267,7 @@ pub mod v2 {
         ) -> Self {
             let data_commitment = crate::data_tree::data_commitment(
                 geometry,
-                announcement.data_tree_root,
+                announcement.data_root,
                 announcement.data_size,
             );
             Self {
@@ -429,7 +429,7 @@ pub mod v2 {
         pub fn data_type_and_id(&self) -> String {
             match self {
                 Self::Chunk(chunk) => {
-                    format!("chunk data root {}", chunk.data_tree_root)
+                    format!("chunk data root {}", chunk.data_root)
                 }
                 Self::Transaction(tx) => {
                     format!("transaction {}", tx.id)
@@ -452,7 +452,7 @@ pub mod v2 {
                 Self::IngressProof(ingress_proof) => {
                     format!(
                         "ingress proof for data tree root: {:?}, size: {} from {:?}",
-                        ingress_proof.data_tree_root,
+                        ingress_proof.data_root,
                         ingress_proof.data_size,
                         ingress_proof.recover_signer()
                     )

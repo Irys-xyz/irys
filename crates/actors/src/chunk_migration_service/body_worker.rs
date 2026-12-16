@@ -1019,7 +1019,7 @@ impl SubmoduleDrain {
                 &self.db,
                 self.ledger,
                 job.data_commitment,
-                job.data_tree_root,
+                job.data_root,
                 job.data_size,
                 tx_offset,
                 count,

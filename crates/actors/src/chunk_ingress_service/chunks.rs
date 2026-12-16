@@ -341,7 +341,7 @@ async fn write_chunk_to_assigned_modules(
                 warn!(
                     ?error,
                     storage_module = sm.id,
-                    data_root = ?chunk.data_tree_root,
+                    data_root = ?chunk.data_root,
                     tx_offset = %chunk.tx_offset,
                     "Skipping storage module whose writeable offsets could not be resolved"
                 );
@@ -358,7 +358,7 @@ async fn write_chunk_to_assigned_modules(
             target: "irys::mempool::chunk_ingress",
             "Writing chunk with offset {} for data_root {} to sm {}",
             &chunk.tx_offset,
-            &chunk.data_tree_root,
+            &chunk.data_root,
             &sm.id
         );
         match sm.write_data_chunk_queued(chunk).await {
@@ -370,7 +370,7 @@ async fn write_chunk_to_assigned_modules(
             Err(error) => {
                 error!(
                     "Failed to write chunk data_root {:?} tx_offset {} to storage_module {}: {:?}",
-                    chunk.data_tree_root, chunk.tx_offset, sm.id, error
+                    chunk.data_root, chunk.tx_offset, sm.id, error
                 );
                 return Err(ChunkIngressError::Critical(
                     CriticalChunkIngressError::Other(format!(
@@ -396,7 +396,7 @@ async fn write_chunk_to_assigned_modules(
         // post-write steps; the in-flight owner may be data sync, which does
         // not broadcast.
         debug!(
-            data_root = %chunk.data_tree_root,
+            data_root = %chunk.data_root,
             tx_offset = %chunk.tx_offset,
             "chunk placement already in flight; retry remains enabled"
         );
@@ -442,7 +442,7 @@ fn enqueue_chunk_to_assigned_modules(
                 warn!(
                     ?error,
                     storage_module = sm.id,
-                    data_root = ?chunk.data_tree_root,
+                    data_root = ?chunk.data_root,
                     tx_offset = %chunk.tx_offset,
                     "Skipping storage module whose writeable offsets could not be resolved"
                 );
@@ -459,7 +459,7 @@ fn enqueue_chunk_to_assigned_modules(
             record_module_write_skipped();
             debug!(
                 storage_module = sm.id,
-                data_root = %chunk.data_tree_root,
+                data_root = %chunk.data_root,
                 tx_offset = %chunk.tx_offset,
                 "storage module at its pending-memory ceiling; leaving the body to data sync"
             );
@@ -482,7 +482,7 @@ fn enqueue_chunk_to_assigned_modules(
             Err(error) => {
                 error!(
                     "Failed to queue chunk data_root {:?} tx_offset {} on storage_module {}: {:?}",
-                    chunk.data_tree_root, chunk.tx_offset, sm.id, error
+                    chunk.data_root, chunk.tx_offset, sm.id, error
                 );
                 return Err(ChunkIngressError::Critical(
                     CriticalChunkIngressError::Other(format!(
@@ -504,7 +504,7 @@ fn enqueue_chunk_to_assigned_modules(
     }
     if in_flight {
         debug!(
-            data_root = %chunk.data_tree_root,
+            data_root = %chunk.data_root,
             tx_offset = %chunk.tx_offset,
             "chunk placement already in flight; retry remains enabled"
         );
@@ -664,7 +664,7 @@ impl ChunkIngressServiceInner {
         if chunk_len_u64 > chunk_size {
             warn!(
                 "Dropping pre-header chunk for {} at offset {}: bytes.len() {} exceeds chunk_size {}",
-                &chunk.data_tree_root,
+                &chunk.data_root,
                 &chunk.tx_offset,
                 chunk.bytes.len(),
                 chunk_size
@@ -675,7 +675,7 @@ impl ChunkIngressServiceInner {
         if chunk.data_path.0.len() > preheader_data_path_max_bytes {
             warn!(
                 "Dropping pre-header chunk for {} at offset {}: data_path too large ({} > {})",
-                &chunk.data_tree_root,
+                &chunk.data_root,
                 &chunk.tx_offset,
                 chunk.data_path.0.len(),
                 preheader_data_path_max_bytes
@@ -687,11 +687,7 @@ impl ChunkIngressServiceInner {
             let max_offset = chunk.max_valid_offset(chunk_size);
             warn!(
                 "Dropping pre-header chunk for {} at offset {}: tx_offset {} exceeds max valid offset {:?} for data_size {}",
-                &chunk.data_tree_root,
-                &chunk.tx_offset,
-                *chunk.tx_offset,
-                max_offset,
-                chunk.data_size
+                &chunk.data_root, &chunk.tx_offset, *chunk.tx_offset, max_offset, chunk.data_size
             );
             return Err(AdvisoryChunkIngressError::PreHeaderInvalidOffset(format!(
                 "tx_offset {} exceeds max valid offset {:?} for data_size {}",
@@ -715,7 +711,7 @@ impl ChunkIngressServiceInner {
         role: PendingDrainRole,
         kind: &'static str,
     ) -> Result<bool, IngressFailure> {
-        let data_root = chunk.data_tree_root;
+        let data_root = chunk.data_root;
         let tx_offset = chunk.tx_offset;
         let mut pending = self.pending_chunks.write().await;
         let current = pending
@@ -759,7 +755,7 @@ impl ChunkIngressServiceInner {
         Ok(false)
     }
 
-    /// Re-ingress chunks popped for one data root.
+    /// Re-ingress chunks popped for one data commitment.
     ///
     /// A pre-commit error puts the chunk back and schedules another drain: the
     /// uploader will not resend a body that was already parked. A validation
@@ -907,7 +903,7 @@ impl ChunkIngressServiceInner {
         schedule_pending_drain_retry(self.service_senders.clone(), data_commitment);
     }
 
-    #[instrument(level = "info", skip_all, err(Debug), fields(chunk.data_root = ?chunk.data_tree_root, chunk.tx_offset = ?chunk.tx_offset))]
+    #[instrument(level = "info", skip_all, err(Debug), fields(chunk.data_root = ?chunk.data_root, chunk.tx_offset = ?chunk.tx_offset))]
     pub(crate) async fn handle_chunk_ingress_message(
         &self,
         chunk: UnpackedChunk,
@@ -939,7 +935,7 @@ impl ChunkIngressServiceInner {
         let chunk_size = self.config.consensus.chunk_size;
 
         info!(
-            chunk.data_root = ?chunk.data_tree_root,
+            chunk.data_root = ?chunk.data_root,
             chunk.tx_offset = %chunk.tx_offset,
             chunk.data_size = chunk.data_size,
             "Processing chunk"
@@ -985,7 +981,7 @@ impl ChunkIngressServiceInner {
             .map_err(|e| {
                 error!(
                     "Database error fetching cached data_root for chunk data_root {:?} tx_offset {}: {:?}",
-                    chunk.data_tree_root, chunk.tx_offset, e
+                    chunk.data_root, chunk.tx_offset, e
                 );
                 CriticalChunkIngressError::DatabaseError
             })?;
@@ -1134,7 +1130,7 @@ impl ChunkIngressServiceInner {
             Err(e) => {
                 error!(
                     "Failed to queue chunk cache write for data_root {:?} tx_offset {}: {:?}",
-                    chunk.data_tree_root, chunk.tx_offset, e
+                    chunk.data_root, chunk.tx_offset, e
                 );
                 return Err(CriticalChunkIngressError::DatabaseError.into());
             }
@@ -1156,7 +1152,7 @@ impl ChunkIngressServiceInner {
             Err(error) => {
                 error!(
                     %error,
-                    data_root = %chunk.data_tree_root,
+                    data_root = %chunk.data_root,
                     tx_offset = %chunk.tx_offset,
                     "Chunk cache batch failed"
                 );
@@ -1249,7 +1245,7 @@ impl ChunkIngressServiceInner {
             })?;
 
         // Gossip the chunk before moving onto ingress proof checks
-        let chunk_data_root = chunk.data_tree_root;
+        let chunk_data_root = chunk.data_root;
         let chunk_tx_offset = chunk.tx_offset;
         let gossip_broadcast_message =
             GossipBroadcastMessageV2::chunk(chunk, &geometry).with_chunk_mode(mode);
@@ -1293,7 +1289,7 @@ impl ChunkIngressServiceInner {
 
         // The count check and the insert share one write lock so concurrent
         // ingress cannot exceed the per-item cap.
-        let data_root = chunk.data_tree_root;
+        let data_root = chunk.data_root;
         let tx_offset = chunk.tx_offset;
         let during_drain = self
             .park_pending_chunk(
@@ -1771,7 +1767,7 @@ impl IngressProofReadinessContext {
                 let retry_sender = self.service_senders.chunk_ingress.clone();
                 let generation_state = self.ingress_proof_generation_state.clone();
                 let storage_modules = self.storage_modules_guard.clone();
-                let expected_root = cdr.data_tree_root;
+                let expected_root = cdr.data_root;
                 let runtime_handle = tokio::runtime::Handle::current();
                 let generate = move || match prepare_upload_proof_material(
                     &block_tree_read_guard,
@@ -2000,7 +1996,7 @@ pub(crate) fn verify_anchored_chunk(
         error!(
             "Error: {:?}. Invalid data_size for data_root: {:?}. got 0 bytes",
             CriticalChunkIngressError::InvalidDataSize,
-            chunk.data_tree_root,
+            chunk.data_root,
         );
         return Err(CriticalChunkIngressError::InvalidDataSize);
     }
@@ -2270,7 +2266,7 @@ pub(super) fn revalidate_upload_range(
     storage_modules: &StorageModulesReadGuard,
     tx_id: H256,
     data_commitment: DataCommitment,
-    expected_root: irys_types::DataTreeRoot,
+    expected_root: irys_types::DataRoot,
     data_size: u64,
     chunk_start: u32,
     chunk_end: u32,
@@ -2280,7 +2276,7 @@ pub(super) fn revalidate_upload_range(
         .map_err(|error| IngressProofGenerationError::GenerationFailed(error.to_string()))?
         .ok_or(IngressProofGenerationError::DataRootUnavailable)?;
     if !cached.txid_set.contains(&tx_id)
-        || cached.data_tree_root != expected_root
+        || cached.data_root != expected_root
         || cached.data_size != data_size
     {
         return Err(IngressProofGenerationError::DataRootUnavailable);
@@ -2365,7 +2361,7 @@ fn reusable_upload_ingress_root(
     tx_id: H256,
     data_commitment: DataCommitment,
     signer: irys_types::IrysAddress,
-    expected_root: irys_types::DataTreeRoot,
+    expected_root: irys_types::DataRoot,
     data_size: u64,
     chunk_start: u32,
     chunk_end: u32,
@@ -2385,7 +2381,7 @@ fn reusable_upload_ingress_root(
             return Ok(None);
         };
         if !cached.txid_set.contains(&tx_id)
-            || cached.data_tree_root != expected_root
+            || cached.data_root != expected_root
             || cached.data_size != data_size
         {
             return Ok(None);
@@ -2399,7 +2395,7 @@ fn reusable_upload_ingress_root(
             }
             for compact in irys_database::ingress_proofs_by_tx_signer(tx, source_tx_id, signer)? {
                 let source = &compact.proof;
-                if source.data_tree_root == expected_root
+                if source.data_root == expected_root
                     && source.data_size == data_size
                     && source.chunk_start == chunk_start
                     && source.chunk_end == chunk_end
@@ -2432,7 +2428,7 @@ fn prepare_upload_proof_material(
     storage_modules: &StorageModulesReadGuard,
     tx_id: H256,
     data_commitment: DataCommitment,
-    expected_root: irys_types::DataTreeRoot,
+    expected_root: irys_types::DataRoot,
     data_size: u64,
     chunk_start: u32,
     chunk_end: u32,
@@ -2525,7 +2521,7 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
     storage_modules: &StorageModulesReadGuard,
     tx_id: H256,
     data_commitment: DataCommitment,
-    expected_root: irys_types::DataTreeRoot,
+    expected_root: irys_types::DataRoot,
     data_size: u64,
     chunk_start: u32,
     chunk_end: u32,
@@ -2680,7 +2676,7 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
         .view_cache_eyre(|read_tx| {
             irys_database::cached_data_root_by_commitment(read_tx, data_commitment)
         })?
-        .ok_or_else(|| eyre::eyre!("Data root {data_commitment} is not cached"))?;
+        .ok_or_else(|| eyre::eyre!("Data commitment {data_commitment} is not cached"))?;
     let geometry = signer.data_tree_geometry;
     eyre::ensure!(
         chunk_start < chunk_end && chunk_end <= geometry.chunk_count(cached_data_root.data_size)?,
@@ -2731,13 +2727,13 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
         .latest_canonical_block_height()
         .unwrap_or(tip_height)
         .max(tip_height);
-    let data_tree_root = cached_data_root.data_tree_root;
+    let data_root = cached_data_root.data_root;
     let data_size = cached_data_root.data_size;
     let remember_root = |root| {
         generation_state.remember_finished_ingress_root(
             tx_id,
             data_commitment,
-            data_tree_root,
+            data_root,
             data_size,
             chunk_start,
             chunk_end,
@@ -2772,7 +2768,7 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
     let proof = irys_types::ingress::generate_ingress_proof_from_root(
         &signer,
         tx_id,
-        data_tree_root,
+        data_root,
         data_size,
         chunk_start,
         chunk_end,
@@ -2856,7 +2852,7 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
     Ok((proof, store_outcome))
 }
 
-/// Wait before redraining a data root after a pre-commit error or a chunk
+/// Wait before redraining a data commitment after a pre-commit error or a chunk
 /// that arrived while the root was draining. One delay keeps a persistent
 /// miss from spinning the control plane.
 const PENDING_DRAIN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -2903,7 +2899,7 @@ mod tests {
         pub(super) static MODULE_WRITE_OBSERVER: std::cell::RefCell<Option<
             std::sync::Arc<std::sync::atomic::AtomicUsize>
         >> = const { std::cell::RefCell::new(None) };
-        /// Optional counter incremented before each cached-data-root row read.
+        /// Optional counter incremented before each cached-data-commitment row read.
         pub(super) static CACHE_ROW_READ_OBSERVER: std::cell::RefCell<Option<
             std::sync::Arc<std::sync::atomic::AtomicUsize>
         >> = const { std::cell::RefCell::new(None) };
@@ -2929,7 +2925,7 @@ mod tests {
     use irys_database::{DatabaseProviderTestExt as _, complete_ingress_chunk_roots};
     use irys_types::TxChunkOffset;
     use irys_types::UnixTimestamp;
-    use irys_types::{Base64, DataLedger, DataTreeRoot, SealedBlock};
+    use irys_types::{Base64, DataLedger, DataRoot, SealedBlock};
 
     fn readiness_test_commitment(index: usize) -> DataCommitment {
         let mut bytes = [0_u8; 32];
@@ -2991,7 +2987,7 @@ mod tests {
             true,
             1,
             &[],
-            DataTreeRoot(H256::random()),
+            DataRoot(H256::random()),
             64,
             &[],
         )?;
@@ -3254,7 +3250,7 @@ mod tests {
             block_set,
             expiry_height,
             cached_at: UnixTimestamp::from_secs(0),
-            data_tree_root: Default::default(),
+            data_root: Default::default(),
         }
     }
 
@@ -3271,7 +3267,7 @@ mod tests {
         let tmp = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("upload-root-copy-index")
             .build();
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(0x63));
+        let data_root = DataRoot(H256::repeat_byte(0x63));
         let data_size = 64;
         let (inner, _receivers, commitment) = hot_generation_promotion_fixture(
             &tmp,
@@ -3279,7 +3275,7 @@ mod tests {
             false,
             1,
             &[],
-            data_tree_root,
+            data_root,
             data_size,
             &[0, 1],
         )?;
@@ -3294,7 +3290,7 @@ mod tests {
         let copied_root = irys_types::IngressRoot(H256::repeat_byte(0x64));
         let mut source_proof = IngressProof::default();
         source_proof.tx_id = source_tx;
-        source_proof.data_tree_root = data_tree_root;
+        source_proof.data_root = data_root;
         source_proof.data_size = data_size;
         source_proof.chunk_end = 2;
         source_proof.ingress_root = copied_root;
@@ -3342,7 +3338,7 @@ mod tests {
                 target_tx,
                 commitment,
                 signer,
-                data_tree_root,
+                data_root,
                 data_size,
                 0,
                 2,
@@ -3550,7 +3546,7 @@ mod tests {
         let data_root = H256::random();
         let data_tx = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 5,
                 ..Default::default()
             },
@@ -3563,7 +3559,7 @@ mod tests {
             0,
         )?;
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 5,
             data_path: vec![4, 3, 2, 1].into(),
             bytes: vec![0, 1, 2, 3, 4].into(),
@@ -3619,7 +3615,7 @@ mod tests {
         let data: Vec<u8> = (0..96_u8).collect();
         let (data_root, proofs) = data_tree_with_proofs(&data)?;
         let last_chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 96,
             data_path: proofs[2].clone().into(),
             bytes: data[64..96].to_vec().into(),
@@ -3679,7 +3675,7 @@ mod tests {
         let proofs = (0..tree.chunk_count())
             .map(|chunk_index| tree.chunk_proof(chunk_index))
             .collect::<Result<_, _>>()?;
-        Ok((H256(*tree.data_tree_root().as_bytes()), proofs))
+        Ok((H256(*tree.data_root().as_bytes()), proofs))
     }
 
     /// A known header fixes the length of each chunk. A body that is not
@@ -3697,7 +3693,7 @@ mod tests {
         let mut nine_bytes = data[32..40].to_vec();
         nine_bytes.push(0);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 40,
             data_path: proofs[1].clone().into(),
             bytes: nine_bytes.into(),
@@ -3758,7 +3754,7 @@ mod tests {
         let chunk_of = |data_size: u64, chunk_index: u32| {
             let start = chunk_index as usize * 32;
             UnpackedChunk {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size,
                 data_path: proofs[chunk_index as usize].clone().into(),
                 bytes: data[start..start + 32].to_vec().into(),
@@ -3852,7 +3848,7 @@ mod tests {
         for (chunk_index, proof) in proofs.iter().enumerate() {
             let start = chunk_index * 32;
             let chunk = UnpackedChunk {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: PREFIX_DATA_SIZE,
                 data_path: proof.clone().into(),
                 bytes: data[start..start + 32].to_vec().into(),
@@ -3885,7 +3881,7 @@ mod tests {
         let error = inner
             .handle_chunk_ingress_message(
                 UnpackedChunk {
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                     data_size: PREFIX_DATA_SIZE,
                     data_path: forged_proof.into(),
                     bytes: data[64..96].to_vec().into(),
@@ -3939,7 +3935,7 @@ mod tests {
         let (data_root, proofs) = data_tree_with_proofs(&data)?;
         insert_cached_data_root(&inner.irys_db, data_root, 64);
         let unknown_size_chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 96,
             data_path: proofs[2].clone().into(),
             bytes: data[64..96].to_vec().into(),
@@ -4047,7 +4043,7 @@ mod tests {
         storage_module.force_sync_pending_chunks()?;
         let data_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 64,
                 ..Default::default()
             },
@@ -4086,7 +4082,7 @@ mod tests {
         data_commitment: DataCommitment,
     ) -> eyre::Result<()> {
         use irys_database::{
-            delete_cached_chunks_by_data_root, delete_ingress_chunk_roots_by_commitment,
+            delete_cached_chunks_by_data_commitment, delete_ingress_chunk_roots_by_commitment,
             tables::{CachedDataRoots, IngressProofs},
         };
 
@@ -4096,7 +4092,7 @@ mod tests {
                     tx.delete::<IngressProofs>(tx_id, None)?;
                 }
             }
-            delete_cached_chunks_by_data_root(tx, data_commitment)?;
+            delete_cached_chunks_by_data_commitment(tx, data_commitment)?;
             delete_ingress_chunk_roots_by_commitment(tx, data_commitment)?;
             tx.delete::<CachedDataRoots>(data_commitment, None)?;
             Ok(())
@@ -4161,7 +4157,7 @@ mod tests {
         let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4232,7 +4228,7 @@ mod tests {
         let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
         let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
         let mut chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4336,7 +4332,7 @@ mod tests {
             place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4404,7 +4400,7 @@ mod tests {
         let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4479,7 +4475,7 @@ mod tests {
             place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4532,7 +4528,7 @@ mod tests {
             place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4615,7 +4611,7 @@ mod tests {
         let data: Vec<u8> = (0..64_u8).collect();
         let (data_root, proofs) = data_tree_with_proofs(&data)?;
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4680,7 +4676,7 @@ mod tests {
         let (data_root, proofs) = data_tree_with_proofs(&data)?;
         let data_commitment = size_key(data_root, 64);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4765,7 +4761,7 @@ mod tests {
         let (_storage_module, data, data_root, proofs) =
             place_upload_without_cache_row(&mut inner)?;
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4848,7 +4844,7 @@ mod tests {
         let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4909,14 +4905,14 @@ mod tests {
         let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         inner.pending_chunks.write().await.park(UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[0].clone().into(),
             bytes: data[0..32].to_vec().into(),
             tx_offset: TxChunkOffset::from(0),
         });
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -4999,7 +4995,7 @@ mod tests {
             place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         let honest = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -5049,7 +5045,7 @@ mod tests {
             place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -5204,7 +5200,7 @@ mod tests {
         let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -5250,7 +5246,7 @@ mod tests {
         let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
         let data_commitment = size_key(data_root, 64);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -5312,7 +5308,7 @@ mod tests {
         let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
         let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -5368,7 +5364,7 @@ mod tests {
                 Arc::clone(&second_module),
             ])));
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -5438,7 +5434,7 @@ mod tests {
         let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
         let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -5487,7 +5483,7 @@ mod tests {
         let mut wrong_bytes = data[32..64].to_vec();
         wrong_bytes[0] ^= 1;
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             data_path: proofs[1].clone().into(),
             bytes: wrong_bytes.into(),
@@ -5689,7 +5685,7 @@ mod tests {
         let data_root = H256::random();
         let data_tx = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 5,
                 ..Default::default()
             },
@@ -5702,7 +5698,7 @@ mod tests {
             0,
         )?;
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 5,
             data_path: vec![4, 3, 2, 1].into(),
             bytes: vec![0, 1, 2, 3, 4].into(),
@@ -5798,7 +5794,7 @@ mod tests {
             &tokio::runtime::Handle::current(),
         );
         let chunk = valid_single_chunk(vec![9_u8; 32]);
-        insert_cached_data_root(&inner.irys_db, chunk.data_tree_root.0, chunk.data_size);
+        insert_cached_data_root(&inner.irys_db, chunk.data_root.0, chunk.data_size);
         let storage_module = Arc::new(StorageModule::new(
             &StorageModuleInfo {
                 id: 0,
@@ -5819,7 +5815,7 @@ mod tests {
         storage_module.force_sync_pending_chunks()?;
         let data_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: chunk.data_tree_root,
+                data_root: chunk.data_root,
                 data_size: chunk.data_size,
                 ..Default::default()
             },
@@ -5897,7 +5893,7 @@ mod tests {
             .build();
         let (inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
         let chunk = valid_single_chunk(vec![7_u8; 32]);
-        let data_root = chunk.data_tree_root;
+        let data_root = chunk.data_root;
         let data_key = chunk.data_commitment(&irys_types::data_tree::Geometry::TESTING);
         let tx_offset = chunk.tx_offset;
         insert_cached_data_root(&inner.irys_db, data_root.0, chunk.data_size);
@@ -5945,14 +5941,14 @@ mod tests {
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let drained = valid_single_chunk(vec![7_u8; 32]);
-        let data_root = drained.data_tree_root;
+        let data_root = drained.data_root;
         let data_key = drained.data_commitment(&irys_types::data_tree::Geometry::TESTING);
         insert_cached_data_root(&inner.irys_db, data_root.0, drained.data_size);
         {
             let mut pending = inner.pending_chunks.write().await;
             for offset in 1..=cap as u32 {
                 pending.park(UnpackedChunk {
-                    data_tree_root: data_root,
+                    data_root,
                     data_size: drained.data_size,
                     data_path: Default::default(),
                     bytes: vec![offset as u8].into(),
@@ -6003,20 +5999,20 @@ mod tests {
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let drained = valid_single_chunk(vec![7_u8; 32]);
-        let data_root = drained.data_tree_root;
+        let data_root = drained.data_root;
         let data_key = drained.data_commitment(&irys_types::data_tree::Geometry::TESTING);
         insert_cached_data_root(&inner.irys_db, data_root.0, drained.data_size);
         {
             let mut pending = inner.pending_chunks.write().await;
             pending.park(UnpackedChunk {
-                data_tree_root: data_root,
+                data_root,
                 data_size: drained.data_size,
                 data_path: Default::default(),
                 bytes: vec![1_u8].into(),
                 tx_offset: TxChunkOffset::from(0),
             });
             pending.park(UnpackedChunk {
-                data_tree_root: data_root,
+                data_root,
                 data_size: drained.data_size,
                 data_path: Default::default(),
                 bytes: vec![2_u8].into(),
@@ -6070,7 +6066,7 @@ mod tests {
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let incoming = valid_chunk_with(CLAIMED_DATA_SIZE as usize, cap as u32, 0x55);
-        let data_root = incoming.data_tree_root.0;
+        let data_root = incoming.data_root.0;
         park_offsets(&inner, data_root, 0x55, 0..cap as u32).await;
         let (popped, _ticket) = pop_for_drain(&inner, data_root).await;
 
@@ -6166,7 +6162,7 @@ mod tests {
         let cap = 4_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let incoming = valid_chunk_with(CLAIMED_DATA_SIZE as usize, 0, 0x5A);
-        let data_root = incoming.data_tree_root.0;
+        let data_root = incoming.data_root.0;
         park_offsets(&inner, data_root, 0x5A, [0_u32]).await;
         let (popped, ticket) = pop_for_drain(&inner, data_root).await;
         inner
@@ -6218,7 +6214,7 @@ mod tests {
         let cap = 4_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let incoming = valid_chunk_with(CLAIMED_DATA_SIZE as usize, 1, 0xC1);
-        let data_root = incoming.data_tree_root.0;
+        let data_root = incoming.data_root.0;
         park_offsets(&inner, data_root, 0xC1, [0_u32]).await;
         let (popped, ticket) = pop_for_drain(&inner, data_root).await;
         inner
@@ -6263,7 +6259,7 @@ mod tests {
         let cap = 4_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let first_arrival = valid_chunk_with(CLAIMED_DATA_SIZE as usize, 1, 0xA7);
-        let data_root = first_arrival.data_tree_root.0;
+        let data_root = first_arrival.data_root.0;
         inner.pending_chunks.write().await.park(valid_chunk_with(
             CLAIMED_DATA_SIZE as usize,
             0,
@@ -6384,7 +6380,7 @@ mod tests {
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let popped = valid_chunk_with(CLAIMED_DATA_SIZE as usize, 0, 0x66);
-        let data_root = popped.data_tree_root.0;
+        let data_root = popped.data_root.0;
         insert_cached_data_root(&inner.irys_db, data_root, 32);
         park_offsets(&inner, data_root, 0x66, 0..=1).await;
         let popped_bytes = popped.bytes.clone();
@@ -6439,9 +6435,7 @@ mod tests {
         // chunk_size in the test config is 32. 224 bytes covers offsets 0..=6.
         let data_size = 224_u64;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = valid_chunk_with(data_size as usize, 0, 0x77)
-            .data_tree_root
-            .0;
+        let data_root = valid_chunk_with(data_size as usize, 0, 0x77).data_root.0;
         {
             let mut pending = inner.pending_chunks.write().await;
             for offset in 0..cap as u32 {
@@ -6506,9 +6500,7 @@ mod tests {
         let total = cap + extra;
         let data_size = 224_u64;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
-        let data_root = valid_chunk_with(data_size as usize, 0, 0x79)
-            .data_tree_root
-            .0;
+        let data_root = valid_chunk_with(data_size as usize, 0, 0x79).data_root.0;
         {
             let mut pending = inner.pending_chunks.write().await;
             for offset in 0..cap as u32 {
@@ -6572,7 +6564,7 @@ mod tests {
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let first = valid_chunk_with(CLAIMED_DATA_SIZE as usize, 0, 0x88);
         let second = valid_chunk_with(CLAIMED_DATA_SIZE as usize, 1, 0x88);
-        let data_root = first.data_tree_root.0;
+        let data_root = first.data_root.0;
         {
             let mut pending = inner.pending_chunks.write().await;
             pending.park(first.clone());
@@ -6714,7 +6706,7 @@ mod tests {
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let data_root = valid_chunk_with(CLAIMED_DATA_SIZE as usize, 0, 0x99)
-            .data_tree_root
+            .data_root
             .0;
         park_offsets(&inner, data_root, 0x99, 0..cap as u32).await;
 
@@ -6760,7 +6752,7 @@ mod tests {
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let popped = valid_chunk_with(CLAIMED_DATA_SIZE as usize, 0, 0xAA);
-        let data_root = popped.data_tree_root.0;
+        let data_root = popped.data_root.0;
         park_offsets(&inner, data_root, 0xAA, [1_u32]).await;
         let popped_bytes = popped.bytes.clone();
 
@@ -6804,7 +6796,7 @@ mod tests {
         let cap = 2_usize;
         let (inner, mut receivers) = test_ingress_inner(&tmp, cap, cap);
         let incoming = valid_chunk_with(CLAIMED_DATA_SIZE as usize, 2, 0xBB);
-        let data_root = incoming.data_tree_root.0;
+        let data_root = incoming.data_root.0;
         park_offsets(&inner, data_root, 0xBB, 0..cap as u32).await;
 
         let err = inner
@@ -6863,7 +6855,7 @@ mod tests {
     fn size_key(data_root: H256, data_size: u64) -> DataCommitment {
         irys_types::data_tree::data_commitment(
             &irys_types::data_tree::Geometry::TESTING,
-            DataTreeRoot(data_root),
+            DataRoot(data_root),
             data_size,
         )
     }
@@ -6875,7 +6867,7 @@ mod tests {
 
     fn chunk_with(data_root: H256, offset: u32, byte: u8, data_size: u64) -> UnpackedChunk {
         UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size,
             data_path: Default::default(),
             bytes: vec![byte].into(),
@@ -6893,7 +6885,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(offset, data_path)| UnpackedChunk {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size,
                 data_path: data_path.into(),
                 bytes: data[offset * 32..(offset + 1) * 32].to_vec().into(),
@@ -6914,7 +6906,7 @@ mod tests {
         let start = offset as usize * 32;
         let end = std::cmp::min(start + 32, data.len());
         UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: data_size as u64,
             data_path: proofs[offset as usize].clone().into(),
             bytes: data[start..end].to_vec().into(),
@@ -6931,7 +6923,7 @@ mod tests {
         let mut pending = inner.pending_chunks.write().await;
         for offset in offsets {
             let chunk = valid_chunk_with(CLAIMED_DATA_SIZE as usize, offset, seed);
-            assert_eq!(chunk.data_tree_root.0, data_root);
+            assert_eq!(chunk.data_root.0, data_root);
             pending.park(chunk);
         }
     }
@@ -6996,7 +6988,7 @@ mod tests {
             .build();
         let (inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256([0x11; 32])),
+            data_root: DataRoot(H256([0x11; 32])),
             data_size: 33,
             data_path: Default::default(),
             bytes: vec![1_u8; 33].into(),
@@ -7028,13 +7020,13 @@ mod tests {
             .build();
         let (inner, _receivers) = test_ingress_inner(&tmp, 2, 2);
         let incoming = valid_chunk_with(CLAIMED_DATA_SIZE as usize, 2, 0x22);
-        let data_root = incoming.data_tree_root.0;
+        let data_root = incoming.data_root.0;
         insert_cached_data_root(&inner.irys_db, data_root, 10);
         {
             let mut pending = inner.pending_chunks.write().await;
             for offset in 0..2_u32 {
                 pending.park(UnpackedChunk {
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                     data_size: 20,
                     data_path: Default::default(),
                     bytes: vec![offset as u8].into(),
@@ -7149,7 +7141,7 @@ mod tests {
         let (data_root, proofs) = data_tree_with_proofs(&data).expect("valid data tree");
         insert_cached_data_root(&inner.irys_db, data_root, 64);
         let mut incoming = UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 96,
             data_path: proofs[1].clone().into(),
             bytes: data[32..64].to_vec().into(),
@@ -7232,7 +7224,7 @@ mod tests {
             Some(&honest)
         );
 
-        insert_cached_data_root(&inner.irys_db, honest.data_tree_root.0, honest.data_size);
+        insert_cached_data_root(&inner.irys_db, honest.data_root.0, honest.data_size);
         inner.process_pending_chunks_for_root(commitment).await;
         assert!(inner.pending_chunks.read().await.get(&commitment).is_none());
         inner.irys_db.view_cache_eyre(|tx| {
@@ -7331,7 +7323,7 @@ mod tests {
         let (inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
         // 64 bytes is two chunks of 32, so offset 1 is the last valid offset.
         let incoming = valid_chunk_with(64, 1, 0xC5);
-        let data_root = incoming.data_tree_root.0;
+        let data_root = incoming.data_root.0;
 
         inner
             .handle_chunk_ingress_message(
@@ -7388,7 +7380,7 @@ mod tests {
             &tokio::runtime::Handle::current(),
         );
         let chunk = valid_single_chunk(vec![7_u8; 32]);
-        insert_cached_data_root(&inner.irys_db, chunk.data_tree_root.0, chunk.data_size);
+        insert_cached_data_root(&inner.irys_db, chunk.data_root.0, chunk.data_size);
 
         inner
             .ingest_chunk(
@@ -7419,14 +7411,14 @@ mod tests {
             .prefix("hot-generation-complete-upload")
             .build();
         let data: Vec<u8> = (0..256_u16).map(|byte| byte as u8).collect();
-        let (data_tree_root, proofs) = data_tree_with_proofs(&data)?;
+        let (data_root, proofs) = data_tree_with_proofs(&data)?;
         let (mut inner, mut receivers, _data_commitment) = hot_generation_promotion_fixture(
             &tmp,
             false,
             false,
             1,
             &[],
-            DataTreeRoot(data_tree_root),
+            DataRoot(data_root),
             data.len() as u64,
             &[],
         )?;
@@ -7444,7 +7436,7 @@ mod tests {
             inner
                 .handle_chunk_ingress_message(
                     UnpackedChunk {
-                        data_tree_root: DataTreeRoot(data_tree_root),
+                        data_root: DataRoot(data_root),
                         data_size: data.len() as u64,
                         data_path: proofs[chunk_index as usize].clone().into(),
                         bytes: data[start..start + 32].to_vec().into(),
@@ -7527,7 +7519,7 @@ mod tests {
             .prefix("hot-generation-covered-upload")
             .build();
         let data: Vec<u8> = (0..64_u8).collect();
-        let (data_tree_root, proofs) = data_tree_with_proofs(&data)?;
+        let (data_root, proofs) = data_tree_with_proofs(&data)?;
         let remote_signers = [
             irys_types::IrysAddress::random(),
             irys_types::IrysAddress::random(),
@@ -7538,7 +7530,7 @@ mod tests {
             false,
             2,
             &remote_signers,
-            DataTreeRoot(data_tree_root),
+            DataRoot(data_root),
             data.len() as u64,
             &[0],
         )?;
@@ -7564,7 +7556,7 @@ mod tests {
             for &remote in &remote_signers {
                 let mut proof = IngressProof::default();
                 proof.tx_id = tx_id;
-                proof.data_tree_root = DataTreeRoot(data_tree_root);
+                proof.data_root = DataRoot(data_root);
                 proof.data_size = data.len() as u64;
                 proof.chunk_end = 2;
                 proof.anchor = anchor;
@@ -7585,7 +7577,7 @@ mod tests {
         inner
             .handle_chunk_ingress_message(
                 UnpackedChunk {
-                    data_tree_root: DataTreeRoot(data_tree_root),
+                    data_root: DataRoot(data_root),
                     data_size: data.len() as u64,
                     data_path: proofs[1].clone().into(),
                     bytes: data[32..].to_vec().into(),
@@ -7643,20 +7635,20 @@ mod tests {
             false,
             1,
             &[],
-            DataTreeRoot(H256::random()),
+            DataRoot(H256::random()),
             64,
             &[],
         )?;
         let address = inner.config.irys_signer().address();
-        let (tx_id, data_tree_root) = inner.irys_db.view_cache_eyre(|tx| {
+        let (tx_id, data_root) = inner.irys_db.view_cache_eyre(|tx| {
             let cached = tx
                 .get::<CachedDataRoots>(data_commitment)?
                 .expect("cached root");
-            Ok((cached.txid_set[0], cached.data_tree_root))
+            Ok((cached.txid_set[0], cached.data_root))
         })?;
         let mut trigger = IngressProof::default();
         trigger.tx_id = tx_id;
-        trigger.data_tree_root = data_tree_root;
+        trigger.data_root = data_root;
         trigger.data_size = 64;
         trigger.chunk_start = 1;
         trigger.chunk_end = 2;
@@ -7742,21 +7734,21 @@ mod tests {
             false,
             1,
             &[],
-            DataTreeRoot(H256::random()),
+            DataRoot(H256::random()),
             320,
             &[],
         )?;
         let address = inner.config.irys_signer().address();
-        let (tx_id, data_tree_root) = inner.irys_db.view_cache_eyre(|tx| {
+        let (tx_id, data_root) = inner.irys_db.view_cache_eyre(|tx| {
             let cached = tx
                 .get::<CachedDataRoots>(data_commitment)?
                 .expect("cached root");
-            Ok((cached.txid_set[0], cached.data_tree_root))
+            Ok((cached.txid_set[0], cached.data_root))
         })?;
         let make_proof = |chunk_start: u32, anchor_byte: u8| {
             let mut proof = IngressProof::default();
             proof.tx_id = tx_id;
-            proof.data_tree_root = data_tree_root;
+            proof.data_root = data_root;
             proof.data_size = 320;
             proof.chunk_start = chunk_start;
             proof.chunk_end = chunk_start + 1;
@@ -7841,20 +7833,20 @@ mod tests {
             false,
             1,
             &[],
-            DataTreeRoot(H256::random()),
+            DataRoot(H256::random()),
             64,
             &[],
         )?;
         let address = inner.config.irys_signer().address();
-        let (tx_id, data_tree_root) = inner.irys_db.view_cache_eyre(|tx| {
+        let (tx_id, data_root) = inner.irys_db.view_cache_eyre(|tx| {
             let cached = tx
                 .get::<CachedDataRoots>(data_commitment)?
                 .expect("cached root");
-            Ok((cached.txid_set[0], cached.data_tree_root))
+            Ok((cached.txid_set[0], cached.data_root))
         })?;
         let mut unknown = IngressProof::default();
         unknown.tx_id = tx_id;
-        unknown.data_tree_root = data_tree_root;
+        unknown.data_root = data_root;
         unknown.data_size = 64;
         unknown.chunk_end = 1;
         unknown.anchor = H256::repeat_byte(1);
@@ -7943,14 +7935,14 @@ mod tests {
             .prefix("hot-generation-contention")
             .build();
         let data: Vec<u8> = (0..96_u8).collect();
-        let (data_tree_root, proofs) = data_tree_with_proofs(&data)?;
+        let (data_root, proofs) = data_tree_with_proofs(&data)?;
         let (mut inner, mut receivers, data_commitment) = hot_generation_promotion_fixture(
             &tmp,
             false,
             false,
             1,
             &[],
-            DataTreeRoot(data_tree_root),
+            DataRoot(data_root),
             data.len() as u64,
             &[0, 1],
         )?;
@@ -7975,7 +7967,7 @@ mod tests {
         inner
             .handle_chunk_ingress_message(
                 UnpackedChunk {
-                    data_tree_root: DataTreeRoot(data_tree_root),
+                    data_root: DataRoot(data_root),
                     data_size: data.len() as u64,
                     data_path: proofs[2].clone().into(),
                     bytes: data[64..96].to_vec().into(),
@@ -8028,7 +8020,7 @@ mod tests {
             true,
             1,
             &[],
-            DataTreeRoot(H256::random()),
+            DataRoot(H256::random()),
             64,
             &[0],
         )?;
@@ -8080,7 +8072,7 @@ mod tests {
             true,
             1,
             &[],
-            DataTreeRoot(H256::random()),
+            DataRoot(H256::random()),
             64,
             &[0, 1],
         )?;
@@ -8122,19 +8114,19 @@ mod tests {
             false,
             1,
             &[],
-            DataTreeRoot(H256::random()),
+            DataRoot(H256::random()),
             64,
             &[0, 1],
         )?;
         let remote = irys_types::IrysAddress::random();
         let mut proof = IngressProof::default();
-        let (tx_id, data_tree_root) = inner.irys_db.view_cache_eyre(|tx| {
+        let (tx_id, data_root) = inner.irys_db.view_cache_eyre(|tx| {
             let cached = irys_database::cached_data_root_by_commitment(tx, data_commitment)?
                 .expect("fixture root");
-            Ok((cached.txid_set[0], cached.data_tree_root))
+            Ok((cached.txid_set[0], cached.data_root))
         })?;
         proof.tx_id = tx_id;
-        proof.data_tree_root = data_tree_root;
+        proof.data_root = data_root;
         proof.data_size = 64;
         proof.chunk_end = 2;
         proof.anchor = inner.block_tree_read_guard.read().get_canonical_chain().0[0].block_hash();
@@ -8178,7 +8170,7 @@ mod tests {
                 true,
                 1,
                 &[],
-                DataTreeRoot(H256::random()),
+                DataRoot(H256::random()),
                 64,
                 &[0, 1],
             )
@@ -8196,7 +8188,7 @@ mod tests {
             &inner.storage_modules_guard,
             cached.txid_set[0],
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8216,7 +8208,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8252,7 +8244,7 @@ mod tests {
                 true,
                 1,
                 &[],
-                DataTreeRoot(H256::random()),
+                DataRoot(H256::random()),
                 64,
                 &[0, 1],
             )
@@ -8271,7 +8263,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8290,7 +8282,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8343,7 +8335,7 @@ mod tests {
                 true,
                 1,
                 &[],
-                DataTreeRoot(H256::random()),
+                DataRoot(H256::random()),
                 64,
                 &[0, 1],
             )
@@ -8362,7 +8354,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8380,7 +8372,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8419,7 +8411,7 @@ mod tests {
                 true,
                 1,
                 &[],
-                DataTreeRoot(H256::random()),
+                DataRoot(H256::random()),
                 64,
                 &[0, 1],
             )
@@ -8438,7 +8430,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8457,7 +8449,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8490,7 +8482,7 @@ mod tests {
         assigned: bool,
         required_proof_count: u8,
         remote_stakers: &[irys_types::IrysAddress],
-        data_tree_root: DataTreeRoot,
+        data_root: DataRoot,
         data_size: u64,
         held_offsets: &[u32],
     ) -> eyre::Result<(
@@ -8534,7 +8526,7 @@ mod tests {
 
         let data_commitment = irys_types::data_tree::data_commitment(
             &config.data_tree_geometry(),
-            data_tree_root,
+            data_root,
             data_size,
         );
         let txid = H256::random();
@@ -8565,14 +8557,14 @@ mod tests {
                     block_set: vec![genesis.block_hash],
                     expiry_height: None,
                     cached_at: UnixTimestamp::now()?,
-                    data_tree_root,
+                    data_root,
                 },
             )?;
             for &chunk_index in held_offsets {
                 irys_database::cache_chunk(
                     cache_tx,
                     &UnpackedChunk {
-                        data_tree_root,
+                        data_root,
                         data_size,
                         data_path: Base64::default(),
                         bytes: Base64(vec![u8::try_from(chunk_index).unwrap_or(0); 32]),
@@ -8639,7 +8631,7 @@ mod tests {
             .epoch_snapshot = Arc::clone(&snapshot);
         let mut submit_tx = irys_types::DataTransactionHeader::default();
         submit_tx.id = txid;
-        submit_tx.data_tree_root = data_tree_root;
+        submit_tx.data_root = data_root;
         submit_tx.data_size = data_size;
         let mut block_transactions = irys_types::BlockTransactions::default();
         block_transactions
@@ -8736,11 +8728,11 @@ mod tests {
         inner.config = config.clone();
         inner.ingress_address = local_address;
 
-        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = DataRoot(H256::random());
         let data_size = 64;
         let data_commitment = irys_types::data_tree::data_commitment(
             &config.data_tree_geometry(),
-            data_tree_root,
+            data_root,
             data_size,
         );
         let txid = H256::random();
@@ -8754,14 +8746,14 @@ mod tests {
                     block_set: vec![H256::zero()],
                     expiry_height: None,
                     cached_at: UnixTimestamp::now()?,
-                    data_tree_root,
+                    data_root,
                 },
             )?;
             for chunk_index in 0..chunk_count {
                 irys_database::cache_chunk(
                     cache_tx,
                     &UnpackedChunk {
-                        data_tree_root,
+                        data_root,
                         data_size,
                         data_path: Base64::default(),
                         bytes: Base64(vec![u8::try_from(chunk_index).unwrap_or(0); 32]),
@@ -8834,7 +8826,7 @@ mod tests {
                     parent_chunks + u64::from(chunk_count);
                 let mut submit_tx = irys_types::DataTransactionHeader::default();
                 submit_tx.id = txid;
-                submit_tx.data_tree_root = data_tree_root;
+                submit_tx.data_root = data_root;
                 submit_tx.data_size = data_size;
                 transactions
                     .data_txs
@@ -8907,7 +8899,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8925,7 +8917,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8956,7 +8948,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -8974,7 +8966,7 @@ mod tests {
             &inner.storage_modules_guard,
             tx_id,
             data_commitment,
-            cached.data_tree_root,
+            cached.data_root,
             cached.data_size,
             0,
             2,
@@ -9407,7 +9399,7 @@ mod tests {
 
         let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size,
                 ..Default::default()
             },
@@ -9424,7 +9416,7 @@ mod tests {
         let data_size = bytes.len() as u64;
         let (data_root, proofs) = data_tree_with_proofs(&bytes).expect("one-chunk data tree");
         UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size,
             data_path: proofs[0].clone().into(),
             bytes: bytes.into(),
@@ -9471,7 +9463,7 @@ mod tests {
         for (ledger_offset, chunk) in (0_u64..).zip(chunks) {
             let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                 tx: DataTransactionHeaderV1 {
-                    data_tree_root: chunk.data_tree_root,
+                    data_root: chunk.data_root,
                     data_size: chunk.data_size,
                     ..Default::default()
                 },
@@ -9514,7 +9506,7 @@ mod tests {
 
     fn five_byte_chunk(byte: u8) -> UnpackedChunk {
         UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256::from([byte; 32])),
+            data_root: DataRoot(H256::from([byte; 32])),
             data_size: 5,
             data_path: vec![byte; 4].into(),
             bytes: vec![byte; 5].into(),
@@ -9672,7 +9664,7 @@ mod tests {
             std::sync::RwLock::new(vec![Arc::clone(&module)]),
         ));
         for chunk in chunks {
-            insert_cached_data_root(&inner.irys_db, chunk.data_tree_root.0, chunk.data_size);
+            insert_cached_data_root(&inner.irys_db, chunk.data_root.0, chunk.data_size);
         }
         (inner, receivers, module)
     }
@@ -9914,7 +9906,7 @@ mod tests {
         let geometry = inner.config.data_tree_geometry();
         let commitment = chunk.data_commitment(&geometry);
         let tx_offset = chunk.tx_offset;
-        insert_cached_data_root(&inner.irys_db, chunk.data_tree_root.0, chunk.data_size);
+        insert_cached_data_root(&inner.irys_db, chunk.data_root.0, chunk.data_size);
 
         let db = inner.irys_db.clone();
         let prune_key = commitment;

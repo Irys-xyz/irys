@@ -21,8 +21,8 @@ use tracing::info;
 ///
 /// Verifies on genesis:
 ///   - Shared offsets 0–2: data_root + path hashes preserved
-///   - Orphaned offsets 3–5: Uninitialized, genesis's unique data_roots cleared
-///   - Re-indexed offsets 3–5: peer's unique data_roots present after re-migration
+///   - Orphaned offsets 3–5: Uninitialized, genesis's unique data_commitments cleared
+///   - Re-indexed offsets 3–5: peer's unique data_commitments present after re-migration
 ///   - Supply state matches new canonical chain
 #[test_log::test(tokio::test)]
 async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
@@ -391,7 +391,7 @@ async fn heavy4_slow_network_partition_recovery() -> eyre::Result<()> {
     info!("Chain linkage verified across recovery boundary");
 
     // ── Common ancestor data preserved (offsets 0–2) ──
-    // Shared tx data_roots should still be indexed
+    // Shared tx data_commitments should still be indexed
     let shared_txs: Vec<(DataLedger, &DataTransaction)> = vec![
         (DataLedger::Submit, &shared_publish_tx),
         (DataLedger::OneYear, &shared_one_year_tx),

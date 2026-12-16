@@ -191,7 +191,7 @@ async fn promotion_validates_ingress_proof_anchor_and_edges() -> eyre::Result<()
     let too_old_ingress_proof = generate_ingress_proof(
         &genesis_signer,
         data_tx.header.id,
-        data_tx.header.data_tree_root,
+        data_tx.header.data_root,
         data_tx.header.data_size,
         0,
         config
@@ -216,7 +216,7 @@ async fn promotion_validates_ingress_proof_anchor_and_edges() -> eyre::Result<()
     let new_ingress_proof = generate_ingress_proof(
         &genesis_signer,
         data_tx.header.id,
-        data_tx.header.data_tree_root,
+        data_tx.header.data_root,
         data_tx.header.data_size,
         0,
         config
@@ -328,7 +328,7 @@ async fn run_ingress_proof_anchor_edge_case(
     let edge_case_ingress_proof = generate_ingress_proof(
         genesis_signer,
         edge_data_tx.header.id,
-        edge_data_tx.header.data_tree_root,
+        edge_data_tx.header.data_root,
         edge_data_tx.header.data_size,
         0,
         genesis_node

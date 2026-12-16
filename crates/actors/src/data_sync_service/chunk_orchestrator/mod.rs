@@ -20,7 +20,7 @@ use irys_domain::{
     WriteDataChunkError,
 };
 use irys_types::{
-    DataLedger, DataTreeRoot, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
+    DataLedger, DataRoot, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
     SendTraced as _, TxChunkOffset, UnpackedChunk, hardfork_config::DataLedgerLookup,
 };
 use nodit::interval::ii;
@@ -100,11 +100,11 @@ enum FetchMode {
 ///
 /// These are local progress blockers (not peer-delivery failures). Peers may
 /// have delivered the bytes; we still cannot place them until the underlying
-/// issue is repaired (e.g. SM data_root index rebuild).
+/// issue is repaired (e.g. SM data_commitment index rebuild).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkBlockReason {
     /// `write_data_chunk` failed because `DataRootInfosByDataRoot` has no entry
-    /// for the chunk's data_root. Needs index rebuild / backfill.
+    /// for the chunk's data_commitment. Needs index rebuild / backfill.
     MissingDataRootIndex,
 }
 
@@ -196,7 +196,7 @@ pub struct ChunkRequest {
     /// Placement captured immediately before this request was dispatched.
     /// A response is checked against this snapshot, while the live placement
     /// is read only to decide whether a reorg moved it.
-    pub(super) expected_placement: Option<(DataTreeRoot, TxChunkOffset, u64)>,
+    pub(super) expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
 }
 
 /// Result of one local-cache attempt for the offset `dispatch_next` popped.
@@ -2146,9 +2146,7 @@ impl ChunkOrchestrator {
                 .data_root_and_tx_offset_span(chunk_offset, chunk_offset)
         }) {
             Ok(placements) => placements.into_iter().next().flatten().map(
-                |(_commitment, data_tree_root, tx_offset, data_size)| {
-                    (data_tree_root, tx_offset, data_size)
-                },
+                |(_commitment, data_root, tx_offset, data_size)| (data_root, tx_offset, data_size),
             ),
             Err(error) if !use_ledger_offset => {
                 warn!(
@@ -2175,7 +2173,7 @@ impl ChunkOrchestrator {
 
         // Dual addressing:
         // - Assignees → ledger-offset (existing)
-        // - Ingress-proof signers (may lack SM) → data_root + tx_offset
+        // - Ingress-proof signers (may lack SM) → data_commitment + tx_offset
         // Resolve mode *before* accounting a started request so we do not
         // penalize proof signers when we cannot map the residual hole.
         let fetch_mode = if use_ledger_offset {
@@ -2203,12 +2201,9 @@ impl ChunkOrchestrator {
                 return DispatchStart::Skip;
             };
             match expected_placement {
-                Some((data_tree_root, tx_offset, data_size)) => {
-                    let data_commitment = irys_types::data_tree::data_commitment(
-                        &geometry,
-                        data_tree_root,
-                        data_size,
-                    );
+                Some((data_root, tx_offset, data_size)) => {
+                    let data_commitment =
+                        irys_types::data_tree::data_commitment(&geometry, data_root, data_size);
                     let signer_covers_chunk = self
                         .db
                         .view_cache_eyre(|tx| {

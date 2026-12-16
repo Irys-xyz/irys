@@ -136,7 +136,7 @@ pub fn validate_ingress_proof_anchor_for_inclusion(
             .unwrap_or_else(|_| "unknown".to_string());
         warn!(
             signer,
-            data_tree_root = %ingress_proof.data_tree_root,
+            data_root = %ingress_proof.data_root,
             data_size = ingress_proof.data_size,
             "ingress proof anchor {anchor} has height {anchor_height}, which is too old compared to min height {min_anchor_height}",
         );

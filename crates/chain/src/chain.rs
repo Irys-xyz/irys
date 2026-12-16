@@ -2312,7 +2312,7 @@ impl IrysNode {
             shutdown_token.clone(),
         );
 
-        // set up chunk provider (main irys_db powers cache-backed data_root GETs)
+        // set up chunk provider (main irys_db powers cache-backed data_commitment GETs)
         let chunk_provider =
             Self::init_chunk_provider(&config, storage_modules_guard.clone(), irys_db.clone());
 

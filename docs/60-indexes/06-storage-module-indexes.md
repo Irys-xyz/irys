@@ -351,7 +351,7 @@ Key: `data_commitment`, 32 bytes, then the interval start `u32`. The key is
 36 bytes and has no separator. The family keeps its old on-disk name.
 
 Value: 48 bytes. `end u32` at 0, `tx_start i32` at 4, `data_size u64` at
-8, and `data_tree_root` 32 bytes at 16.
+8, and `data_root` 32 bytes at 16.
 
 Prefix extractor `rocksdb.FixedPrefix.32`. A lookup seeks the 32-byte
 data commitment. It sets `prefix_same_as_start` and does not set
@@ -367,7 +367,7 @@ the new key. The key is a cursor, not a stored end.
 
 Value: 88 bytes. `data_commitment` 32 bytes at 0, `data_size u64` at 32,
 unclipped `start_offset i32` at 40, `block_height u64` at 44, `attempts
-u32` at 52, and `data_tree_root` 32 bytes at 56. No unset sentinel.
+u32` at 52, and `data_root` 32 bytes at 56. No unset sentinel.
 
 No prefix extractor. Bloom is off unless every family has a bloom.
 

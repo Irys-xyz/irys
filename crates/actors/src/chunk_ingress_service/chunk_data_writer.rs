@@ -261,7 +261,7 @@ impl BackgroundWriter {
                     Ok(CacheChunkOutcome::DataRootGone) => {
                         warn!(
                             "Dropping chunk {} of {} in write-behind batch: data commitment no longer cached",
-                            chunk_key, pending.chunk.data_tree_root
+                            chunk_key, pending.chunk.data_root
                         );
                         outcomes.push(CacheChunkOutcome::DataRootGone);
                     }
@@ -269,7 +269,7 @@ impl BackgroundWriter {
                         if outcome == CacheChunkOutcome::Duplicate {
                             warn!(
                                 "Duplicate chunk {} of {} in write-behind batch",
-                                chunk_key, pending.chunk.data_tree_root
+                                chunk_key, pending.chunk.data_root
                             );
                         } else {
                             written += 1;
@@ -287,7 +287,7 @@ impl BackgroundWriter {
                     Err(e) => {
                         error!(
                             "Failed to cache chunk {} of {}: {:?}",
-                            chunk_key, pending.chunk.data_tree_root, e
+                            chunk_key, pending.chunk.data_root, e
                         );
                         return Err(e);
                     }
@@ -326,7 +326,7 @@ mod tests {
         tables::CachedDataRoots,
     };
     use irys_testing_utils::TempDirBuilder;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{Base64, H256, TxChunkOffset};
 
     /// Queue identity includes the commitment and chunk index.
@@ -342,7 +342,7 @@ mod tests {
         };
         let chunk_at = |index: u32| {
             Arc::new(UnpackedChunk {
-                data_tree_root: DataTreeRoot(H256([0x61; 32])),
+                data_root: DataRoot(H256([0x61; 32])),
                 data_size: 16,
                 data_path: Base64(vec![1, 2, 3]),
                 bytes: Base64(vec![9_u8; 8]),
@@ -370,7 +370,7 @@ mod tests {
         // The stored repeat-byte hash intentionally conflicts with the hash
         // generated from these bytes, forcing the whole auto-drained batch to fail.
         let chunk = Arc::new(UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 8,
             data_path: Base64::default(),
             bytes: Base64(vec![7_u8; 8]),
@@ -430,7 +430,7 @@ mod tests {
         let address = IrysAddress::random();
         let tx_offset = TxChunkOffset::from(0_u32);
         let chunk = Arc::new(UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 8,
             data_path: Base64::default(),
             bytes: Base64(vec![7_u8; 8]),

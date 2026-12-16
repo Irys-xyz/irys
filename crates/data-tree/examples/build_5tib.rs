@@ -47,7 +47,7 @@ fn main() {
 
     println!("chunk_count={}", tree.chunk_count());
     println!("elapsed_ms={}", elapsed.as_millis());
-    println!("data_tree_root={}", tree.data_tree_root());
+    println!("data_root={}", tree.data_root());
     println!("node_cache_bytes={node_cache_bytes}");
     #[cfg(target_os = "linux")]
     {

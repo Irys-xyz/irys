@@ -1,12 +1,12 @@
 //! RocksDB v1 records.
 //!
 //! One fixed big-endian layout. No SCALE and no Compact. A row belongs to
-//! one placement: the data-root point key is removed in the same batch as
+//! one placement: the data-commitment point key is removed in the same batch as
 //! its interval.
 
 use std::collections::BTreeMap;
 
-use irys_types::{DataCommitment, DataTreeRoot, H256, RelativeChunkOffset};
+use irys_types::{DataCommitment, DataRoot, H256, RelativeChunkOffset};
 
 use super::tables::{OffsetMeta, PendingBodyMigration};
 
@@ -130,7 +130,7 @@ pub(super) struct PlacementOrigin {
 /// Inclusive placement stored under its start offset.
 ///
 /// `data_root` is the tx's data tree root, from its tx leaf binding.
-/// `data_commitment` keys the placement's data-root row.
+/// `data_commitment` keys the placement's data-commitment row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PlacementRecord {
     pub end: u32,
@@ -154,7 +154,7 @@ pub(super) struct DataRootPlacement {
     pub end: u32,
     pub tx_start: i32,
     pub data_size: u64,
-    pub data_tree_root: [u8; 32],
+    pub data_root: [u8; 32],
 }
 
 pub(super) fn encode_placement(value: &PlacementRecord) -> [u8; PLACEMENT_LEN] {
@@ -189,7 +189,7 @@ pub(super) fn decode_placement(bytes: &[u8]) -> eyre::Result<PlacementRecord> {
     })
 }
 
-/// Data-root row key: the placement's `data_commitment`, then its start.
+/// Data-commitment row key: the placement's `data_commitment`, then its start.
 pub(super) fn data_root_key(
     data_commitment: &DataCommitment,
     start: u32,
@@ -218,7 +218,7 @@ pub(super) fn encode_data_root(value: &DataRootPlacement) -> [u8; DATA_ROOT_VALU
     out[0..4].copy_from_slice(&value.end.to_be_bytes());
     out[4..8].copy_from_slice(&value.tx_start.to_be_bytes());
     out[8..16].copy_from_slice(&value.data_size.to_be_bytes());
-    out[16..48].copy_from_slice(&value.data_tree_root);
+    out[16..48].copy_from_slice(&value.data_root);
     out
 }
 
@@ -233,7 +233,7 @@ pub(super) fn decode_data_root(bytes: &[u8]) -> eyre::Result<DataRootPlacement> 
         end: u32::from_be_bytes(bytes[0..4].try_into().expect("4")),
         tx_start: i32::from_be_bytes(bytes[4..8].try_into().expect("4")),
         data_size: u64::from_be_bytes(bytes[8..16].try_into().expect("8")),
-        data_tree_root: bytes[16..48].try_into().expect("32"),
+        data_root: bytes[16..48].try_into().expect("32"),
     })
 }
 
@@ -244,7 +244,7 @@ pub(super) fn encode_pending(job: &PendingBodyMigration) -> [u8; PENDING_LEN] {
     out[40..44].copy_from_slice(&job.start_offset.0.to_be_bytes());
     out[44..52].copy_from_slice(&job.block_height.to_be_bytes());
     out[52..56].copy_from_slice(&job.attempts.to_be_bytes());
-    out[56..88].copy_from_slice(&job.data_tree_root.0.0);
+    out[56..88].copy_from_slice(&job.data_root.0.0);
     out
 }
 
@@ -263,7 +263,7 @@ pub(super) fn decode_pending(bytes: &[u8]) -> eyre::Result<PendingBodyMigration>
         start_offset: RelativeChunkOffset(i32::from_be_bytes(bytes[40..44].try_into().expect("4"))),
         block_height: u64::from_be_bytes(bytes[44..52].try_into().expect("8")),
         attempts: u32::from_be_bytes(bytes[52..56].try_into().expect("4")),
-        data_tree_root: DataTreeRoot(H256(bytes[56..88].try_into().expect("32"))),
+        data_root: DataRoot(H256(bytes[56..88].try_into().expect("32"))),
     })
 }
 
@@ -571,7 +571,7 @@ mod tests {
     fn pending_bytes_round_trip() {
         let job = PendingBodyMigration {
             data_commitment: DataCommitment(H256::repeat_byte(3)),
-            data_tree_root: DataTreeRoot(H256::repeat_byte(4)),
+            data_root: DataRoot(H256::repeat_byte(4)),
             data_size: 64,
             start_offset: RelativeChunkOffset(-2),
             block_height: 8,
@@ -579,7 +579,7 @@ mod tests {
         };
         let decoded = decode_pending(&encode_pending(&job)).unwrap();
         assert_eq!(decoded.data_commitment, job.data_commitment);
-        assert_eq!(decoded.data_tree_root, job.data_tree_root);
+        assert_eq!(decoded.data_root, job.data_root);
         assert_eq!(decoded, job);
     }
 }

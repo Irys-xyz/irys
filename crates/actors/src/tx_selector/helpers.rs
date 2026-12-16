@@ -377,7 +377,7 @@ fn group_for<'a>(proofs: &'a [IngressProof], tx_index: usize) -> IngressProofGro
     IngressProofGroup {
         tx_id: first.tx_id,
         tx_index,
-        data_tree_root: first.data_tree_root,
+        data_root: first.data_root,
         data_size: first.data_size,
         proofs,
     }
@@ -571,8 +571,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use irys_types::{
-        DataTransactionHeader, DataTreeRoot, H256, IngressProof, IrysAddress,
-        ingress::IngressProofV2,
+        DataRoot, DataTransactionHeader, H256, IngressProof, IrysAddress, ingress::IngressProofV2,
     };
     use proptest::prelude::*;
     use rstest::rstest;
@@ -626,7 +625,7 @@ mod tests {
         IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
             tx_id: H256::repeat_byte(tx_marker),
-            data_tree_root: DataTreeRoot(H256::repeat_byte(1)),
+            data_root: DataRoot(H256::repeat_byte(1)),
             data_size: u64::from(CHUNK_COUNT) * CHUNK_SIZE,
             chunk_start,
             chunk_end,
@@ -712,7 +711,7 @@ mod tests {
             .iter()
             .map(|&tx_index| {
                 let tx = &txs[tx_index];
-                (tx.tx_id, DataTreeRoot(H256::repeat_byte(1)), tx.data_size)
+                (tx.tx_id, DataRoot(H256::repeat_byte(1)), tx.data_size)
             })
             .collect::<Vec<_>>();
         let groups = split_into_groups(
@@ -892,7 +891,7 @@ mod tests {
         let (coverage_tx, candidates) = n10_slot_local_coverage(tx_marker, slots);
         let mut tx_header = DataTransactionHeader::default();
         tx_header.id = coverage_tx.tx_id;
-        tx_header.data_tree_root = DataTreeRoot(H256::repeat_byte(1));
+        tx_header.data_root = DataRoot(H256::repeat_byte(1));
         tx_header.data_size = coverage_tx.data_size;
         PublishCoverageGroup {
             input: super::PublishCoverageInput {
@@ -1153,7 +1152,7 @@ mod tests {
         let group = IngressProofGroup {
             tx_id: txs[0].tx_id,
             tx_index: 0,
-            data_tree_root: selected[0].data_tree_root,
+            data_root: selected[0].data_root,
             data_size: selected[0].data_size,
             proofs: &selected,
         };
@@ -1205,10 +1204,10 @@ mod tests {
     #[test]
     fn selector_keeps_only_same_chain_proof_for_data_root() {
         let chain_id = 1_270;
-        let data_tree_root = irys_types::DataTreeRoot(H256::repeat_byte(9));
+        let data_root = irys_types::DataRoot(H256::repeat_byte(9));
         let cached_proof = |address, proof_chain_id| {
             let mut proof = irys_types::IngressProof::default();
-            proof.data_tree_root = data_tree_root;
+            proof.data_root = data_root;
             proof.chain_id = proof_chain_id;
             CompactCachedIngressProof(CachedIngressProof { address, proof })
         };
@@ -1219,6 +1218,6 @@ mod tests {
 
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].0, same_chain.0);
-        assert_eq!(selected[0].proof.data_tree_root, data_tree_root);
+        assert_eq!(selected[0].proof.data_root, data_root);
     }
 }

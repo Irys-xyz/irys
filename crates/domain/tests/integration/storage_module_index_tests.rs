@@ -162,7 +162,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     );
 
     let data_commitment = tx_headers[0].data_commitment(&config.data_tree_geometry());
-    let placement_root = tx_headers[0].data_tree_root.0;
+    let placement_root = tx_headers[0].data_root.0;
     let data_size = tx_headers[0].data_size;
     let _ = storage_modules[0].index_transaction_data(&tx_headers[0], tx_path, tx_ledger_range, 0);
 
@@ -190,7 +190,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     );
     let tx_path = &proofs[1].proof;
     let data_commitment = tx_headers[1].data_commitment(&config.data_tree_geometry());
-    let placement_root = tx_headers[1].data_tree_root.0;
+    let placement_root = tx_headers[1].data_root.0;
     let data_size = tx_headers[1].data_size;
     assert_eq!(data_size, bytes_in_tx);
     let _ = storage_modules[0].index_transaction_data(&tx_headers[1], tx_path, tx_ledger_range, 0);
@@ -219,7 +219,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     // Tx:3 - Fill up the StorageModule leaving one empty chunk
     let tx_path = &proofs[2].proof;
     let data_commitment = tx_headers[2].data_commitment(&config.data_tree_geometry());
-    let placement_root = tx_headers[2].data_tree_root.0;
+    let placement_root = tx_headers[2].data_root.0;
     let last_byte_index = proofs[2].last_byte_index as u64;
     let bytes_in_tx =
         (last_byte_index + 1) - (*(tx_ledger_range.end() + 1_u64) * config.consensus.chunk_size);
@@ -262,7 +262,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     // Tx:4 - Overlap between StorageModules
     let tx_path = &proofs[3].proof;
     let data_commitment = tx_headers[3].data_commitment(&config.data_tree_geometry());
-    let placement_root = tx_headers[3].data_tree_root.0;
+    let placement_root = tx_headers[3].data_root.0;
     let data_size = tx_headers[3].data_size;
     let last_byte_index = proofs[3].last_byte_index as u64;
     let bytes_in_tx =
@@ -307,7 +307,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     // Tx:5 - Perfectly fills the submodule without overlapping
     let tx_path = &proofs[4].proof;
     let data_commitment = tx_headers[4].data_commitment(&config.data_tree_geometry());
-    let placement_root = tx_headers[4].data_tree_root.0;
+    let placement_root = tx_headers[4].data_root.0;
     let data_size = tx_headers[4].data_size;
     let last_byte_index = proofs[4].last_byte_index as u64;
     let bytes_in_tx =
@@ -368,7 +368,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     // to write data chunks to the storage modules
     let mut ledger_offset: LedgerChunkOffset = LedgerChunkOffset::from(0);
     for tx in &txs {
-        let data_root = tx.header.data_tree_root;
+        let data_root = tx.header.data_root;
         let data_commitment = tx.header.data_commitment(&config.data_tree_geometry());
         let tx_data_size = tx.header.data_size;
         let num_chunks = (tx.header.data_size / config.consensus.chunk_size)
@@ -396,7 +396,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
                         let chunk_byte_value = chunk_bytes.0[0];
                         info!("chunk_bytes: {:?}", chunk_byte_value);
                         let chunk = UnpackedChunk {
-                            data_tree_root: data_root,
+                            data_root,
                             data_size: tx_data_size,
                             data_path: chunk.data_path,
                             bytes: chunk_bytes,

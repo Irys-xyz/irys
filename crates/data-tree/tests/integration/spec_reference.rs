@@ -158,7 +158,7 @@ struct RootCase {
     chunk_count: u32,
     chunk_roots: Vec<String>,
     chunk_leaves: Vec<String>,
-    data_tree_root: String,
+    data_root: String,
     size_witness: String,
     data_commitment: String,
 }
@@ -355,8 +355,8 @@ impl PatternUpload {
         u32::try_from(self.chunk_roots.len()).expect("chunk count fits")
     }
 
-    fn data_tree_root(&self) -> Hash {
-        reference::data_tree_root(&self.chunk_leaves)
+    fn data_root(&self) -> Hash {
+        reference::data_root(&self.chunk_leaves)
     }
 
     fn size_witness(&self) -> Hash {
@@ -364,7 +364,7 @@ impl PatternUpload {
     }
 
     fn commitment(&self) -> Hash {
-        reference::data_commitment(&self.geometry, &self.data_tree_root(), self.data_size)
+        reference::data_commitment(&self.geometry, &self.data_root(), self.data_size)
     }
 
     fn chunk_bytes(&self, chunk_index: u32) -> Vec<u8> {
@@ -570,11 +570,7 @@ fn check_root_file(file_name: &str) {
             .map(|leaf| hex_of(leaf))
             .collect();
         assert_eq!(chunk_leaves, case.chunk_leaves, "{label} chunk leaves");
-        assert_eq!(
-            hex_of(&upload.data_tree_root()),
-            case.data_tree_root,
-            "{label}"
-        );
+        assert_eq!(hex_of(&upload.data_root()), case.data_root, "{label}");
         assert_eq!(hex_of(&upload.size_witness()), case.size_witness, "{label}");
         assert_eq!(
             hex_of(&upload.commitment()),
@@ -667,7 +663,7 @@ fn reference_rederives_every_printed_ingress_value() {
             .map(|chunk| reference::chunk_root(&geometry, chunk))
             .collect::<Vec<_>>();
         let chunk_leaves = reference::chunk_leaves(&chunk_roots);
-        let data_root = reference::data_tree_root(&chunk_leaves);
+        let data_root = reference::data_root(&chunk_leaves);
         let commitment = reference::data_commitment(&geometry, &data_root, data_size);
         assert_eq!(
             hex_of(&reference::ingress_empty(
@@ -988,18 +984,15 @@ fn claimed_inputs(
                 &mut proof,
                 &reference::size_witness(&source.geometry, case.data_size),
             );
-            let commitment = reference::data_commitment(
-                &source.geometry,
-                &source.data_tree_root(),
-                case.data_size,
-            );
+            let commitment =
+                reference::data_commitment(&source.geometry, &source.data_root(), case.data_size);
             (source.chunk_bytes(proof_chunk_index), proof, commitment)
         }
         "rightmost_proof_of_claimed_size" => {
             // The claimed upload's own rightmost proof against the source root.
             let source_root = uploads
                 .get(geometry, pattern, case.source_data_size)
-                .data_tree_root();
+                .data_root();
             let claimed = uploads.get(geometry, pattern, case.data_size);
             let (chunk_index, segment_index) =
                 reference::rightmost_segment(&claimed.geometry, case.data_size);
@@ -1044,11 +1037,8 @@ fn claimed_inputs(
                 &mut proof,
                 &reference::size_witness(&source.geometry, case.data_size),
             );
-            let commitment = reference::data_commitment(
-                &source.geometry,
-                &source.data_tree_root(),
-                case.data_size,
-            );
+            let commitment =
+                reference::data_commitment(&source.geometry, &source.data_root(), case.data_size);
             let claimed = uploads.get(geometry, pattern, case.data_size);
             assert_eq!(
                 (case.chunk_index, segment_index),
@@ -1539,17 +1529,13 @@ mod differential {
             .map(|chunk_index| reference::chunk_root(geometry, chunk_slice(chunk_index)))
             .collect();
         let chunk_leaves = reference::chunk_leaves(&chunk_roots);
-        let root = reference::data_tree_root(&chunk_leaves);
+        let root = reference::data_root(&chunk_leaves);
         let witness = reference::size_witness(geometry, data_size);
         let commitment = reference::data_commitment(geometry, &root, data_size);
 
         let tree = DataTree::from_bytes(pair.crate_geometry, &data).expect("crate builds");
         assert_eq!(tree.chunk_count(), chunk_count, "n {data_size}");
-        assert_eq!(
-            tree.data_tree_root().as_bytes(),
-            &root,
-            "n {data_size} root"
-        );
+        assert_eq!(tree.data_root().as_bytes(), &root, "n {data_size} root");
         assert_eq!(
             tree.size_witness().as_bytes(),
             &witness,

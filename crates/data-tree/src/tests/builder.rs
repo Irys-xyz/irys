@@ -76,8 +76,8 @@ fn push_chunk_matches_push_chunk_root() {
         )
         .unwrap();
     assert_eq!(
-        from_bytes.finish().unwrap().data_tree_root(),
-        from_root.finish().unwrap().data_tree_root()
+        from_bytes.finish().unwrap().data_root(),
+        from_root.finish().unwrap().data_root()
     );
 }
 
@@ -136,7 +136,7 @@ fn assert_same_tree(left: &DataTree, right: &DataTree) {
     assert_eq!(left.data_size(), right.data_size());
     assert_eq!(left.chunk_count(), right.chunk_count());
     assert_eq!(left.layers(), right.layers());
-    assert_eq!(left.data_tree_root(), right.data_tree_root());
+    assert_eq!(left.data_root(), right.data_root());
     assert_eq!(left.size_witness(), right.size_witness());
     assert_eq!(left.data_commitment(), right.data_commitment());
     for chunk_index in 0..left.chunk_count() {

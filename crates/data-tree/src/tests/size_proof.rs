@@ -2,7 +2,7 @@
 //!
 //! A verifier computes `rightmost_chunk(n')` and `rightmost_segment(n')` from
 //! the size `n'` it checks. A proof at those indexes that opens
-//! `node(data_tree_root, size_witness(G, n'))` fixes `n'`: for the honest root
+//! `node(data_root, size_witness(G, n'))` fixes `n'`: for the honest root
 //! of `n` bytes, only `n' = n` passes.
 //!
 //! The candidates for each claimed `n' ≠ n` are every honest chunk proof and
@@ -200,8 +200,8 @@ impl<'a> Claim<'a> {
             chunk_count: geometry.chunk_count(data_size).unwrap(),
             chunk_index,
             segment_index,
-            // `node(data_tree_root(n), size_witness(G, n'))` (spec §9).
-            commitment: data_commitment(geometry, &tree.data_tree_root(), data_size),
+            // `node(data_root(n), size_witness(G, n'))` (spec §9).
+            commitment: data_commitment(geometry, &tree.data_root(), data_size),
         }
     }
 
@@ -303,7 +303,7 @@ impl<'a> Claim<'a> {
         chunk_siblings: &[u8],
     ) -> bool {
         let honest_leaf = tree.chunk_leaf(honest_chunk_index).unwrap();
-        let honest_root = NodeHash::from(*tree.data_tree_root().as_bytes());
+        let honest_root = NodeHash::from(*tree.data_root().as_bytes());
         climb(
             honest_leaf,
             self.chunk_index,

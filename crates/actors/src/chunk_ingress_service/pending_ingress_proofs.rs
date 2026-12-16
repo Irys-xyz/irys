@@ -187,7 +187,7 @@ mod tests {
         IngressProof::V2(IngressProofV2 {
             signature: IrysSignature::new(Signature::from_bytes_and_parity(&r_s, false)),
             tx_id: H256::zero(),
-            data_tree_root: irys_types::DataTreeRoot(H256::zero()),
+            data_root: irys_types::DataRoot(H256::zero()),
             data_size: 1,
             chunk_start: 0,
             chunk_end: 1,
