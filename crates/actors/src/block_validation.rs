@@ -5823,6 +5823,15 @@ pub async fn shadow_transactions_are_valid(
         return Err(reject("withdrawals must always be empty"));
     }
 
+    // Reth checks the gas limit only after it executes the block, so limit the work here.
+    let payload_gas_limit = payload_v3.payload_inner.payload_inner.gas_limit;
+    let max_gas_limit = config.consensus.reth.max_gas_limit;
+    if payload_gas_limit > max_gas_limit {
+        return Err(reject(format!(
+            "EVM gas limit {payload_gas_limit} is above the maximum {max_gas_limit}"
+        )));
+    }
+
     // Reject any blob gas usage in the payload
     if payload_v3.blob_gas_used != 0 {
         tracing::debug!(

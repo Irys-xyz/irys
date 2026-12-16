@@ -115,13 +115,17 @@ async fn assert_mutated_payload_rejected(
 
 /// Validates that malformed EVM payloads (`blob_gas_used`, `excess_blob_gas`,
 /// `withdrawals`, EIP-4844 `versioned_hashes`, non-empty EIP-7685 `requests_hash`,
-/// unrecoverable transaction signature) and spoofed `reward_address` vs EVM coinbase are all rejected by full validation.
+/// unrecoverable transaction signature, EVM gas limit above the maximum) and spoofed `reward_address` vs EVM coinbase are all rejected by full validation.
 #[test_log::test(tokio::test)]
 async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     let num_blocks_in_epoch = 4;
     let seconds_to_wait = 20;
     let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
     genesis_config.consensus.get_mut().chunk_size = 32;
+    // One block can reach this maximum. Reth's default target would go above it.
+    let reth = &mut genesis_config.consensus.get_mut().reth;
+    reth.max_gas_limit = reth.gas_limit + 1_000;
+    let max_gas_limit = reth.max_gas_limit;
 
     let signer = genesis_config.signer().clone();
     let configured_reward = genesis_config.reward_address;
@@ -137,6 +141,11 @@ async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     genesis_node.mine_block().await?;
 
     let (irys_block, transactions, eth_payload) = produce_block(&genesis_node).await?;
+    assert_eq!(
+        eth_payload.block().header().gas_limit,
+        max_gas_limit,
+        "the producer must build to the configured maximum gas limit"
+    );
 
     // 1. Mutate: set blob_gas_used in the EVM header to non-zero
     assert_mutated_payload_rejected(
@@ -270,7 +279,22 @@ async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     )
     .await?;
 
-    // 7. Spoof header `reward_address` while keeping original EVM coinbase
+    // 7. Mutate: set an EVM gas limit above the maximum
+    assert_mutated_payload_rejected(
+        &genesis_node,
+        &signer,
+        &irys_block,
+        &eth_payload,
+        |_node, blk| blk.header.gas_limit = max_gas_limit + 1,
+        |e| {
+            matches!(e, ValidationError::ShadowTransactionInvalid(msg)
+                if msg.contains("EVM gas limit"))
+        },
+        "block with an EVM gas limit above the maximum should be rejected",
+    )
+    .await?;
+
+    // 8. Spoof header `reward_address` while keeping original EVM coinbase
     // (absorbed from reward_address_coinbase.rs).
     let coinbase = eth_payload.block().header().beneficiary;
     assert_eq!(
