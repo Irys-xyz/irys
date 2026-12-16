@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797425251886,
+  "lastUpdate": 1797433457801,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27361,6 +27361,114 @@ window.BENCHMARK_DATA = {
             "name": "parallel_verification/mainnet",
             "value": 178.769838,
             "range": "± 1.217079",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000002",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fc5800296d0954f96878f98b2d64de922d9ce6f3",
+          "message": "refactor!: rename the v2 data_tree_root to data_root (#1931)\n\n* refactor: name data commitments data_commitment, not data_root\n\nA data commitment covers the root, the size and the chunk geometry. A\nvariable or log field named data_root must hold only the tree root.\nFunction, type and table names are unchanged.\n\n* refactor: name the v2 data tree root data_root\n\ndata_root is the common name for the root over a tx's data. The tree\nunder it changed, its role did not. The JSON keys now follow from the\nfield names. The ingress proof keeps its dataTreeRoot key, so no wire\nformat changes. The data tree spec and its vectors use the same name.\ndata_commitment stays a separate name and type.\n\n* refactor!: use dataRoot as the ingress proof JSON key\n\nTransactions and chunks already use `dataRoot` for the same value. One\nname for one value makes the API easier to read.\n\nThis changes the ingress proof gossip and API JSON. Nodes that use the\nold `dataTreeRoot` key cannot exchange ingress proofs with nodes that use\nthis one. The RLP encoding, the signature and the stored form do not\nchange.\n\n* refactor: name functions after the value they take or return\n\nSome functions said `data_root` but take a `DataCommitment`. They now say\n`data_commitment`.\n\nThe Merkle builders that said `data_root` build the `tx_root`. Their\nleaves hold a hash of `data_root` and `prefix_hash`, so the leaf field is\nnow `leaf_value`.\n\n`placement_data_root_at` returned a tx path hash. It is now\n`placement_tx_path_hash_at`.\n\nNames only: behavior, stored data and wire formats do not change.",
+          "timestamp": "2026-12-16T14:45:29Z",
+          "tree_id": "a9878c76eab77e76b1698052c1e1f407e7f37f4b",
+          "url": "https://github.com/Irys-xyz/irys/commit/fc5800296d0954f96878f98b2d64de922d9ce6f3"
+        },
+        "date": 1797433456154,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.008419,
+            "range": "± 0.000729",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.079556,
+            "range": "± 0.005585",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.992798,
+            "range": "± 0.007904",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.308721,
+            "range": "± 0.100002",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065731,
+            "range": "± 0.000657",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 661.48122,
+            "range": "± 25.245024",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 860.984673,
+            "range": "± 54.16456",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.090299,
+            "range": "± 0.001127",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 905.693476,
+            "range": "± 6.474555",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1180.112379,
+            "range": "± 6.928619",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026455,
+            "range": "± 0.000739",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.674477,
+            "range": "± 0.579247",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.669398,
+            "range": "± 1.007413",
             "unit": "ms/iter"
           },
           {
