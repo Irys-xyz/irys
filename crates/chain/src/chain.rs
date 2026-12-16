@@ -50,6 +50,7 @@ use irys_p2p::{
     BlockPool, BlockStatusProvider, ChainSyncService, ChainSyncServiceInner, GossipDataHandler,
     GossipServer, P2PService, ServiceHandleWithShutdownSignal, SyncChainServiceFacade,
     SyncChainServiceMessage, spawn_peer_network_service_with_circuit_breaker,
+    wait_for_trusted_peer_tip,
 };
 use irys_price_oracle::IrysPriceOracle;
 use irys_price_oracle::SingleOracle;
@@ -1132,15 +1133,6 @@ impl IrysNode {
             &node_config.reth.network.bind_port,
         );
 
-        // Subscribe before initial_sync so the receiver captures all block
-        // events produced during (and after) sync — prevents a race where
-        // events fire before we start listening.
-        let block_state_rx = ctx
-            .config
-            .node_config
-            .stake_pledge_drives
-            .then(|| ctx.service_senders.subscribe_block_state_updates());
-
         // This is going to resolve instantly for a genesis node with 0 blocks,
         //  going to wait for sync otherwise.
         if let Err(err) = ctx.sync_service_facade.initial_sync().await {
@@ -1171,21 +1163,28 @@ impl IrysNode {
             let storage_modules = ctx.storage_modules_guard.clone();
             let mempool_pledge_provider = ctx.mempool_pledge_provider.clone();
             let sync_state = ctx.sync_state.clone();
+            let gossip_client = ctx.gossip_data_handler.gossip_client.clone();
+            let shutdown_token = ctx.shutdown_token.clone();
             // this is a task as we don't want to block startup, & it lets us gossip blocks to the peer in the auto_stake_pledge test so it syncs to the network tip
             runtime_handle.spawn(async move {
                 // wait for sync to complete so gossiped blocks are pre-validated
                 let _ = sync_state.wait_for_sync().await;
-                // Wait until block events quiesce (no events for 500 ms, max 10 s).
-                // The receiver was subscribed before initial_sync so no events
-                // were missed.
-                if let Some(mut rx) = block_state_rx {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                    irys_actors::services::wait_until_broadcast_idle(
-                        &mut rx,
-                        Duration::from_millis(500),
-                        deadline,
-                    )
-                    .await;
+                // Pledges are counted from the canonical chain. If blocks are still
+                // missing, pledges that this node made before are not counted, and
+                // it pays for more partitions than it has drives for.
+                let caught_up = wait_for_trusted_peer_tip(
+                    &config.node_config.trusted_peers,
+                    &gossip_client,
+                    || {
+                        block_tree_guard
+                            .read()
+                            .get_latest_canonical_entry()
+                            .height()
+                    },
+                );
+                tokio::select! {
+                    () = shutdown_token.cancelled() => return,
+                    () = caught_up => {}
                 }
                 let mut validation_tracker =
                     BlockValidationTracker::new(block_tree_guard.clone(), service_senders);
