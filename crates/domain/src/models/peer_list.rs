@@ -1374,7 +1374,24 @@ impl PeerListDataInner {
 
         // The mining key signs a handshake covering the unproven peer id, matching address updates.
         if self.miner_addr_to_peer_id_map.get(&old_mining_addr) == Some(&peer_id) {
-            self.miner_addr_to_peer_id_map.remove(&old_mining_addr);
+            // A mining address is not unique to one peer. If another peer still
+            // uses the old address, V1 gossip checks must find that peer.
+            let other_peer_id = self
+                .persistent_peers_cache
+                .iter()
+                .chain(self.unstaked_peer_purgatory.iter())
+                .filter(|(id, peer)| **id != peer_id && peer.mining_address == old_mining_addr)
+                .max_by_key(|(_, peer)| peer.last_seen)
+                .map(|(id, _)| *id);
+            match other_peer_id {
+                Some(other_peer_id) => {
+                    self.miner_addr_to_peer_id_map
+                        .insert(old_mining_addr, other_peer_id);
+                }
+                None => {
+                    self.miner_addr_to_peer_id_map.remove(&old_mining_addr);
+                }
+            }
         }
         self.miner_addr_to_peer_id_map
             .insert(new_mining_addr, peer_id);
@@ -2848,6 +2865,35 @@ mod tests {
                 .map(|peer| peer.peer_id),
             Some(peer_a_id)
         );
+    }
+
+    /// The peer that owns the shared address lookup changes its address. The
+    /// lookup moves to the other peer that still uses the old address.
+    #[rstest::rstest]
+    #[case::remaining_peer_is_persistent(true)]
+    #[case::remaining_peer_is_in_purgatory(false)]
+    fn mining_address_change_rebinds_the_shared_lookup(#[case] remaining_is_staked: bool) {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (shared_mining_addr, remaining_peer_id, remaining_peer) = create_test_peer(1);
+        let (_, changing_peer_id, mut changing_peer) = create_test_peer(2);
+        changing_peer.mining_address = shared_mining_addr;
+
+        peer_list.add_or_update_peer(remaining_peer, remaining_is_staked);
+        peer_list.add_or_update_peer(changing_peer.clone(), true);
+        let lookup = |mining_addr| {
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id)
+        };
+        assert_eq!(lookup(shared_mining_addr), Some(changing_peer_id));
+
+        let new_mining_addr = IrysAddress::from([9_u8; 20]);
+        changing_peer.mining_address = new_mining_addr;
+        peer_list.add_or_update_peer(changing_peer, true);
+
+        assert_eq!(lookup(shared_mining_addr), Some(remaining_peer_id));
+        assert_eq!(lookup(new_mining_addr), Some(changing_peer_id));
     }
 
     #[test]
