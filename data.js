@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797378497554,
+  "lastUpdate": 1797422529016,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27043,6 +27043,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "93b92d4a2a6be1a94e2b82731cf444afc7462120",
+          "message": "fix(tests): stop the ingress-proof sweep from racing the anchor edge test (#1935)\n\n**Describe the changes**\n\nFixes a race in the test\n`promotion_validates_ingress_proof_anchor_and_edges`, which can fail in\nCI. Production behaviour does not change.\n\n**The race:** the test stores an ingress proof with an edge-case anchor\nand expects the producer to see that proof. The ingress-proof sweep runs\nevery 5 seconds and re-anchors held proofs that are near expiry. If it\nruns before the block is mined, the producer promotes with the new\nanchor, and the test fails.\n\n**The fix:** the test takes the proof generation lease before it stores\nthe proof, and holds it until the block is mined. The sweep skips a\nrange that has a lease. To give the test access, `ChunkIngressState` has\na new field, `ingress_proof_generation_state`. It is compiled only for\ntests (`cfg(test)` or the `test-utils` feature).\n\n**Related Issue(s)**\n\nNone.\n\n**Checklist**\n\n- [x] Tests have been added/updated for the changes.\n- [ ] Documentation has been updated for the changes (if applicable).\nNot applicable.\n- [x] The code follows Rust's style guidelines.\n- [ ] If this fixes a defect that can occur at other sites, I added it\nto the defect catalogue. Not applicable: this is a test race.\n\n**Additional Context**\n\nI forced the race with a temporary 6-second wait, so that the sweep ran\nbefore the block was mined:\n\n| | Result |\n|---|---|\n| With the lease | passed 2 of 2 |\n| Without the lease | failed 2 of 2, with the same error as CI |\n\nLocal checks: both `promotion_validates*` tests pass without the wait.\n`fmt`, `clippy` and `build-dups` pass. I did not run the full test suite\non this branch.\n\n\n<!-- This is an auto-generated comment: release notes by coderabbit.ai\n-->\n\n<!-- coderabbit-ai-generated:v1 -->\n\n## Summary by CodeRabbit\n\n* **Tests**\n* Improved coverage of ingress-proof handling in an edge case, including\nlease release and subsequent proof replacement during block mining.\n\n<!-- end of auto-generated comment: release notes by coderabbit.ai -->",
+          "timestamp": "2026-12-16T11:48:23Z",
+          "tree_id": "f2bc3e6bc0cdb1844fa0ded2e15e6aeeb99c9548",
+          "url": "https://github.com/Irys-xyz/irys/commit/93b92d4a2a6be1a94e2b82731cf444afc7462120"
+        },
+        "date": 1797422527014,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010182,
+            "range": "± 0.00065",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.114755,
+            "range": "± 0.013611",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.179697,
+            "range": "± 0.099589",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 7.79795,
+            "range": "± 0.558606",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.072648,
+            "range": "± 0.001328",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 737.743331,
+            "range": "± 5.134953",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 948.208774,
+            "range": "± 39.846905",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.097608,
+            "range": "± 0.004349",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 969.556793,
+            "range": "± 16.916168",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1284.454067,
+            "range": "± 80.454525",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.09031,
+            "range": "± 0.050364",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 213.143192,
+            "range": "± 21.004604",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 219.743714,
+            "range": "± 21.73789",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000109,
+            "range": "± 0.000012",
             "unit": "ms/iter"
           }
         ]
