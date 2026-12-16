@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797378497554,
+  "lastUpdate": 1797418685018,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27043,6 +27043,110 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Irys-xyz",
+            "username": "Irys-xyz"
+          },
+          "committer": {
+            "name": "Irys-xyz",
+            "username": "Irys-xyz"
+          },
+          "id": "80cf98aede567a68a9b4d720906303e094ba3b00",
+          "message": "fix(chain): reach the trusted peers' tip before auto stake and pledge",
+          "timestamp": "2026-12-09T20:33:15Z",
+          "url": "https://github.com/Irys-xyz/irys/pull/1933/commits/80cf98aede567a68a9b4d720906303e094ba3b00"
+        },
+        "date": 1797418683444,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010216,
+            "range": "± 0.00071",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.100299,
+            "range": "± 0.002571",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.978361,
+            "range": "± 0.021042",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.27846,
+            "range": "± 0.048436",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065608,
+            "range": "± 0.001248",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 656.372143,
+            "range": "± 15.850924",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 848.307779,
+            "range": "± 0.760185",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.089726,
+            "range": "± 0.000149",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 897.989942,
+            "range": "± 2.038176",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1167.735017,
+            "range": "± 25.656799",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.028252,
+            "range": "± 0.002086",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 151.990364,
+            "range": "± 5.563013",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 215.419803,
+            "range": "± 9.492287",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000095,
+            "range": "± 0.000001",
             "unit": "ms/iter"
           }
         ]
