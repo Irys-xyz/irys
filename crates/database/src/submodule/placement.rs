@@ -40,7 +40,7 @@ pub(super) fn read_placements_in_range<R: SubmoduleRead + ?Sized>(
     Ok(out)
 }
 
-pub(super) fn read_placements_for_data_root<R: SubmoduleRead + ?Sized>(
+pub(super) fn read_placements_for_data_commitment<R: SubmoduleRead + ?Sized>(
     reader: &R,
     data_commitment: DataCommitment,
 ) -> eyre::Result<Vec<Placement>> {

@@ -4339,7 +4339,7 @@ impl StorageModule {
     /// Transaction offsets whose every indexed local placement is fsynced
     /// and stored as `Data` in `intervals.json`.
     #[cfg(test)]
-    fn durable_tx_offsets_for_data_root(
+    fn durable_tx_offsets_for_data_commitment(
         &self,
         data_commitment: DataCommitment,
         candidates: &BTreeSet<TxChunkOffset>,
@@ -4382,7 +4382,7 @@ impl StorageModule {
     /// Ingress-proof refresh uses this. A miner that has finished storing the
     /// body can re-sign from its compact leaves without keeping the body in
     /// the chunk cache.
-    pub fn holds_full_persisted_data_root(
+    pub fn holds_full_persisted_data_commitment(
         &self,
         data_commitment: DataCommitment,
         data_size: u64,
@@ -4635,7 +4635,7 @@ impl StorageModule {
 
     /// Candidate offsets of `data_commitment` that this module is assigned to
     /// store: a local placement covers them, durable or not.
-    pub fn placed_tx_offsets_for_data_root(
+    pub fn placed_tx_offsets_for_data_commitment(
         &self,
         data_commitment: DataCommitment,
         candidates: &BTreeSet<TxChunkOffset>,
@@ -9567,7 +9567,7 @@ impl StorageModule {
                             remaining.push(di);
                         }
                     }
-                    tx.set_data_root_infos_for_data_root(
+                    tx.set_data_root_infos_for_commitment(
                         *data_commitment,
                         DataRootInfos(remaining),
                     )?;
@@ -13285,7 +13285,7 @@ mod tests {
         assert!(!storage.is_data_chunk_durable_at(offset));
         assert!(
             storage
-                .durable_tx_offsets_for_data_root(DataCommitment(data_root), &candidates)?
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
                 .is_empty()
         );
 
@@ -13301,7 +13301,7 @@ mod tests {
         assert!(!storage.is_data_chunk_durable_at(offset));
         assert!(
             storage
-                .durable_tx_offsets_for_data_root(DataCommitment(data_root), &candidates)?
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
                 .is_empty()
         );
 
@@ -13309,7 +13309,8 @@ mod tests {
         storage.force_sync_pending_chunks()?;
         assert!(storage.is_data_chunk_durable_at(offset));
         assert_eq!(
-            storage.durable_tx_offsets_for_data_root(DataCommitment(data_root), &candidates)?,
+            storage
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?,
             candidates
         );
         Ok(())
@@ -13356,7 +13357,7 @@ mod tests {
         assert!(!storage.is_data_chunk_persisted_at(offset));
         assert!(
             storage
-                .durable_tx_offsets_for_data_root(DataCommitment(data_root), &candidates)?
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
                 .is_empty()
         );
 
@@ -13381,13 +13382,14 @@ mod tests {
         storage.sync_pending_chunks()?;
         assert!(
             storage
-                .durable_tx_offsets_for_data_root(DataCommitment(data_root), &candidates)?
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?
                 .is_empty()
         );
         storage.flush_interval_completions_locked(true)?;
         assert!(storage.is_data_chunk_persisted_at(offset));
         assert_eq!(
-            storage.durable_tx_offsets_for_data_root(DataCommitment(data_root), &candidates)?,
+            storage
+                .durable_tx_offsets_for_data_commitment(DataCommitment(data_root), &candidates)?,
             candidates
         );
         Ok(())
@@ -13602,7 +13604,7 @@ mod tests {
 
     /// A placement is a full local copy only when it starts inside the
     /// partition, ends inside it, and every chunk of its `data_size` is
-    /// persisted. `holds_full_persisted_data_root` needs one such placement
+    /// persisted. `holds_full_persisted_data_commitment` needs one such placement
     /// with the asked-for size.
     #[test]
     fn placement_persisted_needs_the_whole_placement_inside_the_partition() -> eyre::Result<()> {
@@ -13670,14 +13672,17 @@ mod tests {
 
         assert_eq!(storage.collect_data_root_infos(data_commitment)?.0.len(), 2);
         assert!(
-            storage.holds_full_persisted_data_root(data_commitment, 64)?,
+            storage.holds_full_persisted_data_commitment(data_commitment, 64)?,
             "one full placement is enough; the one at offset 4 is not written"
         );
         assert!(
-            !storage.holds_full_persisted_data_root(data_commitment, 32)?,
+            !storage.holds_full_persisted_data_commitment(data_commitment, 32)?,
             "no placement has that data_size"
         );
-        assert!(!storage.holds_full_persisted_data_root(DataCommitment(H256::repeat_byte(8)), 64)?);
+        assert!(
+            !storage
+                .holds_full_persisted_data_commitment(DataCommitment(H256::repeat_byte(8)), 64)?
+        );
         Ok(())
     }
 
@@ -13858,7 +13863,7 @@ mod tests {
             storage.is_data_span_persisted(span)?,
             "a proof-only row is still a presence row"
         );
-        assert!(storage.holds_full_persisted_data_root(data_commitment, 64)?);
+        assert!(storage.holds_full_persisted_data_commitment(data_commitment, 64)?);
         Ok(())
     }
 
@@ -13923,7 +13928,7 @@ mod tests {
         let status = storage.chunk_placement_status(commitment, &candidates)?;
         assert_eq!(status.placed, candidates);
         assert_eq!(status.unpersisted, candidates);
-        assert!(!storage.holds_full_persisted_data_root(commitment, 96)?);
+        assert!(!storage.holds_full_persisted_data_commitment(commitment, 96)?);
         Ok(())
     }
 
@@ -13966,11 +13971,11 @@ mod tests {
         assert!(status.unpersisted.is_empty());
         assert!(
             storage
-                .placed_tx_offsets_for_data_root(root_commitment, &candidates)?
+                .placed_tx_offsets_for_data_commitment(root_commitment, &candidates)?
                 .is_empty()
         );
-        assert!(!storage.holds_full_persisted_data_root(root_commitment, 96)?);
-        assert!(storage.holds_full_persisted_data_root(foreign_commitment, 32)?);
+        assert!(!storage.holds_full_persisted_data_commitment(root_commitment, 96)?);
+        assert!(storage.holds_full_persisted_data_commitment(foreign_commitment, 32)?);
         // Even persisted bytes in an unowned hole cannot authorize reclamation.
         submodule.db.update(|tx| {
             tx.add_tx_path_hash_to_offset_range(
@@ -13982,7 +13987,7 @@ mod tests {
         let status = storage.chunk_placement_status(root_commitment, &candidates)?;
         assert_eq!(status.placed, candidates);
         assert_eq!(status.unpersisted, candidates);
-        assert!(!storage.holds_full_persisted_data_root(root_commitment, 96)?);
+        assert!(!storage.holds_full_persisted_data_commitment(root_commitment, 96)?);
         Ok(())
     }
 
@@ -14038,7 +14043,7 @@ mod tests {
             [5, 6].into_iter().map(TxChunkOffset).collect()
         );
         assert_eq!(
-            storage.placed_tx_offsets_for_data_root(commitment, &candidates)?,
+            storage.placed_tx_offsets_for_data_commitment(commitment, &candidates)?,
             status.placed
         );
         for candidate in candidates {
@@ -26220,7 +26225,7 @@ mod tests {
                 .expect("the new root is placed");
             assert_eq!(resolved.0, new_commitment);
             assert_eq!(*resolved.2, 0);
-            let durable = opened.durable_tx_offsets_for_data_root(
+            let durable = opened.durable_tx_offsets_for_data_commitment(
                 new_commitment,
                 &BTreeSet::from([TxChunkOffset::from(0)]),
             )?;

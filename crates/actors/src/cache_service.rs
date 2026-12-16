@@ -3,7 +3,7 @@ use eyre::WrapErr as _;
 use irys_database::DatabaseProvider;
 use irys_database::{
     db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _},
-    delete_cached_chunks_by_data_root, get_cache_size,
+    delete_cached_chunks_by_data_commitment, get_cache_size,
     tables::{CachedChunks, CachedChunksIndex, CachedDataRoots, IngressProofs},
 };
 use irys_database::{
@@ -1077,7 +1077,7 @@ impl InnerCacheTask {
         'roots: for (root, offsets) in batch {
             let mut remaining = offsets.clone();
             for storage_module in storage_modules {
-                match storage_module.placed_tx_offsets_for_data_root(*root, offsets) {
+                match storage_module.placed_tx_offsets_for_data_commitment(*root, offsets) {
                     Ok(placed) => remaining.retain(|offset| !placed.contains(offset)),
                     Err(_) => continue 'roots,
                 }
@@ -1854,7 +1854,7 @@ impl InnerCacheTask {
                             write_tx.delete::<IngressProofs>(tx_id, None)?;
                         }
                         batch_chunks = batch_chunks.saturating_add(
-                            delete_cached_chunks_by_data_root(write_tx, rec.data_commitment)?,
+                            delete_cached_chunks_by_data_commitment(write_tx, rec.data_commitment)?,
                         );
                         irys_database::delete_ingress_chunk_roots_by_commitment(
                             write_tx,
@@ -5152,7 +5152,7 @@ mod tests {
         };
         {
             let sm = storage_modules_guard.read()[0].clone();
-            let placed = sm.placed_tx_offsets_for_data_root(
+            let placed = sm.placed_tx_offsets_for_data_commitment(
                 data_key,
                 &BTreeSet::from([TxChunkOffset::from(0)]),
             )?;
@@ -5894,8 +5894,10 @@ mod tests {
                 "the resize dropped the persisted body"
             );
         }
-        let placed = sm
-            .placed_tx_offsets_for_data_root(data_key, &BTreeSet::from([TxChunkOffset::from(0)]))?;
+        let placed = sm.placed_tx_offsets_for_data_commitment(
+            data_key,
+            &BTreeSet::from([TxChunkOffset::from(0)]),
+        )?;
         match label {
             SlotLabel::OwnData | SlotLabel::OtherPlacement | SlotLabel::RefusedMapping => {
                 eyre::ensure!(!placed.is_empty(), "own placement row is missing");

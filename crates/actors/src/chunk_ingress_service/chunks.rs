@@ -4082,7 +4082,7 @@ mod tests {
         data_commitment: DataCommitment,
     ) -> eyre::Result<()> {
         use irys_database::{
-            delete_cached_chunks_by_data_root, delete_ingress_chunk_roots_by_commitment,
+            delete_cached_chunks_by_data_commitment, delete_ingress_chunk_roots_by_commitment,
             tables::{CachedDataRoots, IngressProofs},
         };
 
@@ -4092,7 +4092,7 @@ mod tests {
                     tx.delete::<IngressProofs>(tx_id, None)?;
                 }
             }
-            delete_cached_chunks_by_data_root(tx, data_commitment)?;
+            delete_cached_chunks_by_data_commitment(tx, data_commitment)?;
             delete_ingress_chunk_roots_by_commitment(tx, data_commitment)?;
             tx.delete::<CachedDataRoots>(data_commitment, None)?;
             Ok(())

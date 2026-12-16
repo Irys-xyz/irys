@@ -5873,7 +5873,10 @@ impl Rows<'_> {
         Ok(Some(DataRootInfos(infos)))
     }
 
-    fn placement_data_root_at(&self, offset: PartitionChunkOffset) -> eyre::Result<Option<H256>> {
+    fn placement_tx_path_hash_at(
+        &self,
+        offset: PartitionChunkOffset,
+    ) -> eyre::Result<Option<H256>> {
         let Some(row) = self.interval_covering(offset)? else {
             return Ok(None);
         };
@@ -5891,7 +5894,7 @@ impl Rows<'_> {
             .get_offset_meta(offset)?
             .and_then(|meta| meta.proof)
             .map(|proof| H256(irys_types::hash_sha256(&proof)));
-        let tx_path_hash = self.placement_data_root_at(offset)?;
+        let tx_path_hash = self.placement_tx_path_hash_at(offset)?;
         Ok(combine_hashes(
             data_path_hash.map(|hash| ChunkPathHashes {
                 data_path_hash: Some(hash),
@@ -6356,7 +6359,7 @@ impl SubmoduleRead for Rows<'_> {
         self.placement_rows_in_range(start, end)
     }
 
-    fn placements_for_data_root(
+    fn placements_for_data_commitment(
         &self,
         data_commitment: DataCommitment,
     ) -> eyre::Result<Vec<Placement>> {
@@ -6423,7 +6426,7 @@ impl_batch_read! {
     data_root_entries() -> eyre::Result<Vec<(DataCommitment, DataRootInfos)>>;
     placement_at(offset: PartitionChunkOffset) -> eyre::Result<Option<Placement>>;
     placements_in_range(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Vec<Placement>>;
-    placements_for_data_root(data_commitment: DataCommitment) -> eyre::Result<Vec<Placement>>;
+    placements_for_data_commitment(data_commitment: DataCommitment) -> eyre::Result<Vec<Placement>>;
 }
 
 fn warn_uncovered_proof(offset: PartitionChunkOffset) {
@@ -6582,7 +6585,7 @@ impl SubmoduleWrite for Batch<'_> {
         Ok(())
     }
 
-    fn set_data_root_infos_for_data_root(
+    fn set_data_root_infos_for_commitment(
         &mut self,
         data_commitment: DataCommitment,
         infos: DataRootInfos,
@@ -8611,7 +8614,7 @@ mod tests {
             )
         })?;
 
-        let placements = store.view(|tx| tx.placements_for_data_root(data_commitment))?;
+        let placements = store.view(|tx| tx.placements_for_data_commitment(data_commitment))?;
         assert_eq!(placements.len(), 1);
         assert_eq!(placements[0].data_root, DataRoot(data_root));
         assert_eq!(placements[0].data_commitment, data_commitment);
@@ -8682,7 +8685,7 @@ mod tests {
             (zero_root, zero_commitment),
             (normal_root, normal_commitment),
         ] {
-            let indexed = store.view(|tx| tx.placements_for_data_root(data_commitment))?;
+            let indexed = store.view(|tx| tx.placements_for_data_commitment(data_commitment))?;
             assert_eq!(indexed.len(), 1);
             assert_eq!(indexed[0].data_root, DataRoot(data_root));
             assert_eq!(indexed[0].data_size, 64);
@@ -8772,7 +8775,8 @@ mod tests {
         place_span(&store, 20, 21, present, 0, 7, 3, &[20], None)?;
         place_span(&store, 40, 40, other, 0, 7, 4, &[40], None)?;
 
-        let placements = store.view(|tx| tx.placements_for_data_root(DataCommitment(present)))?;
+        let placements =
+            store.view(|tx| tx.placements_for_data_commitment(DataCommitment(present)))?;
         assert_eq!(
             placements
                 .iter()
@@ -8833,7 +8837,7 @@ mod tests {
                     data_root: DataRoot(staged),
                 },
             )?;
-            let staged_placements = tx.placements_for_data_root(DataCommitment(staged))?;
+            let staged_placements = tx.placements_for_data_commitment(DataCommitment(staged))?;
             assert_eq!(staged_placements.len(), 1, "a staged put must be visible");
             assert_eq!(staged_placements[0].start, PartitionChunkOffset::from(30));
 
@@ -8841,7 +8845,7 @@ mod tests {
                 PartitionChunkOffset::from(2),
                 PartitionChunkOffset::from(3),
             )?;
-            let remaining = tx.placements_for_data_root(DataCommitment(present))?;
+            let remaining = tx.placements_for_data_commitment(DataCommitment(present))?;
             assert_eq!(
                 remaining
                     .iter()
@@ -8888,7 +8892,7 @@ mod tests {
             let missing = DataCommitment(H256::repeat_byte(byte));
             assert!(
                 store
-                    .view(|tx| tx.placements_for_data_root(missing))?
+                    .view(|tx| tx.placements_for_data_commitment(missing))?
                     .is_empty(),
                 "a missing commitment must remain a clean miss"
             );
@@ -8977,7 +8981,7 @@ mod tests {
                 .view(|tx| tx.get_pending_body_migration(PartitionChunkOffset::from(2)))?
                 .is_some()
         );
-        let for_b = store.view(|tx| tx.placements_for_data_root(DataCommitment(root_b)))?;
+        let for_b = store.view(|tx| tx.placements_for_data_commitment(DataCommitment(root_b)))?;
         assert_eq!(for_b.len(), 1);
         assert_eq!(for_b[0].start, PartitionChunkOffset::from(8));
 
@@ -9117,7 +9121,7 @@ mod tests {
 
         let err = store
             .update(|tx| {
-                tx.set_data_root_infos_for_data_root(
+                tx.set_data_root_infos_for_commitment(
                     DataCommitment(root),
                     DataRootInfos(vec![DataRootInfo {
                         start_offset: RelativeChunkOffset(0),

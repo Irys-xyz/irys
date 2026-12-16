@@ -1924,15 +1924,17 @@ impl DataSyncServiceInner {
 
     /// Sample residual Entropy offsets that already have tx migration
     /// (`data_root_and_tx_offset_at` succeeds) and collect unique root/offset pairs.
-    fn residual_data_roots_for_proof_lookup(
+    fn residual_data_commitments_for_proof_lookup(
         storage_module: &StorageModule,
     ) -> Vec<(DataCommitment, u32)> {
         irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
-            Self::residual_data_roots_in_caller(storage_module)
+            Self::residual_data_commitments_in_caller(storage_module)
         })
     }
 
-    fn residual_data_roots_in_caller(storage_module: &StorageModule) -> Vec<(DataCommitment, u32)> {
+    fn residual_data_commitments_in_caller(
+        storage_module: &StorageModule,
+    ) -> Vec<(DataCommitment, u32)> {
         // Sample a bounded prefix of each entropy span. Walking a packing tail
         // offset by offset is one iteration per chunk in the partition.
         let (low, high) = sample_residual_entropy_offsets(storage_module);
@@ -1961,7 +1963,7 @@ impl DataSyncServiceInner {
         &mut self,
         storage_module: &StorageModule,
     ) -> Vec<IrysAddress> {
-        let data_commitments = Self::residual_data_roots_for_proof_lookup(storage_module);
+        let data_commitments = Self::residual_data_commitments_for_proof_lookup(storage_module);
         if data_commitments.is_empty() {
             return Vec::new();
         }
@@ -5110,7 +5112,7 @@ mod residual_scan_tests {
         }
 
         let started = Instant::now();
-        let roots = DataSyncServiceInner::residual_data_roots_in_caller(&sm);
+        let roots = DataSyncServiceInner::residual_data_commitments_in_caller(&sm);
         let elapsed = started.elapsed();
         eprintln!("scale_residual roots={} elapsed={elapsed:?}", roots.len());
         assert!(

@@ -397,7 +397,7 @@ pub fn get_data_root_infos_for_commitment<T: DbTx>(
 /// set (overwrite) the DataRootInfos for the `data_commitment`
 ///
 /// An empty list deletes the row. A missing row is an empty list.
-pub fn set_data_root_infos_for_data_root<T: DbTxMut>(
+pub fn set_data_root_infos_for_commitment<T: DbTxMut>(
     tx: &T,
     data_commitment: DataCommitment,
     infos: DataRootInfos,
@@ -420,7 +420,7 @@ pub fn add_data_root_info<T: DbTxMut + DbTx>(
     if !data_root_infos.0.contains(info) {
         data_root_infos.0.push(info.clone());
     }
-    set_data_root_infos_for_data_root(tx, data_commitment, data_root_infos)?;
+    set_data_root_infos_for_commitment(tx, data_commitment, data_root_infos)?;
     Ok(())
 }
 
@@ -1029,7 +1029,7 @@ mod tests {
     use crate::db::IrysDatabaseExt as _;
     use crate::submodule::tables::DataRootInfos;
     use crate::submodule::{
-        add_data_root_info, get_data_root_infos_for_commitment, set_data_root_infos_for_data_root,
+        add_data_root_info, get_data_root_infos_for_commitment, set_data_root_infos_for_commitment,
     };
     use crate::submodule::{
         add_pending_body_migration, clear_submodule_database, del_pending_body_migration,
@@ -1165,7 +1165,7 @@ mod tests {
             },
         ];
         let data_root = H256::zero();
-        set_data_root_infos_for_data_root(
+        set_data_root_infos_for_commitment(
             &write_tx,
             DataCommitment(data_root),
             DataRootInfos(infos.clone()),

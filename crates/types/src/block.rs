@@ -10,8 +10,8 @@ use crate::versioning::{
     split_discriminant,
 };
 use crate::{
-    Base64, Compact, Config, DataRootLeaf, H256, H256List, IngressProofsList, IrysSignature, Proof,
-    U256, generate_data_root, generate_leaves_from_data_roots, hash_sha256, option_u64_stringify,
+    Base64, Compact, Config, H256, H256List, IngressProofsList, IrysSignature, Proof, TxRootLeaf,
+    U256, generate_tx_root, generate_tx_root_leaves, hash_sha256, option_u64_stringify,
     partition::PartitionHash,
     resolve_proofs,
     serialization::{optional_string_u64, string_u64},
@@ -695,14 +695,14 @@ impl DataTransactionLedger {
         H256(hash_sha256(&buf))
     }
 
-    /// Build the folded `DataRootLeaf`s for a set of data transactions, in `tx_ids` order.
+    /// Build the folded `TxRootLeaf`s for a set of data transactions, in `tx_ids` order.
     /// Shared by [`Self::merklize_tx_root`] and [`Self::compute_tx_root`] so the leaf
     /// derivation is defined in exactly one place.
-    fn folded_leaves(data_txs: &[DataTransactionHeader]) -> Vec<DataRootLeaf> {
+    fn folded_leaves(data_txs: &[DataTransactionHeader]) -> Vec<TxRootLeaf> {
         data_txs
             .iter()
-            .map(|h| DataRootLeaf {
-                data_root: Self::tx_root_leaf_value(h),
+            .map(|h| TxRootLeaf {
+                leaf_value: Self::tx_root_leaf_value(h),
                 tx_size: h.data_size as usize, // TODO: check this
             })
             .collect()
@@ -719,10 +719,10 @@ impl DataTransactionLedger {
         if data_txs.is_empty() {
             return (H256::zero(), vec![]);
         }
-        let data_root_leaves = generate_leaves_from_data_roots(&Self::folded_leaves(data_txs))
-            .expect("generate_leaves_from_data_roots is infallible for non-empty input");
-        let root = generate_data_root(data_root_leaves)
-            .expect("generate_data_root is infallible for non-empty input");
+        let tx_root_leaves = generate_tx_root_leaves(&Self::folded_leaves(data_txs))
+            .expect("generate_tx_root_leaves is infallible for non-empty input");
+        let root = generate_tx_root(tx_root_leaves)
+            .expect("generate_tx_root is infallible for non-empty input");
         let root_id = root.id;
         let proofs =
             resolve_proofs(root, None).expect("resolve_proofs is infallible for a valid tree");
@@ -734,15 +734,15 @@ impl DataTransactionLedger {
     /// materializes a `Proof` per leaf (`O(N log N)` allocation/copying). Validation only
     /// needs to recompute-and-compare the root, so it uses this to keep the consensus hot
     /// path from building proofs it would immediately discard. The result is identical to
-    /// `merklize_tx_root(..).0` by construction (same leaves, same `generate_data_root`).
+    /// `merklize_tx_root(..).0` by construction (same leaves, same `generate_tx_root`).
     pub fn compute_tx_root(data_txs: &[DataTransactionHeader]) -> H256 {
         if data_txs.is_empty() {
             return H256::zero();
         }
-        let data_root_leaves = generate_leaves_from_data_roots(&Self::folded_leaves(data_txs))
-            .expect("generate_leaves_from_data_roots is infallible for non-empty input");
-        let root = generate_data_root(data_root_leaves)
-            .expect("generate_data_root is infallible for non-empty input");
+        let tx_root_leaves = generate_tx_root_leaves(&Self::folded_leaves(data_txs))
+            .expect("generate_tx_root_leaves is infallible for non-empty input");
+        let root = generate_tx_root(tx_root_leaves)
+            .expect("generate_tx_root is infallible for non-empty input");
         H256(root.id)
     }
 }
@@ -1957,12 +1957,12 @@ mod tests {
 
         // A single-tx root equals the lone folded leaf's tree root.
         let single = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&a)).0;
-        let lone_leaf = generate_leaves_from_data_roots(&[DataRootLeaf {
-            data_root: DataTransactionLedger::tx_root_leaf_value(&a),
+        let lone_leaf = generate_tx_root_leaves(&[TxRootLeaf {
+            leaf_value: DataTransactionLedger::tx_root_leaf_value(&a),
             tx_size: 256,
         }])
         .unwrap();
-        assert_eq!(single, H256(generate_data_root(lone_leaf).unwrap().id));
+        assert_eq!(single, H256(generate_tx_root(lone_leaf).unwrap().id));
     }
 
     #[test]

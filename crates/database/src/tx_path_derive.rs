@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 
 use eyre::eyre;
 use irys_types::{
-    Base64, ChunkDataPath, DataCommitment, DataLedger, DataRoot, DataRootLeaf,
-    DataTransactionHeader, DataTransactionLedger, H256, HASH_SIZE, Helpers as _, Node,
-    PartitionChunkOffset, Proof, ProofDeserialize as _, TxChunkOffset, TxPath,
+    Base64, ChunkDataPath, DataCommitment, DataLedger, DataRoot, DataTransactionHeader,
+    DataTransactionLedger, H256, HASH_SIZE, Helpers as _, Node, PartitionChunkOffset, Proof,
+    ProofDeserialize as _, TxChunkOffset, TxPath, TxRootLeaf,
     data_tree::{Geometry, data_commitment, verify_data_chunk},
-    expected_chunk_byte_range, generate_data_root, generate_leaves_from_data_roots, hash_sha256,
+    expected_chunk_byte_range, generate_tx_root, generate_tx_root_leaves, hash_sha256,
     validate_path,
 };
 use reth_db::DatabaseEnv;
@@ -569,8 +569,8 @@ fn tx_byte_start(headers: &[DataTransactionHeader], index: usize) -> u128 {
 fn tree_for_headers(headers: &[DataTransactionHeader]) -> eyre::Result<(H256, Node)> {
     eyre::ensure!(!headers.is_empty(), "ledger has no txs");
     let leaves = folded_leaves(headers)?;
-    let nodes = generate_leaves_from_data_roots(&leaves)?;
-    let root = generate_data_root(nodes)?;
+    let nodes = generate_tx_root_leaves(&leaves)?;
+    let root = generate_tx_root(nodes)?;
     let tx_root = H256(root.id);
     Ok((tx_root, root))
 }
@@ -664,13 +664,13 @@ fn proof_leaf_hash(proof: &Proof) -> eyre::Result<H256> {
     Ok(H256(hash))
 }
 
-fn folded_leaves(headers: &[DataTransactionHeader]) -> eyre::Result<Vec<DataRootLeaf>> {
+fn folded_leaves(headers: &[DataTransactionHeader]) -> eyre::Result<Vec<TxRootLeaf>> {
     let mut leaves = Vec::with_capacity(headers.len());
     for header in headers {
         let tx_size = usize::try_from(header.data_size)
             .map_err(|_| eyre!("data_size {} exceeds usize", header.data_size))?;
-        leaves.push(DataRootLeaf {
-            data_root: DataTransactionLedger::tx_root_leaf_value(header),
+        leaves.push(TxRootLeaf {
+            leaf_value: DataTransactionLedger::tx_root_leaf_value(header),
             tx_size,
         });
     }
@@ -982,7 +982,7 @@ mod tests {
     use irys_types::{
         Base64, DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List,
         IrysBlockHeader, PartitionChunkOffset, Proof, TxChunkOffset, expected_chunk_byte_range,
-        generate_data_root, generate_leaves_from_data_roots, resolve_proofs, validate_path,
+        generate_tx_root, generate_tx_root_leaves, resolve_proofs, validate_path,
     };
     use reth_db::mdbx::DatabaseArguments;
 
@@ -1252,8 +1252,8 @@ mod tests {
         for count in 1..=64 {
             let headers = headers_sized(count);
             let leaves = super::folded_leaves(&headers).expect("leaves");
-            let nodes = generate_leaves_from_data_roots(&leaves).expect("nodes");
-            let root = generate_data_root(nodes).expect("root");
+            let nodes = generate_tx_root_leaves(&leaves).expect("nodes");
+            let root = generate_tx_root(nodes).expect("root");
             let all = resolve_proofs(root.clone(), None).expect("all proofs");
             assert_eq!(all.len(), count);
             for index in 0..count {

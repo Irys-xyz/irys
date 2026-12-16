@@ -2022,7 +2022,7 @@ pub fn delete_ingress_chunk_roots_by_commitment(
 
 /// Deletes [`CachedChunk`]s from [`CachedChunks`] by looking up the [`ChunkKey`] in [`CachedChunksIndex`]
 /// It also removes the index values
-pub fn delete_cached_chunks_by_data_root(
+pub fn delete_cached_chunks_by_data_commitment(
     tx: &crate::scoped_tx::ScopedTxMut<crate::scoped_tx::Cache>,
     data_commitment: DataCommitment,
 ) -> eyre::Result<u64> {
@@ -3114,7 +3114,8 @@ mod tests {
     #[test]
     fn two_sizes_of_one_root_keep_their_own_cached_bodies() -> eyre::Result<()> {
         use super::{
-            cache_chunk_verified, cached_chunk_by_chunk_offset, delete_cached_chunks_by_data_root,
+            cache_chunk_verified, cached_chunk_by_chunk_offset,
+            delete_cached_chunks_by_data_commitment,
         };
         use crate::DatabaseProvider;
         use crate::db::{DatabaseProviderCacheExt as _, DatabaseProviderTestExt as _};
@@ -3170,7 +3171,7 @@ mod tests {
         assert_eq!(small_body.chunk, Some(small.bytes));
         assert_eq!(large_body.chunk, Some(large.bytes.clone()));
 
-        db.update_cache_eyre(|tx| delete_cached_chunks_by_data_root(tx, small_commitment))?;
+        db.update_cache_eyre(|tx| delete_cached_chunks_by_data_commitment(tx, small_commitment))?;
         assert!(read(small_commitment)?.is_none());
         let (_, large_body) = read(large_commitment)?.expect("large size survives the prune");
         assert_eq!(large_body.chunk, Some(large.bytes));
