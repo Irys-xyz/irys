@@ -445,7 +445,7 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
 
         let oversized_path = vec![0_u8; 70_000];
         let chunk = UnpackedChunk {
-            data_tree_root: tx.header.data_tree_root,
+            data_root: tx.header.data_root,
             data_size: tx.header.data_size,
             data_path: Base64(oversized_path),
             bytes: Base64(data),
@@ -486,7 +486,7 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
         let tx = preheader_signer.sign_transaction(tx)?;
 
         let chunk = UnpackedChunk {
-            data_tree_root: tx.header.data_tree_root,
+            data_root: tx.header.data_root,
             data_size: tx.header.data_size,
             data_path: Base64(vec![]),
             bytes: Base64(oversized_bytes),
@@ -698,7 +698,7 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
         for offset in 0..preheader_cap {
             genesis_node
                 .wait_until_chunk_accepted(
-                    tx.header.data_tree_root,
+                    tx.header.data_root,
                     tx.header.data_size,
                     TxChunkOffset::from(offset),
                     10,

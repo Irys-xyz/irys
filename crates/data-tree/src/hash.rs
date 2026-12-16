@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use crate::error::SizeError;
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
 use crate::types::{
-    ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, IngressRangeWitness, NodeHash, SizeWitness,
+    ChunkKey, DataCommitment, DataRoot, HASH_SIZE, IngressRangeWitness, NodeHash, SizeWitness,
 };
 
 /// `empty(0) ..= empty(MAX_SUBTREE_HEIGHT)` (spec §3, §8).
@@ -231,8 +231,8 @@ pub fn empty(empty_height: SubtreeHeight) -> NodeHash {
     TABLE[index]
 }
 
-/// `node(data_tree_root, size_witness(G, data_size))` (spec §4).
-pub fn data_commitment(geometry: &Geometry, root: &DataTreeRoot, data_size: u64) -> DataCommitment {
+/// `node(data_root, size_witness(G, data_size))` (spec §4).
+pub fn data_commitment(geometry: &Geometry, root: &DataRoot, data_size: u64) -> DataCommitment {
     let root_hash = NodeHash::from(*root.as_bytes());
     let witness = NodeHash::from(*size_witness(geometry, data_size).as_bytes());
     DataCommitment::from(*node(&root_hash, &witness).as_bytes())

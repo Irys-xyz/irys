@@ -992,7 +992,7 @@ impl AtomicMempoolState {
                     id: tx.id,
                     byte_size,
                     chunks: byte_size.div_ceil(chunk_size),
-                    data_root: tx.data_tree_root.0,
+                    data_root: tx.data_root.0,
                     ledger_id: tx.ledger_id,
                 }
             })
@@ -2355,12 +2355,12 @@ impl MempoolState {
         mut should_prune: impl FnMut(&DataTransactionHeader) -> bool,
     ) -> HashMap<DataCommitment, Vec<H256>> {
         let mut expired: Vec<(H256, H256)> = Vec::new();
-        let mut expired_by_data_root: HashMap<DataCommitment, Vec<H256>> = HashMap::new();
+        let mut expired_by_data_commitment: HashMap<DataCommitment, Vec<H256>> = HashMap::new();
 
         for tx in self.valid_submit_ledger_tx.values() {
             if should_prune(tx) {
                 expired.push((tx.id, tx.anchor));
-                expired_by_data_root
+                expired_by_data_commitment
                     .entry(tx.data_commitment(geometry))
                     .or_default()
                     .push(tx.id);
@@ -2371,7 +2371,7 @@ impl MempoolState {
             self.batch_prune_data_txs(&expired);
         }
 
-        expired_by_data_root
+        expired_by_data_commitment
     }
 
     /// Revalidates commitment txs in-place. Removes those with expired anchors.
@@ -2970,7 +2970,7 @@ where
 #[cfg(test)]
 mod bounded_mempool_tests {
     use super::*;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{
         CommitmentTransactionV2, CommitmentTypeV2, DataLedger, DataTransactionHeaderV1,
         DataTransactionMetadata, IrysSignature,
@@ -2987,7 +2987,7 @@ mod bounded_mempool_tests {
                 id: H256::random(),
                 anchor: H256::zero(),
                 signer: IrysAddress::random(),
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size: 1024,
                 prefix_size: 0,
                 prefix_hash: H256::zero(),
@@ -3380,7 +3380,7 @@ mod bounded_mempool_tests {
 #[cfg(test)]
 mod test_helpers {
     use super::*;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{
         CommitmentTransactionV2, CommitmentTypeV2, DataLedger, DataTransactionHeaderV1,
         DataTransactionMetadata, IrysSignature,
@@ -3412,7 +3412,7 @@ mod test_helpers {
                 id,
                 anchor: H256::zero(),
                 signer: IrysAddress::random(),
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size: 1024,
                 prefix_size: 0,
                 prefix_hash: H256::zero(),

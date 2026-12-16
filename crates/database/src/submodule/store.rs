@@ -39,7 +39,7 @@ use super::{
     get_data_path_by_offset, get_data_root_infos_for_commitment, get_full_tx_path,
     get_path_hashes_by_offset, get_pending_body_migration, get_tx_leaf_binding,
     get_tx_path_by_offset, missing_path_hash_ranges_in_tx, path_hashes_in_inclusive_range,
-    pending_body_migrations_from, set_data_root_infos_for_data_root, set_path_hashes_by_offset,
+    pending_body_migrations_from, set_data_root_infos_for_commitment, set_path_hashes_by_offset,
     tables::{
         ChunkPathHashes, DataRootInfo, DataRootInfos, OffsetMeta, PackedOffsetRow,
         PendingBodyMigration, Placement, TxLeafBinding,
@@ -150,7 +150,7 @@ pub trait SubmoduleRead {
         ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
     ) -> eyre::Result<bool>;
 
-    /// Every data-root row.
+    /// Every data-commitment row.
     ///
     /// The key is a hash. It has no offset order. The value lists placements,
     /// so a span check has to read it. The scan does not fill the block cache.
@@ -200,7 +200,7 @@ pub trait SubmoduleRead {
     /// Placements that overlap the inclusive span.
     ///
     /// A schema v2 interval that merged two identical tx paths yields one
-    /// placement per data-root info inside it. The info is the one that
+    /// placement per data-commitment info inside it. The info is the one that
     /// covers that segment's start. The same miss and corruption rules as
     /// [`Self::placement_at`] apply. An interval with no usable path or info
     /// is omitted.
@@ -217,11 +217,11 @@ pub trait SubmoduleRead {
     /// v2 probes each stored info. A hit keeps every live segment of that
     /// info. A miss scans intervals (the tx was clipped to a later start, or
     /// a later write covered the probe).
-    fn placements_for_data_root(
+    fn placements_for_data_commitment(
         &self,
         data_commitment: DataCommitment,
     ) -> eyre::Result<Vec<Placement>> {
-        super::placement::read_placements_for_data_root(self, data_commitment)
+        super::placement::read_placements_for_data_commitment(self, data_commitment)
     }
 
     /// RocksDB v1 stores a packed-chunk checksum in the offset row.
@@ -352,7 +352,7 @@ pub trait SubmoduleWrite: SubmoduleRead {
         end: PartitionChunkOffset,
     ) -> eyre::Result<()>;
 
-    fn set_data_root_infos_for_data_root(
+    fn set_data_root_infos_for_commitment(
         &mut self,
         data_commitment: DataCommitment,
         infos: DataRootInfos,
@@ -367,7 +367,7 @@ pub trait SubmoduleWrite: SubmoduleRead {
     /// Fill the placement that starts at `start`.
     ///
     /// MDBX appends `info` the same way as [`Self::add_data_root_info`].
-    /// RocksDB v1 updates that one interval and its data-root row. The interval
+    /// RocksDB v1 updates that one interval and its data-commitment row. The interval
     /// must already exist and must name `data_commitment`.
     // MDBX-SUBMODULE-INDEX: delete this default. MDBX appends the info. RocksDB v1 updates the one interval.
     fn add_data_root_info_at(
@@ -379,9 +379,9 @@ pub trait SubmoduleWrite: SubmoduleRead {
         self.add_data_root_info(data_commitment, info)
     }
 
-    /// RocksDB v1 stores a data-root row on its interval. A later info trim
+    /// RocksDB v1 stores a data-commitment row on its interval. A later info trim
     /// must not delete those rows while the interval remains.
-    // MDBX-SUBMODULE-INDEX: delete this default. MDBX returns false. RocksDB v1 stores the data-root row on the interval.
+    // MDBX-SUBMODULE-INDEX: delete this default. MDBX returns false. RocksDB v1 stores the data-commitment row on the interval.
     fn intervals_own_data_root_rows(&self) -> bool {
         false
     }
@@ -464,7 +464,7 @@ pub trait SubmoduleWrite: SubmoduleRead {
 /// Rows removed from the two presence families.
 ///
 /// A presence row says the bytes at that offset are durable data. Tx-path
-/// intervals, tx paths, data-root info, tx-leaf bindings, pending body
+/// intervals, tx paths, data-commitment info, tx-leaf bindings, pending body
 /// migrations, and the schema row are not presence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresenceReconcile {
@@ -516,8 +516,8 @@ pub trait SubmoduleStore: Send + Sync {
 
     /// Drop tx intervals and pending jobs that overlap `spans`.
     ///
-    /// A data-root info is removed only when no remaining interval for that
-    /// data root still overlaps the info extent. A split keeps the info and
+    /// A data-commitment info is removed only when no remaining interval for that
+    /// data commitment still overlaps the info extent. A split keeps the info and
     /// its `data_size`. Offset rows (presence, checksums) are not touched.
     /// Open's reconcile passes `Uninitialized` spans only: an `Entropy` span
     /// keeps its tx index there, because those rows name bytes that are not
@@ -1023,7 +1023,7 @@ impl_mdbx_write! {
     set_path_hashes_by_offset(offset: PartitionChunkOffset, path_hashes: ChunkPathHashes) -> eyre::Result<()> = set_path_hashes_by_offset;
     del_path_hashes_by_offset(offset: PartitionChunkOffset) -> eyre::Result<()> = del_path_hashes_by_offset;
     clear_paths_in_inclusive_range(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<()> = clear_paths_in_inclusive_range;
-    set_data_root_infos_for_data_root(data_commitment: DataCommitment, infos: DataRootInfos) -> eyre::Result<()> = set_data_root_infos_for_data_root;
+    set_data_root_infos_for_commitment(data_commitment: DataCommitment, infos: DataRootInfos) -> eyre::Result<()> = set_data_root_infos_for_commitment;
     add_data_root_info(data_commitment: DataCommitment, info: &DataRootInfo) -> eyre::Result<()> = add_data_root_info;
     add_pending_body_migration(offset: PartitionChunkOffset, job: &PendingBodyMigration) -> eyre::Result<()> = add_pending_body_migration;
     del_pending_body_migration(offset: PartitionChunkOffset) -> eyre::Result<bool> = del_pending_body_migration;
@@ -1148,7 +1148,7 @@ fn spans_need_coverage_drop(
         return Ok(false);
     }
     // Pending and interval hits return before any `i32` span check. A span
-    // offset that does not fit is only an error on the data-root scan.
+    // offset that does not fit is only an error on the data-commitment scan.
     if tx.has_pending_in_ranges(&spans)? || tx.tx_intervals_overlap_ranges(&spans)? {
         return Ok(true);
     }
@@ -1192,13 +1192,13 @@ fn drop_coverage_rows(
     }
     // The interval row does not own the info. A split leaves a remnant, and
     // that remnant still has to resolve `data_size`. Drop the info only when
-    // no remaining interval for its data root overlaps the info extent.
-    let live = live_intervals_by_data_root(tx, &entries, &spans, chunk_size)?;
+    // no remaining interval for its data commitment overlaps the info extent.
+    let live = live_intervals_by_data_commitment(tx, &entries, &spans, chunk_size)?;
     for (root, infos) in entries {
         let intervals = live.get(&root).map(Vec::as_slice).unwrap_or(&[]);
         if let Some(remaining) = trim_infos_to_live_intervals(infos, &spans, chunk_size, intervals)?
         {
-            tx.set_data_root_infos_for_data_root(root, remaining)?;
+            tx.set_data_root_infos_for_commitment(root, remaining)?;
         }
     }
     Ok(())
@@ -1225,7 +1225,7 @@ fn interval_rows_read() -> usize {
 /// info without this list. A negative extent start is read from offset 0.
 /// Starts that do not fit in `i32` cannot overlap an info extent. Interval
 /// rows do not overlap, so a later overlap check can use the floor row.
-fn live_intervals_by_data_root(
+fn live_intervals_by_data_commitment(
     tx: &dyn SubmoduleRead,
     entries: &[(DataCommitment, DataRootInfos)],
     spans: &[(PartitionChunkOffset, PartitionChunkOffset)],
@@ -1394,10 +1394,10 @@ impl SubmoduleIndex {
 
     /// Rows that are not owned by a live placement.
     ///
-    /// RocksDB v1 checks both directions: intervals and data-root rows, pending
+    /// RocksDB v1 checks both directions: intervals and data-commitment rows, pending
     /// values, data paths, and the content-hash index. MDBX and schema v2
     /// return an empty list. A non-empty list is a leak or a half-written
-    /// placement, including an interval that still awaits its data-root info.
+    /// placement, including an interval that still awaits its data-commitment info.
     pub fn audit_index(&self) -> eyre::Result<Vec<String>> {
         match self {
             Self::Mdbx(_) => Ok(Vec::new()),
@@ -1789,7 +1789,7 @@ mod tests {
     use super::*;
     use crate::IrysDatabaseArgs as _;
     use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::{DataCommitment, DataTreeRoot};
+    use irys_types::{DataCommitment, DataRoot};
     use irys_types::{DbSyncMode, H256, RelativeChunkOffset};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1843,7 +1843,7 @@ mod tests {
             &DataRootInfo {
                 start_offset: RelativeChunkOffset(0),
                 data_size: 1,
-                data_tree_root: DataTreeRoot(hash),
+                data_root: DataRoot(hash),
             },
         )
     }
@@ -1945,7 +1945,7 @@ mod tests {
             &DataRootInfo {
                 start_offset: RelativeChunkOffset(start_offset),
                 data_size,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             },
         )?;
         Ok(())
@@ -1983,7 +1983,7 @@ mod tests {
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(0),
                         data_size: 4 * 32,
-                        data_tree_root: DataTreeRoot(root),
+                        data_root: DataRoot(root),
                     },
                 )?;
                 tx.add_tx_path_hash_to_offset_range(
@@ -1996,7 +1996,7 @@ mod tests {
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(4),
                         data_size: 4 * 32,
-                        data_tree_root: DataTreeRoot(root),
+                        data_root: DataRoot(root),
                     },
                 )?;
                 Ok(())
@@ -2035,7 +2035,7 @@ mod tests {
                 let seen = tx
                     .placement_at(PartitionChunkOffset::from(10))?
                     .expect("uncommitted placement is visible");
-                assert_eq!(seen.data_tree_root.0, root_b);
+                assert_eq!(seen.data_root.0, root_b);
                 assert_eq!(seen.tx_start_offset, RelativeChunkOffset(-5));
                 Ok(())
             })?;
@@ -2046,7 +2046,7 @@ mod tests {
             assert_eq!(
                 at_two,
                 Placement {
-                    data_tree_root: DataTreeRoot(root_a),
+                    data_root: DataRoot(root_a),
                     data_commitment: DataCommitment(root_a),
                     tx_start_offset: RelativeChunkOffset(0),
                     data_size: 5 * 262_144,
@@ -2077,7 +2077,7 @@ mod tests {
             assert_eq!(
                 range
                     .iter()
-                    .map(|placement| placement.data_tree_root.0)
+                    .map(|placement| placement.data_root.0)
                     .collect::<Vec<_>>(),
                 vec![root_a, root_b]
             );
@@ -2086,7 +2086,8 @@ mod tests {
             })?;
             assert!(gap.is_empty());
 
-            let for_a = store.view(|tx| tx.placements_for_data_root(DataCommitment(root_a)))?;
+            let for_a =
+                store.view(|tx| tx.placements_for_data_commitment(DataCommitment(root_a)))?;
             assert_eq!(
                 for_a
                     .iter()
@@ -2098,7 +2099,8 @@ mod tests {
                 ]
             );
             // Probe offset 0 belongs to root A, so root B is found by the scan.
-            let for_b = store.view(|tx| tx.placements_for_data_root(DataCommitment(root_b)))?;
+            let for_b =
+                store.view(|tx| tx.placements_for_data_commitment(DataCommitment(root_b)))?;
             assert_eq!(for_b.len(), 1);
             assert_eq!(for_b[0].start, PartitionChunkOffset::from(10));
             assert_eq!(for_b[0].tx_start_offset, RelativeChunkOffset(-5));
@@ -2123,14 +2125,14 @@ mod tests {
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(30),
                         data_size: 262_144,
-                        data_tree_root: DataTreeRoot(root_a),
+                        data_root: DataRoot(root_a),
                     },
                 )?;
                 let at_30 = tx.placement_at(PartitionChunkOffset::from(30))?;
                 // MDBX-SUBMODULE-INDEX: make this the only path. RocksDB v1 does not store tx paths.
                 if !store.stores_tx_paths() {
                     let at_30 = at_30.expect("RocksDB v1 keeps the placement without a tx path");
-                    assert_eq!(at_30.data_tree_root.0, root_a);
+                    assert_eq!(at_30.data_root.0, root_a);
                     assert_eq!(at_30.tx_start_offset, RelativeChunkOffset(30));
                     return Ok(());
                 }
@@ -2216,12 +2218,12 @@ mod tests {
             let first = DataRootInfo {
                 start_offset: RelativeChunkOffset(0),
                 data_size: 32,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             };
             let second = DataRootInfo {
                 start_offset: RelativeChunkOffset(8),
                 data_size: 64,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             };
             store.update(|tx| {
                 if tx.intervals_own_data_root_rows() {
@@ -2271,12 +2273,9 @@ mod tests {
             let root = H256::zero();
             let foreign = H256::repeat_byte(22);
             let owned =
-                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataTreeRoot(root), 32);
-            let other = irys_types::data_tree::data_commitment(
-                &Geometry::TESTING,
-                DataTreeRoot(foreign),
-                32,
-            );
+                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(root), 32);
+            let other =
+                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(foreign), 32);
             assert_ne!(owned.0, root);
             assert_ne!(owned, other);
             store.update(|tx| place_sized_span(tx, root, root, owned, 1, 3))?;
@@ -2355,9 +2354,9 @@ mod tests {
         each_engine("placement_size_guard", |store| {
             let root = H256::repeat_byte(9);
             let small =
-                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataTreeRoot(root), 32);
+                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(root), 32);
             let large =
-                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataTreeRoot(root), 64);
+                irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(root), 64);
             assert_ne!(small.0, root);
             assert_ne!(small, large);
             store.update(|tx| place_sized_span(tx, H256::repeat_byte(1), root, small, 1, 3))?;
@@ -2661,7 +2660,7 @@ mod tests {
             let info = DataRootInfo {
                 start_offset: RelativeChunkOffset(1),
                 data_size: 32,
-                data_tree_root: DataTreeRoot(root),
+                data_root: DataRoot(root),
             };
             // MDBX-SUBMODULE-INDEX: make this the only path. RocksDB v1 does not store tx paths.
             if !store.stores_tx_paths() {
@@ -2680,7 +2679,7 @@ mod tests {
                 })?;
                 let err = store
                     .update(|tx| {
-                        tx.set_data_root_infos_for_data_root(
+                        tx.set_data_root_infos_for_commitment(
                             DataCommitment(root),
                             DataRootInfos(vec![]),
                         )
@@ -2695,7 +2694,7 @@ mod tests {
                 Some(DataRootInfos(vec![info.clone()]))
             );
             store.update(|tx| {
-                tx.set_data_root_infos_for_data_root(DataCommitment(root), DataRootInfos(vec![]))
+                tx.set_data_root_infos_for_commitment(DataCommitment(root), DataRootInfos(vec![]))
             })?;
             assert!(
                 store
@@ -2804,7 +2803,7 @@ mod tests {
     fn pending_job(data_root: H256) -> PendingBodyMigration {
         PendingBodyMigration {
             data_commitment: DataCommitment(data_root),
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 32,
             start_offset: RelativeChunkOffset(0),
             block_height: 1,
@@ -2857,17 +2856,17 @@ mod tests {
     }
 
     /// A middle hole splits one placement into two remnants that share a tx
-    /// start. Both engines list both remnants for that data root. No hole is
+    /// start. Both engines list both remnants for that data commitment. No hole is
     /// one segment. Dropping the left remnant still returns the right one.
     /// A different root written into the hole does not hide either remnant.
-    /// Expiring both remnants removes the data root.
+    /// Expiring both remnants removes the data commitment.
     #[test]
     fn middle_hole_lists_both_segments_for_the_data_root() -> eyre::Result<()> {
         each_engine("submodule_middle_hole", |store| {
             let root = H256::repeat_byte(7);
             let other = H256::repeat_byte(8);
             store.update(|tx| install_placement(tx, 0, 9, root, H256::repeat_byte(1), 0, 320))?;
-            let whole = store.view(|tx| tx.placements_for_data_root(DataCommitment(root)))?;
+            let whole = store.view(|tx| tx.placements_for_data_commitment(DataCommitment(root)))?;
             assert_eq!(
                 whole.iter().map(placement_span).collect::<Vec<_>>(),
                 vec![(0, 9, 0)]
@@ -2880,7 +2879,8 @@ mod tests {
             let ranged = store.view(|tx| {
                 tx.placements_in_range(PartitionChunkOffset::from(0), PartitionChunkOffset::from(9))
             })?;
-            let by_root = store.view(|tx| tx.placements_for_data_root(DataCommitment(root)))?;
+            let by_root =
+                store.view(|tx| tx.placements_for_data_commitment(DataCommitment(root)))?;
             let expect = vec![(0, 3, 0), (7, 9, 0)];
             assert_eq!(
                 ranged.iter().map(placement_span).collect::<Vec<_>>(),
@@ -2894,13 +2894,15 @@ mod tests {
             );
 
             store.update(|tx| install_placement(tx, 4, 6, other, H256::repeat_byte(2), 4, 96))?;
-            let by_root = store.view(|tx| tx.placements_for_data_root(DataCommitment(root)))?;
+            let by_root =
+                store.view(|tx| tx.placements_for_data_commitment(DataCommitment(root)))?;
             assert_eq!(
                 by_root.iter().map(placement_span).collect::<Vec<_>>(),
                 expect,
                 "hole filled by another root {by_root:?}"
             );
-            let middle = store.view(|tx| tx.placements_for_data_root(DataCommitment(other)))?;
+            let middle =
+                store.view(|tx| tx.placements_for_data_commitment(DataCommitment(other)))?;
             assert_eq!(
                 middle.iter().map(placement_span).collect::<Vec<_>>(),
                 vec![(4, 6, 4)]
@@ -2910,7 +2912,7 @@ mod tests {
                 &[(PartitionChunkOffset::from(0), PartitionChunkOffset::from(3))],
                 32,
             )?;
-            let right = store.view(|tx| tx.placements_for_data_root(DataCommitment(root)))?;
+            let right = store.view(|tx| tx.placements_for_data_commitment(DataCommitment(root)))?;
             assert_eq!(
                 right.iter().map(placement_span).collect::<Vec<_>>(),
                 vec![(7, 9, 0)],
@@ -2921,9 +2923,10 @@ mod tests {
                 &[(PartitionChunkOffset::from(7), PartitionChunkOffset::from(9))],
                 32,
             )?;
-            let gone = store.view(|tx| tx.placements_for_data_root(DataCommitment(root)))?;
+            let gone = store.view(|tx| tx.placements_for_data_commitment(DataCommitment(root)))?;
             assert!(gone.is_empty(), "full expiry {gone:?}");
-            let middle = store.view(|tx| tx.placements_for_data_root(DataCommitment(other)))?;
+            let middle =
+                store.view(|tx| tx.placements_for_data_commitment(DataCommitment(other)))?;
             assert_eq!(
                 middle.iter().map(placement_span).collect::<Vec<_>>(),
                 vec![(4, 6, 4)],
@@ -2966,7 +2969,7 @@ mod tests {
         })
     }
 
-    /// An uninitialized tail splits the interval. The data-root info stays,
+    /// An uninitialized tail splits the interval. The data-commitment info stays,
     /// with its original `data_size`, so the remnant still resolves. The
     /// pending key is outside the tail. Removing the remnant drops the info.
     #[test]
@@ -2988,7 +2991,7 @@ mod tests {
                 .expect("remnant placement");
             assert_eq!(at_zero.end, PartitionChunkOffset::from(7));
             assert_eq!(at_zero.data_size, 10 * 32);
-            assert_eq!(at_zero.data_tree_root.0, root);
+            assert_eq!(at_zero.data_root.0, root);
             assert_eq!(at_zero.tx_start_offset, RelativeChunkOffset(0));
             assert!(
                 store
@@ -3000,7 +3003,7 @@ mod tests {
                 Some(DataRootInfos(vec![DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 10 * 32,
-                    data_tree_root: DataTreeRoot(root),
+                    data_root: DataRoot(root),
                 }]))
             );
             assert!(
@@ -3681,11 +3684,11 @@ mod tests {
             let info = DataRootInfo {
                 start_offset: RelativeChunkOffset(1),
                 data_size: 64,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             };
             let pending = PendingBodyMigration {
                 data_commitment: DataCommitment(data_root),
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 64,
                 start_offset: RelativeChunkOffset(1),
                 block_height: 7,
@@ -3766,7 +3769,7 @@ mod tests {
                 let placement = store
                     .view(|tx| tx.placement_at(PartitionChunkOffset::from(3)))?
                     .expect("the interval stays when only presence is dropped");
-                assert_eq!(placement.data_tree_root.0, data_root);
+                assert_eq!(placement.data_root.0, data_root);
                 assert!(store.view(|tx| tx.get_full_tx_path(tx_hash))?.is_none());
                 assert!(store.view(|tx| tx.get_tx_leaf_binding(tx_hash))?.is_none());
             }

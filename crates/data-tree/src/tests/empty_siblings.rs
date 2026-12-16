@@ -15,7 +15,7 @@ use super::strategies;
 use crate::error::VerifyError;
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT};
 use crate::shape::climb;
-use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE, NodeHash};
+use crate::types::{DataCommitment, DataRoot, HASH_SIZE, NodeHash};
 use crate::verify::{verify_chunk, verify_segment};
 use crate::{DataTree, chunk_leaf, chunk_root, data_commitment, leaf, node, size_witness};
 
@@ -51,7 +51,7 @@ fn malformed_last_chunk_of_the_published_attack_is_rejected() {
     proof.extend_from_slice(chunk_zero.as_bytes());
     proof.extend_from_slice(size_witness(&geometry, data_size).as_bytes());
     let root = node(&chunk_zero, &chunk_leaf(1, &bad_chunk_root));
-    let commitment = data_commitment(&geometry, &DataTreeRoot::from_hash(root), data_size);
+    let commitment = data_commitment(&geometry, &DataRoot::from_hash(root), data_size);
     assert_eq!(
         verify_segment(&geometry, &commitment, data_size, 1, 0, segment, &proof),
         Err(VerifyError::CommitmentMismatch)
@@ -425,7 +425,7 @@ fn commitment_from_segment_proof(
         chunk_siblings,
     )
     .expect("the modified proof is one hash per level");
-    data_commitment(geometry, &DataTreeRoot::from_hash(climbed), data_size)
+    data_commitment(geometry, &DataRoot::from_hash(climbed), data_size)
 }
 
 fn hash_other_than(required: NodeHash, level: u32, segment: &[u8], probe: u64) -> NodeHash {
@@ -559,7 +559,7 @@ fn assert_mixed_empty_leaf(geometry: &Geometry, data_size: u64, segment_verifies
     // One chunk: the root is `chunk_leaf(0, R_0)` (spec §4).
     let commitment = data_commitment(
         geometry,
-        &DataTreeRoot::from_hash(chunk_leaf(chunk_index, &bad_root)),
+        &DataRoot::from_hash(chunk_leaf(chunk_index, &bad_root)),
         data_size,
     );
 

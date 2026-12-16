@@ -9,7 +9,7 @@ use crate::wire_types::ChunkAnnouncement;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 #[cfg(test)]
-use irys_types::DataTreeRoot;
+use irys_types::DataRoot;
 use irys_types::{ChunkKey, ChunkPathHash, IrysPeerId};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -166,7 +166,7 @@ impl ChunkAnnounceState {
         let chunk_key = irys_types::data_tree::chunk_key(
             irys_types::data_tree::data_commitment(
                 &self.geometry,
-                announcement.data_tree_root,
+                announcement.data_root,
                 announcement.data_size,
             ),
             announcement.tx_offset,
@@ -509,9 +509,9 @@ mod tests {
     use super::*;
     use irys_types::{H256, IrysAddress, TxChunkOffset};
 
-    fn claim(data_tree_root: H256, tx_offset: u32) -> ChunkAnnouncement {
+    fn claim(data_root: H256, tx_offset: u32) -> ChunkAnnouncement {
         ChunkAnnouncement {
-            data_tree_root: DataTreeRoot(data_tree_root),
+            data_root: DataRoot(data_root),
             data_size: 64,
             tx_offset: TxChunkOffset::from(tx_offset),
             chunk_path_hash: H256::repeat_byte(0xAA),

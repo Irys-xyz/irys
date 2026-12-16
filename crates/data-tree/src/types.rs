@@ -79,10 +79,10 @@ hash_id!(
     /// There is no `From<NodeHash>`. The newtypes stop accidental mix-ups in
     /// function signatures. They do not stop a deliberate conversion through
     /// raw bytes, which is a decode, not a proof.
-    DataTreeRoot
+    DataRoot
 );
 
-impl DataTreeRoot {
+impl DataRoot {
     pub(crate) const fn from_hash(hash: NodeHash) -> Self {
         Self(*hash.as_bytes())
     }
@@ -96,12 +96,12 @@ hash_id!(
 );
 
 hash_id!(
-    /// Identity of a v2 upload: `node(data_tree_root, size_witness)` (spec §4).
+    /// Identity of a v2 upload: `node(data_root, size_witness)` (spec §4).
     ///
     /// Verify a chunk or a segment only against an anchored commitment (spec §6).
     /// An anchored commitment is one taken from a source the verifier already
     /// trusts, for example a signature-checked header, and never one re-derived
-    /// from an unauthenticated `(data_tree_root, data_size)`. A commitment derived
+    /// from an unauthenticated `(data_root, data_size)`. A commitment derived
     /// that way, under a chosen geometry, binds nothing. The witness is not a
     /// secret. The attacker chooses the claimed
     /// size (smaller or larger) and the claimed index, and writes
@@ -130,13 +130,13 @@ hash_id!(
     /// segment indexes computed from the claimed size, a proof of the rightmost
     /// data segment passes for no other size (spec §6, §9).
     ///
-    /// `node(data_tree_root, size_witness(G, claimed n))` equals the re-derived
+    /// `node(data_root, size_witness(G, claimed n))` equals the re-derived
     /// commitment, so the proof passes against it and fails against the anchored
     /// commitment. A proof that still carries the true witness fails earlier,
     /// before the climb: the last hash is not `size_witness(G, claimed n)`.
     ///
     /// Across geometries the commitment differs. `size_witness` binds `chunk_size`
-    /// and `segments_per_chunk`, so `node(data_tree_root, size_witness(G', n'))`
+    /// and `segments_per_chunk`, so `node(data_root, size_witness(G', n'))`
     /// is not the commitment under `G`. Equal steps and an equal `chunk_len` are
     /// not the accept rule under `G'`.
     ///

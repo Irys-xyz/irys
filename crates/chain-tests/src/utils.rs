@@ -3122,7 +3122,7 @@ impl IrysNodeTest<IrysNodeCtx> {
                         .chunk_size;
                     let expected_chunks = tx_header.data_size.div_ceil(chunk_size);
                     for i in 0..expected_chunks {
-                        // Read chunk directly from sender's DB cache by data_root + tx-relative offset
+                        // Read chunk directly from sender's DB cache by data_commitment + tx-relative offset
                         let tx_chunk_offset = irys_types::TxChunkOffset::from(i as u32);
                         let cached = self.node_ctx.db.view_cache_eyre(|tx| {
                             irys_database::cached_chunk_by_chunk_offset(
@@ -3136,7 +3136,7 @@ impl IrysNodeTest<IrysNodeCtx> {
                             && let Some(bytes) = cached_chunk.chunk
                         {
                             let unpacked = irys_types::UnpackedChunk {
-                                data_tree_root: tx_header.data_tree_root,
+                                data_root: tx_header.data_root,
                                 data_size: tx_header.data_size,
                                 data_path: irys_types::Base64(cached_chunk.data_path.0.clone()),
                                 bytes,
@@ -3336,7 +3336,7 @@ impl IrysNodeTest<IrysNodeCtx> {
         chunks: &[[u8; 32]],
     ) -> (reqwest::StatusCode, String) {
         let chunk = UnpackedChunk {
-            data_tree_root: tx.header.data_tree_root,
+            data_root: tx.header.data_root,
             data_size: tx.header.data_size,
             data_path: tx
                 .chunk_proof(TxChunkOffset::from(u32::try_from(chunk_index).unwrap()))
@@ -3371,14 +3371,14 @@ impl IrysNodeTest<IrysNodeCtx> {
         debug!("chunk_index: {:?}", chunk_index);
         assert_eq!(status, reqwest::StatusCode::OK);
         let offset = TxChunkOffset::from(u32::try_from(chunk_index).expect("chunk index fits u32"));
-        self.wait_until_chunk_accepted(tx.header.data_tree_root, tx.header.data_size, offset, 10)
+        self.wait_until_chunk_accepted(tx.header.data_root, tx.header.data_size, offset, 10)
             .await
             .expect("chunk accepted after POST /v1/chunk 200");
     }
 
     pub async fn wait_until_chunk_accepted(
         &self,
-        data_root: irys_types::DataTreeRoot,
+        data_root: irys_types::DataRoot,
         data_size: u64,
         tx_offset: TxChunkOffset,
         timeout_secs: usize,
@@ -4769,7 +4769,7 @@ pub async fn post_chunk<T, B>(
     T: Service<actix_http::Request, Response = ServiceResponse<B>, Error = actix_web::Error>,
 {
     let chunk = UnpackedChunk {
-        data_tree_root: tx.header.data_tree_root,
+        data_root: tx.header.data_root,
         data_size: tx.header.data_size,
         data_path: tx
             .chunk_proof(TxChunkOffset::from(u32::try_from(chunk_index).unwrap()))
@@ -5065,7 +5065,7 @@ mod time_mode_tests {
     fn promoted_status_satisfies_an_ingress_proof_wait() {
         let status = irys_api_server::routes::tx::IngressStatus {
             tx_id: irys_types::H256::random(),
-            data_tree_root: irys_types::DataTreeRoot::default(),
+            data_root: irys_types::DataRoot::default(),
             as_of_block_height: 7,
             as_of_block_hash: irys_types::H256::random(),
             promotion_height: Some(7),

@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 
 use eyre::eyre;
 use irys_types::{
-    Base64, ChunkDataPath, DataCommitment, DataLedger, DataRootLeaf, DataTransactionHeader,
-    DataTransactionLedger, DataTreeRoot, H256, HASH_SIZE, Helpers as _, Node, PartitionChunkOffset,
-    Proof, ProofDeserialize as _, TxChunkOffset, TxPath,
+    Base64, ChunkDataPath, DataCommitment, DataLedger, DataRoot, DataTransactionHeader,
+    DataTransactionLedger, H256, HASH_SIZE, Helpers as _, Node, PartitionChunkOffset, Proof,
+    ProofDeserialize as _, TxChunkOffset, TxPath, TxRootLeaf,
     data_tree::{Geometry, data_commitment, verify_data_chunk},
-    expected_chunk_byte_range, generate_data_root, generate_leaves_from_data_roots, hash_sha256,
+    expected_chunk_byte_range, generate_tx_root, generate_tx_root_leaves, hash_sha256,
     validate_path,
 };
 use reth_db::DatabaseEnv;
@@ -243,7 +243,7 @@ fn derive_tx_path_at_offset_timed(
             tx_index,
             tx_id: chosen.id,
             tx_count: headers.len(),
-            data_root: chosen.data_tree_root.0,
+            data_root: chosen.data_root.0,
             tx_root,
             ledger_start: bounds.start,
             tx_ledger_start,
@@ -309,8 +309,7 @@ pub fn derive_tx_path_at_offset_cached(
     let proof = resolve_proof_at(&block.root, tx_index)?;
     let chosen = &block.headers[tx_index];
     let leaf = proof_leaf_hash(&proof)?;
-    let expected =
-        DataTransactionLedger::fold_tx_root_leaf(chosen.data_tree_root.0, chosen.prefix_hash);
+    let expected = DataTransactionLedger::fold_tx_root_leaf(chosen.data_root.0, chosen.prefix_hash);
     eyre::ensure!(
         leaf == expected,
         "proof leaf {leaf} != fold of tx {}",
@@ -327,7 +326,7 @@ pub fn derive_tx_path_at_offset_cached(
             tx_index,
             tx_id: chosen.id,
             tx_count: block.headers.len(),
-            data_root: chosen.data_tree_root.0,
+            data_root: chosen.data_root.0,
             tx_root: block.tx_root,
             ledger_start: block.bounds.start,
             tx_ledger_start,
@@ -492,7 +491,7 @@ pub fn derive_tx_path_synthetic_with(
             tx_index: leaf_index,
             tx_id: chosen.id,
             tx_count: headers.len(),
-            data_root: chosen.data_tree_root.0,
+            data_root: chosen.data_root.0,
             tx_root,
             ledger_start: 0,
             tx_ledger_start: 0,
@@ -570,8 +569,8 @@ fn tx_byte_start(headers: &[DataTransactionHeader], index: usize) -> u128 {
 fn tree_for_headers(headers: &[DataTransactionHeader]) -> eyre::Result<(H256, Node)> {
     eyre::ensure!(!headers.is_empty(), "ledger has no txs");
     let leaves = folded_leaves(headers)?;
-    let nodes = generate_leaves_from_data_roots(&leaves)?;
-    let root = generate_data_root(nodes)?;
+    let nodes = generate_tx_root_leaves(&leaves)?;
+    let root = generate_tx_root(nodes)?;
     let tx_root = H256(root.id);
     Ok((tx_root, root))
 }
@@ -589,7 +588,7 @@ fn proof_for_headers(
     let proof = resolve_proof_at(&root, index)?;
     let leaf = proof_leaf_hash(&proof)?;
     let expected = DataTransactionLedger::fold_tx_root_leaf(
-        headers[index].data_tree_root.0,
+        headers[index].data_root.0,
         headers[index].prefix_hash,
     );
     eyre::ensure!(
@@ -665,13 +664,13 @@ fn proof_leaf_hash(proof: &Proof) -> eyre::Result<H256> {
     Ok(H256(hash))
 }
 
-fn folded_leaves(headers: &[DataTransactionHeader]) -> eyre::Result<Vec<DataRootLeaf>> {
+fn folded_leaves(headers: &[DataTransactionHeader]) -> eyre::Result<Vec<TxRootLeaf>> {
     let mut leaves = Vec::with_capacity(headers.len());
     for header in headers {
         let tx_size = usize::try_from(header.data_size)
             .map_err(|_| eyre!("data_size {} exceeds usize", header.data_size))?;
-        leaves.push(DataRootLeaf {
-            data_root: DataTransactionLedger::tx_root_leaf_value(header),
+        leaves.push(TxRootLeaf {
+            leaf_value: DataTransactionLedger::tx_root_leaf_value(header),
             tx_size,
         });
     }
@@ -904,7 +903,7 @@ pub fn cross_check_derived(
         eyre::bail!("derived tx path range does not match offset {ledger_offset}");
     }
     let derived_commitment =
-        data_commitment(geometry, DataTreeRoot(derived.data_root), derived.data_size);
+        data_commitment(geometry, DataRoot(derived.data_root), derived.data_size);
     verify_data_chunk(
         geometry,
         derived_commitment,
@@ -978,12 +977,12 @@ mod tests {
         insert_tx_header, open_or_create_db,
     };
     use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::data_tree::Geometry;
     use irys_types::{
         Base64, DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List,
         IrysBlockHeader, PartitionChunkOffset, Proof, TxChunkOffset, expected_chunk_byte_range,
-        generate_data_root, generate_leaves_from_data_roots, resolve_proofs, validate_path,
+        generate_tx_root, generate_tx_root_leaves, resolve_proofs, validate_path,
     };
     use reth_db::mdbx::DatabaseArguments;
 
@@ -996,7 +995,7 @@ mod tests {
     fn tx_at(n: u64, size: u64) -> DataTransactionHeader {
         let mut header = DataTransactionHeader::default();
         header.id = hid(n);
-        header.data_tree_root = DataTreeRoot(hid(n.saturating_add(100)));
+        header.data_root = DataRoot(hid(n.saturating_add(100)));
         header.prefix_hash = hid(n.saturating_add(200));
         header.data_size = size;
         header
@@ -1124,10 +1123,10 @@ mod tests {
             &vec![7_u8; chunk_size as usize],
         )
         .expect("data tree");
-        let data_root = H256(*tree.data_tree_root().as_bytes());
+        let data_root = H256(*tree.data_root().as_bytes());
         let data_path = tree.chunk_proof(0).expect("chunk proof");
         let mut header = tx_at(1, chunk_size);
-        header.data_tree_root = DataTreeRoot(data_root);
+        header.data_root = DataRoot(data_root);
         let (tx_root, proof) =
             proof_for_headers(std::slice::from_ref(&header), 0).expect("tx path");
         let derived = super::DerivedTxPath {
@@ -1150,7 +1149,7 @@ mod tests {
         let placement = super::PlacementCheck {
             data_commitment: super::data_commitment(
                 &Geometry::TESTING,
-                DataTreeRoot(data_root),
+                DataRoot(data_root),
                 chunk_size,
             ),
             ledger: Some(DataLedger::Publish.get_id()),
@@ -1220,11 +1219,7 @@ mod tests {
 
         // Same root under another data_size is another commitment.
         let other_size = super::PlacementCheck {
-            data_commitment: super::data_commitment(
-                &geometry,
-                DataTreeRoot(data_root),
-                chunk_size * 2,
-            ),
+            data_commitment: super::data_commitment(&geometry, DataRoot(data_root), chunk_size * 2),
             ..placement
         };
         assert_ne!(other_size.data_commitment, placement.data_commitment);
@@ -1257,8 +1252,8 @@ mod tests {
         for count in 1..=64 {
             let headers = headers_sized(count);
             let leaves = super::folded_leaves(&headers).expect("leaves");
-            let nodes = generate_leaves_from_data_roots(&leaves).expect("nodes");
-            let root = generate_data_root(nodes).expect("root");
+            let nodes = generate_tx_root_leaves(&leaves).expect("nodes");
+            let root = generate_tx_root(nodes).expect("root");
             let all = resolve_proofs(root.clone(), None).expect("all proofs");
             assert_eq!(all.len(), count);
             for index in 0..count {
@@ -1316,7 +1311,7 @@ mod tests {
             let mut header = tx_at(u64::try_from(index).unwrap_or(0).saturating_add(1), size);
             if size > 0 {
                 let (data_root, _) = data_tree(size);
-                header.data_tree_root = DataTreeRoot(data_root);
+                header.data_root = DataRoot(data_root);
             }
             chunk_total = chunk_total.saturating_add(size.div_ceil(chunk_size));
             headers.push(header);
@@ -1343,7 +1338,7 @@ mod tests {
             let local = usize::try_from(offset - tx_start).unwrap_or(usize::MAX);
             let size = headers[tx_index].data_size;
             let (data_root, data_proofs) = data_tree(size);
-            assert_eq!(headers[tx_index].data_tree_root, DataTreeRoot(data_root));
+            assert_eq!(headers[tx_index].data_root, DataRoot(data_root));
             let data_path = &data_proofs[local];
             let derived = derived_for(
                 &headers, tx_index, &proof, tx_root, data_root, start, tx_start,
@@ -1382,7 +1377,7 @@ mod tests {
                 );
                 let derived_commitment = irys_data_tree::data_commitment(
                     &geometry,
-                    &irys_data_tree::DataTreeRoot::from(derived.data_root.0),
+                    &irys_data_tree::DataRoot::from(derived.data_root.0),
                     derived.data_size,
                 );
                 irys_data_tree::verify_chunk(
@@ -1440,7 +1435,7 @@ mod tests {
         let proofs = (0..tree.chunk_count())
             .map(|chunk_index| tree.chunk_proof(chunk_index).expect("chunk proof"))
             .collect();
-        (H256(*tree.data_tree_root().as_bytes()), proofs)
+        (H256(*tree.data_root().as_bytes()), proofs)
     }
 
     fn derived_for(

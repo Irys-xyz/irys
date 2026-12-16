@@ -221,7 +221,7 @@ impl IrysSigner {
 
         let mut header = DataTransactionHeader::default();
         header.data_size = tree.data_size();
-        header.data_tree_root = tree.data_tree_root().into();
+        header.data_root = tree.data_root().into();
         // Stamp the signer's chain_id so builder-produced txs target the configured chain.
         // `DataTransactionHeader::default()` leaves chain_id = 0, and consensus/ingress now
         // reject a foreign chain_id, so an unstamped tx would be refused on its own chain.
@@ -251,7 +251,7 @@ mod tests {
     use super::IrysSigner;
     use crate::data_tree::verify_data_chunk;
     use crate::versioning::Signable as _;
-    use crate::{DataTreeRoot, H256};
+    use crate::{DataRoot, H256};
     use rand::Rng as _;
 
     #[tokio::test]
@@ -367,8 +367,8 @@ mod tests {
             .iter()
             .find(|case| case["pattern"] == "mod251" && case["data_size"] == DATA_SIZE)
             .expect("root vector for 112 bytes");
-        let expected_root = H256::from_slice(&hex_bytes(&root_case["data_tree_root"]));
-        assert_eq!(tx.header.data_tree_root, DataTreeRoot(expected_root));
+        let expected_root = H256::from_slice(&hex_bytes(&root_case["data_root"]));
+        assert_eq!(tx.header.data_root, DataRoot(expected_root));
 
         let proofs = read_vectors("chunk_proofs.json");
         let proof_cases: Vec<_> = proofs["cases"]

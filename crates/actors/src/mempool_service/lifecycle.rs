@@ -5,7 +5,7 @@ use crate::mempool_service::{Inner, MempoolError, TxIngressError};
 use eyre::OptionExt as _;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_types::{
-    CommitmentTransaction, DataCommitment, DataLedger, DataTreeRoot, H256, IngressProof,
+    CommitmentTransaction, DataCommitment, DataLedger, DataRoot, H256, IngressProof,
     IrysTransactionCommon, IrysTransactionId, SealedBlock, SendTraced as _, SystemLedger,
 };
 use std::collections::{HashMap, HashSet};
@@ -14,7 +14,7 @@ use tracing::{debug, error, info, instrument, warn};
 
 fn best_effort_reorg_tx_proof_count(
     proofs: &[IngressProof],
-    tx_headers: &[(H256, DataTreeRoot, u64)],
+    tx_headers: &[(H256, DataRoot, u64)],
     txid: H256,
     geometry: &irys_data_tree::Geometry,
     max_ingress_proofs_per_tx: u16,
@@ -122,15 +122,15 @@ impl Inner {
         // the confirmed block.  Authoritative block_set + expiry_height
         // maintenance already happened atomically with the tip change in
         // `BlockMigrationService::persist_metadata`; this loop only tracks
-        // which data_roots had a CDR row so the proof-generation
+        // which data_commitments had a CDR row so the proof-generation
         // notification below targets them.
-        let mut confirmed_data_roots = Vec::new();
+        let mut confirmed_data_commitments = Vec::new();
         let geometry = self.config.data_tree_geometry();
         for submit_tx in sealed_block
             .transactions()
             .get_ledger_txs(DataLedger::Submit)
         {
-            let data_root = submit_tx.data_tree_root;
+            let data_root = submit_tx.data_root;
             match self.irys_db.update_cache_eyre(|db_tx| {
                 irys_database::cache_data_root(db_tx, submit_tx, Some(block.as_ref()), &geometry)?;
                 Ok(())
@@ -144,7 +144,8 @@ impl Inner {
                         incoming_block.height = block.height,
                         "cached_data_root.write"
                     );
-                    confirmed_data_roots.push((submit_tx.id, submit_tx.data_commitment(&geometry)));
+                    confirmed_data_commitments
+                        .push((submit_tx.id, submit_tx.data_commitment(&geometry)));
                     wake_confirmed_submit_pending_proofs(&self.service_senders, submit_tx.id);
                 }
                 Err(db_error) => {
@@ -161,13 +162,13 @@ impl Inner {
         }
 
         // Notify chunk ingress to try generating ingress proofs for the
-        // confirmed data_roots.  `persist_metadata` has already populated
+        // confirmed data_commitments.  `persist_metadata` has already populated
         // `block_set` so the cheap gate in
         // `try_generate_ingress_proof_for_root` will pass; downstream
         // validation/promotion paths still re-verify canonicality.
-        if !confirmed_data_roots.is_empty()
+        if !confirmed_data_commitments.is_empty()
             && let Err(e) = self.service_senders.chunk_ingress.send_traced(
-                ChunkIngressMessage::TryGenerateProofsForTxs(confirmed_data_roots),
+                ChunkIngressMessage::TryGenerateProofsForTxs(confirmed_data_commitments),
             )
         {
             warn!("Failed to send TryGenerateProofsForTxs: {:?}", e);
@@ -231,7 +232,7 @@ impl Inner {
 
         // Hold write lock only for the revalidation itself, then release before
         // sending the cache-service message (avoids holding the lock across a channel send).
-        let expired_by_data_root = {
+        let expired_by_data_commitment = {
             let mut state = match self.mempool_state.write_for_reorg().await {
                 Ok(g) => g,
                 Err(e) => {
@@ -250,8 +251,8 @@ impl Inner {
                 }
             };
 
-            // Revalidate data txs — collect pruned txids grouped by data_root for cleanup
-            let expired_by_data_root = state
+            // Revalidate data txs — collect pruned txids grouped by data_commitment for cleanup
+            let expired_by_data_commitment = state
                 .revalidate_data_txs(&self.config.data_tree_geometry(), |tx| {
                     self.should_prune_tx(current_height, tx)
                 });
@@ -263,16 +264,16 @@ impl Inner {
                 self.config.node_config.mempool.max_pending_pledge_items,
             );
 
-            expired_by_data_root
+            expired_by_data_commitment
             // write lock (`state`) is released here
         };
 
         // Ask the cache service to remove reorg-pruned txids from CachedDataRoot.txid_set.
         // Same cleanup as prune_pending_txs Phase 4, covering the reorg-driven removal path.
-        if !expired_by_data_root.is_empty()
+        if !expired_by_data_commitment.is_empty()
             && let Err(e) = self.service_senders.chunk_cache.send_traced(
                 crate::cache_service::CacheServiceAction::PruneTxidsFromCachedDataRoots(
-                    expired_by_data_root,
+                    expired_by_data_commitment,
                 ),
             )
         {
@@ -412,12 +413,12 @@ impl Inner {
 
         // Phase 2: Evaluate expiry
         let mut expired_data: Vec<(H256, H256)> = Vec::new();
-        let mut expired_by_data_root: HashMap<DataCommitment, Vec<H256>> = HashMap::new();
+        let mut expired_by_data_commitment: HashMap<DataCommitment, Vec<H256>> = HashMap::new();
         let geometry = self.config.data_tree_geometry();
         for tx in data_txs.values() {
             if self.should_prune_tx(current_height, tx) {
                 expired_data.push((tx.id, tx.anchor));
-                expired_by_data_root
+                expired_by_data_commitment
                     .entry(tx.data_commitment(&geometry))
                     .or_default()
                     .push(tx.id);
@@ -438,7 +439,7 @@ impl Inner {
         // The `data_txs_pruned` flag gates Phase 4 (cache invalidation): if this
         // write fails, the mempool still holds the txs, so notifying the cache
         // to remove their entries from `CachedDataRoot.txid_set` would create a
-        // desync where the cache says "no such tx for this data_root" while
+        // desync where the cache says "no such tx for this data_commitment" while
         // the mempool still has it — silently dropping txs from publish
         // candidate selection until the next prune cycle.
         let data_txs_pruned = if expired_data.is_empty() {
@@ -479,10 +480,10 @@ impl Inner {
         // Only fires when Phase 3a actually pruned the mempool — otherwise we'd
         // tell the cache to forget txids the mempool still serves.
         if data_txs_pruned
-            && !expired_by_data_root.is_empty()
+            && !expired_by_data_commitment.is_empty()
             && let Err(e) = self.service_senders.chunk_cache.send_traced(
                 crate::cache_service::CacheServiceAction::PruneTxidsFromCachedDataRoots(
-                    expired_by_data_root,
+                    expired_by_data_commitment,
                 ),
             )
         {
@@ -712,7 +713,7 @@ impl Inner {
         // the CDR + cached chunks + ingress proofs would be pinned indefinitely.
         // Scrubbing the txid here closes that leak.  If the tx later becomes valid,
         // fresh gossip naturally recreates the CDR entry.
-        let mut dropped_by_data_root: HashMap<DataCommitment, Vec<H256>> = HashMap::new();
+        let mut dropped_by_data_commitment: HashMap<DataCommitment, Vec<H256>> = HashMap::new();
         let geometry = self.config.data_tree_geometry();
         for tx_id in orphaned_term_txs.iter() {
             if let Some(tx) = orphaned_term_tx_map.remove(tx_id) {
@@ -724,7 +725,7 @@ impl Inner {
                     }
                     Err(e) => {
                         error!("Failed to re-submit orphaned tx {} {:?}", tx_id, &e);
-                        dropped_by_data_root
+                        dropped_by_data_commitment
                             .entry(data_commitment)
                             .or_default()
                             .push(*tx_id);
@@ -734,10 +735,10 @@ impl Inner {
                 warn!("Unable to get orphaned tx {:?} from sealed blocks", tx_id)
             }
         }
-        if !dropped_by_data_root.is_empty()
+        if !dropped_by_data_commitment.is_empty()
             && let Err(e) = self.service_senders.chunk_cache.send_traced(
                 crate::cache_service::CacheServiceAction::PruneTxidsFromCachedDataRoots(
-                    dropped_by_data_root,
+                    dropped_by_data_commitment,
                 ),
             )
         {
@@ -812,13 +813,7 @@ impl Inner {
                     .get_ledger_txs(DataLedger::Publish);
                 let tx_headers = publish_txs
                     .iter()
-                    .map(|publish_tx| {
-                        (
-                            publish_tx.id,
-                            publish_tx.data_tree_root,
-                            publish_tx.data_size,
-                        )
-                    })
+                    .map(|publish_tx| (publish_tx.id, publish_tx.data_root, publish_tx.data_size))
                     .collect::<Vec<_>>();
                 let proofs = publish_ledger
                     .proofs
@@ -868,18 +863,18 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
-    use irys_types::{DataTreeRoot, H256, IngressProof, ingress::IngressProofV2};
+    use irys_types::{DataRoot, H256, IngressProof, ingress::IngressProofV2};
 
     use super::best_effort_reorg_tx_proof_count;
 
     #[test]
     fn malformed_groups_fall_back_to_the_flat_proof_count() {
         let txid = H256::repeat_byte(3);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(4));
+        let data_root = DataRoot(H256::repeat_byte(4));
         let proofs = vec![IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
             tx_id: txid,
-            data_tree_root: DataTreeRoot(H256::repeat_byte(7)),
+            data_root: DataRoot(H256::repeat_byte(7)),
             data_size: 10,
             chunk_start: 0,
             chunk_end: 1,
@@ -891,7 +886,7 @@ mod tests {
         assert_eq!(
             best_effort_reorg_tx_proof_count(
                 &proofs,
-                &[(txid, data_tree_root, 10)],
+                &[(txid, data_root, 10)],
                 txid,
                 &irys_types::data_tree::Geometry::new(1, 1).unwrap(),
                 80,
@@ -904,12 +899,12 @@ mod tests {
     fn reorg_proof_count_is_tx_specific() {
         let first_txid = H256::repeat_byte(8);
         let second_txid = H256::repeat_byte(9);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(10));
+        let data_root = DataRoot(H256::repeat_byte(10));
         let proof = |tx_id, chunk_start, chunk_end| {
             IngressProof::V2(IngressProofV2 {
                 signature: Default::default(),
                 tx_id,
-                data_tree_root,
+                data_root,
                 data_size: 10,
                 chunk_start,
                 chunk_end,
@@ -923,10 +918,7 @@ mod tests {
             proof(first_txid, 5, 10),
             proof(second_txid, 0, 10),
         ];
-        let tx_headers = vec![
-            (first_txid, data_tree_root, 10),
-            (second_txid, data_tree_root, 10),
-        ];
+        let tx_headers = vec![(first_txid, data_root, 10), (second_txid, data_root, 10)];
 
         assert_eq!(
             best_effort_reorg_tx_proof_count(

@@ -11,7 +11,7 @@ use irys_database::{
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, StorageModule, StorageModulesReadGuard};
 use irys_types::data_tree::Geometry;
 use irys_types::{
-    Config, DataCommitment, DataLedger, DataTreeRoot, H256, IngressProof, IrysAddress,
+    Config, DataCommitment, DataLedger, DataRoot, H256, IngressProof, IrysAddress,
     PartitionChunkOffset, U256, UnixTimestamp,
 };
 use nodit::interval::ii;
@@ -387,7 +387,7 @@ pub(super) fn held_ingress_chunk_roots(
 pub struct IngressProofGroup<'a> {
     pub tx_id: H256,
     pub tx_index: usize,
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
     pub data_size: u64,
     pub proofs: &'a [IngressProof],
 }
@@ -462,13 +462,13 @@ pub enum CoverageRuleError {
 
 pub fn split_into_groups<'a>(
     proofs: &'a [IngressProof],
-    txs: &[(H256, DataTreeRoot, u64)],
+    txs: &[(H256, DataRoot, u64)],
     geometry: &Geometry,
     max_proofs_per_tx: usize,
 ) -> Result<Vec<IngressProofGroup<'a>>, CoverageRuleError> {
     let mut proof_cursor = 0_usize;
     let mut groups = Vec::with_capacity(txs.len());
-    for (group_index, &(tx_id, data_tree_root, data_size)) in txs.iter().enumerate() {
+    for (group_index, &(tx_id, data_root, data_size)) in txs.iter().enumerate() {
         let chunk_count = geometry
             .chunk_count(data_size)
             .map_err(|_| CoverageRuleError::InvalidDataSize { tx_id, data_size })?;
@@ -480,7 +480,7 @@ pub fn split_into_groups<'a>(
                 proof_index: proof_cursor,
             });
         }
-        if first_proof.data_tree_root != data_tree_root || first_proof.data_size != data_size {
+        if first_proof.data_root != data_root || first_proof.data_size != data_size {
             return Err(CoverageRuleError::ProofForAnotherCommitment {
                 proof_index: proof_cursor,
             });
@@ -491,7 +491,7 @@ pub fn split_into_groups<'a>(
             if proof.tx_id != tx_id {
                 break;
             }
-            if proof.data_tree_root != data_tree_root || proof.data_size != data_size {
+            if proof.data_root != data_root || proof.data_size != data_size {
                 return Err(CoverageRuleError::ProofForAnotherCommitment {
                     proof_index: proof_cursor,
                 });
@@ -514,7 +514,7 @@ pub fn split_into_groups<'a>(
         groups.push(IngressProofGroup {
             tx_id,
             tx_index: group_index,
-            data_tree_root,
+            data_root,
             data_size,
             proofs: &proofs[group_start..proof_cursor],
         });
@@ -851,7 +851,7 @@ mod tests {
     use irys_domain::{EpochSnapshot, StorageModule, StorageModuleInfo, StorageModulesReadGuard};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::{
-        Config, DataLedger, DataTreeRoot, H256, IngressProof, IrysAddress, NodeConfig,
+        Config, DataLedger, DataRoot, H256, IngressProof, IrysAddress, NodeConfig,
         PartitionChunkOffset, U256, ingress::IngressProofV2, partition::PartitionAssignment,
         partition_chunk_offset_ie,
     };
@@ -866,7 +866,7 @@ mod tests {
 
     fn split_test_groups<'a>(
         proofs: &'a [IngressProof],
-        txs: &[(H256, DataTreeRoot, u64)],
+        txs: &[(H256, DataRoot, u64)],
         max: usize,
     ) -> Result<Vec<IngressProofGroup<'a>>, CoverageRuleError> {
         super::split_into_groups(
@@ -877,12 +877,12 @@ mod tests {
         )
     }
 
-    fn data_tree_root(value: u8) -> DataTreeRoot {
-        DataTreeRoot(H256::repeat_byte(value))
+    fn data_root(value: u8) -> DataRoot {
+        DataRoot(H256::repeat_byte(value))
     }
 
     fn proof(
-        data_tree_root: DataTreeRoot,
+        data_root: DataRoot,
         data_size: u64,
         chunk_start: u32,
         chunk_end: u32,
@@ -890,7 +890,7 @@ mod tests {
         IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
             tx_id: H256::zero(),
-            data_tree_root,
+            data_root,
             data_size,
             chunk_start,
             chunk_end,
@@ -902,12 +902,12 @@ mod tests {
 
     fn proof_for_tx(
         tx_id: H256,
-        data_tree_root: DataTreeRoot,
+        data_root: DataRoot,
         data_size: u64,
         chunk_start: u32,
         chunk_end: u32,
     ) -> IngressProof {
-        let mut proof = proof(data_tree_root, data_size, chunk_start, chunk_end);
+        let mut proof = proof(data_root, data_size, chunk_start, chunk_end);
         proof.tx_id = tx_id;
         proof
     }
@@ -924,7 +924,7 @@ mod tests {
         IngressProofGroup {
             tx_id: H256::zero(),
             tx_index: 0,
-            data_tree_root: data_tree_root(1),
+            data_root: data_root(1),
             data_size: 10,
             proofs,
         }
@@ -1090,8 +1090,8 @@ mod tests {
         let a = address(1);
         let m = address(2);
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 5),
-            proof(data_tree_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 5),
+            proof(data_root(1), 10, 0, 10),
         ];
         let credited = credit_tx(
             H256::repeat_byte(1),
@@ -1122,9 +1122,9 @@ mod tests {
         assert!(key_x < key_m);
         assert!(key_m < key_a);
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 5),
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 5),
+            proof(data_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 10),
         ];
         let credited = credit_tx(
             tx_id,
@@ -1149,8 +1149,8 @@ mod tests {
         let m = address(2);
         let x = address(3);
         let proofs = vec![
-            proof(data_tree_root(1), 10, 6, 10),
-            proof(data_tree_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 6, 10),
+            proof(data_root(1), 10, 0, 10),
         ];
         assert_eq!(
             credit_tx(
@@ -1178,7 +1178,7 @@ mod tests {
     fn non_assignee_does_not_count() {
         let m = address(2);
         let x = address(3);
-        let proofs = vec![proof(data_tree_root(1), 10, 0, 10)];
+        let proofs = vec![proof(data_root(1), 10, 0, 10)];
         assert_eq!(
             credit_tx(
                 H256::repeat_byte(1),
@@ -1204,7 +1204,7 @@ mod tests {
     #[test]
     fn one_proof_counts_for_two_slots() {
         let m = address(2);
-        let proofs = vec![proof(data_tree_root(1), 10, 0, 10)];
+        let proofs = vec![proof(data_root(1), 10, 0, 10)];
         let credited = credit_tx(
             H256::repeat_byte(1),
             10,
@@ -1227,8 +1227,8 @@ mod tests {
         let a = address(1);
         let b = address(2);
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 7),
+            proof(data_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 7),
         ];
         assert_eq!(
             credit_tx(
@@ -1259,9 +1259,9 @@ mod tests {
         let y = address(21);
         let tx_id = H256::repeat_byte(6);
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 10),
         ];
         let credited = credit_tx(
             tx_id,
@@ -1305,8 +1305,8 @@ mod tests {
             (second, first)
         };
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 1),
+            proof(data_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 1),
         ];
         let credited = credit_tx(
             tx_id,
@@ -1346,8 +1346,8 @@ mod tests {
             (second, first)
         };
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 2),
+            proof(data_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 2),
         ];
         let signers = [low_ranked, high_ranked];
         let ranges = touched_slot_ranges(8, 10, 10);
@@ -1372,9 +1372,9 @@ mod tests {
     #[test]
     fn narrow_proof_receives_credit_where_wide_coverage_is_below_required() {
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 7),
-            proof(data_tree_root(1), 10, 7, 10),
+            proof(data_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 7),
+            proof(data_root(1), 10, 7, 10),
         ];
         let credited = credit_tx(
             H256::repeat_byte(9),
@@ -1415,8 +1415,8 @@ mod tests {
         let y = address(21);
         let (first_tx_id, second_tx_id) = rotating_tx_ids(x, y);
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 10),
         ];
         let group = group(&proofs);
         let ranges = touched_slot_ranges(0, 10, 10);
@@ -1451,10 +1451,7 @@ mod tests {
 
     #[test]
     fn credited_bytes_sum_to_required_times_size_with_short_last_chunk() {
-        let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 3),
-            proof(data_tree_root(1), 10, 0, 3),
-        ];
+        let proofs = vec![proof(data_root(1), 10, 0, 3), proof(data_root(1), 10, 0, 3)];
         let credited = credit_tx(
             H256::repeat_byte(1),
             10,
@@ -1477,8 +1474,8 @@ mod tests {
         let x = address(20);
         let y = address(21);
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 10),
-            proof(data_tree_root(1), 10, 5, 10),
+            proof(data_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 5, 10),
         ];
         let group = group(&proofs);
         let first_ranges = touched_slot_ranges(30, 10, 10);
@@ -1527,8 +1524,8 @@ mod tests {
 
     #[test]
     fn groups_follow_first_tx_order() {
-        let first_root = data_tree_root(2);
-        let second_root = data_tree_root(1);
+        let first_root = data_root(2);
+        let second_root = data_root(1);
         let proofs = vec![
             proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
             proof_for_tx(H256::repeat_byte(2), second_root, 20, 0, 10),
@@ -1545,17 +1542,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0].data_tree_root, first_root);
+        assert_eq!(groups[0].data_root, first_root);
         assert_eq!(groups[0].tx_index, 0);
-        assert_eq!(groups[1].data_tree_root, second_root);
+        assert_eq!(groups[1].data_root, second_root);
         assert_eq!(groups[1].tx_index, 1);
         assert_eq!(groups[2].tx_index, 2);
     }
 
     #[test]
     fn repeated_group_is_rejected() {
-        let first_root = data_tree_root(1);
-        let second_root = data_tree_root(2);
+        let first_root = data_root(1);
+        let second_root = data_root(2);
         let proofs = vec![
             proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10),
             proof_for_tx(H256::repeat_byte(2), second_root, 10, 0, 10),
@@ -1576,8 +1573,8 @@ mod tests {
 
     #[test]
     fn missing_group_is_rejected() {
-        let first_root = data_tree_root(1);
-        let second_root = data_tree_root(2);
+        let first_root = data_root(1);
+        let second_root = data_root(2);
         let proofs = vec![proof_for_tx(H256::repeat_byte(1), first_root, 10, 0, 10)];
         assert_eq!(
             split_test_groups(
@@ -1596,29 +1593,19 @@ mod tests {
 
     #[test]
     fn proof_of_another_commitment_is_rejected() {
-        let proofs = vec![proof_for_tx(
-            H256::repeat_byte(1),
-            data_tree_root(2),
-            10,
-            0,
-            10,
-        )];
+        let proofs = vec![proof_for_tx(H256::repeat_byte(1), data_root(2), 10, 0, 10)];
         assert_eq!(
-            split_test_groups(
-                &proofs,
-                &[(H256::repeat_byte(1), data_tree_root(1), 10)],
-                80,
-            ),
+            split_test_groups(&proofs, &[(H256::repeat_byte(1), data_root(1), 10)], 80,),
             Err(CoverageRuleError::ProofForAnotherCommitment { proof_index: 0 })
         );
     }
 
     #[test]
     fn proofs_after_last_group_are_rejected() {
-        let root = data_tree_root(1);
+        let root = data_root(1);
         let proofs = vec![
             proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
-            proof_for_tx(H256::repeat_byte(2), data_tree_root(2), 10, 0, 10),
+            proof_for_tx(H256::repeat_byte(2), data_root(2), 10, 0, 10),
         ];
         assert_eq!(
             split_test_groups(&proofs, &[(H256::repeat_byte(1), root, 10)], 80,),
@@ -1628,7 +1615,7 @@ mod tests {
 
     #[test]
     fn group_of_limit_accepted_one_more_rejected() {
-        let root = data_tree_root(1);
+        let root = data_root(1);
         let at_limit = (0..80)
             .map(|_| proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10))
             .collect::<Vec<_>>();
@@ -1653,7 +1640,7 @@ mod tests {
 
     #[test]
     fn two_txs_with_one_commitment_have_independent_groups() {
-        let root = data_tree_root(1);
+        let root = data_root(1);
         let proofs = vec![
             proof_for_tx(H256::repeat_byte(1), root, 10, 0, 10),
             proof_for_tx(H256::repeat_byte(2), root, 10, 0, 10),
@@ -1675,8 +1662,8 @@ mod tests {
     #[test]
     fn unsorted_group_is_rejected() {
         let proofs = vec![
-            proof(data_tree_root(1), 10, 5, 10),
-            proof(data_tree_root(1), 10, 0, 5),
+            proof(data_root(1), 10, 5, 10),
+            proof(data_root(1), 10, 0, 5),
         ];
         assert_eq!(
             check_group_order(7, &group(&proofs), &[address(1), address(2)], 8),
@@ -1690,8 +1677,8 @@ mod tests {
     #[test]
     fn equal_start_sorted_by_signer_is_accepted() {
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 5),
-            proof(data_tree_root(1), 10, 0, 10),
+            proof(data_root(1), 10, 0, 5),
+            proof(data_root(1), 10, 0, 10),
         ];
         check_group_order(0, &group(&proofs), &[address(1), address(2)], 8).unwrap();
     }
@@ -1700,8 +1687,8 @@ mod tests {
     fn overlapping_proofs_of_one_signer_are_rejected() {
         let signer = address(1);
         let proofs = vec![
-            proof(data_tree_root(1), 10, 0, 6),
-            proof(data_tree_root(1), 10, 5, 10),
+            proof(data_root(1), 10, 0, 6),
+            proof(data_root(1), 10, 5, 10),
         ];
         assert_eq!(
             check_group_order(0, &group(&proofs), &[signer, signer], 8),
@@ -1716,7 +1703,7 @@ mod tests {
     fn signer_proof_cap_is_enforced_per_group() {
         let signer = address(1);
         let proofs = (0..9)
-            .map(|chunk_start| proof(data_tree_root(1), 10, chunk_start, chunk_start + 1))
+            .map(|chunk_start| proof(data_root(1), 10, chunk_start, chunk_start + 1))
             .collect::<Vec<_>>();
 
         assert_eq!(
@@ -1734,7 +1721,7 @@ mod tests {
     fn signer_proof_cap_accepts_exactly_the_limit() {
         let signer = address(1);
         let proofs = (0..8)
-            .map(|chunk_start| proof(data_tree_root(1), 10, chunk_start, chunk_start + 1))
+            .map(|chunk_start| proof(data_root(1), 10, chunk_start, chunk_start + 1))
             .collect::<Vec<_>>();
 
         check_group_order(0, &group(&proofs), &[signer; 8], 8).unwrap();
@@ -1747,9 +1734,9 @@ mod tests {
         let mut proofs = Vec::new();
         let mut signers = Vec::new();
         for chunk_start in 0..8 {
-            proofs.push(proof(data_tree_root(1), 10, chunk_start, chunk_start + 1));
+            proofs.push(proof(data_root(1), 10, chunk_start, chunk_start + 1));
             signers.push(first);
-            proofs.push(proof(data_tree_root(1), 10, chunk_start, chunk_start + 1));
+            proofs.push(proof(data_root(1), 10, chunk_start, chunk_start + 1));
             signers.push(second);
         }
 
@@ -1783,13 +1770,13 @@ mod tests {
             } else {
                 (proof_index, chunk_count - proof_index)
             };
-            proofs.push(proof(data_tree_root(1), data_size, chunk_start, chunk_end));
+            proofs.push(proof(data_root(1), data_size, chunk_start, chunk_end));
         }
         let signers = (1..=80).map(address).collect::<Vec<_>>();
         let group = IngressProofGroup {
             tx_id: H256::repeat_byte(1),
             tx_index: 0,
-            data_tree_root: data_tree_root(1),
+            data_root: data_root(1),
             data_size,
             proofs: &proofs,
         };
@@ -1836,7 +1823,7 @@ mod tests {
                 for (chunk_start, chunk_end) in [(0, split), (split, chunk_count)] {
                     let signer = address(u8::try_from(entries.len() + 1).unwrap());
                     entries.push((
-                        proof(data_tree_root(1), data_size, chunk_start, chunk_end),
+                        proof(data_root(1), data_size, chunk_start, chunk_end),
                         signer,
                     ));
                 }
@@ -1847,7 +1834,7 @@ mod tests {
                 let chunk_start = first.min(second);
                 let chunk_end = first.max(second) + 1;
                 entries.push((
-                    proof(data_tree_root(1), data_size, chunk_start, chunk_end),
+                    proof(data_root(1), data_size, chunk_start, chunk_end),
                     address(u8::try_from(required_count * 2 + index + 1).unwrap()),
                 ));
             }
@@ -1856,7 +1843,7 @@ mod tests {
             let group = IngressProofGroup {
                 tx_id: H256::repeat_byte(1),
                 tx_index: 0,
-                data_tree_root: data_tree_root(1),
+                data_root: data_root(1),
                 data_size,
                 proofs: &proofs,
             };

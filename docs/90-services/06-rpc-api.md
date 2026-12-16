@@ -168,10 +168,10 @@ and a different `dataSize` are different data. A client computes the commitment 
 
 ```text
 size_witness    = SHA-256(0x02 ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
-data_commitment = SHA-256(0x01 ‖ data_tree_root ‖ size_witness)
+data_commitment = SHA-256(0x01 ‖ data_root ‖ size_witness)
 ```
 
-`‖` is concatenation, `be64` / `be16` are big-endian integers, and `data_tree_root` is the 32 bytes of
+`‖` is concatenation, `be64` / `be16` are big-endian integers, and `data_root` is the 32 bytes of
 `dataRoot`. `chunk_size` and `segments_per_chunk` come from `GET /v1/network/config` (the consensus
 config): `chunkSize` is a JSON string (a `u64`), `segmentsPerChunk` is a JSON number.
 

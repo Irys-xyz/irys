@@ -59,7 +59,7 @@ async fn block_confirmed_submit_wakes_a_parked_ingress_proof() -> eyre::Result<(
     let proof = generate_ingress_proof(
         &signer,
         tx.header.id,
-        tx.header.data_tree_root,
+        tx.header.data_root,
         tx.header.data_size,
         0,
         2,
@@ -259,7 +259,7 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
         generate_ingress_proof(
             signer,
             tx.header.id,
-            tx.header.data_tree_root,
+            tx.header.data_root,
             tx.header.data_size,
             0,
             consensus
@@ -294,7 +294,7 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
     let mut evil_proof = IngressProof::V2(IngressProofV2 {
         signature: Default::default(),
         tx_id: valid_proof.tx_id,
-        data_tree_root: valid_proof.data_tree_root,
+        data_root: valid_proof.data_root,
         data_size: valid_proof.data_size,
         chunk_start: valid_proof.chunk_start,
         chunk_end: valid_proof.chunk_end,
@@ -382,7 +382,7 @@ async fn block_with_an_under_covered_chunk_is_rejected() -> eyre::Result<()> {
     let forged_proof = generate_ingress_proof(
         &signer,
         tx.header.id,
-        tx.header.data_tree_root,
+        tx.header.data_root,
         tx.header.data_size,
         0,
         2,
@@ -393,7 +393,7 @@ async fn block_with_an_under_covered_chunk_is_rejected() -> eyre::Result<()> {
     let honest_proof = generate_ingress_proof(
         &signer,
         tx.header.id,
-        tx.header.data_tree_root,
+        tx.header.data_root,
         tx.header.data_size,
         0,
         3,
@@ -503,7 +503,7 @@ async fn heavy_peer_rejects_block_with_idle_proof() -> eyre::Result<()> {
         generate_ingress_proof(
             &signer,
             tx.header.id,
-            tx.header.data_tree_root,
+            tx.header.data_root,
             tx.header.data_size,
             0,
             chunk_count,
@@ -514,7 +514,7 @@ async fn heavy_peer_rejects_block_with_idle_proof() -> eyre::Result<()> {
         generate_ingress_proof(
             &second_proof_signer,
             tx.header.id,
-            tx.header.data_tree_root,
+            tx.header.data_root,
             tx.header.data_size,
             0,
             chunk_count,
@@ -601,7 +601,7 @@ async fn wrong_chain_id_proof_is_rejected_without_full_validation() -> eyre::Res
     let proof = generate_ingress_proof(
         &signer,
         tx.header.id,
-        tx.header.data_tree_root,
+        tx.header.data_root,
         tx.header.data_size,
         0,
         2,
@@ -679,7 +679,7 @@ async fn block_without_a_required_assignee_proof_is_rejected() -> eyre::Result<(
     let valid_proof = generate_ingress_proof(
         &genesis_signer,
         tx.header.id,
-        tx.header.data_tree_root,
+        tx.header.data_root,
         tx.header.data_size,
         0,
         chunk_count,
@@ -690,7 +690,7 @@ async fn block_without_a_required_assignee_proof_is_rejected() -> eyre::Result<(
     let non_assignee_proof = generate_ingress_proof(
         &non_assignee,
         tx.header.id,
-        tx.header.data_tree_root,
+        tx.header.data_root,
         tx.header.data_size,
         0,
         chunk_count,
@@ -868,7 +868,7 @@ async fn mempool_filters_unstaked_ingress_proofs() -> eyre::Result<()> {
     let signer_b_proof = generate_ingress_proof(
         &signer_b,
         tx.header.id,
-        tx.header.data_tree_root,
+        tx.header.data_root,
         tx.header.data_size,
         0,
         consensus_config

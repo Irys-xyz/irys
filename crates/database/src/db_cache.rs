@@ -2,7 +2,7 @@ use crate::tables::{CompactRowCheck, require_min_compact_row_len};
 use alloy_primitives::aliases::U232;
 use bytes::Buf as _;
 use irys_types::{
-    Base64, ChunkKey, ChunkPathHash, Compact, DataCommitment, DataTreeRoot, H256, IrysAddress,
+    Base64, ChunkKey, ChunkPathHash, Compact, DataCommitment, DataRoot, H256, IrysAddress,
     TxChunkOffset, UnixTimestamp, partition::PartitionHash,
 };
 use reth_db::DatabaseError;
@@ -116,7 +116,7 @@ pub struct CachedDataRoot {
 
     /// Root of the data tree. The row key is the `data_commitment` of this
     /// root and `data_size`; the root is kept to build chunks for serving.
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
 
     /// Set of transaction IDs that currently reference this commitment.
     /// These transactions keep the cached data row alive.

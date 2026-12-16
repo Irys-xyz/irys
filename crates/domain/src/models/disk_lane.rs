@@ -1632,7 +1632,7 @@ impl StorageModule {
             }
             let generation = self.index_write_generation.load(Ordering::SeqCst);
             // Same funding math as `partition_offsets_for_commitment_chunk`,
-            // read again under this lock. It uses data-root rows only, so a
+            // read again under this lock. It uses data-commitment rows only, so a
             // short test path is not parsed. Reset clears those rows before
             // a later entropy write can take `pending`.
             let data_commitment = chunk.data_commitment(&self.config.data_tree_geometry());
@@ -4031,7 +4031,7 @@ fn clone_error(error: &WriteDataChunkError) -> WriteDataChunkError {
 
 #[cfg(test)]
 mod tests {
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use std::{
         sync::{
             Arc,
@@ -5081,7 +5081,7 @@ mod tests {
         let data_root = H256::repeat_byte(0x42);
         let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 32,
                 ..Default::default()
             },
@@ -5094,7 +5094,7 @@ mod tests {
             0,
         )?;
         Ok(UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 32,
             data_path: vec![4, 3, 2, 1].into(),
             bytes: vec![0x01; 32].into(),
@@ -6443,7 +6443,7 @@ mod tests {
         let path = vec![root_byte, 3, 2, 1];
         let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 32,
                 ..Default::default()
             },
@@ -6456,7 +6456,7 @@ mod tests {
             0,
         )?;
         Ok(UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 32,
             data_path: path.into(),
             bytes: vec![body; 32].into(),

@@ -299,7 +299,7 @@ fn assess_coverage(
     let group = IngressProofGroup {
         tx_id: tx_header.id,
         tx_index: 0,
-        data_tree_root: tx_header.data_tree_root,
+        data_root: tx_header.data_root,
         data_size: tx_header.data_size,
         proofs: &proofs,
     };
@@ -402,9 +402,9 @@ mod tests {
     use irys_types::irys::IrysSigner;
     use irys_types::partition::PartitionAssignment;
     use irys_types::{
-        CommitmentStatus, Config, ConsensusConfig, DataLedger, DataTransactionHeader,
+        CommitmentStatus, Config, ConsensusConfig, DataLedger, DataRoot, DataTransactionHeader,
         DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionMetadata,
-        DataTreeRoot, H256, H256List, IrysBlockHeader, NodeConfig, U256,
+        H256, H256List, IrysBlockHeader, NodeConfig, U256,
     };
     use reth_db::transaction::DbTxMut as _;
 
@@ -516,7 +516,7 @@ mod tests {
             let proof = generate_ingress_proof(
                 signer,
                 data_root,
-                DataTreeRoot(data_root),
+                DataRoot(data_root),
                 32,
                 0,
                 1,
@@ -543,7 +543,7 @@ mod tests {
             let proof = generate_ingress_proof_from_root(
                 signer,
                 data_root,
-                DataTreeRoot(data_root),
+                DataRoot(data_root),
                 data_size,
                 chunk_start,
                 chunk_end,
@@ -597,7 +597,7 @@ mod tests {
         DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: data_root,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size,
                 ledger_id: u32::from(DataLedger::Submit),
                 ..Default::default()
@@ -1450,7 +1450,7 @@ mod tests {
         harness.stake(signer.address());
         let good = harness.proof(&signer, data_root, anchor, 1)?;
         let mut bad = harness.proof(&signer, data_root, anchor, 2)?;
-        bad.0.proof.data_tree_root = DataTreeRoot(H256::random());
+        bad.0.proof.data_root = DataRoot(H256::random());
 
         let got = harness.assess(&header, &[bad, good], TS)?;
         assert_eq!(got.observed(), 1);

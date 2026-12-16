@@ -397,7 +397,7 @@ pub fn get_data_root_infos_for_commitment<T: DbTx>(
 /// set (overwrite) the DataRootInfos for the `data_commitment`
 ///
 /// An empty list deletes the row. A missing row is an empty list.
-pub fn set_data_root_infos_for_data_root<T: DbTxMut>(
+pub fn set_data_root_infos_for_commitment<T: DbTxMut>(
     tx: &T,
     data_commitment: DataCommitment,
     infos: DataRootInfos,
@@ -420,11 +420,11 @@ pub fn add_data_root_info<T: DbTxMut + DbTx>(
     if !data_root_infos.0.contains(info) {
         data_root_infos.0.push(info.clone());
     }
-    set_data_root_infos_for_data_root(tx, data_commitment, data_root_infos)?;
+    set_data_root_infos_for_commitment(tx, data_commitment, data_root_infos)?;
     Ok(())
 }
 
-/// Record that `data_root`'s placement whose clipped range starts at `offset`
+/// Record that `data_commitment`'s placement whose clipped range starts at `offset`
 /// still owes this submodule its chunk bodies.
 ///
 /// Must run inside the same txn as the index writes for that tx (see
@@ -575,7 +575,7 @@ pub fn tx_intervals_overlap_ranges<T: DbTx>(
     Ok(false)
 }
 
-/// Every data-root row.
+/// Every data-commitment row.
 ///
 /// The key is a hash. It has no offset order. The value lists placements, so
 /// a span check has to read it.
@@ -1029,7 +1029,7 @@ mod tests {
     use crate::db::IrysDatabaseExt as _;
     use crate::submodule::tables::DataRootInfos;
     use crate::submodule::{
-        add_data_root_info, get_data_root_infos_for_commitment, set_data_root_infos_for_data_root,
+        add_data_root_info, get_data_root_infos_for_commitment, set_data_root_infos_for_commitment,
     };
     use crate::submodule::{
         add_pending_body_migration, clear_submodule_database, del_pending_body_migration,
@@ -1043,7 +1043,7 @@ mod tests {
     use irys_types::H256;
     use irys_types::PartitionChunkOffset;
     use irys_types::RelativeChunkOffset;
-    use irys_types::{DataCommitment, DataTreeRoot};
+    use irys_types::{DataCommitment, DataRoot};
     use reth_db::Database as _;
     use reth_db::mdbx::DatabaseArguments;
     use reth_db::transaction::DbTx as _;
@@ -1053,7 +1053,7 @@ mod tests {
         let info = DataRootInfo {
             start_offset: RelativeChunkOffset(0),
             data_size: (i32::MAX as u64) + 1,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         };
         let err = super::placement_overlaps_inclusive_span(
             &info,
@@ -1067,7 +1067,7 @@ mod tests {
         let narrow = DataRootInfo {
             start_offset: RelativeChunkOffset(0),
             data_size: 1,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         };
         let err = super::placement_overlaps_inclusive_span(
             &narrow,
@@ -1084,7 +1084,7 @@ mod tests {
         let info = DataRootInfo {
             start_offset: RelativeChunkOffset(0),
             data_size: 10,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         };
         assert!(super::placement_overlaps_inclusive_span(
             &info,
@@ -1107,7 +1107,7 @@ mod tests {
         let negative = DataRootInfo {
             start_offset: RelativeChunkOffset(-2),
             data_size: 3,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         };
         assert!(super::placement_overlaps_inclusive_span(
             &negative,
@@ -1141,31 +1141,31 @@ mod tests {
             DataRootInfo {
                 start_offset: RelativeChunkOffset(0),
                 data_size: 0,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             },
             DataRootInfo {
                 start_offset: RelativeChunkOffset(-20),
                 data_size: 100,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             },
             DataRootInfo {
                 start_offset: RelativeChunkOffset(10000),
                 data_size: 4000,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             },
             DataRootInfo {
                 start_offset: RelativeChunkOffset(i32::MIN),
                 data_size: u64::MAX,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             },
             DataRootInfo {
                 start_offset: RelativeChunkOffset(i32::MAX),
                 data_size: u64::MAX,
-                data_tree_root: DataTreeRoot::default(),
+                data_root: DataRoot::default(),
             },
         ];
         let data_root = H256::zero();
-        set_data_root_infos_for_data_root(
+        set_data_root_infos_for_commitment(
             &write_tx,
             DataCommitment(data_root),
             DataRootInfos(infos.clone()),
@@ -1182,7 +1182,7 @@ mod tests {
         let new_data_root_info = DataRootInfo {
             start_offset: RelativeChunkOffset(1),
             data_size: 100,
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
         };
 
         db.update_eyre(|tx| {
@@ -1196,9 +1196,9 @@ mod tests {
         assert_eq!(infos3.0.len(), 6);
         assert_eq!(*infos3.0.last().unwrap(), new_data_root_info);
 
-        let random_data_root = H256::random();
+        let random_data_commitment = H256::random();
         let missing_infos = db.view_eyre(|tx| {
-            get_data_root_infos_for_commitment(tx, DataCommitment(random_data_root))
+            get_data_root_infos_for_commitment(tx, DataCommitment(random_data_commitment))
         })?;
 
         assert!(missing_infos.is_none());
@@ -1220,7 +1220,7 @@ mod tests {
     fn job(data_root: H256, start_offset: i32, block_height: u64) -> PendingBodyMigration {
         PendingBodyMigration {
             data_commitment: DataCommitment(data_root),
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 4_430_000_000,
             start_offset: RelativeChunkOffset(start_offset),
             block_height,
@@ -1237,7 +1237,7 @@ mod tests {
         let a = job(H256::random(), -20, 29_875);
         let b = PendingBodyMigration {
             data_commitment: DataCommitment(H256::random()),
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_root: DataRoot(H256::random()),
             data_size: u64::MAX,
             start_offset: RelativeChunkOffset(i32::MIN),
             block_height: u64::MAX,
