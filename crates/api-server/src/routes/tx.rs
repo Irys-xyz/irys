@@ -3,6 +3,7 @@ use crate::error::{ApiError, ApiStatusResponse};
 use crate::routes::tx_ingress::{MEMPOOL_REPLY_TIMEOUT, ingest_via_mempool};
 use actix_web::{
     HttpResponse, Result,
+    http::header::CACHE_CONTROL,
     web::{self, Json},
 };
 use awc::http::StatusCode;
@@ -16,17 +17,18 @@ use irys_actors::{
 };
 use irys_database::{
     canonical_header_at_height, canonical_submit_height, database, db::IrysDatabaseExt as _,
-    tx_path_derive::build_tx_root_proof,
+    tx_root_leaves::tx_root_leaves,
 };
-use irys_domain::EpochSnapshot;
+use irys_domain::{EpochSnapshot, forkchoice_markers::stored_finalized_height};
 use irys_types::{
-    Base64, CommitmentTransaction, DataLedger, DataTransactionHeader, DataTreeRoot, H256,
-    IrysBlockHeader, IrysTransactionResponse, TX_RECEIPT_GEOMETRY, TxReceipt, TxRootAnchor,
-    UnixTimestamp, option_u64_stringify, u64_stringify, verify_tx_receipt_against_anchor,
+    Base64, CommitmentTransaction, DataLedger, DataTransactionHeader, DataTransactionLedger,
+    DataTreeRoot, H256, IrysBlockHeader, IrysTransactionResponse, TX_RECEIPT_GEOMETRY, TxReceipt,
+    TxRootAnchor, UnixTimestamp, data_tree::TxRootTree, option_u64_stringify, u64_stringify,
+    verify_tx_receipt_against_anchor,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,25 +51,43 @@ pub struct TxReceiptQuery {
     pub ledger: ReceiptLedger,
 }
 
+/// A final block cannot be reorganised, so its receipts never change.
+const FINAL_RECEIPT_CACHE: &str = "public, max-age=31536000, immutable";
+/// A reorg can move the transaction to another block.
+const PENDING_RECEIPT_CACHE: &str = "no-cache";
+
 /// GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}
 pub async fn get_tx_receipt(
     state: web::Data<ApiState>,
     path: web::Path<H256>,
     query: web::Query<TxReceiptQuery>,
-) -> Result<Json<TxReceipt>, ApiError> {
+) -> Result<HttpResponse, ApiError> {
     let tx_id = path.into_inner();
     let query = query.into_inner();
     let ledger = DataLedger::from(query.ledger);
     let tx = lookup_data_tx_header(&state, tx_id).await?;
-    let receipt = build_tx_receipt(&state, ledger, &tx).await?;
-    Ok(Json(receipt))
+    // Read before the inclusion lookup: a block that becomes final during the
+    // lookup must not make an older answer permanent.
+    let finalized_height =
+        stored_finalized_height(&state.db).map_err(|error| ApiError::Internal {
+            err: format!("cannot read the finalized height: {error:#}"),
+        })?;
+    let (receipt, height) = build_tx_receipt(&state, ledger, &tx).await?;
+    let cache = if height <= finalized_height {
+        FINAL_RECEIPT_CACHE
+    } else {
+        PENDING_RECEIPT_CACHE
+    };
+    Ok(HttpResponse::Ok()
+        .insert_header((CACHE_CONTROL, cache))
+        .json(receipt))
 }
 
 async fn build_tx_receipt(
     state: &web::Data<ApiState>,
     ledger: DataLedger,
     tx: &DataTransactionHeader,
-) -> Result<TxReceipt, ApiError> {
+) -> Result<(TxReceipt, u64), ApiError> {
     if state.config.data_tree_geometry() != TX_RECEIPT_GEOMETRY {
         return Err(ApiError::Internal {
             err: String::from("the node does not use the receipt protocol geometry"),
@@ -117,29 +137,13 @@ async fn build_tx_receipt(
         u32::try_from(ledger_entry.tx_ids.len()).map_err(|_| ApiError::Internal {
             err: String::from("transaction count does not fit in a receipt"),
         })?;
-    let headers = get_data_tx_in_parallel(
-        ledger_entry.tx_ids.iter().copied().collect(),
-        &state.mempool_guard,
-        &state.db,
-    )
-    .await
-    .map_err(|error| ApiError::Internal {
-        err: format!("cannot load inclusion block transaction headers: {error:#}"),
-    })?;
-    let (tx_root, tx_proof) = build_tx_root_proof(
-        ledger_entry.ledger_id,
-        &headers,
-        leaf_index,
-        TX_RECEIPT_GEOMETRY.chunk_size(),
-    )
-    .map_err(|error| ApiError::Internal {
+    let tree = match saved_tx_root_tree(state, inclusion.block_hash, ledger_entry) {
+        Some(tree) => tree,
+        None => tx_root_tree_from_headers(state, ledger_entry).await?,
+    };
+    let tx_path = tree.proof(leaf_index).map_err(|error| ApiError::Internal {
         err: format!("cannot build transaction path: {error}"),
     })?;
-    if tx_root != ledger_entry.tx_root {
-        return Err(ApiError::Internal {
-            err: String::from("rebuilt transaction root does not match the block header"),
-        });
-    }
     let previous_total_chunks = receipt_previous_total_chunks(state, &block, ledger)?;
 
     let receipt = TxReceipt {
@@ -152,7 +156,7 @@ async fn build_tx_receipt(
         data_size: tx.data_size,
         prefix_size: tx.prefix_size,
         metadata_format: tx.metadata_format,
-        tx_path: Base64(tx_proof.proof),
+        tx_path: Base64(tx_path),
     };
     verify_tx_receipt_against_anchor(
         &receipt,
@@ -167,7 +171,69 @@ async fn build_tx_receipt(
     .map_err(|error| ApiError::Internal {
         err: format!("built receipt failed verification: {error}"),
     })?;
-    Ok(receipt)
+    Ok((receipt, block.height))
+}
+
+/// The tree from the leaves saved at migration. `None` sends the caller to the
+/// transaction headers, which are the source of the saved leaves.
+fn saved_tx_root_tree(
+    state: &ApiState,
+    block_hash: H256,
+    ledger: &DataTransactionLedger,
+) -> Option<TxRootTree> {
+    let saved = state
+        .db
+        .view_eyre(|db_tx| tx_root_leaves(db_tx, &block_hash, ledger.ledger_id))
+        .and_then(|leaves| {
+            leaves
+                .map(|leaves| {
+                    let tree = TxRootTree::from_leaves(&leaves)?;
+                    eyre::ensure!(
+                        tx_root_matches(&tree, ledger),
+                        "saved leaves do not match the block tx_root"
+                    );
+                    Ok(tree)
+                })
+                .transpose()
+        });
+    saved.unwrap_or_else(|error| {
+        warn!(block.hash = %block_hash, ledger_id = ledger.ledger_id, "saved tx_root leaves are not usable: {error:#}");
+        None
+    })
+}
+
+async fn tx_root_tree_from_headers(
+    state: &ApiState,
+    ledger: &DataTransactionLedger,
+) -> Result<TxRootTree, ApiError> {
+    let headers = get_data_tx_in_parallel(
+        ledger.tx_ids.iter().copied().collect(),
+        &state.mempool_guard,
+        &state.db,
+    )
+    .await
+    .map_err(|error| ApiError::Internal {
+        err: format!("cannot load inclusion block transaction headers: {error:#}"),
+    })?;
+    let tree = DataTransactionLedger::tx_root_leaves(
+        ledger.ledger_id,
+        &headers,
+        TX_RECEIPT_GEOMETRY.chunk_size(),
+    )
+    .and_then(|leaves| TxRootTree::from_leaves(&leaves))
+    .map_err(|error| ApiError::Internal {
+        err: format!("cannot rebuild the transaction tree: {error}"),
+    })?;
+    if !tx_root_matches(&tree, ledger) {
+        return Err(ApiError::Internal {
+            err: String::from("rebuilt transaction root does not match the block header"),
+        });
+    }
+    Ok(tree)
+}
+
+fn tx_root_matches(tree: &TxRootTree, ledger: &DataTransactionLedger) -> bool {
+    *tree.root().as_bytes() == ledger.tx_root.0
 }
 
 fn receipt_previous_total_chunks(

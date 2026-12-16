@@ -339,6 +339,14 @@ pub enum TxRootError {
         /// Width derived from trusted geometry.
         width: u64,
     },
+    /// A supplied leaf does not end after the previous leaf.
+    #[error("transaction range {start}..{end} is empty")]
+    EmptyLeafRange {
+        /// End of the previous leaf.
+        start: u64,
+        /// Supplied exclusive end.
+        end: u64,
+    },
     /// A leaf ends after the authenticated block total.
     #[error("transaction range end {end} exceeds block total {block_total}")]
     EndPastBlockTotal {

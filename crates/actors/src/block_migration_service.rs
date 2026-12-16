@@ -7,6 +7,7 @@ use irys_database::{
     append_block_stream_event, block_header_by_hash,
     db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _},
     insert_commitment_tx, insert_tx_header, prune_block_stream_below, tx_header_by_txid,
+    tx_root_leaves::insert_tx_root_leaves,
 };
 use irys_domain::{
     BlockIndex, BlockTree, StorageModule, StorageModulesReadGuard, SupplyState,
@@ -18,8 +19,9 @@ use irys_storage::ii;
 use irys_types::block_stream::{BlockEvent, BlockRef, StreamEvent, StreamFrame};
 use irys_types::data_tree::Geometry;
 use irys_types::{
-    DataCommitment, DataLedger, DataTransactionHeader, H256, IrysBlockHeader, LedgerChunkOffset,
-    LedgerChunkRange, SealedBlock, SendTraced as _, SystemLedger, Traced, U256,
+    DataCommitment, DataLedger, DataTransactionHeader, DataTransactionLedger, H256,
+    IrysBlockHeader, LedgerChunkOffset, LedgerChunkRange, SealedBlock, SendTraced as _,
+    SystemLedger, Traced, U256,
 };
 use lru::LruCache;
 use std::{
@@ -1138,6 +1140,27 @@ impl BlockMigrationService {
             None
         };
 
+        // Receipts can rebuild these leaves from the tx headers, so a failure
+        // here must not stop migration.
+        let mut tx_root_leaves = Vec::new();
+        for dl in &header.data_ledgers {
+            let ledger = DataLedger::try_from(dl.ledger_id)
+                .map_err(|_| eyre::eyre!("Unknown ledger_id {}", dl.ledger_id))?;
+            let txs = transactions.get_ledger_txs(ledger);
+            if txs.is_empty() {
+                continue;
+            }
+            match DataTransactionLedger::tx_root_leaves(dl.ledger_id, txs, chunk_size) {
+                Ok(leaves) => tx_root_leaves.push((dl.ledger_id, leaves)),
+                Err(error) => warn!(
+                    block.hash = %header.block_hash,
+                    ?ledger,
+                    %error,
+                    "tx_root leaves were not saved"
+                ),
+            }
+        }
+
         let frame = self.db.update_eyre_at("persist_block", |tx| {
             for commitment_tx in commitment_txs {
                 insert_commitment_tx(tx, commitment_tx)?;
@@ -1170,6 +1193,7 @@ impl BlockMigrationService {
             self.persist_commitment_inclusions(tx, header)?;
 
             irys_database::insert_block_header(tx, &migrated_block)?;
+            insert_tx_root_leaves(tx, header.block_hash, &tx_root_leaves)?;
 
             BlockIndex::push_block(tx, sealed_block, chunk_size)?;
 
@@ -1927,6 +1951,74 @@ mod tests {
     }
 
     // ---- included_height / promoted_height correctness tests ----
+
+    /// Migration saves the leaves that rebuild the block's tx_root.
+    #[tokio::test]
+    async fn persist_block_saves_the_tx_root_leaves() -> eyre::Result<()> {
+        let (db, _db_tmp) = open_db()?;
+        let (svc, _svc_tmp) = make_service(db.clone());
+        let ledger_id = DataLedger::Submit.get_id();
+        let txs: Vec<DataTransactionHeader> = [1_u64, 3, 2]
+            .into_iter()
+            .map(|chunks| {
+                DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                    tx: DataTransactionHeaderV1 {
+                        id: H256::random(),
+                        data_tree_root: DataTreeRoot(H256::random()),
+                        data_size: chunks * svc.chunk_size,
+                        ..Default::default()
+                    },
+                    metadata: DataTransactionMetadata::new(),
+                })
+            })
+            .collect();
+        let header = make_block_header(0, H256::zero(), 0, txs.iter().map(|tx| tx.id).collect());
+        let block_hash = header.block_hash;
+        let tx_root = DataTransactionLedger::compute_tx_root(ledger_id, &txs, svc.chunk_size)?;
+        let body = BlockTransactions {
+            data_txs: HashMap::from([(DataLedger::Submit, txs)]),
+            ..Default::default()
+        };
+        let sealed = SealedBlock::new_unchecked(Arc::new(header), body);
+
+        svc.persist_block(&sealed, false)?;
+
+        let read = |ledger_id| {
+            db.view_eyre(|tx| {
+                irys_database::tx_root_leaves::tx_root_leaves(tx, &block_hash, ledger_id)
+            })
+        };
+        let leaves = read(ledger_id)?.expect("Submit leaves are saved");
+        let tree = irys_types::data_tree::TxRootTree::from_leaves(&leaves)?;
+        assert_eq!(*tree.root().as_bytes(), tx_root.0);
+        assert_eq!(read(DataLedger::Publish.get_id())?, None);
+        Ok(())
+    }
+
+    /// The leaves only make receipts cheaper, so migration continues without them.
+    #[tokio::test]
+    async fn persist_block_continues_when_the_leaves_cannot_be_built() -> eyre::Result<()> {
+        let (db, _db_tmp) = open_db()?;
+        let (svc, _svc_tmp) = make_service(db.clone());
+        let tx_id = H256::random();
+        // The fixture tx has `data_size` 0, which has no leaf.
+        let header = make_block_header(0, H256::zero(), 0, vec![tx_id]);
+        let block_hash = header.block_hash;
+        let sealed = make_sealed_with_submit_txs(header, &[(tx_id, H256::random())]);
+
+        svc.persist_block(sealed.as_ref(), false)?;
+
+        db.view_eyre(|tx| {
+            assert!(block_header_by_hash(tx, &block_hash, false)?.is_some());
+            let leaves = irys_database::tx_root_leaves::tx_root_leaves(
+                tx,
+                &block_hash,
+                DataLedger::Submit.get_id(),
+            )?;
+            assert_eq!(leaves, None);
+            Ok(())
+        })
+    }
 
     /// Submit→Publish promotion: after confirming in a Submit block at height H,
     /// then a Publish block at height H+N, `included_height` must still be H

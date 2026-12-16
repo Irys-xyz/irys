@@ -505,6 +505,14 @@ mod consensus_tables_inner {
         type Value = H256;
     }
 
+    /// Hashed `tx_root` leaves of each migrated block, for transaction receipts.
+    /// Keyed by block hash, so a row stays correct when its block is orphaned.
+    /// Derived data: blocks that were not migrated by this node can have no row.
+    table IrysTxRootLeaves {
+        type Key = H256;
+        type Value = Vec<u8>;
+    }
+
     /// Stores PoA chunks
     table IrysPoAChunks {
         type Key = H256;
@@ -615,7 +623,7 @@ mod cache_tables_inner {
 pub use consensus_tables_inner::{
     ConsensusTables, IrysBlockHeaders, IrysBlockIndexItems, IrysBlockStreamEvents,
     IrysCommitmentTxMetadata, IrysCommitments, IrysDataTxHeaders, IrysDataTxMetadata,
-    IrysPoAChunks, Metadata, MigratedBlockHashes, PeerListItems,
+    IrysPoAChunks, IrysTxRootLeaves, Metadata, MigratedBlockHashes, PeerListItems,
 };
 
 pub use cache_tables_inner::{
@@ -651,6 +659,7 @@ macro_rules! impl_cache_tables {
 impl_consensus_tables!(
     IrysBlockHeaders,
     IrysBlockIndexItems,
+    IrysTxRootLeaves,
     MigratedBlockHashes,
     IrysPoAChunks,
     IrysDataTxHeaders,

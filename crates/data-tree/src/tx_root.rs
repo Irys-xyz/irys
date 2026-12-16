@@ -11,6 +11,35 @@ use crate::types::{HASH_SIZE, NodeHash};
 
 const PATH_HEADER_SIZE: usize = size_of::<u64>() * 2;
 
+/// The hashed form of one transaction: what the tree needs, without its header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxRootLeaf {
+    /// Tagged hash of the transaction entry.
+    pub entry_hash: [u8; HASH_SIZE],
+    /// Block-relative exclusive chunk end. The start is the previous leaf's end.
+    pub end: u64,
+}
+
+impl TxRootLeaf {
+    /// Hash complete entries in transaction order.
+    pub fn from_entries(entries: &[TxRootEntry]) -> Result<Vec<Self>, TxRootError> {
+        let mut start = 0_u64;
+        entries
+            .iter()
+            .map(|entry| {
+                let width = checked_tx_chunk_count(entry.data_size, entry.chunk_size)?;
+                start = start
+                    .checked_add(width)
+                    .ok_or(TxRootError::ChunkRangeOverflow { start, width })?;
+                Ok(Self {
+                    entry_hash: tx_entry_hash(entry),
+                    end: start,
+                })
+            })
+            .collect()
+    }
+}
+
 /// A plain RFC 9162 tree for one block ledger entry.
 #[derive(Debug)]
 pub struct TxRootTree {
@@ -40,28 +69,35 @@ enum TreeNodeKind {
 impl TxRootTree {
     /// Build a transaction tree from complete entries in transaction order.
     pub fn from_entries(entries: &[TxRootEntry]) -> Result<Self, TxRootError> {
-        if entries.is_empty() {
+        Self::from_leaves(&TxRootLeaf::from_entries(entries)?)
+    }
+
+    /// Build the same tree from leaves that were hashed earlier.
+    ///
+    /// Compare [`Self::root`] with a trusted root before using a path: the
+    /// leaves carry no proof of their own.
+    pub fn from_leaves(leaves: &[TxRootLeaf]) -> Result<Self, TxRootError> {
+        if leaves.is_empty() {
             return Ok(Self {
                 inner: None,
                 root: NodeHash::from([0; HASH_SIZE]),
                 block_total_chunks: 0,
             });
         }
-        if u32::try_from(entries.len()).is_err() {
+        if u32::try_from(leaves.len()).is_err() {
             return Err(TxRootError::LeafCountOutOfRange {
-                leaf_count: entries.len(),
+                leaf_count: leaves.len(),
             });
         }
 
         let mut start = 0_u64;
-        let mut nodes = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let width = checked_tx_chunk_count(entry.data_size, entry.chunk_size)?;
-            let end = start
-                .checked_add(width)
-                .ok_or(TxRootError::ChunkRangeOverflow { start, width })?;
+        let mut nodes = Vec::with_capacity(leaves.len());
+        for &TxRootLeaf { entry_hash, end } in leaves {
+            if end <= start {
+                return Err(TxRootError::EmptyLeafRange { start, end });
+            }
             nodes.push(TreeNode {
-                hash: tx_root_leaf(&tx_entry_hash(entry), start, end),
+                hash: tx_root_leaf(&entry_hash, start, end),
                 leaf_count: 1,
                 kind: TreeNodeKind::Leaf { start },
             });
