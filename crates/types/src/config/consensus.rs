@@ -1,6 +1,6 @@
 use crate::hardfork_config::{
-    Activation, Aurora, Borealis, Cascade, Delta, Echo, EmaRules, EmaSampling, FrontierParams,
-    IrysHardforkConfig,
+    Activation, Aurora, Borealis, Cascade, Delta, Echo, EmaRules, EmaSampling, Fission,
+    FrontierParams, IrysHardforkConfig,
 };
 use crate::storage_pricing::{PRECISION_SCALE, ReplicaCount, mul_div};
 use crate::{
@@ -606,6 +606,17 @@ fn sort_json_keys(value: serde_json::Value) -> serde_json::Value {
 }
 
 impl ConsensusConfig {
+    /// Sets the Fission partition and recall sizes to the legacy sizes, so a
+    /// test that changes the legacy geometry keeps Fission valid and does not
+    /// resize at activation. No effect when Fission is not configured.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn match_fission_geometry(&mut self) {
+        if let Some(fission) = &mut self.hardforks.fission {
+            fission.partition_chunks = self.num_chunks_in_partition;
+            fission.recall_chunks = self.num_chunks_in_recall_range;
+        }
+    }
+
     /// The data tree geometry (spec §2) from `chunk_size` and `segments_per_chunk`.
     pub fn data_tree_geometry(&self) -> Result<irys_data_tree::Geometry> {
         Ok(irys_data_tree::Geometry::new(
@@ -1168,8 +1179,20 @@ impl ConsensusConfig {
                 echo: Some(Echo {
                     activation_height: 0,
                 }),
-                // Fission hardfork (partition resize) - not scheduled yet
-                fission: None,
+                // Fission hardfork - enabled from genesis for testing. The
+                // geometry and the packing iterations equal the legacy values, so
+                // genesis does not resize or change the entropy.
+                // The ingress target sizes the reserve to one partition per epoch:
+                // 3 B/s * 100 blocks * 1 s / 32 B chunks = 10 chunks.
+                fission: Some(Fission {
+                    activation_timestamp: UnixTimestamp::from_secs(0),
+                    partition_chunks: TEST_NUM_CHUNKS_IN_PARTITION,
+                    recall_chunks: TEST_NUM_CHUNKS_IN_RECALL_RANGE,
+                    target_ingress_bytes_per_second: 3,
+                    minimum_partition_ids: 0,
+                    entropy_packing_iterations: 1000,
+                    activation_difficulty: None,
+                }),
             },
         }
     }
@@ -1818,7 +1841,7 @@ mod tests {
     #[test]
     fn test_consensus_hash_regression() {
         let config = ConsensusConfig::testing();
-        let expected_hash = H256::from_base58("26aUkSi9wZXzwSQwp21jG9ufKnZkzSLZij3cg2yiS6AW");
+        let expected_hash = H256::from_base58("2AAw4NC6bDk79EWuLUU8BGLw17tLSAUuv1ddkZH9ohtr");
         assert_eq!(
             config.keccak256_hash(),
             expected_hash,

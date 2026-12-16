@@ -103,6 +103,8 @@ async fn per_miner_expiry_reward_attribution_two_miners() -> eyre::Result<()> {
     const PEER_BALANCE: u128 = 1_000_000_000_000_000_000_000_000; // 1_000_000 IRYS
 
     let mut config = NodeConfig::testing();
+    // Legacy two-miner expiry layout: Fission changes assignments.
+    config.consensus.get_mut().hardforks.fission = None;
     config.consensus.get_mut().block_migration_depth = 1;
     config.consensus.get_mut().num_chunks_in_recall_range = 1;
     config.consensus.get_mut().chunk_size = CHUNK_SIZE;

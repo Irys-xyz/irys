@@ -3740,6 +3740,9 @@ mod tests {
         if fission_scheduled {
             config.hardforks.fission =
                 Some(crate::test_helpers::fission_params_for_testing(&config));
+        } else {
+            // Unscheduled control case: the testing preset now schedules Fission.
+            config.hardforks.fission = None;
         }
         let first_signer = IrysSigner::random_signer(&config);
         let second_signer = IrysSigner::random_signer(&config);

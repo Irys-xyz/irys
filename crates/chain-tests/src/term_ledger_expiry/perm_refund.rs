@@ -21,6 +21,8 @@ async fn perm_fee_refund_for_unpromoted_tx() -> eyre::Result<()> {
     let mut config = NodeConfig::testing();
     // Pre-Cascade expiry: the fixture never fills the Submit slots.
     config.consensus.get_mut().hardforks.cascade = None;
+    // Legacy expiry layout: Fission reserve allocation replaces it.
+    config.consensus.get_mut().hardforks.fission = None;
     config.consensus.get_mut().block_migration_depth = 1;
     config.consensus.get_mut().chunk_size = CHUNK_SIZE;
     config.consensus.get_mut().num_chunks_in_partition = 4;

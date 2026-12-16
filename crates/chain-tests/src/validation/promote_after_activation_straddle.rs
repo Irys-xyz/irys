@@ -70,6 +70,8 @@ async fn slow_heavy_promote_after_activation_straddle_rejected() -> eyre::Result
         c.hardforks.frontier.number_of_ingress_proofs_total = 1;
         // Cascade intentionally NOT configured yet — activated mid-chain below.
         c.hardforks.cascade = None;
+        // Cascade transition fixture: Fission would replace its slot layout.
+        c.hardforks.fission = None;
     });
 
     let user = config.new_random_signer();
