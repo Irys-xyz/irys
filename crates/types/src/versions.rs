@@ -79,7 +79,7 @@ pub enum DatabaseVersion {
     /// The data cache tables (`CachedDataRoots`, `CachedChunksIndex`,
     /// `CachedChunks`, `CachedIngressLeaves`, `IngressProofs`) are keyed by
     /// the `data_commitment` instead of the data root, and `CachedDataRoot`
-    /// stores the `data_tree_root`. Startup rejects a pre-V5 database that has
+    /// stores the `data_root`. Startup rejects a pre-V5 database that has
     /// confirmed data transactions. The node cannot convert their version 1
     /// proofs to version 2 commitments. For a compatible database, the
     /// migration clears the data cache tables because their rows use old keys.

@@ -36,7 +36,7 @@ pub use hash::{
 pub use ingress::IngressTreeBuilder;
 pub use shape::depth;
 pub use types::{
-    ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, IngressRangeWitness, IngressRoot, NodeHash,
+    ChunkKey, DataCommitment, DataRoot, HASH_SIZE, IngressRangeWitness, IngressRoot, NodeHash,
     SizeWitness,
 };
 pub use verify::{

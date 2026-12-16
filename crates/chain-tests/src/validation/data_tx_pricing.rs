@@ -548,7 +548,7 @@ async fn ema_price_change_promotion_pricing() -> eyre::Result<()> {
         let manual_proof = irys_types::ingress::generate_ingress_proof(
             &genesis_signer,
             tx.header.id,
-            tx.header.data_tree_root,
+            tx.header.data_root,
             tx.header.data_size,
             0,
             genesis_node

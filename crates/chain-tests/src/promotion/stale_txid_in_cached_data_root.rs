@@ -119,7 +119,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         let ingress_proof = generate_ingress_proof(
             &genesis_signer,
             data_tx.header.id,
-            data_tx.header.data_tree_root,
+            data_tx.header.data_root,
             data_tx.header.data_size,
             0,
             config
@@ -210,7 +210,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         let ingress_proof = generate_ingress_proof(
             &genesis_signer,
             data_tx.header.id,
-            data_tx.header.data_tree_root,
+            data_tx.header.data_root,
             data_tx.header.data_size,
             0,
             config
@@ -313,7 +313,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         genesis_node.node_ctx.db.update_cache_eyre(|db_tx| {
             let cached = CachedDataRoot {
                 data_size: data_tx.header.data_size,
-                data_tree_root: data_tx.header.data_tree_root,
+                data_root: data_tx.header.data_root,
                 txid_set: vec![],
                 block_set: vec![],
                 expiry_height: Some(1000),
@@ -327,7 +327,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         let ingress_proof = generate_ingress_proof(
             &genesis_signer,
             data_tx.header.id,
-            data_tx.header.data_tree_root,
+            data_tx.header.data_root,
             data_tx.header.data_size,
             0,
             config
@@ -383,7 +383,7 @@ async fn stale_txid_in_cached_data_root_lifecycle() -> eyre::Result<()> {
         let control_proof = generate_ingress_proof(
             &control_signer,
             control_txid,
-            control_tx.header.data_tree_root,
+            control_tx.header.data_root,
             control_tx.header.data_size,
             0,
             config

@@ -1,6 +1,7 @@
 use crate::IrysAddress;
+use crate::partition_packing::{PackingFormatTag, PartitionPacking};
 use crate::{
-    Base64, ChunkKey, DataCommitment, DataTreeRoot, H256, LedgerChunkOffset, PartitionChunkOffset,
+    Base64, ChunkKey, DataCommitment, DataRoot, H256, LedgerChunkOffset, PartitionChunkOffset,
     hash_sha256, partition::PartitionHash, string_u64,
 };
 use core::fmt;
@@ -51,8 +52,7 @@ impl ChunkFormat {
 pub struct UnpackedChunk {
     /// The data tree root from the transaction header.
     /// The root, size, and consensus geometry define the data commitment.
-    #[serde(rename = "dataRoot")]
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
     /// Total data size in bytes.
     /// The size identifies the last chunk, which can be shorter than `CHUNK_SIZE`.
     #[serde(with = "string_u64")]
@@ -72,10 +72,10 @@ impl UnpackedChunk {
         Self::hash_data_path(&self.data_path.0)
     }
 
-    /// The commitment this chunk claims: its `data_tree_root` and `data_size`
+    /// The commitment this chunk claims: its `data_root` and `data_size`
     /// under `geometry`. Data caches and parking key the chunk by it.
     pub fn data_commitment(&self, geometry: &irys_data_tree::Geometry) -> DataCommitment {
-        crate::data_tree::data_commitment(geometry, self.data_tree_root, self.data_size)
+        crate::data_tree::data_commitment(geometry, self.data_root, self.data_size)
     }
 
     /// Identity of this chunk: its commitment and index.
@@ -125,13 +125,12 @@ impl UnpackedChunk {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(try_from = "PackedChunkWire", into = "PackedChunkWire")]
 pub struct PackedChunk {
     /// The data tree root from the transaction header.
     /// The root, size, and consensus geometry define the data commitment.
-    #[serde(rename = "dataRoot")]
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
     /// Total data size in bytes.
     /// The size identifies the last chunk, which can be shorter than `CHUNK_SIZE`.
     pub data_size: u64,
@@ -150,11 +149,82 @@ pub struct PackedChunk {
     pub tx_offset: TxChunkOffset,
     /// The hash of the partition containing this chunk
     pub partition_hash: PartitionHash,
-    /// The number of entropy packing iterations used to pack this chunk.
-    /// Receivers do not check this value yet.
-    /// Variable packing difficulty will add this check.
-    /// Until then, receivers unpack with the local consensus value.
-    pub packing_iterations: u32,
+    /// Packing that produced `bytes`. Unpack reads it from the chunk.
+    /// JSON is the flat fields `packingFormat` and `packingIterations`.
+    pub packing: PartitionPacking,
+}
+
+impl PackedChunk {
+    /// Zero-filled chunk for tests. `packing` is the only set field.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(packing: PartitionPacking) -> Self {
+        Self {
+            data_root: DataRoot::default(),
+            data_size: 0,
+            data_path: Base64::default(),
+            bytes: Base64::default(),
+            packing_address: IrysAddress::default(),
+            partition_offset: PartitionChunkOffset::default(),
+            tx_offset: TxChunkOffset::default(),
+            partition_hash: PartitionHash::default(),
+            packing,
+        }
+    }
+}
+
+/// Flat JSON for a packed chunk. A missing `packingFormat` reads as
+/// sha256Matrix. A missing `packingIterations` is 0, which [`PackedChunk`] rejects.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct PackedChunkWire {
+    data_root: DataRoot,
+    data_size: u64,
+    data_path: Base64,
+    bytes: Base64,
+    packing_address: IrysAddress,
+    partition_offset: PartitionChunkOffset,
+    tx_offset: TxChunkOffset,
+    partition_hash: PartitionHash,
+    packing_format: Option<PackingFormatTag>,
+    packing_iterations: u32,
+}
+
+impl TryFrom<PackedChunkWire> for PackedChunk {
+    type Error = &'static str;
+
+    fn try_from(wire: PackedChunkWire) -> Result<Self, Self::Error> {
+        let tag = wire.packing_format.unwrap_or_default();
+        let packing = PartitionPacking::from_flat(tag, wire.packing_iterations)
+            .ok_or("packingIterations must be greater than zero")?;
+        Ok(Self {
+            data_root: wire.data_root,
+            data_size: wire.data_size,
+            data_path: wire.data_path,
+            bytes: wire.bytes,
+            packing_address: wire.packing_address,
+            partition_offset: wire.partition_offset,
+            tx_offset: wire.tx_offset,
+            partition_hash: wire.partition_hash,
+            packing,
+        })
+    }
+}
+
+impl From<PackedChunk> for PackedChunkWire {
+    fn from(chunk: PackedChunk) -> Self {
+        Self {
+            data_root: chunk.data_root,
+            data_size: chunk.data_size,
+            data_path: chunk.data_path,
+            bytes: chunk.bytes,
+            packing_address: chunk.packing_address,
+            partition_offset: chunk.partition_offset,
+            tx_offset: chunk.tx_offset,
+            partition_hash: chunk.partition_hash,
+            packing_format: Some(chunk.packing.format_tag()),
+            packing_iterations: chunk.packing.iterations(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -163,8 +233,7 @@ pub struct PackedChunk {
 pub struct PartialChunk {
     /// The data tree root from the transaction header.
     /// The root, size, and consensus geometry define the data commitment.
-    #[serde(rename = "data_root")]
-    pub data_tree_root: Option<DataTreeRoot>,
+    pub data_root: Option<DataRoot>,
     /// Total data size in bytes.
     /// The size identifies the last chunk, which can be shorter than `CHUNK_SIZE`.
     pub data_size: Option<u64>,
@@ -183,17 +252,14 @@ pub struct PartialChunk {
     pub tx_offset: Option<TxChunkOffset>,
     /// The hash of the partition containing this chunk
     pub partition_hash: Option<PartitionHash>,
-    /// The number of entropy packing iterations used to pack this chunk.
-    /// Receivers do not check this value yet.
-    /// Variable packing difficulty will add this check.
-    /// Until then, receivers unpack with the local consensus value.
-    pub packing_iterations: Option<u32>,
+    /// Packing that produced the bytes, when this partial is a packed chunk.
+    pub packing: Option<PartitionPacking>,
 }
 
 impl PartialChunk {
     /// Check if this partial chunk has enough fields populated to become an unpacked chunk
     pub fn is_full_unpacked_chunk(&self) -> bool {
-        self.data_tree_root.is_some()
+        self.data_root.is_some()
             && self.data_size.is_some()
             && self.data_path.is_some()
             && self.bytes.is_some()
@@ -205,7 +271,7 @@ impl PartialChunk {
             && self.packing_address.is_some()
             && self.partition_relative_offset.is_some()
             && self.partition_hash.is_some()
-            && self.packing_iterations.is_some()
+            && self.packing.is_some()
     }
 }
 
@@ -221,7 +287,7 @@ impl TryInto<UnpackedChunk> for PartialChunk {
         };
 
         Ok(UnpackedChunk {
-            data_tree_root: self.data_tree_root.ok_or(err_fn("data_root"))?,
+            data_root: self.data_root.ok_or(err_fn("data_root"))?,
             data_size: self.data_size.ok_or(err_fn("data_size"))?,
             data_path: self.data_path.ok_or(err_fn("data_path"))?,
             bytes: self.bytes.ok_or(err_fn("bytes"))?,
@@ -242,7 +308,7 @@ impl TryInto<PackedChunk> for PartialChunk {
         };
 
         Ok(PackedChunk {
-            data_tree_root: self.data_tree_root.ok_or(err_fn("data_root"))?,
+            data_root: self.data_root.ok_or(err_fn("data_root"))?,
             data_size: self.data_size.ok_or(err_fn("data_size"))?,
             data_path: self.data_path.ok_or(err_fn("data_path"))?,
             bytes: self.bytes.ok_or(err_fn("bytes"))?,
@@ -252,16 +318,14 @@ impl TryInto<PackedChunk> for PartialChunk {
                 .partition_relative_offset
                 .ok_or(err_fn("partition_relative_offset"))?,
             partition_hash: self.partition_hash.ok_or(err_fn("partition_hash"))?,
-            packing_iterations: self
-                .packing_iterations
-                .ok_or(err_fn("packing_iterations"))?,
+            packing: self.packing.ok_or(err_fn("packing"))?,
         })
     }
 }
 
 // #[test]
 // fn chunk_json() {
-//     let chunk = PackedChunk::default();
+//     let chunk = PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 1 });
 //     println!("{:?}", serde_json::to_string_pretty(&chunk));
 //     let wrapped = ChunkFormat::Packed(chunk);
 //     println!("{:?}", serde_json::to_string_pretty(&wrapped));
@@ -439,26 +503,55 @@ pub type ChunkDataPath = Vec<u8>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::partition_packing::PartitionPacking;
+
+    fn chunk_packed_at_seven() -> PackedChunk {
+        PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 7 })
+    }
 
     #[test]
-    fn packed_chunk_json_carries_packing_iterations_and_reads_it_as_zero_when_absent() {
-        let chunk = PackedChunk {
-            packing_iterations: 7,
-            ..Default::default()
-        };
-        let mut json = serde_json::to_value(ChunkFormat::Packed(chunk.clone())).unwrap();
+    fn packed_chunk_json_carries_packing_fields() {
+        let chunk = chunk_packed_at_seven();
+        let json = serde_json::to_value(ChunkFormat::Packed(chunk.clone())).unwrap();
+        assert_eq!(json["packingFormat"], "sha256Matrix");
         assert_eq!(json["packingIterations"], 7);
+        assert!(json.get("packing").is_none());
         assert_eq!(
-            serde_json::from_value::<ChunkFormat>(json.clone()).unwrap(),
+            serde_json::from_value::<ChunkFormat>(json).unwrap(),
             ChunkFormat::Packed(chunk)
         );
+    }
 
-        // A node that does not send the field.
-        json.as_object_mut().unwrap().remove("packingIterations");
+    #[test]
+    fn packed_chunk_without_format_reads_sha256_matrix() {
+        let chunk = chunk_packed_at_seven();
+        let mut json = serde_json::to_value(ChunkFormat::Packed(chunk)).unwrap();
+        json.as_object_mut().unwrap().remove("packingFormat");
         let ChunkFormat::Packed(read) = serde_json::from_value(json).unwrap() else {
             panic!("expected a packed chunk");
         };
-        assert_eq!(read.packing_iterations, 0);
+        assert_eq!(
+            read.packing,
+            PartitionPacking::Sha256Matrix { iterations: 7 }
+        );
+    }
+
+    #[test]
+    fn packed_chunk_without_iterations_is_rejected() {
+        let chunk = chunk_packed_at_seven();
+        let mut json = serde_json::to_value(ChunkFormat::Packed(chunk)).unwrap();
+        json.as_object_mut().unwrap().remove("packingIterations");
+        assert!(serde_json::from_value::<ChunkFormat>(json.clone()).is_err());
+        json["packingIterations"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<ChunkFormat>(json).is_err());
+    }
+
+    #[test]
+    fn packed_chunk_unknown_format_is_rejected() {
+        let chunk = chunk_packed_at_seven();
+        let mut json = serde_json::to_value(ChunkFormat::Packed(chunk)).unwrap();
+        json["packingFormat"] = serde_json::json!("vde");
+        assert!(serde_json::from_value::<ChunkFormat>(json).is_err());
     }
 
     mod offset_validation {
@@ -526,9 +619,9 @@ mod tests {
 
     #[test]
     fn chunk_json_keeps_the_data_root_key() {
-        let root = DataTreeRoot(H256::from([5_u8; 32]));
+        let root = DataRoot(H256::from([5_u8; 32]));
         let unpacked = UnpackedChunk {
-            data_tree_root: root,
+            data_root: root,
             ..Default::default()
         };
         let json = serde_json::to_value(&unpacked).unwrap();
@@ -536,14 +629,14 @@ mod tests {
         assert!(json.get("dataTreeRoot").is_none());
 
         let packed = PackedChunk {
-            data_tree_root: root,
-            ..Default::default()
+            data_root: root,
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix { iterations: 1 })
         };
         let json = serde_json::to_value(&packed).unwrap();
         assert_eq!(json["dataRoot"], serde_json::to_value(root.0).unwrap());
 
         let partial = PartialChunk {
-            data_tree_root: Some(root),
+            data_root: Some(root),
             ..Default::default()
         };
         let json = serde_json::to_value(&partial).unwrap();

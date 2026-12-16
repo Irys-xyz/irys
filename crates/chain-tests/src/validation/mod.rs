@@ -973,10 +973,10 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
         let data = vec![0_u8; 32];
         let anchor = genesis_node.get_anchor().await?;
         fake_tx.data_size = data.len() as u64;
-        fake_tx.data_tree_root = genesis_signer
+        fake_tx.data_root = genesis_signer
             .create_transaction(data.clone(), anchor)?
             .header
-            .data_tree_root;
+            .data_root;
         fake_tx.perm_fee = Some(U256::from(1_000).into());
         fake_tx.anchor = anchor;
         let fake_tx = fake_tx.sign(&genesis_signer)?;
@@ -984,7 +984,7 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
         let proof = irys_types::ingress::generate_ingress_proof(
             &genesis_signer,
             fake_tx.id,
-            fake_tx.data_tree_root,
+            fake_tx.data_root,
             fake_tx.data_size,
             0,
             1,

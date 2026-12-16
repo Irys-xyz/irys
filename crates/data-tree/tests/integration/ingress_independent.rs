@@ -19,7 +19,7 @@ struct Case {
     chunk_start: u32,
     chunk_end: u32,
     range_size: u64,
-    data_tree_root_hex: String,
+    data_root_hex: String,
     data_commitment_hex: String,
     ingress_root_hex: String,
     opening: Option<Opening>,
@@ -60,8 +60,8 @@ fn independent_ingress_vectors_match_every_field_and_opening() {
         let tree = DataTree::from_bytes(geometry, &data)
             .unwrap_or_else(|error| panic!("{label}: data tree: {error}"));
         assert_eq!(
-            hex::encode(tree.data_tree_root().as_bytes()),
-            case.data_tree_root_hex,
+            hex::encode(tree.data_root().as_bytes()),
+            case.data_root_hex,
             "{label}: data tree root"
         );
         assert_eq!(

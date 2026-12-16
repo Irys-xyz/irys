@@ -26,9 +26,11 @@ use irys_database::{
 use irys_domain::{
     BlockBounds, BlockBoundsError, BlockIndex, BlockIndexReadGuard, BlockTreeReadGuard,
     CommitmentSnapshot, CommitmentSnapshotStatus, EmaSnapshot, EpochSnapshot,
-    HardforkConfigExt as _, StorageModulesReadGuard,
+    HardforkConfigExt as _, StorageModulesReadGuard, check_peer_chunk_packing,
 };
-use irys_packing::{capacity_single::compute_entropy_chunk, xor_vec_u8_arrays_in_place};
+#[cfg(test)]
+use irys_packing::capacity_single::compute_entropy_chunk;
+use irys_packing::{compute_entropy, xor_vec_u8_arrays_in_place};
 use irys_reth::shadow_tx::{ShadowTransaction, ShadowTxError, detect_and_decode};
 use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_reward_curve::HalvingCurve;
@@ -51,12 +53,13 @@ use irys_types::{
     data_tree::verify_data_chunk,
     ensure_proof_layout,
     hardfork_config::{Activation, Cascade, ForEpoch, IrysHardforkConfig},
+    partition_packing::PartitionPacking,
     partition_resize::PartitionGeometry,
     transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
     validate_path,
 };
 use irys_types::{CommitmentTypeV2, IrysTransactionCommon, VersionDiscriminant as _};
-use irys_types::{DataCommitment, DataTreeRoot};
+use irys_types::{DataCommitment, DataRoot};
 use irys_types::{IngressProof, LedgerChunkOffset};
 use irys_types::{IrysTransactionId, u256_from_le_bytes as hash_to_number};
 use irys_vdf::last_step_checkpoints_is_valid;
@@ -2547,11 +2550,8 @@ pub async fn prevalidate_block(
         let tx_id = publish_txs
             .get(group.tx_index)
             .map_or_else(H256::zero, |tx| tx.id);
-        let data_commitment = irys_types::data_tree::data_commitment(
-            &geometry,
-            group.data_tree_root,
-            group.data_size,
-        );
+        let data_commitment =
+            irys_types::data_tree::data_commitment(&geometry, group.data_root, group.data_size);
         for proof in group.proofs.iter() {
             ingress_pairs.push((tx_id, proof, data_commitment));
         }
@@ -4109,6 +4109,294 @@ mod poa_bounds_snapshot_tests {
 }
 
 #[cfg(test)]
+mod poa_assignment_packing_tests {
+    use super::*;
+    use irys_database::DatabaseProviderTestExt as _;
+    use irys_domain::BlockTree;
+    use irys_testing_utils::new_mock_signed_header;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::Base64;
+    use irys_types::hardfork_config::{Echo, Fission};
+    use irys_types::partition::PartitionAssignment;
+    use irys_types::partition_packing::PartitionPacking;
+    use irys_types::partition_resize::PartitionResizeState;
+    use std::sync::{Arc, RwLock};
+
+    fn guards(
+        config: &ConsensusConfig,
+    ) -> (
+        irys_testing_utils::tempfile::TempDir,
+        DatabaseProvider,
+        BlockIndexReadGuard,
+        BlockTreeReadGuard,
+    ) {
+        let tmp = TempDirBuilder::new()
+            .prefix("poa-assignment-packing")
+            .build();
+        let db =
+            DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache")).expect("open db");
+        let block_index_guard = BlockIndexReadGuard::new(BlockIndex::new_for_testing(db.clone()));
+        let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &new_mock_signed_header(),
+            config.clone(),
+        ))));
+        (tmp, db, block_index_guard, block_tree_guard)
+    }
+
+    fn entropy_at(
+        config: &ConsensusConfig,
+        miner: IrysAddress,
+        partition_hash: H256,
+        iterations: u32,
+    ) -> Vec<u8> {
+        let mut chunk = Vec::new();
+        compute_entropy_chunk(
+            miner,
+            0,
+            partition_hash.into(),
+            iterations,
+            config.chunk_size as usize,
+            &mut chunk,
+            config.chain_id,
+        );
+        chunk
+    }
+
+    fn capacity_poa(partition_hash: H256, chunk: Vec<u8>) -> PoaData {
+        PoaData {
+            partition_chunk_offset: 0,
+            partition_hash,
+            chunk: Some(Base64(chunk)),
+            ledger_id: None,
+            tx_path: None,
+            data_path: None,
+        }
+    }
+
+    fn validate_capacity(
+        config: &ConsensusConfig,
+        epoch_snapshot: &EpochSnapshot,
+        miner: IrysAddress,
+        poa: &PoaData,
+        block_height: u64,
+    ) -> Result<(), PreValidationError> {
+        let (_tmp, db, block_index_guard, block_tree_guard) = guards(config);
+        poa_is_valid(
+            poa,
+            &block_index_guard,
+            &block_tree_guard,
+            &db,
+            H256::zero(),
+            0,
+            epoch_snapshot,
+            config,
+            &miner,
+            block_height,
+        )
+    }
+
+    /// A capacity PoA is valid only for the packing stamped on its assignment.
+    /// The active Fission count and the global legacy count are different
+    /// values. A chunk packed at either of them must not validate.
+    #[test]
+    fn capacity_poa_uses_assignment_packing() {
+        // Three counts in one snapshot. The stamp is the only one that validates.
+        const STAMP: u32 = 3;
+        const ACTIVE: u32 = 5;
+        const GLOBAL: u32 = 2;
+
+        let mut config = ConsensusConfig::testing();
+        config.entropy_packing_iterations = GLOBAL;
+        let miner = IrysAddress::random();
+        let partition_hash = H256::repeat_byte(0x11);
+        let mut epoch_snapshot = EpochSnapshot::default();
+        let peer_id = epoch_snapshot.config.peer_id();
+        let mut node_config = epoch_snapshot.config.node_config.clone();
+        node_config.consensus.get_mut().entropy_packing_iterations = GLOBAL;
+        epoch_snapshot.config = Config::new(node_config, peer_id);
+        let partition_chunks = epoch_snapshot.partition_chunks();
+        // `partition_resize` is set, so `active_partition_packing` returns ACTIVE,
+        // not the global legacy count.
+        epoch_snapshot.partition_resize = Some(PartitionResizeState {
+            params: Fission {
+                activation_timestamp: UnixTimestamp::from_secs(0),
+                partition_chunks,
+                recall_chunks: 2,
+                target_ingress_bytes_per_second: 32,
+                minimum_partition_ids: 0,
+                entropy_packing_iterations: ACTIVE,
+                activation_difficulty: None,
+            },
+            activation_height: 4,
+            activation_hash: H256::repeat_byte(0xA1),
+            sampling_origin: 0,
+            preserved_id_floor: 0,
+            reference_partition_chunks: partition_chunks,
+        });
+        let stamp = PartitionPacking::Sha256Matrix { iterations: STAMP };
+        epoch_snapshot
+            .partition_assignments
+            .capacity_partitions
+            .insert(
+                partition_hash,
+                PartitionAssignment {
+                    partition_hash,
+                    miner_address: miner,
+                    ledger_id: None,
+                    slot_index: None,
+                    packing: stamp,
+                },
+            );
+
+        let active = epoch_snapshot.active_partition_packing();
+        let global = PartitionPacking::legacy(&config);
+        assert_eq!(
+            active,
+            PartitionPacking::Sha256Matrix { iterations: ACTIVE }
+        );
+        assert_eq!(
+            PartitionPacking::legacy(&epoch_snapshot.config.consensus),
+            global
+        );
+        assert_ne!(stamp, active);
+        assert_ne!(stamp, global);
+        assert_ne!(active, global);
+
+        let with_stamp = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, STAMP),
+            ),
+            0,
+        );
+        let with_active = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, ACTIVE),
+            ),
+            0,
+        );
+        let with_global = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, GLOBAL),
+            ),
+            0,
+        );
+
+        assert!(
+            with_stamp.is_ok(),
+            "assignment stamp must validate: stamp {with_stamp:?}; active {with_active:?}; global {with_global:?}"
+        );
+        assert!(
+            matches!(
+                with_active,
+                Err(PreValidationError::PoACapacityChunkMismatch { .. })
+            ),
+            "active Fission packing must not validate: {with_active:?}"
+        );
+        assert!(
+            matches!(
+                with_global,
+                Err(PreValidationError::PoACapacityChunkMismatch { .. })
+            ),
+            "global legacy packing must not validate: {with_global:?}"
+        );
+    }
+
+    /// Before Echo, a capacity PoA may name a partition with no assignment.
+    /// That PoA stays valid when its entropy uses the legacy packing.
+    #[test]
+    fn pre_echo_unassigned_capacity_poa_uses_legacy_packing() {
+        let mut config = ConsensusConfig::testing();
+        config.entropy_packing_iterations = 2;
+        config.hardforks.echo = Some(Echo {
+            activation_height: 10,
+        });
+        let miner = IrysAddress::random();
+        let partition_hash = H256::repeat_byte(0x22);
+        let epoch_snapshot = EpochSnapshot::default();
+
+        let legacy = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(
+                    &config,
+                    miner,
+                    partition_hash,
+                    config.entropy_packing_iterations,
+                ),
+            ),
+            0,
+        );
+        let other = validate_capacity(
+            &config,
+            &epoch_snapshot,
+            miner,
+            &capacity_poa(
+                partition_hash,
+                entropy_at(&config, miner, partition_hash, 3),
+            ),
+            0,
+        );
+
+        assert!(
+            legacy.is_ok()
+                && matches!(
+                    other,
+                    Err(PreValidationError::PoACapacityChunkMismatch { .. })
+                ),
+            "legacy: {legacy:?}; other iterations: {other:?}"
+        );
+    }
+
+    /// After Echo, a capacity PoA with no assignment is rejected. Ownership
+    /// rejects it first. The packing fallback also refuses that partition.
+    #[test]
+    fn echo_unassigned_capacity_poa_is_rejected() {
+        let mut config = ConsensusConfig::testing();
+        config.entropy_packing_iterations = 2;
+        config.hardforks.echo = Some(Echo {
+            activation_height: 10,
+        });
+        let miner = IrysAddress::random();
+        let partition_hash = H256::repeat_byte(0x22);
+        let epoch_snapshot = EpochSnapshot::default();
+        let poa = capacity_poa(
+            partition_hash,
+            entropy_at(
+                &config,
+                miner,
+                partition_hash,
+                config.entropy_packing_iterations,
+            ),
+        );
+
+        let result = validate_capacity(&config, &epoch_snapshot, miner, &poa, 10);
+
+        assert!(
+            matches!(
+                result,
+                Err(PreValidationError::PoAPartitionNotOwned { owner: None, .. })
+            ),
+            "after Echo an unassigned capacity PoA must be rejected: {result:?}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod perm_fee_threshold_tests {
     use super::*;
     use irys_types::U256;
@@ -5229,7 +5517,7 @@ fn reject_malformed_data_path(data_path: &[u8]) -> Result<(), PreValidationError
     block.miner_address = ?miner_address,
     poa.chunk_offset = ?poa.partition_chunk_offset,
     poa.partition_hash = ?poa.partition_hash,
-    config.entropy_packing_iterations = ?config.entropy_packing_iterations,
+    packing = tracing::field::Empty,
     config.chunk_size = ?config.chunk_size
 ), err)]
 pub fn poa_is_valid(
@@ -5400,11 +5688,13 @@ pub fn poa_is_valid(
             .map_err(out_of_chunk)?;
 
         let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
-        compute_entropy_chunk(
+        let packing = partition_assignment.packing;
+        tracing::Span::current().record("packing", tracing::field::debug(&packing));
+        compute_entropy(
+            packing,
             *miner_address,
             poa.partition_chunk_offset as u64,
-            poa.partition_hash.into(),
-            config.entropy_packing_iterations,
+            poa.partition_hash,
             config.chunk_size as usize,
             &mut entropy_chunk,
             config.chain_id,
@@ -5433,11 +5723,28 @@ pub fn poa_is_valid(
         .map_err(|error| PreValidationError::MerkleProofInvalid(error.to_string()))?;
     } else {
         let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
-        compute_entropy_chunk(
+        // Historical pre-Echo blocks stay valid with the legacy packing.
+        // After Echo a capacity PoA must name an assigned partition.
+        let packing = match epoch_snapshot
+            .partition_assignments
+            .get_assignment(poa.partition_hash)
+        {
+            Some(assignment) => assignment.packing,
+            None if !config.hardforks.is_echo_active_at_height(block_height) => {
+                PartitionPacking::legacy(config)
+            }
+            None => {
+                return Err(PreValidationError::PartitionAssignmentMissing {
+                    partition_hash: poa.partition_hash,
+                });
+            }
+        };
+        tracing::Span::current().record("packing", tracing::field::debug(&packing));
+        compute_entropy(
+            packing,
             *miner_address,
             poa.partition_chunk_offset as u64,
-            poa.partition_hash.into(),
-            config.entropy_packing_iterations,
+            poa.partition_hash,
             config.chunk_size as usize,
             &mut entropy_chunk,
             config.chain_id,
@@ -7137,14 +7444,11 @@ enum PackedUnpackError {
 /// A body longer than the entropy buffer is [`PackedUnpackError::BadBody`].
 async fn unpack_packed_chunk(
     packed: irys_types::PackedChunk,
-    iterations: u32,
     chunk_size: usize,
     chain_id: u64,
 ) -> Result<irys_types::UnpackedChunk, PackedUnpackError> {
-    match tokio::task::spawn_blocking(move || {
-        irys_packing::unpack(&packed, iterations, chunk_size, chain_id)
-    })
-    .await
+    match tokio::task::spawn_blocking(move || irys_packing::unpack(&packed, chunk_size, chain_id))
+        .await
     {
         Ok(Ok(unpacked)) => Ok(unpacked),
         Ok(Err(error)) => Err(PackedUnpackError::BadBody(error.to_string())),
@@ -7176,11 +7480,13 @@ mod peer_chunk_length_tests {
         let packed = irys_types::PackedChunk {
             data_size: chunk_size as u64,
             bytes: irys_types::Base64(vec![1_u8; chunk_size + 1]),
-            ..Default::default()
+            ..irys_types::PackedChunk::for_test(
+                irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 0 },
+            )
         };
         let format = irys_types::ChunkFormat::Packed(packed.clone());
         assert!(!peer_chunk_fits(&format, chunk_size));
-        let error = unpack_packed_chunk(packed, 1, chunk_size, 1)
+        let error = unpack_packed_chunk(packed, chunk_size, 1)
             .await
             .expect_err("oversized packed body");
         assert!(matches!(error, PackedUnpackError::BadBody(_)), "{error:?}");
@@ -7218,7 +7524,7 @@ async fn ingress_proof_chunk_bytes_from_local(
     db: &DatabaseProvider,
     storage_modules: &StorageModulesReadGuard,
     config: &Config,
-    data_root: DataTreeRoot,
+    data_root: DataRoot,
     data_size: u64,
     tx_offset: irys_types::TxChunkOffset,
 ) -> Result<(Option<Vec<u8>>, bool), PreValidationError> {
@@ -7276,7 +7582,6 @@ async fn ingress_proof_chunk_bytes_from_local(
             };
             let unpacked = match unpack_packed_chunk(
                 packed,
-                config.consensus.entropy_packing_iterations,
                 config.consensus.chunk_size as usize,
                 config.consensus.chain_id,
             )
@@ -7834,6 +8139,7 @@ pub async fn data_txs_are_valid(
             for (proof, prevalidation_signer) in group.proofs.iter().zip(signers) {
                 let client = &client;
                 let api_addrs = &api_addrs;
+                let parent_epoch_snapshot = &parent_epoch_snapshot;
                 let fetch_chunk = |tx_offset_u32| async move {
                     let tx_chunk_offset = irys_types::TxChunkOffset::from(tx_offset_u32);
 
@@ -7846,7 +8152,7 @@ pub async fn data_txs_are_valid(
                             db,
                             storage_modules,
                             config,
-                            tx_header.data_tree_root,
+                            tx_header.data_root,
                             tx_header.data_size,
                             tx_chunk_offset,
                         )
@@ -7901,9 +8207,14 @@ pub async fn data_txs_are_valid(
                             let unpacked = match chunk_format {
                                 irys_types::ChunkFormat::Unpacked(u) => u,
                                 irys_types::ChunkFormat::Packed(p) => {
+                                    // Check against the block's parent: validation must not
+                                    // depend on the canonical tip, which can be another fork.
+                                    if check_peer_chunk_packing(&p, parent_epoch_snapshot).is_err()
+                                    {
+                                        continue;
+                                    }
                                     match unpack_packed_chunk(
                                         p,
-                                        config.consensus.entropy_packing_iterations,
                                         config.consensus.chunk_size as usize,
                                         config.consensus.chain_id,
                                     )
@@ -7954,14 +8265,14 @@ pub async fn data_txs_are_valid(
                                 Err(_elapsed) => {
                                     tracing::warn!(
                                         "Timed out waiting for chunk ingest completion for data_root {:?}, tx_offset {}",
-                                        tx_header.data_tree_root,
+                                        tx_header.data_root,
                                         tx_offset_u32
                                     );
                                 }
                                 Ok(Err(recv_err)) => {
                                     tracing::warn!(
                                         "IngestChunk oneshot channel error for data_root {:?}, tx_offset {}: {:?}",
-                                        tx_header.data_tree_root,
+                                        tx_header.data_root,
                                         tx_offset_u32,
                                         recv_err
                                     );
@@ -7970,14 +8281,14 @@ pub async fn data_txs_are_valid(
                                     Ok(()) => {
                                         tracing::debug!(
                                             "Chunk ingested successfully for data_root {:?}, tx_offset {}",
-                                            tx_header.data_tree_root,
+                                            tx_header.data_root,
                                             tx_offset_u32
                                         );
                                     }
                                     Err(e) => {
                                         tracing::warn!(
                                             "IngestChunk returned error for data_root {:?}, tx_offset {}: {:?}",
-                                            tx_header.data_tree_root,
+                                            tx_header.data_root,
                                             tx_offset_u32,
                                             e
                                         );
@@ -7991,7 +8302,7 @@ pub async fn data_txs_are_valid(
                                 db,
                                 storage_modules,
                                 config,
-                                tx_header.data_tree_root,
+                                tx_header.data_root,
                                 tx_header.data_size,
                                 tx_chunk_offset,
                             )
@@ -8010,7 +8321,7 @@ pub async fn data_txs_are_valid(
                             return Err(PreValidationError::DatabaseError {
                                 error: format!(
                                     "local storage read failed for data_root {:?} at tx offset {tx_offset_u32}",
-                                    tx_header.data_tree_root
+                                    tx_header.data_root
                                 ),
                             });
                         }
@@ -8019,7 +8330,7 @@ pub async fn data_txs_are_valid(
                                 tx_id: tx_header.id,
                                 reason: format!(
                                     "Data unavailable: missing chunk at offset {} for data_root {:?}",
-                                    tx_offset_u32, tx_header.data_tree_root
+                                    tx_offset_u32, tx_header.data_root
                                 ),
                             });
                         }
@@ -8211,7 +8522,7 @@ pub(crate) fn decode_publish_ingress_proof_groups(
         groups.push(IngressProofGroup {
             tx_id: tx.id,
             tx_index: group_index,
-            data_tree_root: tx.data_tree_root,
+            data_root: tx.data_root,
             data_size: tx.data_size,
             proofs: full_proofs.into(),
         });
@@ -9278,12 +9589,12 @@ mod tests {
 
     fn publish_tx_header(
         tx_id: H256,
-        data_tree_root: DataTreeRoot,
+        data_root: DataRoot,
         data_size: u64,
     ) -> DataTransactionHeader {
         let mut tx = DataTransactionHeader::default();
         tx.id = tx_id;
-        tx.data_tree_root = data_tree_root;
+        tx.data_root = data_root;
         tx.data_size = data_size;
         tx.chain_id = ConsensusConfig::testing().chain_id;
         let ample_fee = U256::from(u128::MAX / 4);
@@ -9295,7 +9606,7 @@ mod tests {
     fn signed_range_proof(
         signer: &IrysSigner,
         tx_id: H256,
-        data_tree_root: DataTreeRoot,
+        data_root: DataRoot,
         data_size: u64,
         chunk_start: u32,
         chunk_end: u32,
@@ -9303,7 +9614,7 @@ mod tests {
         let mut proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
             signature: Default::default(),
             tx_id,
-            data_tree_root,
+            data_root,
             data_size,
             chunk_start,
             chunk_end,
@@ -9368,12 +9679,12 @@ mod tests {
             },
         );
 
-        let root = DataTreeRoot(H256::repeat_byte(5));
+        let root = DataRoot(H256::repeat_byte(5));
         let tx = publish_tx_header(H256::repeat_byte(4), root, 32);
         let mut proof = IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
             tx_id: tx.id,
-            data_tree_root: root,
+            data_root: root,
             data_size: 32,
             chunk_start: 0,
             chunk_end: 1,
@@ -9512,7 +9823,7 @@ mod tests {
         };
         let signer = IrysSigner::random_signer(&config.consensus);
         let tx_id = H256::repeat_byte(81);
-        let root = DataTreeRoot(H256::repeat_byte(82));
+        let root = DataRoot(H256::repeat_byte(82));
         let tx = publish_tx_header(tx_id, root, config.consensus.chunk_size);
         let proofs = (0..64)
             .map(|_| signed_range_proof(&signer, tx_id, root, config.consensus.chunk_size, 0, 1))
@@ -9626,6 +9937,7 @@ mod tests {
                 miner_address,
                 ledger_id: Some(DataLedger::Submit.into()),
                 slot_index: Some(slot_index.try_into().unwrap()),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             };
             snapshot
                 .partition_assignments
@@ -9682,7 +9994,7 @@ mod tests {
                     .find(|tx| tx.id == tx_id)
                     .cloned()
                     .unwrap_or_else(|| {
-                        publish_tx_header(tx_id, DataTreeRoot(H256::random()), data_size)
+                        publish_tx_header(tx_id, DataRoot(H256::random()), data_size)
                     })
             })
             .collect::<Vec<_>>();
@@ -9741,7 +10053,7 @@ mod tests {
         let consensus = ConsensusConfig::testing();
         let a = IrysSigner::random_signer(&consensus);
         let b = IrysSigner::random_signer(&consensus);
-        let root = DataTreeRoot(H256::repeat_byte(34));
+        let root = DataRoot(H256::repeat_byte(34));
         let tx_id = H256::repeat_byte(35);
         let (proofs, signers) = canonically_sorted_proofs(vec![
             (signed_range_proof(&a, tx_id, root, 10, 0, 10), a.address()),
@@ -9750,7 +10062,7 @@ mod tests {
         let group = IngressProofGroup {
             tx_id,
             tx_index: 0,
-            data_tree_root: root,
+            data_root: root,
             data_size: 10,
             proofs: proofs.as_slice().into(),
         };
@@ -9783,7 +10095,7 @@ mod tests {
         let b = IrysSigner::random_signer(&consensus);
         let snapshot = snapshot_with_active_signers(&[&a, &b]);
         let tx_id = H256::repeat_byte(36);
-        let root = DataTreeRoot(H256::repeat_byte(37));
+        let root = DataRoot(H256::repeat_byte(37));
         let data_size = consensus.chunk_size * 10;
         let tx = publish_tx_header(tx_id, root, data_size);
         let ledger = DataTransactionLedger {
@@ -9818,7 +10130,7 @@ mod tests {
         let consensus = ConsensusConfig::testing();
         let assignee = IrysSigner::random_signer(&consensus);
         let other = IrysSigner::random_signer(&consensus);
-        let root = DataTreeRoot(H256::repeat_byte(38));
+        let root = DataRoot(H256::repeat_byte(38));
         let (proofs, signers) = canonically_sorted_proofs(vec![
             (
                 signed_range_proof(&assignee, H256::repeat_byte(39), root, 10, 6, 10),
@@ -9832,7 +10144,7 @@ mod tests {
         let group = IngressProofGroup {
             tx_id: H256::repeat_byte(39),
             tx_index: 0,
-            data_tree_root: root,
+            data_root: root,
             data_size: 10,
             proofs: proofs.as_slice().into(),
         };
@@ -9884,7 +10196,7 @@ mod tests {
             &[(0, slot_zero.address()), (1, slot_one.address())],
         );
         let tx_id = H256::repeat_byte(47);
-        let root = DataTreeRoot(H256::repeat_byte(48));
+        let root = DataRoot(H256::repeat_byte(48));
         let data_size = 40;
         let tx = publish_tx_header(tx_id, root, data_size);
         let proofs = vec![
@@ -9895,7 +10207,7 @@ mod tests {
         let group = IngressProofGroup {
             tx_id,
             tx_index: 0,
-            data_tree_root: root,
+            data_root: root,
             data_size,
             proofs: proofs.as_slice().into(),
         };
@@ -9975,9 +10287,9 @@ mod tests {
         let target_tx = H256::repeat_byte(40);
         let canonical_other_tx = H256::repeat_byte(41);
         let candidate_other_tx = H256::repeat_byte(42);
-        let root = DataTreeRoot(H256::repeat_byte(43));
+        let root = DataRoot(H256::repeat_byte(43));
         let tx = publish_tx_header(target_tx, root, 20);
-        let other = |id| publish_tx_header(id, DataTreeRoot(H256::random()), 20);
+        let other = |id| publish_tx_header(id, DataRoot(H256::random()), 20);
         let genesis = submit_offset_test_header(0, H256::zero(), 0, 25, vec![]);
         let canonical_submit = submit_offset_test_header(
             1,
@@ -10084,7 +10396,7 @@ mod tests {
         );
         let earlier_tx = H256::repeat_byte(44);
         let promoted_tx = H256::repeat_byte(45);
-        let root = DataTreeRoot(H256::repeat_byte(46));
+        let root = DataRoot(H256::repeat_byte(46));
         let tx = publish_tx_header(promoted_tx, root, 20);
         let parent = submit_offset_test_header(0, H256::zero(), 0, 25, vec![]);
         let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
@@ -10163,7 +10475,7 @@ mod tests {
         let config = Config::new_with_random_peer_id(node_config);
         let signer = IrysSigner::random_signer(&config.consensus);
         let snapshot = snapshot_with_submit_assignees(&config, &[&signer], &[]);
-        let roots = [41_u8, 42, 41, 43].map(|byte| DataTreeRoot(H256::repeat_byte(byte)));
+        let roots = [41_u8, 42, 41, 43].map(|byte| DataRoot(H256::repeat_byte(byte)));
         let txs = roots
             .iter()
             .enumerate()
@@ -10171,7 +10483,7 @@ mod tests {
             .collect::<Vec<_>>();
         let proofs = txs
             .iter()
-            .map(|tx| signed_range_proof(&signer, tx.id, tx.data_tree_root, 40, 0, 10))
+            .map(|tx| signed_range_proof(&signer, tx.id, tx.data_root, 40, 0, 10))
             .collect::<Vec<_>>();
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
@@ -10236,9 +10548,9 @@ mod tests {
     #[test]
     fn prevalidation_commitment_and_range_check_does_not_recover_signer() {
         let geometry = ConsensusConfig::testing().data_tree_geometry().unwrap();
-        let root = DataTreeRoot(H256::repeat_byte(47));
+        let root = DataRoot(H256::repeat_byte(47));
         let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
-            data_tree_root: root,
+            data_root: root,
             data_size: geometry.chunk_size(),
             chunk_start: 0,
             chunk_end: 1,
@@ -10259,7 +10571,7 @@ mod tests {
     fn ingress_proof_for_another_size_is_rejected(#[case] different_chunk_count: bool) {
         let geometry = ConsensusConfig::testing().data_tree_geometry().unwrap();
         let chunk_size = geometry.chunk_size();
-        let root = DataTreeRoot(H256::repeat_byte(46));
+        let root = DataRoot(H256::repeat_byte(46));
         let data_size = chunk_size + 1;
         let signed_size = if different_chunk_count {
             chunk_size * 2 + 1
@@ -10269,7 +10581,7 @@ mod tests {
         let expected = irys_types::data_tree::data_commitment(&geometry, root, data_size);
         let proof_for = |size| {
             IngressProof::V2(irys_types::ingress::IngressProofV2 {
-                data_tree_root: root,
+                data_root: root,
                 data_size: size,
                 chunk_start: 0,
                 chunk_end: 1,
@@ -10300,8 +10612,8 @@ mod tests {
         } else {
             (&second, &first)
         };
-        let root_a = DataTreeRoot(H256::repeat_byte(44));
-        let root_b = DataTreeRoot(H256::repeat_byte(45));
+        let root_a = DataRoot(H256::repeat_byte(44));
+        let root_b = DataRoot(H256::repeat_byte(45));
         let data_size = consensus.chunk_size * 10;
         let tx_a = publish_tx_header(H256::repeat_byte(47), root_a, data_size);
         let tx_b = publish_tx_header(H256::repeat_byte(48), root_b, data_size);
@@ -10345,7 +10657,7 @@ mod tests {
         let unstaked = IrysSigner::random_signer(&consensus);
         let first_id = H256::repeat_byte(49);
         let second_id = H256::repeat_byte(50);
-        let root = DataTreeRoot(H256::repeat_byte(50));
+        let root = DataRoot(H256::repeat_byte(50));
         let data_size = consensus.chunk_size;
         let first_tx = publish_tx_header(first_id, root, data_size);
         let second_tx = publish_tx_header(second_id, root, data_size);
@@ -10361,14 +10673,14 @@ mod tests {
             IngressProofGroup {
                 tx_id: first_id,
                 tx_index: 0,
-                data_tree_root: root,
+                data_root: root,
                 data_size,
                 proofs: first_proofs.as_slice().into(),
             },
             IngressProofGroup {
                 tx_id: second_id,
                 tx_index: 1,
-                data_tree_root: root,
+                data_root: root,
                 data_size,
                 proofs: second_proofs.as_slice().into(),
             },
@@ -10401,14 +10713,14 @@ mod tests {
             IngressProofGroup {
                 tx_id: second_id,
                 tx_index: 0,
-                data_tree_root: root,
+                data_root: root,
                 data_size,
                 proofs: second_proofs.as_slice().into(),
             },
             IngressProofGroup {
                 tx_id: first_id,
                 tx_index: 1,
-                data_tree_root: root,
+                data_root: root,
                 data_size,
                 proofs: first_proofs.as_slice().into(),
             },
@@ -10459,7 +10771,7 @@ mod tests {
         let mut proofs = Vec::new();
         for byte in 1..=32 {
             let tx_id = H256::repeat_byte(byte);
-            let root = DataTreeRoot(H256::repeat_byte(byte.wrapping_add(64)));
+            let root = DataRoot(H256::repeat_byte(byte.wrapping_add(64)));
             txs.push(publish_tx_header(tx_id, root, data_size));
             proofs.push(signed_range_proof(&signer, tx_id, root, data_size, 0, 1));
         }
@@ -10502,8 +10814,8 @@ mod tests {
     #[test]
     fn empty_publish_proof_group_is_rejected() {
         let tx_id = H256::repeat_byte(1);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(2));
-        let tx = publish_tx_header(tx_id, data_tree_root, 32);
+        let data_root = DataRoot(H256::repeat_byte(2));
+        let tx = publish_tx_header(tx_id, data_root, 32);
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
             tx_root: H256::zero(),
@@ -10530,7 +10842,7 @@ mod tests {
         let signer = IrysSigner::random_signer(&consensus);
         let tx_id = H256::repeat_byte(51);
         let trailing_tx_id = H256::repeat_byte(52);
-        let root = DataTreeRoot(H256::repeat_byte(53));
+        let root = DataRoot(H256::repeat_byte(53));
         let tx = publish_tx_header(tx_id, root, 32);
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
@@ -10559,7 +10871,7 @@ mod tests {
         let signer = IrysSigner::random_signer(&consensus);
         let first_id = H256::repeat_byte(54);
         let second_id = H256::repeat_byte(55);
-        let shared_root = DataTreeRoot(H256::repeat_byte(56));
+        let shared_root = DataRoot(H256::repeat_byte(56));
         let txs = vec![publish_tx_header(second_id, shared_root, 32)];
         let snapshot = snapshot_with_active_signers(&[&signer]);
         let ledger = DataTransactionLedger {
@@ -10593,8 +10905,8 @@ mod tests {
         let signer = IrysSigner::random_signer(&consensus);
         let snapshot = snapshot_with_active_signers(&[&signer]);
         let tx_id = H256::repeat_byte(3);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(4));
-        let tx = publish_tx_header(tx_id, data_tree_root, 96);
+        let data_root = DataRoot(H256::repeat_byte(4));
+        let tx = publish_tx_header(tx_id, data_root, 96);
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
             tx_root: H256::zero(),
@@ -10602,8 +10914,8 @@ mod tests {
             total_chunks: 0,
             expires: None,
             proofs: Some(block_proof_list(vec![vec![
-                signed_range_proof(&signer, tx_id, data_tree_root, 96, 0, 2),
-                signed_range_proof(&signer, tx_id, data_tree_root, 96, 1, 3),
+                signed_range_proof(&signer, tx_id, data_root, 96, 0, 2),
+                signed_range_proof(&signer, tx_id, data_root, 96, 1, 3),
             ]])),
             required_proof_count: Some(1),
         };
@@ -10628,16 +10940,16 @@ mod tests {
         let signer = IrysSigner::random_signer(&consensus);
         let snapshot = snapshot_with_active_signers(&[&signer]);
         let tx_id = H256::repeat_byte(5);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(6));
+        let data_root = DataRoot(H256::repeat_byte(6));
         let proof_count = usize::from(max_proofs_per_signer) + 1;
         let data_size = consensus.chunk_size * u64::try_from(proof_count).unwrap();
-        let tx = publish_tx_header(tx_id, data_tree_root, data_size);
+        let tx = publish_tx_header(tx_id, data_root, data_size);
         let proofs = (0..u32::try_from(proof_count).unwrap())
             .map(|chunk_start| {
                 signed_range_proof(
                     &signer,
                     tx_id,
-                    data_tree_root,
+                    data_root,
                     data_size,
                     chunk_start,
                     chunk_start + 1,
@@ -10687,23 +10999,23 @@ mod tests {
         let third = IrysSigner::random_signer(&consensus);
         let snapshot = snapshot_with_active_signers(&[&signer, &second, &third]);
         let tx_id = H256::repeat_byte(5);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(6));
-        let tx = publish_tx_header(tx_id, data_tree_root, 64);
+        let data_root = DataRoot(H256::repeat_byte(6));
+        let tx = publish_tx_header(tx_id, data_root, 64);
         let (proofs, _) = canonically_sorted_proofs(vec![
             (
-                signed_range_proof(&signer, tx_id, data_tree_root, 64, 0, 1),
+                signed_range_proof(&signer, tx_id, data_root, 64, 0, 1),
                 signer.address(),
             ),
             (
-                signed_range_proof(&second, tx_id, data_tree_root, 64, 1, 2),
+                signed_range_proof(&second, tx_id, data_root, 64, 1, 2),
                 second.address(),
             ),
             (
-                signed_range_proof(&third, tx_id, data_tree_root, 64, 0, 1),
+                signed_range_proof(&third, tx_id, data_root, 64, 0, 1),
                 third.address(),
             ),
             (
-                signed_range_proof(&signer, tx_id, data_tree_root, 64, 1, 2),
+                signed_range_proof(&signer, tx_id, data_root, 64, 1, 2),
                 signer.address(),
             ),
         ]);
@@ -10735,6 +11047,7 @@ mod tests {
             miner_address: candidate_assignee.address(),
             ledger_id: Some(DataLedger::Submit.into()),
             slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&consensus),
         };
         candidate_parent_snapshot
             .partition_assignments
@@ -10750,14 +11063,15 @@ mod tests {
             miner_address: signer.address(),
             ledger_id: Some(DataLedger::Submit.into()),
             slot_index: Some(0),
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&consensus),
         };
         canonical_snapshot
             .partition_assignments
             .data_partitions
             .insert(canonical_assignment.partition_hash, canonical_assignment);
         let tx_id = H256::repeat_byte(7);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(8));
-        let tx = publish_tx_header(tx_id, data_tree_root, 32);
+        let data_root = DataRoot(H256::repeat_byte(8));
+        let tx = publish_tx_header(tx_id, data_root, 32);
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
             tx_root: H256::zero(),
@@ -10765,12 +11079,7 @@ mod tests {
             total_chunks: 0,
             expires: None,
             proofs: Some(block_proof_list(vec![vec![signed_range_proof(
-                &signer,
-                tx_id,
-                data_tree_root,
-                32,
-                0,
-                1,
+                &signer, tx_id, data_root, 32, 0, 1,
             )]])),
             required_proof_count: Some(1),
         };
@@ -10828,7 +11137,7 @@ mod tests {
         let proof = signed_range_proof(
             &signer,
             H256::repeat_byte(9),
-            DataTreeRoot(H256::repeat_byte(9)),
+            DataRoot(H256::repeat_byte(9)),
             consensus.chunk_size * 5,
             2,
             4,
@@ -10855,7 +11164,7 @@ mod tests {
         let proof = irys_types::ingress::generate_ingress_proof(
             &signer,
             tx.header.id,
-            tx.header.data_tree_root,
+            tx.header.data_root,
             tx.header.data_size,
             0,
             2,
@@ -11543,7 +11852,7 @@ mod tests {
         header.id = H256([0xA1; 32]);
         header.ledger_id = DataLedger::Submit as u32;
         header.data_size = data_size;
-        header.data_tree_root = DataTreeRoot(H256(data_root));
+        header.data_root = DataRoot(H256(data_root));
         let (tx_root, tx_paths) =
             DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&header));
         let poas = chunks
@@ -11590,7 +11899,7 @@ mod tests {
         let built = index_authored_data_tree(
             &mut context,
             (chunk_len * 2) as u64,
-            *tree.data_tree_root().as_bytes(),
+            *tree.data_root().as_bytes(),
             &[&data[..chunk_len], &data[chunk_len..chunk_len * 2]],
             &proofs,
         );
@@ -12192,6 +12501,117 @@ mod tests {
             &context.miner_address,
             built.height + 1,
         )
+    }
+
+    /// Repack `template` at `iterations`. Paths and offset stay. The caller's
+    /// consensus iteration count is restored, so validation still sees it.
+    fn poa_packed_at(
+        context: &mut TestContext,
+        template: &IndexedChunkPoa,
+        raw: &[u8],
+        iterations: u32,
+    ) -> IndexedChunkPoa {
+        let saved = context.consensus_config.entropy_packing_iterations;
+        context.consensus_config.entropy_packing_iterations = iterations;
+        let tx_path = template.poa.tx_path.as_ref().expect("tx path").0.clone();
+        let data_path = template
+            .poa
+            .data_path
+            .as_ref()
+            .expect("data path")
+            .0
+            .clone();
+        let built = pack_chunk_poa(context, raw, &tx_path, &data_path, template.block_offset);
+        context.consensus_config.entropy_packing_iterations = saved;
+        built
+    }
+
+    /// A data PoA is valid only for the packing stamped on its assignment.
+    /// The active Fission count and the global legacy count are different
+    /// values. A chunk packed at either of them must not validate.
+    #[tokio::test]
+    async fn data_poa_uses_assignment_packing() {
+        use irys_types::hardfork_config::Fission;
+        use irys_types::partition_packing::PartitionPacking;
+        use irys_types::partition_resize::PartitionResizeState;
+
+        // Three counts in one snapshot. The stamp is the only one that validates.
+        const STAMP: u32 = 3;
+        const ACTIVE: u32 = 5;
+        const GLOBAL: u32 = 2;
+
+        let (_tmp, _cache_tmp, mut context) = init().await;
+        let partition_hash = context.partition_hash;
+        let stamp = PartitionPacking::Sha256Matrix { iterations: STAMP };
+        let assignment = context
+            .epoch_snapshot
+            .partition_assignments
+            .data_partitions
+            .get_mut(&partition_hash)
+            .expect("submit partition is a data assignment");
+        assignment.packing = stamp;
+        context.partition_assignment.packing = stamp;
+
+        let peer_id = context.epoch_snapshot.config.peer_id();
+        let mut node_config = context.epoch_snapshot.config.node_config.clone();
+        node_config.consensus.get_mut().entropy_packing_iterations = GLOBAL;
+        context.epoch_snapshot.config = Config::new(node_config, peer_id);
+        let partition_chunks = context.epoch_snapshot.partition_chunks();
+        // `partition_resize` is set, so `active_partition_packing` returns ACTIVE,
+        // not the global legacy count.
+        context.epoch_snapshot.partition_resize = Some(PartitionResizeState {
+            params: Fission {
+                activation_timestamp: UnixTimestamp::from_secs(0),
+                partition_chunks,
+                recall_chunks: 2,
+                target_ingress_bytes_per_second: 32,
+                minimum_partition_ids: 0,
+                entropy_packing_iterations: ACTIVE,
+                activation_difficulty: None,
+            },
+            activation_height: 4,
+            activation_hash: H256::repeat_byte(0xA1),
+            sampling_origin: 0,
+            preserved_id_floor: 0,
+            reference_partition_chunks: partition_chunks,
+        });
+        let active = context.epoch_snapshot.active_partition_packing();
+        assert_eq!(
+            active,
+            PartitionPacking::Sha256Matrix { iterations: ACTIVE }
+        );
+        assert_ne!(stamp, active);
+
+        let raw = vec![0x11_u8; context.consensus_config.chunk_size as usize];
+        context.consensus_config.entropy_packing_iterations = STAMP;
+        let built = index_submit_poas(&mut context, std::slice::from_ref(&raw));
+        context.consensus_config.entropy_packing_iterations = GLOBAL;
+        let global = PartitionPacking::legacy(&context.consensus_config);
+        assert_eq!(
+            PartitionPacking::legacy(&context.epoch_snapshot.config.consensus),
+            global
+        );
+        assert_ne!(stamp, global);
+        assert_ne!(active, global);
+
+        let packed_active = poa_packed_at(&mut context, &built.poas[0], &raw, ACTIVE);
+        let packed_global = poa_packed_at(&mut context, &built.poas[0], &raw, GLOBAL);
+        let with_stamp = validate_indexed_poa(&context, &built, &built.poas[0]);
+        let with_active = validate_indexed_poa(&context, &built, &packed_active);
+        let with_global = validate_indexed_poa(&context, &built, &packed_global);
+
+        assert!(
+            with_stamp.is_ok(),
+            "assignment stamp must validate: stamp {with_stamp:?}; active {with_active:?}; global {with_global:?}"
+        );
+        assert!(
+            matches!(with_active, Err(PreValidationError::MerkleProofInvalid(_))),
+            "active Fission packing must not validate: {with_active:?}"
+        );
+        assert!(
+            matches!(with_global, Err(PreValidationError::MerkleProofInvalid(_))),
+            "global legacy packing must not validate: {with_global:?}"
+        );
     }
 
     /// Submit block that lives only in the block tree. `height` is absent from
@@ -12969,7 +13389,7 @@ mod ingress_proof_local_bytes_tests {
             cache_chunk(
                 wtx,
                 &UnpackedChunk {
-                    data_tree_root: tx.header.data_tree_root,
+                    data_root: tx.header.data_root,
                     data_size: tx.header.data_size,
                     data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
                     bytes: Base64(data.to_vec()),
@@ -13019,7 +13439,7 @@ mod ingress_proof_local_bytes_tests {
             db,
             modules,
             config,
-            DataTreeRoot(tx.header.data_tree_root.0),
+            DataRoot(tx.header.data_root.0),
             tx.header.data_size,
             TxChunkOffset::from(0_u32),
         )
@@ -13109,7 +13529,7 @@ mod ingress_proof_local_bytes_tests {
         ));
         sm.sync_pending_chunks().unwrap();
         sm.write_data_chunk(&UnpackedChunk {
-            data_tree_root: tx.header.data_tree_root,
+            data_root: tx.header.data_root,
             data_size: tx.header.data_size,
             data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
             bytes: Base64(data.clone()),
@@ -13137,6 +13557,9 @@ mod ingress_proof_local_bytes_tests {
         let assignment = PartitionAssignment {
             partition_hash: H256::repeat_byte(u8::try_from(id).unwrap_or(1).saturating_add(1)),
             miner_address: config.node_config.miner_address(),
+            // The module unpacks with the assignment's packing. The entropy
+            // written below uses the consensus iteration count, which is legacy.
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             ..PartitionAssignment::default()
         };
         let sm = StorageModule::new(
@@ -13174,7 +13597,7 @@ mod ingress_proof_local_bytes_tests {
         ));
         sm.sync_pending_chunks().unwrap();
         sm.write_data_chunk(&UnpackedChunk {
-            data_tree_root: tx.header.data_tree_root,
+            data_root: tx.header.data_root,
             data_size: tx.header.data_size,
             data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
             bytes: Base64(bytes.to_vec()),
@@ -13250,7 +13673,7 @@ mod ingress_proof_local_bytes_tests {
             &db,
             &modules,
             &config,
-            DataTreeRoot(tx.header.data_tree_root.0),
+            DataRoot(tx.header.data_root.0),
             tx.header.data_size,
             TxChunkOffset::from(0_u32),
         )
@@ -13263,6 +13686,18 @@ mod ingress_proof_local_bytes_tests {
         assert_eq!(got.0.as_deref(), Some(data.as_slice()));
     }
 
+    /// Which peer bodies [`validate_full_ingress_options`] serves.
+    #[derive(Clone, Copy)]
+    enum IngressPeers {
+        None,
+        /// One unpacked body of the publish bytes.
+        OneUnpacked,
+        /// First body: a packing neither snapshot assigns.
+        /// Second: the publish bytes packed under the parent assignment.
+        /// The canonical snapshot assigns the same partition with another packing.
+        ParentPackingAfterCanonicalMismatch,
+    }
+
     /// A publish block with one chunk. `peer` serves that chunk over HTTP and
     /// the ingress handler writes it back into the cache, which is what a
     /// successful peer fetch does before the second local read.
@@ -13270,12 +13705,17 @@ mod ingress_proof_local_bytes_tests {
         local: LocalBytes,
         peer: bool,
     ) -> Result<(), PreValidationError> {
-        validate_full_ingress_options(local, peer, true, false, None).await
+        let peer_case = if peer {
+            IngressPeers::OneUnpacked
+        } else {
+            IngressPeers::None
+        };
+        validate_full_ingress_options(local, peer_case, true, false, None).await
     }
 
     async fn validate_full_ingress_options(
         local: LocalBytes,
-        peer: bool,
+        peer_case: IngressPeers,
         full_validation: bool,
         check_consumers: bool,
         root_mutation: Option<ProofRootMutation>,
@@ -13331,7 +13771,7 @@ mod ingress_proof_local_bytes_tests {
         let mut proof = irys_types::ingress::generate_ingress_proof(
             &signer,
             tx.header.id,
-            tx.header.data_tree_root,
+            tx.header.data_root,
             tx.header.data_size,
             0,
             config
@@ -13349,7 +13789,7 @@ mod ingress_proof_local_bytes_tests {
                 let other_proof = irys_types::ingress::generate_ingress_proof(
                     &other_signer,
                     tx.header.id,
-                    tx.header.data_tree_root,
+                    tx.header.data_root,
                     tx.header.data_size,
                     0,
                     config
@@ -13458,17 +13898,46 @@ mod ingress_proof_local_bytes_tests {
                 reward_address: signer.address(),
             },
         );
-        let parent_epoch = Arc::new(parent_epoch);
 
-        let peer_body = serde_json::to_vec(&irys_types::ChunkFormat::Unpacked(UnpackedChunk {
-            data_tree_root: tx.header.data_tree_root,
-            data_size: tx.header.data_size,
-            data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
-            bytes: Base64(data.clone()),
-            tx_offset: TxChunkOffset::from(0_u32),
-        }))
-        .unwrap();
-        let peers = peer_list(peer.then(|| serve_chunk(peer_body)), &config);
+        let (peer_bodies, parent_assignment, canonical_assignment) =
+            ingress_peer_bodies(peer_case, &config, &tx, &data);
+        if let Some(assignment) = parent_assignment {
+            parent_epoch
+                .partition_assignments
+                .capacity_partitions
+                .insert(assignment.partition_hash, assignment);
+        }
+        if let Some(assignment) = canonical_assignment {
+            let parent_packing = parent_epoch
+                .partition_assignments
+                .get_assignment(assignment.partition_hash)
+                .map(|assigned| assigned.packing);
+            assert_ne!(
+                parent_packing,
+                Some(assignment.packing),
+                "the canonical packing must differ from the parent assignment"
+            );
+            let tip = block_tree_guard.read().tip;
+            let mut tree = block_tree_guard.write();
+            let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
+            let mut snapshot = EpochSnapshot::default();
+            // Capacity, so a data-map-only lookup cannot pass.
+            snapshot
+                .partition_assignments
+                .capacity_partitions
+                .insert(assignment.partition_hash, assignment);
+            entry.epoch_snapshot = Arc::new(snapshot);
+        }
+        let parent_epoch = Arc::new(parent_epoch);
+        let peers = match peer_bodies.as_slice() {
+            [] => peer_list(None, &config),
+            [body] => peer_list(Some(serve_chunk(body.clone())), &config),
+            bodies => peers_sharing_api(
+                serve_chunks_in_order(bodies.to_vec()),
+                bodies.len(),
+                &config,
+            ),
+        };
 
         let (service_senders, mut receivers) = ServiceSenders::new();
         let tree_guard = block_tree_guard.clone();
@@ -13490,17 +13959,27 @@ mod ingress_proof_local_bytes_tests {
         let cache_db = db.clone();
         let cached_tx = tx.clone();
         let cached_data = data.clone();
+        // The shared local-miss tests write the publish bytes. This case
+        // writes the peer body, so an unassigned packing that is not skipped
+        // fails the ingress proof.
+        let persist_peer_bytes =
+            matches!(peer_case, IngressPeers::ParentPackingAfterCanonicalMismatch);
         tokio::spawn(async move {
             while let Some(msg) = receivers.chunk_ingress.recv().await {
                 let crate::chunk_ingress_service::ChunkIngressMessage::IngestChunk(
-                    _chunk,
+                    chunk,
                     reply,
                     ..,
                 ) = msg.inner
                 else {
                     continue;
                 };
-                put_cached_body(&cache_db, &cached_tx, &cached_data);
+                let bytes = if persist_peer_bytes {
+                    chunk.bytes.0
+                } else {
+                    cached_data.clone()
+                };
+                put_cached_body(&cache_db, &cached_tx, &bytes);
                 if let Some(reply) = reply {
                     let _ = reply.send(Ok(()));
                 }
@@ -13815,6 +14294,196 @@ mod ingress_proof_local_bytes_tests {
         addr
     }
 
+    /// Serves `bodies` in order, one HTTP response per connection.
+    /// `accept` gives up after a few seconds so a client that stops early
+    /// does not leave the test process waiting on this thread.
+    fn serve_chunks_in_order(bodies: Vec<Vec<u8>>) -> std::net::SocketAddr {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            for body in bodies {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() > deadline {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        addr
+    }
+
+    fn peers_sharing_api(
+        api: std::net::SocketAddr,
+        count: usize,
+        config: &Config,
+    ) -> Arc<
+        RwLock<
+            HashMap<
+                IrysAddress,
+                crate::data_sync_service::peer_bandwidth_manager::PeerBandwidthManager,
+            >,
+        >,
+    > {
+        use crate::data_sync_service::peer_bandwidth_manager::PeerBandwidthManager;
+        use irys_types::{PeerAddress, PeerListItem};
+
+        let mut map = HashMap::new();
+        for index in 0..count {
+            let miner = IrysAddress::repeat_byte(u8::try_from(index + 1).expect("peer index"));
+            let item = PeerListItem {
+                mining_address: miner,
+                address: PeerAddress {
+                    api,
+                    gossip: api,
+                    ..Default::default()
+                },
+                is_online: true,
+                ..Default::default()
+            };
+            map.insert(miner, PeerBandwidthManager::new(&miner, &item, config));
+        }
+        Arc::new(RwLock::new(map))
+    }
+
+    fn ingress_peer_bodies(
+        peer_case: IngressPeers,
+        config: &Config,
+        tx: &DataTransaction,
+        data: &[u8],
+    ) -> (
+        Vec<Vec<u8>>,
+        Option<PartitionAssignment>,
+        Option<PartitionAssignment>,
+    ) {
+        match peer_case {
+            IngressPeers::None => (Vec::new(), None, None),
+            IngressPeers::OneUnpacked => (
+                vec![
+                    serde_json::to_vec(&irys_types::ChunkFormat::Unpacked(UnpackedChunk {
+                        data_root: tx.header.data_root,
+                        data_size: tx.header.data_size,
+                        data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
+                        bytes: Base64(data.to_vec()),
+                        tx_offset: TxChunkOffset::from(0_u32),
+                    }))
+                    .unwrap(),
+                ],
+                None,
+                None,
+            ),
+            IngressPeers::ParentPackingAfterCanonicalMismatch => {
+                let miner = IrysAddress::repeat_byte(0xA1);
+                let partition_hash = H256::repeat_byte(0x11);
+                let parent_packing = PartitionPacking::Sha256Matrix { iterations: 3 };
+                let canonical_packing = PartitionPacking::Sha256Matrix { iterations: 9 };
+                let parent_assignment = PartitionAssignment {
+                    partition_hash,
+                    miner_address: miner,
+                    ledger_id: None,
+                    slot_index: None,
+                    packing: parent_packing,
+                };
+                let canonical_assignment = PartitionAssignment {
+                    packing: canonical_packing,
+                    ..parent_assignment
+                };
+                let wrong = PartitionPacking::Sha256Matrix { iterations: 1 };
+                let wrong_plain = vec![0xAB_u8; data.len()];
+                assert_ne!(wrong_plain, data);
+                let chain_id = config.consensus.chain_id;
+                (
+                    vec![
+                        packed_ingress_body(
+                            tx,
+                            &wrong_plain,
+                            miner,
+                            partition_hash,
+                            wrong,
+                            chain_id,
+                        ),
+                        packed_ingress_body(
+                            tx,
+                            data,
+                            miner,
+                            partition_hash,
+                            parent_packing,
+                            chain_id,
+                        ),
+                    ],
+                    Some(parent_assignment),
+                    Some(canonical_assignment),
+                )
+            }
+        }
+    }
+
+    fn packed_ingress_body(
+        tx: &DataTransaction,
+        plain: &[u8],
+        miner: IrysAddress,
+        partition_hash: H256,
+        packing: PartitionPacking,
+        chain_id: u64,
+    ) -> Vec<u8> {
+        let mut entropy = Vec::new();
+        irys_packing::compute_entropy(
+            packing,
+            miner,
+            0,
+            partition_hash,
+            plain.len(),
+            &mut entropy,
+            chain_id,
+        );
+        let packed =
+            irys_packing::packing_xor_vec_u8(entropy, plain).expect("plain fits the entropy");
+        serde_json::to_vec(&irys_types::ChunkFormat::Packed(irys_types::PackedChunk {
+            data_root: tx.header.data_root,
+            data_size: tx.header.data_size,
+            data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
+            bytes: Base64(packed),
+            tx_offset: TxChunkOffset::from(0_u32),
+            packing_address: miner,
+            partition_offset: PartitionChunkOffset::from(0_u32),
+            partition_hash,
+            packing,
+        }))
+        .unwrap()
+    }
+
     enum LocalBytes {
         ReadError,
         IndexedNoBody,
@@ -13859,7 +14528,7 @@ mod ingress_proof_local_bytes_tests {
         for full_validation in [false, true] {
             validate_full_ingress_options(
                 LocalBytes::IndexedNoBody,
-                false,
+                IngressPeers::None,
                 full_validation,
                 true,
                 None,
@@ -13876,7 +14545,7 @@ mod ingress_proof_local_bytes_tests {
         for mutation in [ProofRootMutation::OtherSigner, ProofRootMutation::Changed] {
             let error = validate_full_ingress_options(
                 LocalBytes::NoModule,
-                false,
+                IngressPeers::None,
                 true,
                 false,
                 Some(mutation),
@@ -13966,6 +14635,21 @@ mod ingress_proof_local_bytes_tests {
             !err.is_node_fault(),
             "an unmigrated body must not abort the node, got {err:?}"
         );
+    }
+
+    /// The valid body matches the parent assignment and not the canonical one.
+    /// A check against the canonical snapshot skips that body and the proof fails.
+    #[tokio::test]
+    async fn parent_packing_is_used_when_canonical_packing_differs() {
+        validate_full_ingress_options(
+            LocalBytes::NoModule,
+            IngressPeers::ParentPackingAfterCanonicalMismatch,
+            true,
+            false,
+            None,
+        )
+        .await
+        .expect("the parent assignment accepts the packed peer chunk");
     }
 }
 
@@ -14280,6 +14964,9 @@ mod pending_resize_tests {
                 miner_address: miner,
                 ledger_id: Some(DataLedger::Submit as u32),
                 slot_index: Some(1),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &snapshot.config.consensus,
+                ),
             },
         );
         let legacy_chunks = snapshot.partition_chunks();
@@ -14295,6 +14982,7 @@ mod pending_resize_tests {
             params: Fission {
                 partition_chunks: resized_chunks,
                 recall_chunks: 1,
+                entropy_packing_iterations: snapshot.config.consensus.entropy_packing_iterations,
                 ..Fission::proposed(UnixTimestamp::from_secs(0))
             },
             activation_height: snapshot.config.consensus.epoch.num_blocks_in_epoch,

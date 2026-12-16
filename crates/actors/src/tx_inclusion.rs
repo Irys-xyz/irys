@@ -570,7 +570,7 @@ mod tests {
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_testing_utils::utils::{TempDirBuilder, tempfile};
     use irys_types::DataCommitment;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{
         BlockTransactions, Config, ConsensusConfig, DataTransactionHeader, DataTransactionHeaderV1,
         DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, H256, H256List,
@@ -631,7 +631,7 @@ mod tests {
         let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()
             },
@@ -1213,7 +1213,7 @@ mod tests {
     /// `find_canonical_ledger_range` derives canonical truth from
     /// `IrysDataTxMetadata` + `MigratedBlockHashes` + block headers — it
     /// never reads `CachedDataRoots`.  Pin this contract: even if the CDR
-    /// for the query's `data_root` carries garbage in `block_set` and
+    /// for the query's `data_commitment` carries garbage in `block_set` and
     /// `txid_set`, the returned range is identical to the no-CDR case.
     ///
     /// Companion to `corrupt_cdr_does_not_affect_assigned_ingress_proofs`
@@ -1255,7 +1255,7 @@ mod tests {
                 block_set: vec![H256::random(), H256::random(), H256::random()],
                 expiry_height: Some(0),
                 cached_at: UnixTimestamp::from_secs(0),
-                data_tree_root: Default::default(),
+                data_root: Default::default(),
             };
             tx.put::<CachedDataRoots>(data_commitment, cdr)?;
             Ok(())
@@ -1444,7 +1444,7 @@ mod tests {
         DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id,
-                data_tree_root: irys_types::DataTreeRoot(H256::random()),
+                data_root: irys_types::DataRoot(H256::random()),
                 data_size,
                 ledger_id: DataLedger::Submit as u32,
                 ..Default::default()

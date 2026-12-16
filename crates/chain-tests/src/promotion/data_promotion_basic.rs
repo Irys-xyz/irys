@@ -6,6 +6,7 @@ use irys_testing_utils::initialize_tracing;
 use irys_types::SendTraced as _;
 use irys_types::ingress::generate_ingress_proof;
 use irys_types::{DataLedger, NodeConfig};
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 // This test simulates a case encountered on testnet, where a submit tx was not able to be included in a block, but it was a promotion candidate.
@@ -190,7 +191,7 @@ async fn promotion_validates_ingress_proof_anchor_and_edges() -> eyre::Result<()
     let too_old_ingress_proof = generate_ingress_proof(
         &genesis_signer,
         data_tx.header.id,
-        data_tx.header.data_tree_root,
+        data_tx.header.data_root,
         data_tx.header.data_size,
         0,
         config
@@ -215,7 +216,7 @@ async fn promotion_validates_ingress_proof_anchor_and_edges() -> eyre::Result<()
     let new_ingress_proof = generate_ingress_proof(
         &genesis_signer,
         data_tx.header.id,
-        data_tx.header.data_tree_root,
+        data_tx.header.data_root,
         data_tx.header.data_size,
         0,
         config
@@ -327,7 +328,7 @@ async fn run_ingress_proof_anchor_edge_case(
     let edge_case_ingress_proof = generate_ingress_proof(
         genesis_signer,
         edge_data_tx.header.id,
-        edge_data_tx.header.data_tree_root,
+        edge_data_tx.header.data_root,
         edge_data_tx.header.data_size,
         0,
         genesis_node
@@ -372,6 +373,33 @@ async fn run_ingress_proof_anchor_edge_case(
         "Edge case ingress proof should pass mempool validation but got: {:?}",
         resp.err()
     );
+
+    // The ingress-proof sweep re-anchors a held proof that is near expiry, and
+    // the producer then promotes with the new anchor. Hold the generation lease
+    // so the edge-case proof is the only proof until the block is mined.
+    let geometry = genesis_node.node_ctx.config.data_tree_geometry();
+    let data_commitment = edge_data_tx.header.data_commitment(&geometry);
+    let lease_deadline = Instant::now() + Duration::from_secs(seconds_to_wait as u64);
+    let _generation_lease = loop {
+        if let Some(lease) = genesis_node
+            .node_ctx
+            .chunk_ingress_state
+            .ingress_proof_generation_state
+            .try_acquire(
+                edge_data_tx.header.id,
+                data_commitment,
+                edge_case_ingress_proof.chunk_start,
+                edge_case_ingress_proof.chunk_end,
+            )
+        {
+            break lease;
+        }
+        eyre::ensure!(
+            Instant::now() < lease_deadline,
+            "proof generation did not release its lease"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
 
     genesis_node.node_ctx.db.update_cache_eyre(|tx| {
         tx.clear::<irys_database::tables::IngressProofs>()?;

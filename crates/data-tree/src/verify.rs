@@ -19,7 +19,7 @@ use crate::hash::{
 use crate::ingress::{signer_chunk_root, signer_empty_table};
 use crate::range::{range_proof_hash_count, segment_range_byte_len, validate_segment_range};
 use crate::shape::{climb, depth};
-use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE, IngressRoot, NodeHash};
+use crate::types::{DataCommitment, DataRoot, HASH_SIZE, IngressRoot, NodeHash};
 
 /// Check one chunk against an anchored commitment (spec §5, §6).
 ///
@@ -435,14 +435,14 @@ pub fn verify_segment_range(
     commitment_matches(geometry, commitment, root, data_size)
 }
 
-/// `node(data_tree_root, size_witness(G, n)) == commitment` (spec §5).
+/// `node(data_root, size_witness(G, n)) == commitment` (spec §5).
 ///
 /// `n` is `data_size`. The geometry is the one the caller is checking under.
 /// Any `u64` `data_size` is accepted: this check does not range-check it.
 pub fn verify_size(
     geometry: &Geometry,
     commitment: &DataCommitment,
-    root: &DataTreeRoot,
+    root: &DataRoot,
     data_size: u64,
 ) -> Result<(), VerifyError> {
     if hash::data_commitment(geometry, root, data_size) == *commitment {
@@ -478,7 +478,7 @@ fn commitment_matches(
     root: NodeHash,
     data_size: u64,
 ) -> Result<(), VerifyError> {
-    let root = DataTreeRoot::from_hash(root);
+    let root = DataRoot::from_hash(root);
     if hash::data_commitment(geometry, &root, data_size) == *commitment {
         Ok(())
     } else {

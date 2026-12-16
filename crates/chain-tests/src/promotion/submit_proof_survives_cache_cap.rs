@@ -344,7 +344,7 @@ async fn slow_heavy_test_background_sweep_restores_module_proof_and_promotes() -
     let remote_proof = generate_ingress_proof(
         &bystander,
         tx.header.id,
-        tx.header.data_tree_root,
+        tx.header.data_root,
         tx.header.data_size,
         0,
         3,

@@ -29,6 +29,7 @@ pub mod ledger_expiry;
 mod merkle;
 pub mod node_version;
 pub mod partition;
+pub mod partition_packing;
 pub mod partition_resize;
 pub mod peer_list;
 pub mod peer_response;
@@ -97,9 +98,7 @@ pub use arbiter_handle::*;
 pub use arbitrary::Arbitrary;
 pub use chunk::*;
 pub use conversions::{AddressParseError, parse_address, u256_from_le_bytes};
-pub use data_tree::{
-    ChunkKey, DataCommitment, DataTreeRoot, IngressRoot, generate_signer_chunk_root,
-};
+pub use data_tree::{ChunkKey, DataCommitment, DataRoot, IngressRoot, generate_signer_chunk_root};
 pub use merkle::*;
 pub use node_version::*;
 pub use nodit::Interval;

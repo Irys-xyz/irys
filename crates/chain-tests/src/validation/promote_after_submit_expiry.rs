@@ -85,7 +85,7 @@ async fn heavy_submit_expiry_filter_and_rejected_promotion() -> eyre::Result<()>
         let proof = generate_ingress_proof(
             &genesis_signer,
             tx.header.id,
-            tx.header.data_tree_root,
+            tx.header.data_root,
             tx.header.data_size,
             0,
             geometry.chunk_count(tx.header.data_size)?,
@@ -294,7 +294,7 @@ async fn heavy_submit_expiry_filter_and_rejected_promotion() -> eyre::Result<()>
     let proof = generate_ingress_proof(
         &genesis_signer,
         expired_tx.id,
-        expired_tx.data_tree_root,
+        expired_tx.data_root,
         expired_tx.data_size,
         0,
         genesis_config

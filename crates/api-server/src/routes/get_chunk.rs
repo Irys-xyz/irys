@@ -114,9 +114,11 @@ mod tests {
             let data_commitment = parse_data_commitment(&path.data_commitment)?;
             // Only the known commitment has a chunk.
             let known = DataCommitment(H256::repeat_byte(1));
-            data_commitment_chunk_response(Ok(
-                (data_commitment == known).then(|| ChunkFormat::Packed(Default::default()))
-            ))
+            data_commitment_chunk_response(Ok((data_commitment == known).then(|| {
+                ChunkFormat::Packed(irys_types::PackedChunk::for_test(
+                    irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 1 },
+                ))
+            })))
         }
         let app = test::init_service(App::new().route(
             "/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}",

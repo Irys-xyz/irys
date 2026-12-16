@@ -1256,7 +1256,7 @@ mod tests {
         let mut proof = IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
             tx_id: tx.id,
-            data_tree_root: tx.data_tree_root,
+            data_root: tx.data_root,
             data_size: tx.data_size,
             chunk_start,
             chunk_end,
@@ -2046,7 +2046,7 @@ mod tests {
             &IngressProofGroup {
                 tx_id: publish_tx.id,
                 tx_index: 0,
-                data_tree_root: publish_tx.data_tree_root,
+                data_root: publish_tx.data_root,
                 data_size: publish_tx.data_size,
                 proofs: proofs.as_slice().into(),
             },
@@ -2884,6 +2884,9 @@ mod tests {
                 miner_address,
                 ledger_id: Some(irys_types::DataLedger::Submit.into()),
                 slot_index: Some(slot_index),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &irys_types::ConsensusConfig::testing(),
+                ),
             };
             epoch_snapshot
                 .partition_assignments
@@ -3266,7 +3269,7 @@ mod tests {
         second_tx.id = H256::from([5_u8; 32]);
         assert_ne!(first_tx.id, H256::zero());
         assert_ne!(second_tx.id, H256::zero());
-        assert_eq!(first_tx.data_tree_root, second_tx.data_tree_root);
+        assert_eq!(first_tx.data_root, second_tx.data_root);
         assert_eq!(first_tx.data_size, second_tx.data_size);
 
         let proof_signer = IrysSigner::random_signer(&config);
@@ -3337,11 +3340,11 @@ mod tests {
             terms[3],
             Some(U256::from(10_000_000_u64)),
         );
-        b.data_tree_root = irys_types::DataTreeRoot(H256::from([81_u8; 32]));
-        c.data_tree_root = irys_types::DataTreeRoot(H256::from([82_u8; 32]));
-        assert_ne!(first_a.data_tree_root, b.data_tree_root);
-        assert_ne!(first_a.data_tree_root, c.data_tree_root);
-        assert_ne!(b.data_tree_root, c.data_tree_root);
+        b.data_root = irys_types::DataRoot(H256::from([81_u8; 32]));
+        c.data_root = irys_types::DataRoot(H256::from([82_u8; 32]));
+        assert_ne!(first_a.data_root, b.data_root);
+        assert_ne!(first_a.data_root, c.data_root);
+        assert_ne!(b.data_root, c.data_root);
 
         let mut a_signers = [
             IrysSigner::random_signer(&config),

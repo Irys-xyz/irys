@@ -310,7 +310,7 @@ fn indexed_commitment_and_tx_offset(
 ) -> eyre::Result<Option<(DataCommitment, TxChunkOffset)>> {
     Ok(module
         .data_root_and_tx_offset_at(offset)?
-        .map(|(data_commitment, _data_tree_root, tx_offset)| (data_commitment, tx_offset)))
+        .map(|(data_commitment, _data_root, tx_offset)| (data_commitment, tx_offset)))
 }
 
 /// This node's storage module for `ledger` slot `slot_index`, if it is
@@ -767,6 +767,7 @@ mod tests {
             miner_address: config.node_config.miner_address(),
             ledger_id: None,
             slot_index: None,
+            packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
         }
     }
 
@@ -1054,6 +1055,7 @@ mod tests {
                 miner_address: config.node_config.miner_address(),
                 ledger_id: Some(DataLedger::Submit.into()),
                 slot_index: Some(0),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
             },
         );
         module.pack_with_zeros();
@@ -1085,7 +1087,7 @@ mod tests {
         assert_eq!(read(&[asked(0, root, 0), asked(1, root, 1)]), vec![0]);
         assert!(read(&[asked(0, DataCommitment(H256::repeat_byte(7)), 0)]).is_empty());
         assert!(
-            read(&[asked(0, DataCommitment(tx.header.data_tree_root.0), 0)]).is_empty(),
+            read(&[asked(0, DataCommitment(tx.header.data_root.0), 0)]).is_empty(),
             "the bare data tree root is not the commitment"
         );
         Ok(())
@@ -1156,6 +1158,9 @@ mod tests {
                     miner_address: config.node_config.miner_address(),
                     ledger_id: Some(ledger.into()),
                     slot_index: Some(slot_index),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
                 },
             )
         };

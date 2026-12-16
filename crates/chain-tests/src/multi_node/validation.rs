@@ -541,7 +541,7 @@ async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> e
     let too_old_ingress_proof = generate_ingress_proof(
         &genesis_signer,
         data_tx.header.id,
-        data_tx.header.data_tree_root,
+        data_tx.header.data_root,
         data_tx.header.data_size,
         0,
         config
@@ -811,7 +811,7 @@ async fn test_block_validation_double_checks_anchors_and_term_reinclusion() -> e
     let edge_case_ingress_proof = generate_ingress_proof(
         &genesis_signer,
         fresh_publish_tx.header.id,
-        fresh_publish_tx.header.data_tree_root,
+        fresh_publish_tx.header.data_root,
         fresh_publish_tx.header.data_size,
         0,
         config

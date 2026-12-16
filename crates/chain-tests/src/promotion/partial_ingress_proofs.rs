@@ -476,7 +476,7 @@ fn assert_promoted_tx_proofs(
         &proofs,
         &[(
             target.header.id,
-            target.header.data_tree_root,
+            target.header.data_root,
             target.header.data_size,
         )],
         &network.config.consensus_config().data_tree_geometry()?,
@@ -826,7 +826,7 @@ async fn promote_straddling_target(
             let proof = generate_ingress_proof(
                 proof_signer,
                 target.header.id,
-                target.header.data_tree_root,
+                target.header.data_root,
                 target.header.data_size,
                 slot_range.chunk_start,
                 slot_range.chunk_end,
@@ -982,7 +982,7 @@ async fn heavy_shared_data_proof_promotes_only_later_placement() -> eyre::Result
     let proof = generate_ingress_proof(
         &proof_signer,
         second.header.id,
-        second.header.data_tree_root,
+        second.header.data_root,
         second.header.data_size,
         0,
         chunk_count,
@@ -996,7 +996,7 @@ async fn heavy_shared_data_proof_promotes_only_later_placement() -> eyre::Result
             std::slice::from_ref(&proof),
             &[(
                 first.header.id,
-                first.header.data_tree_root,
+                first.header.data_root,
                 first.header.data_size
             )],
             &geometry,
@@ -1198,7 +1198,7 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
     let proof = generate_ingress_proof(
         &proof_signer,
         target.header.id,
-        target.header.data_tree_root,
+        target.header.data_root,
         target.header.data_size,
         0,
         chunk_count,
@@ -1240,7 +1240,7 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
         &proofs,
         &[(
             target.header.id,
-            target.header.data_tree_root,
+            target.header.data_root,
             target.header.data_size,
         )],
         &network.config.consensus_config().data_tree_geometry()?,
@@ -1389,7 +1389,7 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         let proof = generate_ingress_proof(
             &proof_signer,
             target.header.id,
-            target.header.data_tree_root,
+            target.header.data_root,
             target.header.data_size,
             0,
             15,

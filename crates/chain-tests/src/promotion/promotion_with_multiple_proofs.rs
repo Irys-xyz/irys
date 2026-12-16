@@ -136,7 +136,7 @@ async fn slow_heavy4_promotion_with_multiple_proofs_test() -> eyre::Result<()> {
     genesis_node.post_chunk_32b(&data_tx, 1, &chunks).await;
     genesis_node.post_chunk_32b(&data_tx, 2, &chunks).await;
 
-    // Proof generation requires the data root in a confirmed block (`block_set`).
+    // Proof generation requires the data commitment in a confirmed block (`block_set`).
     // Mine that confirmation once, then wait for peers to import it *before*
     // proofs gossip. Mining *during* the proof wait races gossip against a new
     // tip: genesis signs against a block peers have not imported yet.

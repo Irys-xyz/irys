@@ -1050,8 +1050,8 @@ async fn get_publish_txs_and_proofs(
                         continue;
                     };
                     if cdr.txid_set.contains(&tx_id)
-                        && (cdr.data_tree_root, cdr.data_size)
-                            == (cached.proof.data_tree_root, cached.proof.data_size)
+                        && (cdr.data_root, cdr.data_size)
+                            == (cached.proof.data_root, cached.proof.data_size)
                     {
                         publish_txids.insert(tx_id);
                     }
@@ -1185,7 +1185,7 @@ async fn get_publish_txs_and_proofs(
             let Some(&submit_start_offset) = submit_start_offsets.get(&tx_header.id) else {
                 warn!(
                     tx.id = ?tx_header.id,
-                    tx.data_root = ?tx_header.data_tree_root,
+                    tx.data_root = ?tx_header.data_root,
                     "Unable to find Submit inclusion on the parent branch or in this block"
                 );
                 continue;
@@ -1212,7 +1212,7 @@ async fn get_publish_txs_and_proofs(
             {
                 warn!(
                     tx.id = ?tx_header.id,
-                    tx.data_root = ?tx_header.data_tree_root,
+                    tx.data_root = ?tx_header.data_root,
                     next_block_height,
                     "Submit-ledger storage expired; tx is non-promotable (would conflict with perm_fee refund) — see NC-0042",
                 );

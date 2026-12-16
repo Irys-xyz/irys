@@ -114,6 +114,18 @@ an error that names the drive path and the reason. No drive is skipped:
 fix or clear that drive, or remove its path from
 `.irys_submodules.toml`, and start again.
 
+The partition hash and packing address do not replace the chain id and
+genesis hash. A partition hash that is not assigned to this miner can be a
+partition released on this chain, or a drive from another chain. The first
+is wiped and used again. The second must not be wiped. Only a recorded
+chain identity proves the first. The trusted assigned height is a height on
+one chain, so it is valid only with that identity. Two chains that share
+history share partition hashes, and the genesis hash too when they share
+genesis. The chain id is an entropy input, so only it separates such a
+drive: its bytes would unpack wrong on this chain. The genesis hash
+separates a chain reset that keeps the same chain id. The chain id is
+checked at open, before the node knows the genesis hash.
+
 A drive whose packing file was written before format v2 (a v1 file)
 records no chain and no trusted assigned height. While this miner is
 assigned the partition the file records, the drive keeps it, and the first
@@ -339,7 +351,7 @@ Key: `data_commitment`, 32 bytes, then the interval start `u32`. The key is
 36 bytes and has no separator. The family keeps its old on-disk name.
 
 Value: 48 bytes. `end u32` at 0, `tx_start i32` at 4, `data_size u64` at
-8, and `data_tree_root` 32 bytes at 16.
+8, and `data_root` 32 bytes at 16.
 
 Prefix extractor `rocksdb.FixedPrefix.32`. A lookup seeks the 32-byte
 data commitment. It sets `prefix_same_as_start` and does not set
@@ -355,7 +367,7 @@ the new key. The key is a cursor, not a stored end.
 
 Value: 88 bytes. `data_commitment` 32 bytes at 0, `data_size u64` at 32,
 unclipped `start_offset i32` at 40, `block_height u64` at 44, `attempts
-u32` at 52, and `data_tree_root` 32 bytes at 56. No unset sentinel.
+u32` at 52, and `data_root` 32 bytes at 56. No unset sentinel.
 
 No prefix extractor. Bloom is off unless every family has a bloom.
 
@@ -442,8 +454,11 @@ default), not a submodule `db/`. The ledger offset is
 `slot * chunks_per_partition + partition offset`. `ledger` and `slot`
 are the fields in `<submodule>/packing_params.toml`.
 That file also records `entropy_packing_iterations` and `chunk_size`.
-A file that omits them is filled from the current consensus when the
-node opens the module, then written back.
+A missing iteration count is filled from the current consensus and written
+back only on a parked open (no assignment). An assigned open refuses a file
+with no iteration count. A missing chunk size is filled from the current
+consensus and written back, also on an assigned open when the rest of the
+file matches.
 `--config` is the `config.toml` of the node that wrote this index. The tool
 takes the chunk size and the data tree geometry from its consensus config.
 The geometry derives each tx's data commitment, and a stored placement with

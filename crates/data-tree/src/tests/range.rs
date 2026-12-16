@@ -7,7 +7,7 @@ use crate::error::{ProofError, SizeError, VerifyError};
 use crate::geometry::SubtreeHeight;
 use crate::hash::{chunk_leaf, data_commitment, empty, leaf, node, size_witness};
 use crate::shape::climb;
-use crate::types::{DataCommitment, DataTreeRoot, NodeHash};
+use crate::types::{DataCommitment, DataRoot, NodeHash};
 use crate::{
     DataTree, Geometry, HASH_SIZE, MAX_CHUNK_COUNT, depth, verify_segment, verify_segment_range,
 };
@@ -279,7 +279,7 @@ fn overflowing_segment_end_inputs_are_rejected_before_multiplication() {
     let geometry = Geometry::MAINNET;
     let commitment = data_commitment(
         &geometry,
-        &DataTreeRoot::from_hash(NodeHash::from([0_u8; HASH_SIZE])),
+        &DataRoot::from_hash(NodeHash::from([0_u8; HASH_SIZE])),
         geometry.max_data_size(),
     );
     let bytes = vec![0_u8; usize::try_from(2 * geometry.segment_size()).unwrap()];
@@ -607,7 +607,7 @@ fn a_non_empty_hash_cannot_replace_a_required_empty_boundary() {
         &proof[2 * HASH_SIZE..chunk_sibling_end],
     )
     .unwrap();
-    let malicious_root = DataTreeRoot::from_hash(climbed);
+    let malicious_root = DataRoot::from_hash(climbed);
     let malicious_commitment = data_commitment(&geometry, &malicious_root, tree.data_size());
     assert_eq!(
         verify_segment_range(
@@ -693,7 +693,7 @@ fn synthetic_tail_range(
     let root = climb(chunk_leaf, chunk_index, chunk_count, &chunk_siblings).unwrap();
     let witness = size_witness(geometry, data_size);
     proof.extend_from_slice(witness.as_bytes());
-    let root = DataTreeRoot::from_hash(root);
+    let root = DataRoot::from_hash(root);
     let commitment = data_commitment(geometry, &root, data_size);
     (first_segment, bytes, proof, commitment)
 }

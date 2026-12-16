@@ -23,7 +23,7 @@ impl ChunkIngressFacadeImpl {
         source: ChunkIngressSource,
     ) -> Result<(), ChunkIngressError> {
         let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
-        let chunk_data_root = chunk.data_tree_root;
+        let chunk_data_root = chunk.data_root;
         let chunk_tx_offset = chunk.tx_offset;
         self.service
             .send_traced(ChunkIngressMessage::IngestChunk(
@@ -53,7 +53,7 @@ impl ChunkIngressFacadeImpl {
         ingress_proof: IngressProof,
     ) -> Result<bool, IngressProofError> {
         let (oneshot_tx, oneshot_rx) = tokio::sync::oneshot::channel();
-        let data_tree_root = ingress_proof.data_tree_root;
+        let data_root = ingress_proof.data_root;
         let data_size = ingress_proof.data_size;
         self.service
             .send_traced(ChunkIngressMessage::IngestIngressProof(
@@ -63,13 +63,13 @@ impl ChunkIngressFacadeImpl {
             .map_err(|_| {
                 IngressProofError::Other(format!(
                     "Error sending IngestIngressProof message for data tree root {:?}, size {}",
-                    data_tree_root, data_size
+                    data_root, data_size
                 ))
             })?;
         oneshot_rx.await.map_err(|_| {
             IngressProofError::Other(format!(
                 "ChunkIngressService dropped response channel for ingress proof data tree root {:?}, size {}",
-                data_tree_root, data_size
+                data_root, data_size
             ))
         })?
     }

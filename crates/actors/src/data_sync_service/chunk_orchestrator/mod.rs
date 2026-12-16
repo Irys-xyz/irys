@@ -20,7 +20,7 @@ use irys_domain::{
     WriteDataChunkError,
 };
 use irys_types::{
-    DataLedger, DataTreeRoot, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
+    DataLedger, DataRoot, IrysAddress, LedgerChunkOffset, NodeConfig, PartitionChunkOffset,
     SendTraced as _, TxChunkOffset, UnpackedChunk, hardfork_config::DataLedgerLookup,
 };
 use nodit::interval::ii;
@@ -100,11 +100,11 @@ enum FetchMode {
 ///
 /// These are local progress blockers (not peer-delivery failures). Peers may
 /// have delivered the bytes; we still cannot place them until the underlying
-/// issue is repaired (e.g. SM data_root index rebuild).
+/// issue is repaired (e.g. SM data_commitment index rebuild).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkBlockReason {
     /// `write_data_chunk` failed because `DataRootInfosByDataRoot` has no entry
-    /// for the chunk's data_root. Needs index rebuild / backfill.
+    /// for the chunk's data_commitment. Needs index rebuild / backfill.
     MissingDataRootIndex,
 }
 
@@ -196,7 +196,7 @@ pub struct ChunkRequest {
     /// Placement captured immediately before this request was dispatched.
     /// A response is checked against this snapshot, while the live placement
     /// is read only to decide whether a reorg moved it.
-    pub(super) expected_placement: Option<(DataTreeRoot, TxChunkOffset, u64)>,
+    pub(super) expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
 }
 
 /// Result of one local-cache attempt for the offset `dispatch_next` popped.
@@ -2146,9 +2146,7 @@ impl ChunkOrchestrator {
                 .data_root_and_tx_offset_span(chunk_offset, chunk_offset)
         }) {
             Ok(placements) => placements.into_iter().next().flatten().map(
-                |(_commitment, data_tree_root, tx_offset, data_size)| {
-                    (data_tree_root, tx_offset, data_size)
-                },
+                |(_commitment, data_root, tx_offset, data_size)| (data_root, tx_offset, data_size),
             ),
             Err(error) if !use_ledger_offset => {
                 warn!(
@@ -2175,7 +2173,7 @@ impl ChunkOrchestrator {
 
         // Dual addressing:
         // - Assignees → ledger-offset (existing)
-        // - Ingress-proof signers (may lack SM) → data_root + tx_offset
+        // - Ingress-proof signers (may lack SM) → data_commitment + tx_offset
         // Resolve mode *before* accounting a started request so we do not
         // penalize proof signers when we cannot map the residual hole.
         let fetch_mode = if use_ledger_offset {
@@ -2203,12 +2201,9 @@ impl ChunkOrchestrator {
                 return DispatchStart::Skip;
             };
             match expected_placement {
-                Some((data_tree_root, tx_offset, data_size)) => {
-                    let data_commitment = irys_types::data_tree::data_commitment(
-                        &geometry,
-                        data_tree_root,
-                        data_size,
-                    );
+                Some((data_root, tx_offset, data_size)) => {
+                    let data_commitment =
+                        irys_types::data_tree::data_commitment(&geometry, data_root, data_size);
                     let signer_covers_chunk = self
                         .db
                         .view_cache_eyre(|tx| {
@@ -2667,7 +2662,7 @@ impl ChunkOrchestrator {
         peer_addr: IrysAddress,
         failure_kind: crate::chunk_fetcher::ChunkFetchFailureKind,
     ) -> eyre::Result<()> {
-        self.fail_requested(chunk_offset, peer_addr, failure_kind, false)
+        self.fail_requested(chunk_offset, peer_addr, Some(failure_kind), false)
     }
 
     /// Ingress or local validation rejected a body that `peer_addr` already
@@ -2686,17 +2681,34 @@ impl ChunkOrchestrator {
         self.fail_requested(
             chunk_offset,
             peer_addr,
-            crate::chunk_fetcher::ChunkFetchFailureKind::InvalidResponse,
+            Some(crate::chunk_fetcher::ChunkFetchFailureKind::InvalidResponse),
             true,
         )
     }
 
+    /// A body that `peer_addr` delivered cannot be judged yet: while the node
+    /// syncs, its epoch state can lag the peer's. Retry the offset from
+    /// another peer, and back off when every peer is excluded. The peer's
+    /// health does not change.
+    #[tracing::instrument(level = "trace", skip_all, fields(
+        chunk.offset = %chunk_offset,
+        peer.address = %peer_addr
+    ))]
+    pub fn on_ingressed_chunk_unconfirmed(
+        &mut self,
+        chunk_offset: PartitionChunkOffset,
+        peer_addr: IrysAddress,
+    ) -> eyre::Result<()> {
+        self.fail_requested(chunk_offset, peer_addr, None, true)
+    }
+
     /// `slot_released` is true when the body arrived and its slot was freed.
+    /// With no `failure_kind`, the peer's health is not recorded.
     fn fail_requested(
         &mut self,
         chunk_offset: PartitionChunkOffset,
         peer_addr: IrysAddress,
-        failure_kind: crate::chunk_fetcher::ChunkFetchFailureKind,
+        failure_kind: Option<crate::chunk_fetcher::ChunkFetchFailureKind>,
         slot_released: bool,
     ) -> eyre::Result<()> {
         let all_peers_exhausted = {
@@ -2744,7 +2756,8 @@ impl ChunkOrchestrator {
                     .all(|peer| request.excluded.contains(peer))
         };
 
-        if let Ok(mut peers) = self.active_sync_peers.write()
+        if let Some(failure_kind) = failure_kind
+            && let Ok(mut peers) = self.active_sync_peers.write()
             && let Some(peer_manager) = peers.get_mut(&peer_addr)
         {
             match failure_kind {
