@@ -664,6 +664,9 @@ pub(crate) enum SyncPausePoint {
     /// Placements for one unpacked chunk are resolved. The occupy has not
     /// read the interval map or taken `pending_writes`.
     AfterOccupyResolved,
+    /// The occupy has read the interval map. It has not taken
+    /// `pending_writes`.
+    AfterOccupyIntervalRead,
     /// `generate_full_chunks` has copied the bodies. It has not classified
     /// them against the checksum loaded before that read.
     AfterServeBodyRead,
