@@ -5,7 +5,7 @@ use crate::error::{SizeError, VerifyError};
 use crate::geometry::Geometry;
 use crate::shape::depth;
 use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataPath, HASH_SIZE};
-use crate::verify::verify_chunk_root_range;
+use crate::verify::{open_chunk_root_range, verify_chunk_root_range};
 
 /// A validated non-empty half-open range of chunk indexes.
 #[derive(Debug, Clone, Copy)]
@@ -286,6 +286,86 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
             actual: chunk_paths.len(),
         });
     }
+    require_end_chunk_lengths(
+        geometry,
+        data_size,
+        chunks,
+        first_chunk_bytes,
+        last_chunk_bytes,
+    )?;
+    let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, chunk_paths)?;
+    // The part was verified, so this copy of `R_k` is the committed root.
+    require_end_chunk_roots(
+        geometry,
+        first_chunk_bytes,
+        last_chunk_bytes,
+        &chunk_paths[0].as_ref()[size_of::<u32>()..CHUNK_ROOT_ITEM_SIZE],
+        &chunk_paths[chunk_paths.len() - 1].as_ref()[size_of::<u32>()..CHUNK_ROOT_ITEM_SIZE],
+    )?;
+    Ok(assemble_segment_range_proof(
+        geometry,
+        range,
+        first_chunk_bytes,
+        last_chunk_bytes,
+        &part,
+    ))
+}
+
+/// Build a segment range proof from a chunk-range part (spec §5).
+///
+/// `part` covers the exact chunk range of the segment range. A wider part is
+/// rejected. The caller supplies the complete bytes of the first and last
+/// covered chunks and does not supply the other chunk paths. A one-chunk range
+/// uses the same bytes for both ends. The output has the same bytes as
+/// [`crate::DataTree::segment_range_proof`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the helper needs both endpoint bytes and the chunk-range part"
+)]
+pub fn segment_range_proof_from_chunk_range_part(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    first_segment: u64,
+    segment_count: u64,
+    part: impl AsRef<[u8]>,
+    first_chunk_bytes: &[u8],
+    last_chunk_bytes: &[u8],
+) -> Result<DataPath, VerifyError> {
+    let range = validate_segment_range(geometry, data_size, first_segment, segment_count)?;
+    let chunks = range.chunks(geometry);
+    require_end_chunk_lengths(
+        geometry,
+        data_size,
+        chunks,
+        first_chunk_bytes,
+        last_chunk_bytes,
+    )?;
+    let part = part.as_ref();
+    let roots = open_chunk_root_range(geometry, commitment, data_size, chunks, part)?;
+    require_end_chunk_roots(
+        geometry,
+        first_chunk_bytes,
+        last_chunk_bytes,
+        roots[0].as_bytes(),
+        roots[roots.len() - 1].as_bytes(),
+    )?;
+    Ok(assemble_segment_range_proof(
+        geometry,
+        range,
+        first_chunk_bytes,
+        last_chunk_bytes,
+        part,
+    ))
+}
+
+fn require_end_chunk_lengths(
+    geometry: &Geometry,
+    data_size: u64,
+    chunks: ChunkRange,
+    first_chunk_bytes: &[u8],
+    last_chunk_bytes: &[u8],
+) -> Result<(), VerifyError> {
     for (chunk_index, bytes) in [
         (chunks.start, first_chunk_bytes),
         (chunks.end - 1, last_chunk_bytes),
@@ -296,24 +376,26 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
             return Err(VerifyError::InvalidChunkLength { expected, actual });
         }
     }
-    let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, chunk_paths)?;
-    for (path, bytes) in [
-        (&chunk_paths[0], first_chunk_bytes),
-        (&chunk_paths[chunk_paths.len() - 1], last_chunk_bytes),
+    Ok(())
+}
+
+fn require_end_chunk_roots(
+    geometry: &Geometry,
+    first_chunk_bytes: &[u8],
+    last_chunk_bytes: &[u8],
+    first_root: &[u8],
+    last_root: &[u8],
+) -> Result<(), VerifyError> {
+    for (bytes, root) in [
+        (first_chunk_bytes, first_root),
+        (last_chunk_bytes, last_root),
     ] {
-        let root = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
-        // The part was verified, so this copy of `R_k` is the committed root.
-        if root.as_bytes() != &path.as_ref()[size_of::<u32>()..CHUNK_ROOT_ITEM_SIZE] {
+        let hashed = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
+        if hashed.as_bytes() != root {
             return Err(VerifyError::ChunkRootMismatch);
         }
     }
-    Ok(assemble_segment_range_proof(
-        geometry,
-        range,
-        first_chunk_bytes,
-        last_chunk_bytes,
-        &part,
-    ))
+    Ok(())
 }
 
 fn append_chunk_boundaries_from_paths(

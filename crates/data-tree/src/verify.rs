@@ -388,7 +388,7 @@ pub fn verify_chunk_root_range(
     open_chunk_root_range(geometry, commitment, data_size, range, part)
 }
 
-fn open_chunk_root_range(
+pub(crate) fn open_chunk_root_range(
     geometry: &Geometry,
     commitment: &DataCommitment,
     data_size: u64,

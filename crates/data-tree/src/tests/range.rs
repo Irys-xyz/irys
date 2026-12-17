@@ -11,7 +11,7 @@ use crate::shape::climb;
 use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, NodeHash};
 use crate::{
     DataPath, DataTree, Geometry, HASH_SIZE, MAX_CHUNK_COUNT, chunk_root_range_proof, depth,
-    segment_range_proof_from_chunk_proofs,
+    segment_range_proof_from_chunk_proofs, segment_range_proof_from_chunk_range_part,
 };
 
 const RANGE_CASES: u32 = 512;
@@ -641,6 +641,90 @@ fn stored_chunk_path_builder_rejects_changed_bytes_and_paths() {
     }
     let swapped = [paths[1].clone(), paths[0].clone(), paths[2].clone()];
     assert!(build(&swapped, first_bytes, last_bytes).is_err());
+}
+
+#[test]
+fn chunk_range_part_makes_the_same_segment_range_proof() {
+    let geometry = Geometry::TESTING;
+    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    // One chunk, a range that crosses a chunk boundary, and the partial last segment.
+    for (first, count) in [(1, 2), (3, 3), (12, 3)] {
+        let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
+        let per_chunk = u64::from(geometry.segments_per_chunk());
+        let first_chunk = u32::try_from(first / per_chunk).unwrap();
+        let last_chunk = u32::try_from((first + count - 1) / per_chunk).unwrap();
+        let part = tree
+            .chunk_root_range_proof(first_chunk, last_chunk - first_chunk + 1)
+            .unwrap();
+        let from_part = segment_range_proof_from_chunk_range_part(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            first,
+            count,
+            &part,
+            first_bytes,
+            last_bytes,
+        )
+        .unwrap();
+        let from_tree = tree
+            .segment_range_proof(first, count, first_bytes, last_bytes)
+            .unwrap();
+        assert_eq!(from_part, from_tree, "first={first} count={count}");
+        let bytes = range_bytes(&geometry, &data, first, count);
+        assert!(
+            verify_segment_range(
+                &geometry,
+                &tree.data_commitment(),
+                tree.data_size(),
+                first,
+                bytes,
+                &from_part,
+            )
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn chunk_range_part_segment_proof_rejects_a_wrong_end_chunk_and_a_changed_part() {
+    let geometry = Geometry::TESTING;
+    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let (first, count) = (3_u64, 3_u64);
+    let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
+    let part = tree.chunk_root_range_proof(0, 2).unwrap();
+    let mut wrong_last = last_bytes.to_vec();
+    wrong_last[0] ^= 1;
+    assert_eq!(
+        segment_range_proof_from_chunk_range_part(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            first,
+            count,
+            &part,
+            first_bytes,
+            &wrong_last,
+        ),
+        Err(VerifyError::ChunkRootMismatch)
+    );
+    let mut changed = part.into_bytes();
+    changed[4] ^= 1;
+    assert!(
+        segment_range_proof_from_chunk_range_part(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            first,
+            count,
+            &changed,
+            first_bytes,
+            last_bytes,
+        )
+        .is_err()
+    );
 }
 
 #[test]
