@@ -2464,13 +2464,13 @@ async fn wait_for_reported_tip(
         tokio::time::sleep(PEER_TIP_RETRY_INTERVAL).await;
     };
 
+    let mut next_warn = tokio::time::Instant::now() + TIP_WAIT_PROGRESS_INTERVAL;
     loop {
         info!(
             %target_difficulty,
             local_difficulty = %local_difficulty(),
             "Waiting for the local tip to reach the tip that peers report"
         );
-        let mut next_warn = tokio::time::Instant::now() + TIP_WAIT_PROGRESS_INTERVAL;
         while local_difficulty() < target_difficulty {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if tokio::time::Instant::now() >= next_warn {
