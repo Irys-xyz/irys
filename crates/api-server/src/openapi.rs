@@ -1,6 +1,6 @@
 //! The public OpenAPI document and the checks that keep it aligned with the handlers.
 //!
-//! The document lists only [`PublicRoute`](irys_api_routes::PublicRoute) methods that have an
+//! The document lists only [`PublicRoute`] methods that have an
 //! operation id. A test build replaces a Problem the operation does not name with `500 INTERNAL`.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -31,12 +31,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
       - name: Lint the ruleset and the committed snapshot
         run: |
-          if ! command -v npm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
-            echo "node and npm are required to install Spectral 6.16.3" >&2
-            exit 1
-          fi
           npm install --prefix "${RUNNER_TEMP}/spectral" @stoplight/spectral-cli@6.16.3
           SPECTRAL="${RUNNER_TEMP}/spectral/node_modules/.bin/spectral" node --test scripts/http-conventions/openapi-lint.test.mjs
 
@@ -58,7 +58,7 @@ jobs:
       - name: Snapshot and served routes
         env:
           IRYS_CUSTOM_TMP_DIR: ${{ runner.temp }}
-        run: cargo nextest run -p irys-api-server -E 'test(/the_snapshot_matches_the_served_document|document_lists_only_public_routes_that_have_an_operation_id|served_paths_equal_the_catalog/)'
+        run: cargo xtask test -- -p irys-api-server -E 'test(/the_snapshot_matches_the_served_document|document_lists_only_public_routes_that_have_an_operation_id|served_paths_equal_the_catalog/)'
 
   fuzz:
     name: Schemathesis
