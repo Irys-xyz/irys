@@ -690,7 +690,7 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-12-17 | A chunk path is `be32(c) ‖ R_c ‖ siblings`. It opens the chunk root with no chunk bytes, as a v1 path opened the leaf hash, and it lets a verifier reject a bad path before it hashes 256 KiB. The index in the path must equal the caller's index and is never a source for it. Given up: the exact size from a path with no bytes. A chunk length inside the chunk leaf would restore it, but it changes every data root, and the bytes of the rightmost segment already give the size |
 | 2026-12-17 | A range proof is `b(a) ‖ b(z) ‖ chunk-range part`. The part is one block of bytes that a node can serve without unpacking. A holder of the two end chunks puts the in-chunk hashes in front. A verifier checks the part before it hashes data. One segment still gives the segment proof bytes, and one chunk gives the chunk path bytes |
 | 2026-12-17 | The ingress root is one tagged hash over `range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_count)`. The range witness and its name are retired. `D` already binds `n` and the geometry, and the range byte size follows from them. An ingress path carries `be32(c) ‖ R_c^(S)`, so it opens the signer chunk root with no bytes |
-| 2026-12-17 | An ingress proof is signed over `tagged_hash("irys/l1/ingress-proof/v2/signature", be64(chain_id) ‖ tx_id ‖ D ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root ‖ anchor)`. The message is 144 bytes. `D` is `data_commitment(G, data_root, data_size)` under trusted geometry, and the message does not carry `D`, `data_root`, `data_size`, or geometry. The node proof id is `keccak256(digest ‖ signature[65])`. The RLP signing preimage is not used |
+| 2026-12-17 | An ingress proof is signed over `tagged_hash("irys/l1/ingress-proof/v2/signature", be64(chain_id) ‖ tx_id ‖ D ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root ‖ anchor)`. The message is 144 bytes. `D` is `data_commitment(G, data_root, data_size)` under trusted geometry. The message carries `D` in place of `data_root`, `data_size` and geometry. The proof on the wire carries no `D` and no geometry. The node proof id is `keccak256(digest ‖ signature[65])`. The RLP signing preimage is not used |
 
 Status: binding. The last chunk is a perfect subtree with empty leaves, and the chunk level keeps today's RFC 6962 shape over chunk leaves. Those shape rules are part of the confirmed data tree. They are not a separate log row.
 
@@ -854,7 +854,7 @@ The message is 144 bytes. Each field has one width:
 
 `data_root` is 32 bytes and `data_size` is the upload byte size. They are not fields of this message. They are bound only through `D`. A verifier derives `D` from `G` and the proof's `data_root` and `data_size`. It never reads `D` from the wire. `data_commitment` accepts any `u64` size. The consumer that trusts the recovered signer still range-checks that size.
 
-The node proof id is `keccak256(digest ‖ signature[65])`. The 65 bytes are the recoverable signature. That id is not a tagged hash, and this crate does not compute it. A change of any message field, of `G`, or of the signature changes the id.
+The node proof id is `keccak256(digest ‖ signature[65])`. The 65 bytes are `be256(r) ‖ be256(s) ‖ u8(27 + y_parity)`. A verifier rejects a signature with `s` above half the secp256k1 order. That id is not a tagged hash, and this crate does not compute it. A change of any message field, of `G`, or of the signature changes the id.
 
 ## 13. Noted tree
 

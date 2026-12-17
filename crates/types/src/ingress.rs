@@ -188,16 +188,28 @@ impl IngressProof {
     ///
     /// `D` is derived here. It is not a field of the proof.
     pub fn signing_digest(&self, geometry: &Geometry) -> [u8; 32] {
+        // Name every field, so a new field cannot stay unsigned by accident.
+        let Self::V2(IngressProofV2 {
+            signature: _,
+            tx_id,
+            data_root,
+            data_size,
+            chunk_start,
+            chunk_end,
+            ingress_root,
+            chain_id,
+            anchor,
+        }) = self;
         irys_data_tree::ingress_proof_signing_digest(
             geometry,
-            self.chain_id,
-            &self.tx_id.0,
-            &self.data_root.into(),
-            self.data_size,
-            self.chunk_start,
-            self.chunk_end,
-            &self.ingress_root.into(),
-            &self.anchor.0,
+            *chain_id,
+            &tx_id.0,
+            &(*data_root).into(),
+            *data_size,
+            *chunk_start,
+            *chunk_end,
+            &(*ingress_root).into(),
+            &anchor.0,
         )
     }
 
@@ -253,9 +265,9 @@ impl IngressProof {
     /// A changed signed field or a changed signature changes the id. `geometry`
     /// is the trusted geometry inside the digest.
     pub fn id(&self, geometry: &Geometry) -> H256 {
-        let mut bytes = Vec::with_capacity(32 + 65);
-        bytes.extend_from_slice(&self.signing_digest(geometry));
-        bytes.extend_from_slice(&self.signature.as_bytes());
+        let mut bytes = [0_u8; 32 + 65];
+        bytes[..32].copy_from_slice(&self.signing_digest(geometry));
+        bytes[32..].copy_from_slice(&self.signature.as_bytes());
         H256::from(keccak256(bytes).0)
     }
 }
@@ -702,6 +714,54 @@ mod tests {
 
         assert_eq!(proof.id(geometry), unchanged.id(geometry));
         assert_ne!(proof.id(geometry), changed.id(geometry));
+        Ok(())
+    }
+
+    /// The vector file comes from the Python reference, not from this code.
+    #[test]
+    fn signing_digest_and_id_match_the_independent_vectors() -> eyre::Result<()> {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../data-tree/vectors/ingress-proof-signature.json"
+        ))?;
+        assert!(!cases.is_empty());
+        let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
+        for case in &cases {
+            let number = |key: &str| case[key].as_u64().expect("vector number");
+            let hash = |key: &str| {
+                let bytes = hex::decode(case[key].as_str().expect("vector hex")).expect("hex");
+                H256::from_slice(&bytes)
+            };
+            let geometry = irys_data_tree::Geometry::new(
+                number("chunk_size"),
+                u32::try_from(number("segments_per_chunk"))?,
+            )?;
+            let digest = hash("digest_hex");
+            let signature: crate::Signature =
+                signer.signer.sign_prehash_recoverable(&digest.0)?.into();
+            let proof = IngressProof::V2(IngressProofV2 {
+                signature: IrysSignature::new(signature),
+                tx_id: hash("tx_id_hex"),
+                data_root: DataRoot(hash("data_root_hex")),
+                data_size: number("data_size"),
+                chunk_start: u32::try_from(number("chunk_start"))?,
+                chunk_end: u32::try_from(number("chunk_end"))?,
+                ingress_root: crate::IngressRoot(hash("ingress_root_hex")),
+                chain_id: number("chain_id"),
+                anchor: hash("anchor_hex"),
+            });
+
+            assert_eq!(proof.signing_digest(&geometry), digest.0);
+            assert_eq!(proof.recover_signer(&geometry)?, signer.address());
+
+            let mut preimage = digest.0.to_vec();
+            preimage.extend_from_slice(&signature.r().to_be_bytes::<32>());
+            preimage.extend_from_slice(&signature.s().to_be_bytes::<32>());
+            preimage.push(27 + u8::from(signature.v()));
+            assert_eq!(
+                proof.id(&geometry),
+                H256::from(alloy_primitives::keccak256(&preimage).0)
+            );
+        }
         Ok(())
     }
 

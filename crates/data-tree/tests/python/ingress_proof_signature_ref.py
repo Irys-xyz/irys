@@ -51,12 +51,17 @@ def signing_message(chain_id, tx_id, commitment, chunk_start, chunk_end, ingress
     return message
 
 
+def fill(first):
+    # Not the same when reversed, so a byte-order error changes the digest.
+    return bytes((first + index) % 256 for index in range(32))
+
+
 def case(name, chunk_size, segments_per_chunk, chain_id, tx_byte, root_byte, data_size,
          chunk_start, chunk_end, ingress_byte, anchor_byte):
-    tx_id = bytes([tx_byte]) * 32
-    data_root = bytes([root_byte]) * 32
-    ingress_root = bytes([ingress_byte]) * 32
-    anchor = bytes([anchor_byte]) * 32
+    tx_id = fill(tx_byte)
+    data_root = fill(root_byte)
+    ingress_root = fill(ingress_byte)
+    anchor = fill(anchor_byte)
     commitment = data_commitment(chunk_size, segments_per_chunk, data_root, data_size)
     message = signing_message(
         chain_id, tx_id, commitment, chunk_start, chunk_end, ingress_root, anchor
@@ -102,9 +107,9 @@ def main():
             1270,
             0xAB,
             0xCD,
-            262144 + 7,
-            3,
-            9,
+            0x10300 * 262144 + 7,
+            0x10203,
+            0x10207,
             0xEF,
             0x10,
         ),
