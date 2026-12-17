@@ -199,6 +199,19 @@ fn pointer(segments: &[&str]) -> Option<String> {
     Some(pointer)
 }
 
+#[cfg(feature = "openapi")]
+impl utoipa::PartialSchema for Echo {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        use utoipa::openapi::schema::{ObjectBuilder, SchemaType, Type};
+        ObjectBuilder::new()
+            .schema_type(SchemaType::new(Type::String))
+            .into()
+    }
+}
+
+#[cfg(feature = "openapi")]
+impl utoipa::ToSchema for Echo {}
+
 impl fmt::Display for Echo {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
