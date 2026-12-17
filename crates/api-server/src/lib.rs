@@ -267,27 +267,17 @@ pub fn routes() -> impl HttpServiceFactory {
         )
         // Ledger endpoints
         .service(
-            register(PublicRoute::LedgerSubmitSummary)
-                .on(Method::Get, ledger::get_submit_summary)
+            register(PublicRoute::LedgerMinerSummary)
+                .on(Method::Get, ledger::get_miner_summary)
                 .finish(),
         )
         .service(
-            register(PublicRoute::LedgerPublishSummary)
-                .on(Method::Get, ledger::get_publish_summary)
+            register(PublicRoute::LedgerMinerAssignments)
+                .on(Method::Get, ledger::get_ledger_assignments)
                 .finish(),
         )
         .service(
-            register(PublicRoute::LedgerSubmitAssignments)
-                .on(Method::Get, ledger::get_submit_assignments)
-                .finish(),
-        )
-        .service(
-            register(PublicRoute::LedgerPublishAssignments)
-                .on(Method::Get, ledger::get_publish_assignments)
-                .finish(),
-        )
-        .service(
-            register(PublicRoute::LedgerAllAssignments)
+            register(PublicRoute::MinerAssignments)
                 .on(Method::Get, ledger::get_all_assignments)
                 .finish(),
         )

@@ -22,7 +22,7 @@ use irys_api_routes::{InternalRoute, Method};
 use irys_database::db::IrysDatabaseExt as _;
 use irys_domain::BlockTreeEntry;
 use irys_types::block_stream::{BlockEvent, EventsPage, StreamFrame};
-use irys_types::{H256, LedgerChunkOffset};
+use irys_types::{DataLedger, H256, LedgerChunkOffset};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -267,7 +267,13 @@ async fn chunks_range(
     state: web::Data<ApiState>,
     query: Query<ChunksQuery>,
 ) -> Result<Json<Vec<ChunkRead>>, ApiError> {
-    let ledger = crate::routes::parse_ledger_id(query.ledger)?;
+    // A follower reads 400 as "bad request" and anything else as "ask another
+    // node", so an unknown ledger is not a 404 here.
+    let ledger =
+        DataLedger::try_from(query.ledger).map_err(|_| ApiError::InvalidQueryParameter {
+            name: "ledger",
+            err: "unknown data ledger".to_owned(),
+        })?;
     let Some((from, to)) = parse_offset_span(&query.offset) else {
         return Err(ApiError::InvalidQueryParameter {
             name: "offset",

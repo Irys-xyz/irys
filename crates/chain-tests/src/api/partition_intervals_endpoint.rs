@@ -1,5 +1,5 @@
 //! Integration tests for the partition-hash-keyed local interval endpoint:
-//! `GET /v1/storage/partition/{partition_hash}/intervals/{chunk_type}`.
+//! `GET /v1/storage/partitions/{partitionHash}/intervals/{chunkType}`.
 //!
 //! Capacity partitions have no ledger/slot coordinates, so this route is the
 //! only way to observe their locally stored entropy intervals.
@@ -60,22 +60,22 @@ async fn partition_intervals_endpoint() -> eyre::Result<()> {
     // index) resolved directly against the hosting miner by partition hash
     let (status, body) = get(
         &app,
-        &format!("/v1/storage/partition/{capacity_hash}/intervals/Entropy"),
+        &format!("/v1/storage/partitions/{capacity_hash}/intervals/ENTROPY"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["partitionHash"], capacity_hash.to_string());
-    assert_eq!(body["chunkType"], "Entropy");
+    assert_eq!(body["chunkType"], "ENTROPY");
     // Fully packed after start_and_wait_for_packing: one interval covering
     // 0 ..= num_chunks_in_partition - 1 (inclusive end convention)
     assert_eq!(
-        body["intervals"],
+        body["items"],
         serde_json::json!([{"start": 0, "end": num_chunks_in_partition - 1}]),
         "fully packed capacity partition must cover the whole partition"
     );
 
     // Intervals are sorted by start and bounded by the partition size
-    let intervals = body["intervals"].as_array().expect("intervals array");
+    let intervals = body["items"].as_array().expect("items array");
     for pair in intervals.windows(2) {
         assert!(pair[0]["start"].as_u64() < pair[1]["start"].as_u64());
     }
@@ -94,21 +94,25 @@ async fn partition_intervals_endpoint() -> eyre::Result<()> {
         .partition_hash;
     let (status_by_hash, by_hash) = get(
         &app,
-        &format!("/v1/storage/partition/{submit_hash}/intervals/Entropy"),
+        &format!("/v1/storage/partitions/{submit_hash}/intervals/ENTROPY"),
     )
     .await;
-    let (status_by_slot, by_slot) = get(&app, "/v1/storage/intervals/Submit/0/Entropy").await;
+    let (status_by_slot, by_slot) =
+        get(&app, "/v1/storage/ledgers/1/slots/0/intervals/ENTROPY").await;
     assert_eq!(status_by_hash, StatusCode::OK);
     assert_eq!(status_by_slot, StatusCode::OK);
     assert_eq!(
-        by_hash["intervals"], by_slot["intervals"],
+        by_hash["items"], by_slot["items"],
         "hash-keyed and ledger/slot routes must share interval semantics"
     );
 
     // A well-formed hash this node does not host: 404
     let (status, _) = get(
         &app,
-        &format!("/v1/storage/partition/{}/intervals/Entropy", H256::random()),
+        &format!(
+            "/v1/storage/partitions/{}/intervals/ENTROPY",
+            H256::random()
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -117,7 +121,7 @@ async fn partition_intervals_endpoint() -> eyre::Result<()> {
     for bad in ["!!!not-base58!!!", "abc"] {
         let (status, _) = get(
             &app,
-            &format!("/v1/storage/partition/{bad}/intervals/Entropy"),
+            &format!("/v1/storage/partitions/{bad}/intervals/ENTROPY"),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "input {bad:?}");
@@ -126,10 +130,30 @@ async fn partition_intervals_endpoint() -> eyre::Result<()> {
     // A path segment that does not parse is a 400 Problem.
     let (status, _) = get(
         &app,
-        &format!("/v1/storage/partition/{capacity_hash}/intervals/NotAChunkType"),
+        &format!("/v1/storage/partitions/{capacity_hash}/intervals/NotAChunkType"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = get(
+        &app,
+        &format!(
+            "/v1/storage/partitions/{capacity_hash}/intervals/ENTROPY?start={}",
+            u64::MAX
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, clamped_page) = get(
+        &app,
+        &format!(
+            "/v1/storage/partitions/{capacity_hash}/intervals/ENTROPY?limit={}",
+            u64::MAX
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clamped_page["items"], body["items"]);
 
     node.stop().await;
     Ok(())

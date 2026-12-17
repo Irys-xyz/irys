@@ -1,4 +1,3 @@
-use irys_domain::ChunkType;
 use irys_types::{
     ChunkFormat, DataCommitment, DataLedger, LedgerChunkOffset, PackedChunk, TxChunkOffset,
 };
@@ -9,27 +8,22 @@ use std::{
     time::Duration,
 };
 
-/// Largest intervals body read from a peer. An older peer ignores the window
-/// and sends its whole list; past this the answer is dropped and the peer's
-/// coverage stays unknown, which means per-offset probing as before.
-const MAX_INTERVALS_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Largest intervals body read from a peer. Far above one page of
+/// [`INTERVAL_PAGE_LIMIT`] intervals.
+const MAX_INTERVALS_BODY_BYTES: usize = 1024 * 1024;
+
+/// Intervals asked for in one page: the most the route gives.
+pub(crate) const INTERVAL_PAGE_LIMIT: usize = 1_000;
 
 /// Data intervals one assignee reported for its slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataIntervalsPage {
     /// Partition-relative, inclusive, ascending, touching runs merged.
     pub intervals: Vec<(u32, u32)>,
-    pub coverage: IntervalsCoverage,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IntervalsCoverage {
-    /// Complete from the requested start through `end`. `assigned` is false
-    /// when the peer has no storage module for the slot.
-    Window { end: u32, assigned: bool },
-    /// The peer ignored the window and sent its whole list: an older build.
-    /// An empty full list cannot be told apart from an unassigned peer.
-    FullList,
+    /// The answer is complete from the requested start through this offset.
+    pub end: u32,
+    /// False when the peer has no storage module for the slot.
+    pub assigned: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -42,19 +36,24 @@ struct WireInterval {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireIntervalsResponse {
-    ledger: DataLedger,
-    slot_index: usize,
-    chunk_type: ChunkType,
-    intervals: Vec<WireInterval>,
-    #[serde(default)]
-    range: Option<WireInterval>,
-    #[serde(default)]
-    assigned: Option<bool>,
+    ledger_id: u32,
+    slot_index: u32,
+    chunk_type: WireChunkType,
+    assigned: bool,
+    scanned_end: u32,
+    items: Vec<WireInterval>,
 }
 
-/// Parse and check one `/storage/intervals` body. The peer is not trusted:
-/// the echo must match the request, runs must be ordered and inside the
-/// window, and a windowed answer must start where it was asked to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum WireChunkType {
+    Data,
+    Entropy,
+}
+
+/// Parse and check one storage intervals body. The peer is not trusted:
+/// the echo must match the request, the scanned end must be inside the
+/// window, and runs must be ordered and inside the scanned span.
 pub fn parse_data_intervals(
     body: &[u8],
     ledger: DataLedger,
@@ -65,38 +64,31 @@ pub fn parse_data_intervals(
     let invalid = |message: String| ChunkFetchError::InvalidResponse { message };
     let wire: WireIntervalsResponse =
         serde_json::from_slice(body).map_err(|e| invalid(format!("intervals JSON: {e}")))?;
-    if wire.ledger != ledger || wire.slot_index != slot_index || wire.chunk_type != ChunkType::Data
+    if wire.ledger_id != ledger.get_id()
+        || usize::try_from(wire.slot_index) != Ok(slot_index)
+        || wire.chunk_type != WireChunkType::Data
     {
         return Err(invalid(format!(
-            "intervals answer is for {:?} slot {} {:?}",
-            wire.ledger, wire.slot_index, wire.chunk_type
+            "intervals answer is for ledger {} slot {} {:?}",
+            wire.ledger_id, wire.slot_index, wire.chunk_type
         )));
     }
-    let coverage = match wire.range {
-        Some(range) => {
-            if range.start != start || range.end < start || range.end > end {
-                return Err(invalid(format!(
-                    "intervals range {}..={} does not answer {start}..={end}",
-                    range.start, range.end
-                )));
-            }
-            IntervalsCoverage::Window {
-                end: range.end,
-                assigned: wire.assigned.unwrap_or(false),
-            }
-        }
-        None => IntervalsCoverage::FullList,
-    };
-    let (low, high) = match coverage {
-        IntervalsCoverage::Window { end, .. } => (start, end),
-        IntervalsCoverage::FullList => (0, u32::MAX),
-    };
-    let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(wire.intervals.len());
-    for run in wire.intervals {
-        if run.start > run.end || run.start < low || run.end > high {
+    if wire.scanned_end < start || wire.scanned_end > end {
+        return Err(invalid(format!(
+            "intervals scanned to {}, which does not answer {start}..={end}",
+            wire.scanned_end
+        )));
+    }
+    if !wire.assigned && !wire.items.is_empty() {
+        return Err(invalid("an unassigned peer returned intervals".to_owned()));
+    }
+    let scanned = start..=wire.scanned_end;
+    let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(wire.items.len());
+    for run in wire.items {
+        if run.start > run.end || !scanned.contains(&run.start) || !scanned.contains(&run.end) {
             return Err(invalid(format!(
-                "interval {}..={} is outside {low}..={high}",
-                run.start, run.end
+                "interval {}..={} is outside {start}..={}",
+                run.start, run.end, wire.scanned_end
             )));
         }
         match intervals.last_mut() {
@@ -112,7 +104,8 @@ pub fn parse_data_intervals(
     }
     Ok(DataIntervalsPage {
         intervals,
-        coverage,
+        end: wire.scanned_end,
+        assigned: wire.assigned,
     })
 }
 
@@ -130,12 +123,17 @@ pub struct PersistedQueryEntry {
     pub tx_offset: TxChunkOffset,
 }
 
-/// Answer of `POST /v1/storage/persisted/{ledger}/{slot_index}`.
+#[derive(serde::Serialize)]
+struct PersistedOffsetsRequest<'a> {
+    items: &'a [PersistedQueryEntry],
+}
+
+/// Answer of the persisted-placement route.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedOffsetsResponse {
-    pub ledger: DataLedger,
-    pub slot_index: usize,
+    pub ledger_id: u32,
+    pub slot_index: u32,
     /// Whether the answering node has a storage module for the slot.
     pub assigned: bool,
     /// Requested offsets whose placement of the requested chunk survives a
@@ -157,10 +155,10 @@ pub fn parse_persisted_offsets(
     let invalid = |message: String| ChunkFetchError::InvalidResponse { message };
     let wire: PersistedOffsetsResponse =
         serde_json::from_slice(body).map_err(|e| invalid(format!("persisted JSON: {e}")))?;
-    if wire.ledger != ledger || wire.slot_index != slot_index {
+    if wire.ledger_id != ledger.get_id() || usize::try_from(wire.slot_index) != Ok(slot_index) {
         return Err(invalid(format!(
-            "persisted answer is for {:?} slot {}",
-            wire.ledger, wire.slot_index
+            "persisted answer is for ledger {} slot {}",
+            wire.ledger_id, wire.slot_index
         )));
     }
     let asked: BTreeSet<u32> = requested.iter().map(|entry| entry.offset).collect();
@@ -338,6 +336,12 @@ pub trait ChunkFetcher: Send + Sync + std::fmt::Debug {
     }
 }
 
+fn wire_slot_index(slot_index: usize) -> Result<u32, ChunkFetchError> {
+    u32::try_from(slot_index).map_err(|error| ChunkFetchError::InvalidResponse {
+        message: format!("slot index {slot_index} does not fit the route: {error}"),
+    })
+}
+
 #[derive(Debug)]
 pub struct HttpChunkFetcher {
     client: reqwest::Client,
@@ -461,10 +465,10 @@ impl ChunkFetcher for HttpChunkFetcher {
             DataLedger::try_from(self.ledger_id).map_err(|e| ChunkFetchError::InvalidResponse {
                 message: e.to_string(),
             })?;
-        // The route takes the ledger's serde name, e.g. `ThirtyDay`.
-        let url = format!(
-            "http://{api_addr}/v1/storage/intervals/{ledger:?}/{slot_index}/Data?start={start}&end={end}"
-        );
+        let slot = wire_slot_index(slot_index)?;
+        let path = irys_api_routes::PublicRoute::storage_intervals(self.ledger_id, slot, "DATA");
+        let url =
+            format!("http://{api_addr}{path}?start={start}&end={end}&limit={INTERVAL_PAGE_LIMIT}");
         let read =
             async {
                 let mut response = self.client.get(&url).send().await.map_err(|e| {
@@ -526,29 +530,15 @@ impl ChunkFetcher for HttpChunkFetcher {
             DataLedger::try_from(self.ledger_id).map_err(|e| ChunkFetchError::InvalidResponse {
                 message: e.to_string(),
             })?;
-        // The route takes the ledger's serde name, e.g. `ThirtyDay`.
-        let invalid_url = || ChunkFetchError::InvalidResponse {
-            message: "invalid persisted-placement URL".into(),
-        };
-        let mut url = reqwest::Url::parse("http://localhost/").map_err(|_| invalid_url())?;
-        url.set_ip_host(api_addr.ip()).map_err(|()| invalid_url())?;
-        url.set_port(Some(api_addr.port()))
-            .map_err(|()| invalid_url())?;
-        url.path_segments_mut()
-            .map_err(|()| invalid_url())?
-            .extend([
-                "v1",
-                "storage",
-                "persisted",
-                &format!("{ledger:?}"),
-                &slot_index.to_string(),
-            ]);
+        let slot = wire_slot_index(slot_index)?;
+        let path = irys_api_routes::PublicRoute::storage_persisted(self.ledger_id, slot);
+        let url = format!("http://{api_addr}{path}");
         let cap = self.max_peer_response_bytes;
         let read = async {
             let response = self
                 .client
                 .post(url)
-                .json(entries)
+                .json(&PersistedOffsetsRequest { items: entries })
                 .send()
                 .await
                 .map_err(|e| ChunkFetchError::NetworkError {
@@ -792,10 +782,12 @@ mod tests {
 
     fn body(intervals: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
-            "ledger": "ThirtyDay",
+            "ledgerId": 20,
             "slotIndex": 0,
-            "chunkType": "Data",
-            "intervals": intervals,
+            "chunkType": "DATA",
+            "assigned": true,
+            "scannedEnd": 20,
+            "items": intervals,
         })
     }
 
@@ -831,9 +823,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_fetcher_asks_the_windowed_route_and_parses_the_answer() {
-        let mut answer = body(serde_json::json!([{"start": 12, "end": 14}]));
-        answer["range"] = serde_json::json!({"start": 10, "end": 20});
-        answer["assigned"] = serde_json::json!(true);
+        let answer = body(serde_json::json!([{"start": 12, "end": 14}]));
         let (addr, request) = serve_once("200 OK", answer.to_string()).await;
         let fetcher = HttpChunkFetcher::new(
             DataLedger::ThirtyDay.into(),
@@ -847,16 +837,10 @@ mod tests {
 
         assert_eq!(
             request.await.unwrap(),
-            "GET /v1/storage/intervals/ThirtyDay/0/Data?start=10&end=20 HTTP/1.1"
+            "GET /v1/storage/ledgers/20/slots/0/intervals/DATA?start=10&end=20&limit=1000 HTTP/1.1"
         );
         assert_eq!(page.intervals, vec![(12, 14)]);
-        assert_eq!(
-            page.coverage,
-            IntervalsCoverage::Window {
-                end: 20,
-                assigned: true
-            }
-        );
+        assert_eq!((page.end, page.assigned), (20, true));
     }
 
     #[tokio::test]
@@ -873,65 +857,50 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_without_a_range_is_an_older_full_list() {
-        let page = parse(body(serde_json::json!([{"start": 0, "end": 3}])), 10, 20).unwrap();
-        assert_eq!(page.coverage, IntervalsCoverage::FullList);
-        assert_eq!(page.intervals, vec![(0, 3)]);
-    }
-
-    #[test]
-    fn a_windowed_answer_reports_how_far_it_is_complete() {
+    fn an_answer_reports_how_far_it_is_complete() {
         let mut value =
             body(serde_json::json!([{"start": 10, "end": 12}, {"start": 13, "end": 15}]));
-        value["range"] = serde_json::json!({"start": 10, "end": 18});
-        value["assigned"] = serde_json::json!(true);
+        value["scannedEnd"] = serde_json::json!(18);
+        value["nextCursor"] = serde_json::json!("opaque");
         let page = parse(value, 10, 20).unwrap();
-        assert_eq!(
-            page.coverage,
-            IntervalsCoverage::Window {
-                end: 18,
-                assigned: true
-            }
-        );
+        assert_eq!((page.end, page.assigned), (18, true));
         assert_eq!(page.intervals, vec![(10, 15)], "touching runs merge");
     }
 
     #[test]
-    fn a_window_without_assigned_counts_as_unassigned() {
+    fn an_unassigned_peer_is_reported() {
         let mut value = body(serde_json::json!([]));
-        value["range"] = serde_json::json!({"start": 10, "end": 20});
+        value["assigned"] = serde_json::json!(false);
         let page = parse(value, 10, 20).unwrap();
-        assert_eq!(
-            page.coverage,
-            IntervalsCoverage::Window {
-                end: 20,
-                assigned: false
-            }
-        );
+        assert_eq!((page.end, page.assigned), (20, false));
     }
 
     #[test]
     fn untrusted_answers_are_rejected() {
-        let mut wrong_slot = body(serde_json::json!([]));
-        wrong_slot["slotIndex"] = serde_json::json!(1);
-        let mut wrong_type = body(serde_json::json!([]));
-        wrong_type["chunkType"] = serde_json::json!("Entropy");
-        let mut wrong_start = body(serde_json::json!([]));
-        wrong_start["range"] = serde_json::json!({"start": 11, "end": 20});
-        let mut past_end = body(serde_json::json!([]));
-        past_end["range"] = serde_json::json!({"start": 10, "end": 21});
-        let mut outside = body(serde_json::json!([{"start": 5, "end": 12}]));
-        outside["range"] = serde_json::json!({"start": 10, "end": 20});
-        let unordered = body(serde_json::json!([{"start": 8, "end": 9}, {"start": 2, "end": 3}]));
-        let inverted = body(serde_json::json!([{"start": 9, "end": 8}]));
+        let with = |field: &str, value: serde_json::Value| {
+            let mut answer = body(serde_json::json!([{"start": 12, "end": 14}]));
+            answer[field] = value;
+            answer
+        };
         for (name, value) in [
-            ("wrong slot", wrong_slot),
-            ("wrong chunk type", wrong_type),
-            ("range starts elsewhere", wrong_start),
-            ("range past the window", past_end),
-            ("run outside the window", outside),
-            ("runs out of order", unordered),
-            ("inverted run", inverted),
+            ("wrong slot", with("slotIndex", 1.into())),
+            ("wrong chunk type", with("chunkType", "ENTROPY".into())),
+            ("unassigned with intervals", with("assigned", false.into())),
+            ("scan ends before the window", with("scannedEnd", 9.into())),
+            ("scan ends past the window", with("scannedEnd", 21.into())),
+            ("run past the scanned end", with("scannedEnd", 13.into())),
+            (
+                "run outside the window",
+                body(serde_json::json!([{"start": 5, "end": 12}])),
+            ),
+            (
+                "runs out of order",
+                body(serde_json::json!([{"start": 18, "end": 19}, {"start": 12, "end": 13}])),
+            ),
+            (
+                "inverted run",
+                body(serde_json::json!([{"start": 19, "end": 18}])),
+            ),
         ] {
             assert!(
                 matches!(
@@ -942,6 +911,7 @@ mod tests {
             );
         }
     }
+
     /// Serve one canned answer to a request that carries a body, and hand
     /// back the request line and the body. Reading the whole body first
     /// keeps the close from resetting the client mid-request.
@@ -1003,7 +973,7 @@ mod tests {
 
     fn persisted_answer(slot_index: usize, assigned: bool, persisted: &[u32]) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
-            "ledger": "ThirtyDay",
+            "ledgerId": 20,
             "slotIndex": slot_index,
             "assigned": assigned,
             "persisted": persisted,
@@ -1027,9 +997,12 @@ mod tests {
             .unwrap();
 
         let (line, body) = request.await.unwrap();
-        assert_eq!(line, "POST /v1/storage/persisted/ThirtyDay/3 HTTP/1.1");
-        let sent: Vec<PersistedQueryEntry> = serde_json::from_slice(&body).unwrap();
-        assert_eq!(sent, asked);
+        assert_eq!(
+            line,
+            "POST /v1/storage/ledgers/20/slots/3/persisted HTTP/1.1"
+        );
+        let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent, serde_json::json!({"items": asked}));
         assert_eq!(persisted, vec![5, 7], "ascending, only what was attested");
     }
 
@@ -1059,7 +1032,7 @@ mod tests {
         let asked = query(&[1, 2, 3]);
         let mut wrong_ledger: serde_json::Value =
             serde_json::from_slice(&persisted_answer(0, true, &[1])).unwrap();
-        wrong_ledger["ledger"] = serde_json::json!("Submit");
+        wrong_ledger["ledgerId"] = serde_json::json!(21);
         for (name, body) in [
             ("wrong ledger", serde_json::to_vec(&wrong_ledger).unwrap()),
             ("wrong slot", persisted_answer(1, true, &[1])),

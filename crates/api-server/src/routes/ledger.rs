@@ -1,6 +1,9 @@
 use crate::ApiState;
 use crate::error::ApiError;
 use crate::extract::{Json, Path, Query};
+use crate::pagination::{
+    OffsetRoute, PAGE_CURSOR_VERSION, PageCursor, decode_cursor, encode_cursor,
+};
 use crate::routes::parse_ledger_id;
 use actix_web::web::Data;
 use irys_database::{block_header_by_hash, database, db::IrysDatabaseExt as _};
@@ -10,45 +13,100 @@ use irys_types::{
     DataLedger, DataTransactionHeader, DataTransactionLedger, H256, IrysAddress, IrysBlockHeader,
     LedgerChunkOffset,
     partition::PartitionAssignment,
-    serialization::{optional_string_u64, string_u64},
+    partition_packing::PartitionPacking,
+    serialization::{option_u64_stringify, string_u64},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerSummary {
     miner_address: String,
-    ledger_type: DataLedger,
-    assignment_count: usize,
+    ledger_id: u32,
+    assignment_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "format",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    rename_all_fields = "camelCase"
+)]
+pub enum HttpPartitionPacking {
+    Sha256Matrix { iterations: u32 },
+}
+
+impl From<PartitionPacking> for HttpPartitionPacking {
+    fn from(packing: PartitionPacking) -> Self {
+        match packing {
+            PartitionPacking::Sha256Matrix { iterations } => Self::Sha256Matrix { iterations },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpPartitionAssignment {
+    pub partition_hash: H256,
+    pub miner_address: IrysAddress,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot_index: Option<u32>,
+    pub packing: HttpPartitionPacking,
+}
+
+impl From<PartitionAssignment> for HttpPartitionAssignment {
+    fn from(assignment: PartitionAssignment) -> Self {
+        Self {
+            partition_hash: assignment.partition_hash,
+            miner_address: assignment.miner_address,
+            ledger_id: assignment.ledger_id,
+            slot_index: assignment.slot_index.map(count),
+            packing: assignment.packing.into(),
+        }
+    }
+}
+
+/// Slot, partition and replica counts stay far below the limit, so they are
+/// JSON integers. Slot indexes are bounded by the slot count.
+fn count(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// As [`count`], for values held as `u64`.
+fn saturating_u32(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PartitionAssignmentsResponse {
     miner_address: String,
-    assignments: Vec<PartitionAssignment>,
+    assignments: Vec<HttpPartitionAssignment>,
     #[serde(with = "string_u64")]
     epoch_height: u64,
     assignment_status: AssignmentStatus,
     hash_analysis: HashAnalysis,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, Eq, PartialEq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AssignmentStatus {
     FullyAssigned,
-    PartiallyAssigned { assigned: usize, total: usize },
+    PartiallyAssigned,
     Unassigned,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HashAnalysis {
-    total_hashes: usize,
-    unique_hashes: usize,
-    zero_hashes: usize,
-    duplicate_hashes: Vec<String>,
+    total_hashes: u32,
+    unique_hashes: u32,
+    zero_hashes: u32,
+    /// Partition hashes listed more than once, ascending.
+    duplicate_hashes: Vec<H256>,
 }
 
 fn get_canonical_epoch_snapshot(
@@ -58,56 +116,53 @@ fn get_canonical_epoch_snapshot(
 }
 
 fn analyze_partition_hashes(assignments: &[PartitionAssignment]) -> HashAnalysis {
-    let total_hashes = assignments.len();
-    let mut hash_counts: HashMap<H256, usize> = HashMap::new();
-    let mut zero_hashes = 0;
-
+    let mut hash_counts: BTreeMap<H256, usize> = BTreeMap::new();
     for assignment in assignments {
-        if assignment.partition_hash == H256::zero() {
-            zero_hashes += 1;
-        }
         *hash_counts.entry(assignment.partition_hash).or_insert(0) += 1;
     }
 
-    let unique_hashes = hash_counts.len();
-    let duplicate_hashes: Vec<String> = hash_counts
-        .iter()
-        .filter(|&(_, &count)| count > 1)
-        .map(|(hash, count)| format!("{hash:?} ({count}x)"))
-        .collect();
-
     HashAnalysis {
-        total_hashes,
-        unique_hashes,
-        zero_hashes,
-        duplicate_hashes,
+        total_hashes: count(assignments.len()),
+        unique_hashes: count(hash_counts.len()),
+        zero_hashes: count(hash_counts.get(&H256::zero()).copied().unwrap_or(0)),
+        duplicate_hashes: hash_counts
+            .into_iter()
+            .filter(|(_, seen)| *seen > 1)
+            .map(|(hash, _)| hash)
+            .collect(),
     }
 }
 
-fn determine_assignment_status(
-    node_assignments: &[PartitionAssignment],
-    _epoch_snapshot: &irys_domain::EpochSnapshot,
-    _node_address: irys_types::IrysAddress,
-) -> AssignmentStatus {
-    if node_assignments.is_empty() {
-        return AssignmentStatus::Unassigned;
-    }
-
-    // Check if all assigned hashes are non-zero and valid
-    let assigned_count = node_assignments
+/// An assignment with a zero partition hash is not assigned yet. The counts
+/// are in [`HashAnalysis`].
+fn determine_assignment_status(assignments: &[PartitionAssignment]) -> AssignmentStatus {
+    let assigned = assignments
         .iter()
         .filter(|a| a.partition_hash != H256::zero())
         .count();
-
-    if assigned_count == node_assignments.len() && assigned_count > 0 {
-        AssignmentStatus::FullyAssigned
-    } else if assigned_count > 0 {
-        AssignmentStatus::PartiallyAssigned {
-            assigned: assigned_count,
-            total: node_assignments.len(),
-        }
-    } else {
+    if assigned == 0 {
         AssignmentStatus::Unassigned
+    } else if assigned == assignments.len() {
+        AssignmentStatus::FullyAssigned
+    } else {
+        AssignmentStatus::PartiallyAssigned
+    }
+}
+
+fn partition_assignments_response(
+    miner_address: IrysAddress,
+    epoch_height: u64,
+    assignments: Vec<PartitionAssignment>,
+) -> PartitionAssignmentsResponse {
+    PartitionAssignmentsResponse {
+        miner_address: miner_address.to_string(),
+        epoch_height,
+        assignment_status: determine_assignment_status(&assignments),
+        hash_analysis: analyze_partition_hashes(&assignments),
+        assignments: assignments
+            .into_iter()
+            .map(HttpPartitionAssignment::from)
+            .collect(),
     }
 }
 
@@ -115,20 +170,20 @@ fn count_assignments_by_ledger_type(
     miner_address: IrysAddress,
     partition_assignments: &[PartitionAssignment],
     ledger_type: DataLedger,
-) -> Result<usize, ApiError> {
-    let count = partition_assignments
+) -> Result<u32, ApiError> {
+    let assignment_count = partition_assignments
         .iter()
         .filter(|pa| pa.ledger_id == Some(ledger_type.into()))
         .count();
 
-    if count == 0 {
+    if assignment_count == 0 {
         return Err(ApiError::LedgerNotFound {
             miner_address,
             ledger_type,
         });
     }
 
-    Ok(count)
+    Ok(count(assignment_count))
 }
 
 fn filter_assignments_by_ledger_type(
@@ -153,107 +208,74 @@ fn filter_assignments_by_ledger_type(
 
 #[expect(clippy::unused_async)]
 async fn get_ledger_summary(
-    miner_address: Path<IrysAddress>,
+    miner_address: IrysAddress,
     app_state: Data<ApiState>,
     ledger_type: DataLedger,
 ) -> Result<Json<LedgerSummary>, ApiError> {
     let partition_assignments = {
         let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
-        epoch_snapshot.get_partition_assignments(*miner_address)
+        epoch_snapshot.get_partition_assignments(miner_address)
     };
 
     let assignment_count =
-        count_assignments_by_ledger_type(*miner_address, &partition_assignments, ledger_type)?;
+        count_assignments_by_ledger_type(miner_address, &partition_assignments, ledger_type)?;
 
     Ok(Json(LedgerSummary {
         miner_address: miner_address.to_string(),
-        ledger_type,
+        ledger_id: ledger_type.get_id(),
         assignment_count,
     }))
 }
 
-pub async fn get_submit_summary(
-    miner_address: Path<IrysAddress>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerMinerPath {
+    ledger_id: u32,
+    miner_address: IrysAddress,
+}
+
+pub async fn get_miner_summary(
+    path: Path<LedgerMinerPath>,
     app_state: Data<ApiState>,
 ) -> Result<Json<LedgerSummary>, ApiError> {
-    get_ledger_summary(miner_address, app_state, DataLedger::Submit).await
+    let ledger = parse_ledger_id(path.ledger_id)?;
+    get_ledger_summary(path.miner_address, app_state, ledger).await
 }
 
-pub async fn get_publish_summary(
-    miner_address: Path<IrysAddress>,
-    app_state: Data<ApiState>,
-) -> Result<Json<LedgerSummary>, ApiError> {
-    get_ledger_summary(miner_address, app_state, DataLedger::Publish).await
-}
-
-#[expect(clippy::unused_async)]
-async fn get_partition_assignments(
-    miner_address: Path<IrysAddress>,
-    app_state: Data<ApiState>,
-    ledger_type: DataLedger,
-) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
-    let (filtered_assignments, epoch_height) = {
-        let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
-        let all_assignments = epoch_snapshot.get_partition_assignments(*miner_address);
-        let filtered =
-            filter_assignments_by_ledger_type(*miner_address, all_assignments, ledger_type)?;
-        (filtered, epoch_snapshot.epoch_height)
-    };
-
-    let assignment_status = determine_assignment_status(
-        &filtered_assignments,
-        &get_canonical_epoch_snapshot(&app_state),
-        *miner_address,
-    );
-    let hash_analysis = analyze_partition_hashes(&filtered_assignments);
-
-    Ok(Json(PartitionAssignmentsResponse {
-        miner_address: miner_address.to_string(),
-        assignments: filtered_assignments,
-        epoch_height,
-        assignment_status,
-        hash_analysis,
-    }))
-}
-
-pub async fn get_submit_assignments(
-    miner_address: Path<IrysAddress>,
+pub async fn get_ledger_assignments(
+    path: Path<LedgerMinerPath>,
     app_state: Data<ApiState>,
 ) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
-    get_partition_assignments(miner_address, app_state, DataLedger::Submit).await
-}
-
-pub async fn get_publish_assignments(
-    miner_address: Path<IrysAddress>,
-    app_state: Data<ApiState>,
-) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
-    get_partition_assignments(miner_address, app_state, DataLedger::Publish).await
+    let ledger = parse_ledger_id(path.ledger_id)?;
+    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
+    let assignments = filter_assignments_by_ledger_type(
+        path.miner_address,
+        epoch_snapshot.get_partition_assignments(path.miner_address),
+        ledger,
+    )?;
+    Ok(Json(partition_assignments_response(
+        path.miner_address,
+        epoch_snapshot.epoch_height,
+        assignments,
+    )))
 }
 
 pub async fn get_all_assignments(
-    state: Data<ApiState>,
-    miner_address: Path<IrysAddress>,
+    app_state: Data<ApiState>,
+    path: Path<MinerPath>,
 ) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
-    let (partition_assignments, epoch_height) = {
-        let epoch_snapshot = get_canonical_epoch_snapshot(&state);
-        let assignments = epoch_snapshot.get_partition_assignments(*miner_address);
-        (assignments, epoch_snapshot.epoch_height)
-    };
+    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
+    Ok(Json(partition_assignments_response(
+        path.miner_address,
+        epoch_snapshot.epoch_height,
+        epoch_snapshot.get_partition_assignments(path.miner_address),
+    )))
+}
 
-    let assignment_status = determine_assignment_status(
-        &partition_assignments,
-        &get_canonical_epoch_snapshot(&state),
-        *miner_address,
-    );
-    let hash_analysis = analyze_partition_hashes(&partition_assignments);
-
-    Ok(Json(PartitionAssignmentsResponse {
-        miner_address: miner_address.to_string(),
-        assignments: partition_assignments,
-        epoch_height,
-        assignment_status,
-        hash_analysis,
-    }))
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinerPath {
+    miner_address: IrysAddress,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -263,8 +285,8 @@ pub struct EpochInfoResponse {
     current_epoch: u64,
     #[serde(with = "string_u64")]
     epoch_block_height: u64,
-    total_active_partitions: usize,
-    unassigned_partitions: usize,
+    total_active_partitions: u32,
+    unassigned_partitions: u32,
 }
 
 pub async fn get_current_epoch(
@@ -275,74 +297,178 @@ pub async fn get_current_epoch(
     Ok(Json(EpochInfoResponse {
         current_epoch: epoch_snapshot.epoch_height,
         epoch_block_height: epoch_snapshot.epoch_block.height,
-        total_active_partitions: epoch_snapshot.all_active_partitions.len(),
-        unassigned_partitions: epoch_snapshot.unassigned_partitions.len(),
+        total_active_partitions: count(epoch_snapshot.all_active_partitions.len()),
+        unassigned_partitions: count(epoch_snapshot.unassigned_partitions.len()),
     }))
 }
 
-/// Network-wide roster from the canonical epoch snapshot.
-/// Capacity (no ledger slot) is separate from data-ledger assignments;
-/// unassigned partitions (active but owned by no miner, e.g. after an
-/// unpledge) are bare hashes. The three arrays together cover every active
-/// partition the epoch knows about.
-#[derive(Serialize, Deserialize, Debug)]
+const DEFAULT_EPOCH_ASSIGNMENTS_LIMIT: u64 = 100;
+const MAX_EPOCH_ASSIGNMENTS_LIMIT: u64 = 1_000;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    rename_all_fields = "camelCase"
+)]
+pub enum EpochPartitionAssignmentItem {
+    Data {
+        #[serde(flatten)]
+        assignment: HttpPartitionAssignment,
+    },
+    Capacity {
+        #[serde(flatten)]
+        assignment: HttpPartitionAssignment,
+    },
+    Unassigned {
+        partition_hash: H256,
+    },
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EpochAssignmentsQuery {
+    limit: Option<u64>,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
-pub struct EpochPartitionAssignmentsResponse {
+pub struct EpochPartitionAssignmentsPage {
     #[serde(with = "string_u64")]
     pub epoch_height: u64,
     #[serde(with = "string_u64")]
     pub epoch_block_height: u64,
-    pub assignments: Vec<PartitionAssignment>,
-    pub capacity_assignments: Vec<PartitionAssignment>,
-    pub unassigned_partitions: Vec<H256>,
+    pub items: Vec<EpochPartitionAssignmentItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
-/// Consensus-only projection; all rosters are hash-ascending (BTreeMap order
-/// for the assignment maps, an explicit sort for the insertion-ordered
-/// unassigned list). No ledger filter.
-fn build_epoch_partition_assignments(
+fn epoch_partition_assignment_items(
     epoch_snapshot: &irys_domain::EpochSnapshot,
-) -> EpochPartitionAssignmentsResponse {
+) -> Vec<EpochPartitionAssignmentItem> {
+    let mut items = Vec::with_capacity(
+        epoch_snapshot.partition_assignments.data_partitions.len()
+            + epoch_snapshot
+                .partition_assignments
+                .capacity_partitions
+                .len()
+            + epoch_snapshot.unassigned_partitions.len(),
+    );
+    for assignment in epoch_snapshot
+        .partition_assignments
+        .data_partitions
+        .values()
+    {
+        items.push(EpochPartitionAssignmentItem::Data {
+            assignment: (*assignment).into(),
+        });
+    }
+    for assignment in epoch_snapshot
+        .partition_assignments
+        .capacity_partitions
+        .values()
+    {
+        items.push(EpochPartitionAssignmentItem::Capacity {
+            assignment: (*assignment).into(),
+        });
+    }
     let mut unassigned_partitions = epoch_snapshot.unassigned_partitions.clone();
     unassigned_partitions.sort_unstable();
-    EpochPartitionAssignmentsResponse {
+    items.extend(
+        unassigned_partitions
+            .into_iter()
+            .map(|partition_hash| EpochPartitionAssignmentItem::Unassigned { partition_hash }),
+    );
+    items
+}
+
+fn build_epoch_partition_assignments_page(
+    epoch_snapshot: &irys_domain::EpochSnapshot,
+    query: &EpochAssignmentsQuery,
+) -> Result<EpochPartitionAssignmentsPage, ApiError> {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_EPOCH_ASSIGNMENTS_LIMIT)
+        .clamp(1, MAX_EPOCH_ASSIGNMENTS_LIMIT);
+    let start = match query.cursor.as_deref() {
+        Some(cursor) => match decode_cursor::<PageCursor>(cursor)?.require_current_version()? {
+            PageCursor::EpochAssignments {
+                epoch_height,
+                next_index,
+                ..
+            } => {
+                if epoch_height != epoch_snapshot.epoch_height {
+                    return Err(ApiError::CursorExpired {
+                        err: "cursor names an earlier epoch".to_owned(),
+                    });
+                }
+                usize::try_from(next_index).map_err(|error| ApiError::CursorInvalid {
+                    err: format!("cursor index does not fit this server: {error}"),
+                })?
+            }
+            PageCursor::Offset { .. } => {
+                return Err(ApiError::CursorInvalid {
+                    err: "cursor belongs to another route".to_owned(),
+                });
+            }
+        },
+        None => 0,
+    };
+    let all_items = epoch_partition_assignment_items(epoch_snapshot);
+    if start > all_items.len() {
+        return Err(ApiError::CursorInvalid {
+            err: "cursor is past the epoch roster".to_owned(),
+        });
+    }
+    let limit = usize::try_from(limit).map_err(|error| ApiError::Internal {
+        err: format!("epoch assignment limit does not fit usize: {error}"),
+    })?;
+    let total_items = all_items.len();
+    let end = start.saturating_add(limit).min(total_items);
+    let items = all_items
+        .into_iter()
+        .skip(start)
+        .take(end - start)
+        .collect();
+    let next_cursor = if end < total_items {
+        Some(encode_cursor(&PageCursor::EpochAssignments {
+            version: PAGE_CURSOR_VERSION,
+            epoch_height: epoch_snapshot.epoch_height,
+            next_index: u64::try_from(end).map_err(|error| ApiError::Internal {
+                err: format!("epoch assignment cursor index does not fit u64: {error}"),
+            })?,
+        })?)
+    } else {
+        None
+    };
+    Ok(EpochPartitionAssignmentsPage {
         epoch_height: epoch_snapshot.epoch_height,
         epoch_block_height: epoch_snapshot.epoch_block.height,
-        assignments: epoch_snapshot
-            .partition_assignments
-            .data_partitions
-            .values()
-            .copied()
-            .collect(),
-        capacity_assignments: epoch_snapshot
-            .partition_assignments
-            .capacity_partitions
-            .values()
-            .copied()
-            .collect(),
-        unassigned_partitions,
-    }
+        items,
+        next_cursor,
+    })
 }
 
 pub async fn get_current_partition_assignments(
     app_state: Data<ApiState>,
-) -> Result<Json<EpochPartitionAssignmentsResponse>, ApiError> {
+    query: Query<EpochAssignmentsQuery>,
+) -> Result<Json<EpochPartitionAssignmentsPage>, ApiError> {
     let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
-    Ok(Json(build_epoch_partition_assignments(&epoch_snapshot)))
+    build_epoch_partition_assignments_page(&epoch_snapshot, &query).map(Json)
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EpochLedgerEntry {
     ledger_id: u32,
-    #[serde(with = "optional_string_u64")]
+    #[serde(with = "option_u64_stringify", skip_serializing_if = "Option::is_none")]
     epoch_length: Option<u64>,
-    num_slots: usize,
-    #[serde(with = "string_u64")]
-    num_partitions_per_slot: u64,
+    num_slots: u32,
+    num_partitions_per_slot: u32,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EpochLatestResponse {
     #[serde(with = "string_u64")]
@@ -351,8 +477,8 @@ pub struct EpochLatestResponse {
     epoch_block_height: u64,
     #[serde(with = "string_u64")]
     num_blocks_in_epoch: u64,
-    total_active_partitions: usize,
-    unassigned_partitions: usize,
+    total_active_partitions: u32,
+    unassigned_partitions: u32,
     ledgers: Vec<EpochLedgerEntry>,
 }
 
@@ -367,16 +493,16 @@ fn build_epoch_latest_response(
         current_epoch,
         epoch_block_height,
         num_blocks_in_epoch: ledgers.num_blocks_in_epoch(),
-        total_active_partitions,
-        unassigned_partitions,
+        total_active_partitions: count(total_active_partitions),
+        unassigned_partitions: count(unassigned_partitions),
         ledgers: ledgers
             .ledger_meta()
             .into_iter()
             .map(|meta| EpochLedgerEntry {
                 ledger_id: meta.ledger_id,
                 epoch_length: meta.epoch_length,
-                num_slots: meta.num_slots,
-                num_partitions_per_slot: meta.num_partitions_per_slot,
+                num_slots: count(meta.num_slots),
+                num_partitions_per_slot: saturating_u32(meta.num_partitions_per_slot),
             })
             .collect(),
     }
@@ -405,7 +531,7 @@ pub struct PartitionReplica {
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerSlotDetailResponse {
-    slot_index: usize,
+    slot_index: u32,
     is_expired: bool,
     #[serde(with = "string_u64")]
     last_height: u64,
@@ -416,20 +542,20 @@ pub struct LedgerSlotDetailResponse {
 #[serde(rename_all = "camelCase")]
 pub struct EpochLedgerSummaryResponse {
     ledger_id: u32,
-    #[serde(with = "optional_string_u64")]
+    #[serde(with = "option_u64_stringify", skip_serializing_if = "Option::is_none")]
     epoch_length: Option<u64>,
     #[serde(with = "string_u64")]
     num_blocks_in_epoch: u64,
-    #[serde(with = "string_u64")]
-    num_partitions_per_slot: u64,
-    num_slots: usize,
-    capacity_head: Option<usize>,
+    num_partitions_per_slot: u32,
+    num_slots: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capacity_head: Option<u32>,
     #[serde(with = "string_u64")]
     chain_height: u64,
     #[serde(with = "string_u64")]
     total_chunks: u64,
-    write_head: usize,
-    expiry_frontier: usize,
+    write_head: u32,
+    expiry_frontier: u32,
 }
 
 /// `capacity_head`/`num_slots`/`expiry_frontier` are epoch-granular (slots
@@ -455,21 +581,17 @@ fn build_epoch_ledger_summary_response(
         err: "ledger is not currently active".to_owned(),
     })?;
 
-    let num_slots = meta.num_slots;
-    let write_head =
-        usize::try_from(tip_total_chunks / num_chunks_in_partition).unwrap_or(usize::MAX);
-
     Ok(EpochLedgerSummaryResponse {
         ledger_id: meta.ledger_id,
         epoch_length: meta.epoch_length,
         num_blocks_in_epoch: ledgers.num_blocks_in_epoch(),
-        num_partitions_per_slot: meta.num_partitions_per_slot,
-        num_slots,
-        capacity_head: num_slots.checked_sub(1),
+        num_partitions_per_slot: saturating_u32(meta.num_partitions_per_slot),
+        num_slots: count(meta.num_slots),
+        capacity_head: meta.num_slots.checked_sub(1).map(count),
         chain_height,
         total_chunks: tip_total_chunks,
-        write_head,
-        expiry_frontier: ledgers.expiry_frontier_for(ledger),
+        write_head: saturating_u32(tip_total_chunks / num_chunks_in_partition),
+        expiry_frontier: count(ledgers.expiry_frontier_for(ledger)),
     })
 }
 
@@ -477,9 +599,7 @@ pub async fn get_epoch_ledger_summary(
     app_state: Data<ApiState>,
     ledger_id: Path<u32>,
 ) -> Result<Json<EpochLedgerSummaryResponse>, ApiError> {
-    let ledger = DataLedger::try_from(*ledger_id).map_err(|_| ApiError::InvalidLedger {
-        err: format!("unknown ledger id: {}", *ledger_id),
-    })?;
+    let ledger = parse_ledger_id(*ledger_id)?;
 
     // One lock: the epoch snapshot and the canonical tip header must come
     // from the same consistent block_tree view. chain_height and
@@ -505,9 +625,10 @@ pub async fn get_epoch_ledger_summary(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LedgerSlotPath {
     ledger_id: u32,
-    slot_number: usize,
+    slot_index: u32,
 }
 
 /// The only route that resolves `partitions[].minerAddress` — the
@@ -516,21 +637,23 @@ fn build_ledger_slot_response(
     ledgers: &irys_database::Ledgers,
     partition_assignments: &irys_domain::PartitionAssignments,
     ledger: DataLedger,
-    slot_number: usize,
+    slot_index: u32,
 ) -> Result<LedgerSlotDetailResponse, ApiError> {
-    let meta = ledgers.ledger_meta_for(ledger).ok_or(ApiError::ErrNoId {
-        id: ledger.to_string(),
-        err: "ledger is not currently active".to_owned(),
-    })?;
-
-    if slot_number >= meta.num_slots {
+    if ledgers.ledger_meta_for(ledger).is_none() {
         return Err(ApiError::ErrNoId {
-            id: slot_number.to_string(),
-            err: "slot number out of range".to_owned(),
+            id: ledger.to_string(),
+            err: "ledger is not currently active".to_owned(),
         });
     }
 
-    let slot = &ledgers.get_slots(ledger)[slot_number];
+    let slots = ledgers.get_slots(ledger);
+    let slot = usize::try_from(slot_index)
+        .ok()
+        .and_then(|index| slots.get(index))
+        .ok_or_else(|| ApiError::ErrNoId {
+            id: slot_index.to_string(),
+            err: format!("the ledger has {} slots", slots.len()),
+        })?;
     let partitions = slot
         .partitions
         .iter()
@@ -545,7 +668,7 @@ fn build_ledger_slot_response(
         .collect();
 
     Ok(LedgerSlotDetailResponse {
-        slot_index: slot_number,
+        slot_index,
         is_expired: slot.is_expired,
         last_height: slot.last_height,
         partitions,
@@ -556,22 +679,20 @@ pub async fn get_ledger_slot(
     app_state: Data<ApiState>,
     path: Path<LedgerSlotPath>,
 ) -> Result<Json<LedgerSlotDetailResponse>, ApiError> {
-    let ledger = DataLedger::try_from(path.ledger_id).map_err(|_| ApiError::InvalidLedger {
-        err: format!("unknown ledger id: {}", path.ledger_id),
-    })?;
+    let ledger = parse_ledger_id(path.ledger_id)?;
     let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
     let response = build_ledger_slot_response(
         &epoch_snapshot.ledgers,
         &epoch_snapshot.partition_assignments,
         ledger,
-        path.slot_number,
+        path.slot_index,
     )?;
     Ok(Json(response))
 }
 
 // === Ledger offset → transaction attribution ===
 
-/// Response for the `/ledger/{ledger_id}/offset/{ledger_offset}/tx` endpoints.
+/// Internal attribution result shared by the current and legacy endpoints.
 ///
 /// Attributes a canonical ledger chunk offset to the data transaction that
 /// owns it, using the block index and canonical block headers — chain
@@ -614,6 +735,54 @@ pub struct LedgerOffsetTxResponse {
     pub chunks_in_tx: u64,
 }
 
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpLedgerOffsetTxResponse {
+    pub ledger_id: u32,
+    #[serde(with = "string_u64")]
+    pub ledger_offset: u64,
+    pub slot_index: u32,
+    #[serde(with = "string_u64")]
+    pub slot_offset: u64,
+    #[serde(with = "string_u64")]
+    pub block_height: u64,
+    pub block_hash: H256,
+    #[serde(with = "string_u64")]
+    pub block_start_offset: u64,
+    #[serde(with = "string_u64")]
+    pub block_end_offset: u64,
+    pub tx_id: H256,
+    pub data_root: H256,
+    pub tx_index: u32,
+    #[serde(with = "string_u64")]
+    pub tx_start_offset: u64,
+    #[serde(with = "string_u64")]
+    pub tx_end_offset: u64,
+    #[serde(with = "string_u64")]
+    pub chunks_in_tx: u64,
+}
+
+impl From<LedgerOffsetTxResponse> for HttpLedgerOffsetTxResponse {
+    fn from(response: LedgerOffsetTxResponse) -> Self {
+        Self {
+            ledger_id: response.ledger_id,
+            ledger_offset: response.ledger_offset,
+            slot_index: saturating_u32(response.slot_index),
+            slot_offset: response.slot_offset,
+            block_height: response.block_height,
+            block_hash: response.block_hash,
+            block_start_offset: response.block_start_offset,
+            block_end_offset: response.block_end_offset,
+            tx_id: response.tx_id,
+            data_root: response.data_root,
+            tx_index: response.tx_index,
+            tx_start_offset: response.tx_start_offset,
+            tx_end_offset: response.tx_end_offset,
+            chunks_in_tx: response.chunks_in_tx,
+        }
+    }
+}
+
 /// One unique tx whose `[txStartOffset, txEndOffset)` overlaps a `/txs`
 /// window. Same fields as [`LedgerOffsetTxResponse`] minus the dummy query
 /// offset (`ledgerOffset` / `slotOffset`).
@@ -621,9 +790,7 @@ pub struct LedgerOffsetTxResponse {
 #[serde(rename_all = "camelCase")]
 pub struct LedgerTxRangeItem {
     pub ledger_id: u32,
-    pub ledger: DataLedger,
-    #[serde(with = "string_u64")]
-    pub slot_index: u64,
+    pub slot_index: u32,
     #[serde(with = "string_u64")]
     pub block_height: u64,
     pub block_hash: H256,
@@ -645,52 +812,68 @@ pub struct LedgerTxRangeItem {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerOffsetTxsResponse {
-    pub txs: Vec<LedgerTxRangeItem>,
+    pub items: Vec<LedgerTxRangeItem>,
+    /// The range as absolute ledger offsets, also on the slot route.
+    #[serde(with = "string_u64")]
+    pub from: u64,
+    #[serde(with = "string_u64")]
+    pub to: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
-/// Max txs a `/txs` range query may return. Combined with the one-partition
-/// window cap so a client cannot dump the whole Submit ledger: a partition
-/// can still hold one tx per chunk.
-const MAX_LEDGER_TX_RANGE: usize = 10_000;
+const DEFAULT_LEDGER_TX_PAGE_LIMIT: u64 = 100;
+const MAX_LEDGER_TX_PAGE_LIMIT: u64 = 1_000;
+const MAX_LEDGER_TX_SCAN_OFFSETS: u64 = 10_000;
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LedgerOffsetPath {
     ledger_id: u32,
-    ledger_offset: u64,
+    offset: u64,
 }
 
 pub async fn get_tx_by_ledger_offset(
     state: Data<ApiState>,
     path: Path<LedgerOffsetPath>,
+) -> Result<Json<HttpLedgerOffsetTxResponse>, ApiError> {
+    let ledger = parse_ledger_id(path.ledger_id)?;
+    let geometry = get_canonical_epoch_snapshot(&state).geometry();
+    Ok(Json(
+        resolve_tx_by_ledger_offset(&state, geometry, ledger, path.offset)?.into(),
+    ))
+}
+
+pub async fn get_legacy_tx_by_ledger_offset(
+    state: Data<ApiState>,
+    path: Path<LedgerOffsetPath>,
 ) -> Result<Json<LedgerOffsetTxResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
     let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    Ok(Json(resolve_tx_by_ledger_offset(
-        &state,
-        geometry,
-        ledger,
-        path.ledger_offset,
-    )?))
+    resolve_tx_by_ledger_offset(&state, geometry, ledger, path.offset).map(Json)
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SlotOffsetPath {
     ledger_id: u32,
-    slot_index: u64,
-    slot_offset: u64,
+    slot_index: u32,
+    offset: u64,
 }
 
 pub async fn get_tx_by_slot_offset(
     state: Data<ApiState>,
     path: Path<SlotOffsetPath>,
-) -> Result<Json<LedgerOffsetTxResponse>, ApiError> {
+) -> Result<Json<HttpLedgerOffsetTxResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
     let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    let ledger_offset =
-        slot_to_ledger_offset(path.slot_index, path.slot_offset, geometry.partition_chunks)
-            .map_err(|err| ApiError::RangeInvalid { err })?;
+    let ledger_offset = slot_to_ledger_offset(
+        path.slot_index.into(),
+        path.offset,
+        geometry.partition_chunks,
+    )
+    .map_err(|err| ApiError::RangeInvalid { err })?;
     resolve_tx_by_ledger_offset(&state, geometry, ledger, ledger_offset)
-        .map(Json)
         .map_err(|err| match err {
             // Restate not-found errors in the client's slot coordinates — the
             // absolute offset in the inner message never appeared in the
@@ -699,28 +882,34 @@ pub async fn get_tx_by_slot_offset(
                 id,
                 err: format!(
                     "{err} (requested slot {}, slot offset {})",
-                    path.slot_index, path.slot_offset
+                    path.slot_index, path.offset
                 ),
             },
             other => other,
         })
+        .map(|response| Json(HttpLedgerOffsetTxResponse::from(response)))
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LedgerIdPath {
     ledger_id: u32,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LedgerSlotIndexPath {
     ledger_id: u32,
-    slot_index: u64,
+    slot_index: u32,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LedgerTxRangeQuery {
     from: u64,
     to: u64,
+    limit: Option<u64>,
+    cursor: Option<String>,
 }
 
 pub async fn get_txs_by_ledger_offset_range(
@@ -730,9 +919,15 @@ pub async fn get_txs_by_ledger_offset_range(
 ) -> Result<Json<LedgerOffsetTxsResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
     let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    Ok(Json(resolve_txs_by_ledger_range(
-        &state, geometry, ledger, query.from, query.to,
-    )?))
+    build_ledger_txs_page(
+        &state,
+        geometry,
+        ledger,
+        None,
+        OffsetRoute::LedgerTransactions,
+        &query,
+    )
+    .map(Json)
 }
 
 pub async fn get_txs_by_slot_offset_range(
@@ -743,24 +938,150 @@ pub async fn get_txs_by_slot_offset_range(
     let ledger = parse_ledger_id(path.ledger_id)?;
     let geometry = get_canonical_epoch_snapshot(&state).geometry();
     let (from, to) = slot_range_to_ledger_range(
-        path.slot_index,
+        path.slot_index.into(),
         query.from,
         query.to,
         geometry.partition_chunks,
     )
     .map_err(|err| ApiError::RangeInvalid { err })?;
-    resolve_txs_by_ledger_range(&state, geometry, ledger, from, to)
-        .map(Json)
-        .map_err(|err| match err {
-            ApiError::ErrNoId { id, err } => ApiError::ErrNoId {
-                id,
-                err: format!(
-                    "{err} (requested slot {}, slot offsets [{}, {}))",
-                    path.slot_index, query.from, query.to
-                ),
-            },
-            other => other,
+    let resolved_query = LedgerTxRangeQuery {
+        from,
+        to,
+        limit: query.limit,
+        cursor: query.cursor.clone(),
+    };
+    build_ledger_txs_page(
+        &state,
+        geometry,
+        ledger,
+        Some(path.slot_index),
+        OffsetRoute::LedgerSlotTransactions,
+        &resolved_query,
+    )
+    .map_err(|err| match err {
+        ApiError::ErrNoId { id, err } => ApiError::ErrNoId {
+            id,
+            err: format!(
+                "{err} (requested slot {}, slot offsets [{}, {}))",
+                path.slot_index, query.from, query.to
+            ),
+        },
+        other => other,
+    })
+    .map(Json)
+}
+
+fn build_ledger_txs_page(
+    state: &ApiState,
+    geometry: PartitionGeometry,
+    ledger: DataLedger,
+    slot_index: Option<u32>,
+    route: OffsetRoute,
+    query: &LedgerTxRangeQuery,
+) -> Result<LedgerOffsetTxsResponse, ApiError> {
+    if query.to < query.from {
+        return Err(ApiError::RangeInvalid {
+            err: format!(
+                "query parameter `to` ({}) must be at least `from` ({})",
+                query.to, query.from
+            ),
+        });
+    }
+    let page_start = match query.cursor.as_deref() {
+        Some(cursor) => match decode_cursor::<PageCursor>(cursor)?.require_current_version()? {
+            PageCursor::Offset {
+                route: cursor_route,
+                ledger_id,
+                slot_index: cursor_slot,
+                range_start,
+                range_end,
+                next_offset,
+                partition_hash: None,
+                chunk_type: None,
+                ..
+            } if cursor_route == route
+                && ledger_id == Some(ledger.get_id())
+                && cursor_slot == slot_index
+                && range_start == query.from
+                && range_end == query.to =>
+            {
+                next_offset
+            }
+            _ => {
+                return Err(ApiError::CursorInvalid {
+                    err: "cursor does not match this route and range".to_owned(),
+                });
+            }
+        },
+        None => query.from,
+    };
+    if page_start < query.from || page_start > query.to {
+        return Err(ApiError::CursorInvalid {
+            err: "cursor offset is outside the requested range".to_owned(),
+        });
+    }
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LEDGER_TX_PAGE_LIMIT)
+        .clamp(1, MAX_LEDGER_TX_PAGE_LIMIT);
+    let scan_span = geometry
+        .partition_chunks
+        .clamp(1, MAX_LEDGER_TX_SCAN_OFFSETS);
+    let scan_end = page_start.saturating_add(scan_span).min(query.to);
+    let resumed = query.cursor.is_some();
+    let scan = resolve_txs_by_ledger_range(state, geometry, ledger, page_start, scan_end, resumed)?;
+    let limit = usize::try_from(limit).map_err(|error| ApiError::Internal {
+        err: format!("ledger transaction page limit does not fit usize: {error}"),
+    })?;
+    let (items, next_offset) =
+        cut_ledger_txs_page(scan, resumed.then_some(page_start), scan_end, limit);
+    let next_cursor = next_offset
+        .filter(|next| *next < query.to)
+        .map(|next_offset| {
+            encode_cursor(&PageCursor::Offset {
+                version: PAGE_CURSOR_VERSION,
+                route,
+                ledger_id: Some(ledger.get_id()),
+                partition_hash: None,
+                slot_index,
+                range_start: query.from,
+                range_end: query.to,
+                next_offset,
+                chunk_type: None,
+            })
         })
+        .transpose()?;
+    Ok(LedgerOffsetTxsResponse {
+        items,
+        from: query.from,
+        to: query.to,
+        next_cursor,
+    })
+}
+
+/// Items of one page and the offset the next page starts at, if the scan did
+/// not reach the end of the ledger.
+///
+/// A scan span can end inside a transaction. That transaction is on the page
+/// where the span first meets it, so a page resumed at `resumed_at` drops
+/// transactions that start before it.
+fn cut_ledger_txs_page(
+    scan: LedgerRangeScan,
+    resumed_at: Option<u64>,
+    scan_end: u64,
+    limit: usize,
+) -> (Vec<LedgerTxRangeItem>, Option<u64>) {
+    let mut items = scan.txs;
+    if let Some(page_start) = resumed_at {
+        items.retain(|item| item.tx_start_offset >= page_start);
+    }
+    let next_offset = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(|item| item.tx_end_offset)
+    } else {
+        (scan.scanned_end == scan_end).then_some(scan_end)
+    };
+    (items, next_offset)
 }
 
 fn internal(msg: impl Into<String>) -> ApiError {
@@ -932,7 +1253,8 @@ fn resolve_tx_by_ledger_offset(
 /// Lists unique txs whose `[txStart, txEnd)` overlaps `[from, to)`. Starts at
 /// `block_bounds_in_tx(from)` and walks subsequent index blocks until `to`.
 ///
-/// `from` beyond the frontier is 404 (same as the point lookup). `to` past
+/// `from` beyond the frontier is 404 (same as the point lookup), or no rows
+/// when `resumed`: a page before this one answered for the range. `to` past
 /// the frontier is clamped. Empty `[from, from)` is 200 with no rows.
 fn resolve_txs_by_ledger_range(
     state: &ApiState,
@@ -940,7 +1262,8 @@ fn resolve_txs_by_ledger_range(
     ledger: DataLedger,
     from: u64,
     to: u64,
-) -> Result<LedgerOffsetTxsResponse, ApiError> {
+    resumed: bool,
+) -> Result<LedgerRangeScan, ApiError> {
     let consensus = &state.config.consensus;
     let chunk_size = consensus.chunk_size;
     let num_chunks_in_partition = geometry.partition_chunks;
@@ -949,7 +1272,10 @@ fn resolve_txs_by_ledger_range(
         .map_err(|err| ApiError::RangeInvalid { err })?;
 
     if from == to {
-        return Ok(LedgerOffsetTxsResponse { txs: vec![] });
+        return Ok(LedgerRangeScan {
+            txs: vec![],
+            scanned_end: from,
+        });
     }
 
     state
@@ -965,7 +1291,7 @@ fn resolve_txs_by_ledger_range(
                 ) {
                     Ok(bounds) => bounds,
                     Err(e) => {
-                        let first_lookup = txs.is_empty() && cursor == from;
+                        let first_lookup = cursor == from && !resumed;
                         match &e {
                             BlockBoundsError::OffsetBeyondFrontier { .. } if !first_lookup => {
                                 break;
@@ -1000,14 +1326,6 @@ fn resolve_txs_by_ledger_range(
                 };
 
                 for attr in overlapping {
-                    if txs.len() >= MAX_LEDGER_TX_RANGE {
-                        return Ok(Err(ApiError::TooManyItems {
-                            limit: MAX_LEDGER_TX_RANGE as u64,
-                            err: format!(
-                                "Range [{from}, {to}) matches more than {MAX_LEDGER_TX_RANGE} transactions; narrow `from`/`to`"
-                            ),
-                        }));
-                    }
                     match ledger_tx_range_item(ledger, num_chunks_in_partition, &bounds, attr) {
                         Ok(item) => txs.push(item),
                         Err(e) => return Ok(Err(e)),
@@ -1022,9 +1340,17 @@ fn resolve_txs_by_ledger_range(
                 }
                 cursor = bounds.end_chunk_offset;
             }
-            Ok(Ok(LedgerOffsetTxsResponse { txs }))
+            Ok(Ok(LedgerRangeScan {
+                txs,
+                scanned_end: cursor.min(to),
+            }))
         })
         .map_err(|e| internal(format!("Database read failed: {e}")))?
+}
+
+struct LedgerRangeScan {
+    txs: Vec<LedgerTxRangeItem>,
+    scanned_end: u64,
 }
 
 fn ledger_tx_range_item(
@@ -1041,8 +1367,7 @@ fn ledger_tx_range_item(
     };
     Ok(LedgerTxRangeItem {
         ledger_id: ledger.get_id(),
-        ledger,
-        slot_index: attr.tx_start_offset / num_chunks_in_partition,
+        slot_index: saturating_u32(attr.tx_start_offset / num_chunks_in_partition),
         block_height: bounds.height,
         block_hash: bounds.block_hash,
         block_start_offset: bounds.start_chunk_offset,
@@ -1303,6 +1628,45 @@ mod tests {
     }
 
     #[test]
+    fn a_transaction_across_a_scan_seam_is_listed_once() {
+        let item = |start: u64, end: u64| LedgerTxRangeItem {
+            ledger_id: 1,
+            slot_index: 0,
+            block_height: 1,
+            block_hash: H256::zero(),
+            block_start_offset: 0,
+            block_end_offset: 30,
+            tx_id: H256::from_low_u64_be(start),
+            data_root: H256::zero(),
+            tx_index: 0,
+            tx_start_offset: start,
+            tx_end_offset: end,
+            chunks_in_tx: end - start,
+        };
+        let scan = |txs, scanned_end| LedgerRangeScan { txs, scanned_end };
+        let starts = |items: &[LedgerTxRangeItem]| {
+            items.iter().map(|i| i.tx_start_offset).collect::<Vec<_>>()
+        };
+
+        let (first, next) =
+            cut_ledger_txs_page(scan(vec![item(0, 4), item(4, 12)], 10), None, 10, 5);
+        assert_eq!((starts(&first), next), (vec![0, 4], Some(10)));
+        let (second, next) = cut_ledger_txs_page(
+            scan(vec![item(4, 12), item(12, 14), item(14, 15)], 20),
+            Some(10),
+            20,
+            1,
+        );
+        assert_eq!(
+            (starts(&second), next),
+            (vec![12], Some(14)),
+            "the transaction that crosses offset 10 is not repeated"
+        );
+        let (last, next) = cut_ledger_txs_page(scan(vec![item(14, 15)], 15), Some(14), 24, 1);
+        assert_eq!((starts(&last), next), (vec![14], None), "the ledger ends");
+    }
+
+    #[test]
     fn build_epoch_latest_response_maps_ledgers_and_perm_epoch_length() {
         let mut ledgers = make_test_ledgers(Some(3));
         ledgers[DataLedger::Publish].allocate_slots(2, 1);
@@ -1356,7 +1720,7 @@ mod tests {
         #[case] assignment_ledger: DataLedger,
         #[case] query_ledger: DataLedger,
         #[case] num_assignments: usize,
-        #[case] expected: Result<usize, ()>,
+        #[case] expected: Result<u32, ()>,
     ) {
         let miner = IrysAddress::ZERO;
         let assignments: Vec<PartitionAssignment> = (0..num_assignments)
@@ -1478,189 +1842,62 @@ mod tests {
     }
 
     #[test]
-    fn epoch_assignments_cover_every_data_ledger_and_exclude_capacity() {
-        // All data ledger ids pass through (incl. Cascade + unknown 42); capacity separate.
+    fn epoch_assignments_page_has_one_ordered_typed_items_list() {
         let data = vec![
-            ledger_assignment(1, DataLedger::Publish.get_id(), 0),
             ledger_assignment(2, DataLedger::Submit.get_id(), 0),
-            ledger_assignment(3, DataLedger::OneYear.get_id(), 0),
-            ledger_assignment(4, DataLedger::ThirtyDay.get_id(), 1),
-            ledger_assignment(5, 42, 3),
+            ledger_assignment(1, DataLedger::Publish.get_id(), 0),
         ];
-        let capacity = vec![capacity_assignment(6), capacity_assignment(7)];
+        let capacity = vec![capacity_assignment(3)];
         let mut snapshot = snapshot_with_assignments(&data, &capacity);
-        // Insertion-ordered in the snapshot; the response sorts by hash.
-        snapshot.unassigned_partitions = vec![nonzero_hash(9), nonzero_hash(8)];
-
-        let response = build_epoch_partition_assignments(&snapshot);
-
-        assert_eq!(response.assignments.len(), data.len());
-        for expected_ledger in [0, 1, 10, 20, 42] {
-            assert!(
-                response
-                    .assignments
-                    .iter()
-                    .any(|a| a.ledger_id == Some(expected_ledger)),
-                "ledger {expected_ledger} missing from the roster"
-            );
-        }
-        for cap in &capacity {
-            assert!(
-                !response
-                    .assignments
-                    .iter()
-                    .any(|a| a.partition_hash == cap.partition_hash),
-                "capacity partition {} must not appear in the roster",
-                cap.partition_hash
-            );
-        }
-        assert_eq!(response.capacity_assignments, capacity);
-        // Unassigned partitions (no miner, no slot) are bare hashes, sorted,
-        // and never mix into the assignment arrays.
-        assert_eq!(
-            response.unassigned_partitions,
-            vec![nonzero_hash(8), nonzero_hash(9)]
-        );
-    }
-
-    #[test]
-    fn epoch_assignments_are_ordered_by_partition_hash() {
-        // Scrambled insert order; BTreeMap yields ascending hash in both arrays.
-        let data = vec![
-            ledger_assignment(9, 1, 0),
-            ledger_assignment(3, 0, 0),
-            ledger_assignment(7, 20, 0),
-            ledger_assignment(1, 10, 0),
-        ];
-        let capacity = vec![capacity_assignment(8), capacity_assignment(2)];
-        let snapshot = snapshot_with_assignments(&data, &capacity);
-
-        let response = build_epoch_partition_assignments(&snapshot);
-
-        let hashes: Vec<H256> = response
-            .assignments
-            .iter()
-            .map(|a| a.partition_hash)
-            .collect();
-        assert_eq!(
-            hashes,
-            vec![
-                nonzero_hash(1),
-                nonzero_hash(3),
-                nonzero_hash(7),
-                nonzero_hash(9)
-            ]
-        );
-        let capacity_hashes: Vec<H256> = response
-            .capacity_assignments
-            .iter()
-            .map(|a| a.partition_hash)
-            .collect();
-        assert_eq!(capacity_hashes, vec![nonzero_hash(2), nonzero_hash(8)]);
-    }
-
-    #[test]
-    fn epoch_assignments_empty_when_no_data_partitions() {
-        let snapshot = snapshot_with_assignments(&[], &[capacity_assignment(1)]);
-
-        let response = build_epoch_partition_assignments(&snapshot);
-
-        assert!(response.assignments.is_empty());
-        assert_eq!(response.capacity_assignments.len(), 1);
-        let json = serde_json::to_value(&response).unwrap();
-        assert_eq!(json["assignments"], serde_json::json!([]));
-        assert_eq!(json["epochHeight"], "9");
-
-        let empty = build_epoch_partition_assignments(&snapshot_with_assignments(&[], &[]));
-        let json = serde_json::to_value(&empty).unwrap();
-        assert_eq!(json["assignments"], serde_json::json!([]));
-        assert_eq!(json["capacityAssignments"], serde_json::json!([]));
-        assert_eq!(json["unassignedPartitions"], serde_json::json!([]));
-    }
-
-    #[test]
-    fn epoch_assignments_metadata_comes_from_the_snapshot() {
-        let mut snapshot = snapshot_with_assignments(&[ledger_assignment(1, 0, 0)], &[]);
-        snapshot.epoch_height = 9;
-        snapshot.epoch_block.height = 1080;
-
-        let response = build_epoch_partition_assignments(&snapshot);
-
-        assert_eq!(response.epoch_height, 9);
-        assert_eq!(response.epoch_block_height, 1080);
-    }
-
-    #[test]
-    fn epoch_assignments_serialization_contract() {
-        let response = EpochPartitionAssignmentsResponse {
-            epoch_height: 9,
-            epoch_block_height: 1080,
-            assignments: vec![PartitionAssignment {
-                partition_hash: nonzero_hash(1),
-                miner_address: IrysAddress::ZERO,
-                ledger_id: Some(DataLedger::OneYear.get_id()),
-                slot_index: Some(2),
-                packing: irys_types::partition_packing::PartitionPacking::legacy(
-                    &irys_types::ConsensusConfig::testing(),
-                ),
-            }],
-            capacity_assignments: vec![capacity_assignment(3)],
-            unassigned_partitions: vec![nonzero_hash(4)],
-        };
-
-        let json = serde_json::to_value(&response).unwrap();
-
-        // Outer camelCase + string u64s; nested PartitionAssignment stays snake_case.
+        snapshot.unassigned_partitions = vec![nonzero_hash(5), nonzero_hash(4)];
+        let page = build_epoch_partition_assignments_page(
+            &snapshot,
+            &EpochAssignmentsQuery {
+                limit: Some(u64::MAX),
+                cursor: None,
+            },
+        )
+        .unwrap();
+        let json = serde_json::to_value(page).unwrap();
         assert_eq!(json["epochHeight"], "9");
         assert_eq!(json["epochBlockHeight"], "1080");
-        let row = &json["assignments"][0];
-        assert!(row["partition_hash"].is_string());
-        assert!(row["miner_address"].is_string());
-        assert_eq!(row["ledger_id"], 10);
-        assert_eq!(row["slot_index"], 2);
-        // Consensus fields only — no storage/chunk/peer leakage.
-        let mut keys: Vec<&String> = row.as_object().unwrap().keys().collect();
-        keys.sort();
+        let kinds: Vec<_> = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["kind"].as_str().unwrap())
+            .collect();
         assert_eq!(
-            keys,
-            [
-                "ledger_id",
-                "miner_address",
-                "packing",
-                "partition_hash",
-                "slot_index"
-            ]
+            kinds,
+            ["DATA", "DATA", "CAPACITY", "UNASSIGNED", "UNASSIGNED"]
         );
-        assert_eq!(row["packing"]["format"], "sha256Matrix");
-        assert_eq!(
-            row["packing"]["iterations"],
-            irys_types::ConsensusConfig::testing().entropy_packing_iterations
-        );
-        // Capacity: same shape; nulls are present (not omitted).
-        let capacity_row = &json["capacityAssignments"][0];
-        assert!(capacity_row["partition_hash"].is_string());
-        assert!(capacity_row["miner_address"].is_string());
-        assert!(capacity_row["ledger_id"].is_null());
-        assert!(capacity_row["slot_index"].is_null());
-        let mut capacity_keys: Vec<&String> = capacity_row.as_object().unwrap().keys().collect();
-        capacity_keys.sort();
-        assert_eq!(
-            capacity_keys,
-            [
-                "ledger_id",
-                "miner_address",
-                "packing",
-                "partition_hash",
-                "slot_index"
-            ]
-        );
-        assert_eq!(capacity_row["packing"]["format"], "sha256Matrix");
-        assert_eq!(
-            capacity_row["packing"]["iterations"],
-            irys_types::ConsensusConfig::testing().entropy_packing_iterations
-        );
-        // Unassigned entries are bare hash strings, not assignment objects.
-        assert!(json["unassignedPartitions"][0].is_string());
+        let data_item = &json["items"][0];
+        assert!(data_item.get("partitionHash").is_some());
+        assert_eq!(data_item["slotIndex"], 0);
+        let capacity_item = &json["items"][2];
+        assert!(capacity_item.get("ledgerId").is_none());
+        assert!(capacity_item.get("slotIndex").is_none());
+        assert!(json.get("nextCursor").is_none());
+    }
+
+    #[test]
+    fn epoch_assignment_cursor_expires_when_the_epoch_changes() {
+        let snapshot = snapshot_with_assignments(&[ledger_assignment(1, 0, 0)], &[]);
+        let cursor = encode_cursor(&PageCursor::EpochAssignments {
+            version: PAGE_CURSOR_VERSION,
+            epoch_height: snapshot.epoch_height - 1,
+            next_index: 0,
+        })
+        .unwrap();
+        let error = build_epoch_partition_assignments_page(
+            &snapshot,
+            &EpochAssignmentsQuery {
+                limit: None,
+                cursor: Some(cursor),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, ApiError::CursorExpired { .. }));
     }
 
     // === Ledger slot detail ===
@@ -2141,7 +2378,6 @@ mod tests {
     fn ledger_tx_range_item_omits_query_offset_fields() {
         let item = LedgerTxRangeItem {
             ledger_id: 1,
-            ledger: DataLedger::Submit,
             slot_index: 0,
             block_height: 157_860,
             block_hash: H256::from([1; 32]),
@@ -2161,7 +2397,7 @@ mod tests {
         assert_eq!(json["txEndOffset"], "130");
         assert_eq!(json["chunksInTx"], "3");
         assert_eq!(json["txIndex"], 2);
-        assert_eq!(json["slotIndex"], "0");
+        assert_eq!(json["slotIndex"], 0);
     }
 
     #[test]
@@ -2207,12 +2443,12 @@ mod tests {
             "expected quoted epochLength for Some(3) in {epoch_json_with_ledgers}"
         );
         assert!(
-            epoch_json_with_ledgers.contains("\"numPartitionsPerSlot\":\"2\""),
-            "expected quoted numPartitionsPerSlot in {epoch_json_with_ledgers}"
+            epoch_json_with_ledgers.contains("\"numPartitionsPerSlot\":2"),
+            "expected a plain numPartitionsPerSlot in {epoch_json_with_ledgers}"
         );
         assert!(
-            epoch_json_with_ledgers.contains("\"epochLength\":null"),
-            "expected null epochLength for None in {epoch_json_with_ledgers}"
+            !epoch_json_with_ledgers.contains("\"epochLength\":null"),
+            "expected absent epochLength for None in {epoch_json_with_ledgers}"
         );
     }
 
@@ -2298,7 +2534,7 @@ mod tests {
         assert_eq!(json["ledgerId"], DataLedger::Submit as u32);
         assert_eq!(json["epochLength"], "5");
         assert_eq!(json["numBlocksInEpoch"], "10");
-        assert_eq!(json["numPartitionsPerSlot"], "1");
+        assert_eq!(json["numPartitionsPerSlot"], 1);
         assert_eq!(json["numSlots"], 3);
         assert_eq!(json["capacityHead"], 2);
         // chainHeight and totalChunks are u64 -> quoted JSON strings
@@ -2337,7 +2573,7 @@ mod tests {
             expiry_frontier: 0,
         };
         let json = serde_json::to_value(&no_slots).unwrap();
-        assert!(json["capacityHead"].is_null());
-        assert!(json["epochLength"].is_null());
+        assert!(json.get("capacityHead").is_none());
+        assert!(json.get("epochLength").is_none());
     }
 }

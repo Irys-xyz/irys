@@ -10,7 +10,7 @@
 //! bad data. Coverage is unknown unless every assignee gave a usable answer,
 //! and unknown always means "probe as before".
 
-use crate::chunk_fetcher::{ChunkFetchError, ChunkFetcher, DataIntervalsPage, IntervalsCoverage};
+use crate::chunk_fetcher::{ChunkFetchError, ChunkFetcher, DataIntervalsPage, INTERVAL_PAGE_LIMIT};
 use irys_types::IrysAddress;
 use std::{
     collections::HashMap,
@@ -35,18 +35,13 @@ const HINT_MIN_WINDOW_CHUNKS: u32 = 1 << 14;
 /// later is picked up.
 const HINT_REFRESH: Duration = Duration::from_secs(60);
 
-/// Refresh interval for an older peer's full list. Each one is a walk of the
-/// peer's whole interval map and up to 64 MiB on the wire.
-const HINT_FULL_LIST_REFRESH: Duration = Duration::from_secs(5 * 60);
-
 /// Oldest answer kept in use while its refreshes fail.
 const HINT_MAX_STALE: Duration = Duration::from_secs(5 * 60);
 
 /// A complete windowed answer with fewer intervals than this grows the next
-/// window. A quarter of [`HINT_MAX_PAGES`] full pages, at the server's
-/// 32,768 intervals per page, so a window that only just fit is not grown
-/// into one that will be cut.
-const HINT_GROW_BELOW_INTERVALS: usize = 32_768 * HINT_MAX_PAGES / 4;
+/// window. A quarter of [`HINT_MAX_PAGES`] full pages, so a window that only
+/// just fit is not grown into one that will be cut.
+const HINT_GROW_BELOW_INTERVALS: usize = INTERVAL_PAGE_LIMIT * HINT_MAX_PAGES / 4;
 
 /// Shortest gap between two fetches for one peer when the scan has moved near
 /// the edge of its window.
@@ -61,11 +56,11 @@ const HINT_RETRY_AFTER_FAILURE: Duration = Duration::from_secs(60);
 const HINT_FETCH_TIMEOUT: Duration =
     Duration::from_secs(HINT_PAGE_TIMEOUT.as_secs() * HINT_MAX_PAGES as u64 + 60);
 
-/// Per-page request timeout. An older peer sends its whole list in one page.
-pub(crate) const HINT_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-page request timeout.
+pub(crate) const HINT_PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Most pages read for one window. The window halves when this is not enough.
-pub(crate) const HINT_MAX_PAGES: usize = 16;
+pub(crate) const HINT_MAX_PAGES: usize = 64;
 
 /// Offsets this close to the write head are always probed. A peer's map lags
 /// chunks that migrated after it answered.
@@ -94,12 +89,9 @@ struct Known {
     fetched_at: Instant,
     /// A later window could answer below `covers.0`.
     extendable_low: bool,
-    /// A later window could answer above `covers.1`. False for a full list,
-    /// and when the frontier margin cut the answer: asking again would be cut
-    /// the same way.
+    /// A later window could answer above `covers.1`. False when the
+    /// frontier margin cut the answer: asking again would be cut the same way.
     extendable_high: bool,
-    /// An older peer ignored the window and sent its whole list.
-    full_list: bool,
     /// Do not fetch again before this. Set when a refresh failed and this
     /// older answer was kept.
     next_attempt: Option<Instant>,
@@ -170,13 +162,8 @@ impl PeerHint {
                 if known.next_attempt.is_some_and(|next| now < next) {
                     return false;
                 }
-                let refresh = if known.full_list {
-                    HINT_FULL_LIST_REFRESH
-                } else {
-                    HINT_REFRESH
-                };
                 let age = now.saturating_duration_since(known.fetched_at);
-                age >= refresh || (age >= HINT_MIN_REFETCH && near_edge(known))
+                age >= HINT_REFRESH || (age >= HINT_MIN_REFETCH && near_edge(known))
             }
         }
     }
@@ -278,10 +265,8 @@ impl AssigneeIntervals {
                 });
             }
             // While the scan window reaches the head it answers for the head
-            // band too. So does a full list from an older peer: fetching it
-            // again for the head window would download the same list twice.
-            let scan_is_full_list = state.scan.known().is_some_and(|known| known.full_list);
-            if end < head_window.1 && !scan_is_full_list && state.head.due(now, |_| false) {
+            // band too.
+            if end < head_window.1 && state.head.due(now, |_| false) {
                 let seq = take_seq();
                 state.head.begin_fetch(seq, now);
                 planned.push(WindowFetch {
@@ -324,9 +309,8 @@ impl AssigneeIntervals {
         };
         if fetch.kind == WindowKind::Scan
             && let Ok(page) = &result
-            && let IntervalsCoverage::Window { end, .. } = page.coverage
         {
-            if end < fetch.end {
+            if page.end < fetch.end {
                 state.window = (state.window / 2).max(HINT_MIN_WINDOW_CHUNKS);
             } else if page.intervals.len() < HINT_GROW_BELOW_INTERVALS {
                 state.window = state.window.saturating_mul(2).min(HINT_WINDOW_CHUNKS);
@@ -478,7 +462,6 @@ impl AssigneeIntervals {
             fetched_at: now,
             extendable_low: false,
             extendable_high: false,
-            full_list: false,
             next_attempt: None,
         });
         match kind {
@@ -561,9 +544,8 @@ fn near_window_edge(known: &Known, cursor: u32, window: u32, reverse: bool) -> b
     }
 }
 
-/// A usable answer, or `None` when it must leave the peer unknown: an empty
-/// full list (which an unassigned older peer also returns), an unassigned
-/// window, or a span entirely inside the frontier margin.
+/// A usable answer, or `None` when it must leave the peer unknown: an unassigned
+/// peer, or a span entirely inside the frontier margin.
 fn into_known(
     page: DataIntervalsPage,
     window_start: u32,
@@ -572,19 +554,10 @@ fn into_known(
     now: Instant,
 ) -> Option<Known> {
     let settled_end = head.checked_sub(frontier_margin)?;
-    let full_list = matches!(page.coverage, IntervalsCoverage::FullList);
-    let (covers, extendable_low, extendable_high) = match page.coverage {
-        IntervalsCoverage::FullList if page.intervals.is_empty() => return None,
-        IntervalsCoverage::FullList => ((0, settled_end), false, false),
-        IntervalsCoverage::Window {
-            assigned: false, ..
-        } => return None,
-        IntervalsCoverage::Window { end, .. } => (
-            (window_start, end.min(settled_end)),
-            window_start > 0,
-            end < settled_end,
-        ),
-    };
+    if !page.assigned {
+        return None;
+    }
+    let covers = (window_start, page.end.min(settled_end));
     if covers.0 > covers.1 {
         return None;
     }
@@ -598,9 +571,8 @@ fn into_known(
         covers,
         data,
         fetched_at: now,
-        extendable_low,
-        extendable_high,
-        full_list,
+        extendable_low: window_start > 0,
+        extendable_high: page.end < settled_end,
         next_attempt: None,
     })
 }
@@ -620,39 +592,25 @@ pub(crate) async fn fetch_window(
         .fetch_data_intervals(slot_index, start, end, api_addr, timeout)
         .await?;
     for _ in 1..HINT_MAX_PAGES {
-        let IntervalsCoverage::Window {
-            end: covered,
-            assigned: true,
-        } = page.coverage
-        else {
-            break;
-        };
-        if covered >= end {
+        if !page.assigned || page.end >= end {
             break;
         }
         let Ok(next) = fetcher
-            .fetch_data_intervals(slot_index, covered + 1, end, api_addr, timeout)
+            .fetch_data_intervals(slot_index, page.end + 1, end, api_addr, timeout)
             .await
         else {
             break;
         };
-        let IntervalsCoverage::Window {
-            end: next_end,
-            assigned: true,
-        } = next.coverage
-        else {
+        if !next.assigned {
             break;
-        };
+        }
         for run in next.intervals {
             match page.intervals.last_mut() {
                 Some(last) if last.1.checked_add(1) == Some(run.0) => last.1 = run.1,
                 _ => page.intervals.push(run),
             }
         }
-        page.coverage = IntervalsCoverage::Window {
-            end: next_end,
-            assigned: true,
-        };
+        page.end = next.end;
     }
     Ok(page)
 }
@@ -668,14 +626,8 @@ mod tests {
     fn window(intervals: Vec<(u32, u32)>, end: u32, assigned: bool) -> DataIntervalsPage {
         DataIntervalsPage {
             intervals,
-            coverage: IntervalsCoverage::Window { end, assigned },
-        }
-    }
-
-    fn full(intervals: Vec<(u32, u32)>) -> DataIntervalsPage {
-        DataIntervalsPage {
-            intervals,
-            coverage: IntervalsCoverage::FullList,
+            end,
+            assigned,
         }
     }
 
@@ -707,14 +659,14 @@ mod tests {
     }
 
     #[test]
-    fn a_full_list_splits_claimed_and_unclaimed_below_the_frontier() {
+    fn an_answer_splits_claimed_and_unclaimed_below_the_frontier() {
         let now = Instant::now();
         let mut hints = AssigneeIntervals::new(10);
         answer(
             &mut hints,
             peer(1),
             100,
-            Ok(full(vec![(20, 29), (60, 95)])),
+            Ok(window(vec![(20, 29), (60, 95)], 100, true)),
             now,
         );
 
@@ -732,15 +684,8 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_full_list_or_an_unassigned_window_stays_unknown() {
+    fn an_unassigned_window_stays_unknown() {
         let now = Instant::now();
-        let mut hints = AssigneeIntervals::new(0);
-        answer(&mut hints, peer(1), 100, Ok(full(vec![])), now);
-        assert_eq!(
-            hints.segments(&[peer(1)], 0, 50),
-            vec![(0, 50, Coverage::Unknown)]
-        );
-
         let mut hints = AssigneeIntervals::new(0);
         answer(
             &mut hints,
@@ -914,13 +859,13 @@ mod tests {
             "same window"
         );
 
-        hints.on_fetched(stale, 100, Ok(full(vec![(0, 99)])), retry);
+        hints.on_fetched(stale, 100, Ok(window(vec![(0, 99)], 100, true)), retry);
         assert_eq!(
             hints.segments(&[peer(1)], 0, 100),
             vec![(0, 100, Coverage::Unknown)],
             "the abandoned fetch's answer is ignored"
         );
-        hints.on_fetched(fresh, 100, Ok(full(vec![(0, 9)])), retry);
+        hints.on_fetched(fresh, 100, Ok(window(vec![(0, 9)], 100, true)), retry);
         assert_eq!(
             hints.segments(&[peer(1)], 0, 100)[0],
             (0, 9, Coverage::Claimed),
@@ -942,27 +887,6 @@ mod tests {
                 .len(),
             1,
             "due one refresh after the fetch began, not after it was answered"
-        );
-    }
-
-    /// An older peer's full list is refreshed every few minutes, not every
-    /// minute.
-    #[test]
-    fn a_full_list_is_refreshed_less_often() {
-        let now = Instant::now();
-        let mut hints = AssigneeIntervals::new(0);
-        let fetch = hints.plan_fetches(&[peer(1)], 100, 100, true, now)[0];
-        hints.on_fetched(fetch, 100, Ok(full(vec![(0, 9)])), now);
-        assert!(
-            hints
-                .plan_fetches(&[peer(1)], 100, 100, true, now + HINT_REFRESH)
-                .is_empty()
-        );
-        assert_eq!(
-            hints
-                .plan_fetches(&[peer(1)], 100, 100, true, now + HINT_FULL_LIST_REFRESH)
-                .len(),
-            1
         );
     }
 
@@ -1088,17 +1012,20 @@ mod tests {
     fn the_frontier_margin_does_not_trigger_refetches() {
         let now = Instant::now();
         let soon = now + HINT_MIN_REFETCH;
-        for page in [full(vec![(0, 9)]), window(vec![(0, 9)], 1_000, true)] {
-            let mut hints = AssigneeIntervals::new(100);
-            let planned = hints.plan_fetches(&[peer(1)], 1_000, 1_000, true, now);
-            hints.on_fetched(planned[0], 1_000, Ok(page), now);
-            assert!(
-                hints
-                    .plan_fetches(&[peer(1)], 1_000, 1_000, true, soon)
-                    .is_empty(),
-                "the cursor is in the frontier band, not past an extendable edge"
-            );
-        }
+        let mut hints = AssigneeIntervals::new(100);
+        let planned = hints.plan_fetches(&[peer(1)], 1_000, 1_000, true, now);
+        hints.on_fetched(
+            planned[0],
+            1_000,
+            Ok(window(vec![(0, 9)], 1_000, true)),
+            now,
+        );
+        assert!(
+            hints
+                .plan_fetches(&[peer(1)], 1_000, 1_000, true, soon)
+                .is_empty(),
+            "the cursor is in the frontier band, not past an extendable edge"
+        );
     }
 
     /// Once the scan is far below the head, a second window is fetched at
@@ -1130,28 +1057,6 @@ mod tests {
                 .plan_fetches(&[peer(1)], 1_000_000, head, true, now)
                 .is_empty(),
             "neither window is due again yet"
-        );
-    }
-
-    /// An older peer sends its whole list for the scan window. That already
-    /// covers the head band, so the head window is not fetched again.
-    #[test]
-    fn a_full_list_from_an_older_peer_is_not_fetched_twice() {
-        let now = Instant::now();
-        let head = 10_000_000;
-        let mut hints = AssigneeIntervals::new(0);
-        let first = hints.plan_fetches(&[peer(1)], 1_000_000, head, true, now);
-        assert_eq!(first.len(), 2, "nothing is known about the peer yet");
-        for fetch in first {
-            hints.on_fetched(fetch, head, Ok(full(vec![(0, 9)])), now);
-        }
-
-        let later = now + HINT_FULL_LIST_REFRESH;
-        let refresh = hints.plan_fetches(&[peer(1)], 1_000_000, head, true, later);
-        assert_eq!(
-            refresh.iter().map(|fetch| fetch.kind).collect::<Vec<_>>(),
-            vec![WindowKind::Scan],
-            "the full list answers for the head band"
         );
     }
 
@@ -1257,12 +1162,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page.intervals, vec![(0, 4), (8, 12), (25, 29)]);
-        assert_eq!(
-            page.coverage,
-            IntervalsCoverage::Window {
-                end: 29,
-                assigned: true
-            }
-        );
+        assert_eq!((page.end, page.assigned), (29, true));
     }
 }

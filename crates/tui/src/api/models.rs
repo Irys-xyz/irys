@@ -83,17 +83,9 @@ pub struct ChainHeight {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct StorageIntervalsResponse {
-    pub ledger: String,
-    pub slot_index: usize,
-    pub chunk_type: String,
-    pub intervals: Vec<ChunkInterval>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ChunkInterval {
-    pub start: u32,
-    pub end: u32,
+pub(crate) struct StorageChunkCountsResponse {
+    pub data_chunks: String,
+    pub packed_chunks: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -105,14 +97,6 @@ pub struct ChunkCounts {
 impl ChunkCounts {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn from_intervals(intervals: &[ChunkInterval]) -> u64 {
-        intervals
-            .iter()
-            .filter(|interval| interval.end >= interval.start)
-            .map(|interval| u64::from(interval.end) - u64::from(interval.start) + 1)
-            .sum()
     }
 }
 
@@ -265,24 +249,3 @@ pub struct BlockTreeForksResponse {
 
 // Re-export ConsensusConfig from irys_types as NodeConfig for compatibility
 pub use irys_types::config::ConsensusConfig as NodeConfig;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn from_intervals_skips_inverted_intervals_and_does_not_overflow() {
-        let intervals = [
-            ChunkInterval { start: 0, end: 9 },
-            ChunkInterval { start: 10, end: 5 },
-            ChunkInterval {
-                start: 0,
-                end: u32::MAX,
-            },
-        ];
-        assert_eq!(
-            ChunkCounts::from_intervals(&intervals),
-            10 + u64::from(u32::MAX) + 1
-        );
-    }
-}

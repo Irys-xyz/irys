@@ -1,16 +1,14 @@
-//! Integration tests for `GET /v1/epoch/current/partition-assignments`.
+//! Integration tests for `GET /v1/epochs/current/partition-assignments`.
 
 use crate::utils::IrysNodeTest;
 use actix_web::body::MessageBody;
 use actix_web::dev::{Service, ServiceResponse};
 use actix_web::http::StatusCode;
 use actix_web::test::{TestRequest, call_service, read_body_json};
+use irys_api_server::routes::ledger::HttpPartitionAssignment;
 use irys_config::submodules::StorageSubmodulesConfig;
 use irys_domain::EpochSnapshot;
-use irys_types::{
-    DataLedger, H256, NodeConfig, UnixTimestamp, hardfork_config::Cascade,
-    partition::PartitionAssignment,
-};
+use irys_types::{DataLedger, H256, NodeConfig, UnixTimestamp, hardfork_config::Cascade};
 
 async fn get_json<T, B>(app: &T, uri: &str) -> (StatusCode, serde_json::Value)
 where
@@ -24,9 +22,23 @@ where
     (status, read_body_json(resp).await)
 }
 
-fn assignment_rows(body: &serde_json::Value) -> Vec<PartitionAssignment> {
+fn assignment_rows(body: &serde_json::Value) -> Vec<HttpPartitionAssignment> {
     serde_json::from_value(body["assignments"].clone())
-        .expect("assignments should deserialize as PartitionAssignment rows")
+        .expect("assignments should deserialize as HTTP assignment rows")
+}
+
+fn roster_rows(body: &serde_json::Value, kind: &str) -> Vec<HttpPartitionAssignment> {
+    body["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .filter(|item| item["kind"] == kind)
+        .map(|item| {
+            let mut item = item.clone();
+            item.as_object_mut().unwrap().remove("kind");
+            serde_json::from_value(item).expect("HTTP assignment row")
+        })
+        .collect()
 }
 
 /// GETs the global roster and asserts it mirrors `snapshot` exactly:
@@ -35,12 +47,12 @@ fn assignment_rows(body: &serde_json::Value) -> Vec<PartitionAssignment> {
 async fn assert_roster_mirrors_snapshot<T, B>(
     app: &T,
     snapshot: &EpochSnapshot,
-) -> (Vec<PartitionAssignment>, Vec<PartitionAssignment>)
+) -> (Vec<HttpPartitionAssignment>, Vec<HttpPartitionAssignment>)
 where
     T: Service<actix_http::Request, Response = ServiceResponse<B>, Error = actix_web::Error>,
     B: MessageBody,
 {
-    let (_, body) = get_json(app, "/v1/epoch/current/partition-assignments").await;
+    let (_, body) = get_json(app, "/v1/epochs/current/partition-assignments").await;
 
     assert_eq!(
         body["epochHeight"].as_str(),
@@ -53,34 +65,39 @@ where
         "epochBlockHeight must be a string matching the canonical snapshot"
     );
 
-    let rows = assignment_rows(&body);
-    let expected: Vec<PartitionAssignment> = snapshot
+    let rows = roster_rows(&body, "DATA");
+    let expected: Vec<HttpPartitionAssignment> = snapshot
         .partition_assignments
         .data_partitions
         .values()
         .copied()
+        .map(HttpPartitionAssignment::from)
         .collect();
     assert_eq!(
         rows, expected,
         "global roster must mirror the canonical snapshot's data partitions"
     );
 
-    let capacity_rows: Vec<PartitionAssignment> =
-        serde_json::from_value(body["capacityAssignments"].clone())
-            .expect("capacityAssignments should deserialize as PartitionAssignment rows");
-    let expected_capacity: Vec<PartitionAssignment> = snapshot
+    let capacity_rows = roster_rows(&body, "CAPACITY");
+    let expected_capacity: Vec<HttpPartitionAssignment> = snapshot
         .partition_assignments
         .capacity_partitions
         .values()
         .copied()
+        .map(HttpPartitionAssignment::from)
         .collect();
     assert_eq!(
         capacity_rows, expected_capacity,
         "capacity roster must mirror the canonical snapshot's capacity partitions"
     );
 
-    let unassigned: Vec<H256> = serde_json::from_value(body["unassignedPartitions"].clone())
-        .expect("unassignedPartitions should deserialize as hashes");
+    let unassigned: Vec<H256> = body["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .filter(|item| item["kind"] == "UNASSIGNED")
+        .map(|item| serde_json::from_value(item["partitionHash"].clone()).unwrap())
+        .collect();
     let mut expected_unassigned = snapshot.unassigned_partitions.clone();
     expected_unassigned.sort_unstable();
     assert_eq!(
@@ -142,6 +159,18 @@ async fn heavy_epoch_partition_assignments_endpoint() -> eyre::Result<()> {
     }
 
     let (rows, capacity_rows) = assert_roster_mirrors_snapshot(&app, &snapshot).await;
+    let (_, first_page) = get_json(&app, "/v1/epochs/current/partition-assignments?limit=1").await;
+    assert_eq!(first_page["items"].as_array().unwrap().len(), 1);
+    let old_epoch_cursor = first_page["nextCursor"]
+        .as_str()
+        .expect("test roster has another item")
+        .to_owned();
+    let (_, second_page) = get_json(
+        &app,
+        &format!("/v1/epochs/current/partition-assignments?limit=1&cursor={old_epoch_cursor}"),
+    )
+    .await;
+    assert_eq!(second_page["items"].as_array().unwrap().len(), 1);
     assert!(
         rows.windows(2)
             .all(|pair| pair[0].partition_hash < pair[1].partition_hash),
@@ -183,9 +212,13 @@ async fn heavy_epoch_partition_assignments_endpoint() -> eyre::Result<()> {
     }
 
     // Per-miner generic view: all data ledgers + capacity.
-    let (_, miner_body) = get_json(&app, &format!("/v1/ledger/{miner}/assignments")).await;
+    let (_, miner_body) = get_json(&app, &format!("/v1/miners/{miner}/assignments")).await;
     let miner_rows = assignment_rows(&miner_body);
-    let miner_expected = snapshot.get_partition_assignments(miner);
+    let miner_expected: Vec<_> = snapshot
+        .get_partition_assignments(miner)
+        .into_iter()
+        .map(HttpPartitionAssignment::from)
+        .collect();
     assert_eq!(
         miner_rows, miner_expected,
         "generic per-miner endpoint must return the miner's data + capacity assignments"
@@ -204,32 +237,32 @@ async fn heavy_epoch_partition_assignments_endpoint() -> eyre::Result<()> {
     );
 
     // Submit/Publish views stay ledger-filtered; summary fields unchanged.
-    for (route, ledger) in [
-        ("submit", DataLedger::Submit),
-        ("publish", DataLedger::Publish),
-    ] {
-        let (_, filtered_body) =
-            get_json(&app, &format!("/v1/ledger/{route}/{miner}/assignments")).await;
+    for ledger in [DataLedger::Submit, DataLedger::Publish] {
+        let (_, filtered_body) = get_json(
+            &app,
+            &format!("/v1/ledgers/{}/miners/{miner}/assignments", ledger.get_id()),
+        )
+        .await;
         let filtered_rows = assignment_rows(&filtered_body);
         assert!(
             !filtered_rows.is_empty(),
-            "{route} view should have assignments"
+            "{ledger:?} view should have assignments"
         );
         assert!(
             filtered_rows
                 .iter()
                 .all(|a| a.ledger_id == Some(ledger.get_id())),
-            "{route} view must only contain {ledger:?} assignments"
+            "ledger view must only contain {ledger:?} assignments"
         );
         for field in ["minerAddress", "assignmentStatus", "hashAnalysis"] {
             assert!(
                 !filtered_body[field].is_null(),
-                "{route} view lost its {field} field"
+                "{ledger:?} view lost its {field} field"
             );
         }
     }
 
-    let (_, epoch_body) = get_json(&app, "/v1/epoch/current").await;
+    let (_, epoch_body) = get_json(&app, "/v1/epochs/current").await;
     assert_eq!(
         epoch_body["currentEpoch"].as_str(),
         Some(snapshot.epoch_height.to_string().as_str())
@@ -244,6 +277,16 @@ async fn heavy_epoch_partition_assignments_endpoint() -> eyre::Result<()> {
         "canonical epoch snapshot must advance past genesis"
     );
     assert_roster_mirrors_snapshot(&app, &next_snapshot).await;
+    let req = TestRequest::get()
+        .uri(&format!(
+            "/v1/epochs/current/partition-assignments?cursor={old_epoch_cursor}"
+        ))
+        .to_request();
+    assert_eq!(
+        call_service(&app, req).await.status(),
+        StatusCode::BAD_REQUEST,
+        "an epoch cursor must expire at the next epoch"
+    );
 
     node.stop().await;
     Ok(())

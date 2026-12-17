@@ -3,12 +3,17 @@ use crate::ApiState;
 pub mod capacity;
 use crate::error::{ADMISSION_SATURATED_RETRY_AFTER, ApiError};
 use crate::extract::{Json, Path, Query};
-use actix_web::web::{self, Data};
-use irys_actors::chunk_fetcher::{
-    MAX_PERSISTED_QUERY_ENTRIES, PersistedOffsetsResponse, PersistedQueryEntry,
+use crate::pagination::{
+    OffsetRoute, PAGE_CURSOR_VERSION, PageCursor, decode_cursor, encode_cursor,
 };
+use crate::routes::parse_ledger_id;
+use actix_web::web::{self, Data};
+use irys_actors::chunk_fetcher::{MAX_PERSISTED_QUERY_ENTRIES, PersistedQueryEntry};
 use irys_domain::{ChunkType, StorageModule};
-use irys_types::{DataCommitment, DataLedger, H256, PartitionChunkOffset, TxChunkOffset, ii};
+use irys_types::{
+    DataCommitment, DataLedger, H256, PartitionChunkOffset, TxChunkOffset, ii,
+    serialization::string_u64,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,36 +21,60 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Route path templates registered in [`crate::routes()`]. actix-web matches placeholders to
 /// `Path`-extracted struct fields by their serde-visible names; a mismatch rejects every
-/// request with a 404 ("missing field" in the body) before it reaches the handler. Keep the
-/// params structs below free of `#[serde(rename_all)]` so these snake_case placeholders stay
-/// correct — the camelCase JSON contract lives on the `*Response` structs.
-pub const INTERVALS_ROUTE: &str = "/storage/intervals/{ledger}/{slot_index}/{chunk_type}";
-pub const COUNTS_ROUTE: &str = "/storage/counts/{ledger}/{slot_index}";
+/// request before it reaches the handler. The fields' JSON names must match the placeholders.
+pub const INTERVALS_ROUTE: &str =
+    "/storage/ledgers/{ledgerId}/slots/{slotIndex}/intervals/{chunkType}";
+pub const COUNTS_ROUTE: &str = "/storage/ledgers/{ledgerId}/slots/{slotIndex}/counts";
 pub const PARTITION_INTERVALS_ROUTE: &str =
-    "/storage/partition/{partition_hash}/intervals/{chunk_type}";
+    "/storage/partitions/{partitionHash}/intervals/{chunkType}";
+pub const PERSISTED_ROUTE: &str = "/storage/ledgers/{ledgerId}/slots/{slotIndex}/persisted";
 
-pub const PERSISTED_ROUTE: &str = "/storage/persisted/{ledger}/{slot_index}";
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HttpChunkType {
+    Data,
+    Entropy,
+}
+
+impl From<HttpChunkType> for ChunkType {
+    fn from(chunk_type: HttpChunkType) -> Self {
+        match chunk_type {
+            HttpChunkType::Data => Self::Data,
+            HttpChunkType::Entropy => Self::Entropy,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct StorageIntervalsParams {
-    ledger: DataLedger,
-    slot_index: usize,
-    chunk_type: ChunkType,
+    ledger_id: u32,
+    slot_index: u32,
+    chunk_type: HttpChunkType,
 }
 
-/// Optional window for [`INTERVALS_ROUTE`]. Both bounds are partition-relative
-/// and inclusive. With neither set the route returns the whole list, as it
-/// always has. Data sync on a peer reads a window ahead of its scan cursor.
+/// Window and page of an intervals read. `start` and `end` are
+/// partition-relative and inclusive; by default they span the partition.
 #[derive(Serialize, Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields)]
 pub struct StorageIntervalsQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     start: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     end: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
 }
 
-/// Most intervals one windowed response carries. Past this the response
-/// stops early and [`StorageIntervalsResponse::range`] says how far it got,
-/// so the caller asks for the rest from there.
-pub const MAX_INTERVALS_PER_WINDOW: usize = 32_768;
+pub const MAX_INTERVALS_PER_PAGE: u64 = 1_000;
+const DEFAULT_INTERVALS_PAGE_LIMIT: u64 = 100;
+
+/// Stored label runs one page visits, runs of other chunk types included.
+/// Without it a partition with many runs and few matches costs a full walk
+/// under the interval lock for one short page.
+const MAX_LABEL_RUNS_PER_PAGE: usize = 32_768;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -57,53 +86,42 @@ pub struct ChunkInterval {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageIntervalsResponse {
-    ledger: DataLedger,
-    slot_index: usize,
-    chunk_type: ChunkType,
-    intervals: Vec<ChunkInterval>,
-    /// Windowed requests only: the span this answer is complete for. Its end
-    /// is below the requested end when [`MAX_INTERVALS_PER_WINDOW`] cut it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    range: Option<ChunkInterval>,
-    /// Windowed requests only: whether this node has a storage module for
-    /// the ledger slot. Without it an empty list cannot be told apart from a
-    /// node that is not assigned the slot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    assigned: Option<bool>,
-}
-
-impl StorageIntervalsResponse {
-    fn new(params: &StorageIntervalsParams, intervals: Vec<ChunkInterval>) -> Self {
-        Self {
-            ledger: params.ledger,
-            slot_index: params.slot_index,
-            chunk_type: params.chunk_type,
-            intervals,
-            range: None,
-            assigned: None,
-        }
-    }
+    ledger_id: u32,
+    slot_index: u32,
+    chunk_type: HttpChunkType,
+    /// Whether this node has a storage module for the ledger slot. Without
+    /// it an empty list cannot be told apart from a slot with no chunks.
+    assigned: bool,
+    /// Last offset this page is complete through. A page can be short or
+    /// empty and still have more to scan after it.
+    scanned_end: u32,
+    items: Vec<ChunkInterval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct ChunkCountsParams {
-    ledger: DataLedger,
-    slot_index: usize,
+    ledger_id: u32,
+    slot_index: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ChunkCountsResponse {
-    ledger: DataLedger,
-    slot_index: usize,
-    data_chunks: usize,
-    packed_chunks: usize,
+    ledger_id: u32,
+    slot_index: u32,
+    #[serde(with = "string_u64")]
+    data_chunks: u64,
+    #[serde(with = "string_u64")]
+    packed_chunks: u64,
 }
 
 impl ChunkCountsResponse {
-    fn new(params: &ChunkCountsParams, data_chunks: usize, packed_chunks: usize) -> Self {
+    fn new(params: &ChunkCountsParams, data_chunks: u64, packed_chunks: u64) -> Self {
         Self {
-            ledger: params.ledger,
+            ledger_id: params.ledger_id,
             slot_index: params.slot_index,
             data_chunks,
             packed_chunks,
@@ -111,47 +129,28 @@ impl ChunkCountsResponse {
     }
 }
 
-/// Maps a storage module's coalesced interval set for one [`ChunkType`] to
-/// the wire shape. Bounds are partition-relative chunk offsets with an
-/// INCLUSIVE `end` (a fully covered 10-chunk partition reads `[0, 9]`);
-/// touching/overlapping runs arrive already merged and sorted from
-/// [`StorageModule::get_intervals`]. Both interval endpoints go through
-/// here so their semantics cannot drift apart.
-fn module_intervals(sm: &StorageModule, chunk_type: ChunkType) -> Vec<ChunkInterval> {
-    sm.get_intervals(chunk_type)
-        .into_iter()
-        .map(|interval| ChunkInterval {
-            start: interval.start().into(),
-            end: interval.end().into(),
-        })
-        .collect()
-}
-
-/// Intervals of `chunk_type` that overlap `[start, end]`, clipped to it, with
-/// touching runs merged. Returns them with the last offset the answer is
-/// complete through: `end`, or less when `max` intervals were reached.
+/// One page of the runs of `chunk_type` that overlap `[start, end]`, clipped
+/// to it, with touching runs merged. Returns them with the last offset the
+/// page is complete through: `end`, or less when a limit stopped the read.
 ///
 /// Reads the stored label runs, so a body still in the pending-write buffer
 /// shows up after its flush. Only the overlapping runs are visited.
-fn module_intervals_in_window(
+fn module_intervals_page(
     sm: &StorageModule,
     chunk_type: ChunkType,
     start: u32,
     end: u32,
-    max: usize,
+    max_items: usize,
+    max_runs: usize,
 ) -> (Vec<ChunkInterval>, u32) {
-    // At least one, so a capped answer always reports a run and moves forward.
-    let max = max.max(1);
     let Some(last_valid) = sm
         .partition_chunks()
         .checked_sub(1)
         .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+        .filter(|last_valid| start <= *last_valid)
     else {
         return (Vec::new(), end);
     };
-    if start > last_valid {
-        return (Vec::new(), end);
-    }
     let clamped_end = end.min(last_valid);
     let runs = sm.label_runs();
     let query = ii(
@@ -159,21 +158,24 @@ fn module_intervals_in_window(
         PartitionChunkOffset::from(clamped_end),
     );
     let mut intervals: Vec<ChunkInterval> = Vec::new();
-    for (interval, kind) in runs.overlapping(query) {
+    for (visited, (interval, kind)) in runs.overlapping(query).enumerate() {
+        let run_start = (*interval.start()).max(start);
+        let run_end = (*interval.end()).min(clamped_end);
+        // Each stop below is after the first run, so `run_start` is above
+        // `start` and the next page moves forward.
+        if visited >= max_runs.max(1) {
+            return (intervals, run_start - 1);
+        }
         if *kind != chunk_type {
             continue;
         }
-        let run_start = (*interval.start()).max(start);
-        let run_end = (*interval.end()).min(clamped_end);
         if let Some(last) = intervals.last_mut()
             && last.end.checked_add(1) == Some(run_start)
         {
             last.end = run_end;
             continue;
         }
-        if intervals.len() == max {
-            // Everything up to the previous run is reported. The caller
-            // resumes from here.
+        if intervals.len() == max_items.max(1) {
             return (intervals, run_start - 1);
         }
         intervals.push(ChunkInterval {
@@ -184,54 +186,158 @@ fn module_intervals_in_window(
     (intervals, end)
 }
 
+/// The resource an intervals cursor belongs to.
+#[derive(Clone, Copy)]
+struct IntervalsScope {
+    route: OffsetRoute,
+    ledger_id: Option<u32>,
+    slot_index: Option<u32>,
+    partition_hash: Option<H256>,
+    chunk_type: HttpChunkType,
+}
+
+impl IntervalsScope {
+    fn cursor(self, range_start: u32, range_end: u32, next_offset: u32) -> PageCursor {
+        PageCursor::Offset {
+            version: PAGE_CURSOR_VERSION,
+            route: self.route,
+            ledger_id: self.ledger_id,
+            partition_hash: self.partition_hash,
+            slot_index: self.slot_index,
+            range_start: range_start.into(),
+            range_end: range_end.into(),
+            next_offset: next_offset.into(),
+            chunk_type: Some(self.chunk_type),
+        }
+    }
+
+    /// First offset of the page `cursor` names. The cursor must be one this
+    /// scope and range could have made.
+    fn page_start(self, cursor: &str, range_start: u32, range_end: u32) -> Result<u32, ApiError> {
+        let cursor = decode_cursor::<PageCursor>(cursor)?.require_current_version()?;
+        let next_offset = match &cursor {
+            PageCursor::Offset { next_offset, .. } => u32::try_from(*next_offset).ok(),
+            PageCursor::EpochAssignments { .. } => None,
+        };
+        next_offset
+            .filter(|next| (range_start..=range_end).contains(next))
+            .filter(|next| self.cursor(range_start, range_end, *next) == cursor)
+            .ok_or_else(|| ApiError::CursorInvalid {
+                err: "cursor does not match this interval route and range".to_owned(),
+            })
+    }
+}
+
+struct IntervalsPage {
+    items: Vec<ChunkInterval>,
+    scanned_end: u32,
+    next_cursor: Option<String>,
+}
+
+/// Reads the page of `module` that `query` asks for. Both interval routes use
+/// it, so their semantics cannot drift apart.
+fn read_intervals_page(
+    module: Option<&StorageModule>,
+    scope: IntervalsScope,
+    query: &StorageIntervalsQuery,
+) -> Result<IntervalsPage, ApiError> {
+    let range_start = query.start.unwrap_or(0);
+    let range_end = query.end.unwrap_or_else(|| {
+        module
+            .and_then(|module| module.partition_chunks().checked_sub(1))
+            .and_then(|last_valid| u32::try_from(last_valid).ok())
+            .unwrap_or(u32::MAX)
+    });
+    if range_start > range_end {
+        return Err(ApiError::RangeInvalid {
+            err: format!("interval window start {range_start} is above end {range_end}"),
+        });
+    }
+    let page_start = match query.cursor.as_deref() {
+        Some(cursor) => scope.page_start(cursor, range_start, range_end)?,
+        None => range_start,
+    };
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_INTERVALS_PAGE_LIMIT)
+        .clamp(1, MAX_INTERVALS_PER_PAGE);
+    let limit = usize::try_from(limit).map_err(|error| ApiError::Internal {
+        err: format!("interval page limit does not fit usize: {error}"),
+    })?;
+    let (items, scanned_end) = match module {
+        Some(module) => module_intervals_page(
+            module,
+            scope.chunk_type.into(),
+            page_start,
+            range_end,
+            limit,
+            MAX_LABEL_RUNS_PER_PAGE,
+        ),
+        None => (Vec::new(), range_end),
+    };
+    let next_cursor = (scanned_end < range_end)
+        .then(|| encode_cursor(&scope.cursor(range_start, range_end, scanned_end + 1)))
+        .transpose()?;
+    Ok(IntervalsPage {
+        items,
+        scanned_end,
+        next_cursor,
+    })
+}
+
 pub async fn get_intervals(
     params: Path<StorageIntervalsParams>,
     query: Query<StorageIntervalsQuery>,
     app_state: Data<ApiState>,
 ) -> Result<Json<StorageIntervalsResponse>, ApiError> {
-    let storage_modules = app_state.chunk_provider.storage_modules_guard.read();
-
-    let storage_module = storage_modules.iter().find(|sm| {
-        sm.partition_assignment()
-            .map(|pa| {
-                pa.ledger_id == Some(params.ledger.into())
-                    && pa.slot_index == Some(params.slot_index)
-            })
-            .unwrap_or(false)
-    });
-
-    if query.start.is_none() && query.end.is_none() {
-        let intervals = storage_module
-            .map(|sm| module_intervals(sm, params.chunk_type))
-            .unwrap_or_default();
-        return Ok(Json(StorageIntervalsResponse::new(&params, intervals)));
-    }
-
-    let start = query.start.unwrap_or(0);
-    let end = query.end.unwrap_or(u32::MAX);
-    if start > end {
-        return Err(ApiError::RangeInvalid {
-            err: format!("interval window start {start} is above end {end}"),
-        });
-    }
-    let (intervals, covered_end) = storage_module
-        .map(|sm| {
-            module_intervals_in_window(sm, params.chunk_type, start, end, MAX_INTERVALS_PER_WINDOW)
-        })
-        .unwrap_or((Vec::new(), end));
-    let mut response = StorageIntervalsResponse::new(&params, intervals);
-    response.range = Some(ChunkInterval {
-        start,
-        end: covered_end,
-    });
-    response.assigned = Some(storage_module.is_some());
-    Ok(Json(response))
+    let ledger = parse_ledger_id(params.ledger_id)?;
+    let module = slot_module(
+        &app_state.chunk_provider.storage_modules_guard.read(),
+        ledger,
+        params.slot_index,
+    );
+    let page = read_intervals_page(
+        module.as_deref(),
+        IntervalsScope {
+            route: OffsetRoute::StorageLedgerIntervals,
+            ledger_id: Some(params.ledger_id),
+            slot_index: Some(params.slot_index),
+            partition_hash: None,
+            chunk_type: params.chunk_type,
+        },
+        &query,
+    )?;
+    Ok(Json(StorageIntervalsResponse {
+        ledger_id: params.ledger_id,
+        slot_index: params.slot_index,
+        chunk_type: params.chunk_type,
+        assigned: module.is_some(),
+        scanned_end: page.scanned_end,
+        items: page.items,
+        next_cursor: page.next_cursor,
+    }))
 }
 
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct PersistedParams {
-    ledger: DataLedger,
-    slot_index: usize,
+    ledger_id: u32,
+    slot_index: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedRequest {
+    items: Vec<PersistedQueryEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedOffsetsResponse {
+    ledger_id: u32,
+    slot_index: u32,
+    assigned: bool,
+    persisted: Vec<u32>,
 }
 
 fn check_persisted_query_size(entries: usize) -> Result<(), ApiError> {
@@ -317,8 +423,9 @@ fn indexed_commitment_and_tx_offset(
 fn slot_module(
     storage_modules: &[Arc<StorageModule>],
     ledger: DataLedger,
-    slot_index: usize,
+    slot_index: u32,
 ) -> Option<Arc<StorageModule>> {
+    let slot_index = usize::try_from(slot_index).ok()?;
     storage_modules
         .iter()
         .find(|sm| {
@@ -334,19 +441,21 @@ fn slot_module(
 /// this of the slot's assignees before it deletes a body only it holds.
 pub async fn post_persisted(
     params: Path<PersistedParams>,
-    entries: Json<Vec<PersistedQueryEntry>>,
+    request: Json<PersistedRequest>,
     app_state: Data<ApiState>,
 ) -> Result<Json<PersistedOffsetsResponse>, ApiError> {
+    let ledger = parse_ledger_id(params.ledger_id)?;
+    let entries = request.into_inner().items;
     check_persisted_query_size(entries.len())?;
     let module = slot_module(
         &app_state.chunk_provider.storage_modules_guard.read(),
-        params.ledger,
+        ledger,
         params.slot_index,
     );
     let assigned = module.is_some();
     let persisted = match module {
         Some(module) => {
-            let entries = unique_persisted_entries(entries.into_inner());
+            let entries = unique_persisted_entries(entries);
             let permit = admit_persisted_query(&app_state.persisted_query_admission)?;
             // Up to one index point read per entry: keep them off the
             // actix worker. The blocking task owns the permit, because a
@@ -367,7 +476,7 @@ pub async fn post_persisted(
         None => Vec::new(),
     };
     Ok(Json(PersistedOffsetsResponse {
-        ledger: params.ledger,
+        ledger_id: params.ledger_id,
         slot_index: params.slot_index,
         assigned,
         persisted,
@@ -375,14 +484,15 @@ pub async fn post_persisted(
 }
 
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct PartitionIntervalsParams {
     // Kept as a String so a malformed hash maps to an explicit 400 instead
     // of the extractor's opaque 404
     partition_hash: String,
-    chunk_type: ChunkType,
+    chunk_type: HttpChunkType,
 }
 
-/// Response for `/storage/partition/{partition_hash}/intervals/{chunk_type}`:
+/// Response for `/storage/partitions/{partitionHash}/intervals/{chunkType}`:
 /// the intervals this node has locally recorded for the partition. Works for
 /// any locally hosted partition — including capacity partitions, which have
 /// no ledger/slot coordinates and so cannot be addressed by
@@ -391,8 +501,12 @@ pub struct PartitionIntervalsParams {
 #[serde(rename_all = "camelCase")]
 pub struct PartitionIntervalsResponse {
     partition_hash: H256,
-    chunk_type: ChunkType,
-    intervals: Vec<ChunkInterval>,
+    chunk_type: HttpChunkType,
+    /// Last offset this page is complete through.
+    scanned_end: u32,
+    items: Vec<ChunkInterval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 fn parse_partition_hash(raw: &str) -> Result<H256, ApiError> {
@@ -433,6 +547,7 @@ fn find_module_by_partition_hash(
 
 pub async fn get_partition_intervals(
     params: Path<PartitionIntervalsParams>,
+    query: Query<StorageIntervalsQuery>,
     app_state: Data<ApiState>,
 ) -> Result<Json<PartitionIntervalsResponse>, ApiError> {
     let partition_hash = parse_partition_hash(&params.partition_hash)?;
@@ -450,10 +565,23 @@ pub async fn get_partition_intervals(
         });
     };
 
+    let page = read_intervals_page(
+        Some(&module),
+        IntervalsScope {
+            route: OffsetRoute::StoragePartitionIntervals,
+            ledger_id: None,
+            slot_index: None,
+            partition_hash: Some(partition_hash),
+            chunk_type: params.chunk_type,
+        },
+        &query,
+    )?;
     Ok(Json(PartitionIntervalsResponse {
         partition_hash,
         chunk_type: params.chunk_type,
-        intervals: module_intervals(&module, params.chunk_type),
+        scanned_end: page.scanned_end,
+        items: page.items,
+        next_cursor: page.next_cursor,
     }))
 }
 
@@ -461,36 +589,32 @@ pub async fn get_chunk_counts(
     params: Path<ChunkCountsParams>,
     app_state: Data<ApiState>,
 ) -> Result<Json<ChunkCountsResponse>, ApiError> {
-    let storage_modules = app_state.chunk_provider.storage_modules_guard.read();
-
-    let storage_module = storage_modules.iter().find(|sm| {
-        sm.partition_assignment()
-            .map(|pa| {
-                pa.ledger_id == Some(params.ledger.into())
-                    && pa.slot_index == Some(params.slot_index)
-            })
-            .unwrap_or(false)
-    });
+    let ledger = parse_ledger_id(params.ledger_id)?;
+    let storage_module = slot_module(
+        &app_state.chunk_provider.storage_modules_guard.read(),
+        ledger,
+        params.slot_index,
+    );
 
     let (data_chunks, packed_chunks) = if let Some(sm) = storage_module {
         let data_intervals = sm.get_intervals(ChunkType::Data);
         let packed_intervals = sm.get_intervals(ChunkType::Entropy);
 
-        let data_count: usize = data_intervals
+        let data_count: u64 = data_intervals
             .iter()
             .map(|interval| {
                 let start: u32 = interval.start().into();
                 let end: u32 = interval.end().into();
-                (end - start + 1) as usize
+                u64::from(end) - u64::from(start) + 1
             })
             .sum();
 
-        let packed_count: usize = packed_intervals
+        let packed_count: u64 = packed_intervals
             .iter()
             .map(|interval| {
                 let start: u32 = interval.start().into();
                 let end: u32 = interval.end().into();
-                (end - start + 1) as usize
+                u64::from(end) - u64::from(start) + 1
             })
             .sum();
 
@@ -565,8 +689,8 @@ mod tests {
     #[actix_web::test]
     async fn data_intervals_path_reaches_handler() {
         assert_extracted(
-            "/v1/storage/intervals/OneYear/0/Data",
-            serde_json::json!({"ledger": "OneYear", "slot_index": 0, "chunk_type": "Data"}),
+            "/v1/storage/ledgers/10/slots/0/intervals/DATA",
+            serde_json::json!({"ledgerId": 10, "slotIndex": 0, "chunkType": "DATA"}),
         )
         .await;
     }
@@ -574,8 +698,8 @@ mod tests {
     #[actix_web::test]
     async fn entropy_intervals_path_reaches_handler() {
         assert_extracted(
-            "/v1/storage/intervals/Submit/3/Entropy",
-            serde_json::json!({"ledger": "Submit", "slot_index": 3, "chunk_type": "Entropy"}),
+            "/v1/storage/ledgers/1/slots/3/intervals/ENTROPY",
+            serde_json::json!({"ledgerId": 1, "slotIndex": 3, "chunkType": "ENTROPY"}),
         )
         .await;
     }
@@ -583,27 +707,27 @@ mod tests {
     #[actix_web::test]
     async fn counts_path_reaches_handler() {
         assert_extracted(
-            "/v1/storage/counts/OneYear/7",
-            serde_json::json!({"ledger": "OneYear", "slot_index": 7}),
+            "/v1/storage/ledgers/10/slots/7/counts",
+            serde_json::json!({"ledgerId": 10, "slotIndex": 7}),
         )
         .await;
     }
 
-    /// Wire JSON for storage responses must stay camelCase even though path params
-    /// are snake_case (no `rename_all` on the Path structs).
     #[actix_web::test]
     async fn intervals_response_serialises_camel_case_keys() {
-        let params: StorageIntervalsParams = serde_json::from_value(serde_json::json!({
-            "ledger": "OneYear",
-            "slot_index": 2,
-            "chunk_type": "Data",
-        }))
-        .expect("params");
         let intervals: Vec<ChunkInterval> = serde_json::from_value(serde_json::json!([
             {"start": 0, "end": 3}
         ]))
         .expect("intervals");
-        let body = StorageIntervalsResponse::new(&params, intervals);
+        let body = StorageIntervalsResponse {
+            ledger_id: 10,
+            slot_index: 2,
+            chunk_type: HttpChunkType::Data,
+            assigned: true,
+            scanned_end: 9,
+            items: intervals,
+            next_cursor: None,
+        };
         let value = serde_json::to_value(&body).expect("serialise");
         let object = value.as_object().expect("object");
         assert!(
@@ -617,25 +741,9 @@ mod tests {
             object.keys().collect::<Vec<_>>()
         );
         assert_eq!(object["slotIndex"], 2);
-        assert_eq!(object["chunkType"], "Data");
-        assert_eq!(object["intervals"][0]["start"], 0);
-        assert_eq!(object["intervals"][0]["end"], 3);
-    }
-
-    /// A plain request must stay byte-for-byte what older callers parse.
-    #[actix_web::test]
-    async fn unwindowed_response_omits_the_window_fields() {
-        let params: StorageIntervalsParams = serde_json::from_value(serde_json::json!({
-            "ledger": "ThirtyDay",
-            "slot_index": 0,
-            "chunk_type": "Data",
-        }))
-        .expect("params");
-        let value = serde_json::to_value(StorageIntervalsResponse::new(&params, vec![]))
-            .expect("serialise");
-        let object = value.as_object().expect("object");
-        assert!(!object.contains_key("range"));
-        assert!(!object.contains_key("assigned"));
+        assert_eq!(object["chunkType"], "DATA");
+        assert_eq!(object["items"][0]["start"], 0);
+        assert_eq!(object["items"][0]["end"], 3);
     }
 
     #[actix_web::test]
@@ -648,53 +756,79 @@ mod tests {
         ))
         .await;
         let req = test::TestRequest::get()
-            .uri("/v1/storage/intervals/ThirtyDay/0/Data?start=10&end=20")
+            .uri("/v1/storage/ledgers/20/slots/0/intervals/DATA?start=10&end=20")
             .to_request();
         let body = test::read_body(app.call(req).await.expect("call")).await;
         let parsed: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
         assert_eq!(parsed, serde_json::json!({"start": 10, "end": 20}));
     }
 
+    #[core::prelude::v1::test]
+    fn intervals_cursor_is_bound_to_its_scope_and_range() {
+        let scope = IntervalsScope {
+            route: OffsetRoute::StorageLedgerIntervals,
+            ledger_id: Some(20),
+            slot_index: Some(3),
+            partition_hash: None,
+            chunk_type: HttpChunkType::Data,
+        };
+        let cursor = encode_cursor(&scope.cursor(10, 20, 15)).unwrap();
+        assert_eq!(scope.page_start(&cursor, 10, 20).unwrap(), 15);
+
+        let other_route = IntervalsScope {
+            route: OffsetRoute::StoragePartitionIntervals,
+            ..scope
+        };
+        let other_slot = IntervalsScope {
+            slot_index: Some(4),
+            ..scope
+        };
+        let other_type = IntervalsScope {
+            chunk_type: HttpChunkType::Entropy,
+            ..scope
+        };
+        let outside = encode_cursor(&scope.cursor(10, 20, 21)).unwrap();
+        for (name, result) in [
+            ("route", other_route.page_start(&cursor, 10, 20)),
+            ("slot", other_slot.page_start(&cursor, 10, 20)),
+            ("chunk type", other_type.page_start(&cursor, 10, 20)),
+            ("range", scope.page_start(&cursor, 10, 21)),
+            (
+                "offset outside the range",
+                scope.page_start(&outside, 10, 20),
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(ApiError::CursorInvalid { .. })),
+                "a cursor with another {name} must be invalid"
+            );
+        }
+    }
+
     /// The data-sync client parses this route's answers with its own copy of
-    /// the wire shape. Renaming `range` or `assigned` here must fail a test,
-    /// not quietly turn every answer into a full list or an unassigned peer.
+    /// the wire shape. A renamed field here must fail a test, not quietly
+    /// leave every peer's coverage unknown.
     #[actix_web::test]
     async fn data_sync_parses_what_this_route_serves() {
-        use irys_actors::chunk_fetcher::{IntervalsCoverage, parse_data_intervals};
+        use irys_actors::chunk_fetcher::parse_data_intervals;
 
-        let params: StorageIntervalsParams = serde_json::from_value(serde_json::json!({
-            "ledger": "ThirtyDay",
-            "slot_index": 0,
-            "chunk_type": "Data",
-        }))
-        .expect("params");
-        let intervals = || {
-            vec![
+        let windowed = StorageIntervalsResponse {
+            ledger_id: 20,
+            slot_index: 0,
+            chunk_type: HttpChunkType::Data,
+            assigned: true,
+            scanned_end: 18,
+            items: vec![
                 ChunkInterval { start: 12, end: 14 },
                 ChunkInterval { start: 17, end: 17 },
-            ]
+            ],
+            next_cursor: None,
         };
-
-        let mut windowed = StorageIntervalsResponse::new(&params, intervals());
-        windowed.range = Some(ChunkInterval { start: 10, end: 18 });
-        windowed.assigned = Some(true);
         let body = serde_json::to_vec(&windowed).expect("serialise");
         let page = parse_data_intervals(&body, DataLedger::ThirtyDay, 0, 10, 20)
             .expect("the client parses a windowed answer");
         assert_eq!(page.intervals, vec![(12, 14), (17, 17)]);
-        assert_eq!(
-            page.coverage,
-            IntervalsCoverage::Window {
-                end: 18,
-                assigned: true
-            }
-        );
-
-        let plain = StorageIntervalsResponse::new(&params, intervals());
-        let body = serde_json::to_vec(&plain).expect("serialise");
-        let page = parse_data_intervals(&body, DataLedger::ThirtyDay, 0, 10, 20)
-            .expect("the client parses a plain answer");
-        assert_eq!(page.coverage, IntervalsCoverage::FullList);
+        assert_eq!((page.end, page.assigned), (18, true));
     }
 
     #[actix_web::test]
@@ -716,18 +850,52 @@ mod tests {
             intervals.iter().map(|i| (i.start, i.end)).collect()
         };
 
-        let (all, covered) = module_intervals_in_window(&module, ChunkType::Data, 3, 16, 8);
+        let (all, end) = module_intervals_page(&module, ChunkType::Data, 3, 16, 8, 100);
         assert_eq!(pairs(&all), vec![(3, 4), (8, 9), (15, 16)]);
-        assert_eq!(covered, 16);
+        assert_eq!(end, 16);
 
-        let (capped, covered) = module_intervals_in_window(&module, ChunkType::Data, 0, 19, 2);
+        let (short, end) = module_intervals_page(&module, ChunkType::Data, 0, 19, 8, 1);
+        assert!(short.is_empty());
+        assert_eq!(end, 1, "the entropy run below offset 2 uses the run limit");
+
+        let (capped, end) = module_intervals_page(&module, ChunkType::Data, 0, 19, 2, 100);
         assert_eq!(pairs(&capped), vec![(2, 4), (8, 9)]);
-        assert_eq!(covered, 14, "complete through the gap before the next run");
+        assert_eq!(end, 14, "complete up to the run that did not fit");
+    }
 
-        let (rest, covered) =
-            module_intervals_in_window(&module, ChunkType::Data, covered + 1, 19, 2);
-        assert_eq!(pairs(&rest), vec![(15, 17)]);
-        assert_eq!(covered, 19);
+    /// Following the cursor gives the same runs as one read, whatever limit
+    /// stops a page.
+    #[actix_web::test]
+    async fn interval_pages_add_up_to_one_read() {
+        let tmp_dir = TempDirBuilder::new().prefix("interval_pages").build();
+        let config = storage_test_config(tmp_dir.path().to_path_buf());
+        let module =
+            module_with_assignment(0, &config, capacity_assignment_for(&config, H256::random()));
+        module.pack_with_zeros();
+        for offset in [2_u32, 3, 4, 8, 9, 15, 16, 17] {
+            module.write_chunk(
+                PartitionChunkOffset::from(offset),
+                vec![0xd4; 32],
+                ChunkType::Data,
+            );
+        }
+        module.force_sync_pending_chunks().expect("sync");
+        let (whole, _) = module_intervals_page(&module, ChunkType::Data, 0, 19, 100, 100);
+
+        for (max_items, max_runs) in [(1, 100), (2, 100), (100, 1), (100, 2), (1, 1)] {
+            let mut joined = Vec::new();
+            let mut start = 0;
+            loop {
+                let (mut page, end) =
+                    module_intervals_page(&module, ChunkType::Data, start, 19, max_items, max_runs);
+                joined.append(&mut page);
+                if end == 19 {
+                    break;
+                }
+                start = end + 1;
+            }
+            assert_eq!(joined, whole, "limits {max_items} items, {max_runs} runs");
+        }
     }
 
     // === Partition-hash-keyed intervals ===
@@ -741,6 +909,10 @@ mod tests {
     };
 
     const PARTITION_CHUNKS: u64 = 20;
+
+    fn module_intervals(module: &StorageModule, chunk_type: ChunkType) -> Vec<ChunkInterval> {
+        module_intervals_page(module, chunk_type, 0, u32::MAX, usize::MAX, usize::MAX).0
+    }
 
     fn storage_test_config(base_path: std::path::PathBuf) -> Config {
         let mut node_config = NodeConfig::testing();
@@ -783,10 +955,10 @@ mod tests {
     #[actix_web::test]
     async fn partition_intervals_path_reaches_handler() {
         assert_extracted(
-            "/v1/storage/partition/2fu2ar8SLem6ykDT8k7pjWM74qxiFEr4X2vBBjJHnLR/intervals/Entropy",
+            "/v1/storage/partitions/2fu2ar8SLem6ykDT8k7pjWM74qxiFEr4X2vBBjJHnLR/intervals/ENTROPY",
             serde_json::json!({
-                "partition_hash": "2fu2ar8SLem6ykDT8k7pjWM74qxiFEr4X2vBBjJHnLR",
-                "chunk_type": "Entropy",
+                "partitionHash": "2fu2ar8SLem6ykDT8k7pjWM74qxiFEr4X2vBBjJHnLR",
+                "chunkType": "ENTROPY",
             }),
         )
         .await;
@@ -843,6 +1015,7 @@ mod tests {
                 ChunkType::Entropy,
             );
         }
+        found.force_sync_pending_chunks().expect("sync chunks");
         let partial: Vec<(u32, u32)> = module_intervals(&found, ChunkType::Entropy)
             .iter()
             .map(|i| (i.start, i.end))
@@ -859,19 +1032,15 @@ mod tests {
             .collect();
         assert_eq!(full, vec![(0, PARTITION_CHUNKS as u32 - 1)]);
 
-        // A logical Fission shrink before finality clips both unwindowed and
-        // windowed interval queries to the active partition bound.
+        // A logical Fission shrink before finality clips the
+        // answer to the active partition bound.
         found.set_partition_chunks(4).expect("shrink logical bound");
         assert_eq!(
             module_intervals(&found, ChunkType::Entropy),
             vec![ChunkInterval { start: 0, end: 3 }]
         );
         assert_eq!(
-            module_intervals_in_window(&found, ChunkType::Entropy, 0, u32::MAX, 16),
-            (vec![ChunkInterval { start: 0, end: 3 }], u32::MAX)
-        );
-        assert_eq!(
-            module_intervals_in_window(&found, ChunkType::Entropy, 4, u32::MAX, 16),
+            module_intervals_page(&found, ChunkType::Entropy, 4, u32::MAX, 16, 16),
             (Vec::new(), u32::MAX)
         );
 
@@ -909,8 +1078,10 @@ mod tests {
     async fn partition_intervals_response_serialises_camel_case_keys() {
         let empty = PartitionIntervalsResponse {
             partition_hash: H256::from([7; 32]),
-            chunk_type: ChunkType::Entropy,
-            intervals: vec![],
+            chunk_type: HttpChunkType::Entropy,
+            scanned_end: PARTITION_CHUNKS as u32 - 1,
+            items: vec![],
+            next_cursor: None,
         };
         let value = serde_json::to_value(&empty).expect("serialise");
         let object = value.as_object().expect("object");
@@ -920,30 +1091,32 @@ mod tests {
             object.keys().collect::<Vec<_>>()
         );
         assert_eq!(object["partitionHash"], H256::from([7; 32]).to_string());
-        assert_eq!(object["chunkType"], "Entropy");
+        assert_eq!(object["chunkType"], "ENTROPY");
         // Known-but-unpacked serialises an explicit empty array
-        assert_eq!(object["intervals"], serde_json::json!([]));
+        assert_eq!(object["items"], serde_json::json!([]));
 
         // Same ChunkInterval wire shape as the ledger/slot endpoint,
         // inclusive end included
         let full = PartitionIntervalsResponse {
             partition_hash: H256::from([7; 32]),
-            chunk_type: ChunkType::Entropy,
-            intervals: vec![ChunkInterval {
+            chunk_type: HttpChunkType::Entropy,
+            scanned_end: PARTITION_CHUNKS as u32 - 1,
+            items: vec![ChunkInterval {
                 start: 0,
                 end: 2138,
             }],
+            next_cursor: None,
         };
         let value = serde_json::to_value(&full).expect("serialise");
-        assert_eq!(value["intervals"][0]["start"], 0);
-        assert_eq!(value["intervals"][0]["end"], 2138);
+        assert_eq!(value["items"][0]["start"], 0);
+        assert_eq!(value["items"][0]["end"], 2138);
     }
 
     #[actix_web::test]
     async fn counts_response_serialises_camel_case_keys() {
         let params: ChunkCountsParams = serde_json::from_value(serde_json::json!({
-            "ledger": "Submit",
-            "slot_index": 5,
+            "ledgerId": 1,
+            "slotIndex": 5,
         }))
         .expect("params");
         let body = ChunkCountsResponse::new(&params, 10, 20);
@@ -957,9 +1130,9 @@ mod tests {
             );
         }
         assert_eq!(object["slotIndex"], 5);
-        assert_eq!(object["dataChunks"], 10);
-        assert_eq!(object["packedChunks"], 20);
-        assert_eq!(object["ledger"], "Submit");
+        assert_eq!(object["dataChunks"], "10");
+        assert_eq!(object["packedChunks"], "20");
+        assert_eq!(object["ledgerId"], 1);
     }
     // === Persisted-placement attestation ===
 
@@ -1121,17 +1294,14 @@ mod tests {
         ))
         .await;
         let req = test::TestRequest::post()
-            .uri("/v1/storage/persisted/ThirtyDay/4")
-            .set_json(serde_json::json!([]))
+            .uri("/v1/storage/ledgers/20/slots/4/persisted")
+            .set_json(serde_json::json!({"items": []}))
             .to_request();
         let resp = app.call(req).await.expect("call");
         assert_eq!(resp.status(), StatusCode::OK);
         let parsed: serde_json::Value =
             serde_json::from_slice(&test::read_body(resp).await).expect("JSON");
-        assert_eq!(
-            parsed,
-            serde_json::json!({"ledger": "ThirtyDay", "slot_index": 4})
-        );
+        assert_eq!(parsed, serde_json::json!({"ledgerId": 20, "slotIndex": 4}));
     }
 
     /// Only the module assigned to exactly this ledger slot answers. Any other

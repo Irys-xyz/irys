@@ -245,7 +245,7 @@ arrive — they are served first from *new* capacity, but nothing reclaims the s
 the deliberate trade for removing the eviction path.
 
 **Concentration predating activation is not drained.** Mainnet-beta at epoch 2037600, measured via
-`/v1/epoch/current/partition-assignments` and per-miner `/v1/ledger/{miner}/assignments`, holds one
+`/v1/epochs/current/partition-assignments` and per-miner `/v1/miners/{miner}/assignments`, holds one
 address at 42 capacity partitions against two others at 6 each, with roughly 77 partitions unassigned.
 Under this rule those 77 go to miners 4 and up as they stake and pledge, and the existing 42 remain.
 

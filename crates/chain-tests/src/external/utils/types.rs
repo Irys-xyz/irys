@@ -1,4 +1,5 @@
-use irys_types::{H256, partition::PartitionAssignment};
+use irys_api_server::routes::ledger::HttpPartitionAssignment;
+use irys_types::H256;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -58,10 +59,12 @@ pub(crate) struct ChunkInterval {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StorageIntervalsResponse {
-    pub ledger: String,
-    pub slot_index: usize,
+    pub ledger_id: u32,
+    pub slot_index: u32,
     pub chunk_type: String,
-    pub intervals: Vec<ChunkInterval>,
+    pub assigned: bool,
+    pub items: Vec<ChunkInterval>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -72,10 +75,11 @@ pub(crate) struct TransactionStatusResponse {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct LedgerSummary {
-    pub node_id: String,
-    pub ledger_type: String,
-    pub assignment_count: usize,
+    pub miner_address: String,
+    pub ledger_id: u32,
+    pub assignment_count: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -133,22 +137,26 @@ pub(crate) struct DetailedSyncValidation {
 
 /// Structures for partition assignment verification
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct PartitionAssignmentsResponse {
-    pub node_id: String,
-    pub assignments: Vec<PartitionAssignment>,
+    pub miner_address: String,
+    pub assignments: Vec<HttpPartitionAssignment>,
+    #[serde(deserialize_with = "deserialize_string_u64")]
     pub epoch_height: u64,
     pub assignment_status: AssignmentStatus,
     pub hash_analysis: HashAnalysis,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum AssignmentStatus {
     FullyAssigned,
-    PartiallyAssigned { assigned: usize, total: usize },
+    PartiallyAssigned,
     Unassigned,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct HashAnalysis {
     pub total_hashes: usize,
     pub unique_hashes: usize,
@@ -157,11 +165,14 @@ pub(crate) struct HashAnalysis {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct EpochInfoResponse {
+    #[serde(deserialize_with = "deserialize_string_u64")]
     pub current_epoch: u64,
+    #[serde(deserialize_with = "deserialize_string_u64")]
     pub epoch_block_height: u64,
-    pub total_active_partitions: usize,
-    pub unassigned_partitions: usize,
+    pub total_active_partitions: u32,
+    pub unassigned_partitions: u32,
 }
 
 /// Structures for slot replica verification
@@ -191,10 +202,12 @@ pub(crate) struct SlotReplicaSummary {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChunkCountsResponse {
-    pub ledger: String,
-    pub slot_index: usize,
-    pub data_chunks: usize,
-    pub packed_chunks: usize,
+    pub ledger_id: u32,
+    pub slot_index: u32,
+    #[serde(deserialize_with = "deserialize_string_u64")]
+    pub data_chunks: u64,
+    #[serde(deserialize_with = "deserialize_string_u64")]
+    pub packed_chunks: u64,
 }
 
 /// Types for assignment-based validation

@@ -511,17 +511,17 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
     assert_eq!(tip.height, mined.height);
 
     let app = peer.start_public_api().await;
-    let body = get_json(&app, &format!("/v1/ledger/{peer_address}/assignments")).await;
+    let body = get_json(&app, &format!("/v1/miners/{peer_address}/assignments")).await;
     let rows = body["assignments"].as_array().expect("assignments array");
     let hash_json = serde_json::to_value(peer_hash).expect("partition hash json");
     let row = rows
         .iter()
-        .find(|row| row["partition_hash"] == hash_json)
+        .find(|row| row["partitionHash"] == hash_json)
         .unwrap_or_else(|| panic!("ledger response missing partition {peer_hash}: {body}"));
     assert_eq!(
         row["packing"],
         serde_json::json!({
-            "format": "sha256Matrix",
+            "format": "SHA256_MATRIX",
             "iterations": fission_iterations,
         })
     );

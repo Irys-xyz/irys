@@ -17,7 +17,7 @@ use irys_api_server::API_VERSION;
 use irys_types::{DataLedger, H256, U256};
 use reqwest::Response;
 use serde::de::DeserializeOwned;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Make a GET request to the API endpoint
 async fn make_get_request(client: &RemoteNodeClient, endpoint: &str) -> Result<Response> {
@@ -70,15 +70,6 @@ async fn get_json_with_default<T: DeserializeOwned>(
     }
 }
 
-fn ledger_to_string(ledger: DataLedger) -> &'static str {
-    match ledger {
-        DataLedger::Publish => "Publish",
-        DataLedger::Submit => "Submit",
-        DataLedger::OneYear => "OneYear",
-        DataLedger::ThirtyDay => "ThirtyDay",
-    }
-}
-
 pub(crate) async fn fetch_genesis_info(client: &RemoteNodeClient) -> Result<GenesisResponse> {
     get_json(client, "genesis", "Failed to fetch genesis info").await
 }
@@ -124,9 +115,41 @@ pub(crate) async fn get_storage_intervals(
     slot_index: usize,
     chunk_type: &str,
 ) -> Result<StorageIntervalsResponse> {
-    let ledger_str = ledger_to_string(ledger);
-    let endpoint = format!("storage/intervals/{ledger_str}/{slot_index}/{chunk_type}");
-    get_json(client, &endpoint, "Failed to get storage intervals").await
+    let ledger_id = ledger.get_id();
+    let chunk_type = chunk_type.to_ascii_uppercase();
+    let slot_index = u32::try_from(slot_index)?;
+    let mut cursor: Option<String> = None;
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for _ in 0..128 {
+        let mut endpoint = format!(
+            "storage/ledgers/{ledger_id}/slots/{slot_index}/intervals/{chunk_type}?limit=1000"
+        );
+        if let Some(cursor) = cursor.as_deref() {
+            endpoint.push_str("&cursor=");
+            endpoint.push_str(cursor);
+        }
+        let mut page: StorageIntervalsResponse =
+            get_json(client, &endpoint, "Failed to get storage intervals").await?;
+        if page.ledger_id != ledger_id
+            || page.slot_index != slot_index
+            || page.chunk_type != chunk_type
+        {
+            return Err(eyre::eyre!(
+                "storage interval page echo does not match request"
+            ));
+        }
+        items.append(&mut page.items);
+        let Some(next_cursor) = page.next_cursor.take() else {
+            page.items = items;
+            return Ok(page);
+        };
+        if !seen.insert(next_cursor.clone()) {
+            return Err(eyre::eyre!("storage interval cursor repeated"));
+        }
+        cursor = Some(next_cursor);
+    }
+    Err(eyre::eyre!("storage interval scan exceeded 128 pages"))
 }
 
 pub(crate) async fn get_ledger_summary(
@@ -134,16 +157,16 @@ pub(crate) async fn get_ledger_summary(
     node_id: &str,
     ledger: DataLedger,
 ) -> Result<LedgerSummary> {
-    let ledger_str = ledger_to_string(ledger);
-    let endpoint = format!("ledger/{ledger_str}/{node_id}/summary");
+    let ledger_id = ledger.get_id();
+    let endpoint = format!("ledgers/{ledger_id}/miners/{node_id}/summary");
 
     match get_json_with_default(client, &endpoint).await? {
         Some(summary) => Ok(summary),
         None => {
             // Return default if not found
             Ok(LedgerSummary {
-                node_id: node_id.to_string(),
-                ledger_type: ledger_str.to_string(),
+                miner_address: node_id.to_string(),
+                ledger_id,
                 assignment_count: 0,
             })
         }
@@ -177,11 +200,8 @@ pub(crate) async fn get_partition_assignments(
     ledger: Option<DataLedger>,
 ) -> Result<PartitionAssignmentsResponse> {
     let endpoint = match ledger {
-        Some(ledger) => {
-            let ledger_str = ledger_to_string(ledger);
-            format!("ledger/{ledger_str}/{node_id}/assignments")
-        }
-        None => format!("ledger/{node_id}/assignments"),
+        Some(ledger) => format!("ledgers/{}/miners/{node_id}/assignments", ledger.get_id()),
+        None => format!("miners/{node_id}/assignments"),
     };
 
     get_json(client, &endpoint, "Failed to get partition assignments").await
@@ -195,7 +215,7 @@ pub(crate) async fn get_all_assignments(
 }
 
 pub(crate) async fn get_current_epoch(client: &RemoteNodeClient) -> Result<EpochInfoResponse> {
-    get_json(client, "epoch/current", "Failed to get current epoch").await
+    get_json(client, "epochs/current", "Failed to get current epoch").await
 }
 
 // Slot replica verification functions using existing APIs
@@ -238,6 +258,7 @@ pub(crate) async fn aggregate_slot_replicas(
     let mut slot_map: HashMap<(irys_types::DataLedger, usize), Vec<(String, irys_types::H256)>> =
         HashMap::new();
     for (node_addr, ledger, slot_idx, hash) in all_assignments {
+        let slot_idx = usize::try_from(slot_idx)?;
         slot_map
             .entry((ledger, slot_idx))
             .or_default()
@@ -453,12 +474,15 @@ pub(crate) async fn validate_partition_assignments(
 
 pub(crate) async fn get_chunk_counts(
     client: &RemoteNodeClient,
-    ledger: &str,
+    ledger: DataLedger,
     slot_index: usize,
 ) -> Result<ChunkCountsResponse> {
     get_json(
         client,
-        &format!("storage/counts/{}/{}", ledger, slot_index),
+        &format!(
+            "storage/ledgers/{}/slots/{slot_index}/counts",
+            ledger.get_id()
+        ),
         "Failed to get chunk counts",
     )
     .await

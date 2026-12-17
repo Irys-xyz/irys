@@ -28,7 +28,8 @@ pub mod tx_ingress;
 pub(crate) fn parse_ledger_id(
     ledger_id: u32,
 ) -> Result<irys_types::DataLedger, crate::error::ApiError> {
-    irys_types::DataLedger::try_from(ledger_id).map_err(|_| crate::error::ApiError::InvalidLedger {
-        err: format!("invalid ledger id: {ledger_id}"),
+    irys_types::DataLedger::try_from(ledger_id).map_err(|_| crate::error::ApiError::ErrNoId {
+        id: ledger_id.to_string(),
+        err: "unknown data ledger".to_owned(),
     })
 }

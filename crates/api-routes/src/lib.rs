@@ -201,44 +201,40 @@ routes! {
             { Get = "getTxLocalDataStartOffset" }, fn tx_local_data_start_offset(txId: &str);
         Anchor => "/v1/anchor" { Get = "getAnchor" };
         Balance => "/v1/balances/{address}" { Get = "getBalance" }, fn balance(address: &str);
-        LedgerSubmitSummary => "/v1/ledger/submit/{miner_address}/summary"
-            { Get = "getSubmitSummary" }, fn ledger_submit_summary(miner_address: &str);
-        LedgerPublishSummary => "/v1/ledger/publish/{miner_address}/summary"
-            { Get = "getPublishSummary" }, fn ledger_publish_summary(miner_address: &str);
-        LedgerSubmitAssignments => "/v1/ledger/submit/{miner_address}/assignments"
-            { Get = "getSubmitAssignments" }, fn ledger_submit_assignments(miner_address: &str);
-        LedgerPublishAssignments => "/v1/ledger/publish/{miner_address}/assignments"
-            { Get = "getPublishAssignments" }, fn ledger_publish_assignments(miner_address: &str);
-        LedgerAllAssignments => "/v1/ledger/{miner_address}/assignments"
-            { Get = "getAllAssignments" }, fn ledger_all_assignments(miner_address: &str);
-        LedgerOffsetTx => "/v1/ledger/{ledger_id}/offset/{ledger_offset}/tx"
-            { Get = "getTxByLedgerOffset" }, fn ledger_offset_tx(ledger_id: u32, ledger_offset: u64);
-        LedgerSlotTx => "/v1/ledger/{ledger_id}/slot/{slot_index}/offset/{slot_offset}/tx"
+        LedgerMinerSummary => "/v1/ledgers/{ledgerId}/miners/{minerAddress}/summary"
+            { Get = "getLedgerMinerSummary" }, fn ledger_miner_summary(ledgerId: u32, minerAddress: &str);
+        LedgerMinerAssignments => "/v1/ledgers/{ledgerId}/miners/{minerAddress}/assignments"
+            { Get = "getLedgerMinerAssignments" }, fn ledger_miner_assignments(ledgerId: u32, minerAddress: &str);
+        MinerAssignments => "/v1/miners/{minerAddress}/assignments"
+            { Get = "getMinerAssignments" }, fn miner_assignments(minerAddress: &str);
+        LedgerOffsetTx => "/v1/ledgers/{ledgerId}/offsets/{offset}/tx"
+            { Get = "getTxByLedgerOffset" }, fn ledger_offset_tx(ledgerId: u32, offset: u64);
+        LedgerSlotTx => "/v1/ledgers/{ledgerId}/slots/{slotIndex}/offsets/{offset}/tx"
             { Get = "getTxBySlotOffset" },
-            fn ledger_slot_tx(ledger_id: u32, slot_index: u64, slot_offset: u64);
-        LedgerTxs => "/v1/ledger/{ledger_id}/txs" { Get = "getTxsByLedgerOffsetRange" },
-            fn ledger_txs(ledger_id: u32);
-        LedgerSlotTxs => "/v1/ledger/{ledger_id}/slot/{slot_index}/txs"
-            { Get = "getTxsBySlotOffsetRange" }, fn ledger_slot_txs(ledger_id: u32, slot_index: u64);
-        EpochCurrent => "/v1/epoch/current" { Get = "getCurrentEpoch" };
-        EpochCurrentPartitionAssignments => "/v1/epoch/current/partition-assignments"
+            fn ledger_slot_tx(ledgerId: u32, slotIndex: u32, offset: u64);
+        LedgerTxs => "/v1/ledgers/{ledgerId}/txs" { Get = "getTxsByLedgerOffsetRange" },
+            fn ledger_txs(ledgerId: u32);
+        LedgerSlotTxs => "/v1/ledgers/{ledgerId}/slots/{slotIndex}/txs"
+            { Get = "getTxsBySlotOffsetRange" }, fn ledger_slot_txs(ledgerId: u32, slotIndex: u32);
+        EpochCurrent => "/v1/epochs/current" { Get = "getCurrentEpoch" };
+        EpochCurrentPartitionAssignments => "/v1/epochs/current/partition-assignments"
             { Get = "getCurrentEpochPartitionAssignments" };
-        EpochLatest => "/v1/epoch/latest" { Get = "getEpochLatest" };
-        EpochLedgerSummary => "/v1/epoch/latest/ledger/{ledger_id}"
-            { Get = "getEpochLedgerSummary" }, fn epoch_ledger_summary(ledger_id: u32);
-        LedgerSlot => "/v1/epoch/latest/ledger/{ledger_id}/slot/{slot_number}"
-            { Get = "getLedgerSlot" }, fn ledger_slot(ledger_id: u32, slot_number: usize);
+        EpochLatest => "/v1/epochs/latest" { Get = "getEpochLatest" };
+        EpochLedgerSummary => "/v1/epochs/latest/ledgers/{ledgerId}"
+            { Get = "getEpochLedgerSummary" }, fn epoch_ledger_summary(ledgerId: u32);
+        LedgerSlot => "/v1/epochs/latest/ledgers/{ledgerId}/slots/{slotIndex}"
+            { Get = "getLedgerSlot" }, fn ledger_slot(ledgerId: u32, slotIndex: u32);
         StorageCapacity => "/v1/storage/capacity" { Get = "getStorageCapacity" };
-        StorageIntervals => "/v1/storage/intervals/{ledger}/{slot_index}/{chunk_type}"
+        StorageIntervals => "/v1/storage/ledgers/{ledgerId}/slots/{slotIndex}/intervals/{chunkType}"
             { Get = "getStorageIntervals" },
-            fn storage_intervals(ledger: &str, slot_index: usize, chunk_type: &str);
-        StorageCounts => "/v1/storage/counts/{ledger}/{slot_index}"
-            { Get = "getStorageCounts" }, fn storage_counts(ledger: &str, slot_index: usize);
-        PartitionIntervals => "/v1/storage/partition/{partition_hash}/intervals/{chunk_type}"
+            fn storage_intervals(ledgerId: u32, slotIndex: u32, chunkType: &str);
+        StorageCounts => "/v1/storage/ledgers/{ledgerId}/slots/{slotIndex}/counts"
+            { Get = "getStorageCounts" }, fn storage_counts(ledgerId: u32, slotIndex: u32);
+        PartitionIntervals => "/v1/storage/partitions/{partitionHash}/intervals/{chunkType}"
             { Get = "getPartitionIntervals" },
-            fn partition_intervals(partition_hash: &str, chunk_type: &str);
-        StoragePersisted => "/v1/storage/persisted/{ledger}/{slot_index}"
-            { Post = "submitPersistedOffsets" }, fn storage_persisted(ledger: &str, slot_index: usize);
+            fn partition_intervals(partitionHash: &str, chunkType: &str);
+        StoragePersisted => "/v1/storage/ledgers/{ledgerId}/slots/{slotIndex}/persisted"
+            { Post = "submitPersistedOffsets" }, fn storage_persisted(ledgerId: u32, slotIndex: u32);
         MempoolStatus => "/v1/mempool/status" { Get = "getMempoolStatus" };
         MempoolTxs => "/v1/mempool/txs" { Get = "getMempoolTxs" };
         MiningInfo => "/v1/mining/info" { Get = "getMiningInfo" };
@@ -259,6 +255,7 @@ routes! {
         TxLocalDataStartOffset => "/v1/tx/{txId}/local/data-start-offset" { Get };
         Chunk => "/v1/chunk" { Post };
         Price => "/v1/price/{ledgerId}/{size}" { Get };
+        LedgerOffsetTx => "/v1/ledger/{ledgerId}/offset/{offset}/tx" { Get };
     }
 }
 
@@ -337,6 +334,39 @@ mod tests {
                 .iter()
                 .all(|method| route.operation_id(*method).is_none())
         }));
+    }
+
+    #[test]
+    fn ledger_epoch_and_storage_routes_use_the_plural_numeric_contract() {
+        assert_eq!(
+            PublicRoute::LedgerMinerSummary.template(),
+            "/v1/ledgers/{ledgerId}/miners/{minerAddress}/summary"
+        );
+        assert_eq!(
+            PublicRoute::MinerAssignments.template(),
+            "/v1/miners/{minerAddress}/assignments"
+        );
+        assert_eq!(
+            PublicRoute::LedgerOffsetTx.template(),
+            "/v1/ledgers/{ledgerId}/offsets/{offset}/tx"
+        );
+        assert_eq!(
+            PublicRoute::LedgerSlotTxs.template(),
+            "/v1/ledgers/{ledgerId}/slots/{slotIndex}/txs"
+        );
+        assert_eq!(PublicRoute::EpochCurrent.template(), "/v1/epochs/current");
+        assert_eq!(
+            PublicRoute::StorageIntervals.template(),
+            "/v1/storage/ledgers/{ledgerId}/slots/{slotIndex}/intervals/{chunkType}"
+        );
+        assert_eq!(
+            PublicRoute::PartitionIntervals.template(),
+            "/v1/storage/partitions/{partitionHash}/intervals/{chunkType}"
+        );
+        assert_eq!(
+            LegacyRoute::LedgerOffsetTx.template(),
+            "/v1/ledger/{ledgerId}/offset/{offset}/tx"
+        );
     }
 
     #[test]

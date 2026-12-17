@@ -45,29 +45,29 @@ pub(crate) async fn get_node_storage_status(
     // Check Publish(0)
     let publish_data = get_storage_intervals(client, DataLedger::Publish, 0, "Data")
         .await
-        .map(|r| count_chunks_in_intervals(&r.intervals))
+        .map(|r| count_chunks_in_intervals(&r.items))
         .unwrap_or(0);
 
     let publish_packed = get_storage_intervals(client, DataLedger::Publish, 0, "Entropy")
         .await
-        .map(|r| count_chunks_in_intervals(&r.intervals))
+        .map(|r| count_chunks_in_intervals(&r.items))
         .unwrap_or(0);
 
     // Check Submit(0)
     let submit0_data = get_storage_intervals(client, DataLedger::Submit, 0, "Data")
         .await
-        .map(|r| count_chunks_in_intervals(&r.intervals))
+        .map(|r| count_chunks_in_intervals(&r.items))
         .unwrap_or(0);
 
     let submit0_packed = get_storage_intervals(client, DataLedger::Submit, 0, "Entropy")
         .await
-        .map(|r| count_chunks_in_intervals(&r.intervals))
+        .map(|r| count_chunks_in_intervals(&r.items))
         .unwrap_or(0);
 
     // Check Submit(1)
     let submit1_packed = get_storage_intervals(client, DataLedger::Submit, 1, "Entropy")
         .await
-        .map(|r| count_chunks_in_intervals(&r.intervals))
+        .map(|r| count_chunks_in_intervals(&r.items))
         .unwrap_or(0);
 
     Ok(StorageStatus {
@@ -98,10 +98,10 @@ pub(crate) async fn check_node_storage(
                 .ok();
 
         let data_chunks = data_intervals
-            .map(|r| count_chunks_in_intervals(&r.intervals))
+            .map(|r| count_chunks_in_intervals(&r.items))
             .unwrap_or(0);
         let packed_chunks = packed_intervals
-            .map(|r| count_chunks_in_intervals(&r.intervals))
+            .map(|r| count_chunks_in_intervals(&r.items))
             .unwrap_or(0);
 
         if data_chunks > 0 || packed_chunks > 0 {
@@ -124,10 +124,10 @@ pub(crate) async fn check_node_storage(
                 .ok();
 
         let data_chunks = data_intervals
-            .map(|r| count_chunks_in_intervals(&r.intervals))
+            .map(|r| count_chunks_in_intervals(&r.items))
             .unwrap_or(0);
         let packed_chunks = packed_intervals
-            .map(|r| count_chunks_in_intervals(&r.intervals))
+            .map(|r| count_chunks_in_intervals(&r.items))
             .unwrap_or(0);
 
         if data_chunks > 0 || packed_chunks > 0 {
@@ -512,10 +512,11 @@ pub(crate) async fn wait_for_nodes_to_pack(
                 if let (Some(ledger_id), Some(slot_index)) =
                     (assignment.ledger_id, assignment.slot_index)
                 {
+                    let slot_index = usize::try_from(slot_index)?;
                     let ledger = if ledger_id == u32::from(DataLedger::Publish) {
-                        "Publish"
+                        DataLedger::Publish
                     } else {
-                        "Submit"
+                        DataLedger::Submit
                     };
 
                     match get_chunk_counts(client, ledger, slot_index).await {
@@ -559,12 +560,12 @@ pub(crate) async fn get_node_assignment_info(
         match assignment.ledger_id {
             Some(id) if id == u32::from(DataLedger::Publish) => {
                 if let Some(slot_idx) = assignment.slot_index {
-                    publish_slots.push(slot_idx);
+                    publish_slots.push(usize::try_from(slot_idx)?);
                 }
             }
             Some(id) if id == u32::from(DataLedger::Submit) => {
                 if let Some(slot_idx) = assignment.slot_index {
-                    submit_slots.push(slot_idx);
+                    submit_slots.push(usize::try_from(slot_idx)?);
                 }
             }
             None => {} // capacity assignment

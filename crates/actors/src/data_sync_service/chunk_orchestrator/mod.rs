@@ -1209,7 +1209,8 @@ impl ChunkOrchestrator {
                 window.start = fetch.start,
                 window.end = fetch.end,
                 intervals = page.intervals.len(),
-                coverage = ?page.coverage,
+                covered_end = page.end,
+                assigned = page.assigned,
                 "data sync assignee intervals"
             ),
             Err(error) => debug!(

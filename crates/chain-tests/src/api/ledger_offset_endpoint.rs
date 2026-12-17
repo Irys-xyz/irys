@@ -1,21 +1,23 @@
 //! Integration tests for the canonical ledger attribution endpoints:
-//! `GET /v1/ledger/{ledger_id}/offset/{ledger_offset}/tx`, the
+//! `GET /v1/ledgers/{ledger_id}/offsets/{ledger_offset}/tx`, the
 //! slot-relative variant
-//! `GET /v1/ledger/{ledger_id}/slot/{slot_index}/offset/{slot_offset}/tx`,
+//! `GET /v1/ledgers/{ledger_id}/slots/{slot_index}/offsets/{slot_offset}/tx`,
 //! and the range list variants
-//! `GET /v1/ledger/{ledger_id}/txs` /
-//! `GET /v1/ledger/{ledger_id}/slot/{slot_index}/txs`.
+//! `GET /v1/ledgers/{ledger_id}/txs` /
+//! `GET /v1/ledgers/{ledger_id}/slots/{slot_index}/txs`.
 
 use crate::utils::IrysNodeTest;
 use actix_web::body::MessageBody;
 use actix_web::dev::{Service, ServiceResponse};
 use actix_web::http::StatusCode;
 use actix_web::test::{TestRequest, call_service, read_body_json};
-use irys_api_server::routes::ledger::{LedgerOffsetTxResponse, LedgerOffsetTxsResponse};
+use irys_api_server::routes::ledger::{
+    HttpLedgerOffsetTxResponse, LedgerOffsetTxResponse, LedgerOffsetTxsResponse,
+};
 use irys_api_server::routes::tx::TxOffset;
 use irys_config::submodules::StorageSubmodulesConfig;
 use irys_types::{
-    BoundedFee, DataLedger, H256, NodeConfig, UnixTimestamp, hardfork_config::Cascade,
+    Base64, BoundedFee, DataLedger, H256, NodeConfig, UnixTimestamp, hardfork_config::Cascade,
     irys::IrysSigner,
 };
 use std::collections::HashMap;
@@ -30,7 +32,18 @@ where
     call_service(app, req).await.status()
 }
 
-async fn get_attribution<T, B>(app: &T, uri: &str) -> LedgerOffsetTxResponse
+async fn get_attribution<T, B>(app: &T, uri: &str) -> HttpLedgerOffsetTxResponse
+where
+    T: Service<actix_http::Request, Response = ServiceResponse<B>, Error = actix_web::Error>,
+    B: MessageBody,
+{
+    let req = TestRequest::get().uri(uri).to_request();
+    let resp = call_service(app, req).await;
+    assert_eq!(resp.status(), StatusCode::OK, "GET {uri} should succeed");
+    read_body_json(resp).await
+}
+
+async fn get_legacy_attribution<T, B>(app: &T, uri: &str) -> LedgerOffsetTxResponse
 where
     T: Service<actix_http::Request, Response = ServiceResponse<B>, Error = actix_web::Error>,
     B: MessageBody,
@@ -107,9 +120,8 @@ async fn heavy_ledger_offset_tx_endpoint() -> eyre::Result<()> {
     // Both txs landed in the Submit ledger; together they own [0, 6)
     let mut offsets_by_tx: HashMap<H256, Vec<u64>> = HashMap::new();
     for offset in 0..6_u64 {
-        let resp = get_attribution(&app, &format!("/v1/ledger/1/offset/{offset}/tx")).await;
+        let resp = get_attribution(&app, &format!("/v1/ledgers/1/offsets/{offset}/tx")).await;
         assert_eq!(resp.ledger_id, 1);
-        assert_eq!(resp.ledger, DataLedger::Submit);
         assert_eq!(resp.ledger_offset, offset);
         assert_eq!(resp.slot_index, 0);
         assert_eq!(resp.slot_offset, offset);
@@ -140,8 +152,8 @@ async fn heavy_ledger_offset_tx_endpoint() -> eyre::Result<()> {
         assert_eq!(offsets.len(), 3);
         assert_eq!(offsets[2] - offsets[0], 2, "range must be contiguous");
     }
-    let at_boundary_left = get_attribution(&app, "/v1/ledger/1/offset/2/tx").await;
-    let at_boundary_right = get_attribution(&app, "/v1/ledger/1/offset/3/tx").await;
+    let at_boundary_left = get_attribution(&app, "/v1/ledgers/1/offsets/2/tx").await;
+    let at_boundary_right = get_attribution(&app, "/v1/ledgers/1/offsets/3/tx").await;
     assert_ne!(at_boundary_left.tx_id, at_boundary_right.tx_id);
     assert_eq!(at_boundary_right.tx_start_offset, 3);
     // txIndex points into the block's Submit tx list — cross-check the
@@ -163,118 +175,176 @@ async fn heavy_ledger_offset_tx_endpoint() -> eyre::Result<()> {
     );
 
     // The slot-relative endpoint resolves to the identical response
-    let direct = get_attribution(&app, "/v1/ledger/1/offset/4/tx").await;
-    let via_slot = get_attribution(&app, "/v1/ledger/1/slot/0/offset/4/tx").await;
+    let direct = get_attribution(&app, "/v1/ledgers/1/offsets/4/tx").await;
+    let via_slot = get_attribution(&app, "/v1/ledgers/1/slots/0/offsets/4/tx").await;
     assert_eq!(
         serde_json::to_value(&direct)?,
         serde_json::to_value(&via_slot)?
     );
+    let legacy = get_legacy_attribution(&app, "/v1/ledger/1/offset/4/tx").await;
+    assert_eq!(legacy.ledger, DataLedger::Submit);
+    assert_eq!(legacy.tx_id, direct.tx_id);
 
     // Range list: one row per overlapping tx, not per chunk
-    let all = get_tx_range(&app, "/v1/ledger/1/txs?from=0&to=6").await;
-    assert_eq!(all.txs.len(), 2);
-    assert_eq!(all.txs[0].tx_id, at_boundary_left.tx_id);
-    assert_eq!(all.txs[0].tx_start_offset, 0);
-    assert_eq!(all.txs[0].tx_end_offset, 3);
-    assert_eq!(all.txs[1].tx_id, at_boundary_right.tx_id);
-    assert_eq!(all.txs[1].tx_start_offset, 3);
-    assert_eq!(all.txs[1].tx_end_offset, 6);
-    assert!(
-        all.txs
-            .iter()
-            .all(|tx| tx.ledger == DataLedger::Submit && tx.chunks_in_tx == 3)
+    let all = get_tx_range(&app, "/v1/ledgers/1/txs?from=0&to=6").await;
+    assert_eq!(all.items.len(), 2);
+    assert_eq!(all.items[0].tx_id, at_boundary_left.tx_id);
+    assert_eq!(all.items[0].tx_start_offset, 0);
+    assert_eq!(all.items[0].tx_end_offset, 3);
+    assert_eq!(all.items[1].tx_id, at_boundary_right.tx_id);
+    assert_eq!(all.items[1].tx_start_offset, 3);
+    assert_eq!(all.items[1].tx_end_offset, 6);
+    assert!(all.items.iter().all(|tx| tx.chunks_in_tx == 3));
+
+    let first_page = get_tx_range(&app, "/v1/ledgers/1/txs?from=0&to=6&limit=1").await;
+    assert_eq!(first_page.items.len(), 1);
+    let cursor = first_page
+        .next_cursor
+        .as_deref()
+        .expect("another tx remains");
+    let second_page = get_tx_range(
+        &app,
+        &format!("/v1/ledgers/1/txs?from=0&to=6&limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(second_page.items, all.items[1..]);
+    assert!(second_page.next_cursor.is_none());
+    assert_eq!(
+        get_status(
+            &app,
+            &format!("/v1/ledgers/1/txs?from=0&to=5&cursor={cursor}")
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get_status(
+            &app,
+            &format!("/v1/ledgers/1/slots/0/txs?from=0&to=6&cursor={cursor}")
+        )
+        .await,
+        StatusCode::BAD_REQUEST
     );
 
+    // A page that resumes at the ledger's end is empty, not a missing range.
+    let to_the_end = get_tx_range(&app, "/v1/ledgers/1/txs?from=0&to=10&limit=1").await;
+    let cursor = to_the_end.next_cursor.expect("another tx remains");
+    let mut cursor: serde_json::Value = serde_json::from_slice(&cursor.parse::<Base64>()?.0)?;
+    cursor["nextOffset"] = "6".into();
+    let cursor = serde_json::to_value(Base64(serde_json::to_vec(&cursor)?))?;
+    let cursor = cursor.as_str().expect("base64url text");
+    let after_the_end = get_tx_range(
+        &app,
+        &format!("/v1/ledgers/1/txs?from=0&to=10&limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert!(after_the_end.items.is_empty());
+    assert!(after_the_end.next_cursor.is_none());
+
     // Window that straddles the tx boundary still returns both unique txs
-    let straddle = get_tx_range(&app, "/v1/ledger/1/txs?from=2&to=4").await;
-    assert_eq!(straddle.txs.len(), 2);
-    assert_eq!(straddle.txs[0].tx_id, all.txs[0].tx_id);
-    assert_eq!(straddle.txs[1].tx_id, all.txs[1].tx_id);
+    let straddle = get_tx_range(&app, "/v1/ledgers/1/txs?from=2&to=4").await;
+    assert_eq!(straddle.items.len(), 2);
+    assert_eq!(straddle.items[0].tx_id, all.items[0].tx_id);
+    assert_eq!(straddle.items[1].tx_id, all.items[1].tx_id);
 
-    let only_b = get_tx_range(&app, "/v1/ledger/1/txs?from=3&to=4").await;
-    assert_eq!(only_b.txs.len(), 1);
-    assert_eq!(only_b.txs[0].tx_id, at_boundary_right.tx_id);
+    let only_b = get_tx_range(&app, "/v1/ledgers/1/txs?from=3&to=4").await;
+    assert_eq!(only_b.items.len(), 1);
+    assert_eq!(only_b.items[0].tx_id, at_boundary_right.tx_id);
 
-    let via_slot_range = get_tx_range(&app, "/v1/ledger/1/slot/0/txs?from=0&to=6").await;
+    let via_slot_range = get_tx_range(&app, "/v1/ledgers/1/slots/0/txs?from=0&to=6").await;
     assert_eq!(
         serde_json::to_value(&all)?,
         serde_json::to_value(&via_slot_range)?
     );
 
     // Empty window
-    let empty = get_tx_range(&app, "/v1/ledger/1/txs?from=2&to=2").await;
-    assert!(empty.txs.is_empty());
+    let empty = get_tx_range(&app, "/v1/ledgers/1/txs?from=2&to=2").await;
+    assert!(empty.items.is_empty());
 
     // `to` past the frontier is clamped to indexed data
-    let clamped = get_tx_range(&app, "/v1/ledger/1/txs?from=0&to=10").await;
-    assert_eq!(clamped.txs.len(), 2);
+    let clamped = get_tx_range(&app, "/v1/ledgers/1/txs?from=0&to=10").await;
+    assert_eq!(clamped.items.len(), 2);
+    let max_limit = get_tx_range(
+        &app,
+        &format!("/v1/ledgers/1/txs?from=0&to=10&limit={}", u64::MAX),
+    )
+    .await;
+    assert_eq!(max_limit.items, clamped.items);
 
-    // Window larger than one partition
+    // A large absolute window is accepted and scanned in bounded pages.
     assert_eq!(
-        get_status(&app, "/v1/ledger/1/txs?from=0&to=11").await,
-        StatusCode::BAD_REQUEST
+        get_status(&app, "/v1/ledgers/1/txs?from=0&to=11").await,
+        StatusCode::OK
     );
     assert_eq!(
-        get_status(&app, "/v1/ledger/1/txs?from=5&to=4").await,
+        get_status(&app, "/v1/ledgers/1/txs?from=5&to=4").await,
         StatusCode::BAD_REQUEST
     );
     // Slot-relative `to` may equal the partition size (exclusive end) but not exceed it
     assert_eq!(
-        get_tx_range(&app, "/v1/ledger/1/slot/0/txs?from=0&to=10")
+        get_tx_range(&app, "/v1/ledgers/1/slots/0/txs?from=0&to=10")
             .await
-            .txs
+            .items
             .len(),
         2
     );
     assert_eq!(
-        get_status(&app, "/v1/ledger/1/slot/0/txs?from=0&to=11").await,
+        get_status(&app, "/v1/ledgers/1/slots/0/txs?from=0&to=11").await,
         StatusCode::BAD_REQUEST
     );
 
     // Beyond the Submit frontier
     assert_eq!(
-        get_status(&app, "/v1/ledger/1/offset/6/tx").await,
+        get_status(&app, "/v1/ledgers/1/offsets/6/tx").await,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        get_status(&app, "/v1/ledger/1/txs?from=6&to=7").await,
+        get_status(&app, &format!("/v1/ledgers/1/offsets/{}/tx", u64::MAX)).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get_status(&app, "/v1/ledgers/1/txs?from=6&to=7").await,
         StatusCode::NOT_FOUND
     );
     // Cascade term ledgers are not active on this chain: no data, clean 404
     assert_eq!(
-        get_status(&app, "/v1/ledger/10/offset/0/tx").await,
+        get_status(&app, "/v1/ledgers/10/offsets/0/tx").await,
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        get_status(&app, "/v1/ledger/20/offset/0/tx").await,
+        get_status(&app, "/v1/ledgers/20/offsets/0/tx").await,
         StatusCode::NOT_FOUND
     );
     // Invalid ledger ids (2 is not a DataLedger discriminant)
     assert_eq!(
-        get_status(&app, "/v1/ledger/2/offset/0/tx").await,
-        StatusCode::BAD_REQUEST
+        get_status(&app, "/v1/ledgers/2/offsets/0/tx").await,
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
-        get_status(&app, "/v1/ledger/999/offset/0/tx").await,
-        StatusCode::BAD_REQUEST
+        get_status(&app, "/v1/ledgers/999/offsets/0/tx").await,
+        StatusCode::NOT_FOUND
     );
     // A path segment that does not parse is a 400 Problem.
     assert_eq!(
-        get_status(&app, "/v1/ledger/1/offset/notanumber/tx").await,
+        get_status(&app, "/v1/ledgers/1/offsets/notanumber/tx").await,
         StatusCode::BAD_REQUEST
     );
     // Slot offset must be < num_chunks_in_partition
     assert_eq!(
         get_status(
             &app,
-            &format!("/v1/ledger/1/slot/0/offset/{num_chunks_in_partition}/tx")
+            &format!("/v1/ledgers/1/slots/0/offsets/{num_chunks_in_partition}/tx")
         )
         .await,
         StatusCode::BAD_REQUEST
     );
     // Slot index that overflows the ledger offset space
     assert_eq!(
-        get_status(&app, &format!("/v1/ledger/1/slot/{}/offset/0/tx", u64::MAX)).await,
+        get_status(
+            &app,
+            &format!("/v1/ledgers/1/slots/{}/offsets/0/tx", u64::MAX)
+        )
+        .await,
         StatusCode::BAD_REQUEST
     );
 
@@ -291,14 +361,14 @@ async fn heavy_ledger_offset_tx_endpoint() -> eyre::Result<()> {
     node.mine_block().await?;
     node.wait_for_block_in_index_height(second_inclusion.height, 20)
         .await?;
-    let cross_block = get_tx_range(&app, "/v1/ledger/1/txs?from=5&to=7").await;
-    assert_eq!(cross_block.txs.len(), 2);
-    assert_eq!(cross_block.txs[0].tx_id, at_boundary_right.tx_id);
-    assert_eq!(cross_block.txs[0].block_height, inclusion_block.height);
-    assert_eq!(cross_block.txs[1].tx_id, tx_c.header.id);
-    assert_eq!(cross_block.txs[1].block_height, second_inclusion.height);
-    assert_eq!(cross_block.txs[1].tx_start_offset, 6);
-    assert_eq!(cross_block.txs[1].tx_end_offset, 7);
+    let cross_block = get_tx_range(&app, "/v1/ledgers/1/txs?from=5&to=7").await;
+    assert_eq!(cross_block.items.len(), 2);
+    assert_eq!(cross_block.items[0].tx_id, at_boundary_right.tx_id);
+    assert_eq!(cross_block.items[0].block_height, inclusion_block.height);
+    assert_eq!(cross_block.items[1].tx_id, tx_c.header.id);
+    assert_eq!(cross_block.items[1].block_height, second_inclusion.height);
+    assert_eq!(cross_block.items[1].tx_start_offset, 6);
+    assert_eq!(cross_block.items[1].tx_end_offset, 7);
 
     // Promote tx_a into the Publish ledger, then cross-check attribution
     // against the storage-derived start offset (the spec's reverse check)
@@ -326,8 +396,7 @@ async fn heavy_ledger_offset_tx_endpoint() -> eyre::Result<()> {
     let publish_offset =
         publish_offset.expect("tx_a should be promoted and its chunks migrated to Publish");
 
-    let resp = get_attribution(&app, &format!("/v1/ledger/0/offset/{publish_offset}/tx")).await;
-    assert_eq!(resp.ledger, DataLedger::Publish);
+    let resp = get_attribution(&app, &format!("/v1/ledgers/0/offsets/{publish_offset}/tx")).await;
     assert_eq!(resp.ledger_id, 0);
     assert_eq!(resp.tx_id, tx_a.header.id);
     assert_eq!(resp.data_root, tx_a.header.data_root.0);
@@ -403,9 +472,11 @@ async fn heavy_ledger_offset_tx_endpoint_cascade_term_ledgers() -> eyre::Result<
     for (ledger, tx) in &term_txs {
         let ledger_id = ledger.get_id();
         for offset in 0..3_u64 {
-            let resp =
-                get_attribution(&app, &format!("/v1/ledger/{ledger_id}/offset/{offset}/tx")).await;
-            assert_eq!(resp.ledger, *ledger);
+            let resp = get_attribution(
+                &app,
+                &format!("/v1/ledgers/{ledger_id}/offsets/{offset}/tx"),
+            )
+            .await;
             assert_eq!(resp.ledger_id, ledger_id);
             assert_eq!(resp.ledger_offset, offset);
             assert_eq!(resp.block_height, inclusion_block.height);
@@ -418,28 +489,28 @@ async fn heavy_ledger_offset_tx_endpoint_cascade_term_ledgers() -> eyre::Result<
         }
         // Beyond each term ledger's frontier
         assert_eq!(
-            get_status(&app, &format!("/v1/ledger/{ledger_id}/offset/3/tx")).await,
+            get_status(&app, &format!("/v1/ledgers/{ledger_id}/offsets/3/tx")).await,
             StatusCode::NOT_FOUND
         );
     }
 
     // Slot-relative endpoint works for term ledgers too
-    let direct = get_attribution(&app, "/v1/ledger/20/offset/1/tx").await;
-    let via_slot = get_attribution(&app, "/v1/ledger/20/slot/0/offset/1/tx").await;
+    let direct = get_attribution(&app, "/v1/ledgers/20/offsets/1/tx").await;
+    let via_slot = get_attribution(&app, "/v1/ledgers/20/slots/0/offsets/1/tx").await;
     assert_eq!(
         serde_json::to_value(&direct)?,
         serde_json::to_value(&via_slot)?
     );
 
-    let term_range = get_tx_range(&app, "/v1/ledger/20/txs?from=0&to=3").await;
-    assert_eq!(term_range.txs.len(), 1);
-    assert_eq!(term_range.txs[0].tx_id, direct.tx_id);
-    assert_eq!(term_range.txs[0].tx_start_offset, 0);
-    assert_eq!(term_range.txs[0].tx_end_offset, 3);
+    let term_range = get_tx_range(&app, "/v1/ledgers/20/txs?from=0&to=3").await;
+    assert_eq!(term_range.items.len(), 1);
+    assert_eq!(term_range.items[0].tx_id, direct.tx_id);
+    assert_eq!(term_range.items[0].tx_start_offset, 0);
+    assert_eq!(term_range.items[0].tx_end_offset, 3);
 
     // Term txs never pass through the Submit staging ledger
     assert_eq!(
-        get_status(&app, "/v1/ledger/1/offset/0/tx").await,
+        get_status(&app, "/v1/ledgers/1/offsets/0/tx").await,
         StatusCode::NOT_FOUND
     );
 

@@ -161,7 +161,7 @@ async fn sync_partition_data_remote_test() -> Result<()> {
             let publish_result = clients[0]
                 .http_client
                 .get(format!(
-                    "{}/v1/storage/intervals/Publish/0/Data",
+                    "{}/v1/storage/ledgers/0/slots/0/intervals/DATA",
                     clients[0].url
                 ))
                 .send()
@@ -169,7 +169,7 @@ async fn sync_partition_data_remote_test() -> Result<()> {
 
             if let Ok(resp) = publish_result
                 && let Ok(json) = resp.json::<serde_json::Value>().await
-                && let Some(intervals) = json.get("intervals").and_then(|v| v.as_array())
+                && let Some(intervals) = json.get("items").and_then(|v| v.as_array())
                 && !intervals.is_empty()
             {
                 info!(
@@ -257,11 +257,13 @@ async fn sync_partition_data_remote_test() -> Result<()> {
 
         // Check Publish(0) and Submit(0) ledgers for data; the typed response makes a
         // missing/renamed field a hard error instead of silently reading as 0 chunks
-        let publish_counts = get_chunk_counts(&clients[0], "Publish", 0).await?;
+        let publish_counts =
+            get_chunk_counts(&clients[0], irys_types::DataLedger::Publish, 0).await?;
         let publish_data_chunks = publish_counts.data_chunks;
         let publish_packed_chunks = publish_counts.packed_chunks;
 
-        let submit_counts = get_chunk_counts(&clients[0], "Submit", 0).await?;
+        let submit_counts =
+            get_chunk_counts(&clients[0], irys_types::DataLedger::Submit, 0).await?;
         let submit_data_chunks = submit_counts.data_chunks;
         let submit_packed_chunks = submit_counts.packed_chunks;
 
@@ -424,11 +426,9 @@ async fn sync_partition_data_remote_test() -> Result<()> {
 
             info!("✓ All partition hash assignments are valid");
         }
-        AssignmentStatus::PartiallyAssigned { assigned, total } => {
+        AssignmentStatus::PartiallyAssigned => {
             return Err(eyre::eyre!(
-                "Only {}/{} partition hashes assigned after epoch boundary for genesis node",
-                assigned,
-                total
+                "Some partition hashes are not assigned after epoch boundary for genesis node"
             ));
         }
         AssignmentStatus::Unassigned => {
@@ -492,13 +492,8 @@ async fn sync_partition_data_remote_test() -> Result<()> {
                     AssignmentStatus::FullyAssigned => {
                         info!("Node{}: ✓ All partitions fully assigned", i + 1)
                     }
-                    AssignmentStatus::PartiallyAssigned { assigned, total } => {
-                        info!(
-                            "Node{}: ⚠ Partially assigned: {}/{}",
-                            i + 1,
-                            assigned,
-                            total
-                        );
+                    AssignmentStatus::PartiallyAssigned => {
+                        info!("Node{}: ⚠ Partially assigned", i + 1);
                     }
                     AssignmentStatus::Unassigned => {
                         info!("Node{}: ✗ No partitions assigned", i + 1)

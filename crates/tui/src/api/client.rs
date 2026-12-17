@@ -15,25 +15,10 @@ pub enum LedgerType {
 }
 
 impl LedgerType {
-    pub fn as_str(&self) -> &'static str {
+    pub const fn id(self) -> u32 {
         match self {
-            Self::Publish => "Publish",
-            Self::Submit => "Submit",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum ChunkType {
-    Data,
-    Entropy,
-}
-
-impl ChunkType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Data => "Data",
-            Self::Entropy => "Entropy",
+            Self::Publish => 0,
+            Self::Submit => 1,
         }
     }
 }
@@ -284,29 +269,14 @@ impl ApiClient {
         slot_index: usize,
         cancel_token: &CancellationToken,
     ) -> Result<ChunkCounts> {
-        let ledger_str = ledger.as_str();
-        let data_endpoint = format!(
-            "/storage/intervals/{ledger_str}/{slot_index}/{}",
-            ChunkType::Data.as_str()
-        );
-        let entropy_endpoint = format!(
-            "/storage/intervals/{ledger_str}/{slot_index}/{}",
-            ChunkType::Entropy.as_str()
-        );
-
-        let data_intervals: StorageIntervalsResponse = self
-            .get_with_cancellation(node_url, &data_endpoint, Some(cancel_token))
+        let endpoint = format!("/storage/ledgers/{}/slots/{slot_index}/counts", ledger.id());
+        let counts: StorageChunkCountsResponse = self
+            .get_with_cancellation(node_url, &endpoint, Some(cancel_token))
             .await?;
-        let packed_intervals: StorageIntervalsResponse = self
-            .get_with_cancellation(node_url, &entropy_endpoint, Some(cancel_token))
-            .await?;
-
-        let data_count = ChunkCounts::from_intervals(&data_intervals.intervals);
-        let packed_count = ChunkCounts::from_intervals(&packed_intervals.intervals);
 
         Ok(ChunkCounts {
-            data: data_count,
-            packed: packed_count,
+            data: counts.data_chunks.parse()?,
+            packed: counts.packed_chunks.parse()?,
         })
     }
 
