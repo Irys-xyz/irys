@@ -36,7 +36,8 @@ use tracing::{debug, info, warn};
 const INGRESS_PROOF_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_INGRESS_PROOF_SWEEP_CHECKS_PER_TICK: usize = 256;
 const MAX_INGRESS_PROOF_SWEEP_TXIDS_PER_TICK: usize = 512;
-const MAX_INGRESS_PROOF_SWEEP_SIGNATURES_PER_TICK: usize = 4;
+const MAX_INGRESS_PROOF_SWEEP_REANCHORS_PER_TICK: usize = 4;
+const MAX_INGRESS_PROOF_SWEEP_NEW_BUILDS_PER_TICK: usize = 4;
 const MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK: u32 = 256;
 const MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK: u32 = 16_384;
 #[cfg(not(test))]
@@ -93,7 +94,9 @@ impl SweepStats {
 struct ActiveBuild {
     tx_id: H256,
     data_commitment: DataCommitment,
-    resume_cursor: Option<(DataCommitment, H256)>,
+    chunk_start: u32,
+    chunk_end: u32,
+    next_large_candidate: Option<((DataCommitment, H256), (u32, u32))>,
     remaining: Arc<AtomicU64>,
     handle: tokio::task::JoinHandle<eyre::Result<BuildResult>>,
 }
@@ -110,9 +113,59 @@ enum BuildDisposition {
     SkippedAnchorLag,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TickBudget {
+    reanchors_left: usize,
+    new_builds_left: usize,
+    body_chunks_left: u32,
+    leaf_hashes_left: u32,
+}
+
+impl TickBudget {
+    fn new() -> Self {
+        Self {
+            reanchors_left: MAX_INGRESS_PROOF_SWEEP_REANCHORS_PER_TICK,
+            new_builds_left: MAX_INGRESS_PROOF_SWEEP_NEW_BUILDS_PER_TICK,
+            body_chunks_left: MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK,
+            leaf_hashes_left: MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK,
+        }
+    }
+
+    fn can_run_any_new_build(&self, active_build_running: bool) -> bool {
+        self.new_builds_left > 0 && (self.leaf_hashes_left > 0 || !active_build_running)
+    }
+
+    fn can_run_new_build_for_tx(&self, chunk_count: u32, active_build_running: bool) -> bool {
+        if self.new_builds_left == 0 {
+            return false;
+        }
+        if self.leaf_hashes_left > 0 {
+            return true;
+        }
+        // With zero leaf-hash budget, only a large build can start (and only when no
+        // large build is active). A tx can have a large run only if its total chunk
+        // count exceeds the smaller large-build threshold.
+        !active_build_running
+            && chunk_count
+                > MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK
+                    .min(MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TxDeferral {
+    new_builds_deferred: bool,
+    large_builds_deferred: bool,
+    preferred_run: Option<(u32, u32)>,
+    preferred_large_run: Option<(u32, u32)>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ProcessResult {
-    unattempted_runs: bool,
+    stop_tick: bool,
+    build_budget_skipped: bool,
+    build_stalled: bool,
+    post_stall_skipped_run: Option<(u32, u32)>,
 }
 
 /// Maintains usable local ingress proofs for cached live Submit placements.
@@ -128,6 +181,11 @@ pub struct IngressProofSweepService {
     shutdown: Arc<AtomicBool>,
     cursor: Option<(DataCommitment, H256)>,
     cursor_dirty: bool,
+    deferred_build_cursor: Option<(DataCommitment, H256)>,
+    deferred_build_run: Option<(u32, u32)>,
+    deferred_large_build_cursor: Option<(DataCommitment, H256)>,
+    deferred_large_build_run: Option<(u32, u32)>,
+    last_scanned_pair: Option<(DataCommitment, H256)>,
     active_build: Option<ActiveBuild>,
     last_tick: Instant,
     #[cfg(test)]
@@ -181,6 +239,11 @@ impl IngressProofSweepService {
                 shutdown: task_shutdown,
                 cursor,
                 cursor_dirty: false,
+                deferred_build_cursor: None,
+                deferred_build_run: None,
+                deferred_large_build_cursor: None,
+                deferred_large_build_run: None,
+                last_scanned_pair: None,
                 active_build: None,
                 last_tick: Instant::now(),
                 #[cfg(test)]
@@ -220,13 +283,113 @@ impl IngressProofSweepService {
 
     async fn finish_shutdown(&mut self) {
         if let Some(active) = self.active_build.take() {
-            let completed = matches!(active.handle.await, Ok(Ok(_)));
-            if !completed {
-                self.cursor = active.resume_cursor;
-                self.cursor_dirty = true;
+            match active.handle.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    debug!(
+                        proof.tx_id = ?active.tx_id,
+                        proof.data_commitment = ?active.data_commitment,
+                        ?error,
+                        "Active large ingress-proof build stopped during shutdown"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        proof.tx_id = ?active.tx_id,
+                        proof.data_commitment = ?active.data_commitment,
+                        ?error,
+                        "Active large ingress-proof worker failed during shutdown"
+                    );
+                }
             }
         }
         self.persist_cursor().await;
+    }
+
+    async fn reap_finished_active_build(&mut self, stats: Option<&mut SweepStats>) {
+        if !self
+            .active_build
+            .as_ref()
+            .is_some_and(|active| active.handle.is_finished())
+        {
+            return;
+        }
+        let active = self.active_build.take().expect("active build exists");
+        let mut active_stalled = false;
+        match active.handle.await {
+            Ok(Ok(result)) => {
+                if matches!(
+                    result.disposition,
+                    BuildDisposition::Stored(
+                        StoreOutcome::RejectedOverLimit | StoreOutcome::DroppedAsDuplicate
+                    )
+                ) {
+                    active_stalled = true;
+                }
+                if let Some(stats) = stats {
+                    stats.large_completed = 1;
+                    stats.body_chunks += result.body_chunks;
+                    classify_build_disposition(result.disposition, stats);
+                }
+            }
+            Ok(Err(error)) => {
+                if self.shutdown.load(Ordering::Acquire) {
+                    if let Some(stats) = stats {
+                        stats.large_aborted = 1;
+                    }
+                } else {
+                    active_stalled = true;
+                    if let Some(stats) = stats {
+                        stats.failed = 1;
+                        warn!(
+                            proof.tx_id = ?active.tx_id,
+                            proof.data_commitment = ?active.data_commitment,
+                            ?error,
+                            "Large ingress-proof build failed"
+                        );
+                    } else {
+                        debug!(
+                            proof.tx_id = ?active.tx_id,
+                            proof.data_commitment = ?active.data_commitment,
+                            ?error,
+                            "Large ingress-proof build ended while unstaked"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                if self.shutdown.load(Ordering::Acquire) {
+                    if let Some(stats) = stats {
+                        stats.large_aborted = 1;
+                    }
+                } else {
+                    active_stalled = true;
+                    if let Some(stats) = stats {
+                        stats.failed = 1;
+                        warn!(
+                            proof.tx_id = ?active.tx_id,
+                            proof.data_commitment = ?active.data_commitment,
+                            ?error,
+                            "Large ingress-proof worker stopped"
+                        );
+                    } else {
+                        warn!(
+                            proof.tx_id = ?active.tx_id,
+                            proof.data_commitment = ?active.data_commitment,
+                            ?error,
+                            "Large ingress-proof worker stopped while unstaked"
+                        );
+                    }
+                }
+            }
+        }
+        if active_stalled
+            && let Some((candidate_pair, candidate_run)) = active.next_large_candidate
+            && self.deferred_large_build_cursor.is_none()
+        {
+            self.deferred_large_build_cursor = Some(candidate_pair);
+            self.deferred_large_build_run = Some(candidate_run);
+        }
     }
 
     async fn tick(&mut self) {
@@ -238,66 +401,14 @@ impl IngressProofSweepService {
             .canonical_epoch_snapshot()
             .is_staked(local_address);
         if !staked {
-            if self
-                .active_build
-                .as_ref()
-                .is_some_and(|active| active.handle.is_finished())
-            {
-                let active = self.active_build.take().expect("active build exists");
-                let _ = active.handle.await;
-            }
+            self.reap_finished_active_build(None).await;
             return;
         }
 
         let mut stats = SweepStats::default();
-        if let Some(active) = self.active_build.as_ref()
-            && active.handle.is_finished()
-        {
-            let active = self.active_build.take().expect("active build exists");
-            let pair = (active.data_commitment, active.tx_id);
-            match active.handle.await {
-                Ok(Ok(result)) => {
-                    let rejected_over_limit = matches!(
-                        &result.disposition,
-                        BuildDisposition::Stored(StoreOutcome::RejectedOverLimit)
-                    );
-                    stats.large_completed = 1;
-                    stats.body_chunks += result.body_chunks;
-                    classify_build_disposition(result.disposition, &mut stats);
-                    if rejected_over_limit {
-                        self.set_cursor(cursor_after(pair));
-                    }
-                }
-                Ok(Err(error)) => {
-                    if self.shutdown.load(Ordering::Acquire) {
-                        stats.large_aborted = 1;
-                        self.cursor = active.resume_cursor;
-                        self.cursor_dirty = true;
-                    } else {
-                        stats.failed = 1;
-                        self.set_cursor(cursor_after(pair));
-                        warn!(proof.tx_id = ?active.tx_id, proof.data_commitment = ?active.data_commitment, ?error, "Large ingress-proof build failed");
-                    }
-                }
-                Err(error) => {
-                    if self.shutdown.load(Ordering::Acquire) {
-                        stats.large_aborted = 1;
-                        self.cursor = active.resume_cursor;
-                        self.cursor_dirty = true;
-                    } else {
-                        stats.failed = 1;
-                        self.set_cursor(cursor_after(pair));
-                        warn!(proof.tx_id = ?active.tx_id, proof.data_commitment = ?active.data_commitment, ?error, "Large ingress-proof worker stopped");
-                    }
-                }
-            }
-        }
+        self.reap_finished_active_build(Some(&mut stats)).await;
 
         if self.shutdown.load(Ordering::Acquire) {
-            self.finish_tick(stats, 0, started).await;
-            return;
-        }
-        if self.active_build.is_some() {
             self.finish_tick(stats, 0, started).await;
             return;
         }
@@ -343,9 +454,7 @@ impl IngressProofSweepService {
             }
         };
 
-        let mut signatures_left = MAX_INGRESS_PROOF_SWEEP_SIGNATURES_PER_TICK;
-        let mut body_chunks_left = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaf_hashes_left = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let db = self.db.clone();
         let cursor = self.cursor;
         let page = match self
@@ -392,12 +501,43 @@ impl IngressProofSweepService {
                 return;
             }
         };
+        let mut tick_build_stalled = false;
         for (index, unit) in page.units.iter().enumerate() {
-            if self.shutdown.load(Ordering::Acquire) || signatures_left == 0 {
+            if self.shutdown.load(Ordering::Acquire)
+                || (budget.reanchors_left == 0 && budget.new_builds_left == 0)
+            {
                 break;
             }
-            stats.checked += 1;
             let pair = (unit.data_commitment, unit.tx_id);
+            let mut preferred_run = None;
+            if let Some(target) = self.deferred_build_cursor
+                && cyclic_step_reaches(self.last_scanned_pair, pair, target)
+            {
+                self.deferred_build_cursor = None;
+                let saved_run = self.deferred_build_run.take();
+                if pair == target {
+                    preferred_run = saved_run;
+                }
+            }
+            let mut preferred_large_run = None;
+            if let Some(target) = self.deferred_large_build_cursor
+                && cyclic_step_reaches(self.last_scanned_pair, pair, target)
+            {
+                if pair != target {
+                    self.deferred_large_build_cursor = None;
+                    self.deferred_large_build_run = None;
+                } else if budget.new_builds_left > 0 && self.active_build.is_none() {
+                    self.deferred_large_build_cursor = None;
+                    preferred_large_run = self.deferred_large_build_run.take();
+                }
+            }
+            let deferral = TxDeferral {
+                new_builds_deferred: self.deferred_build_cursor.is_some(),
+                large_builds_deferred: self.deferred_large_build_cursor.is_some(),
+                preferred_run,
+                preferred_large_run,
+            };
+            stats.checked += 1;
             let tx_placements = placements.get(&unit.tx_id).map_or(&[][..], Vec::as_slice);
             let result = self
                 .process_tx(
@@ -410,20 +550,31 @@ impl IngressProofSweepService {
                     latest_timestamp,
                     &snapshot,
                     at_capacity,
-                    &mut signatures_left,
-                    &mut body_chunks_left,
-                    &mut leaf_hashes_left,
+                    &mut budget,
+                    deferral,
                     &mut stats,
                 )
                 .await;
-            if result.unattempted_runs {
+            if result.stop_tick {
                 self.advance_cursor(pair);
                 break;
             }
-            if self.active_build.is_some() {
-                self.advance_cursor(pair);
-                break;
+            if tick_build_stalled && result.build_budget_skipped {
+                if self.deferred_build_cursor.is_none() {
+                    self.deferred_build_cursor = Some(pair);
+                    self.deferred_build_run = None;
+                }
+            } else if result.build_stalled
+                && let Some(run) = result.post_stall_skipped_run
+                && self.deferred_build_cursor.is_none()
+            {
+                self.deferred_build_cursor = Some(pair);
+                self.deferred_build_run = Some(run);
             }
+            if result.build_stalled {
+                tick_build_stalled = true;
+            }
+            self.last_scanned_pair = Some(pair);
             let next = page
                 .units
                 .get(index + 1)
@@ -435,6 +586,13 @@ impl IngressProofSweepService {
             self.set_cursor(next);
         }
         if page.units.is_empty() {
+            if page.commitments_paged == 0 {
+                self.deferred_build_cursor = None;
+                self.deferred_build_run = None;
+                self.deferred_large_build_cursor = None;
+                self.deferred_large_build_run = None;
+                self.last_scanned_pair = None;
+            }
             self.set_cursor(page.after_last);
         }
         self.finish_tick(stats, cached_commitments, started).await;
@@ -525,9 +683,8 @@ impl IngressProofSweepService {
         latest_timestamp: irys_types::UnixTimestamp,
         snapshot: &EpochSnapshot,
         at_capacity: bool,
-        signatures_left: &mut usize,
-        body_chunks_left: &mut u32,
-        leaf_hashes_left: &mut u32,
+        budget: &mut TickBudget,
+        deferral: TxDeferral,
         stats: &mut SweepStats,
     ) -> ProcessResult {
         if placements.is_empty() {
@@ -606,6 +763,37 @@ impl IngressProofSweepService {
             return ProcessResult::default();
         }
 
+        let can_reanchor =
+            budget.reanchors_left > 0 && (!own.live_stale.is_empty() || !own.dead.is_empty());
+        let build_budget_allows =
+            budget.can_run_new_build_for_tx(chunk_count, self.active_build.is_some());
+        let can_preferred_large = deferral.preferred_large_run.is_some()
+            && self.active_build.is_none()
+            && budget.new_builds_left > 0;
+        let can_new_build = can_preferred_large
+            || (!deferral.new_builds_deferred
+                && budget.can_run_new_build_for_tx(
+                    chunk_count,
+                    self.active_build.is_some() || deferral.large_builds_deferred,
+                ));
+        if !can_reanchor && !can_new_build {
+            if !deferral.new_builds_deferred
+                && !deferral.large_builds_deferred
+                && budget.reanchors_left == 0
+                && !budget.can_run_any_new_build(self.active_build.is_some())
+            {
+                return ProcessResult {
+                    stop_tick: true,
+                    ..ProcessResult::default()
+                };
+            }
+            stats.skipped += 1;
+            return ProcessResult {
+                build_budget_skipped: !deferral.new_builds_deferred && !build_budget_allows,
+                ..ProcessResult::default()
+            };
+        }
+
         let modules = live_submit_modules(&self.modules, snapshot);
         let scan_modules = modules.clone();
         let scan_placements = placements.to_vec();
@@ -635,7 +823,8 @@ impl IngressProofSweepService {
                     );
                 }
                 return ProcessResult {
-                    unattempted_runs: self.shutdown.load(Ordering::Acquire),
+                    stop_tick: self.shutdown.load(Ordering::Acquire),
+                    ..ProcessResult::default()
                 };
             }
             Err(error) => {
@@ -661,7 +850,8 @@ impl IngressProofSweepService {
                 Ok(Err(error)) => {
                     if self.shutdown.load(Ordering::Acquire) {
                         return ProcessResult {
-                            unattempted_runs: true,
+                            stop_tick: true,
+                            ..ProcessResult::default()
                         };
                     }
                     stats.failed += 1;
@@ -675,7 +865,8 @@ impl IngressProofSweepService {
                 Err(error) => {
                     if self.shutdown.load(Ordering::Acquire) {
                         return ProcessResult {
-                            unattempted_runs: true,
+                            stop_tick: true,
+                            ..ProcessResult::default()
                         };
                     }
                     stats.failed += 1;
@@ -701,7 +892,8 @@ impl IngressProofSweepService {
                 Ok(Err(error)) => {
                     if self.shutdown.load(Ordering::Acquire) {
                         return ProcessResult {
-                            unattempted_runs: true,
+                            stop_tick: true,
+                            ..ProcessResult::default()
                         };
                     }
                     stats.failed += 1;
@@ -742,16 +934,49 @@ impl IngressProofSweepService {
         runs.truncate(usize::from(
             irys_types::MAX_STORED_INGRESS_PROOFS_PER_SIGNER,
         ));
+        let preferred_run_idx = deferral
+            .preferred_run
+            .and_then(|target| runs.iter().position(|&run| run == target));
+        let mut active_large_run_idx = self
+            .active_build
+            .as_ref()
+            .filter(|active| (active.data_commitment, active.tx_id) == (data_commitment, tx_id))
+            .and_then(|active| {
+                runs.iter()
+                    .position(|&run| run == (active.chunk_start, active.chunk_end))
+            });
+        let mut indexed_runs: Vec<(usize, (u32, u32))> = runs.into_iter().enumerate().collect();
+        if let Some(target) = deferral.preferred_run.or(deferral.preferred_large_run)
+            && let Some(pos) = indexed_runs.iter().position(|&(_, run)| run == target)
+        {
+            indexed_runs.rotate_left(pos);
+        }
+        if let Some(target) = deferral.preferred_large_run
+            && let Some(pos) = indexed_runs.iter().position(|&(_, run)| run == target)
+            && pos > 0
+        {
+            let item = indexed_runs.remove(pos);
+            indexed_runs.insert(0, item);
+        }
 
-        for (start, end) in runs {
+        let mut build_budget_skipped = false;
+        let mut build_stalled = false;
+        let mut post_stall_skipped_run = None;
+        for (base_idx, (start, end)) in indexed_runs {
             if self.shutdown.load(Ordering::Acquire) {
                 return ProcessResult {
-                    unattempted_runs: true,
+                    stop_tick: true,
+                    build_budget_skipped,
+                    build_stalled,
+                    post_stall_skipped_run,
                 };
             }
-            if *signatures_left == 0 {
+            if budget.reanchors_left == 0 && budget.new_builds_left == 0 {
                 return ProcessResult {
-                    unattempted_runs: true,
+                    stop_tick: true,
+                    build_budget_skipped,
+                    build_stalled,
+                    post_stall_skipped_run,
                 };
             }
             if own
@@ -776,6 +1001,10 @@ impl IngressProofSweepService {
                 .chain(&own.dead)
                 .find(|proof| proof.chunk_start == start && proof.chunk_end == end)
             {
+                if budget.reanchors_left == 0 {
+                    stats.skipped += 1;
+                    continue;
+                }
                 let block_tree = self.block_tree.clone();
                 let block_index = self.block_index.clone();
                 let db = self.db.clone();
@@ -801,7 +1030,7 @@ impl IngressProofSweepService {
                     .await
                 {
                     Ok(Ok(Some((proof, outcome)))) => {
-                        *signatures_left -= 1;
+                        budget.reanchors_left -= 1;
                         match outcome {
                             StoreOutcome::Stored | StoreOutcome::Replaced => {
                                 stats.reanchored += 1;
@@ -821,7 +1050,10 @@ impl IngressProofSweepService {
                         // The same index lag applies to every later tx in this tick.
                         stats.skipped += 1;
                         return ProcessResult {
-                            unattempted_runs: true,
+                            stop_tick: true,
+                            build_budget_skipped,
+                            build_stalled,
+                            post_stall_skipped_run,
                         };
                     }
                     Ok(Err(IngressProofGenerationError::NodeNotStaked)) => {
@@ -843,17 +1075,64 @@ impl IngressProofSweepService {
                 }
                 continue;
             }
+            let is_preferred_large_run = deferral.preferred_large_run == Some((start, end));
+            if deferral.new_builds_deferred && !is_preferred_large_run {
+                stats.skipped += 1;
+                continue;
+            }
             let body_chunks = (end - start).saturating_sub(covered_len(start, end, &cache_runs));
             let large = end - start > MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK
                 || body_chunks > MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-            if !large && (end - start > *leaf_hashes_left || body_chunks > *body_chunks_left) {
-                return ProcessResult {
-                    unattempted_runs: true,
-                };
-            }
-            if large && self.active_build.is_some() {
+            if deferral.new_builds_deferred && !large {
                 stats.skipped += 1;
                 continue;
+            }
+            if budget.new_builds_left == 0 {
+                build_budget_skipped = true;
+                if build_stalled && preferred_run_idx.is_none_or(|idx| base_idx > idx) {
+                    post_stall_skipped_run.get_or_insert((start, end));
+                }
+                stats.skipped += 1;
+                continue;
+            }
+            if !large
+                && (end - start > budget.leaf_hashes_left || body_chunks > budget.body_chunks_left)
+            {
+                if budget.reanchors_left == 0 && end - start > budget.leaf_hashes_left {
+                    return ProcessResult {
+                        stop_tick: true,
+                        build_budget_skipped: true,
+                        build_stalled,
+                        post_stall_skipped_run,
+                    };
+                }
+                build_budget_skipped = true;
+                if build_stalled && preferred_run_idx.is_none_or(|idx| base_idx > idx) {
+                    post_stall_skipped_run.get_or_insert((start, end));
+                }
+                stats.skipped += 1;
+                continue;
+            }
+            if large {
+                if let Some(active) = self.active_build.as_mut() {
+                    let same_tx =
+                        (active.data_commitment, active.tx_id) == (data_commitment, tx_id);
+                    let same_range =
+                        same_tx && (active.chunk_start, active.chunk_end) == (start, end);
+                    let eligible_candidate = !same_range
+                        && (!same_tx || active_large_run_idx.is_none_or(|idx| base_idx > idx));
+                    if eligible_candidate {
+                        active
+                            .next_large_candidate
+                            .get_or_insert(((data_commitment, tx_id), (start, end)));
+                    }
+                    stats.skipped += 1;
+                    continue;
+                }
+                if deferral.large_builds_deferred {
+                    stats.skipped += 1;
+                    continue;
+                }
             }
             let Some(lease) = self
                 .generation_state
@@ -917,11 +1196,14 @@ impl IngressProofSweepService {
                 self.active_build = Some(ActiveBuild {
                     tx_id,
                     data_commitment,
-                    resume_cursor: self.cursor,
+                    chunk_start: start,
+                    chunk_end: end,
+                    next_large_candidate: None,
                     remaining,
                     handle,
                 });
-                *signatures_left -= 1;
+                active_large_run_idx = Some(base_idx);
+                budget.new_builds_left -= 1;
                 stats.large_started += 1;
                 continue;
             }
@@ -938,35 +1220,57 @@ impl IngressProofSweepService {
                         // The same index lag applies to every later tx in this tick.
                         stats.skipped += 1;
                         return ProcessResult {
-                            unattempted_runs: true,
+                            stop_tick: true,
+                            build_budget_skipped,
+                            build_stalled,
+                            post_stall_skipped_run,
                         };
                     }
                     BuildDisposition::Stored(outcome) => {
-                        *signatures_left -= 1;
-                        *leaf_hashes_left -= end - start;
-                        *body_chunks_left = body_chunks_left
+                        budget.new_builds_left -= 1;
+                        budget.leaf_hashes_left -= end - start;
+                        budget.body_chunks_left = budget
+                            .body_chunks_left
                             .saturating_sub(u32::try_from(result.body_chunks).unwrap_or(u32::MAX));
                         stats.body_chunks += result.body_chunks;
+                        if matches!(
+                            outcome,
+                            StoreOutcome::RejectedOverLimit | StoreOutcome::DroppedAsDuplicate
+                        ) {
+                            build_stalled = true;
+                        }
                         classify_store_outcome(outcome, stats);
                     }
                 },
                 Ok(Err(error)) => {
                     if self.shutdown.load(Ordering::Acquire) {
                         return ProcessResult {
-                            unattempted_runs: true,
+                            stop_tick: true,
+                            build_budget_skipped,
+                            build_stalled,
+                            post_stall_skipped_run,
                         };
                     }
-                    *leaf_hashes_left = leaf_hashes_left.saturating_sub(end - start);
-                    *body_chunks_left = body_chunks_left.saturating_sub(body_chunks);
+                    budget.new_builds_left = budget.new_builds_left.saturating_sub(1);
+                    budget.leaf_hashes_left = budget.leaf_hashes_left.saturating_sub(end - start);
+                    budget.body_chunks_left = budget.body_chunks_left.saturating_sub(body_chunks);
+                    build_stalled = true;
                     stats.failed += 1;
                     warn!(?data_commitment, ?error, "Ingress-proof build failed");
                 }
                 Err(error) => {
                     if self.shutdown.load(Ordering::Acquire) {
                         return ProcessResult {
-                            unattempted_runs: true,
+                            stop_tick: true,
+                            build_budget_skipped,
+                            build_stalled,
+                            post_stall_skipped_run,
                         };
                     }
+                    budget.new_builds_left = budget.new_builds_left.saturating_sub(1);
+                    budget.leaf_hashes_left = budget.leaf_hashes_left.saturating_sub(end - start);
+                    budget.body_chunks_left = budget.body_chunks_left.saturating_sub(body_chunks);
+                    build_stalled = true;
                     stats.failed += 1;
                     warn!(
                         ?data_commitment,
@@ -976,7 +1280,12 @@ impl IngressProofSweepService {
                 }
             }
         }
-        ProcessResult::default()
+        ProcessResult {
+            stop_tick: false,
+            build_budget_skipped,
+            build_stalled,
+            post_stall_skipped_run,
+        }
     }
 
     #[cfg(test)]
@@ -990,9 +1299,7 @@ impl IngressProofSweepService {
         latest_timestamp: irys_types::UnixTimestamp,
         snapshot: &EpochSnapshot,
         at_capacity: bool,
-        signatures_left: &mut usize,
-        body_chunks_left: &mut u32,
-        leaf_hashes_left: &mut u32,
+        budget: &mut TickBudget,
         stats: &mut SweepStats,
     ) -> ProcessResult {
         let tx_id = cached
@@ -1016,9 +1323,8 @@ impl IngressProofSweepService {
             latest_timestamp,
             snapshot,
             at_capacity,
-            signatures_left,
-            body_chunks_left,
-            leaf_hashes_left,
+            budget,
+            TxDeferral::default(),
             stats,
         )
         .await
@@ -1186,24 +1492,23 @@ fn shutdown_requested(
     shutdown.load(Ordering::Acquire) || *shutdown_watch.borrow()
 }
 
-fn cursor_after(pair: (DataCommitment, H256)) -> Option<(DataCommitment, H256)> {
-    let mut tx_id = pair.1.0;
-    if increment_be(&mut tx_id) {
-        return Some((pair.0, H256(tx_id)));
+fn cyclic_step_reaches(
+    prev: Option<(DataCommitment, H256)>,
+    pair: (DataCommitment, H256),
+    target: (DataCommitment, H256),
+) -> bool {
+    if pair == target {
+        return true;
     }
-    let mut commitment = pair.0.0.0;
-    increment_be(&mut commitment).then_some((DataCommitment(H256(commitment)), H256::zero()))
-}
-
-fn increment_be(bytes: &mut [u8; 32]) -> bool {
-    for byte in bytes.iter_mut().rev() {
-        let (next, overflowed) = byte.overflowing_add(1);
-        *byte = next;
-        if !overflowed {
-            return true;
-        }
+    let Some(prev) = prev else {
+        return false;
+    };
+    if prev < pair {
+        prev < target && target <= pair
+    } else {
+        // Wrap crossing (pair < prev) or single-entry wrap (pair == prev).
+        target > prev || target <= pair
     }
-    false
 }
 
 fn page_sweep_work(
@@ -2213,6 +2518,11 @@ mod tests {
                 shutdown: Arc::new(AtomicBool::new(false)),
                 cursor: None,
                 cursor_dirty: false,
+                deferred_build_cursor: None,
+                deferred_build_run: None,
+                deferred_large_build_cursor: None,
+                deferred_large_build_run: None,
+                last_scanned_pair: None,
                 active_build: None,
                 last_tick: Instant::now(),
                 build_batch_observer: None,
@@ -2424,6 +2734,13 @@ mod tests {
 
         /// Adds one canonical child. `tx_id` is recorded on that child only.
         fn push_child(&self, tx_id: Option<H256>, chunk_count: u32) -> H256 {
+            match tx_id {
+                Some(tx_id) => self.push_child_with_txs(&[(tx_id, chunk_count)]),
+                None => self.push_child_with_txs(&[]),
+            }
+        }
+
+        fn push_child_with_txs(&self, txs: &[(H256, u32)]) -> H256 {
             let mut tree = self.service.block_tree.write();
             let parent = tree.get_latest_canonical_entry().header().clone();
             let mut child = new_mock_signed_header();
@@ -2431,17 +2748,23 @@ mod tests {
             child.previous_block_hash = parent.block_hash;
             child.cumulative_diff = parent.cumulative_diff + U256::from(1);
             let mut transactions = BlockTransactions::default();
-            if let Some(tx_id) = tx_id {
-                child.data_ledgers[DataLedger::Submit].tx_ids = H256List(vec![tx_id]);
+            if !txs.is_empty() {
+                let added_chunks: u64 = txs.iter().map(|&(_, chunks)| u64::from(chunks)).sum();
+                child.data_ledgers[DataLedger::Submit].tx_ids =
+                    H256List(txs.iter().map(|&(tx_id, _)| tx_id).collect());
                 child.data_ledgers[DataLedger::Submit].total_chunks =
-                    parent.data_ledgers[DataLedger::Submit].total_chunks + u64::from(chunk_count);
-                let mut submit_tx = DataTransactionHeader::default();
-                submit_tx.id = tx_id;
-                submit_tx.data_size =
-                    u64::from(chunk_count) * self.service.config.consensus.chunk_size;
-                transactions
-                    .data_txs
-                    .insert(DataLedger::Submit, vec![submit_tx]);
+                    parent.data_ledgers[DataLedger::Submit].total_chunks + added_chunks;
+                let headers = txs
+                    .iter()
+                    .map(|&(tx_id, chunk_count)| {
+                        let mut submit_tx = DataTransactionHeader::default();
+                        submit_tx.id = tx_id;
+                        submit_tx.data_size =
+                            u64::from(chunk_count) * self.service.config.consensus.chunk_size;
+                        submit_tx
+                    })
+                    .collect();
+                transactions.data_txs.insert(DataLedger::Submit, headers);
             } else {
                 child.data_ledgers[DataLedger::Submit].total_chunks =
                     parent.data_ledgers[DataLedger::Submit].total_chunks;
@@ -2676,6 +2999,152 @@ mod tests {
                 StorageModulesReadGuard::new(Arc::new(RwLock::new(modules.clone())));
             Ok((data_commitment, cached, modules, chunks))
         }
+
+        /// Builds a valid 2-chunk payload whose `DataCommitment` satisfies `predicate`.
+        fn build_payload_matching(
+            &self,
+            chunk_count: u32,
+            mut predicate: impl FnMut(DataCommitment) -> bool,
+        ) -> eyre::Result<(DataCommitment, DataRoot, Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+            let geometry = self.service.config.data_tree_geometry();
+            let chunk_size = usize::try_from(self.service.config.consensus.chunk_size)?;
+            let data_size = u64::from(chunk_count) * self.service.config.consensus.chunk_size;
+            for salt in 0_u64..100_000 {
+                let mut chunks = Vec::with_capacity(usize::try_from(chunk_count)?);
+                for index in 0..chunk_count {
+                    let mut chunk = vec![u8::try_from((index % 250) + 1)?; chunk_size];
+                    if index == 0 {
+                        // Never 0xA5 in byte 0 so corrupting chunk 0 with [0xA5; 32] always fails verification.
+                        chunk[0] = 0x01;
+                        chunk[1..9].copy_from_slice(&salt.to_le_bytes());
+                    }
+                    chunks.push(chunk);
+                }
+                let tree = irys_data_tree::DataTree::from_bytes(geometry, &chunks.concat())?;
+                let data_root = DataRoot(H256(*tree.data_root().as_bytes()));
+                let commitment =
+                    irys_types::data_tree::data_commitment(&geometry, data_root, data_size);
+                if predicate(commitment) {
+                    let data_paths = (0..tree.chunk_count())
+                        .map(|chunk_index| tree.chunk_proof(chunk_index))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    return Ok((commitment, data_root, chunks, data_paths));
+                }
+            }
+            eyre::bail!("could not find payload matching commitment predicate")
+        }
+
+        /// Persists multiple transactions sequentially inside one slot-0 Submit `StorageModule`
+        /// with no cached leaves, optionally corrupting chunk 0 of selected transactions so their
+        /// small builds fail and charge `body_chunks_left`.
+        fn seed_module_txs_in_single_slot(
+            &mut self,
+            specs: &[(DataCommitment, DataRoot, Vec<Vec<u8>>, Vec<Vec<u8>>, bool)],
+        ) -> eyre::Result<Vec<(DataCommitment, irys_database::db_cache::CachedDataRoot, u32)>>
+        {
+            let local_address = self.service.config.irys_signer().address();
+            let partition_chunks = self.service.config.consensus.num_chunks_in_partition;
+            let module = Arc::new(StorageModule::new(
+                &StorageModuleInfo {
+                    id: 0,
+                    partition_assignment: Some(PartitionAssignment {
+                        partition_hash: H256::random(),
+                        miner_address: local_address,
+                        ledger_id: Some(irys_types::DataLedger::Submit.into()),
+                        slot_index: Some(0),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &self.service.config.consensus,
+                        ),
+                    }),
+                    submodules: vec![(
+                        partition_chunk_offset_ie!(0, u32::try_from(partition_chunks)?),
+                        "slot_0/chunks".into(),
+                    )],
+                },
+                &self.service.config,
+            )?);
+            let mut submit_start = 0_u64;
+            let mut seeded = Vec::with_capacity(specs.len());
+            for (commitment, data_tree_root, chunks, data_paths, corrupt_first) in specs {
+                let chunk_count = u32::try_from(chunks.len())?;
+                let data_size = u64::from(chunk_count) * self.service.config.consensus.chunk_size;
+                let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+                    tx: DataTransactionHeaderV1 {
+                        id: commitment.0,
+                        data_root: *data_tree_root,
+                        data_size,
+                        ..Default::default()
+                    },
+                    metadata: DataTransactionMetadata::new(),
+                });
+                let (_, tx_paths) =
+                    DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx_header));
+                module.index_transaction_data(
+                    &tx_header,
+                    &tx_paths[0].proof,
+                    LedgerChunkRange(irys_types::ledger_chunk_offset_ii!(
+                        submit_start,
+                        submit_start + u64::from(chunk_count) - 1
+                    )),
+                    0,
+                )?;
+                let partition_hash = module.partition_hash().expect("assigned module").0;
+                for offset in 0..chunk_count {
+                    let partition_offset = u32::try_from(submit_start)? + offset;
+                    let mut entropy = Vec::with_capacity(32);
+                    irys_packing::capacity_single::compute_entropy_chunk(
+                        local_address,
+                        u64::from(partition_offset),
+                        partition_hash,
+                        self.service.config.consensus.entropy_packing_iterations,
+                        32,
+                        &mut entropy,
+                        self.service.config.consensus.chain_id,
+                    );
+                    assert!(module.write_chunk(
+                        PartitionChunkOffset::from(partition_offset),
+                        entropy,
+                        irys_domain::ChunkType::Entropy,
+                    ));
+                }
+                module.force_sync_pending_chunks()?;
+                for (offset, (bytes, path)) in chunks.iter().zip(data_paths).enumerate() {
+                    module.write_data_chunk(&UnpackedChunk {
+                        data_root: *data_tree_root,
+                        data_size,
+                        data_path: Base64(path.clone()),
+                        bytes: Base64(bytes.clone()),
+                        tx_offset: TxChunkOffset::from(u32::try_from(offset)?),
+                    })?;
+                }
+                module.force_sync_pending_chunks()?;
+                if *corrupt_first {
+                    assert!(module.write_chunk(
+                        PartitionChunkOffset::from(u32::try_from(submit_start)?),
+                        vec![0xA5; 32],
+                        irys_domain::ChunkType::Data,
+                    ));
+                    module.force_sync_pending_chunks()?;
+                }
+                let cached = irys_database::db_cache::CachedDataRoot {
+                    data_size,
+                    txid_set: vec![commitment.0],
+                    block_set: vec![self.anchor],
+                    expiry_height: None,
+                    cached_at: UnixTimestamp::now()?,
+                    data_root: *data_tree_root,
+                };
+                self.service.db.update_cache_eyre(|tx| {
+                    tx.put::<CachedDataRoots>(*commitment, cached.clone())?;
+                    Ok(())
+                })?;
+                seeded.push((*commitment, cached, chunk_count));
+                submit_start += u64::from(chunk_count);
+            }
+            self.service.modules =
+                StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![module])));
+            Ok(seeded)
+        }
     }
 
     /// Adds `steps` canonical children on the first leaf batch.
@@ -2825,6 +3294,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn budget_split_new_builds_do_not_starve_reanchors() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(64)?;
+        let mut seeded = (0..5)
+            .map(|_| fixture.seed_cached_run(2, 0, 2))
+            .collect::<eyre::Result<Vec<_>>>()?;
+        seeded.sort_by_key(|(commitment, _)| *commitment);
+        let mut indexed_hash = fixture.anchor;
+        for height in 1..=5 {
+            let hash = fixture.push_child(None, 0);
+            fixture.index_block(hash, height);
+            indexed_hash = hash;
+        }
+        let tx_entries = seeded
+            .iter()
+            .map(|(_, cached)| (cached.txid_set[0], 2_u32))
+            .collect::<Vec<_>>();
+        fixture.push_child_with_txs(&tx_entries);
+        // The 5th tx already holds a stale proof anchored at genesis.
+        fixture.store_local_proof(&seeded[4].1, 0, 2, fixture.anchor)?;
+
+        fixture.service.tick().await;
+
+        for (_, cached) in &seeded[..4] {
+            assert_eq!(
+                fixture.stored_local_anchors(cached.txid_set[0])?,
+                vec![indexed_hash],
+                "each of the 4 new builds stores a proof"
+            );
+        }
+        assert_eq!(
+            fixture.stored_local_anchors(seeded[4].1.txid_set[0])?,
+            vec![indexed_hash],
+            "exhausting new_builds_left must not starve re-anchoring on the same tick"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn tick_with_no_cached_commitments_does_not_dirty_the_cursor() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new()?;
         fixture.service.tick().await;
@@ -2886,9 +3393,7 @@ mod tests {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(8, 2, 8)?;
         fixture.store_local_proof(&cached, 0, 6, H256::random())?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -2901,15 +3406,15 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(!result.unattempted_runs);
+        assert!(!result.stop_tick);
         assert_eq!(stats.stored, 1);
+        assert_eq!(budget.new_builds_left, 3);
+        assert_eq!(budget.reanchors_left, 4);
         let ranges = fixture.service.db.view_cache_eyre(|tx| {
             Ok(ingress_proofs_by_tx_signer(
                 tx,
@@ -2928,11 +3433,13 @@ mod tests {
     async fn normal_range_over_remaining_budget_holds_the_commitment() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(8, 0, 8)?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = 7;
-        let mut stats = SweepStats::default();
 
+        let mut no_reanchor_budget = TickBudget {
+            reanchors_left: 0,
+            leaf_hashes_left: 7,
+            ..TickBudget::new()
+        };
+        let mut stats = SweepStats::default();
         let result = fixture
             .service
             .process_commitment(
@@ -2943,17 +3450,40 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut no_reanchor_budget,
                 &mut stats,
             )
             .await;
 
-        assert!(result.unattempted_runs);
+        assert!(result.stop_tick);
+        assert!(result.build_budget_skipped);
         assert!(fixture.service.active_build.is_none());
-        assert_eq!(signatures, 4);
+        assert_eq!(no_reanchor_budget.new_builds_left, 4);
         assert_eq!(stats.large_started, 0);
+
+        let mut renewal_budget = TickBudget {
+            leaf_hashes_left: 7,
+            ..TickBudget::new()
+        };
+        let mut renewal_stats = SweepStats::default();
+        let renewal_result = fixture
+            .service
+            .process_commitment(
+                commitment,
+                &cached,
+                &[(0, 8)],
+                0,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                false,
+                &mut renewal_budget,
+                &mut renewal_stats,
+            )
+            .await;
+        assert!(!renewal_result.stop_tick);
+        assert!(renewal_result.build_budget_skipped);
+        assert_eq!(renewal_budget.new_builds_left, 4);
+        assert_eq!(renewal_stats.skipped, 1);
         Ok(())
     }
 
@@ -2967,7 +3497,9 @@ mod tests {
         fixture.service.active_build = Some(ActiveBuild {
             tx_id: H256::repeat_byte(0xbb),
             data_commitment: DataCommitment(H256::repeat_byte(0xaa)),
-            resume_cursor: None,
+            chunk_start: 0,
+            chunk_end: 1,
+            next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(move || {
                 release_rx.recv().expect("test releases active build");
@@ -2977,9 +3509,7 @@ mod tests {
                 })
             }),
         });
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -2992,16 +3522,14 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(!result.unattempted_runs);
+        assert!(!result.stop_tick);
         assert_eq!(stats.skipped, 1);
-        assert_eq!(signatures, 4);
+        assert_eq!(budget.new_builds_left, 4);
         let active = fixture.service.active_build.take().expect("active build");
         release_tx.send(()).expect("active build remains alive");
         active.handle.await??;
@@ -3009,16 +3537,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_build_tick_does_not_page_or_advance_the_cursor() -> eyre::Result<()> {
-        let mut fixture = SweepFixture::new()?;
-        let cursor = (DataCommitment(H256::repeat_byte(7)), H256::repeat_byte(8));
-        fixture.service.cursor = Some(cursor);
-        seed_roots(&fixture.service.db, &[DataCommitment(H256::repeat_byte(9))]);
+    async fn active_build_tick_keeps_paging_reanchoring_and_skips_second_large_build()
+    -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(20_000)?;
+        let large_chunks = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK + 1;
+        let (stale_commitment, stale_cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let (large_commitment, large_cached) =
+            fixture.seed_cached_run(large_chunks, 0, large_chunks)?;
+        let mut indexed_hash = fixture.anchor;
+        for height in 1..=5 {
+            let hash = fixture.push_child(None, 0);
+            fixture.index_block(hash, height);
+            indexed_hash = hash;
+        }
+        fixture.push_child_with_txs(&[
+            (stale_cached.txid_set[0], 2),
+            (large_cached.txid_set[0], large_chunks),
+        ]);
+        fixture.store_local_proof(&stale_cached, 0, 2, fixture.anchor)?;
+
+        let active_tx = H256::repeat_byte(0xaa);
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         fixture.service.active_build = Some(ActiveBuild {
-            tx_id: H256::repeat_byte(10),
-            data_commitment: DataCommitment(H256::repeat_byte(11)),
-            resume_cursor: Some(cursor),
+            tx_id: active_tx,
+            data_commitment: DataCommitment(H256::repeat_byte(0xbb)),
+            chunk_start: 0,
+            chunk_end: 1,
+            next_large_candidate: None,
+            remaining: Arc::new(AtomicU64::new(1)),
+            handle: tokio::task::spawn_blocking(move || {
+                release_rx.recv().expect("test releases active build");
+                Ok(BuildResult {
+                    disposition: BuildDisposition::SkippedFresh,
+                    body_chunks: 0,
+                })
+            }),
+        });
+        let start_cursor = if stale_commitment < large_commitment {
+            (stale_commitment, stale_cached.txid_set[0])
+        } else {
+            (large_commitment, large_cached.txid_set[0])
+        };
+        fixture.service.cursor = Some(start_cursor);
+
+        fixture.service.tick().await;
+
+        assert_eq!(
+            fixture.stored_local_anchors(stale_cached.txid_set[0])?,
+            vec![indexed_hash],
+            "stale proof must re-anchor while a large build is active"
+        );
+        assert!(
+            fixture
+                .stored_local_anchors(large_cached.txid_set[0])?
+                .is_empty(),
+            "second large build must not store while an active build runs"
+        );
+        let active = fixture
+            .service
+            .active_build
+            .take()
+            .expect("original active build remains running");
+        assert_eq!(active.tx_id, active_tx);
+        release_tx.send(()).expect("release active build");
+        active.handle.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_build_still_builds_small_tx_after_reanchors_exhausted() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(64)?;
+        let mut seeded = (0..5)
+            .map(|_| fixture.seed_cached_run(2, 0, 2))
+            .collect::<eyre::Result<Vec<_>>>()?;
+        seeded.sort_by_key(|(commitment, _)| *commitment);
+        let mut indexed_hash = fixture.anchor;
+        for height in 1..=5 {
+            let hash = fixture.push_child(None, 0);
+            fixture.index_block(hash, height);
+            indexed_hash = hash;
+        }
+        let tx_entries = seeded
+            .iter()
+            .map(|(_, cached)| (cached.txid_set[0], 2_u32))
+            .collect::<Vec<_>>();
+        fixture.push_child_with_txs(&tx_entries);
+        // First 4 txs exhaust reanchors_left; 5th tx needs a small new build.
+        for (_, cached) in &seeded[..4] {
+            fixture.store_local_proof(cached, 0, 2, fixture.anchor)?;
+        }
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        fixture.service.active_build = Some(ActiveBuild {
+            tx_id: H256::repeat_byte(0xcc),
+            data_commitment: DataCommitment(H256::repeat_byte(0xdd)),
+            chunk_start: 0,
+            chunk_end: 1,
+            next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(move || {
                 release_rx.recv().expect("test releases active build");
@@ -3030,10 +3645,247 @@ mod tests {
         });
 
         fixture.service.tick().await;
-        assert_eq!(fixture.service.cursor, Some(cursor));
+
+        for (_, cached) in &seeded[..4] {
+            assert_eq!(
+                fixture.stored_local_anchors(cached.txid_set[0])?,
+                vec![indexed_hash],
+                "stale proof must re-anchor during active build"
+            );
+        }
+        assert_eq!(
+            fixture.stored_local_anchors(seeded[4].1.txid_set[0])?,
+            vec![indexed_hash],
+            "small tx later in the page must build in the same tick after reanchors_left hits 0"
+        );
         let active = fixture.service.active_build.take().expect("active build");
         release_tx.send(()).expect("release active build");
         active.handle.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_build_completion_does_not_rewind_wrapped_cursor() -> eyre::Result<()> {
+        let run_case = |result_kind: u8| async move {
+            let mut fixture = SweepFixture::new_with_partition_chunks(20_000)?;
+            let large_chunks = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK + 1;
+            let (tx2_commitment, tx2_cached) =
+                fixture.seed_cached_run(large_chunks, 0, large_chunks)?;
+            let tx2_id = tx2_cached.txid_set[0];
+            let tx0_commitment = DataCommitment(H256::from_low_u64_be(1));
+            // Find a real DataRoot for tx1 whose commitment satisfies tx0 < tx1 < tx2.
+            let tx1_data_size = 2 * fixture.service.config.consensus.chunk_size;
+            let (tx1_tree_root, tx1_commitment) = loop {
+                let root = DataRoot(H256::random());
+                let commitment = irys_types::data_tree::data_commitment(
+                    &fixture.service.config.data_tree_geometry(),
+                    root,
+                    tx1_data_size,
+                );
+                if tx0_commitment < commitment && commitment < tx2_commitment {
+                    break (root, commitment);
+                }
+            };
+            let tx1_id = tx1_commitment.0;
+            let tx1_cached = irys_database::db_cache::CachedDataRoot {
+                data_size: tx1_data_size,
+                txid_set: vec![tx1_id],
+                block_set: vec![fixture.anchor],
+                expiry_height: None,
+                cached_at: UnixTimestamp::now()?,
+                data_root: tx1_tree_root,
+            };
+            let address = fixture.service.config.irys_signer().address();
+            fixture.service.db.update_cache_eyre(|tx| {
+                tx.put::<CachedDataRoots>(tx1_commitment, tx1_cached.clone())?;
+                for offset in 0_u32..2 {
+                    irys_database::cache_chunk(
+                        tx,
+                        &UnpackedChunk {
+                            data_root: tx1_tree_root,
+                            data_size: tx1_data_size,
+                            data_path: Base64::default(),
+                            bytes: Base64(vec![u8::try_from(offset).unwrap_or(0); 32]),
+                            tx_offset: TxChunkOffset::from(offset),
+                        },
+                        &fixture.service.config.data_tree_geometry(),
+                    )?;
+                    irys_database::store_signer_chunk_root(
+                        tx,
+                        tx1_commitment,
+                        address,
+                        TxChunkOffset::from(offset),
+                        generate_signer_chunk_root(
+                            &fixture.service.config.data_tree_geometry(),
+                            &[u8::try_from(offset).unwrap_or(0); 32],
+                            address,
+                        )?,
+                    )?;
+                }
+                Ok(())
+            })?;
+
+            // Seed 255 dummy keys (tx0 + 254 keys > tx2) so total = 257 commitments.
+            // Starting at tx2 (index 2) pages 256 commitments [tx2, high_1..254, tx0]
+            // and wraps cursor exactly onto tx1 (index 1) with tx1 < tx2.
+            let mut dummies = Vec::with_capacity(255);
+            dummies.push(tx0_commitment);
+            for idx in 1_u64..=254 {
+                let mut bytes = [0xff_u8; 32];
+                bytes[24..].copy_from_slice(&(u64::MAX - 255 + idx).to_be_bytes());
+                let key = DataCommitment(H256(bytes));
+                assert!(key > tx2_commitment);
+                dummies.push(key);
+            }
+            seed_roots(&fixture.service.db, &dummies);
+            fixture.push_child_with_txs(&[(tx2_id, large_chunks)]);
+
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let started_once = Arc::new(AtomicBool::new(false));
+            let release_timed_out = Arc::new(AtomicBool::new(false));
+            let observer_timed_out = Arc::clone(&release_timed_out);
+            let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+            fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
+                if !started_once.swap(true, Ordering::AcqRel) {
+                    let _ = started_tx.send(());
+                    if matches!(
+                        release_rx
+                            .lock()
+                            .expect("release lock")
+                            .recv_timeout(Duration::from_secs(5)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        observer_timed_out.store(true, Ordering::Release);
+                    }
+                }
+            }));
+            fixture.service.cursor = Some((tx2_commitment, tx2_id));
+
+            // Tick 1 starts the large build on tx2 and wraps cursor onto tx1 < tx2.
+            fixture.service.tick().await;
+            assert!(
+                !release_timed_out.load(Ordering::Acquire),
+                "observer timed out waiting for release; tick() may have awaited the large worker"
+            );
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("large build did not enter first batch before timeout");
+            let wrapped_cursor = (tx1_commitment, tx1_id);
+            assert_eq!(fixture.service.cursor, Some(wrapped_cursor));
+            assert!(fixture.service.active_build.is_some());
+
+            match result_kind {
+                0 => {
+                    // Fail the running build by evicting its chunks before releasing it.
+                    fixture.service.db.update_cache_eyre(|tx| {
+                        tx.delete::<CachedChunksIndex>(tx2_commitment, None)?;
+                        Ok(())
+                    })?;
+                    release_tx.send(()).expect("release active build");
+                    while !fixture
+                        .service
+                        .active_build
+                        .as_ref()
+                        .expect("active build")
+                        .handle
+                        .is_finished()
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    // Place tx1 on a tip past the signing floor so tick() stops at tx1 if cursor stayed on tx1.
+                    for _ in 0..4 {
+                        fixture.push_child(None, 0);
+                    }
+                    fixture.push_child(Some(tx1_id), 2);
+                    fixture.service.tick().await;
+                    assert_eq!(
+                        fixture.service.cursor,
+                        Some(wrapped_cursor),
+                        "failed large build must not rewind wrapped cursor back to tx2"
+                    );
+                }
+                1 => {
+                    // RejectedOverLimit completion with shutdown=true inspects post-reap cursor directly.
+                    release_tx.send(()).expect("release real build");
+                    let old = fixture.service.active_build.take().expect("active build");
+                    let _ = old.handle.await;
+                    fixture.service.active_build = Some(ActiveBuild {
+                        tx_id: tx2_id,
+                        data_commitment: tx2_commitment,
+                        chunk_start: 0,
+                        chunk_end: large_chunks,
+                        next_large_candidate: None,
+                        remaining: Arc::new(AtomicU64::new(0)),
+                        handle: tokio::task::spawn_blocking(|| {
+                            Ok(BuildResult {
+                                disposition: BuildDisposition::Stored(
+                                    StoreOutcome::RejectedOverLimit,
+                                ),
+                                body_chunks: 0,
+                            })
+                        }),
+                    });
+                    while !fixture
+                        .service
+                        .active_build
+                        .as_ref()
+                        .expect("active build")
+                        .handle
+                        .is_finished()
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    fixture.service.shutdown.store(true, Ordering::Release);
+                    fixture.service.tick().await;
+                    assert_eq!(
+                        fixture.service.cursor,
+                        Some(wrapped_cursor),
+                        "RejectedOverLimit must not rewind wrapped cursor"
+                    );
+                    assert_eq!(read_cursor(&fixture.service.db)?, Some(wrapped_cursor));
+                }
+                2 => {
+                    // Shutdown-abort during tick().
+                    fixture.service.shutdown.store(true, Ordering::Release);
+                    release_tx.send(()).expect("release active build");
+                    while !fixture
+                        .service
+                        .active_build
+                        .as_ref()
+                        .expect("active build")
+                        .handle
+                        .is_finished()
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    fixture.service.tick().await;
+                    assert_eq!(
+                        fixture.service.cursor,
+                        Some(wrapped_cursor),
+                        "shutdown-aborted active build in tick() must not rewind wrapped cursor"
+                    );
+                    assert_eq!(read_cursor(&fixture.service.db)?, Some(wrapped_cursor));
+                }
+                _ => {
+                    // Shutdown-abort during finish_shutdown().
+                    fixture.service.shutdown.store(true, Ordering::Release);
+                    release_tx.send(()).expect("release active build");
+                    fixture.service.finish_shutdown().await;
+                    assert_eq!(
+                        fixture.service.cursor,
+                        Some(wrapped_cursor),
+                        "finish_shutdown() must not rewind wrapped cursor"
+                    );
+                    assert_eq!(read_cursor(&fixture.service.db)?, Some(wrapped_cursor));
+                }
+            }
+            Ok::<_, eyre::Report>(())
+        };
+
+        for kind in 0_u8..4 {
+            run_case(kind).await?;
+        }
         Ok(())
     }
 
@@ -3086,12 +3938,16 @@ mod tests {
             tree.mark_tip(&child.block_hash)?;
         }
 
-        let pair = (commitment, first_tx);
-        fixture.service.cursor = Some(pair);
+        let later_pair = (commitment, later_tx);
+        // Cursor already advanced onto later_tx when first_tx started; reaping first_tx's
+        // failure preserves cursor on later_tx so later_tx starts immediately.
+        fixture.service.cursor = Some(later_pair);
         fixture.service.active_build = Some(ActiveBuild {
             tx_id: first_tx,
             data_commitment: commitment,
-            resume_cursor: None,
+            chunk_start: 0,
+            chunk_end: chunk_count,
+            next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(|| eyre::bail!("terminal build failure")),
         });
@@ -3114,48 +3970,10 @@ mod tests {
             .take()
             .expect("later build starts");
         assert_eq!(active.tx_id, later_tx);
-        assert_eq!(fixture.service.cursor, Some((commitment, later_tx)));
+        // Page loop scanned both later_tx and first_tx and wrapped back to later_tx.
+        assert_eq!(fixture.service.cursor, Some(later_pair));
         fixture.service.shutdown.store(true, Ordering::Release);
         let _ = active.handle.await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn over_limit_large_build_advances_past_its_work_unit() -> eyre::Result<()> {
-        let mut fixture = SweepFixture::new()?;
-        let pair = (
-            DataCommitment(H256::from_low_u64_be(1)),
-            H256::from_low_u64_be(2),
-        );
-        fixture.service.cursor = Some(pair);
-        fixture.service.active_build = Some(ActiveBuild {
-            tx_id: pair.1,
-            data_commitment: pair.0,
-            resume_cursor: None,
-            remaining: Arc::new(AtomicU64::new(0)),
-            handle: tokio::task::spawn_blocking(|| {
-                Ok(BuildResult {
-                    disposition: BuildDisposition::Stored(StoreOutcome::RejectedOverLimit),
-                    body_chunks: 0,
-                })
-            }),
-        });
-        while !fixture
-            .service
-            .active_build
-            .as_ref()
-            .expect("active build")
-            .handle
-            .is_finished()
-        {
-            tokio::task::yield_now().await;
-        }
-        fixture.service.shutdown.store(true, Ordering::Release);
-
-        fixture.service.tick().await;
-
-        assert_eq!(fixture.service.cursor, cursor_after(pair));
-        assert_eq!(read_cursor(&fixture.service.db)?, cursor_after(pair));
         Ok(())
     }
 
@@ -3170,9 +3988,7 @@ mod tests {
         let mut offsets = (0..large_end).collect::<Vec<_>>();
         offsets.push(small_start);
         let (commitment, cached) = fixture.seed_cached_offsets(chunk_count, &offsets)?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -3185,14 +4001,14 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(!result.unattempted_runs);
+        assert!(!result.stop_tick);
+        assert_eq!(budget.new_builds_left, 2);
+        assert_eq!(budget.reanchors_left, 4);
         fixture
             .service
             .advance_cursor((commitment, cached.txid_set[0]));
@@ -3213,7 +4029,6 @@ mod tests {
         })?;
         assert!(ranges.contains(&(small_start, chunk_count)));
         let active = fixture.service.active_build.take().expect("large build");
-        assert_eq!(active.resume_cursor, Some((previous, H256::zero())));
         active.handle.await??;
         Ok(())
     }
@@ -3227,9 +4042,7 @@ mod tests {
             tx.clear::<CachedChunks>()?;
             Ok(())
         })?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -3242,15 +4055,13 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 true,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(!result.unattempted_runs);
-        assert_eq!(signatures, 4);
+        assert!(!result.stop_tick);
+        assert_eq!(budget.new_builds_left, 4);
         assert_eq!(stats.stored + stats.reanchored, 0);
         assert!(fixture.service.db.view_cache_eyre(|tx| {
             Ok(ingress_proofs_by_tx_signer(
@@ -3264,14 +4075,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn process_tx_fast_skips_when_new_builds_exhausted_without_scanning_bodies()
+    -> eyre::Result<()> {
+        // Case A: new_builds_left == 0, no own proofs, shutdown set so any module/MDBX scan bails.
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        fixture.service.shutdown.store(true, Ordering::Release);
+        let mut budget = TickBudget {
+            new_builds_left: 0,
+            reanchors_left: 4,
+            ..TickBudget::new()
+        };
+        let mut stats = SweepStats::default();
+        let result = fixture
+            .service
+            .process_commitment(
+                commitment,
+                &cached,
+                &[(0, 2)],
+                0,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                true,
+                &mut budget,
+                &mut stats,
+            )
+            .await;
+        assert!(!result.stop_tick);
+        assert!(result.build_budget_skipped);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(stats.body_chunks, 0);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(fixture.service.build_range_calls.load(Ordering::SeqCst), 0);
+
+        // Case B: partial fresh proof only (no live_stale/dead) also fast-skips.
+        fixture.store_local_proof(&cached, 0, 1, fixture.anchor)?;
+        let mut stats = SweepStats::default();
+        let result = fixture
+            .service
+            .process_commitment(
+                commitment,
+                &cached,
+                &[(0, 2)],
+                0,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                true,
+                &mut budget,
+                &mut stats,
+            )
+            .await;
+        assert!(!result.stop_tick);
+        assert!(result.build_budget_skipped);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(stats.body_chunks, 0);
+        assert_eq!(stats.failed, 0);
+
+        // Case C: leaf_hashes_left == 0 while active_build is running (no small or large build can run).
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        fixture.service.active_build = Some(ActiveBuild {
+            tx_id: H256::repeat_byte(0xee),
+            data_commitment: DataCommitment(H256::repeat_byte(0xef)),
+            chunk_start: 0,
+            chunk_end: 1,
+            next_large_candidate: None,
+            remaining: Arc::new(AtomicU64::new(1)),
+            handle: tokio::task::spawn_blocking(move || {
+                let _ = release_rx.recv();
+                Ok(BuildResult {
+                    disposition: BuildDisposition::SkippedFresh,
+                    body_chunks: 0,
+                })
+            }),
+        });
+        let mut exhausted_budget = TickBudget {
+            new_builds_left: 4,
+            reanchors_left: 4,
+            leaf_hashes_left: 0,
+            body_chunks_left: 0,
+        };
+        let mut stats = SweepStats::default();
+        let result = fixture
+            .service
+            .process_commitment(
+                commitment,
+                &cached,
+                &[(0, 2)],
+                0,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                true,
+                &mut exhausted_budget,
+                &mut stats,
+            )
+            .await;
+        assert!(!result.stop_tick);
+        assert!(result.build_budget_skipped);
+        assert_eq!(stats.skipped, 1);
+        assert_eq!(stats.body_chunks, 0);
+        assert_eq!(stats.failed, 0);
+        let active = fixture.service.active_build.take().expect("active build");
+        release_tx.send(()).expect("release active build");
+        active.handle.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn process_tx_still_reanchors_stale_proof_when_new_builds_exhausted() -> eyre::Result<()>
+    {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached) = fixture.seed_cached_run(4, 0, 4)?;
+        let (indexed_hash, indexed_height, latest_hash) =
+            fixture.migrated_parent_under_tip(cached.txid_set[0], 4);
+        fixture.store_local_proof(&cached, 0, 4, fixture.anchor)?;
+        let mut budget = TickBudget {
+            new_builds_left: 0,
+            reanchors_left: 4,
+            ..TickBudget::new()
+        };
+        let mut stats = SweepStats::default();
+
+        let result = fixture
+            .service
+            .process_tx(
+                cached.txid_set[0],
+                commitment,
+                &cached,
+                &[(0, 4)],
+                latest_hash,
+                indexed_height + 1,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                false,
+                &mut budget,
+                TxDeferral::default(),
+                &mut stats,
+            )
+            .await;
+
+        assert!(!result.stop_tick);
+        assert_eq!(stats.reanchored, 1);
+        assert_eq!(budget.reanchors_left, 3);
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![indexed_hash]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn fresh_full_proof_skips_range_scans() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         fixture.store_local_proof(&cached, 0, 2, fixture.anchor)?;
         fixture.service.shutdown.store(true, Ordering::Release);
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -3284,16 +4242,14 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(!result.unattempted_runs);
+        assert!(!result.stop_tick);
         assert_eq!(stats.skipped, 1);
-        assert_eq!(signatures, 4);
+        assert_eq!(budget.new_builds_left, 4);
         Ok(())
     }
 
@@ -3306,9 +4262,7 @@ mod tests {
             .generation_state
             .try_acquire(cached.txid_set[0], commitment, 0, 2)
             .expect("test owns the range");
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -3321,16 +4275,14 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(!result.unattempted_runs);
+        assert!(!result.stop_tick);
         assert_eq!(stats.lease_deferred, 1);
-        assert_eq!(signatures, 4);
+        assert_eq!(budget.new_builds_left, 4);
         drop(lease);
         Ok(())
     }
@@ -3340,9 +4292,7 @@ mod tests {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         fixture.store_local_proof(&cached, 0, 1, H256::random())?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -3355,14 +4305,12 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(!result.unattempted_runs);
+        assert!(!result.stop_tick);
         assert_eq!(stats.stored, 1);
         let ranges = fixture.service.db.view_cache_eyre(|tx| {
             Ok(ingress_proofs_by_tx_signer(
@@ -3404,9 +4352,7 @@ mod tests {
         fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
             observed_batches.fetch_add(1, Ordering::SeqCst);
         }));
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -3419,15 +4365,14 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(!result.unattempted_runs);
-        assert_eq!(signatures, 4);
+        assert!(!result.stop_tick);
+        assert_eq!(budget.new_builds_left, 4);
+        assert_eq!(budget.reanchors_left, 4);
         assert_eq!(build_batches.load(Ordering::SeqCst), 0);
         assert_eq!(stats.duplicate, 1);
         Ok(())
@@ -3440,9 +4385,7 @@ mod tests {
         let (indexed_hash, indexed_height, latest_hash) =
             fixture.migrated_parent_under_tip(cached.txid_set[0], 4);
         fixture.store_local_proof(&cached, 0, 4, fixture.anchor)?;
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -3457,15 +4400,15 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
+                TxDeferral::default(),
                 &mut stats,
             )
             .await;
 
-        assert!(!result.unattempted_runs);
-        assert_eq!(signatures, 3);
+        assert!(!result.stop_tick);
+        assert_eq!(budget.reanchors_left, 3);
+        assert_eq!(budget.new_builds_left, 4);
         assert_eq!(stats.reanchored, 1);
         let anchors = fixture.service.db.view_cache_eyre(|tx| {
             Ok(ingress_proofs_by_tx_signer(
@@ -3486,9 +4429,11 @@ mod tests {
     async fn final_run_exhausting_signature_budget_does_not_hold_cursor() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
-        let mut signatures = 1;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget {
+            reanchors_left: 0,
+            new_builds_left: 1,
+            ..TickBudget::new()
+        };
         let mut stats = SweepStats::default();
         let result = fixture
             .service
@@ -3500,14 +4445,12 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
-        assert_eq!(signatures, 0);
-        assert!(!result.unattempted_runs);
+        assert_eq!(budget.new_builds_left, 0);
+        assert!(!result.stop_tick);
         Ok(())
     }
 
@@ -3546,9 +4489,11 @@ mod tests {
             .collect::<Vec<_>>(),
             vec![(0, 2)]
         );
-        let mut signatures = 1;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget {
+            reanchors_left: 0,
+            new_builds_left: 1,
+            ..TickBudget::new()
+        };
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -3561,14 +4506,12 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(result.unattempted_runs);
+        assert!(result.stop_tick);
         let ranges = fixture.service.db.view_cache_eyre(|tx| {
             Ok(
                 ingress_proofs_by_tx_signer(tx, commitment.0, local_address)?
@@ -3605,9 +4548,7 @@ mod tests {
                 2,
             )?
         );
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
         let result = fixture
             .service
@@ -3619,13 +4560,11 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 true,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
-        assert!(!result.unattempted_runs);
+        assert!(!result.stop_tick);
         assert_eq!(stats.stored, 1);
         assert_eq!(stats.body_chunks, 2);
         let proof = fixture.service.db.view_cache_eyre(|tx| {
@@ -3675,9 +4614,7 @@ mod tests {
         assert_eq!(body_chunks, 1);
         drop(request);
 
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
         let result = fixture
             .service
@@ -3689,13 +4626,12 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 true,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
-        assert!(!result.unattempted_runs);
+        assert!(!result.stop_tick);
+        assert!(result.build_stalled);
         assert_eq!(stats.failed, 1);
         fixture.service.db.view_cache_eyre(|tx| {
             assert_eq!(tx.entries::<CachedIngressChunkRoots>()?, 0);
@@ -3769,9 +4705,7 @@ mod tests {
         let offsets = (0_u32..10).map(|index| index * 2).collect::<Vec<_>>();
         let (commitment, cached) = fixture.seed_cached_offsets(20, &offsets)?;
         for expected_total in [4_u64, 8, 8] {
-            let mut signatures = 4;
-            let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-            let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+            let mut budget = TickBudget::new();
             let mut stats = SweepStats::default();
             fixture
                 .service
@@ -3783,9 +4717,7 @@ mod tests {
                     UnixTimestamp::from_secs(0),
                     &fixture.snapshot,
                     false,
-                    &mut signatures,
-                    &mut bodies,
-                    &mut leaves,
+                    &mut budget,
                     &mut stats,
                 )
                 .await;
@@ -3825,9 +4757,7 @@ mod tests {
         let mut fixture = SweepFixture::new()?;
         let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
         for placements in [vec![(0, 2), (10, 2)], vec![(20, 2)]] {
-            let mut signatures = 4;
-            let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-            let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+            let mut budget = TickBudget::new();
             let mut stats = SweepStats::default();
             fixture
                 .service
@@ -3839,9 +4769,7 @@ mod tests {
                     UnixTimestamp::from_secs(0),
                     &fixture.snapshot,
                     false,
-                    &mut signatures,
-                    &mut bodies,
-                    &mut leaves,
+                    &mut budget,
                     &mut stats,
                 )
                 .await;
@@ -3908,9 +4836,10 @@ mod tests {
             let latest = tree.get_latest_canonical_entry();
             (latest.block_hash(), latest.height())
         };
-        let mut signatures = 1;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget {
+            new_builds_left: 1,
+            ..TickBudget::new()
+        };
         let mut stats = SweepStats::default();
         fixture
             .service
@@ -3924,9 +4853,8 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
+                TxDeferral::default(),
                 &mut stats,
             )
             .await;
@@ -4107,16 +5035,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_rewinds_only_an_incomplete_active_build() -> eyre::Result<()> {
+    async fn shutdown_preserves_cursor_for_completed_and_interrupted_active_builds()
+    -> eyre::Result<()> {
         let mut completed = SweepFixture::new()?;
-        let previous = DataCommitment(H256::repeat_byte(1));
         let current = DataCommitment(H256::repeat_byte(2));
         let tx_id = H256::repeat_byte(3);
         completed.service.cursor = Some((current, tx_id));
         completed.service.active_build = Some(ActiveBuild {
             tx_id,
             data_commitment: current,
-            resume_cursor: Some((previous, tx_id)),
+            chunk_start: 0,
+            chunk_end: 1,
+            next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(0)),
             handle: tokio::task::spawn_blocking(|| {
                 Ok(BuildResult {
@@ -4130,15 +5060,22 @@ mod tests {
 
         let mut interrupted = SweepFixture::new()?;
         interrupted.service.cursor = Some((current, tx_id));
+        interrupted.service.cursor_dirty = true;
         interrupted.service.active_build = Some(ActiveBuild {
             tx_id,
             data_commitment: current,
-            resume_cursor: Some((previous, tx_id)),
+            chunk_start: 0,
+            chunk_end: 1,
+            next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(|| eyre::bail!("interrupted")),
         });
         interrupted.service.finish_shutdown().await;
-        assert_eq!(interrupted.service.cursor, Some((previous, tx_id)));
+        assert_eq!(interrupted.service.cursor, Some((current, tx_id)));
+        assert_eq!(
+            read_cursor(&interrupted.service.db)?,
+            Some((current, tx_id))
+        );
         Ok(())
     }
 
@@ -4151,16 +5088,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tick_rewinds_a_shutdown_aborted_active_build() -> eyre::Result<()> {
+    async fn tick_preserves_cursor_on_shutdown_aborted_active_build() -> eyre::Result<()> {
         let mut fixture = SweepFixture::new()?;
-        let previous = DataCommitment(H256::repeat_byte(1));
         let current = DataCommitment(H256::repeat_byte(2));
         let tx_id = H256::repeat_byte(3);
-        fixture.service.cursor = Some((current, tx_id));
+        fixture.service.set_cursor(Some((current, tx_id)));
         fixture.service.active_build = Some(ActiveBuild {
             tx_id,
             data_commitment: current,
-            resume_cursor: Some((previous, tx_id)),
+            chunk_start: 0,
+            chunk_end: 1,
+            next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(|| eyre::bail!("shutdown")),
         });
@@ -4179,8 +5117,8 @@ mod tests {
         fixture.service.tick().await;
 
         assert!(fixture.service.active_build.is_none());
-        assert_eq!(fixture.service.cursor, Some((previous, tx_id)));
-        assert_eq!(read_cursor(&fixture.service.db)?, Some((previous, tx_id)));
+        assert_eq!(fixture.service.cursor, Some((current, tx_id)));
+        assert_eq!(read_cursor(&fixture.service.db)?, Some((current, tx_id)));
         Ok(())
     }
 
@@ -4199,9 +5137,7 @@ mod tests {
             Ok(())
         })?;
         fixture.service.shutdown.store(true, Ordering::Release);
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -4214,14 +5150,12 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 true,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(result.unattempted_runs);
+        assert!(result.stop_tick);
         assert_eq!(stats.failed, 0);
         Ok(())
     }
@@ -4241,9 +5175,7 @@ mod tests {
             assert_eq!(batches.fetch_add(1, Ordering::SeqCst), 0);
             shutdown.store(true, Ordering::Release);
         }));
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
         let placements = [(0, chunk_count)];
         let result = fixture
@@ -4256,17 +5188,15 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
                 &mut stats,
             )
             .await;
 
-        assert!(result.unattempted_runs);
+        assert!(result.stop_tick);
         assert_eq!(observed_batches.load(Ordering::SeqCst), 1);
         assert_eq!(stats.failed, 0);
-        assert_eq!(signatures, 4);
+        assert_eq!(budget.new_builds_left, 4);
         Ok(())
     }
 
@@ -5065,9 +5995,7 @@ mod tests {
             .read()
             .get_latest_canonical_entry()
             .block_hash();
-        let mut signatures = 4;
-        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
-        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut budget = TickBudget::new();
         let mut stats = SweepStats::default();
 
         let result = fixture
@@ -5082,15 +6010,15 @@ mod tests {
                 UnixTimestamp::from_secs(0),
                 &fixture.snapshot,
                 false,
-                &mut signatures,
-                &mut bodies,
-                &mut leaves,
+                &mut budget,
+                TxDeferral::default(),
                 &mut stats,
             )
             .await;
 
-        assert!(!result.unattempted_runs);
-        assert_eq!(signatures, 3);
+        assert!(!result.stop_tick);
+        assert_eq!(budget.new_builds_left, 3);
+        assert_eq!(budget.reanchors_left, 4);
         assert_eq!(stats.duplicate, 0);
         assert_eq!(stats.stored, 1);
         assert_eq!(stats.skipped, 0);
@@ -5196,26 +6124,6 @@ mod tests {
         }
         let db = DatabaseProvider::for_testing(temp.path(), &cache_path).expect("reopen database");
         assert_eq!(read_cursor(&db).expect("read cursor"), Some(cursor));
-    }
-
-    #[test]
-    fn cursor_after_increments_the_pair_and_wraps() {
-        let commitment = DataCommitment(H256::from_low_u64_be(1));
-        assert_eq!(
-            cursor_after((commitment, H256::from_low_u64_be(2))),
-            Some((commitment, H256::from_low_u64_be(3)))
-        );
-        assert_eq!(
-            cursor_after((commitment, H256::repeat_byte(0xff))),
-            Some((DataCommitment(H256::from_low_u64_be(2)), H256::zero()))
-        );
-        assert_eq!(
-            cursor_after((
-                DataCommitment(H256::repeat_byte(0xff)),
-                H256::repeat_byte(0xff)
-            )),
-            None
-        );
     }
 
     #[test]
@@ -5388,6 +6296,994 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(batches.load(Ordering::SeqCst), 2);
         assert!(!state.is_generating(tx_id, 0, chunk_end));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case(None, 5, 5, true)]
+    #[case(None, 5, 6, false)]
+    #[case(Some(2), 6, 4, true)]
+    #[case(Some(2), 6, 6, true)]
+    #[case(Some(2), 6, 2, false)]
+    #[case(Some(2), 6, 7, false)]
+    #[case(Some(2), 6, 1, false)]
+    #[case(Some(8), 2, 9, true)]
+    #[case(Some(8), 2, 1, true)]
+    #[case(Some(8), 2, 2, true)]
+    #[case(Some(8), 2, 5, false)]
+    #[case(Some(8), 2, 8, false)]
+    #[case(Some(5), 5, 1, true)]
+    #[case(Some(5), 5, 5, true)]
+    #[case(Some(5), 5, 9, true)]
+    fn cyclic_step_reaches_covers_exact_forward_wrap_and_single_entry(
+        #[case] prev: Option<u64>,
+        #[case] pair: u64,
+        #[case] target: u64,
+        #[case] expected: bool,
+    ) {
+        let mk = |v: u64| {
+            (
+                DataCommitment(H256::from_low_u64_be(v)),
+                H256::from_low_u64_be(v),
+            )
+        };
+        assert_eq!(
+            cyclic_step_reaches(prev.map(mk), mk(pair), mk(target)),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_build_fairness_mid_table_single_page_wrap() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let fail_chunks = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let (c1, r1, ch1, p1) = fixture.build_payload_matching(fail_chunks, |_| true)?;
+        let (c0, r0, ch0, p0) = fixture.build_payload_matching(2, |c| c < c1)?;
+        let (c2, r2, ch2, p2) = fixture.build_payload_matching(2, |c| c > c1)?;
+        // Also seed a stale-proof tx between c0 and c1 to prove renewals run while deferred.
+        let (c_stale, r_stale, ch_stale, p_stale) =
+            fixture.build_payload_matching(2, |c| c > c0 && c < c1)?;
+        let seeded = fixture.seed_module_txs_in_single_slot(&[
+            (c0, r0, ch0, p0, false),
+            (c_stale, r_stale, ch_stale, p_stale, false),
+            (c1, r1, ch1, p1, true),
+            (c2, r2, ch2, p2, false),
+        ])?;
+        let mut indexed_hash = fixture.anchor;
+        for height in 1..=5 {
+            let hash = fixture.push_child(None, 0);
+            fixture.index_block(hash, height);
+            indexed_hash = hash;
+        }
+        let tx_entries = seeded
+            .iter()
+            .map(|(commitment, _, chunks)| (commitment.0, *chunks))
+            .collect::<Vec<_>>();
+        fixture.push_child_with_txs(&tx_entries);
+        fixture.store_local_proof(&seeded[1].1, 0, 2, fixture.anchor)?;
+
+        // Start mid-table at c1 (failing tx). Page order: [c1, c2, c0, c_stale].
+        fixture.service.cursor = Some((c1, c1.0));
+        fixture.service.tick().await;
+
+        assert_eq!(
+            fixture.service.deferred_build_cursor,
+            Some((c2, c2.0)),
+            "failing tx1 draining body budget must defer onto healthy tx2"
+        );
+        assert!(fixture.stored_local_anchors(c2.0)?.is_empty());
+        assert!(fixture.stored_local_anchors(c0.0)?.is_empty());
+        assert_eq!(
+            fixture.stored_local_anchors(c_stale.0)?,
+            vec![indexed_hash],
+            "renewals must keep running unconditionally while deferred_build_cursor is set"
+        );
+        assert_eq!(fixture.service.cursor, Some((c1, c1.0)));
+
+        // Tick 2 wraps past c1 (skipping c1's new build) and builds c2 and c0.
+        fixture.service.tick().await;
+
+        assert_eq!(fixture.service.deferred_build_cursor, None);
+        assert_eq!(
+            fixture.stored_local_anchors(c2.0)?,
+            vec![indexed_hash],
+            "tx2 must build once the wrapped scan reaches deferred_build_cursor"
+        );
+        assert_eq!(
+            fixture.stored_local_anchors(c0.0)?,
+            vec![indexed_hash],
+            "tx0 must also build once deferral clears"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failing_build_fairness_multi_page_wrap() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let fail_chunks = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let low_bound = DataCommitment(H256::from_low_u64_be(500));
+        let (c_fail, r_fail, ch_fail, p_fail) =
+            fixture.build_payload_matching(fail_chunks, |c| c > low_bound)?;
+        let (c_healthy, r_healthy, ch_healthy, p_healthy) =
+            fixture.build_payload_matching(2, |c| c > c_fail)?;
+        let seeded = fixture.seed_module_txs_in_single_slot(&[
+            (c_fail, r_fail, ch_fail, p_fail, true),
+            (c_healthy, r_healthy, ch_healthy, p_healthy, false),
+        ])?;
+        // Add 260 dummy commitments below c_fail so the table spans 2 pages (262 > 256).
+        let dummies = (1_u64..=260)
+            .map(|value| DataCommitment(H256::from_low_u64_be(value)))
+            .collect::<Vec<_>>();
+        seed_roots(&fixture.service.db, &dummies);
+        let tx_entries = seeded
+            .iter()
+            .map(|(commitment, _, chunks)| (commitment.0, *chunks))
+            .collect::<Vec<_>>();
+        fixture.push_child_with_txs(&tx_entries);
+
+        // Tick 1 starts at c_fail: processes [c_fail, c_healthy, dummy_1..254], lands on dummy_255.
+        fixture.service.cursor = Some((c_fail, c_fail.0));
+        fixture.service.tick().await;
+
+        assert_eq!(
+            fixture.service.deferred_build_cursor,
+            Some((c_healthy, c_healthy.0))
+        );
+        assert_eq!(fixture.service.cursor, Some((dummies[254], dummies[254].0)));
+        assert!(fixture.stored_local_anchors(c_healthy.0)?.is_empty());
+
+        // Tick 2 pages [dummy_255..260, c_fail, c_healthy, dummy_1..248]: skips c_fail, builds c_healthy.
+        fixture.service.tick().await;
+
+        assert_eq!(fixture.service.deferred_build_cursor, None);
+        assert_eq!(
+            fixture.stored_local_anchors(c_healthy.0)?,
+            vec![fixture.anchor],
+            "healthy tx must build after multi-page wrap reaches deferred_build_cursor"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failing_build_fairness_evicted_target_crossing() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let fail_chunks = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let (c_fail, r_fail, ch_fail, p_fail) =
+            fixture.build_payload_matching(fail_chunks, |_| true)?;
+        let (c_evicted, r_evicted, ch_evicted, p_evicted) =
+            fixture.build_payload_matching(2, |c| c > c_fail)?;
+        let (c_after, r_after, ch_after, p_after) =
+            fixture.build_payload_matching(2, |c| c > c_evicted)?;
+        let seeded = fixture.seed_module_txs_in_single_slot(&[
+            (c_fail, r_fail, ch_fail, p_fail, true),
+            (c_evicted, r_evicted, ch_evicted, p_evicted, false),
+            (c_after, r_after, ch_after, p_after, false),
+        ])?;
+        let tx_entries = seeded
+            .iter()
+            .map(|(commitment, _, chunks)| (commitment.0, *chunks))
+            .collect::<Vec<_>>();
+        fixture.push_child_with_txs(&tx_entries);
+
+        // Tick 1: c_fail fails -> defers c_evicted -> skips c_after -> wraps to c_fail.
+        fixture.service.cursor = Some((c_fail, c_fail.0));
+        fixture.service.tick().await;
+        assert_eq!(
+            fixture.service.deferred_build_cursor,
+            Some((c_evicted, c_evicted.0))
+        );
+        assert!(fixture.stored_local_anchors(c_after.0)?.is_empty());
+
+        // Evict c_evicted before Tick 2.
+        fixture.service.db.update_cache_eyre(|tx| {
+            tx.delete::<CachedDataRoots>(c_evicted, None)?;
+            Ok(())
+        })?;
+
+        // Tick 2: skips c_fail, then step c_fail -> c_after crosses evicted c_evicted and builds c_after.
+        fixture.service.tick().await;
+        assert_eq!(fixture.service.deferred_build_cursor, None);
+        assert_eq!(
+            fixture.stored_local_anchors(c_after.0)?,
+            vec![fixture.anchor],
+            "crossing an evicted deferred target must clear deferral and build c_after"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn healthy_multi_page_backlog_keeps_deferred_build_cursor_none() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let mut seeded = (0..260)
+            .map(|_| fixture.seed_cached_run(2, 0, 2))
+            .collect::<eyre::Result<Vec<_>>>()?;
+        seeded.sort_by_key(|(commitment, _)| *commitment);
+        let tx_entries = seeded
+            .iter()
+            .map(|(_, cached)| (cached.txid_set[0], 2_u32))
+            .collect::<Vec<_>>();
+        fixture.push_child_with_txs(&tx_entries);
+
+        // Tick 1 builds first 4 healthy txs and pages through index 255 looking for renewals.
+        fixture.service.tick().await;
+        assert_eq!(
+            fixture.service.deferred_build_cursor, None,
+            "healthy build-budget exhaustion must never set deferred_build_cursor"
+        );
+        assert_eq!(
+            fixture.service.cursor,
+            Some((seeded[256].0, seeded[256].1.txid_set[0]))
+        );
+        for (_, cached) in &seeded[..4] {
+            assert_eq!(
+                fixture.stored_local_anchors(cached.txid_set[0])?,
+                vec![fixture.anchor]
+            );
+        }
+
+        // Tick 2 immediately builds the next 4 txs starting at index 256 (no wrap delay).
+        fixture.service.tick().await;
+        assert_eq!(fixture.service.deferred_build_cursor, None);
+        for (_, cached) in &seeded[256..260] {
+            assert_eq!(
+                fixture.stored_local_anchors(cached.txid_set[0])?,
+                vec![fixture.anchor]
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn intra_tx_corrupt_run_defers_and_prioritizes_later_healthy_run() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let corrupt_len = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let total_chunks = corrupt_len + 3; // [0..256] corrupt, 256 gap, [257..259] healthy
+        let (commitment, data_tree_root, chunks, data_paths) =
+            fixture.build_payload_matching(total_chunks, |_| true)?;
+        let local_address = fixture.service.config.irys_signer().address();
+        let partition_chunks = fixture.service.config.consensus.num_chunks_in_partition;
+        let data_size = u64::from(total_chunks) * fixture.service.config.consensus.chunk_size;
+        let module = Arc::new(StorageModule::new(
+            &StorageModuleInfo {
+                id: 0,
+                partition_assignment: Some(PartitionAssignment {
+                    partition_hash: H256::random(),
+                    miner_address: local_address,
+                    ledger_id: Some(irys_types::DataLedger::Submit.into()),
+                    slot_index: Some(0),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &fixture.service.config.consensus,
+                    ),
+                }),
+                submodules: vec![(
+                    partition_chunk_offset_ie!(0, u32::try_from(partition_chunks)?),
+                    "slot_0/chunks".into(),
+                )],
+            },
+            &fixture.service.config,
+        )?);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: commitment.0,
+                data_root: data_tree_root,
+                data_size,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (_, tx_paths) =
+            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx_header));
+        module.index_transaction_data(
+            &tx_header,
+            &tx_paths[0].proof,
+            LedgerChunkRange(irys_types::ledger_chunk_offset_ii!(
+                0,
+                u64::from(total_chunks - 1)
+            )),
+            0,
+        )?;
+        let partition_hash = module.partition_hash().expect("assigned module").0;
+        for offset in (0..corrupt_len).chain((corrupt_len + 1)..total_chunks) {
+            let mut entropy = Vec::with_capacity(32);
+            irys_packing::capacity_single::compute_entropy_chunk(
+                local_address,
+                u64::from(offset),
+                partition_hash,
+                fixture.service.config.consensus.entropy_packing_iterations,
+                32,
+                &mut entropy,
+                fixture.service.config.consensus.chain_id,
+            );
+            assert!(module.write_chunk(
+                PartitionChunkOffset::from(offset),
+                entropy,
+                irys_domain::ChunkType::Entropy,
+            ));
+        }
+        module.force_sync_pending_chunks()?;
+        for offset in (0..corrupt_len).chain((corrupt_len + 1)..total_chunks) {
+            let idx = usize::try_from(offset)?;
+            module.write_data_chunk(&UnpackedChunk {
+                data_root: data_tree_root,
+                data_size,
+                data_path: Base64(data_paths[idx].clone()),
+                bytes: Base64(chunks[idx].clone()),
+                tx_offset: TxChunkOffset::from(offset),
+            })?;
+        }
+        module.force_sync_pending_chunks()?;
+        // Corrupt chunk 0 of the wider [0..256) run while leaving [257..259) valid.
+        assert!(module.write_chunk(
+            PartitionChunkOffset::from(0),
+            vec![0xA5; 32],
+            irys_domain::ChunkType::Data,
+        ));
+        module.force_sync_pending_chunks()?;
+        let cached = irys_database::db_cache::CachedDataRoot {
+            data_size,
+            txid_set: vec![commitment.0],
+            block_set: vec![fixture.anchor],
+            expiry_height: None,
+            cached_at: UnixTimestamp::now()?,
+            data_root: data_tree_root,
+        };
+        fixture.service.db.update_cache_eyre(|tx| {
+            tx.put::<CachedDataRoots>(commitment, cached.clone())?;
+            Ok(())
+        })?;
+        fixture.service.modules = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![module])));
+        fixture.push_child(Some(commitment.0), total_chunks);
+
+        // Tick 1: [0..256) runs first, fails, drains body_chunks_left; [257..259) is skipped and deferred.
+        fixture.service.tick().await;
+        assert_eq!(
+            fixture.service.deferred_build_cursor,
+            Some((commitment, commitment.0))
+        );
+        assert_eq!(
+            fixture.service.deferred_build_run,
+            Some((corrupt_len + 1, total_chunks))
+        );
+        assert!(fixture.stored_local_anchors(commitment.0)?.is_empty());
+
+        // Tick 2: prioritizes [257..259) before the corrupt run and stores its proof.
+        fixture.service.tick().await;
+        assert_eq!(fixture.service.deferred_build_cursor, None);
+        assert_eq!(fixture.service.deferred_build_run, None);
+        let ranges = fixture.service.db.view_cache_eyre(|tx| {
+            Ok(
+                ingress_proofs_by_tx_signer(tx, commitment.0, local_address)?
+                    .into_iter()
+                    .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
+                    .collect::<Vec<_>>(),
+            )
+        })?;
+        assert_eq!(ranges, vec![(corrupt_len + 1, total_chunks)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_large_build_gives_next_large_candidate_a_turn_without_rewinding_cursor()
+    -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(40_000)?;
+        let large_chunks = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK + 1;
+        let (c_a, cached_a) = fixture.seed_cached_run(large_chunks, 0, large_chunks)?;
+        let (c_b, cached_b) = fixture.seed_cached_run(large_chunks, 0, large_chunks)?;
+        let ((first_c, first_cached), (second_c, second_cached)) = if c_a < c_b {
+            ((c_a, cached_a), (c_b, cached_b))
+        } else {
+            ((c_b, cached_b), (c_a, cached_a))
+        };
+        let first_tx = first_cached.txid_set[0];
+        let second_tx = second_cached.txid_set[0];
+        fixture.push_child_with_txs(&[(first_tx, large_chunks), (second_tx, large_chunks)]);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let started_once = Arc::new(AtomicBool::new(false));
+        let release_timed_out = Arc::new(AtomicBool::new(false));
+        let observer_timed_out = Arc::clone(&release_timed_out);
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
+            if !started_once.swap(true, Ordering::AcqRel) {
+                let _ = started_tx.send(());
+                if matches!(
+                    release_rx
+                        .lock()
+                        .expect("release lock")
+                        .recv_timeout(Duration::from_secs(5)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    observer_timed_out.store(true, Ordering::Release);
+                }
+            }
+        }));
+        fixture.service.cursor = Some((first_c, first_tx));
+
+        // Tick 1: starts large build on first_tx, skips second_tx (recorded as next_large_candidate),
+        // and wraps cursor back onto first_tx.
+        fixture.service.tick().await;
+        assert!(
+            !release_timed_out.load(Ordering::Acquire),
+            "observer timed out waiting for release; tick() may have awaited the large worker"
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first large build did not start before timeout");
+        assert_eq!(fixture.service.cursor, Some((first_c, first_tx)));
+        assert_eq!(
+            fixture
+                .service
+                .active_build
+                .as_ref()
+                .expect("first large build active")
+                .next_large_candidate,
+            Some(((second_c, second_tx), (0, large_chunks)))
+        );
+
+        // Fail first_tx's worker by temporarily evicting its index before releasing it.
+        fixture.service.db.update_cache_eyre(|tx| {
+            tx.delete::<CachedChunksIndex>(first_c, None)?;
+            Ok(())
+        })?;
+        release_tx.send(()).expect("release first large build");
+        while !fixture
+            .service
+            .active_build
+            .as_ref()
+            .expect("first large build")
+            .handle
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+        // Restore first_tx's CachedChunksIndex so first_tx remains fully eligible on Tick 2;
+        // only deferred_large_build_cursor prevents first_tx from retaking the slot ahead of second_tx.
+        fixture.service.db.update_cache_eyre(|tx| {
+            for offset in 0..large_chunks {
+                tx.put::<CachedChunksIndex>(
+                    first_c,
+                    CachedChunkIndexEntry {
+                        index: TxChunkOffset::from(offset),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        // Clear observer so second_tx's build does not block.
+        fixture.service.build_batch_observer = None;
+
+        // Tick 2: reaps first_tx failure, defers first_tx's large build, and starts second_tx.
+        fixture.service.tick().await;
+        assert_eq!(fixture.service.deferred_large_build_cursor, None);
+        assert_eq!(fixture.service.deferred_large_build_run, None);
+        let active = fixture
+            .service
+            .active_build
+            .take()
+            .expect("second large build starts");
+        assert_eq!(active.tx_id, second_tx);
+        active.handle.await??;
+        assert_eq!(
+            fixture.stored_local_anchors(second_tx)?,
+            vec![fixture.anchor]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_txid_set_wrap_preserves_deferred_build_cursor() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let fail_chunks = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let high_floor = DataCommitment(H256::repeat_byte(0xfd));
+        let (c_fail, r_fail, ch_fail, p_fail) =
+            fixture.build_payload_matching(fail_chunks, |c| c < high_floor)?;
+        let (c_healthy, r_healthy, ch_healthy, p_healthy) =
+            fixture.build_payload_matching(2, |c| c > c_fail && c < high_floor)?;
+        let seeded = fixture.seed_module_txs_in_single_slot(&[
+            (c_fail, r_fail, ch_fail, p_fail, true),
+            (c_healthy, r_healthy, ch_healthy, p_healthy, false),
+        ])?;
+        // Add exactly MAX_INGRESS_PROOF_SWEEP_CHECKS_PER_TICK (256) empty-txid_set rows at the tail
+        // so Tick 2 pages all 256 empty rows and returns units=[], after_last=None (wrap_next_tick).
+        let empty_keys = (0_u64..u64::try_from(MAX_INGRESS_PROOF_SWEEP_CHECKS_PER_TICK)?)
+            .map(|idx| {
+                let mut bytes = [0xff_u8; 32];
+                bytes[24..].copy_from_slice(&(u64::MAX - 256 + idx).to_be_bytes());
+                DataCommitment(H256(bytes))
+            })
+            .collect::<Vec<_>>();
+        fixture.service.db.update_cache_eyre(|tx| {
+            for &key in &empty_keys {
+                tx.put::<CachedDataRoots>(
+                    key,
+                    irys_database::db_cache::CachedDataRoot {
+                        data_size: 32,
+                        txid_set: Vec::new(),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        // Add 254 non-empty filler rows between c_healthy and empty_keys? No: Tick 1 starts at c_fail,
+        // visits c_fail, c_healthy, and 254 of the 256 empty_keys if we only add 256! So add 510 empty
+        // keys total: Tick 1 consumes [c_fail, c_healthy, empty[0..254]], leaving exactly 256 empty rows
+        // empty[254..510] for Tick 2!
+        let extra_empty_keys = (0_u64..254)
+            .map(|idx| {
+                let mut bytes = [0xfe_u8; 32];
+                bytes[24..].copy_from_slice(&idx.to_be_bytes());
+                DataCommitment(H256(bytes))
+            })
+            .collect::<Vec<_>>();
+        fixture.service.db.update_cache_eyre(|tx| {
+            for &key in &extra_empty_keys {
+                tx.put::<CachedDataRoots>(
+                    key,
+                    irys_database::db_cache::CachedDataRoot {
+                        data_size: 32,
+                        txid_set: Vec::new(),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        let tx_entries = seeded
+            .iter()
+            .map(|(commitment, _, chunks)| (commitment.0, *chunks))
+            .collect::<Vec<_>>();
+        fixture.push_child_with_txs(&tx_entries);
+
+        // Tick 1: c_fail fails, c_healthy deferred, cursor lands on empty_keys[0].
+        fixture.service.cursor = Some((c_fail, c_fail.0));
+        fixture.service.tick().await;
+        assert_eq!(
+            fixture.service.deferred_build_cursor,
+            Some((c_healthy, c_healthy.0))
+        );
+        assert_eq!(
+            fixture.service.cursor,
+            Some((empty_keys[0], H256::repeat_byte(0xff)))
+        );
+
+        // Tick 2: pages exactly 256 empty-txid_set rows -> units=[], after_last=None (wrap).
+        // Deferral MUST be preserved across this empty wrap.
+        fixture.service.tick().await;
+        assert_eq!(fixture.service.cursor, None);
+        assert_eq!(
+            fixture.service.deferred_build_cursor,
+            Some((c_healthy, c_healthy.0)),
+            "empty-txid_set wrap must not clear deferred_build_cursor"
+        );
+
+        // Tick 3: starts at table beginning, skips c_fail, reaches c_healthy, builds c_healthy.
+        fixture.service.tick().await;
+        assert_eq!(fixture.service.deferred_build_cursor, None);
+        assert_eq!(
+            fixture.stored_local_anchors(c_healthy.0)?,
+            vec![fixture.anchor]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failing_inline_builds_consume_new_builds_left_budget() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let mut specs = Vec::new();
+        for _ in 0..5 {
+            let (c, r, ch, p) = fixture.build_payload_matching(2, |candidate| {
+                specs
+                    .iter()
+                    .all(|(existing, _, _, _, _)| *existing != candidate)
+            })?;
+            specs.push((c, r, ch, p, true));
+        }
+        specs.sort_by_key(|(c, _, _, _, _)| *c);
+        let seeded = fixture.seed_module_txs_in_single_slot(&specs)?;
+        let tx_entries = seeded
+            .iter()
+            .map(|(commitment, _, chunks)| (commitment.0, *chunks))
+            .collect::<Vec<_>>();
+        fixture.push_child_with_txs(&tx_entries);
+
+        fixture.service.tick().await;
+
+        assert_eq!(
+            fixture.service.build_range_calls.load(Ordering::SeqCst),
+            u64::try_from(MAX_INGRESS_PROOF_SWEEP_NEW_BUILDS_PER_TICK)?,
+            "failed inline builds must consume new_builds_left so at most 4 run per tick"
+        );
+        assert_eq!(
+            fixture.service.deferred_build_cursor,
+            Some((seeded[4].0, seeded[4].0.0)),
+            "5th tx skipped by exhausted new_builds_left after failures must be deferred"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unstaked_reap_preserves_next_large_candidate_for_resume() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let local_address = fixture.service.config.irys_signer().address();
+        let failed_pair = (
+            DataCommitment(H256::from_low_u64_be(1)),
+            H256::from_low_u64_be(1),
+        );
+        let candidate_pair = (
+            DataCommitment(H256::from_low_u64_be(2)),
+            H256::from_low_u64_be(2),
+        );
+        let candidate_run = (0, MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK + 1);
+        fixture.service.cursor = Some(failed_pair);
+        fixture.service.active_build = Some(ActiveBuild {
+            tx_id: failed_pair.1,
+            data_commitment: failed_pair.0,
+            chunk_start: 0,
+            chunk_end: candidate_run.1,
+            next_large_candidate: Some((candidate_pair, candidate_run)),
+            remaining: Arc::new(AtomicU64::new(1)),
+            handle: tokio::task::spawn_blocking(|| eyre::bail!("worker failed while unstaked")),
+        });
+        while !fixture
+            .service
+            .active_build
+            .as_ref()
+            .expect("active build")
+            .handle
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+        // Unstake local signer before the tick reaps the finished worker.
+        {
+            let mut tree = fixture.service.block_tree.write();
+            let tip = tree.tip;
+            let mut unstaked_snapshot = (*tree.canonical_epoch_snapshot()).clone();
+            unstaked_snapshot
+                .commitment_state
+                .stake_commitments
+                .remove(&local_address);
+            tree.blocks.get_mut(&tip).expect("tip entry").epoch_snapshot =
+                Arc::new(unstaked_snapshot);
+        }
+
+        fixture.service.tick().await;
+
+        assert!(fixture.service.active_build.is_none());
+        assert_eq!(fixture.service.cursor, Some(failed_pair));
+        assert_eq!(
+            fixture.service.deferred_large_build_cursor,
+            Some(candidate_pair),
+            "unstaked reap must preserve next_large_candidate for when sweeping resumes"
+        );
+        assert_eq!(
+            fixture.service.deferred_large_build_run,
+            Some(candidate_run)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn body_budget_overflow_still_allows_later_cached_only_build_when_reanchors_exhausted()
+    -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let full_body_budget = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        // Order commitments: 4 stale-proof txs < 256-body healthy tx < 2-body tx < 2-leaf cached-only tx.
+        let (c_body_full, r_full, ch_full, p_full) =
+            fixture.build_payload_matching(full_body_budget, |c| {
+                c > DataCommitment(H256::repeat_byte(0x20))
+                    && c < DataCommitment(H256::repeat_byte(0xc0))
+            })?;
+        let (c_body_small, r_small, ch_small, p_small) = fixture
+            .build_payload_matching(2, |c| {
+                c > c_body_full && c < DataCommitment(H256::repeat_byte(0xe0))
+            })?;
+        let mut stale_txs = Vec::new();
+        while stale_txs.len() < 4 {
+            let root = DataRoot(H256::random());
+            let data_size = 2 * fixture.service.config.consensus.chunk_size;
+            let commitment = irys_types::data_tree::data_commitment(
+                &fixture.service.config.data_tree_geometry(),
+                root,
+                data_size,
+            );
+            if commitment < c_body_full
+                && stale_txs
+                    .iter()
+                    .all(|(existing, _): &(DataCommitment, _)| *existing != commitment)
+            {
+                let cached = irys_database::db_cache::CachedDataRoot {
+                    data_size,
+                    txid_set: vec![commitment.0],
+                    block_set: vec![fixture.anchor],
+                    expiry_height: None,
+                    cached_at: UnixTimestamp::now()?,
+                    data_root: root,
+                };
+                let address = fixture.service.config.irys_signer().address();
+                fixture.service.db.update_cache_eyre(|tx| {
+                    tx.put::<CachedDataRoots>(commitment, cached.clone())?;
+                    for offset in 0_u32..2 {
+                        irys_database::cache_chunk(
+                            tx,
+                            &UnpackedChunk {
+                                data_root: root,
+                                data_size,
+                                data_path: Base64::default(),
+                                bytes: Base64(vec![u8::try_from(offset).unwrap_or(0); 32]),
+                                tx_offset: TxChunkOffset::from(offset),
+                            },
+                            &fixture.service.config.data_tree_geometry(),
+                        )?;
+                        irys_database::store_signer_chunk_root(
+                            tx,
+                            commitment,
+                            address,
+                            TxChunkOffset::from(offset),
+                            generate_signer_chunk_root(
+                                &fixture.service.config.data_tree_geometry(),
+                                &[u8::try_from(offset).unwrap_or(0); 32],
+                                address,
+                            )?,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                stale_txs.push((commitment, cached));
+            }
+        }
+        stale_txs.sort_by_key(|(c, _)| *c);
+
+        // Cached-only tx sorted strictly after c_body_small.
+        let (c_cached_only, cached_only) = loop {
+            let root = DataRoot(H256::random());
+            let data_size = 2 * fixture.service.config.consensus.chunk_size;
+            let commitment = irys_types::data_tree::data_commitment(
+                &fixture.service.config.data_tree_geometry(),
+                root,
+                data_size,
+            );
+            if commitment > c_body_small {
+                let cached = irys_database::db_cache::CachedDataRoot {
+                    data_size,
+                    txid_set: vec![commitment.0],
+                    block_set: vec![fixture.anchor],
+                    expiry_height: None,
+                    cached_at: UnixTimestamp::now()?,
+                    data_root: root,
+                };
+                let address = fixture.service.config.irys_signer().address();
+                fixture.service.db.update_cache_eyre(|tx| {
+                    tx.put::<CachedDataRoots>(commitment, cached.clone())?;
+                    for offset in 0_u32..2 {
+                        irys_database::cache_chunk(
+                            tx,
+                            &UnpackedChunk {
+                                data_root: root,
+                                data_size,
+                                data_path: Base64::default(),
+                                bytes: Base64(vec![u8::try_from(offset).unwrap_or(0); 32]),
+                                tx_offset: TxChunkOffset::from(offset),
+                            },
+                            &fixture.service.config.data_tree_geometry(),
+                        )?;
+                        irys_database::store_signer_chunk_root(
+                            tx,
+                            commitment,
+                            address,
+                            TxChunkOffset::from(offset),
+                            generate_signer_chunk_root(
+                                &fixture.service.config.data_tree_geometry(),
+                                &[u8::try_from(offset).unwrap_or(0); 32],
+                                address,
+                            )?,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                break (commitment, cached);
+            }
+        };
+
+        // Module txs sit at submit offsets [0..256) and [256..258); cached txs follow after them.
+        let module_seeded = fixture.seed_module_txs_in_single_slot(&[
+            (c_body_full, r_full, ch_full, p_full, false),
+            (c_body_small, r_small, ch_small, p_small, false),
+        ])?;
+        let mut indexed_hash = fixture.anchor;
+        for height in 1..=5 {
+            let hash = fixture.push_child(None, 0);
+            fixture.index_block(hash, height);
+            indexed_hash = hash;
+        }
+        let mut block_txs = module_seeded
+            .iter()
+            .map(|(c, _, chunks)| (c.0, *chunks))
+            .collect::<Vec<_>>();
+        for (c, _) in &stale_txs {
+            block_txs.push((c.0, 2));
+        }
+        block_txs.push((c_cached_only.0, 2));
+        fixture.push_child_with_txs(&block_txs);
+        for (_, cached) in &stale_txs {
+            fixture.store_local_proof(cached, 0, 2, fixture.anchor)?;
+        }
+
+        // Tick 1: 4 stale txs exhaust reanchors_left; c_body_full exhausts body_chunks_left;
+        // c_body_small does not fit body budget; c_cached_only MUST still build in the same tick.
+        fixture.service.tick().await;
+
+        for (c, _) in &stale_txs {
+            assert_eq!(fixture.stored_local_anchors(c.0)?, vec![indexed_hash]);
+        }
+        assert_eq!(
+            fixture.stored_local_anchors(c_body_full.0)?,
+            vec![indexed_hash]
+        );
+        assert!(
+            fixture.stored_local_anchors(c_body_small.0)?.is_empty(),
+            "2-body tx cannot fit once body_chunks_left == 0"
+        );
+        assert_eq!(
+            fixture.stored_local_anchors(cached_only.txid_set[0])?,
+            vec![indexed_hash],
+            "later cached-only tx must build using remaining leaf and new-build budget"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn intra_tx_failed_large_run_defers_and_prioritizes_second_large_run() -> eyre::Result<()>
+    {
+        let mut fixture = SweepFixture::new_with_partition_chunks(1024)?;
+        let run_len = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK + 1; // 257 bodies -> large
+        let second_start = run_len + 1; // gap at 257 -> two disjoint 257-body runs
+        let total_chunks = second_start + run_len; // 515 chunks
+        let (commitment, data_tree_root, chunks, data_paths) =
+            fixture.build_payload_matching(total_chunks, |_| true)?;
+        let local_address = fixture.service.config.irys_signer().address();
+        let partition_chunks = fixture.service.config.consensus.num_chunks_in_partition;
+        let data_size = u64::from(total_chunks) * fixture.service.config.consensus.chunk_size;
+        let module = Arc::new(StorageModule::new(
+            &StorageModuleInfo {
+                id: 0,
+                partition_assignment: Some(PartitionAssignment {
+                    partition_hash: H256::random(),
+                    miner_address: local_address,
+                    ledger_id: Some(irys_types::DataLedger::Submit.into()),
+                    slot_index: Some(0),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &fixture.service.config.consensus,
+                    ),
+                }),
+                submodules: vec![(
+                    partition_chunk_offset_ie!(0, u32::try_from(partition_chunks)?),
+                    "slot_0/chunks".into(),
+                )],
+            },
+            &fixture.service.config,
+        )?);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: commitment.0,
+                data_root: data_tree_root,
+                data_size,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (_, tx_paths) =
+            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx_header));
+        module.index_transaction_data(
+            &tx_header,
+            &tx_paths[0].proof,
+            LedgerChunkRange(irys_types::ledger_chunk_offset_ii!(
+                0,
+                u64::from(total_chunks - 1)
+            )),
+            0,
+        )?;
+        let partition_hash = module.partition_hash().expect("assigned module").0;
+        for offset in (0..run_len).chain(second_start..total_chunks) {
+            let mut entropy = Vec::with_capacity(32);
+            irys_packing::capacity_single::compute_entropy_chunk(
+                local_address,
+                u64::from(offset),
+                partition_hash,
+                fixture.service.config.consensus.entropy_packing_iterations,
+                32,
+                &mut entropy,
+                fixture.service.config.consensus.chain_id,
+            );
+            assert!(module.write_chunk(
+                PartitionChunkOffset::from(offset),
+                entropy,
+                irys_domain::ChunkType::Entropy,
+            ));
+        }
+        module.force_sync_pending_chunks()?;
+        for offset in (0..run_len).chain(second_start..total_chunks) {
+            let idx = usize::try_from(offset)?;
+            module.write_data_chunk(&UnpackedChunk {
+                data_root: data_tree_root,
+                data_size,
+                data_path: Base64(data_paths[idx].clone()),
+                bytes: Base64(chunks[idx].clone()),
+                tx_offset: TxChunkOffset::from(offset),
+            })?;
+        }
+        module.force_sync_pending_chunks()?;
+        // Corrupt chunk 0 of the first large run [0..257), leaving [258..515) valid.
+        assert!(module.write_chunk(
+            PartitionChunkOffset::from(0),
+            vec![0xA5; 32],
+            irys_domain::ChunkType::Data,
+        ));
+        module.force_sync_pending_chunks()?;
+        let cached = irys_database::db_cache::CachedDataRoot {
+            data_size,
+            txid_set: vec![commitment.0],
+            block_set: vec![fixture.anchor],
+            expiry_height: None,
+            cached_at: UnixTimestamp::now()?,
+            data_root: data_tree_root,
+        };
+        fixture.service.db.update_cache_eyre(|tx| {
+            tx.put::<CachedDataRoots>(commitment, cached.clone())?;
+            Ok(())
+        })?;
+        fixture.service.modules = StorageModulesReadGuard::new(Arc::new(RwLock::new(vec![module])));
+        fixture.push_child(Some(commitment.0), total_chunks);
+
+        // Tick 1: starts large run [0..257) and records same-tx run [258..515) as next_large_candidate.
+        fixture.service.tick().await;
+        let active = fixture
+            .service
+            .active_build
+            .as_ref()
+            .expect("first large run started");
+        assert_eq!((active.chunk_start, active.chunk_end), (0, run_len));
+        assert_eq!(
+            active.next_large_candidate,
+            Some(((commitment, commitment.0), (second_start, total_chunks)))
+        );
+        while !fixture
+            .service
+            .active_build
+            .as_ref()
+            .expect("first large run")
+            .handle
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+
+        // Tick 2: reaps failed [0..257) and prioritizes same-tx [258..515) for the large slot.
+        fixture.service.tick().await;
+        assert_eq!(fixture.service.deferred_large_build_cursor, None);
+        assert_eq!(fixture.service.deferred_large_build_run, None);
+        let active = fixture
+            .service
+            .active_build
+            .take()
+            .expect("second large run started");
+        assert_eq!(
+            (active.chunk_start, active.chunk_end),
+            (second_start, total_chunks)
+        );
+        active.handle.await??;
+        let ranges = fixture.service.db.view_cache_eyre(|tx| {
+            Ok(
+                ingress_proofs_by_tx_signer(tx, commitment.0, local_address)?
+                    .into_iter()
+                    .map(|compact| (compact.proof.chunk_start, compact.proof.chunk_end))
+                    .collect::<Vec<_>>(),
+            )
+        })?;
+        assert_eq!(ranges, vec![(second_start, total_chunks)]);
         Ok(())
     }
 }
