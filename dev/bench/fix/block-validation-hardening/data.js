@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797438341664,
+  "lastUpdate": 1797507388592,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27583,6 +27583,110 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Irys-xyz",
+            "username": "Irys-xyz"
+          },
+          "committer": {
+            "name": "Irys-xyz",
+            "username": "Irys-xyz"
+          },
+          "id": "50ebd2280819e6f7ebea737c19c95d6c64047e59",
+          "message": "fix(validation): check the EVM payload and the shadow transaction envelope before execution",
+          "timestamp": "2026-12-09T20:33:15Z",
+          "url": "https://github.com/Irys-xyz/irys/pull/1944/commits/50ebd2280819e6f7ebea737c19c95d6c64047e59"
+        },
+        "date": 1797507387063,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010167,
+            "range": "± 0.000222",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.102736,
+            "range": "± 0.003197",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.021967,
+            "range": "± 0.029452",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.728737,
+            "range": "± 0.668722",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.069482,
+            "range": "± 0.001358",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 691.930735,
+            "range": "± 5.93685",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 890.140153,
+            "range": "± 22.73502",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.091711,
+            "range": "± 0.00133",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 916.475101,
+            "range": "± 0.607909",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1191.190597,
+            "range": "± 0.182057",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.027528,
+            "range": "± 0.00047",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 136.581747,
+            "range": "± 0.274253",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 177.223339,
+            "range": "± 0.354539",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000089,
+            "range": "± 0",
             "unit": "ms/iter"
           }
         ]
