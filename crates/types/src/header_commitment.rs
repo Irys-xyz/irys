@@ -1046,10 +1046,31 @@ mod tests {
         }
     }
 
+    #[test]
+    #[should_panic(expected = "recovery byte must be 27 or 28, got 0")]
+    fn vector_reader_rejects_recovery_byte_zero() {
+        let mut signature = vec![0x01_u8; 32];
+        signature.extend(std::iter::repeat_n(0x02_u8, 32));
+        signature.push(0);
+        vector_proof(&VectorProof {
+            version: 2,
+            signature_hex: hex::encode(signature),
+            chunk_start: 1,
+            chunk_end: 2,
+            ingress_root_hex: "00".repeat(32),
+            anchor_hex: "11".repeat(32),
+        });
+    }
+
     fn vector_proof(proof: &VectorProof) -> BlockIngressProof {
         assert_eq!(proof.version, 2);
         let raw = hex::decode(&proof.signature_hex).unwrap();
         let raw: [u8; 65] = raw.try_into().unwrap();
+        let recovery = raw[64];
+        assert!(
+            recovery == 27 || recovery == 28,
+            "recovery byte must be 27 or 28, got {recovery}"
+        );
         BlockIngressProof::V2(BlockIngressProofV2 {
             signature: IrysSignature::new(Signature::from_raw_array(&raw).unwrap()),
             chunk_start: proof.chunk_start,

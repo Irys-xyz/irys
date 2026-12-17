@@ -47,6 +47,9 @@ def encode_proof(proof: dict) -> bytes:
     signature = bytes.fromhex(proof["signature_hex"])
     if len(signature) != 65:
         raise ValueError("signature is 65 bytes")
+    recovery = signature[64]
+    if recovery not in (27, 28):
+        raise ValueError(f"recovery byte must be 27 or 28, got {recovery}")
     encoded = b"".join(
         [
             bytes([proof["version"]]),
@@ -381,7 +384,20 @@ def proof_groups_header() -> dict:
     return header
 
 
+def reject_other_recovery_bytes() -> None:
+    """The reference hashes the recovery byte as written. Only 27 and 28 are canonical."""
+    for recovery in ("00", "01", "23"):
+        try:
+            encode_proof(ingress_proof(recovery, 1, 2, 40, 41))
+        except ValueError as error:
+            if "27 or 28" not in str(error):
+                raise
+        else:
+            raise SystemExit(f"recovery byte {recovery} was accepted")
+
+
 def main() -> None:
+    reject_other_recovery_bytes()
     cases = [
         {"name": "empty", "chain_id": 1, "header": empty_header()},
         {"name": "chain_id", "chain_id": 2, "header": empty_header()},
