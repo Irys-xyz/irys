@@ -5,7 +5,7 @@ use crate::hash::{
     chunk_leaf, data_commitment, empty, ingress_chunk_leaf, ingress_empty, ingress_node,
     ingress_range_witness, ingress_segment_leaf, size_witness,
 };
-use crate::types::{DataCommitment, DataTreeRoot, HASH_SIZE, IngressRoot, NodeHash};
+use crate::types::{DataCommitment, DataRoot, HASH_SIZE, IngressRoot, NodeHash};
 use crate::{DataTree, IngressTreeBuilder, TreeDomainTag, depth};
 use sha2::{Digest as _, Sha256};
 
@@ -1812,7 +1812,7 @@ fn maximum_chunk_index_paired_opening_matches_expected_root() {
     let data_leaf = chunk_leaf(chunk_index, &chunk_root);
     let data_root =
         crate::shape::climb(data_leaf, chunk_index, chunk_count, &data_siblings).unwrap();
-    let commitment = data_commitment(&geometry, &DataTreeRoot::from_hash(data_root), data_size);
+    let commitment = data_commitment(&geometry, &DataRoot::from_hash(data_root), data_size);
     let mut data_path = data_siblings;
     data_path.extend_from_slice(size_witness(&geometry, data_size).as_bytes());
 

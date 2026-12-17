@@ -26,7 +26,7 @@ use irys_database::submodule::{
 };
 use irys_database::tx_path_derive::tx_path_hash;
 use irys_types::{
-    DataCommitment, DataTransactionHeader, DataTreeRoot, DbSyncMode, H256, PartitionChunkOffset,
+    DataCommitment, DataRoot, DataTransactionHeader, DbSyncMode, H256, PartitionChunkOffset,
     RelativeChunkOffset, TERABYTE, data_tree::Geometry,
 };
 use reth_db::mdbx::DatabaseArguments;
@@ -781,14 +781,14 @@ fn write_tx_index(store: &SubmoduleIndex, args: &Args, txs_per_commit: u32) -> e
                     &DataRootInfo {
                         start_offset: piece.start_offset,
                         data_size: piece.data_size,
-                        data_tree_root: DataTreeRoot(piece.data_root),
+                        data_root: DataRoot(piece.data_root),
                     },
                 )?;
                 tx.add_pending_body_migration(
                     piece.start,
                     &PendingBodyMigration {
                         data_commitment: piece.data_commitment,
-                        data_tree_root: DataTreeRoot(piece.data_root),
+                        data_root: DataRoot(piece.data_root),
                         data_size: piece.data_size,
                         start_offset: piece.start_offset,
                         block_height: 1,
@@ -1167,13 +1167,10 @@ fn rmw_root_sample(store: &SubmoduleIndex, args: &Args, i: u32) -> eyre::Result<
     let info = DataRootInfo {
         start_offset: RelativeChunkOffset(-1),
         data_size: indexed_data_size(args, 1).saturating_add(u64::from(i) + 1),
-        data_tree_root: DataTreeRoot(root),
+        data_root: DataRoot(root),
     };
-    let data_commitment = irys_types::data_tree::data_commitment(
-        &Geometry::MAINNET,
-        DataTreeRoot(root),
-        info.data_size,
-    );
+    let data_commitment =
+        irys_types::data_tree::data_commitment(&Geometry::MAINNET, DataRoot(root), info.data_size);
     store.update(|tx| tx.add_data_root_info(data_commitment, &info))?;
     Ok(RmwRoot::Wrote)
 }
@@ -2112,10 +2109,10 @@ fn hash_at(n: u64) -> H256 {
     H256(raw)
 }
 
-fn synthetic_binding(tx_id: H256, data_tree_root: H256, data_size: u64) -> TxLeafBinding {
+fn synthetic_binding(tx_id: H256, data_root: H256, data_size: u64) -> TxLeafBinding {
     let mut header = DataTransactionHeader::default();
     header.id = tx_id;
-    header.data_tree_root = DataTreeRoot(data_tree_root);
+    header.data_root = DataRoot(data_root);
     header.data_size = data_size;
     TxLeafBinding::from_header(0, &header)
 }
@@ -3499,7 +3496,7 @@ VmHWM:\t   8600000 kB
                     tx.placement_at(PartitionChunkOffset::from(place.start), &Geometry::MAINNET)
                 })?
                 .expect("placement");
-            assert_eq!(got.data_tree_root.0, root);
+            assert_eq!(got.data_root.0, root);
             assert_eq!(got.data_size, place.leaves * 256 * 1024);
             assert_eq!(got.tx_start_offset.0, i32::try_from(place.start).unwrap());
             assert_eq!(got.start.0, place.start);
@@ -3566,7 +3563,7 @@ VmHWM:\t   8600000 kB
             .view(|tx| tx.placement_at(PartitionChunkOffset::from(0), &Geometry::MAINNET))?
             .expect("placement");
         assert_eq!(after.data_size, before.data_size);
-        assert_eq!(after.data_tree_root.0, before.data_tree_root.0);
+        assert_eq!(after.data_root.0, before.data_root.0);
         assert_eq!(after.tx_start_offset, before.tx_start_offset);
         Ok(())
     }

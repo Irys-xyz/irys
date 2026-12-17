@@ -921,7 +921,7 @@ pub struct DataTransactionLedger {
 impl DataTransactionLedger {
     /// Return the hash of one transaction entry in a ledger `tx_root`.
     ///
-    /// The tagged-hash message is `be32(ledger_id) || tx.id || data_tree_root ||
+    /// The tagged-hash message is `be32(ledger_id) || tx.id || data_root ||
     /// be64(data_size) || be64(prefix_size) || metadata_format`.
     ///
     /// This tx entry lets a receipt identify the transaction and its inclusion ledger from
@@ -932,7 +932,7 @@ impl DataTransactionLedger {
         Self::tx_entry_hash_fields(
             ledger_id,
             tx.id,
-            tx.data_tree_root,
+            tx.data_root,
             tx.data_size,
             tx.prefix_size,
             tx.metadata_format,
@@ -946,7 +946,7 @@ impl DataTransactionLedger {
     pub fn tx_entry_hash_fields(
         ledger_id: u32,
         tx_id: H256,
-        data_tree_root: crate::DataTreeRoot,
+        data_root: crate::DataRoot,
         data_size: u64,
         prefix_size: u64,
         metadata_format: u8,
@@ -954,7 +954,7 @@ impl DataTransactionLedger {
         H256(irys_data_tree::tx_entry_hash_fields(
             ledger_id,
             tx_id.0,
-            data_tree_root.0.0,
+            data_root.0.0,
             data_size,
             prefix_size,
             metadata_format,
@@ -970,7 +970,7 @@ impl DataTransactionLedger {
         TxRootEntry {
             ledger_id,
             tx_id: tx.id.0,
-            data_tree_root: tx.data_tree_root.0.0,
+            data_root: tx.data_root.0.0,
             data_size: tx.data_size,
             prefix_size: tx.prefix_size,
             metadata_format: tx.metadata_format,
@@ -1859,7 +1859,7 @@ impl SealedBlock {
     reason = "Tests need Vec to exercise Index<DataLedger> for Vec<T> impls"
 )]
 mod tests {
-    use crate::DataTreeRoot;
+    use crate::DataRoot;
     use crate::ingress::{IngressProof, IngressProofV2};
     use crate::{Config, DataTransactionHeaderV1, NodeConfig};
 
@@ -1952,7 +1952,7 @@ mod tests {
             proofs: Some(IngressProofsList(vec![IngressProof::V2(IngressProofV2 {
                 signature: IrysSignature::new(Signature::test_signature()),
                 tx_id: H256::random(),
-                data_tree_root: DataTreeRoot(H256::random()),
+                data_root: DataRoot(H256::random()),
                 data_size: 1,
                 chunk_start: 0,
                 chunk_end: 1,
@@ -2241,7 +2241,7 @@ mod tests {
     fn test_validate_tx_path() {
         let mut txs: Vec<DataTransactionHeader> = vec![DataTransactionHeader::default(); 10];
         for tx in txs.iter_mut() {
-            tx.data_tree_root = DataTreeRoot(H256::from([3_u8; 32]));
+            tx.data_root = DataRoot(H256::from([3_u8; 32]));
             tx.data_size = 64
         }
 
@@ -2422,7 +2422,7 @@ mod tests {
     fn receipt_tx(data_root: H256, data_size: u64) -> DataTransactionHeader {
         let tx = DataTransactionHeaderV1 {
             id: H256::from([0x55; 32]),
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             prefix_size: 7,
             data_size,
             metadata_format: 3,
@@ -2438,7 +2438,7 @@ mod tests {
         let mut bytes = Vec::with_capacity(85);
         bytes.extend_from_slice(&ledger_id.to_be_bytes());
         bytes.extend_from_slice(tx.id.as_bytes());
-        bytes.extend_from_slice(tx.data_tree_root.0.as_bytes());
+        bytes.extend_from_slice(tx.data_root.0.as_bytes());
         bytes.extend_from_slice(&tx.data_size.to_be_bytes());
         bytes.extend_from_slice(&tx.prefix_size.to_be_bytes());
         bytes.push(tx.metadata_format);

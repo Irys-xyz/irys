@@ -696,7 +696,7 @@ pub async fn fetch_block_header(
 
 /// Polls a chunk GET URL until it returns 2xx with a JSON body, or the
 /// timeout elapses. A tx becomes visible via `/v1/tx/{id}` before its chunks
-/// are necessarily retrievable by data-root (the storage node still has to
+/// are necessarily retrievable by data-commitment (the storage node still has to
 /// finish ingress-proof generation and land the chunk in the Publish-ledger
 /// partition), so the read-back check polls rather than assuming the chunk is
 /// immediately available.

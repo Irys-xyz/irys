@@ -545,7 +545,7 @@ fn a_64_byte_segment_equal_to_two_hashes_is_a_leaf() {
 
 #[test]
 fn verify_size_rejects_a_different_size_with_no_range_check() {
-    // spec §5: `verify_size` takes `(G, data_commitment, data_tree_root, data_size)`
+    // spec §5: `verify_size` takes `(G, data_commitment, data_root, data_size)`
     // and no proof bytes. Any `u64` `data_size` is taken as input, including 0.
     // There is no range check. The comparison fails unless `data_size` and the
     // geometry are the committed ones.
@@ -554,7 +554,7 @@ fn verify_size_rejects_a_different_size_with_no_range_check() {
     let tree =
         DataTree::from_bytes(geometry, &pattern(usize::try_from(data_size).unwrap())).unwrap();
     let commitment = tree.data_commitment();
-    let root = tree.data_tree_root();
+    let root = tree.data_root();
     verify_size(&geometry, &commitment, &root, data_size).unwrap();
     assert_eq!(
         verify_size(&geometry, &commitment, &root, 0).unwrap_err(),
@@ -569,7 +569,7 @@ fn verify_size_rejects_a_different_size_with_no_range_check() {
 #[test]
 fn an_unanchored_commitment_passes_only_when_the_path_shape_matches() {
     // spec §6: a commitment derived from an unauthenticated
-    // `(data_tree_root, data_size)` under a chosen geometry repeats the
+    // `(data_root, data_size)` under a chosen geometry repeats the
     // verifier's last step. This case is one chunk proof, same geometry:
     // chunk 0, whose step sequence is the same under a larger `C`, and
     // `chunk_len` matches. The pass is against the re-derived commitment.
@@ -586,7 +586,7 @@ fn an_unanchored_commitment_passes_only_when_the_path_shape_matches() {
     let data = pattern(usize::try_from(data_size).unwrap());
     let tree = DataTree::from_bytes(geometry, &data).unwrap();
     let anchored = tree.data_commitment();
-    let root = tree.data_tree_root();
+    let root = tree.data_root();
     let chunk = &data[..chunk_bytes];
     let proof = tree.chunk_proof(0).unwrap();
     assert_eq!(depth(0, 3), Some(2));
@@ -694,7 +694,7 @@ fn an_unanchored_commitment_passes_for_a_smaller_count_at_the_same_index() {
     )
     .unwrap();
     let proof = proof_ending_with_size_witness(&geometry, honest, claimed_data_size);
-    let rederived = hash::data_commitment(&geometry, &tree.data_tree_root(), claimed_data_size);
+    let rederived = hash::data_commitment(&geometry, &tree.data_root(), claimed_data_size);
     verify_chunk(&geometry, &rederived, claimed_data_size, 0, chunk, &proof).unwrap();
     assert_eq!(
         verify_chunk(
@@ -753,10 +753,10 @@ fn a_chunk_proof_at_a_moved_index_fails_at_the_chunk_leaf() {
     assert_eq!(tree.chunk_leaf(honest_index).unwrap(), honest_leaf);
     assert_eq!(
         climb(honest_leaf, claimed_index, 2, siblings),
-        Some(NodeHash::from(*tree.data_tree_root().as_bytes())),
+        Some(NodeHash::from(*tree.data_root().as_bytes())),
     );
 
-    let rederived = hash::data_commitment(&geometry, &tree.data_tree_root(), claimed_data_size);
+    let rederived = hash::data_commitment(&geometry, &tree.data_root(), claimed_data_size);
     assert_eq!(
         verify_chunk(
             &geometry,
@@ -809,7 +809,7 @@ fn an_unanchored_rightmost_segment_proof_passes_only_where_it_is_not_rightmost()
     let honest = tree
         .segment_proof(chunk_index, segment_index, chunk)
         .unwrap();
-    let root = tree.data_tree_root();
+    let root = tree.data_root();
 
     let smallest_two_chunk_data_size = chunk_size + 1;
     let two_full_chunks = 2 * chunk_size;
@@ -943,7 +943,7 @@ fn an_unanchored_segment_proof_passes_for_the_spec_region() {
         .segment_proof(chunk_index, segment_index, chunk)
         .unwrap();
     let anchored = tree.data_commitment();
-    let root = tree.data_tree_root();
+    let root = tree.data_root();
 
     let claimed_full = two_full_chunks;
     let rederived_full = hash::data_commitment(&geometry, &root, claimed_full);

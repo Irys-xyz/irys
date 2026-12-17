@@ -34,7 +34,7 @@ const TX_ROOT_COUNT_TAG: &str = "irys/l1/tx-root/v2/count";
 pub(crate) struct TxRootEntry {
     pub(crate) ledger_id: u32,
     pub(crate) tx_id: Hash,
-    pub(crate) data_tree_root: Hash,
+    pub(crate) data_root: Hash,
     pub(crate) data_size: u64,
     pub(crate) prefix_size: u64,
     pub(crate) metadata_format: u8,
@@ -234,7 +234,7 @@ fn tx_entry_hash(entry: &TxRootEntry) -> Hash {
     let mut message = Vec::with_capacity(85);
     message.extend_from_slice(&entry.ledger_id.to_be_bytes());
     message.extend_from_slice(&entry.tx_id);
-    message.extend_from_slice(&entry.data_tree_root);
+    message.extend_from_slice(&entry.data_root);
     message.extend_from_slice(&entry.data_size.to_be_bytes());
     message.extend_from_slice(&entry.prefix_size.to_be_bytes());
     message.push(entry.metadata_format);
@@ -762,19 +762,19 @@ fn largest_power_of_two_below(count: usize) -> usize {
 }
 
 /// `T(L[0..C])`: the chunk-level root over the chunk leaves (spec §4).
-pub(crate) fn data_tree_root(chunk_leaves: &[Hash]) -> Hash {
+pub(crate) fn data_root(chunk_leaves: &[Hash]) -> Hash {
     assert!(!chunk_leaves.is_empty());
     if chunk_leaves.len() == 1 {
         return chunk_leaves[0];
     }
     let left_count = largest_power_of_two_below(chunk_leaves.len());
     node(
-        &data_tree_root(&chunk_leaves[..left_count]),
-        &data_tree_root(&chunk_leaves[left_count..]),
+        &data_root(&chunk_leaves[..left_count]),
+        &data_root(&chunk_leaves[left_count..]),
     )
 }
 
-/// Tagged hash of `data_tree_root ‖ size_witness(G, n)` (spec §4).
+/// Tagged hash of `data_root ‖ size_witness(G, n)` (spec §4).
 pub(crate) fn data_commitment(geometry: &Geometry, root: &Hash, data_size: u64) -> Hash {
     let mut message = Vec::with_capacity(64);
     message.extend_from_slice(root);
@@ -791,11 +791,11 @@ pub(crate) fn path(chunk_index: usize, chunk_leaves: &[Hash]) -> Vec<Hash> {
     let left_count = largest_power_of_two_below(chunk_leaves.len());
     if chunk_index < left_count {
         let mut siblings = path(chunk_index, &chunk_leaves[..left_count]);
-        siblings.push(data_tree_root(&chunk_leaves[left_count..]));
+        siblings.push(data_root(&chunk_leaves[left_count..]));
         siblings
     } else {
         let mut siblings = path(chunk_index - left_count, &chunk_leaves[left_count..]);
-        siblings.push(data_tree_root(&chunk_leaves[..left_count]));
+        siblings.push(data_root(&chunk_leaves[..left_count]));
         siblings
     }
 }

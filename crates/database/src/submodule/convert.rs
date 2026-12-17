@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use eyre::WrapErr as _;
 use irys_types::data_tree::Geometry;
 use irys_types::{
-    ChunkDataPath, DataLedger, DataTransactionHeader, DataTreeRoot, H256, PartitionChunkOffset,
+    ChunkDataPath, DataLedger, DataRoot, DataTransactionHeader, H256, PartitionChunkOffset,
     RelativeChunkOffset, TxPath, TxPathHash, hash_sha256,
 };
 use reth_db::cursor::DbCursorRO as _;
@@ -1070,10 +1070,10 @@ struct PlacementMap {
 
 impl PlacementMap {
     /// The only identity of a tx's data: its commitment under the chain geometry.
-    fn data_commitment(&self, data_tree_root: H256, data_size: u64) -> DataCommitment {
+    fn data_commitment(&self, data_root: H256, data_size: u64) -> DataCommitment {
         irys_types::data_tree::data_commitment(
             &self.data_tree_geometry,
-            DataTreeRoot(data_tree_root),
+            DataRoot(data_root),
             data_size,
         )
     }
@@ -1596,7 +1596,7 @@ fn stored_infos_for<S: SubmoduleStore>(
     let infos = src.view(|tx| tx.get_data_root_infos_for_commitment(data_commitment))?;
     infos.map(|DataRootInfos(infos)| infos).ok_or_else(|| {
         eyre::eyre!(
-            "no tx leaf binding and no data-root info for data commitment {data_commitment}"
+            "no tx leaf binding and no data-commitment info for data commitment {data_commitment}"
         )
     })
 }
@@ -1657,12 +1657,12 @@ fn split_stored_interval(
     }
     let infos = load_infos(first.data_root, data_commitment)?;
     if let Some(info) = infos.iter().find(|info| {
-        info.data_tree_root.0 != first.data_root || info.data_size != first_header.data_size
+        info.data_root.0 != first.data_root || info.data_size != first_header.data_size
     }) {
         eyre::bail!(
             "data-root info at partition offset {} names root {} and size {}, but the derived tx has root {} and size {}",
             start.0,
-            info.data_tree_root,
+            info.data_root,
             info.data_size,
             first.data_root,
             first_header.data_size
@@ -1764,7 +1764,7 @@ fn binding_for_derived(
 ) -> eyre::Result<TxLeafBinding> {
     let binding = TxLeafBinding::from_header(map.ledger.get_id(), header);
     eyre::ensure!(
-        binding.data_tree_root == derived.data_root,
+        binding.data_root == derived.data_root,
         "derived tx path root does not match its transaction header"
     );
     eyre::ensure!(
@@ -1886,7 +1886,7 @@ fn rebuild_from_placement(
     let Some(derived) = derive_at(db, cache, map, placement.start)? else {
         return Ok(None);
     };
-    if placement.data_tree_root.0 != derived.data_root {
+    if placement.data_root.0 != derived.data_root {
         eyre::bail!(
             "data root at partition offset {} does not match the derived tx",
             placement.start.0
@@ -1947,7 +1947,7 @@ fn rebuild_from_placement(
         Some(DataRootInfo {
             start_offset: placement.tx_start_offset,
             data_size: placement.data_size,
-            data_tree_root: placement.data_tree_root,
+            data_root: placement.data_root,
         })
     };
     Ok(Some(RebuiltPlacement {
@@ -2291,7 +2291,7 @@ fn compare_one_placement<S: SubmoduleStore>(
         return Ok(());
     }
     let tx_index = u32::try_from(derived.tx_index).ok();
-    let same = place.data_tree_root.0 == derived.data_root
+    let same = place.data_root.0 == derived.data_root
         && place.data_commitment == map.data_commitment(derived.data_root, derived.data_size)
         && binding.as_ref().is_none_or(|item| {
             item.data_commitment(&map.data_tree_geometry) == place.data_commitment
@@ -4473,7 +4473,7 @@ fn compare_v1_interval(
         let tx_index = u32::try_from(seg_derived.tx_index).ok();
         let same = place.start == seg_start
             && place.end == seg_end
-            && place.data_tree_root.0 == seg_derived.data_root
+            && place.data_root.0 == seg_derived.data_root
             && place.data_commitment
                 == map.data_commitment(seg_derived.data_root, seg_derived.data_size)
             && place.block_height == Some(seg_derived.height)
@@ -5292,7 +5292,7 @@ mod tests {
         super::ALLOW_V1_DATA_ROWS.with(|cell| cell.set(true));
         AllowV1DataRows
     }
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::data_tree::Geometry;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -5350,13 +5350,9 @@ mod tests {
         Ok(options)
     }
 
-    /// The data commitment of a tx with `data_tree_root` and `data_size` under the test geometry.
-    fn commitment(data_tree_root: H256, data_size: u64) -> DataCommitment {
-        irys_types::data_tree::data_commitment(
-            &Geometry::TESTING,
-            DataTreeRoot(data_tree_root),
-            data_size,
-        )
+    /// The data commitment of a tx with `data_root` and `data_size` under the test geometry.
+    fn commitment(data_root: H256, data_size: u64) -> DataCommitment {
+        irys_types::data_tree::data_commitment(&Geometry::TESTING, DataRoot(data_root), data_size)
     }
 
     fn temp(prefix: &str) -> tempfile::TempDir {
@@ -5372,7 +5368,7 @@ mod tests {
     fn tx_at(n: u64, size: u64) -> DataTransactionHeader {
         let mut header = DataTransactionHeader::default();
         header.id = hid(n);
-        header.data_tree_root = DataTreeRoot(hid(n.saturating_add(100)));
+        header.data_root = DataRoot(hid(n.saturating_add(100)));
         header.data_size = size;
         header
     }
@@ -5457,7 +5453,7 @@ mod tests {
     }
 
     fn binding_for(derived: &DerivedTxPath, header: &DataTransactionHeader) -> TxLeafBinding {
-        assert_eq!(derived.data_root, header.data_tree_root.0);
+        assert_eq!(derived.data_root, header.data_root.0);
         assert_eq!(derived.data_size, header.data_size);
         TxLeafBinding::from_header(DataLedger::Publish.get_id(), header)
     }
@@ -5516,7 +5512,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(-8),
                     data_size: 352,
-                    data_tree_root: DataTreeRoot(pair.root_a),
+                    data_root: DataRoot(pair.root_a),
                 },
             )?;
             tx.add_data_root_info(
@@ -5524,14 +5520,14 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(3),
                     data_size: 32,
-                    data_tree_root: DataTreeRoot(pair.root_b),
+                    data_root: DataRoot(pair.root_b),
                 },
             )?;
             tx.add_pending_body_migration(
                 PartitionChunkOffset(0),
                 &PendingBodyMigration {
                     data_commitment: commitment(pair.root_a, 352),
-                    data_tree_root: DataTreeRoot(pair.root_a),
+                    data_root: DataRoot(pair.root_a),
                     data_size: 352,
                     start_offset: RelativeChunkOffset(-8),
                     block_height: 1,
@@ -5600,7 +5596,7 @@ mod tests {
             let place = tx
                 .placement_at(PartitionChunkOffset(0), &Geometry::TESTING)?
                 .expect("placement 0");
-            assert_eq!(place.data_tree_root.0, pair.root_a);
+            assert_eq!(place.data_root.0, pair.root_a);
             assert_eq!(place.tx_start_offset, RelativeChunkOffset(-8));
             assert_eq!(place.data_size, 352);
             assert_eq!(place.end, PartitionChunkOffset(2));
@@ -5608,7 +5604,7 @@ mod tests {
             let tail = tx
                 .placement_at(PartitionChunkOffset(3), &Geometry::TESTING)?
                 .expect("placement 3");
-            assert_eq!(tail.data_tree_root.0, pair.root_b);
+            assert_eq!(tail.data_root.0, pair.root_b);
             assert_eq!(tail.tx_start_offset, RelativeChunkOffset(3));
             assert_eq!(tail.data_size, 32);
             let job = tx
@@ -5635,7 +5631,7 @@ mod tests {
                 .expect("placement covers 1");
             assert_eq!(place.start, PartitionChunkOffset(0));
             assert_eq!(place.end, PartitionChunkOffset(2));
-            assert_eq!(place.data_tree_root.0, pair.root_a);
+            assert_eq!(place.data_root.0, pair.root_a);
             assert_eq!(place.tx_start_offset, RelativeChunkOffset(-8));
             assert_eq!(place.data_size, 352);
             assert_eq!(place.ledger, Some(DataLedger::Publish.get_id()));
@@ -5644,7 +5640,7 @@ mod tests {
             let tail = tx
                 .placement_at(PartitionChunkOffset(3), &Geometry::TESTING)?
                 .expect("placement 3");
-            assert_eq!(tail.data_tree_root.0, pair.root_b);
+            assert_eq!(tail.data_root.0, pair.root_b);
             assert_eq!(tail.block_height, Some(2));
             assert_eq!(tail.tx_index, Some(0));
             assert_eq!(tail.data_size, 32);
@@ -5680,7 +5676,7 @@ mod tests {
     }
 
     /// Coverage of one row batch is one source view. One interval reads its tx
-    /// path, leaf binding, and data-root infos in one view. A one-row batch is
+    /// path, leaf binding, and data-commitment infos in one view. A one-row batch is
     /// one coverage view per row, and the rows are still copied.
     #[test]
     fn mdbx_to_rocks_reads_coverage_and_placement_in_batch_views() -> eyre::Result<()> {
@@ -6168,7 +6164,7 @@ mod tests {
     }
 
     /// Schema v1 index. Partition offset 0 carries tx A's path hash, `data`,
-    /// and tx A's data-root row. `bound` also writes tx A's leaf binding, which
+    /// and tx A's data-commitment row. `bound` also writes tx A's leaf binding, which
     /// a schema v2 read of that interval requires.
     fn write_v1_source(
         mdbx: &Path,
@@ -6202,7 +6198,7 @@ mod tests {
             DataRootInfos(vec![DataRootInfo {
                 start_offset: RelativeChunkOffset(-8),
                 data_size: 352,
-                data_tree_root: DataTreeRoot(pair.root_a),
+                data_root: DataRoot(pair.root_a),
             }]),
         )?;
         tx.commit()?;
@@ -6265,7 +6261,7 @@ mod tests {
             let place = tx
                 .placement_at(PartitionChunkOffset(0), &Geometry::TESTING)?
                 .expect("placement");
-            assert_eq!(place.data_tree_root.0, pair.root_a);
+            assert_eq!(place.data_root.0, pair.root_a);
             assert_eq!(place.block_height, Some(1));
             assert_eq!(place.tx_index, Some(0));
             assert_eq!(place.ledger, Some(DataLedger::Publish.get_id()));
@@ -7721,7 +7717,7 @@ mod tests {
     }
 
     /// Path-hash, data-path, and tx-path rows only. A master-era index does
-    /// not store `data_commitment` or `data_tree_root` on these tables.
+    /// not store `data_commitment` or `data_root` on these tables.
     fn write_master_era_v1_rows(mdbx: &Path) -> eyre::Result<()> {
         use crate::submodule::tables::v1_fixture::master;
         use reth_db::Database as _;
@@ -7912,8 +7908,8 @@ mod tests {
         let mut left = tx_at(1, 32);
         let mut right = tx_at(2, 32);
         let data_root = hid(50);
-        left.data_tree_root = DataTreeRoot(data_root);
-        right.data_tree_root = DataTreeRoot(data_root);
+        left.data_root = DataRoot(data_root);
+        right.data_root = DataRoot(data_root);
         let blocks = [
             block_with(0, &[], 0),
             block_with(1, &[left.clone(), right.clone()], 2),
@@ -7955,7 +7951,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: 32,
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                 },
             )?;
             tx.add_data_root_info(
@@ -7963,7 +7959,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(1),
                     data_size: 32,
-                    data_tree_root: DataTreeRoot(data_root),
+                    data_root: DataRoot(data_root),
                 },
             )?;
             Ok(())
@@ -7989,7 +7985,7 @@ mod tests {
             assert_eq!(head.start, PartitionChunkOffset(0));
             assert_eq!(head.end, PartitionChunkOffset(0));
             assert_eq!(head.tx_index, Some(0));
-            assert_eq!(head.data_tree_root.0, data_root);
+            assert_eq!(head.data_root.0, data_root);
             assert_eq!(head.data_size, 32);
             assert_eq!(head.tx_start_offset, RelativeChunkOffset(0));
             let tail = tx
@@ -7998,7 +7994,7 @@ mod tests {
             assert_eq!(tail.start, PartitionChunkOffset(1));
             assert_eq!(tail.end, PartitionChunkOffset(1));
             assert_eq!(tail.tx_index, Some(1));
-            assert_eq!(tail.data_tree_root.0, data_root);
+            assert_eq!(tail.data_root.0, data_root);
             assert_eq!(tail.data_size, 32);
             assert_eq!(tail.tx_start_offset, RelativeChunkOffset(1));
             Ok(())
@@ -8035,7 +8031,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(3),
                     data_size: 32,
-                    data_tree_root: DataTreeRoot(pair.root_b),
+                    data_root: DataRoot(pair.root_b),
                 },
             )?;
             tx.add_data_root_info(
@@ -8043,7 +8039,7 @@ mod tests {
                 &DataRootInfo {
                     start_offset: RelativeChunkOffset(4),
                     data_size: 32,
-                    data_tree_root: DataTreeRoot(pair.root_b),
+                    data_root: DataRoot(pair.root_b),
                 },
             )?;
             Ok(())
@@ -8141,7 +8137,7 @@ mod tests {
                 DataRootInfos(vec![DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: n.saturating_mul(32),
-                    data_tree_root: DataTreeRoot(root),
+                    data_root: DataRoot(root),
                 }]),
             )?;
             tx.commit()?;
@@ -8218,7 +8214,7 @@ mod tests {
                 DataRootInfos(vec![DataRootInfo {
                     start_offset: RelativeChunkOffset(0),
                     data_size: n.saturating_mul(32),
-                    data_tree_root: DataTreeRoot(root),
+                    data_root: DataRoot(root),
                 }]),
             )?;
             tx.commit()?;
@@ -8824,7 +8820,7 @@ mod tests {
                             i32::try_from(offset).unwrap_or(i32::MAX),
                         ),
                         data_size: 32,
-                        data_tree_root: DataTreeRoot(derived.data_root),
+                        data_root: DataRoot(derived.data_root),
                     }]),
                 )?;
             }
@@ -9073,7 +9069,7 @@ mod tests {
             let path_hash = H256::repeat_byte(4);
             let data_root = H256::repeat_byte(5);
             let binding = TxLeafBinding {
-                data_tree_root: data_root,
+                data_root,
                 data_size: 64,
                 ..Default::default()
             };
@@ -9090,14 +9086,14 @@ mod tests {
                     &DataRootInfo {
                         start_offset: RelativeChunkOffset(1),
                         data_size: 64,
-                        data_tree_root: DataTreeRoot(data_root),
+                        data_root: DataRoot(data_root),
                     },
                 )?;
                 tx.add_pending_body_migration(
                     PartitionChunkOffset::from(0),
                     &PendingBodyMigration {
                         data_commitment,
-                        data_tree_root: DataTreeRoot(data_root),
+                        data_root: DataRoot(data_root),
                         data_size: 64,
                         start_offset: RelativeChunkOffset(1),
                         block_height: 1,

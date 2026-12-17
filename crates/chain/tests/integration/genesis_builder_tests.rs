@@ -478,7 +478,10 @@ async fn fission_genesis_starts_as_if_always_active() {
     use irys_types::partition_packing::PartitionPacking;
 
     let miners = test_miners();
-    let legacy_config = test_config();
+    let mut legacy_node_config = test_config().node_config.clone();
+    // Legacy comparison branch: Fission is active in the testing preset.
+    legacy_node_config.consensus.get_mut().hardforks.fission = None;
+    let legacy_config = Config::new_with_random_peer_id(legacy_node_config);
     let fission_config = test_config_with_fission(0);
     let legacy_output = build_signed_genesis_block(&legacy_config, &miners)
         .await

@@ -84,8 +84,8 @@ def chunk_leaf(chunk_index, chunk_root):
     return tagged_hash(NAME_CHUNK_LEAF, be32(chunk_index) + chunk_root)
 
 
-def data_commitment(data_tree_root, witness):
-    return tagged_hash(NAME_DATA_COMMITMENT, data_tree_root + witness)
+def data_commitment(data_root, witness):
+    return tagged_hash(NAME_DATA_COMMITMENT, data_root + witness)
 
 
 def ingress_segment_leaf(signer, segment_bytes):
@@ -263,9 +263,9 @@ def compute_case(case):
     chunk_leaves = [
         chunk_leaf(c, perfect_root(data_segment_leaves(all_segments[c]))) for c in range(chunk_total)
     ]
-    data_tree_root = tree_root(chunk_leaves)
+    data_root = tree_root(chunk_leaves)
     witness = size_witness(geometry.chunk_size, geometry.segments_per_chunk, data_size)
-    commitment = data_commitment(data_tree_root, witness)
+    commitment = data_commitment(data_root, witness)
 
     range_witness, range_size = ingress_range_witness(
         geometry, commitment, data_size, signer, chunk_start, chunk_end
@@ -280,7 +280,7 @@ def compute_case(case):
 
     result = {
         "range_size": range_size,
-        "data_tree_root_hex": data_tree_root.hex(),
+        "data_root_hex": data_root.hex(),
         "data_commitment_hex": commitment.hex(),
         "ingress_root_hex": ingress_root.hex(),
         "opening": None,
@@ -470,7 +470,7 @@ def spec_section_10_self_check():
     return failures
 
 
-OUTPUT_FIELDS = ["range_size", "data_tree_root_hex", "data_commitment_hex", "ingress_root_hex"]
+OUTPUT_FIELDS = ["range_size", "data_root_hex", "data_commitment_hex", "ingress_root_hex"]
 OPENING_FIELDS = ["segment_hex", "data_path_hex", "ingress_path_hex"]
 
 

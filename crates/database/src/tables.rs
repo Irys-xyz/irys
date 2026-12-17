@@ -17,8 +17,7 @@ use irys_types::{
     RelativeChunkOffset, chunk::RelativeChunkOffsetFlags,
 };
 use irys_types::{
-    ChunkKey, DataCommitment, DataTreeRoot, H256, PartitionChunkOffset, TxChunkOffset,
-    decode_address,
+    ChunkKey, DataCommitment, DataRoot, H256, PartitionChunkOffset, TxChunkOffset, decode_address,
 };
 use irys_types::{
     CommitmentTransaction, CommitmentTransactionMetadata, CommitmentTransactionV1,
@@ -361,7 +360,7 @@ impl CompactRowCheck for DataRootInfos {
 
 /// Layout: flag header (holds the `data_size` byte length), the nested `start_offset` (its
 /// own flag header holding the `i32` byte length, then those bytes), then `data_size`, then
-/// the 32-byte `data_tree_root`.
+/// the 32-byte `data_root`.
 impl CompactRowCheck for DataRootInfo {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
         const OFFSET_MAX_LEN: usize = size_of::<i32>();
@@ -382,7 +381,7 @@ impl CompactRowCheck for DataRootInfo {
                 "start_offset length {offset_len} exceeds {OFFSET_MAX_LEN}"
             ));
         }
-        require_min_compact_row_len(rest, offset_len + data_size_len + size_of::<DataTreeRoot>())
+        require_min_compact_row_len(rest, offset_len + data_size_len + size_of::<DataRoot>())
     }
 }
 
@@ -850,7 +849,7 @@ mod compact_row_check_tests {
         crate::submodule::tables::DataRootInfo {
             start_offset: RelativeChunkOffset(start_offset),
             data_size,
-            data_tree_root: DataTreeRoot(H256::repeat_byte(4)),
+            data_root: DataRoot(H256::repeat_byte(4)),
         }
     }
 
@@ -901,7 +900,7 @@ mod compact_row_check_tests {
         // start_offset length above 4 bytes
         assert!(DataRootInfos::decompress(&[1, 7, 0, 5, 0, 0, 0, 0, 0]).is_err());
         assert!(DataRootInfos::decompress(&one[..one.len() - 1]).is_err());
-        // element cut inside `data_tree_root`, with a consistent outer length
+        // element cut inside `data_root`, with a consistent outer length
         let element = &one[2..];
         let mut cut_root = vec![1, u8::try_from(element.len() - 1).unwrap()];
         cut_root.extend_from_slice(&element[..element.len() - 1]);

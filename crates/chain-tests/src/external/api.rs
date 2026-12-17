@@ -120,7 +120,7 @@ async fn external_api() -> eyre::Result<()> {
     };
 
     info!(
-        "got ingress proof for data root {}",
+        "got ingress proof for data commitment {}",
         ingress_proof
             .proof
             .data_commitment(&node.node_ctx.config.data_tree_geometry())?

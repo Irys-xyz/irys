@@ -1284,13 +1284,13 @@ mod data_tx_lookup_tests {
     use irys_testing_utils::TempDirBuilder;
     use irys_types::ingress::{IngressProof, IngressProofV2};
     use irys_types::{
-        ConsensusConfig, DataTransactionLedger, DataTreeRoot, H256, H256List, IngressProofsList,
+        ConsensusConfig, DataRoot, DataTransactionLedger, H256, H256List, IngressProofsList,
     };
 
     fn discovery_test_tx(id: u8, root: u8) -> DataTransactionHeader {
         let mut tx = DataTransactionHeader::default();
         tx.id = H256::repeat_byte(id);
-        tx.data_tree_root = DataTreeRoot(H256::repeat_byte(root));
+        tx.data_root = DataRoot(H256::repeat_byte(root));
         tx.data_size = 10;
         tx
     }
@@ -1298,7 +1298,7 @@ mod data_tx_lookup_tests {
     fn discovery_test_proof(tx_id: H256, root: u8) -> IngressProof {
         IngressProof::V2(IngressProofV2 {
             tx_id,
-            data_tree_root: DataTreeRoot(H256::repeat_byte(root)),
+            data_root: DataRoot(H256::repeat_byte(root)),
             data_size: 10,
             chunk_start: 0,
             chunk_end: 1,
@@ -1505,7 +1505,10 @@ mod data_tx_lookup_tests {
         use irys_vdf::state::VdfState;
         use std::sync::{RwLock, atomic::AtomicBool};
 
-        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let mut node_config = NodeConfig::testing();
+        // Synthetic legacy tree: it has no partition-resize activation state.
+        node_config.consensus.get_mut().hardforks.fission = None;
+        let config = Config::new_with_random_peer_id(node_config);
 
         let mut genesis = IrysBlockHeader::new_mock_header();
         genesis.height = 0;
@@ -1531,7 +1534,7 @@ mod data_tx_lookup_tests {
         let proof = generate_ingress_proof(
             &signer,
             publish_tx.id,
-            publish_tx.data_tree_root,
+            publish_tx.data_root,
             publish_tx.data_size,
             0,
             geometry.chunk_count(publish_tx.data_size)?,
@@ -1583,7 +1586,7 @@ mod data_tx_lookup_tests {
             if with_local_cached_data {
                 let cached_data_root = CachedDataRoot {
                     data_size: publish_tx.data_size,
-                    data_tree_root: publish_tx.data_tree_root,
+                    data_root: publish_tx.data_root,
                     txid_set: vec![publish_tx.id],
                     block_set: vec![genesis.block_hash],
                     expiry_height: Some(100),
@@ -1597,7 +1600,13 @@ mod data_tx_lookup_tests {
 
             let block_index = BlockIndex::new_for_testing(db.clone());
             let block_index_guard = BlockIndexReadGuard::new(block_index);
-            let tree = BlockTree::new(&genesis, config.consensus.clone());
+            let mut tree = BlockTree::new(&genesis, config.consensus.clone());
+            let mut epoch_snapshot = (*tree.canonical_epoch_snapshot()).clone();
+            epoch_snapshot.config = config.clone();
+            tree.blocks
+                .get_mut(&genesis.block_hash)
+                .expect("genesis metadata")
+                .epoch_snapshot = Arc::new(epoch_snapshot);
             let block_tree_guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
             let mempool_state = AtomicMempoolState::new(create_state(&config.mempool, &[]));
             let mempool_guard = MempoolReadGuard::new(mempool_state);

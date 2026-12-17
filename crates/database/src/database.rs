@@ -64,7 +64,7 @@ mod compact_ingress_leaf_tests {
     use crate::db_cache::CachedDataRoot;
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::Base64;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::data_tree::Geometry;
     use irys_types::ingress::{generate_ingress_proof_from_root, verify_ingress_proof_range};
     use irys_types::irys::IrysSigner;
@@ -78,7 +78,7 @@ mod compact_ingress_leaf_tests {
     #[test]
     fn complete_leaves_require_every_position_and_signer() -> eyre::Result<()> {
         let (_dir, db) = open_test_db()?;
-        let data_root = DataCommitment(H256::random());
+        let data_commitment = DataCommitment(H256::random());
         let address = IrysAddress::random();
         let other_address = IrysAddress::random();
         let hashes = [H256::random(), H256::random(), H256::random()];
@@ -86,17 +86,36 @@ mod compact_ingress_leaf_tests {
         // Persist out of order and repeat an offset: exact keys make the
         // duplicate idempotent, but the missing middle position stays incomplete.
         db.update_cache_eyre(|tx| {
-            store_signer_chunk_root(tx, data_root, address, TxChunkOffset::from(2), hashes[2])?;
-            store_signer_chunk_root(tx, data_root, address, TxChunkOffset::from(0), hashes[0])?;
-            store_signer_chunk_root(tx, data_root, address, TxChunkOffset::from(0), hashes[0])?;
+            store_signer_chunk_root(
+                tx,
+                data_commitment,
+                address,
+                TxChunkOffset::from(2),
+                hashes[2],
+            )?;
+            store_signer_chunk_root(
+                tx,
+                data_commitment,
+                address,
+                TxChunkOffset::from(0),
+                hashes[0],
+            )?;
+            store_signer_chunk_root(
+                tx,
+                data_commitment,
+                address,
+                TxChunkOffset::from(0),
+                hashes[0],
+            )?;
             Ok(())
         })?;
         db.view_cache_eyre(|tx| {
             assert!(
-                complete_ingress_chunk_roots(tx.inner(), data_root, address, 71, 32)?.is_none()
+                complete_ingress_chunk_roots(tx.inner(), data_commitment, address, 71, 32)?
+                    .is_none()
             );
             assert!(
-                complete_ingress_chunk_roots(tx.inner(), data_root, other_address, 71, 32)?
+                complete_ingress_chunk_roots(tx.inner(), data_commitment, other_address, 71, 32)?
                     .is_none(),
                 "leaves from another signer must not receive completion credit"
             );
@@ -104,12 +123,18 @@ mod compact_ingress_leaf_tests {
         })?;
 
         db.update_cache_eyre(|tx| {
-            store_signer_chunk_root(tx, data_root, address, TxChunkOffset::from(1), hashes[1])?;
+            store_signer_chunk_root(
+                tx,
+                data_commitment,
+                address,
+                TxChunkOffset::from(1),
+                hashes[1],
+            )?;
             Ok(())
         })?;
         db.view_cache_eyre(|tx| {
             assert_eq!(
-                complete_ingress_chunk_roots(tx.inner(), data_root, address, 71, 32)?
+                complete_ingress_chunk_roots(tx.inner(), data_commitment, address, 71, 32)?
                     .unwrap()
                     .into_iter()
                     .map(|root| root.signer_chunk_root)
@@ -122,7 +147,7 @@ mod compact_ingress_leaf_tests {
         let conflict = db.update_cache_eyre(|tx| {
             store_signer_chunk_root(
                 tx,
-                data_root,
+                data_commitment,
                 address,
                 TxChunkOffset::from(1),
                 H256::random(),
@@ -141,25 +166,26 @@ mod compact_ingress_leaf_tests {
     #[test]
     fn ingress_chunk_root_count_complete_needs_one_leaf_per_chunk() -> eyre::Result<()> {
         let (_dir, db) = open_test_db()?;
-        let data_root = DataCommitment(H256::random());
+        let data_commitment = DataCommitment(H256::random());
         let signer = IrysAddress::random();
         let other_signer = IrysAddress::random();
         // Two 32-byte chunks.
-        let complete =
-            |tx: &_, address| ingress_chunk_root_count_complete(tx, data_root, address, 64, 32);
+        let complete = |tx: &_, address| {
+            ingress_chunk_root_count_complete(tx, data_commitment, address, 64, 32)
+        };
 
         db.update_cache_eyre(|tx| {
             assert!(!complete(tx.inner(), signer)?);
             store_signer_chunk_root(
                 tx,
-                data_root,
+                data_commitment,
                 signer,
                 TxChunkOffset::from(0),
                 H256::random(),
             )?;
             store_signer_chunk_root(
                 tx,
-                data_root,
+                data_commitment,
                 other_signer,
                 TxChunkOffset::from(1),
                 H256::random(),
@@ -170,7 +196,7 @@ mod compact_ingress_leaf_tests {
             );
             store_signer_chunk_root(
                 tx,
-                data_root,
+                data_commitment,
                 signer,
                 TxChunkOffset::from(1),
                 H256::random(),
@@ -178,14 +204,14 @@ mod compact_ingress_leaf_tests {
             assert!(complete(tx.inner(), signer)?);
             assert!(!ingress_chunk_root_count_complete(
                 tx.inner(),
-                data_root,
+                data_commitment,
                 signer,
                 96,
                 32
             )?);
             assert!(!ingress_chunk_root_count_complete(
                 tx.inner(),
-                data_root,
+                data_commitment,
                 signer,
                 0,
                 32
@@ -259,9 +285,9 @@ mod compact_ingress_leaf_tests {
             vec![4_u8; 7],
         ];
         let data_size = 103;
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(7));
+        let data_root = DataRoot(H256::repeat_byte(7));
         let data_commitment =
-            irys_types::data_tree::data_commitment(&geometry, data_tree_root, data_size);
+            irys_types::data_tree::data_commitment(&geometry, data_root, data_size);
         let chunk_start = 1;
         let chunk_end = 4;
 
@@ -313,7 +339,7 @@ mod compact_ingress_leaf_tests {
         let proof = generate_ingress_proof_from_root(
             &signer,
             H256::random(),
-            data_tree_root,
+            data_root,
             data_size,
             chunk_start,
             chunk_end,
@@ -404,11 +430,11 @@ mod compact_ingress_leaf_tests {
     }
 
     /// Root and chunk proof of a one-chunk upload under the testing geometry.
-    fn one_chunk_tree(bytes: &[u8]) -> (DataTreeRoot, Base64) {
+    fn one_chunk_tree(bytes: &[u8]) -> (DataRoot, Base64) {
         let tree = irys_data_tree::DataTree::from_bytes(Geometry::TESTING, bytes)
             .expect("one-chunk data tree");
         (
-            tree.data_tree_root().into(),
+            tree.data_root().into(),
             Base64(tree.chunk_proof(0).expect("chunk proof").into_bytes()),
         )
     }
@@ -419,26 +445,26 @@ mod compact_ingress_leaf_tests {
         let address = IrysAddress::random();
         let tx_offset = TxChunkOffset::from(0);
         let bytes = vec![7_u8; 8];
-        let (data_tree_root, data_path) = one_chunk_tree(&bytes);
+        let (data_root, data_path) = one_chunk_tree(&bytes);
         let chunk = UnpackedChunk {
-            data_tree_root,
+            data_root,
             data_size: 8,
             data_path,
             bytes: Base64(bytes),
             tx_offset,
         };
         let geometry = Geometry::TESTING;
-        let data_root = chunk.data_commitment(&geometry);
+        let data_commitment = chunk.data_commitment(&geometry);
         let proven_tx = H256::random();
         let missing_tx = H256::random();
         let mut proof = IngressProof::default();
         proof.tx_id = proven_tx;
         db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(
-                data_root,
+                data_commitment,
                 CachedDataRoot {
                     data_size: 8,
-                    data_tree_root,
+                    data_root,
                     txid_set: vec![proven_tx, missing_tx],
                     block_set: vec![H256::random()],
                     ..Default::default()
@@ -454,12 +480,12 @@ mod compact_ingress_leaf_tests {
 
         assert_eq!(
             backfill_cached_ingress_chunk_roots(&db, address, &geometry)?,
-            BTreeSet::from([data_root])
+            BTreeSet::from([data_commitment])
         );
         let expected = generate_signer_chunk_root(&geometry, &chunk.bytes.0, address)?;
         db.view_cache_eyre(|tx| {
             assert_eq!(
-                cached_ingress_chunk_root(tx.inner(), data_root, address, tx_offset)?
+                cached_ingress_chunk_root(tx.inner(), data_commitment, address, tx_offset)?
                     .expect("legacy cached body must be backfilled")
                     .signer_chunk_root,
                 expected
@@ -470,7 +496,7 @@ mod compact_ingress_leaf_tests {
         // A second startup sees the existing record and leaves it unchanged.
         assert_eq!(
             backfill_cached_ingress_chunk_roots(&db, address, &geometry)?,
-            BTreeSet::from([data_root])
+            BTreeSet::from([data_commitment])
         );
         Ok(())
     }
@@ -479,22 +505,22 @@ mod compact_ingress_leaf_tests {
     fn startup_backfill_rejects_cached_body_that_does_not_match_path() -> eyre::Result<()> {
         let (_dir, db) = open_test_db()?;
         let address = IrysAddress::random();
-        let (data_tree_root, data_path) = one_chunk_tree(&[7_u8; 8]);
+        let (data_root, data_path) = one_chunk_tree(&[7_u8; 8]);
         let chunk = UnpackedChunk {
-            data_tree_root,
+            data_root,
             data_size: 8,
             data_path,
             bytes: Base64(vec![8_u8; 8]),
             tx_offset: TxChunkOffset::from(0),
         };
         let geometry = Geometry::TESTING;
-        let data_root = chunk.data_commitment(&geometry);
+        let data_commitment = chunk.data_commitment(&geometry);
         db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(
-                data_root,
+                data_commitment,
                 CachedDataRoot {
                     data_size: 8,
-                    data_tree_root,
+                    data_root,
                     block_set: vec![H256::random()],
                     ..Default::default()
                 },
@@ -506,7 +532,7 @@ mod compact_ingress_leaf_tests {
         assert!(backfill_cached_ingress_chunk_roots(&db, address, &geometry)?.is_empty());
         db.view_cache_eyre(|tx| {
             assert!(
-                cached_ingress_chunk_root(tx.inner(), data_root, address, chunk.tx_offset)?
+                cached_ingress_chunk_root(tx.inner(), data_commitment, address, chunk.tx_offset)?
                     .is_none(),
                 "an invalid cached body must not become ingress-proof input"
             );
@@ -520,20 +546,20 @@ mod compact_ingress_leaf_tests {
         let (_dir, db) = open_test_db()?;
         let tx_offset = TxChunkOffset::from(0);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_root: DataRoot(H256::random()),
             data_size: 8,
             data_path: Base64::default(),
             bytes: Base64(vec![7_u8; 8]),
             tx_offset,
         };
         let geometry = Geometry::TESTING;
-        let data_root = chunk.data_commitment(&geometry);
-        let body_key = chunk_key(data_root, tx_offset);
+        let data_commitment = chunk.data_commitment(&geometry);
+        let body_key = chunk_key(data_commitment, tx_offset);
 
         let outcome = db.update_cache_eyre(|tx| cache_chunk_verified(tx, &chunk, &geometry))?;
         assert_eq!(outcome, CacheChunkOutcome::DataRootGone);
         db.view_cache_eyre(|tx| {
-            assert!(cached_chunk_meta_by_offset(tx, data_root, tx_offset)?.is_none());
+            assert!(cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)?.is_none());
             assert!(tx.get::<CachedChunks>(body_key)?.is_none());
             assert_eq!(tx.entries::<CachedChunksIndex>()?, 0);
             assert_eq!(tx.entries::<CachedChunks>()?, 0);
@@ -542,10 +568,10 @@ mod compact_ingress_leaf_tests {
 
         db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(
-                data_root,
+                data_commitment,
                 CachedDataRoot {
                     data_size: 8,
-                    data_tree_root: chunk.data_tree_root,
+                    data_root: chunk.data_root,
                     ..Default::default()
                 },
             )?;
@@ -560,7 +586,7 @@ mod compact_ingress_leaf_tests {
             CacheChunkOutcome::Duplicate
         );
         db.view_cache_eyre(|tx| {
-            assert!(cached_chunk_meta_by_offset(tx, data_root, tx_offset)?.is_some());
+            assert!(cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)?.is_some());
             assert!(tx.get::<CachedChunks>(body_key)?.is_some());
             Ok(())
         })?;
@@ -573,20 +599,20 @@ mod compact_ingress_leaf_tests {
         let address = IrysAddress::random();
         let tx_offset = TxChunkOffset::from(0);
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_root: DataRoot(H256::random()),
             data_size: 8,
             data_path: Base64::default(),
             bytes: Base64(vec![7_u8; 8]),
             tx_offset,
         };
         let geometry = Geometry::TESTING;
-        let data_root = chunk.data_commitment(&geometry);
+        let data_commitment = chunk.data_commitment(&geometry);
         db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(
-                data_root,
+                data_commitment,
                 CachedDataRoot {
                     data_size: 8,
-                    data_tree_root: chunk.data_tree_root,
+                    data_root: chunk.data_root,
                     ..Default::default()
                 },
             )?;
@@ -594,12 +620,12 @@ mod compact_ingress_leaf_tests {
             Ok(())
         })?;
         let meta = db
-            .view_cache_eyre(|tx| cached_chunk_meta_by_offset(tx, data_root, tx_offset))?
+            .view_cache_eyre(|tx| cached_chunk_meta_by_offset(tx, data_commitment, tx_offset))?
             .expect("cached chunk has index metadata");
         db.update_cache_eyre(|tx| {
-            tx.delete::<CachedChunksIndex>(data_root, None)?;
+            tx.delete::<CachedChunksIndex>(data_commitment, None)?;
             tx.put::<CachedChunksIndex>(
-                data_root,
+                data_commitment,
                 CachedChunkIndexEntry {
                     index: tx_offset,
                     meta: CachedChunkIndexMetadata {
@@ -618,7 +644,7 @@ mod compact_ingress_leaf_tests {
             assert_eq!(
                 reclaim_cached_chunks_older_than(
                     tx,
-                    data_root,
+                    data_commitment,
                     address,
                     &BTreeSet::from([tx_offset]),
                     UnixTimestamp::from_secs(1),
@@ -632,7 +658,7 @@ mod compact_ingress_leaf_tests {
             assert_eq!(
                 delete_reclaimable_cached_chunks_older_than(
                     tx,
-                    data_root,
+                    data_commitment,
                     address,
                     &BTreeSet::from([tx_offset]),
                     UnixTimestamp::from_secs(1),
@@ -643,11 +669,11 @@ mod compact_ingress_leaf_tests {
 
             // A validated hash is not a durability signal either: recording
             // one must never authorize dropping the body by itself.
-            store_signer_chunk_root(tx, data_root, address, tx_offset, H256::random())?;
+            store_signer_chunk_root(tx, data_commitment, address, tx_offset, H256::random())?;
             assert_eq!(
                 delete_reclaimable_cached_chunks_older_than(
                     tx,
-                    data_root,
+                    data_commitment,
                     address,
                     &BTreeSet::new(),
                     UnixTimestamp::from_secs(1),
@@ -660,7 +686,7 @@ mod compact_ingress_leaf_tests {
             assert_eq!(
                 delete_reclaimable_cached_chunks_older_than(
                     tx,
-                    data_root,
+                    data_commitment,
                     address,
                     &BTreeSet::from([TxChunkOffset::from(1)]),
                     UnixTimestamp::from_secs(1),
@@ -673,7 +699,7 @@ mod compact_ingress_leaf_tests {
             assert_eq!(
                 reclaim_cached_chunks_older_than(
                     tx,
-                    data_root,
+                    data_commitment,
                     address,
                     &BTreeSet::from([tx_offset]),
                     UnixTimestamp::from_secs(0),
@@ -686,7 +712,7 @@ mod compact_ingress_leaf_tests {
             assert_eq!(
                 reclaim_cached_chunks_older_than(
                     tx,
-                    data_root,
+                    data_commitment,
                     address,
                     &BTreeSet::new(),
                     UnixTimestamp::from_secs(1),
@@ -697,7 +723,7 @@ mod compact_ingress_leaf_tests {
             assert_eq!(
                 delete_reclaimable_cached_chunks_older_than(
                     tx,
-                    data_root,
+                    data_commitment,
                     address,
                     &BTreeSet::from([tx_offset]),
                     UnixTimestamp::from_secs(0),
@@ -709,7 +735,7 @@ mod compact_ingress_leaf_tests {
             assert_eq!(
                 delete_reclaimable_cached_chunks_older_than(
                     tx,
-                    data_root,
+                    data_commitment,
                     address,
                     &BTreeSet::from([tx_offset]),
                     UnixTimestamp::from_secs(1),
@@ -719,9 +745,10 @@ mod compact_ingress_leaf_tests {
             Ok(())
         })?;
         db.view_cache_eyre(|tx| {
-            assert!(cached_chunk_by_chunk_offset(tx, data_root, tx_offset)?.is_none());
+            assert!(cached_chunk_by_chunk_offset(tx, data_commitment, tx_offset)?.is_none());
             assert!(
-                cached_ingress_chunk_root(tx.inner(), data_root, address, tx_offset)?.is_some(),
+                cached_ingress_chunk_root(tx.inner(), data_commitment, address, tx_offset)?
+                    .is_some(),
                 "the leaf must outlive the body it was derived from, so proof \
                  generation still works after reclamation"
             );
@@ -1242,7 +1269,7 @@ pub fn commitment_tx_by_txid<T: DbTx>(
 
 /// Takes a [`DataTransactionHeader`] and caches its `data_commitment` and tx.id in a
 /// cache database table ([`CachedDataRoots`]). Tracks all the tx.ids' that share the same
-/// `data_commitment` (the same `data_tree_root` and `data_size` under `geometry`).
+/// `data_commitment` (the same `data_root` and `data_size` under `geometry`).
 pub fn cache_data_root(
     tx: &crate::scoped_tx::ScopedTxMut<crate::scoped_tx::Cache>,
     tx_header: &DataTransactionHeader,
@@ -1259,7 +1286,7 @@ pub fn cache_data_root(
         Some(existing) => existing,
         None => CachedDataRoot {
             data_size: tx_header.data_size,
-            data_tree_root: tx_header.data_tree_root,
+            data_root: tx_header.data_root,
             txid_set: vec![tx_header.id],
             block_set: vec![],
             expiry_height: None,
@@ -1310,7 +1337,7 @@ pub fn cache_data_root(
             data_commitment = %key,
             tx.id = %tx_header.id,
             had_block_header = block_header.is_some(),
-            "cached_data_root.anomalous_write: block_set empty and expiry_height None — entry has no lifetime bound"
+            "cached_data_commitment.anomalous_write: block_set empty and expiry_height None — entry has no lifetime bound"
         );
     }
 
@@ -1395,7 +1422,7 @@ pub fn remove_data_root_block_set_entry(
         warn!(
             %data_commitment,
             removed_block_hash = %block_hash,
-            "cached_data_root.anomalous_state_after_scrub: block_set now empty and expiry_height None — awaiting mempool orphan re-anchor or prune"
+            "cached_data_commitment.anomalous_state_after_scrub: block_set now empty and expiry_height None — awaiting mempool orphan re-anchor or prune"
         );
     }
     Ok(true)
@@ -1587,7 +1614,7 @@ pub fn cached_chunk_announcement(
         return Ok(None);
     };
     Ok(Some(irys_types::gossip::v2::ChunkAnnouncement {
-        data_tree_root: cached_data_root.data_tree_root,
+        data_root: cached_data_root.data_root,
         data_size: cached_data_root.data_size,
         tx_offset,
         chunk_path_hash: meta.chunk_path_hash,
@@ -1596,7 +1623,7 @@ pub fn cached_chunk_announcement(
 
 /// Unpacked body for `(data_commitment, tx_offset)` from the chunk cache.
 ///
-/// `data_tree_root` and `data_size` come from [`CachedDataRoots`], never from a
+/// `data_root` and `data_size` come from [`CachedDataRoots`], never from a
 /// caller, so a peer cannot make us echo a wrong size. `Ok(None)` when the
 /// commitment is not cached, the offset is outside `[0, chunk_count(data_size))`,
 /// the offset is not indexed, or the body was reclaimed.
@@ -1636,7 +1663,7 @@ pub fn cached_unpacked_chunk(
         return Ok(None);
     };
     Ok(Some(UnpackedChunk {
-        data_tree_root: cdr.data_tree_root,
+        data_root: cdr.data_root,
         data_size: cdr.data_size,
         data_path: cached.data_path,
         bytes,
@@ -1995,7 +2022,7 @@ pub fn delete_ingress_chunk_roots_by_commitment(
 
 /// Deletes [`CachedChunk`]s from [`CachedChunks`] by looking up the [`ChunkKey`] in [`CachedChunksIndex`]
 /// It also removes the index values
-pub fn delete_cached_chunks_by_data_root(
+pub fn delete_cached_chunks_by_data_commitment(
     tx: &crate::scoped_tx::ScopedTxMut<crate::scoped_tx::Cache>,
     data_commitment: DataCommitment,
 ) -> eyre::Result<u64> {
@@ -2329,8 +2356,7 @@ fn store_ingress_proof_for_address_checked(
         ingress_proof.tx_id
     );
     eyre::ensure!(
-        (cdr.data_tree_root, cdr.data_size)
-            == (ingress_proof.data_tree_root, ingress_proof.data_size),
+        (cdr.data_root, cdr.data_size) == (ingress_proof.data_root, ingress_proof.data_size),
         "Ingress proof transaction fields do not match CachedDataRoots"
     );
     let tx_id = ingress_proof.tx_id;
@@ -2963,17 +2989,17 @@ mod tests {
         use crate::db::{DatabaseProviderCacheExt as _, DatabaseProviderTestExt as _};
         use irys_types::data_tree::Geometry;
         use irys_types::{
-            DataCommitment, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
-            DataTransactionMetadata, DataTreeRoot, TxChunkOffset, UnpackedChunk,
+            DataCommitment, DataRoot, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
+            DataTransactionMetadata, TxChunkOffset, UnpackedChunk,
         };
 
         let path = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(path.path(), &path.path().join("cache"))?;
         let geometry = Geometry::TESTING;
-        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = DataRoot(H256::random());
         let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root,
+                data_root,
                 data_size: 32,
                 ..Default::default()
             },
@@ -2981,7 +3007,7 @@ mod tests {
         });
         let data_commitment = header.data_commitment(&geometry);
         let chunk = UnpackedChunk {
-            data_tree_root,
+            data_root,
             data_size: 32,
             data_path: vec![1, 2, 3].into(),
             bytes: vec![9_u8; 32].into(),
@@ -3000,8 +3026,8 @@ mod tests {
             .expect("cached body");
         assert_eq!(read.data_size, 32, "data_size comes from CachedDataRoots");
         assert_eq!(
-            read.data_tree_root, data_tree_root,
-            "data_tree_root comes from CachedDataRoots"
+            read.data_root, data_root,
+            "data_root comes from CachedDataRoots"
         );
         assert_eq!(read.bytes.0, vec![9_u8; 32]);
         assert_eq!(read.data_path, chunk.data_path);
@@ -3035,17 +3061,17 @@ mod tests {
         use crate::tables::CachedChunks;
         use irys_types::data_tree::Geometry;
         use irys_types::{
-            DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionMetadata,
-            DataTreeRoot, TxChunkOffset, UnpackedChunk,
+            DataRoot, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
+            DataTransactionMetadata, TxChunkOffset, UnpackedChunk,
         };
 
         let path = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(path.path(), &path.path().join("cache"))?;
         let geometry = Geometry::TESTING;
-        let data_tree_root = DataTreeRoot(H256::random());
+        let data_root = DataRoot(H256::random());
         let header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root,
+                data_root,
                 data_size: 32,
                 ..Default::default()
             },
@@ -3053,7 +3079,7 @@ mod tests {
         });
         let data_commitment = header.data_commitment(&geometry);
         let chunk = UnpackedChunk {
-            data_tree_root,
+            data_root,
             data_size: 32,
             data_path: vec![1, 2, 3].into(),
             bytes: vec![9_u8; 32].into(),
@@ -3088,19 +3114,20 @@ mod tests {
     #[test]
     fn two_sizes_of_one_root_keep_their_own_cached_bodies() -> eyre::Result<()> {
         use super::{
-            cache_chunk_verified, cached_chunk_by_chunk_offset, delete_cached_chunks_by_data_root,
+            cache_chunk_verified, cached_chunk_by_chunk_offset,
+            delete_cached_chunks_by_data_commitment,
         };
         use crate::DatabaseProvider;
         use crate::db::{DatabaseProviderCacheExt as _, DatabaseProviderTestExt as _};
         use irys_types::data_tree::{Geometry, data_commitment};
-        use irys_types::{Base64, DataTreeRoot, TxChunkOffset, UnpackedChunk};
+        use irys_types::{Base64, DataRoot, TxChunkOffset, UnpackedChunk};
 
         let path = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(path.path(), &path.path().join("cache"))?;
         let geometry = Geometry::TESTING;
-        let root = DataTreeRoot(H256::repeat_byte(0x2A));
+        let root = DataRoot(H256::repeat_byte(0x2A));
         let chunk_of_size = |data_size: u64| UnpackedChunk {
-            data_tree_root: root,
+            data_root: root,
             data_size,
             data_path: Base64(vec![9_u8; 64]),
             bytes: Base64(vec![7_u8; 32]),
@@ -3119,7 +3146,7 @@ mod tests {
                     commitment,
                     crate::db_cache::CachedDataRoot {
                         data_size,
-                        data_tree_root: root,
+                        data_root: root,
                         ..Default::default()
                     },
                 )?;
@@ -3144,7 +3171,7 @@ mod tests {
         assert_eq!(small_body.chunk, Some(small.bytes));
         assert_eq!(large_body.chunk, Some(large.bytes.clone()));
 
-        db.update_cache_eyre(|tx| delete_cached_chunks_by_data_root(tx, small_commitment))?;
+        db.update_cache_eyre(|tx| delete_cached_chunks_by_data_commitment(tx, small_commitment))?;
         assert!(read(small_commitment)?.is_none());
         let (_, large_body) = read(large_commitment)?.expect("large size survives the prune");
         assert_eq!(large_body.chunk, Some(large.bytes));
@@ -3636,7 +3663,7 @@ mod tests {
         let path = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(path.path(), &path.path().join("cache"))?;
 
-        let data_root = irys_types::DataCommitment(H256::random());
+        let data_commitment = irys_types::DataCommitment(H256::random());
         let tx_id = H256::random();
         let addr_a = IrysAddress::random();
         let addr_b = IrysAddress::random();
@@ -3656,10 +3683,10 @@ mod tests {
         // Seed: minimal CDR + two proof rows.
         db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(
-                data_root,
+                data_commitment,
                 CachedDataRoot {
                     data_size: 64,
-                    data_tree_root: Default::default(),
+                    data_root: Default::default(),
                     txid_set: vec![tx_id],
                     block_set: vec![],
                     expiry_height: None,
@@ -3722,7 +3749,7 @@ mod tests {
         let path = irys_testing_utils::utils::TempDirBuilder::new().build();
         let db = DatabaseProvider::for_testing(path.path(), &path.path().join("cache"))?;
 
-        let data_root = irys_types::DataCommitment(H256::random());
+        let data_commitment = irys_types::DataCommitment(H256::random());
         let tx_id = H256::random();
         let addr_a = IrysAddress::random();
 
@@ -3748,10 +3775,10 @@ mod tests {
         // Insert CDR and P1.
         db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(
-                data_root,
+                data_commitment,
                 CachedDataRoot {
                     data_size: 64,
-                    data_tree_root: Default::default(),
+                    data_root: Default::default(),
                     txid_set: vec![tx_id],
                     block_set: vec![],
                     expiry_height: None,
@@ -3811,7 +3838,7 @@ mod tests {
             tables::{CachedDataRoots, IngressProofs},
         };
         use irys_types::{
-            DataCommitment, DataTreeRoot, H256, IngressProof, IrysAddress,
+            DataCommitment, DataRoot, H256, IngressProof, IrysAddress,
             MAX_STORED_INGRESS_PROOFS_PER_SIGNER, data_tree::Geometry,
         };
         use proptest::prelude::*;
@@ -3837,17 +3864,14 @@ mod tests {
         ) -> eyre::Result<(tempfile::TempDir, DatabaseProvider, DataCommitment)> {
             let path = irys_testing_utils::utils::TempDirBuilder::new().build();
             let db = DatabaseProvider::for_testing(path.path(), &path.path().join("cache"))?;
-            let data_tree_root = DataTreeRoot(H256::repeat_byte(0x42));
-            let data_commitment = irys_types::data_tree::data_commitment(
-                &Geometry::TESTING,
-                data_tree_root,
-                data_size,
-            );
+            let data_root = DataRoot(H256::repeat_byte(0x42));
+            let data_commitment =
+                irys_types::data_tree::data_commitment(&Geometry::TESTING, data_root, data_size);
             db.update_cache_eyre(|tx| {
                 tx.put::<CachedDataRoots>(
                     data_commitment,
                     CachedDataRoot {
-                        data_tree_root,
+                        data_root,
                         data_size,
                         txid_set: vec![test_tx_id()],
                         ..Default::default()
@@ -3874,7 +3898,7 @@ mod tests {
         ) -> IngressProof {
             let mut proof = IngressProof::default();
             proof.tx_id = test_tx_id();
-            proof.data_tree_root = DataTreeRoot(H256::repeat_byte(0x42));
+            proof.data_root = DataRoot(H256::repeat_byte(0x42));
             proof.data_size = data_size;
             proof.chunk_start = chunk_start;
             proof.chunk_end = chunk_end;
@@ -5115,7 +5139,7 @@ mod tests {
         };
         use irys_testing_utils::utils::tempfile;
         use irys_types::data_tree::{Geometry, data_commitment};
-        use irys_types::{DataCommitment, DataTransactionHeader, DataTreeRoot, H256};
+        use irys_types::{DataCommitment, DataRoot, DataTransactionHeader, H256};
 
         /// Returns `(env, tempdir)`.  The caller must bind the tempdir to a
         /// variable that lives the duration of the test — dropping it before
@@ -5129,7 +5153,7 @@ mod tests {
 
         /// The cache key of a 64-byte upload with this root.
         fn commitment_of(data_root: H256) -> DataCommitment {
-            data_commitment(&Geometry::TESTING, DataTreeRoot(data_root), 64)
+            data_commitment(&Geometry::TESTING, DataRoot(data_root), 64)
         }
 
         /// Build a CDR for `data_root` with the given txid in its txid_set
@@ -5145,7 +5169,7 @@ mod tests {
                 DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
                     tx: irys_types::DataTransactionHeaderV1 {
                         id: tx_id,
-                        data_tree_root: DataTreeRoot(data_root),
+                        data_root: DataRoot(data_root),
                         data_size: 64,
                         ..Default::default()
                     },
@@ -5380,14 +5404,14 @@ mod tests {
         /// One root; per offset: (updated_at, has compact ingress chunk root).
         fn seed(
             db: &reth_db::DatabaseEnv,
-            data_root: DataCommitment,
+            data_commitment: DataCommitment,
             address: IrysAddress,
             rows: &[(u32, u64, bool)],
         ) {
             let tx = db.tx_mut().unwrap();
             for &(index, updated_at, has_leaf) in rows {
                 tx.put::<CachedChunksIndex>(
-                    data_root,
+                    data_commitment,
                     CachedChunkIndexEntry {
                         index: offset(index),
                         meta: CachedChunkIndexMetadata {
@@ -5401,7 +5425,7 @@ mod tests {
                 if has_leaf {
                     tx.put::<CachedIngressChunkRoots>(
                         CachedIngressChunkRootKey {
-                            data_commitment: data_root,
+                            data_commitment,
                             address,
                         },
                         CachedIngressChunkRoot {
@@ -5415,10 +5439,13 @@ mod tests {
             tx.commit().unwrap();
         }
 
-        fn remaining_offsets(db: &reth_db::DatabaseEnv, data_root: DataCommitment) -> Vec<u32> {
+        fn remaining_offsets(
+            db: &reth_db::DatabaseEnv,
+            data_commitment: DataCommitment,
+        ) -> Vec<u32> {
             let tx = db.tx().unwrap();
             let mut cursor = tx.cursor_dup_read::<CachedChunksIndex>().unwrap();
-            let mut walker = cursor.walk_dup(Some(data_root), None).unwrap();
+            let mut walker = cursor.walk_dup(Some(data_commitment), None).unwrap();
             let mut out = Vec::new();
             while let Some((_, entry)) = walker.next().transpose().unwrap() {
                 out.push(entry.index.0);
@@ -5444,23 +5471,23 @@ mod tests {
         #[ignore = "aborts the test process; kept as a reference for the MDBX behaviour"]
         fn put_during_delete_current_walk_aborts() {
             let (db, _dir) = open_db();
-            let data_root = DataCommitment(H256::random());
+            let data_commitment = DataCommitment(H256::random());
             let rows: Vec<_> = (0..200).map(|index| (index, YOUNG, false)).collect();
-            seed(&db, data_root, IrysAddress::random(), &rows);
+            seed(&db, data_commitment, IrysAddress::random(), &rows);
 
             let tx = db.tx_mut().unwrap();
             let mut cursor = tx.cursor_dup_write::<CachedChunksIndex>().unwrap();
-            let mut walker = cursor.walk_dup(Some(data_root), None).unwrap();
+            let mut walker = cursor.walk_dup(Some(data_commitment), None).unwrap();
             while let Some((_, mut entry)) = walker.next().transpose().unwrap() {
                 walker.delete_current().unwrap();
                 entry.meta.updated_at = UnixTimestamp::from_secs(OLD);
-                tx.put::<CachedChunksIndex>(data_root, entry).unwrap();
+                tx.put::<CachedChunksIndex>(data_commitment, entry).unwrap();
             }
             drop(walker);
             tx.commit().unwrap();
 
             assert_eq!(
-                remaining_offsets(&db, data_root),
+                remaining_offsets(&db, data_commitment),
                 (0..200).collect::<Vec<u32>>()
             );
         }
@@ -5468,11 +5495,11 @@ mod tests {
         #[test]
         fn reclaim_deletes_interleaved_entries_exactly() {
             let (db, _dir) = open_db();
-            let data_root = DataCommitment(H256::random());
+            let data_commitment = DataCommitment(H256::random());
             let address = IrysAddress::random();
             seed(
                 &db,
-                data_root,
+                data_commitment,
                 address,
                 &[
                     (0, OLD, true),
@@ -5491,7 +5518,7 @@ mod tests {
             let tx = ScopedTxMut::<Cache>::new(db.tx_mut().unwrap());
             let counts = reclaim_cached_chunks_older_than(
                 &tx,
-                data_root,
+                data_commitment,
                 address,
                 &durable,
                 UnixTimestamp::from_secs(OLDER_THAN),
@@ -5507,17 +5534,17 @@ mod tests {
                     no_ingress_hash: 1,
                 }
             );
-            assert_eq!(remaining_offsets(&db, data_root), vec![1, 3, 6, 7]);
+            assert_eq!(remaining_offsets(&db, data_commitment), vec![1, 3, 6, 7]);
         }
 
         #[test]
         fn delete_unprotected_deletes_interleaved_entries_exactly() {
             let (db, _dir) = open_db();
-            let data_root = DataCommitment(H256::random());
+            let data_commitment = DataCommitment(H256::random());
             let address = IrysAddress::random();
             seed(
                 &db,
-                data_root,
+                data_commitment,
                 address,
                 &[
                     (0, OLD, false),
@@ -5537,7 +5564,7 @@ mod tests {
             let tx = ScopedTxMut::<Cache>::new(db.tx_mut().unwrap());
             let pruned = delete_unprotected_cached_chunks_older_than(
                 &tx,
-                data_root,
+                data_commitment,
                 &prune_set,
                 UnixTimestamp::from_secs(OLDER_THAN),
             )
@@ -5545,7 +5572,7 @@ mod tests {
             tx.commit().unwrap();
 
             assert_eq!(pruned, 4);
-            assert_eq!(remaining_offsets(&db, data_root), vec![1, 3, 5, 7]);
+            assert_eq!(remaining_offsets(&db, data_commitment), vec![1, 3, 5, 7]);
         }
 
         /// Enough dupsort values for the root's duplicates to spill out of a
@@ -5555,18 +5582,18 @@ mod tests {
         #[test]
         fn reclaim_deletes_across_many_duplicates() {
             let (db, _dir) = open_db();
-            let data_root = DataCommitment(H256::random());
+            let data_commitment = DataCommitment(H256::random());
             let address = IrysAddress::random();
             let rows: Vec<_> = (0..MANY)
                 .map(|index| (index, if index % 3 == 0 { YOUNG } else { OLD }, true))
                 .collect();
-            seed(&db, data_root, address, &rows);
+            seed(&db, data_commitment, address, &rows);
             let durable: BTreeSet<TxChunkOffset> = (0..MANY).map(offset).collect();
 
             let tx = ScopedTxMut::<Cache>::new(db.tx_mut().unwrap());
             let counts = reclaim_cached_chunks_older_than(
                 &tx,
-                data_root,
+                data_commitment,
                 address,
                 &durable,
                 UnixTimestamp::from_secs(OLDER_THAN),
@@ -5578,24 +5605,24 @@ mod tests {
             assert_eq!(counts.too_young, young.len() as u64);
             assert_eq!(counts.deleted, u64::from(MANY) - young.len() as u64);
             assert_eq!(counts.no_ingress_hash, 0);
-            assert_eq!(remaining_offsets(&db, data_root), young);
+            assert_eq!(remaining_offsets(&db, data_commitment), young);
         }
 
         #[test]
         fn delete_unprotected_deletes_across_many_duplicates() {
             let (db, _dir) = open_db();
-            let data_root = DataCommitment(H256::random());
+            let data_commitment = DataCommitment(H256::random());
             let address = IrysAddress::random();
             let rows: Vec<_> = (0..MANY)
                 .map(|index| (index, if index % 3 == 0 { YOUNG } else { OLD }, false))
                 .collect();
-            seed(&db, data_root, address, &rows);
+            seed(&db, data_commitment, address, &rows);
             let prune_set: BTreeSet<TxChunkOffset> = (0..MANY).map(offset).collect();
 
             let tx = ScopedTxMut::<Cache>::new(db.tx_mut().unwrap());
             let pruned = delete_unprotected_cached_chunks_older_than(
                 &tx,
-                data_root,
+                data_commitment,
                 &prune_set,
                 UnixTimestamp::from_secs(OLDER_THAN),
             )
@@ -5604,16 +5631,15 @@ mod tests {
 
             let young: Vec<u32> = (0..MANY).filter(|index| index % 3 == 0).collect();
             assert_eq!(pruned, u64::from(MANY) - young.len() as u64);
-            assert_eq!(remaining_offsets(&db, data_root), young);
+            assert_eq!(remaining_offsets(&db, data_commitment), young);
         }
 
         #[test]
         fn cached_chunk_announcement_returns_fields_and_none_cases() {
             use crate::{ScopedTx, cache_chunk, cache_data_root, cached_chunk_announcement};
             use irys_types::{
-                Base64, DataCommitment, DataTransactionHeaderV1,
-                DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, DataTreeRoot,
-                UnpackedChunk,
+                Base64, DataCommitment, DataRoot, DataTransactionHeaderV1,
+                DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, UnpackedChunk,
                 data_tree::{Geometry, data_commitment},
             };
 
@@ -5621,20 +5647,20 @@ mod tests {
             let geometry = Geometry::TESTING;
             let chunk_size = geometry.chunk_size();
             let data_size = chunk_size * 2;
-            let data_tree_root = DataTreeRoot(H256::random());
-            let data_commitment = data_commitment(&geometry, data_tree_root, data_size);
+            let data_root = DataRoot(H256::random());
+            let data_commitment = data_commitment(&geometry, data_root, data_size);
             let missing_commitment = DataCommitment(H256::random());
 
             let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                 tx: DataTransactionHeaderV1 {
-                    data_tree_root,
+                    data_root,
                     data_size,
                     ..Default::default()
                 },
                 metadata: DataTransactionMetadata::new(),
             });
             let chunk0 = UnpackedChunk {
-                data_tree_root,
+                data_root,
                 data_size,
                 data_path: Base64(vec![1, 2, 3, 4]),
                 bytes: Base64(vec![0xAA; 32]),
@@ -5657,7 +5683,7 @@ mod tests {
             )
             .unwrap()
             .expect("cached offset 0 should return an announcement");
-            assert_eq!(ann.data_tree_root, data_tree_root);
+            assert_eq!(ann.data_root, data_root);
             assert_eq!(ann.data_size, data_size);
             assert_eq!(ann.tx_offset, TxChunkOffset::from(0_u32));
             assert_eq!(ann.chunk_path_hash, chunk0.chunk_path_hash());
@@ -5706,17 +5732,16 @@ mod tests {
                 db_cache::{CachedChunkIndexEntry, CachedChunkIndexMetadata},
             };
             use irys_types::{
-                Base64, ChunkKey, DataCommitment, DataTransactionHeaderV1,
-                DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, DataTreeRoot,
-                UnpackedChunk,
+                Base64, ChunkKey, DataCommitment, DataRoot, DataTransactionHeaderV1,
+                DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, UnpackedChunk,
                 data_tree::{Geometry, data_commitment},
             };
 
             let (db, _dir) = open_db();
             let geometry = Geometry::TESTING;
             let chunk_size = geometry.chunk_size();
-            let data_tree_root = DataTreeRoot(H256::random());
-            let data_commitment = data_commitment(&geometry, data_tree_root, chunk_size);
+            let data_root = DataRoot(H256::random());
+            let data_commitment = data_commitment(&geometry, data_root, chunk_size);
             let other_commitment = DataCommitment(H256::random());
             let index_only_commitment = DataCommitment(H256::random());
             let index_only_key = ChunkKey(H256::random());
@@ -5724,14 +5749,14 @@ mod tests {
 
             let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                 tx: DataTransactionHeaderV1 {
-                    data_tree_root,
+                    data_root,
                     data_size: chunk_size,
                     ..Default::default()
                 },
                 metadata: DataTransactionMetadata::new(),
             });
             let chunk0 = UnpackedChunk {
-                data_tree_root,
+                data_root,
                 data_size: chunk_size,
                 data_path: Base64(vec![9, 8, 7, 6]),
                 bytes: Base64(vec![0xBB; 32]),

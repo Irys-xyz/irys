@@ -277,7 +277,7 @@ fn lock_drain_flags(flags: &Mutex<DrainFlags>) -> std::sync::MutexGuard<'_, Drai
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{H256, TxChunkOffset};
 
     fn key(data_root: [u8; 32]) -> DataCommitment {
@@ -287,7 +287,7 @@ mod tests {
 
     fn make_chunk(data_root: [u8; 32], offset: u32, data_size: u64) -> UnpackedChunk {
         UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256::from(data_root)),
+            data_root: DataRoot(H256::from(data_root)),
             data_size,
             tx_offset: TxChunkOffset::from(offset),
             data_path: Default::default(),

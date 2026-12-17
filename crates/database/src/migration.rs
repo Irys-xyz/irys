@@ -547,7 +547,7 @@ mod v1_to_v2 {
 
 mod v2_to_v3 {
     use super::*;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{
         DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
         DataTransactionMetadata,
@@ -582,7 +582,7 @@ mod v2_to_v3 {
                 id: v2_header.id,
                 anchor: v2_header.anchor,
                 signer: v2_header.signer,
-                data_tree_root: DataTreeRoot(v2_header.data_root),
+                data_root: DataRoot(v2_header.data_root),
                 data_size: v2_header.data_size,
                 // Historical on-disk field `header_size` is the new `prefix_size`.
                 prefix_size: v2_header.header_size,
@@ -2071,7 +2071,7 @@ mod tests {
         };
         use irys_types::ingress::CachedIngressProof;
         use irys_types::{
-            Base64, DataCommitment, DataTreeRoot, IrysAddress, TxChunkOffset, UnixTimestamp,
+            Base64, DataCommitment, DataRoot, IrysAddress, TxChunkOffset, UnixTimestamp,
         };
 
         let consensus_path = TempDirBuilder::new().build();
@@ -2087,7 +2087,7 @@ mod tests {
         let chunk_key = irys_types::data_tree::chunk_key(data_commitment, tx_offset);
         let cached_data_root = CachedDataRoot {
             data_size: 35,
-            data_tree_root: DataTreeRoot(H256::repeat_byte(2)),
+            data_root: DataRoot(H256::repeat_byte(2)),
             txid_set: vec![H256::repeat_byte(3)],
             block_set: vec![H256::repeat_byte(4)],
             expiry_height: Some(99),

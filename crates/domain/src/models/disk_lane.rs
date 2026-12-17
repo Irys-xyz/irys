@@ -1602,11 +1602,19 @@ impl StorageModule {
         let path_hash = UnpackedChunk::hash_data_path(&data_path);
         let unpacked = Arc::new(chunk.bytes.0.clone());
 
-        // Entropy on disk, read before `pending`. A queued entropy write is
-        // still a target when the interval has not flipped yet.
-        let disk_entropy: HashSet<PartitionChunkOffset> = {
+        let chunk_size = self.config.consensus.chunk_size;
+        let num_chunks_in_partition = self.partition_chunks();
+
+        let mut selected: Vec<SelectedOffset> = Vec::new();
+        {
+            // A sync labels the interval `Entropy`, then drops the pending
+            // entry. Hold the interval map until `pending` is locked, so an
+            // entry cannot leave `pending` after its old label was read here.
+            // With a gap, both reads miss the entropy, and the write returns
+            // `Ok` with nothing queued. Lock order is the interval map, then
+            // `pending_writes`.
             let intervals = self.intervals.read().unwrap();
-            partition_offsets
+            let disk_entropy: HashSet<PartitionChunkOffset> = partition_offsets
                 .iter()
                 .copied()
                 .filter(|offset| {
@@ -1614,20 +1622,17 @@ impl StorageModule {
                         .get_at_point(*offset)
                         .is_some_and(|ty| *ty == ChunkType::Entropy)
                 })
-                .collect()
-        };
-        let chunk_size = self.config.consensus.chunk_size;
-        let num_chunks_in_partition = self.partition_chunks();
-
-        let mut selected: Vec<SelectedOffset> = Vec::new();
-        {
+                .collect();
+            #[cfg(test)]
+            self.wait_if_sync_paused(super::SyncPausePoint::AfterOccupyIntervalRead);
             let mut pending = self.pending_writes.write().unwrap();
+            drop(intervals);
             if self.data_writes_paused() {
                 return Err(OccupyFailure::Write(WriteDataChunkError::WritesPaused));
             }
             let generation = self.index_write_generation.load(Ordering::SeqCst);
             // Same funding math as `partition_offsets_for_commitment_chunk`,
-            // read again under this lock. It uses data-root rows only, so a
+            // read again under this lock. It uses data-commitment rows only, so a
             // short test path is not parsed. Reset clears those rows before
             // a later entropy write can take `pending`.
             let data_commitment = chunk.data_commitment(&self.config.data_tree_geometry());
@@ -4026,7 +4031,7 @@ fn clone_error(error: &WriteDataChunkError) -> WriteDataChunkError {
 
 #[cfg(test)]
 mod tests {
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use std::{
         sync::{
             Arc,
@@ -5076,7 +5081,7 @@ mod tests {
         let data_root = H256::repeat_byte(0x42);
         let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 32,
                 ..Default::default()
             },
@@ -5090,7 +5095,7 @@ mod tests {
             irys_types::DataLedger::Publish,
         )?;
         Ok(UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 32,
             data_path: vec![4, 3, 2, 1].into(),
             bytes: vec![0x01; 32].into(),
@@ -5717,6 +5722,46 @@ mod tests {
         module.write_data_chunk(&chunk)?;
         assert_fresh_pad_packed(&module);
         Ok(())
+    }
+
+    /// A sync tries to finish while occupy is between the interval read and
+    /// the pending read. Occupy must still see the entropy in one of them: a
+    /// write that returns `Ok` has stored the chunk.
+    #[test]
+    fn entropy_synced_between_the_occupy_reads_still_packs() -> eyre::Result<()> {
+        let (_tmp, module, chunk) = cache_module("occupy_sync_gap")?;
+        queue_entropy(&module, 0x11);
+        module.pause_next_sync_at(super::super::SyncPausePoint::AfterOccupyIntervalRead);
+        let module = &module;
+        let wrote = std::thread::scope(|scope| {
+            let write = scope.spawn(|| module.write_data_chunk(&chunk));
+            let paused = module.wait_for_sync_pause(Duration::from_secs(5));
+            // While occupy holds the interval map, a sync cannot finish, so
+            // occupy must continue first. If occupy does not hold it, let the
+            // sync finish in the gap.
+            let interval_map_held = module.intervals.try_write().is_err();
+            let sync = scope.spawn(|| module.force_sync_pending_chunks());
+            let synced = if interval_map_held {
+                module.release_sync_pause();
+                sync.join()
+            } else {
+                let synced = sync.join();
+                module.release_sync_pause();
+                synced
+            };
+            assert!(paused, "occupy did not pause after the interval read");
+            synced.expect("sync thread").expect("entropy sync");
+            write.join().expect("write thread")
+        });
+        // The sync can replace the copied pad before the fold. That call
+        // returns backpressure, and the retry reads the pad from disk.
+        if matches!(wrote, Err(super::super::WriteDataChunkError::Backpressure)) {
+            module.write_data_chunk(&chunk)?;
+        } else {
+            wrote?;
+        }
+        module.force_sync_pending_chunks()?;
+        assert_data_byte_durable(module, 0, 0x10)
     }
 
     /// The lane may durable-point that entropy before the fold. The first
@@ -6399,7 +6444,7 @@ mod tests {
         let path = vec![root_byte, 3, 2, 1];
         let header = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 data_size: 32,
                 ..Default::default()
             },
@@ -6413,7 +6458,7 @@ mod tests {
             irys_types::DataLedger::Publish,
         )?;
         Ok(UnpackedChunk {
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size: 32,
             data_path: path.into(),
             bytes: vec![body; 32].into(),

@@ -24,6 +24,7 @@ fn receipt_config() -> NodeConfig {
             consensus.block_migration_depth = 1;
             consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
             consensus.hardforks.cascade = None;
+            consensus.match_fission_geometry();
         })
         .with_genesis_peer_discovery_timeout(1000)
 }
@@ -156,8 +157,8 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         verify_tx_receipt_against_anchor(&publish, &publish_anchor)?,
         publish_verified
     );
-    assert_eq!(submit_verified.data_tree_root, tx.header.data_tree_root);
-    assert_eq!(publish_verified.data_tree_root, tx.header.data_tree_root);
+    assert_eq!(submit_verified.data_root, tx.header.data_root);
+    assert_eq!(publish_verified.data_root, tx.header.data_root);
     assert_eq!(submit_verified.prefix_size, 32);
     assert_eq!(publish_verified.prefix_size, 32);
     let expected_block_range = 0..tx

@@ -56,7 +56,7 @@ fn announced_chunk_key(
     geometry: &irys_types::data_tree::Geometry,
 ) -> ChunkKey {
     irys_types::data_tree::chunk_key(
-        irys_types::data_tree::data_commitment(geometry, claim.data_tree_root, claim.data_size),
+        irys_types::data_tree::data_commitment(geometry, claim.data_root, claim.data_size),
         claim.tx_offset,
     )
 }
@@ -80,7 +80,7 @@ fn jittered_fetch_delay(base: Duration) -> Duration {
 /// The tree root, data size, and chunk index define the chunk identity.
 /// The proof hash binds the response to the announced proof.
 fn body_matches_claim(body: &UnpackedChunk, claim: &crate::wire_types::ChunkAnnouncement) -> bool {
-    body.data_tree_root == claim.data_tree_root
+    body.data_root == claim.data_root
         && body.data_size == claim.data_size
         && body.tx_offset == claim.tx_offset
         && body.chunk_path_hash() == claim.chunk_path_hash
@@ -341,7 +341,7 @@ where
         let geometry = self.config.data_tree_geometry();
         let data_commitment = irys_types::data_tree::data_commitment(
             &geometry,
-            announcement.data_tree_root,
+            announcement.data_root,
             announcement.data_size,
         );
         let chunk_key = irys_types::data_tree::chunk_key(data_commitment, announcement.tx_offset);
@@ -634,11 +634,8 @@ where
             return Ok(None);
         }
         let geometry = self.config.data_tree_geometry();
-        let data_commitment = irys_types::data_tree::data_commitment(
-            &geometry,
-            request.data_tree_root,
-            request.data_size,
-        );
+        let data_commitment =
+            irys_types::data_tree::data_commitment(&geometry, request.data_root, request.data_size);
         let cached = self
             .block_pool
             .db
@@ -1963,12 +1960,12 @@ async fn get_block_body<M: MempoolFacade, B: BlockDiscoveryFacade>(
 #[cfg(test)]
 mod fetch_body_retries_tests {
     use super::*;
-    use irys_types::{Base64, DataTreeRoot, H256, PeerNetworkError, TxChunkOffset};
+    use irys_types::{Base64, DataRoot, H256, PeerNetworkError, TxChunkOffset};
 
     #[test]
     fn body_matches_claim_checks_root_size_and_index() {
         let body = UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256::repeat_byte(0x11)),
+            data_root: DataRoot(H256::repeat_byte(0x11)),
             data_size: 32,
             data_path: Base64(vec![1, 2, 3]),
             bytes: Base64(vec![4; 32]),
@@ -1979,7 +1976,7 @@ mod fetch_body_retries_tests {
         assert!(body_matches_claim(&body, &claim));
 
         let different_root_claim = crate::wire_types::ChunkAnnouncement {
-            data_tree_root: DataTreeRoot(H256::repeat_byte(0x22)),
+            data_root: DataRoot(H256::repeat_byte(0x22)),
             ..claim
         };
         assert!(!body_matches_claim(&body, &different_root_claim));
@@ -3989,7 +3986,7 @@ mod ingress_tests {
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::ingress::{IngressProof, IngressProofV2};
     use irys_types::{
-        Config, DataTreeRoot, GossipRequestV2, H256, IrysAddress, IrysPeerId, IrysSignature,
+        Config, DataRoot, GossipRequestV2, H256, IrysAddress, IrysPeerId, IrysSignature,
         NodeConfig, Signature,
     };
     use std::sync::Arc;
@@ -3998,7 +3995,7 @@ mod ingress_tests {
     #[test]
     fn body_matches_claim_checks_root_size_and_index() {
         let chunk = irys_types::UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_root: DataRoot(H256::random()),
             data_size: 64,
             data_path: vec![1, 2, 3].into(),
             bytes: vec![0; 32].into(),
@@ -4021,7 +4018,7 @@ mod ingress_tests {
         c.tx_offset = irys_types::TxChunkOffset::from(0_i32);
         assert!(!body_matches_claim(&chunk, &c));
         let mut c = claim;
-        c.data_tree_root = DataTreeRoot(H256::random());
+        c.data_root = DataRoot(H256::random());
         assert!(!body_matches_claim(&chunk, &c));
     }
 
@@ -4069,7 +4066,7 @@ mod ingress_tests {
                 false,
             )),
             tx_id: H256::random(),
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_root: DataRoot(H256::random()),
             data_size: 1,
             chunk_start: 0,
             chunk_end: 1,
@@ -4158,7 +4155,7 @@ mod ingress_tests {
                 false,
             )),
             tx_id: H256::random(),
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_root: DataRoot(H256::random()),
             data_size: 1,
             chunk_start: 0,
             chunk_end: 1,

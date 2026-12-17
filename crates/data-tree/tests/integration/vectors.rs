@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use super::{verify_chunk, verify_segment, verify_segment_range};
 use irys_data_tree::{
-    DataCommitment, DataTree, DataTreeRoot, Geometry, HASH_SIZE, IngressTreeBuilder,
+    DataCommitment, DataRoot, DataTree, Geometry, HASH_SIZE, IngressTreeBuilder,
     MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree, NotedTreeDomain,
     NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TxRootEntry, TxRootTree,
     VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
@@ -488,7 +488,7 @@ fn assert_descriptions(
         concat!(
             "Testing-geometry roots (spec §10): chunk_size 32, segments_per_chunk 4. ",
             "Bytes are mod251, the pattern of the printed root table. ",
-            "The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_tree_root, ",
+            "The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_root, ",
             "size_witness, and data_commitment."
         )
     );
@@ -496,7 +496,7 @@ fn assert_descriptions(
         roots_mainnet,
         concat!(
             "Mainnet roots (spec §4, §10). Each data_size is stored twice: mod251 bytes, then zero bytes. ",
-            "The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_tree_root, ",
+            "The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_root, ",
             "size_witness, and data_commitment. ",
             "Chunk counts 8, 9, 16, and 17 are full uploads (data_size = chunk_count * chunk_size). ",
             "1 GiB is 2^30 bytes (4096 chunks). 1 GiB + 1 is the next byte."
@@ -672,7 +672,7 @@ fn assert_printed_spec(
     assert_spec_chunk_leaves(primitives, roots_testing);
 }
 
-/// spec §10 printed chunk leaves. For `C = 1` the `data_tree_root` is
+/// spec §10 printed chunk leaves. For `C = 1` the `data_root` is
 /// `chunk_leaf(0, R_0)`. `n = 112` prints `R_3` and `chunk_leaf(3, R_3)`.
 fn assert_spec_chunk_leaves(
     primitives: &VectorFile<PrimitiveCase>,
@@ -694,10 +694,7 @@ fn assert_spec_chunk_leaves(
             [chunk_leaf_hex],
             "spec §10 n = {data_size}"
         );
-        assert_eq!(
-            case.data_tree_root, chunk_leaf_hex,
-            "spec §10 n = {data_size}"
-        );
+        assert_eq!(case.data_root, chunk_leaf_hex, "spec §10 n = {data_size}");
     }
     let printed_root = "0fabf06511a01ffd95a880593e0fb50e98ebd2e6983235914bb0a28aa85547c2";
     let printed_leaf = "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742";
@@ -714,7 +711,7 @@ fn assert_spec_chunk_leaves(
     );
 }
 
-/// `(data_size, chunk_count, data_tree_root, data_commitment)` from spec §10. mod251.
+/// `(data_size, chunk_count, data_root, data_commitment)` from spec §10. mod251.
 const TESTING_ROOT_ROWS: &[(u64, u32, &str, &str)] = &[
     (
         1,
@@ -760,7 +757,7 @@ const TESTING_ROOT_ROWS: &[(u64, u32, &str, &str)] = &[
     ),
 ];
 
-/// `(data_size, chunk_count, data_tree_root, data_commitment)` from spec §10. mod251.
+/// `(data_size, chunk_count, data_root, data_commitment)` from spec §10. mod251.
 const MAINNET_ROOT_ROWS: &[(u64, u32, &str, &str)] = &[
     (
         1,
@@ -825,10 +822,7 @@ fn assert_spec_roots(file: &VectorFile<RootCase>, rows: &[(u64, u32, &str, &str)
             case.chunk_count, chunk_count,
             "spec §10 chunk count {data_size}"
         );
-        assert_eq!(
-            case.data_tree_root, root,
-            "spec §10 data_tree_root {data_size}"
-        );
+        assert_eq!(case.data_root, root, "spec §10 data_root {data_size}");
         assert_eq!(
             case.data_commitment, commitment,
             "spec §10 data_commitment {data_size}"
@@ -1069,8 +1063,8 @@ fn check_roots(file: &VectorFile<RootCase>) {
             let label = format!("{} {}", case.pattern, case.data_size);
             assert_eq!(tree.chunk_count(), case.chunk_count, "{label}");
             assert_eq!(
-                hex_of(tree.data_tree_root().as_bytes()),
-                case.data_tree_root,
+                hex_of(tree.data_root().as_bytes()),
+                case.data_root,
                 "{label}"
             );
             assert_eq!(
@@ -1651,7 +1645,7 @@ fn check_chunk_mutation(geometry: &Geometry, case: &NegativeCase) {
     );
     if let Some(rederived_hex) = &case.unanchored_commitment {
         // spec §6: the re-derived commitment passes. The anchored one does not.
-        let rederived = data_commitment(geometry, &tree.data_tree_root(), case.data_size);
+        let rederived = data_commitment(geometry, &tree.data_root(), case.data_size);
         assert_eq!(
             hex_of(rederived.as_bytes()),
             *rederived_hex,
@@ -1763,11 +1757,7 @@ fn check_two_digest_segment(geometry: &Geometry, case: &NegativeCase) {
     assert_eq!(data_size, TWO_DIGEST_SOURCE_DATA_SIZE, "{}", case.name);
     assert_eq!(case.source_data_size, data_size, "{}", case.name);
     assert_eq!(data_size, case.data_size, "{}", case.name);
-    let mistaken = data_commitment(
-        geometry,
-        &DataTreeRoot::from(*node_hash.as_bytes()),
-        data_size,
-    );
+    let mistaken = data_commitment(geometry, &DataRoot::from(*node_hash.as_bytes()), data_size);
     assert_eq!(
         hex_of(mistaken.as_bytes()),
         case.commitment,
@@ -2174,7 +2164,7 @@ struct TxRootCase {
 struct TxRootEntryVector {
     ledger_id: u32,
     tx_id: String,
-    data_tree_root: String,
+    data_root: String,
     data_size: u64,
     prefix_size: u64,
     metadata_format: u8,
@@ -2186,7 +2176,7 @@ impl TxRootEntryVector {
         TxRootEntry {
             ledger_id: self.ledger_id,
             tx_id: decode_hash(&self.tx_id),
-            data_tree_root: decode_hash(&self.data_tree_root),
+            data_root: decode_hash(&self.data_root),
             data_size: self.data_size,
             prefix_size: self.prefix_size,
             metadata_format: self.metadata_format,
@@ -2257,7 +2247,7 @@ struct RootCase {
     chunk_count: u32,
     chunk_roots: Vec<String>,
     chunk_leaves: Vec<String>,
-    data_tree_root: String,
+    data_root: String,
     size_witness: String,
     data_commitment: String,
 }
@@ -2732,17 +2722,17 @@ fn check_chunk_proof_at_moved_index(geometry: &Geometry, case: &NegativeCase) {
             claimed_chunk_count,
             siblings,
         ),
-        NodeHash::from(*tree.data_tree_root().as_bytes()),
+        NodeHash::from(*tree.data_root().as_bytes()),
         "{}: only the index in the leaf differs",
         case.name
     );
-    let rederived = data_commitment(geometry, &tree.data_tree_root(), case.data_size);
+    let rederived = data_commitment(geometry, &tree.data_root(), case.data_size);
     expect_claim_error(geometry, case, &rederived, bytes, &proof);
 }
 
 /// spec §9 size proof: the `n'`-byte upload's honest rightmost proof, at the
 /// indexes computed from `n'`, against
-/// The data commitment re-derived from `data_tree_root(n)` and `n'`.
+/// The data commitment re-derived from `data_root(n)` and `n'`.
 fn check_rightmost_proof_of_claimed_size(geometry: &Geometry, case: &NegativeCase) {
     let claims = SIZE_PROOF_CLAIMS
         .iter()
@@ -2783,7 +2773,7 @@ fn check_rightmost_proof_of_claimed_size(geometry: &Geometry, case: &NegativeCas
             )
         }
     };
-    let rederived = data_commitment(geometry, &source.data_tree_root(), case.data_size);
+    let rederived = data_commitment(geometry, &source.data_root(), case.data_size);
     expect_claim_error(geometry, case, &rederived, bytes, &proof);
 }
 
@@ -2795,7 +2785,7 @@ fn check_commitment_over_chunk_root(geometry: &Geometry, case: &NegativeCase) {
     let bytes = chunk_slice(geometry, &data, case.source_data_size, 0);
     let root = chunk_root(geometry, bytes).unwrap_or_else(|err| panic!("{}: {err}", case.name));
     assert_eq!(
-        NodeHash::from(*tree.data_tree_root().as_bytes()),
+        NodeHash::from(*tree.data_root().as_bytes()),
         chunk_leaf(0, &root),
         "{}",
         case.name
@@ -2848,7 +2838,7 @@ fn check_padding_slot(geometry: &Geometry, case: &NegativeCase) {
         segment_index,
     );
     assert_eq!(bytes.len(), 1, "{}: one claimed byte", case.name);
-    let rederived = data_commitment(geometry, &tree.data_tree_root(), case.data_size);
+    let rederived = data_commitment(geometry, &tree.data_root(), case.data_size);
     assert_eq!(
         commitment_of_unpinned_proof(
             geometry,
@@ -2895,7 +2885,7 @@ fn mixed_leaf_inputs(
         geometry.height(),
         leaf_index,
     );
-    // One chunk: `data_tree_root = chunk_leaf(0, R_0)` (spec §4).
+    // One chunk: `data_root = chunk_leaf(0, R_0)` (spec §4).
     let commitment = commitment_of_root(geometry, &chunk_leaf(0, &bad_root), MIXED_LEAF_DATA_SIZE);
     let segment = segment_slice(geometry, &data, MIXED_LEAF_DATA_SIZE, 0, segment_index).to_vec();
     let mut proof = Vec::new();
@@ -2944,7 +2934,7 @@ fn replace_sibling(proof: &mut [u8], level: u32, sibling: &NodeHash) {
 }
 
 fn commitment_of_root(geometry: &Geometry, root: &NodeHash, data_size: u64) -> DataCommitment {
-    data_commitment(geometry, &DataTreeRoot::from(*root.as_bytes()), data_size)
+    data_commitment(geometry, &DataRoot::from(*root.as_bytes()), data_size)
 }
 
 /// Commitment of a segment proof climbed with no empty-sibling pin (spec §5).

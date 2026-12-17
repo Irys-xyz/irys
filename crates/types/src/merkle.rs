@@ -44,7 +44,7 @@ pub fn expected_chunk_byte_range(
 }
 
 /// Check that an unpacked chunk is self-consistent: its data path opens
-/// chunk `tx_offset` of the commitment its own `data_tree_root` and
+/// chunk `tx_offset` of the commitment its own `data_root` and
 /// `data_size` give under `geometry`. Ingress can return `Ok` without this
 /// check (a recent-chunk hit keys only the chunk key, not the body), so
 /// peer-supplied bodies must pass it first.

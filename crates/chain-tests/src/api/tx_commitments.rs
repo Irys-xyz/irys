@@ -52,6 +52,7 @@ async fn heavy_test_commitments_3epochs_test() -> eyre::Result<()> {
     config.consensus.get_mut().block_migration_depth = block_migration_depth.try_into()?;
     config.consensus.get_mut().num_chunks_in_partition = 20;
     config.consensus.get_mut().num_chunks_in_recall_range = 5;
+    config.consensus.get_mut().match_fission_geometry();
 
     // Create multiple signers to test different commitment scenarios
     let signer1 = IrysSigner::random_signer(&config.consensus_config());

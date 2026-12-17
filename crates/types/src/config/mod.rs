@@ -1149,15 +1149,15 @@ pub struct MempoolConfig {
     /// Limits the resources that can be consumed by a single address
     pub max_pledges_per_item: usize,
 
-    /// Maximum number of transaction data roots to keep in the pending cache
+    /// Maximum number of transaction data commitments to keep in the pending cache
     /// For transactions whose chunks arrive before the transaction header
     pub max_pending_chunk_items: usize,
 
-    /// Maximum number of chunks that can be cached per data root
+    /// Maximum number of chunks that can be cached per data commitment
     /// Prevents memory exhaustion from excessive chunk storage for a single transaction
     pub max_chunks_per_item: usize,
 
-    /// Maximum number of pre-header chunks to keep per data root before the header arrives
+    /// Maximum number of pre-header chunks to keep per data commitment before the header arrives
     /// Limits speculative storage window for out-of-order chunks
     pub max_preheader_chunks_per_item: usize,
 
@@ -1701,6 +1701,14 @@ mod tests {
 
         [hardforks.echo]
         activation_height = 0
+
+        [hardforks.fission]
+        activation_timestamp = "1970-01-01T00:00:00+00:00"
+        partition_chunks = 10
+        recall_chunks = 2
+        target_ingress_bytes_per_second = 3
+        minimum_partition_ids = 0
+        entropy_packing_iterations = 1000
 
         "#;
 
@@ -2976,6 +2984,8 @@ mod validate_tests {
     )]
     #[case::zero_adjustment_interval(
         |c: &mut ConsensusConfig| {
+            // Base validation isolation: Fission has a combined interval check.
+            c.hardforks.fission = None;
             c.difficulty_adjustment.difficulty_adjustment_interval = 0;
         },
         "difficulty_adjustment_interval"
@@ -3191,6 +3201,8 @@ mod validate_tests {
     #[test]
     fn validate_rejects_insufficient_vdf_fork_steps() {
         let cfg = config_with_consensus(|c| {
+            // Base validation isolation: Fission also checks VDF capacity.
+            c.hardforks.fission = None;
             c.vdf.max_allowed_vdf_fork_steps = 0;
         });
         let err = cfg.validate().unwrap_err();

@@ -1,6 +1,6 @@
 pub use crate::{
     Base64, CommitmentTransaction, CommitmentTypeV1, CommitmentTypeV2, Compact, ConsensusConfig,
-    DataCommitment, DataTransactionMetadata, DataTreeRoot, H256, IrysAddress, IrysSignature, Node,
+    DataCommitment, DataRoot, DataTransactionMetadata, H256, IrysAddress, IrysSignature, Node,
     Proof, Signature, TxChunkOffset, U256, UnpackedChunk, address_base58_stringify,
     decode_rlp_version, encode_rlp_version,
     ingress::IngressProof,
@@ -297,8 +297,7 @@ pub struct DataTransactionHeaderV1 {
 
     /// The merkle root of the transactions data chunks
     // #[serde(default, with = "address_base58_stringify")]
-    #[serde(rename = "dataRoot")]
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
 
     /// Size of the transaction data in bytes
     #[serde(with = "string_u64")]
@@ -412,7 +411,7 @@ impl DataTransaction {
             .map(|(chunk_index, bytes)| {
                 let chunk_index = TxChunkOffset::from(u32::try_from(chunk_index)?);
                 Ok(UnpackedChunk {
-                    data_tree_root: self.header.data_tree_root,
+                    data_root: self.header.data_root,
                     data_size: self.header.data_size,
                     data_path: Base64(tree.chunk_proof(chunk_index.0)?.into_bytes()),
                     bytes: Base64(bytes.to_vec()),
@@ -442,7 +441,7 @@ impl DataTransactionHeaderV1 {
             id: H256::zero(),
             anchor: H256::zero(),
             signer: IrysAddress::default(),
-            data_tree_root: DataTreeRoot(H256::zero()),
+            data_root: DataRoot(H256::zero()),
             data_size: 0,
             prefix_size: 0,
             term_fee: BoundedFee::zero(),
@@ -480,9 +479,9 @@ impl DataTransactionHeaderV1 {
     }
 
     /// The commitment this header's chunks verify against: it binds the signed
-    /// `data_tree_root` and `data_size` under `geometry`.
+    /// `data_root` and `data_size` under `geometry`.
     pub fn data_commitment(&self, geometry: &irys_data_tree::Geometry) -> DataCommitment {
-        crate::data_tree::data_commitment(geometry, self.data_tree_root, self.data_size)
+        crate::data_tree::data_commitment(geometry, self.data_root, self.data_size)
     }
 }
 
@@ -949,7 +948,7 @@ mod tests {
             id: H256::zero(),
             anchor: H256::from([1_u8; 32]),
             signer: IrysAddress::default(),
-            data_tree_root: DataTreeRoot(H256::from([3_u8; 32])),
+            data_root: DataRoot(H256::from([3_u8; 32])),
             data_size: 1024,
             prefix_size: 0,
             term_fee: BoundedFee::from(100_u64),
@@ -1249,7 +1248,7 @@ mod tests {
                 id: H256::from([255_u8; 32]),
                 anchor: H256::from([1_u8; 32]),
                 signer: IrysAddress::default(),
-                data_tree_root: DataTreeRoot(H256::from([3_u8; 32])),
+                data_root: DataRoot(H256::from([3_u8; 32])),
                 data_size: 1024,
                 prefix_size: 0,
                 term_fee: BoundedFee::from(100_u64),
@@ -1274,7 +1273,7 @@ mod tests {
         assert_eq!(json["dataRoot"], serde_json::to_value(root_hash).unwrap());
         assert!(json.get("dataTreeRoot").is_none());
         let from_json: DataTransactionHeader = serde_json::from_value(json).unwrap();
-        assert_eq!(from_json.data_tree_root, DataTreeRoot(root_hash));
+        assert_eq!(from_json.data_root, DataRoot(root_hash));
 
         // RLP signing bytes and Compact bytes encode the root exactly like an H256.
         let mut root_rlp = Vec::new();
@@ -1289,7 +1288,7 @@ mod tests {
         let mut compact = Vec::new();
         header.to_compact(&mut compact);
         let (decoded, _) = DataTransactionHeader::from_compact(&compact, compact.len());
-        assert_eq!(decoded.data_tree_root, DataTreeRoot(root_hash));
+        assert_eq!(decoded.data_root, DataRoot(root_hash));
     }
 
     /// A transaction with data but no tree (deserialized or default) has no
@@ -1309,9 +1308,9 @@ mod tests {
         use irys_data_tree::Geometry;
         let config = ConsensusConfig::testing();
         let mut header = mock_header(&config);
-        let root = DataTreeRoot(H256::from([7_u8; 32]));
+        let root = DataRoot(H256::from([7_u8; 32]));
         let DataTransactionHeader::V1(inner) = &mut header;
-        inner.tx.data_tree_root = root;
+        inner.tx.data_root = root;
         inner.tx.data_size = 96;
         assert_eq!(
             header.data_commitment(&Geometry::TESTING),

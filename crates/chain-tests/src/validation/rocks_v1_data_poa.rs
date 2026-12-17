@@ -41,6 +41,7 @@ fn rocks_config(chunks_in_partition: u64, blocks_in_epoch: u64) -> NodeConfig {
     config.consensus.get_mut().block_migration_depth = 1;
     config.consensus.get_mut().epoch.num_blocks_in_epoch = blocks_in_epoch;
     config.consensus.get_mut().epoch.submit_ledger_epoch_length = 100;
+    config.consensus.get_mut().match_fission_geometry();
     config
         .consensus
         .get_mut()
@@ -263,7 +264,9 @@ fn assert_derived_tx_index(
 #[test_log::test(tokio::test)]
 async fn test_rocks_v1_submit_and_publish_data_poa() -> eyre::Result<()> {
     initialize_tracing();
-    let (node, signer) = start_rocks_node(rocks_config(4, 100), 3).await?;
+    // Fission gives each of the four active ledgers a slot at genesis, so
+    // Submit needs more than three submodules.
+    let (node, signer) = start_rocks_node(rocks_config(4, 100), 5).await?;
 
     let first = post_ledger_tx(&node, &signer, DataLedger::Publish, aligned_bytes(2, 0x11)).await?;
     let second =

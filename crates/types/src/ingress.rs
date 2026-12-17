@@ -1,8 +1,7 @@
 use crate::irys::IrysSigner;
 use crate::{
-    DataCommitment, DataTransactionHeader, DataTreeRoot, H256, IngressRoot, IrysAddress,
-    IrysSignature, Signable, VersionDiscriminant, Versioned, decode_rlp_version,
-    encode_rlp_version,
+    DataCommitment, DataRoot, DataTransactionHeader, H256, IngressRoot, IrysAddress, IrysSignature,
+    Signable, VersionDiscriminant, Versioned, decode_rlp_version, encode_rlp_version,
 };
 use alloy_primitives::{ChainId, keccak256};
 use alloy_rlp::Encodable as _;
@@ -105,7 +104,7 @@ impl IngressProof {
         geometry.chunk_count(self.data_size)?;
         Ok(crate::data_tree::data_commitment(
             geometry,
-            self.data_tree_root,
+            self.data_root,
             self.data_size,
         ))
     }
@@ -120,7 +119,7 @@ impl IngressProof {
             "Ingress proof transaction ID mismatch"
         );
         eyre::ensure!(
-            (self.data_tree_root, self.data_size) == (expected.data_tree_root, expected.data_size),
+            (self.data_root, self.data_size) == (expected.data_root, expected.data_size),
             "Ingress proof transaction header mismatch"
         );
         eyre::ensure!(
@@ -199,7 +198,7 @@ impl Compact for CachedIngressProof {
 pub struct IngressProofV2 {
     pub signature: IrysSignature,
     pub tx_id: H256,
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
     pub data_size: u64,
     pub chunk_start: u32,
     pub chunk_end: u32,
@@ -211,7 +210,7 @@ pub struct IngressProofV2 {
 #[derive(alloy_rlp::RlpEncodable)]
 struct IngressProofV2SigningPayload {
     tx_id: H256,
-    data_tree_root: DataTreeRoot,
+    data_root: DataRoot,
     data_size: u64,
     chunk_start: u32,
     chunk_end: u32,
@@ -224,7 +223,7 @@ impl IngressProofV2 {
     fn encode_for_signing(&self, out: &mut dyn BufMut) {
         IngressProofV2SigningPayload {
             tx_id: self.tx_id,
-            data_tree_root: self.data_tree_root,
+            data_root: self.data_root,
             data_size: self.data_size,
             chunk_start: self.chunk_start,
             chunk_end: self.chunk_end,
@@ -258,7 +257,7 @@ impl Decompress for IngressProofV2 {
 pub fn generate_ingress_proof<C: AsRef<[u8]>>(
     signer: &IrysSigner,
     tx_id: H256,
-    data_tree_root: DataTreeRoot,
+    data_root: DataRoot,
     data_size: u64,
     chunk_start: u32,
     chunk_end: u32,
@@ -267,7 +266,7 @@ pub fn generate_ingress_proof<C: AsRef<[u8]>>(
     anchor: H256,
 ) -> eyre::Result<IngressProof> {
     let geometry = signer.data_tree_geometry;
-    let commitment = crate::data_tree::data_commitment(&geometry, data_tree_root, data_size);
+    let commitment = crate::data_tree::data_commitment(&geometry, data_root, data_size);
     let mut builder = IngressTreeBuilder::new(
         geometry,
         commitment.into(),
@@ -283,7 +282,7 @@ pub fn generate_ingress_proof<C: AsRef<[u8]>>(
     generate_ingress_proof_from_root(
         signer,
         tx_id,
-        data_tree_root,
+        data_root,
         data_size,
         chunk_start,
         chunk_end,
@@ -299,7 +298,7 @@ pub fn generate_ingress_proof<C: AsRef<[u8]>>(
 pub fn generate_ingress_proof_from_root(
     signer: &IrysSigner,
     tx_id: H256,
-    data_tree_root: DataTreeRoot,
+    data_root: DataRoot,
     data_size: u64,
     chunk_start: u32,
     chunk_end: u32,
@@ -310,7 +309,7 @@ pub fn generate_ingress_proof_from_root(
     let mut proof = IngressProof::V2(IngressProofV2 {
         signature: Default::default(),
         tx_id,
-        data_tree_root,
+        data_root,
         data_size,
         chunk_start,
         chunk_end,
@@ -367,7 +366,7 @@ mod tests {
     use alloy_rlp::{Decodable as _, Encodable as _};
 
     use crate::{
-        ConsensusConfig, DataTransactionHeader, DataTreeRoot, H256,
+        ConsensusConfig, DataRoot, DataTransactionHeader, H256,
         ingress::{IngressProof, IngressProofV2},
         irys::IrysSigner,
     };
@@ -376,7 +375,7 @@ mod tests {
 
     fn proof_for_range(
         signer: &IrysSigner,
-        data_tree_root: DataTreeRoot,
+        data_root: DataRoot,
         data_size: u64,
         chunk_start: u32,
         chunk_end: u32,
@@ -385,7 +384,7 @@ mod tests {
         generate_ingress_proof(
             signer,
             H256::repeat_byte(6),
-            data_tree_root,
+            data_root,
             data_size,
             chunk_start,
             chunk_end,
@@ -406,9 +405,9 @@ mod tests {
             vec![3_u8; 7],
         ];
         let data_size = chunk_size * 2 + 7;
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(7));
-        let first = proof_for_range(&signer, data_tree_root, data_size, 0, 3, &chunks)?;
-        let second = proof_for_range(&signer, data_tree_root, data_size, 0, 3, &chunks)?;
+        let data_root = DataRoot(H256::repeat_byte(7));
+        let first = proof_for_range(&signer, data_root, data_size, 0, 3, &chunks)?;
+        let second = proof_for_range(&signer, data_root, data_size, 0, 3, &chunks)?;
 
         assert_eq!(first.ingress_root, second.ingress_root);
         Ok(())
@@ -418,13 +417,13 @@ mod tests {
     fn transaction_ids_share_a_root_but_not_a_signature_or_proof_id() -> eyre::Result<()> {
         let config = ConsensusConfig::testing();
         let signer = IrysSigner::random_signer(&config);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(7));
+        let data_root = DataRoot(H256::repeat_byte(7));
         let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let first = proof_for_range(&signer, data_tree_root, config.chunk_size, 0, 1, &chunks)?;
+        let first = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
         let second = generate_ingress_proof_from_root(
             &signer,
             H256::repeat_byte(8),
-            data_tree_root,
+            data_root,
             config.chunk_size,
             0,
             1,
@@ -447,7 +446,7 @@ mod tests {
         let chunks = [vec![1_u8; chunk_size as usize], vec![2_u8; 9]];
         let mut proof = proof_for_range(
             &signer,
-            DataTreeRoot(H256::repeat_byte(7)),
+            DataRoot(H256::repeat_byte(7)),
             chunk_size + 9,
             0,
             2,
@@ -466,7 +465,7 @@ mod tests {
         let chunks = [vec![1_u8; config.chunk_size as usize]];
         let proof = proof_for_range(
             &signer,
-            DataTreeRoot(H256::repeat_byte(7)),
+            DataRoot(H256::repeat_byte(7)),
             config.chunk_size,
             0,
             1,
@@ -486,12 +485,12 @@ mod tests {
         let config = ConsensusConfig::testing();
         let geometry = config.data_tree_geometry()?;
         let signer = IrysSigner::random_signer(&config);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(7));
+        let data_root = DataRoot(H256::repeat_byte(7));
         let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let proof = proof_for_range(&signer, data_tree_root, config.chunk_size, 0, 1, &chunks)?;
+        let proof = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
         let mut expected = DataTransactionHeader::default();
         expected.id = proof.tx_id;
-        expected.data_tree_root = DataTreeRoot(H256::repeat_byte(8));
+        expected.data_root = DataRoot(H256::repeat_byte(8));
         expected.data_size = config.chunk_size;
 
         assert!(proof.pre_validate(&expected, &geometry).is_err());
@@ -503,13 +502,13 @@ mod tests {
         let config = ConsensusConfig::testing();
         let geometry = config.data_tree_geometry()?;
         let signer = IrysSigner::random_signer(&config);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(7));
+        let data_root = DataRoot(H256::repeat_byte(7));
         let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let mut proof = proof_for_range(&signer, data_tree_root, config.chunk_size, 0, 1, &chunks)?;
+        let mut proof = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
         proof.chunk_end = geometry.chunk_count(proof.data_size)? + 1;
         let mut expected = DataTransactionHeader::default();
         expected.id = proof.tx_id;
-        expected.data_tree_root = proof.data_tree_root;
+        expected.data_root = proof.data_root;
         expected.data_size = proof.data_size;
 
         assert!(proof.pre_validate(&expected, &geometry).is_err());
@@ -521,13 +520,13 @@ mod tests {
         let config = ConsensusConfig::testing();
         let geometry = config.data_tree_geometry()?;
         let signer = IrysSigner::random_signer(&config);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(7));
+        let data_root = DataRoot(H256::repeat_byte(7));
         let chunks = [vec![1_u8; config.chunk_size as usize]];
-        let mut proof = proof_for_range(&signer, data_tree_root, config.chunk_size, 0, 1, &chunks)?;
+        let mut proof = proof_for_range(&signer, data_root, config.chunk_size, 0, 1, &chunks)?;
         proof.chunk_end = proof.chunk_start;
         let mut expected = DataTransactionHeader::default();
         expected.id = proof.tx_id;
-        expected.data_tree_root = proof.data_tree_root;
+        expected.data_root = proof.data_root;
         expected.data_size = proof.data_size;
 
         assert!(proof.pre_validate(&expected, &geometry).is_err());
@@ -546,7 +545,7 @@ mod tests {
         ];
         let proof = proof_for_range(
             &signer,
-            DataTreeRoot(H256::repeat_byte(7)),
+            DataRoot(H256::repeat_byte(7)),
             chunk_size * 4 + 11,
             2,
             5,
@@ -574,7 +573,7 @@ mod tests {
         let chunks = [vec![2_u8; chunk_size as usize], vec![3_u8; 11]];
         let proof = proof_for_range(
             &signer,
-            DataTreeRoot(H256::repeat_byte(7)),
+            DataRoot(H256::repeat_byte(7)),
             chunk_size * 2 + 11,
             1,
             3,
@@ -612,10 +611,10 @@ mod tests {
         let signer = IrysSigner::random_signer(&config);
         let other_signer = IrysSigner::random_signer(&config);
         let chunks = [vec![2_u8; config.chunk_size as usize], vec![3_u8; 11]];
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(7));
+        let data_root = DataRoot(H256::repeat_byte(7));
         let data_size = config.chunk_size + 11;
-        let proof = proof_for_range(&signer, data_tree_root, data_size, 0, 2, &chunks)?;
-        let other_proof = proof_for_range(&other_signer, data_tree_root, data_size, 0, 2, &chunks)?;
+        let proof = proof_for_range(&signer, data_root, data_size, 0, 2, &chunks)?;
+        let other_proof = proof_for_range(&other_signer, data_root, data_size, 0, 2, &chunks)?;
         let geometry = config.data_tree_geometry()?;
         let chain_id = proof.chain_id;
 
@@ -682,7 +681,7 @@ mod prop_ingress_tests {
             .prop_map(
                 |(
                     tx_id,
-                    data_tree_root,
+                    data_root,
                     data_size,
                     chunk_start,
                     chunk_end,
@@ -693,7 +692,7 @@ mod prop_ingress_tests {
                     IngressProofV2 {
                         signature: IrysSignature::default(),
                         tx_id: H256(tx_id),
-                        data_tree_root: DataTreeRoot(H256(data_tree_root)),
+                        data_root: DataRoot(H256(data_root)),
                         data_size,
                         chunk_start,
                         chunk_end,
@@ -724,7 +723,7 @@ mod prop_ingress_tests {
         #[test]
         fn prop_ingress_proof_rlp_includes_signature_but_signing_hash_does_not(
             tx_id in proptest::array::uniform32(any::<u8>()),
-            data_tree_root in proptest::array::uniform32(any::<u8>()),
+            data_root in proptest::array::uniform32(any::<u8>()),
             data_size in any::<u64>(),
             chunk_start in any::<u32>(),
             chunk_end in any::<u32>(),
@@ -738,7 +737,7 @@ mod prop_ingress_tests {
             let with_sig = IngressProof::V2(IngressProofV2 {
                 signature: non_default_sig,
                 tx_id: H256(tx_id),
-                data_tree_root: DataTreeRoot(H256(data_tree_root)),
+                data_root: DataRoot(H256(data_root)),
                 data_size,
                 chunk_start,
                 chunk_end,
@@ -749,7 +748,7 @@ mod prop_ingress_tests {
             let without_sig = IngressProof::V2(IngressProofV2 {
                 signature: IrysSignature::default(),
                 tx_id: H256(tx_id),
-                data_tree_root: DataTreeRoot(H256(data_tree_root)),
+                data_root: DataRoot(H256(data_root)),
                 data_size,
                 chunk_start,
                 chunk_end,

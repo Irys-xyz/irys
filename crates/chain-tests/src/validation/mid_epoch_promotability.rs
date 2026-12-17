@@ -95,6 +95,8 @@ async fn heavy_mid_epoch_boundary_crossing_defers_then_rescues() -> eyre::Result
             thirty_day_epoch_length: 2,
             annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
         });
+        // Legacy three-slot fixture: Fission reserve allocation replaces it.
+        c.hardforks.fission = None;
     }
 
     let user_signer = genesis_config.new_random_signer();
@@ -261,7 +263,7 @@ async fn heavy_mid_epoch_boundary_crossing_defers_then_rescues() -> eyre::Result
     let proof = generate_ingress_proof(
         &genesis_signer,
         target.header.id,
-        target.header.data_tree_root,
+        target.header.data_root,
         target.header.data_size,
         0,
         genesis_config

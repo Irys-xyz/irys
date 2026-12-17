@@ -7,7 +7,7 @@ use crate::MAX_SUBTREE_HEIGHT;
 use crate::SubtreeHeight;
 use crate::geometry::Geometry;
 use crate::hash::{self, leaf, size_witness};
-use crate::types::DataTreeRoot;
+use crate::types::DataRoot;
 use crate::types::HASH_SIZE;
 use crate::{DataTree, chunk_leaf, chunk_root};
 use sha2::{Digest as _, Sha256};
@@ -52,7 +52,7 @@ fn primitive_vectors() {
 
     // The commitment has its own tag, so it does not have the form of an internal node (spec §4).
     // Any filler byte. This check is for the commitment formula, not the filler value.
-    let root = DataTreeRoot::from([9_u8; HASH_SIZE]);
+    let root = DataRoot::from([9_u8; HASH_SIZE]);
     let data_size = 123_u64;
     let witness = hash::size_witness(&mainnet, data_size);
     let obsolete_node_form = hash::node(
@@ -256,7 +256,7 @@ fn testing_chunk_leaf_vectors() {
         let tree = DataTree::from_bytes(geometry, &data).unwrap();
         let root = chunk_root(&geometry, &data).unwrap();
         assert_hex(chunk_leaf(0, &root).as_bytes(), chunk_leaf_hex);
-        assert_hex(tree.data_tree_root().as_bytes(), chunk_leaf_hex);
+        assert_hex(tree.data_root().as_bytes(), chunk_leaf_hex);
         assert_hex(tree.chunk_leaf(0).unwrap().as_bytes(), chunk_leaf_hex);
     }
 
@@ -282,7 +282,7 @@ fn assert_root(geometry: Geometry, data_size: u64, root: &str, commitment: &str)
         u64::from(tree.chunk_count()),
         u64::from(geometry.chunk_count(data_size).unwrap())
     );
-    assert_hex(tree.data_tree_root().as_bytes(), root);
+    assert_hex(tree.data_root().as_bytes(), root);
     assert_hex(tree.data_commitment().as_bytes(), commitment);
     assert_eq!(
         tree.size_witness(),

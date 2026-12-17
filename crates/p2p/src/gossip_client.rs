@@ -5040,7 +5040,7 @@ mod tests {
             let cache = Arc::new(GossipCache::new());
             let key = GossipCacheKey::Chunk(irys_types::ChunkKey(H256::zero()));
             let announcement = wire_types::ChunkAnnouncement {
-                data_tree_root: irys_types::DataTreeRoot(H256::zero()),
+                data_root: irys_types::DataRoot(H256::zero()),
                 data_size: 32,
                 tx_offset: irys_types::TxChunkOffset::from(0),
                 chunk_path_hash: H256::zero(),
@@ -5116,7 +5116,7 @@ mod tests {
             assert_eq!(client.circuit_breaker.metrics().half_open_count, 0);
 
             let announcement = wire_types::ChunkAnnouncement {
-                data_tree_root: irys_types::DataTreeRoot(H256::zero()),
+                data_root: irys_types::DataRoot(H256::zero()),
                 data_size: 32,
                 tx_offset: irys_types::TxChunkOffset::from(0),
                 chunk_path_hash: H256::zero(),
@@ -5181,7 +5181,7 @@ mod tests {
             );
 
             let announcement = wire_types::ChunkAnnouncement {
-                data_tree_root: irys_types::DataTreeRoot(H256::zero()),
+                data_root: irys_types::DataRoot(H256::zero()),
                 data_size: 32,
                 tx_offset: irys_types::TxChunkOffset::from(0),
                 chunk_path_hash: H256::zero(),
@@ -5247,7 +5247,7 @@ mod tests {
             let cache = Arc::new(GossipCache::new());
             let key = GossipCacheKey::Chunk(irys_types::ChunkKey(H256::zero()));
             let announcement = wire_types::ChunkAnnouncement {
-                data_tree_root: irys_types::DataTreeRoot(H256::zero()),
+                data_root: irys_types::DataRoot(H256::zero()),
                 data_size: 32,
                 tx_offset: irys_types::TxChunkOffset::from(0),
                 chunk_path_hash: H256::zero(),

@@ -20,7 +20,7 @@ use irys_database::{
 };
 use irys_domain::EpochSnapshot;
 use irys_types::{
-    Base64, CommitmentTransaction, DataLedger, DataTransactionHeader, DataTreeRoot, H256,
+    Base64, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
     IrysBlockHeader, IrysTransactionResponse, TX_RECEIPT_GEOMETRY, TxReceipt, TxRootAnchor,
     UnixTimestamp, option_u64_stringify, u64_stringify, verify_tx_receipt_against_anchor,
 };
@@ -148,7 +148,7 @@ async fn build_tx_receipt(
         tx_id: tx.id,
         leaf_index: receipt_leaf_index,
         leaf_count: receipt_leaf_count,
-        data_tree_root: tx.data_tree_root,
+        data_root: tx.data_root,
         data_size: tx.data_size,
         prefix_size: tx.prefix_size,
         metadata_format: tx.metadata_format,
@@ -617,8 +617,7 @@ pub async fn get_tx_promotion_status(
 #[serde(rename_all = "camelCase")]
 pub struct IngressStatus {
     pub tx_id: H256,
-    #[serde(rename = "dataRoot")]
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
     #[serde(with = "u64_stringify")]
     pub as_of_block_height: u64,
     pub as_of_block_hash: H256,
@@ -808,7 +807,7 @@ fn promoted_ingress_status(
 ) -> IngressStatus {
     IngressStatus {
         tx_id: header.id,
-        data_tree_root: header.data_tree_root,
+        data_root: header.data_root,
         as_of_block_height: tip.height,
         as_of_block_hash: tip.hash,
         promotion_height: Some(promotion_height),
@@ -827,7 +826,7 @@ fn unpromoted_ingress_status(
 ) -> IngressStatus {
     IngressStatus {
         tx_id: header.id,
-        data_tree_root: header.data_tree_root,
+        data_root: header.data_root,
         as_of_block_height: tip.height,
         as_of_block_hash: tip.hash,
         promotion_height: None,
@@ -925,7 +924,7 @@ mod tests {
         DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: tx_id,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
                 ledger_id: u32::from(DataLedger::Submit),
                 ..Default::default()
             },

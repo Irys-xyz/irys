@@ -7,7 +7,7 @@
 //! chunk. A version 2 header can have `poa.chunk = None`.
 
 use crate::{
-    Base64, DataTreeRoot, H256, IrysBlockHeader, TxRootError, string_u64, verify_tx_root_proof,
+    Base64, DataRoot, H256, IrysBlockHeader, TxRootError, string_u64, verify_tx_root_proof,
 };
 use irys_data_tree::{Geometry, TxRootEntry};
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ pub struct TxReceipt {
     /// Transaction count in the block ledger entry.
     pub leaf_count: u32,
     #[serde(rename = "dataRoot")]
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
     #[serde(with = "string_u64")]
     pub data_size: u64,
     #[serde(with = "string_u64")]
@@ -61,7 +61,7 @@ pub struct VerifiedTxReceipt {
     pub block_hash: H256,
     pub ledger_id: u32,
     pub tx_id: H256,
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
     pub data_size: u64,
     pub prefix_size: u64,
     pub metadata_format: u8,
@@ -226,7 +226,7 @@ fn verify_tx_receipt_with_trusted_values(
     let tx_entry = TxRootEntry {
         ledger_id: receipt.ledger_id,
         tx_id: receipt.tx_id.0,
-        data_tree_root: receipt.data_tree_root.0.0,
+        data_root: receipt.data_root.0.0,
         data_size: receipt.data_size,
         prefix_size: receipt.prefix_size,
         metadata_format: receipt.metadata_format,
@@ -258,7 +258,7 @@ fn verify_tx_receipt_with_trusted_values(
         block_hash: receipt.block_hash,
         ledger_id: receipt.ledger_id,
         tx_id: receipt.tx_id,
-        data_tree_root: receipt.data_tree_root,
+        data_root: receipt.data_root,
         data_size: receipt.data_size,
         prefix_size: receipt.prefix_size,
         metadata_format: receipt.metadata_format,
@@ -298,7 +298,7 @@ mod tests {
 
     fn fixture_with_chunk_widths(prefix_size: u64, chunk_widths: &[u64]) -> Fixture {
         let mut tx = DataTransactionHeader::default();
-        tx.data_tree_root = DataTreeRoot(H256::repeat_byte(7));
+        tx.data_root = DataRoot(H256::repeat_byte(7));
         tx.prefix_size = prefix_size;
         tx.metadata_format = 1;
 
@@ -342,7 +342,7 @@ mod tests {
             tx_id: txs[0].id,
             leaf_index: 0,
             leaf_count: u32::try_from(txs.len()).unwrap(),
-            data_tree_root: txs[0].data_tree_root,
+            data_root: txs[0].data_root,
             data_size: txs[0].data_size,
             prefix_size: txs[0].prefix_size,
             metadata_format: txs[0].metadata_format,
@@ -385,7 +385,7 @@ mod tests {
         TxReceipt {
             tx_id: tx.id,
             leaf_index: u32::try_from(index).unwrap(),
-            data_tree_root: tx.data_tree_root,
+            data_root: tx.data_root,
             data_size: tx.data_size,
             prefix_size: tx.prefix_size,
             metadata_format: tx.metadata_format,
@@ -562,7 +562,7 @@ mod tests {
     #[test]
     fn anchor_leaf_index_cannot_open_another_tx_with_the_same_data() {
         let fixture = fixture(32);
-        assert_eq!(fixture.txs[0].data_tree_root, fixture.txs[1].data_tree_root);
+        assert_eq!(fixture.txs[0].data_root, fixture.txs[1].data_root);
         assert_eq!(fixture.txs[0].data_size, fixture.txs[1].data_size);
         assert_ne!(fixture.txs[0].id, fixture.txs[1].id);
 
@@ -691,7 +691,7 @@ mod tests {
     fn every_changed_leaf_field_fails() {
         let fixture = fixture(32);
         let mut changed = fixture.receipt.clone();
-        changed.data_tree_root = DataTreeRoot(H256::repeat_byte(9));
+        changed.data_root = DataRoot(H256::repeat_byte(9));
         assert_eq!(
             verify_tx_receipt(&changed, &fixture.header),
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))

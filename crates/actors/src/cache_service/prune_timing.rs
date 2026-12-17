@@ -13,10 +13,10 @@ use irys_domain::{
 };
 use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
 use irys_types::{
-    Base64, BlockTransactions, ConsensusConfig, ConsensusOptions, DataTransactionHeaderV1,
-    DataTransactionHeaderV1WithMetadata, DataTransactionLedger, DataTransactionMetadata,
-    DataTreeRoot, H256List, LedgerChunkRange, NodeConfig, PartitionChunkOffset, SealedBlock, U256,
-    partition::PartitionAssignment, partition_chunk_offset_ii,
+    Base64, BlockTransactions, ConsensusConfig, ConsensusOptions, DataRoot,
+    DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionLedger,
+    DataTransactionMetadata, H256List, LedgerChunkRange, NodeConfig, PartitionChunkOffset,
+    SealedBlock, U256, partition::PartitionAssignment, partition_chunk_offset_ii,
 };
 use nodit::interval::ii;
 use reth_db::transaction::DbTxMut as _;
@@ -100,7 +100,7 @@ fn submit_tx(id: H256, data_root: H256, data_size: u64) -> DataTransactionHeader
     DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
         tx: DataTransactionHeaderV1 {
             id,
-            data_tree_root: DataTreeRoot(data_root),
+            data_root: DataRoot(data_root),
             data_size,
             ledger_id: DataLedger::Submit.into(),
             ..Default::default()
@@ -393,7 +393,7 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
                     let root = fixture_hash(index)?;
                     let data_commitment = irys_types::data_tree::data_commitment(
                         &geometry,
-                        DataTreeRoot(root),
+                        DataRoot(root),
                         chunk_size,
                     );
                     let tx_offset = TxChunkOffset::from(0);

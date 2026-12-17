@@ -24,7 +24,7 @@ use irys_domain::{
     check_peer_chunk_packing,
 };
 use irys_packing::unpack;
-use irys_types::DataTreeRoot;
+use irys_types::DataRoot;
 use irys_types::{
     ChunkFormat, Config, DataCommitment, DataLedger, IrysAddress, PartitionChunkOffset,
     SendTraced as _, TokioServiceHandle, Traced, TxChunkOffset, UnpackedChunk, data_tree::Geometry,
@@ -46,7 +46,7 @@ use tracing::{Instrument as _, debug, error, warn};
 /// Cap online ingress-proof signers appended to `current_peers` per SM refresh.
 /// Prefer assignees; these are residual-hole recovery hints only.
 const MAX_INGRESS_PROOF_SIGNER_PEERS: usize = 2;
-/// Max residual entropy offsets sampled when collecting data_roots for proof lookup.
+/// Max residual entropy offsets sampled when collecting data_commitments for proof lookup.
 const MAX_RESIDUAL_OFFSETS_FOR_PROOF_SCAN: usize = 16;
 
 /// Local write outcome after a successful peer fetch or a local-cache hit.
@@ -56,9 +56,9 @@ pub(crate) enum DataSyncWriteOutcome {
     AlreadyDurable,
     /// Offset is buffered as [`ChunkType::Data`] and awaits a completed fsync.
     AwaitingDurability,
-    /// SM has no `DataRootInfos` entry for this data_root — needs index rebuild.
+    /// SM has no `DataRootInfos` entry for this data_commitment — needs index rebuild.
     MissingDataRootIndex,
-    /// data_root is indexed but no Entropy target at the expected offsets.
+    /// data_commitment is indexed but no Entropy target at the expected offsets.
     NoWriteableOffset,
     /// Other write error.
     Other(String),
@@ -154,7 +154,7 @@ pub enum DeliveryError {
     /// only if that placement is still current; a rollback in between means
     /// the peer may have served the new chunk correctly.
     PlacementMismatch {
-        expected: (DataTreeRoot, TxChunkOffset, u64),
+        expected: (DataRoot, TxChunkOffset, u64),
         detail: String,
     },
 }
@@ -200,14 +200,14 @@ enum DeliveryRoute {
         /// The placement captured before delivery, when the local index had
         /// one. Checking it before ingress prevents a valid chunk for another
         /// placement from being stored and credited for this offset.
-        expected_placement: Option<(DataTreeRoot, TxChunkOffset, u64)>,
+        expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
     },
     /// Straight to the storage-module write, skipping the ingress lane, the
     /// chunk cache, gossip, and the ingress-proof attempt. No ingress proof
     /// can be needed: term-ledger data never takes one, and Publish data is
     /// already promoted. The body must match this offset's local placement.
     Direct {
-        data_root: DataTreeRoot,
+        data_root: DataRoot,
         tx_offset: TxChunkOffset,
         data_size: u64,
     },
@@ -219,12 +219,12 @@ enum DeliveryRoute {
 /// root, tx offset, and data size.
 fn check_against_placement(
     unpacked: UnpackedChunk,
-    data_root: DataTreeRoot,
+    data_root: DataRoot,
     tx_offset: TxChunkOffset,
     data_size: u64,
     geometry: &Geometry,
 ) -> Result<UnpackedChunk, DeliveryError> {
-    if unpacked.data_tree_root != data_root
+    if unpacked.data_root != data_root
         || unpacked.tx_offset != tx_offset
         || unpacked.data_size != data_size
     {
@@ -232,7 +232,7 @@ fn check_against_placement(
             expected: (data_root, tx_offset, data_size),
             detail: format!(
                 "fetched data_root {} tx_offset {} data_size {} does not match the local data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
-                unpacked.data_tree_root, unpacked.tx_offset, unpacked.data_size,
+                unpacked.data_root, unpacked.tx_offset, unpacked.data_size,
             ),
         });
     }
@@ -776,7 +776,7 @@ pub enum DataSyncServiceMessage {
         chunk_offset: PartitionChunkOffset,
         peer_address: IrysAddress,
         /// Packed from assignee ledger-offset fetch, or Unpacked from cache-backed
-        /// data_root fetch (ingress-proof signers).
+        /// data_commitment fetch (ingress-proof signers).
         chunk: ChunkFormat,
     },
     /// The task carrying a `ChunkCompleted` body finished unpack, validation,
@@ -1338,7 +1338,7 @@ impl DataSyncServiceInner {
     fn delivery_route(
         &self,
         storage_module_id: usize,
-        expected_placement: Option<(DataTreeRoot, TxChunkOffset, u64)>,
+        expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
     ) -> DeliveryRoute {
         let Some(orchestrator) = self.chunk_orchestrators.get(&storage_module_id) else {
             return DeliveryRoute::Ingress { expected_placement };
@@ -1367,7 +1367,7 @@ impl DataSyncServiceInner {
         &self,
         storage_module_id: usize,
         chunk_offset: PartitionChunkOffset,
-    ) -> Option<(DataTreeRoot, TxChunkOffset, u64)> {
+    ) -> Option<(DataRoot, TxChunkOffset, u64)> {
         let sm = storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id)?;
         let placement = irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
             sm.data_root_and_tx_offset_span(chunk_offset, chunk_offset)
@@ -1483,15 +1483,15 @@ impl DataSyncServiceInner {
             }
         };
 
-        if let Some((data_tree_root, tx_offset, data_size)) = expected_placement
-            && (unpacked_chunk.data_tree_root != data_tree_root
+        if let Some((data_root, tx_offset, data_size)) = expected_placement
+            && (unpacked_chunk.data_root != data_root
                 || unpacked_chunk.tx_offset != tx_offset
                 || unpacked_chunk.data_size != data_size)
         {
             self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
             return Err(eyre::eyre!(
-                "data sync rejected peer chunk at offset {chunk_offset}: fetched data_tree_root {} tx_offset {} data_size {} does not match the requested data_tree_root {data_tree_root} tx_offset {tx_offset} data_size {data_size}",
-                unpacked_chunk.data_tree_root,
+                "data sync rejected peer chunk at offset {chunk_offset}: fetched data_root {} tx_offset {} data_size {} does not match the requested data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
+                unpacked_chunk.data_root,
                 unpacked_chunk.tx_offset,
                 unpacked_chunk.data_size,
             ));
@@ -1637,7 +1637,7 @@ impl DataSyncServiceInner {
                 debug!(
                     storage_module.id = storage_module_id,
                     chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_tree_root,
+                    chunk.data_root = %unpacked_chunk.data_root,
                     ?ledger_id,
                     ?slot_index,
                     ?partition_hash,
@@ -1652,7 +1652,7 @@ impl DataSyncServiceInner {
                 debug!(
                     storage_module.id = storage_module_id,
                     chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_tree_root,
+                    chunk.data_root = %unpacked_chunk.data_root,
                     ?ledger_id,
                     ?slot_index,
                     ?partition_hash,
@@ -1667,7 +1667,7 @@ impl DataSyncServiceInner {
                 warn!(
                     storage_module.id = storage_module_id,
                     chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_tree_root,
+                    chunk.data_root = %unpacked_chunk.data_root,
                     chunk.tx_offset = %unpacked_chunk.tx_offset,
                     ?ledger_id,
                     ?slot_index,
@@ -1687,7 +1687,7 @@ impl DataSyncServiceInner {
                 warn!(
                     storage_module.id = storage_module_id,
                     chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_tree_root,
+                    chunk.data_root = %unpacked_chunk.data_root,
                     chunk.tx_offset = %unpacked_chunk.tx_offset,
                     ?ledger_id,
                     ?slot_index,
@@ -1703,7 +1703,7 @@ impl DataSyncServiceInner {
                 warn!(
                     storage_module.id = storage_module_id,
                     chunk.offset = %chunk_offset,
-                    chunk.data_root = %unpacked_chunk.data_tree_root,
+                    chunk.data_root = %unpacked_chunk.data_root,
                     chunk.tx_offset = %unpacked_chunk.tx_offset,
                     ?ledger_id,
                     ?slot_index,
@@ -1907,7 +1907,7 @@ impl DataSyncServiceInner {
 
     /// Ensure a PeerBandwidthManager exists for an online peer that is only a
     /// residual-hole fetch hint (ingress-proof signer), with no new partition
-    /// assignment attached. Such peers are fetched via data_root + tx_offset.
+    /// assignment attached. Such peers are fetched via data_commitment + tx_offset.
     fn ensure_bandwidth_manager_for_peer(&mut self, miner_address: IrysAddress) -> bool {
         let Some(peer) = self.peer_list.peer_by_mining_address(&miner_address) else {
             return false;
@@ -1924,15 +1924,17 @@ impl DataSyncServiceInner {
 
     /// Sample residual Entropy offsets that already have tx migration
     /// (`data_root_and_tx_offset_at` succeeds) and collect unique root/offset pairs.
-    fn residual_data_roots_for_proof_lookup(
+    fn residual_data_commitments_for_proof_lookup(
         storage_module: &StorageModule,
     ) -> Vec<(DataCommitment, u32)> {
         irys_domain::trace_index_read(irys_domain::DATA_SYNC, || {
-            Self::residual_data_roots_in_caller(storage_module)
+            Self::residual_data_commitments_in_caller(storage_module)
         })
     }
 
-    fn residual_data_roots_in_caller(storage_module: &StorageModule) -> Vec<(DataCommitment, u32)> {
+    fn residual_data_commitments_in_caller(
+        storage_module: &StorageModule,
+    ) -> Vec<(DataCommitment, u32)> {
         // Sample a bounded prefix of each entropy span. Walking a packing tail
         // offset by offset is one iteration per chunk in the partition.
         let (low, high) = sample_residual_entropy_offsets(storage_module);
@@ -1961,8 +1963,8 @@ impl DataSyncServiceInner {
         &mut self,
         storage_module: &StorageModule,
     ) -> Vec<IrysAddress> {
-        let data_roots = Self::residual_data_roots_for_proof_lookup(storage_module);
-        if data_roots.is_empty() {
+        let data_commitments = Self::residual_data_commitments_for_proof_lookup(storage_module);
+        if data_commitments.is_empty() {
             return Vec::new();
         }
 
@@ -1970,9 +1972,9 @@ impl DataSyncServiceInner {
         let mut signers = Vec::new();
         let mut seen = HashSet::new();
 
-        for (data_root, tx_offset) in data_roots {
+        for (data_commitment, tx_offset) in data_commitments {
             let proofs = match self.db.view_cache_eyre(|tx| {
-                let Some(cdr) = irys_database::cached_data_root_by_commitment(tx, data_root)?
+                let Some(cdr) = irys_database::cached_data_root_by_commitment(tx, data_commitment)?
                 else {
                     return Ok(Vec::new());
                 };
@@ -1988,7 +1990,7 @@ impl DataSyncServiceInner {
                 Ok(p) => p,
                 Err(e) => {
                     warn!(
-                        data_root = %data_root,
+                        data_commitment = %data_commitment,
                         error = %e,
                         "failed to load ingress proofs for residual-hole peer expansion"
                     );
@@ -2008,7 +2010,7 @@ impl DataSyncServiceInner {
                     continue;
                 }
                 debug!(
-                    data_root = %data_root,
+                    data_commitment = %data_commitment,
                     peer.address = %address,
                     "data_sync adding ingress-proof signer as residual-hole fetch peer"
                 );
@@ -2211,7 +2213,7 @@ impl DataSyncServiceInner {
         };
 
         // Expand with online ingress-proof signers for residual holes that already
-        // have a data_root indexed. Assignees stay first (preferred path);
+        // have a data_commitment indexed. Assignees stay first (preferred path);
         // orchestrator `find_best_peer` also prefers assignees until excluded.
         //
         // Without this, empty×empty assignee loops never consult the upload/proof
@@ -2597,7 +2599,7 @@ mod ingress_handoff_tests {
     use crate::services::ServiceSenders;
     use irys_domain::{BlockTree, BlockTreeReadGuard};
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{
         Base64, ChunkFormat, ConsensusConfig, H256, IrysAddress, IrysBlockHeader, PackedChunk,
         PartitionChunkOffset, TxChunkOffset, UnpackedChunk, partition::PartitionAssignment,
@@ -2686,7 +2688,7 @@ mod ingress_handoff_tests {
             7,
         );
         PackedChunk {
-            data_tree_root: DataTreeRoot(H256::repeat_byte(0x31)),
+            data_root: DataRoot(H256::repeat_byte(0x31)),
             data_size: chunk_size as u64,
             data_path: Base64(vec![1, 2, 3]),
             bytes: Base64(
@@ -2761,7 +2763,7 @@ mod ingress_handoff_tests {
             .expect("task")
             .expect("unpack");
         assert_eq!(unpacked.bytes.0, data);
-        assert_eq!(unpacked.data_tree_root, packed.data_tree_root);
+        assert_eq!(unpacked.data_root, packed.data_root);
         assert_eq!(unpacked.data_path, packed.data_path);
         assert_eq!(
             permits.available_permits(),
@@ -3037,7 +3039,7 @@ mod ingress_proof_peer_tests {
             let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
                 signature: Default::default(),
                 tx_id: tx.header.id,
-                data_tree_root: tx.header.data_tree_root,
+                data_root: tx.header.data_root,
                 data_size: tx.header.data_size,
                 chunk_start: 1,
                 chunk_end: 2,
@@ -3167,7 +3169,7 @@ mod ingress_proof_peer_tests {
                 let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
                     signature: Default::default(),
                     tx_id: tx.header.id,
-                    data_tree_root: tx.header.data_tree_root,
+                    data_root: tx.header.data_root,
                     data_size: tx.header.data_size,
                     chunk_start: 0,
                     chunk_end: 1,
@@ -3209,7 +3211,7 @@ mod write_outcome_tests {
     use super::{DataSyncWriteOutcome, attempt_data_sync_write};
     use irys_domain::{StorageModule, StorageModuleInfo, WriteDataChunkError};
     use irys_testing_utils::TempDirBuilder;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{
         Config, DataLedger, DataTransactionLedger, H256, IrysAddress, LedgerChunkOffset,
         LedgerChunkRange, PartitionChunkOffset, StorageSyncConfig, TxChunkOffset, UnpackedChunk,
@@ -3219,7 +3221,7 @@ mod write_outcome_tests {
     use nodit::interval::ii;
     use std::sync::Arc;
 
-    /// Unindexed data_root must classify as MissingDataRootIndex (not Other/requeue thrash).
+    /// Unindexed data_commitment must classify as MissingDataRootIndex (not Other/requeue thrash).
     #[tokio::test]
     async fn unindexed_data_root_classifies_as_missing_index() {
         let tmp = TempDirBuilder::new().with_tracing().build();
@@ -3248,7 +3250,7 @@ mod write_outcome_tests {
         sm.pack_with_zeros();
 
         let chunk = UnpackedChunk {
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_root: DataRoot(H256::random()),
             data_size: chunk_size,
             data_path: vec![1, 2, 3, 4].into(),
             bytes: vec![0xcd; chunk_size as usize].into(),
@@ -3461,7 +3463,7 @@ mod peer_chunk_validation_tests {
     use irys_database::DatabaseProviderTestExt as _;
     use irys_domain::{BlockTree, ChunkType, PeerList, StorageModule, StorageModuleInfo};
     use irys_testing_utils::TempDirBuilder;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::{
         Base64, ChunkFormat, Config, DataLedger, H256, IrysAddress, IrysBlockHeader,
         LedgerChunkOffset, LedgerChunkRange, PartitionChunkOffset, PeerListItem, Traced,
@@ -3808,7 +3810,7 @@ mod peer_chunk_validation_tests {
             .expect("local index read")
             .expect("offset 0 is indexed");
         let foreign = foreign_tx.data_chunks().expect("foreign chunk").remove(0);
-        assert_ne!(foreign.data_tree_root, local_root);
+        assert_ne!(foreign.data_root, local_root);
         assert_eq!(local_tx_offset, TxChunkOffset::from(0_u32));
         assert_eq!(sm.get_chunk_type(&requested), Some(ChunkType::Entropy));
         assert_eq!(sm.get_chunk_type(&foreign_offset), Some(ChunkType::Entropy));
@@ -3956,7 +3958,7 @@ mod peer_chunk_validation_tests {
             .expect("delivered chunks")
             .remove(0);
         let geometry = config.data_tree_geometry();
-        assert_eq!(delivered.data_tree_root, placed_root);
+        assert_eq!(delivered.data_root, placed_root);
         assert_eq!(delivered.tx_offset, placed_tx_offset);
         assert_ne!(delivered.data_commitment(&geometry), placed_commitment);
         assert_eq!(sm.get_chunk_type(&requested), Some(ChunkType::Entropy));
@@ -4174,7 +4176,7 @@ mod peer_chunk_validation_tests {
             assert_eq!(
                 h.inner.delivery_route(h.sm.id, expected),
                 super::DeliveryRoute::Direct {
-                    data_root: DataTreeRoot(h.chunk.data_tree_root.0),
+                    data_root: DataRoot(h.chunk.data_root.0),
                     tx_offset: h.chunk.tx_offset,
                     data_size: h.chunk.data_size,
                 },
@@ -4187,7 +4189,7 @@ mod peer_chunk_validation_tests {
             submit.inner.delivery_route(submit.sm.id, expected),
             super::DeliveryRoute::Ingress {
                 expected_placement: Some((
-                    DataTreeRoot(submit.chunk.data_tree_root.0),
+                    DataRoot(submit.chunk.data_root.0),
                     submit.chunk.tx_offset,
                     submit.chunk.data_size,
                 )),
@@ -4382,7 +4384,7 @@ mod peer_chunk_validation_tests {
         let requested_placement = h.inner.local_placement(h.sm.id, offset);
         assert_eq!(
             requested_placement,
-            Some((h.chunk.data_tree_root, h.chunk.tx_offset, h.chunk.data_size))
+            Some((h.chunk.data_root, h.chunk.tx_offset, h.chunk.data_size))
         );
 
         let signer = IrysSigner::random_signer(&h.inner.config.consensus);
@@ -5152,7 +5154,7 @@ mod residual_scan_tests {
         }
 
         let started = Instant::now();
-        let roots = DataSyncServiceInner::residual_data_roots_in_caller(&sm);
+        let roots = DataSyncServiceInner::residual_data_commitments_in_caller(&sm);
         let elapsed = started.elapsed();
         eprintln!("scale_residual roots={} elapsed={elapsed:?}", roots.len());
         assert!(

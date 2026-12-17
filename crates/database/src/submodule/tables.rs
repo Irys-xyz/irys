@@ -1,6 +1,6 @@
 use crate::metadata::MetadataKey;
 use irys_types::{
-    ChunkDataPath, DataCommitment, DataTreeRoot, H256, PartitionChunkOffset, RelativeChunkOffset,
+    ChunkDataPath, DataCommitment, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset,
     TxPath, TxPathHash,
 };
 use paste::paste;
@@ -150,7 +150,7 @@ tables! {
     }
 
 
-    /// Body-migration work still owed for a data_root placement in this submodule.
+    /// Body-migration work still owed for a data_commitment placement in this submodule.
     ///
     /// Written in the same txn as the index (`StorageModule::index_transaction_data`)
     /// so "indexed" and "bytes still owed" can never disagree; deleted by the body
@@ -203,8 +203,8 @@ pub struct PackedOffsetRow {
 /// this submodule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
-    pub data_tree_root: DataTreeRoot,
-    /// Key of the placement's data: `data_tree_root` and `data_size` under
+    pub data_root: DataRoot,
+    /// Key of the placement's data: `data_root` and `data_size` under
     /// the consensus geometry.
     pub data_commitment: DataCommitment,
     pub tx_start_offset: RelativeChunkOffset,
@@ -232,17 +232,17 @@ pub struct ChunkPathHashes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
-/// relative start offsets and data_size for each instance of a data_root in the submodule
+/// relative start offsets and data_size for each instance of a data_commitment in the submodule
 /// TODO: use a custom Compact as the default for `Vec<T>` sucks (make a custom one using const generics so we can optimize for fixed-size types?)
 pub struct DataRootInfos(pub Vec<DataRootInfo>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
 pub struct DataRootInfo {
     pub start_offset: RelativeChunkOffset,
-    pub data_size: u64, // The data_size from the data transaction that paid to store the data_root at this start_offset
+    pub data_size: u64, // The data_size from the data transaction that paid to store the data_commitment at this start_offset
     /// Root of the data tree. The row key is the commitment of this root and
     /// `data_size`; the root is kept to build chunks for serving.
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
 }
 
 /// The inputs for the tx entry in a stored plain `tx_path`.
@@ -258,7 +258,7 @@ pub struct TxLeafBinding {
     /// ID of the transaction that owns the data.
     pub tx_id: H256,
     /// Root of the transaction data tree.
-    pub data_tree_root: H256,
+    pub data_root: H256,
     /// Raw transaction size.
     pub data_size: u64,
     /// Size of the transaction prefix bytes.
@@ -273,7 +273,7 @@ impl TxLeafBinding {
         Self {
             ledger_id,
             tx_id: header.id,
-            data_tree_root: header.data_tree_root.0,
+            data_root: header.data_root.0,
             data_size: header.data_size,
             prefix_size: header.prefix_size,
             metadata_format: header.metadata_format,
@@ -285,7 +285,7 @@ impl TxLeafBinding {
         irys_types::DataTransactionLedger::tx_entry_hash_fields(
             self.ledger_id,
             self.tx_id,
-            DataTreeRoot(self.data_tree_root),
+            DataRoot(self.data_root),
             self.data_size,
             self.prefix_size,
             self.metadata_format,
@@ -297,7 +297,7 @@ impl TxLeafBinding {
         irys_types::data_tree::TxRootEntry {
             ledger_id: self.ledger_id,
             tx_id: self.tx_id.0,
-            data_tree_root: self.data_tree_root.0,
+            data_root: self.data_root.0,
             data_size: self.data_size,
             prefix_size: self.prefix_size,
             metadata_format: self.metadata_format,
@@ -307,11 +307,7 @@ impl TxLeafBinding {
 
     /// Derive the data commitment under the active consensus geometry.
     pub fn data_commitment(&self, geometry: &irys_types::data_tree::Geometry) -> DataCommitment {
-        irys_types::data_tree::data_commitment(
-            geometry,
-            DataTreeRoot(self.data_tree_root),
-            self.data_size,
-        )
+        irys_types::data_tree::data_commitment(geometry, DataRoot(self.data_root), self.data_size)
     }
 
     /// Check the storage key and the plain wire-path shape for this binding.
@@ -334,19 +330,19 @@ impl TxLeafBinding {
     }
 }
 
-/// One outstanding body-migration job: the chunk bodies a data_root placement
+/// One outstanding body-migration job: the chunk bodies a data_commitment placement
 /// still owes this submodule. See [`PendingBodyMigrationsByOffset`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, Compact)]
 pub struct PendingBodyMigration {
     /// Which data owes bytes at this placement. It keys the chunk cache.
     pub data_commitment: DataCommitment,
     /// Root of that data's tree. The worker checks each body against it.
-    pub data_tree_root: DataTreeRoot,
+    pub data_root: DataRoot,
     /// `data_size` of the paying tx; gives the worker its chunk count without a
     /// second lookup.
     pub data_size: u64,
     /// Mirrors `DataRootInfo::start_offset` — the *unclipped* partition-relative
-    /// tx start (legitimately negative when the data_root begins before this
+    /// tx start (legitimately negative when the data_commitment begins before this
     /// module's range). Maps partition offset <-> tx_chunk_offset for the cache
     /// lookup without re-reading `DataRootInfosByDataRoot`.
     pub start_offset: RelativeChunkOffset,
@@ -365,14 +361,14 @@ impl PartialOrd for DataRootInfo {
 }
 
 /// Orders DataRootInfo by start_offset in ascending order, then by data_size,
-/// then by data_tree_root.
+/// then by data_root.
 /// Includes every field so the order agrees with the derived `Eq`.
 impl Ord for DataRootInfo {
     fn cmp(&self, other: &Self) -> Ordering {
         self.start_offset
             .cmp(&other.start_offset)
             .then(self.data_size.cmp(&other.data_size))
-            .then(self.data_tree_root.cmp(&other.data_tree_root))
+            .then(self.data_root.cmp(&other.data_root))
     }
 }
 
@@ -410,7 +406,7 @@ mod tests {
         let binding = TxLeafBinding {
             ledger_id: 1,
             tx_id: H256::repeat_byte(2),
-            data_tree_root: H256::repeat_byte(3),
+            data_root: H256::repeat_byte(3),
             data_size: 4,
             prefix_size: 6,
             metadata_format: 7,
@@ -455,7 +451,7 @@ mod tests {
         let info = |start_offset: i32, data_size: u64| DataRootInfo {
             start_offset: RelativeChunkOffset(start_offset),
             data_size,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         };
         let mut infos = vec![info(5, 9), info(5, 3), info(2, 7), info(5, 9)];
         infos.sort_unstable();

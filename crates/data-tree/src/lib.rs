@@ -47,7 +47,7 @@ pub use range::segment_range_proof_from_chunk_proofs;
 pub use shape::depth;
 pub use tx_root::{TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset};
 pub use types::{
-    ChunkKey, DataCommitment, DataPath, DataTreeRoot, HASH_SIZE, IngressPath, IngressRangeWitness,
+    ChunkKey, DataCommitment, DataPath, DataRoot, HASH_SIZE, IngressPath, IngressRangeWitness,
     IngressRoot, NodeHash, SizeWitness,
 };
 pub use verify::{

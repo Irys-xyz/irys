@@ -200,8 +200,8 @@ impl<'a> Claim<'a> {
             chunk_count: geometry.chunk_count(data_size).unwrap(),
             chunk_index,
             segment_index,
-            // the data commitment re-derived from `data_tree_root(n)` and `n'` (spec §9).
-            commitment: data_commitment(geometry, &tree.data_tree_root(), data_size),
+            // the data commitment re-derived from `data_root(n)` and `n'` (spec §9).
+            commitment: data_commitment(geometry, &tree.data_root(), data_size),
         }
     }
 
@@ -303,7 +303,7 @@ impl<'a> Claim<'a> {
         chunk_siblings: &[u8],
     ) -> bool {
         let honest_leaf = tree.chunk_leaf(honest_chunk_index).unwrap();
-        let honest_root = NodeHash::from(*tree.data_tree_root().as_bytes());
+        let honest_root = NodeHash::from(*tree.data_root().as_bytes());
         climb(
             honest_leaf,
             self.chunk_index,

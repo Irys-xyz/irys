@@ -11,7 +11,7 @@ use irys_actors::test_helpers::build_test_service_senders;
 use irys_actors::{BlockProdStrategy as _, ProductionStrategy};
 use irys_chain::IrysNodeCtx;
 use irys_domain::{EmaSnapshot, EpochSnapshot, StakeEntry};
-use irys_types::DataTreeRoot;
+use irys_types::DataRoot;
 use irys_types::{
     Base64, BoundedFee, CommitmentStatus, CommitmentTransaction, Compact as _, Config,
     ConsensusOptions, DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List,
@@ -180,13 +180,19 @@ async fn publish_ledger_proof_fields_have_one_canonical_form() -> Result<()> {
         .expect("the producer writes N on an empty Publish ledger");
     ctx.prevalidate(&ctx.block).await?;
 
-    // An empty Publish ledger does not pin the count: released producers wrote
-    // the configured N there without the stake clamp.
+    // Fission pins even an empty Publish ledger to exactly Some(N), so there is
+    // only one canonical encoding of the stake-clamped count.
     for count in [None, Some(required_proof_count + 1)] {
         let mut header = (**ctx.block.header()).clone();
         header.data_ledgers[DataLedger::Publish].required_proof_count = count;
         let block = ctx.reseal_header(header)?;
-        ctx.prevalidate(&block).await?;
+        assert_eq!(
+            ctx.prevalidate(&block).await,
+            Err(PreValidationError::IngressProofCountMismatch {
+                expected: usize::from(required_proof_count),
+                actual: count.map_or(0, usize::from),
+            })
+        );
     }
 
     let mut header = (**ctx.block.header()).clone();
@@ -202,7 +208,7 @@ async fn publish_ledger_proof_fields_have_one_canonical_form() -> Result<()> {
 
     let consensus = ctx.config.consensus_config();
     let mut tx = DataTransactionHeader::new(&consensus);
-    tx.data_tree_root = DataTreeRoot(H256::repeat_byte(0x51));
+    tx.data_root = DataRoot(H256::repeat_byte(0x51));
     tx.data_size = 1;
     tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
     tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
@@ -242,7 +248,7 @@ fn mock_data_txs(count: usize) -> Vec<DataTransactionHeader> {
         .map(|i| {
             let mut tx = DataTransactionHeader::new(&consensus);
             // Make each transaction unique by setting different data_root
-            tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(i as u64));
+            tx.data_root = DataRoot(H256::from_low_u64_be(i as u64));
             tx.sign(&signer).expect("Failed to sign test transaction")
         })
         .collect()
@@ -312,7 +318,7 @@ fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<Sealed
     for tx_index in 0..TX_COUNT {
         let mut tx = DataTransactionHeader::new(consensus);
         tx.anchor = ctx.parent_block.block_hash;
-        tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(tx_index as u64 + 1));
+        tx.data_root = DataRoot(H256::from_low_u64_be(tx_index as u64 + 1));
         tx.data_size = data_size;
         tx.ledger_id = DataLedger::Submit as u32;
         let term_fee = config.required_term_fee_at(
@@ -338,7 +344,7 @@ fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<Sealed
                 proofs.push(generate_ingress_proof_from_root(
                     signer,
                     tx.id,
-                    tx.data_tree_root,
+                    tx.data_root,
                     tx.data_size,
                     u32::try_from(chunk_start)?,
                     u32::try_from(chunk_end)?,
@@ -656,7 +662,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let consensus = ctx.config.consensus_config();
 
         let mut tx = DataTransactionHeader::new(&consensus);
-        tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(0x0CE_CAFE_u64));
+        tx.data_root = DataRoot(H256::from_low_u64_be(0x0CE_CAFE_u64));
         tx.data_size = 1;
         tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
         tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
@@ -1105,7 +1111,7 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
     // Run LAST because it adds `bad_block` to `block_tree_guard`.
     {
         let mut bad_tx = DataTransactionHeader::new(&ctx.config.consensus_config());
-        bad_tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(42));
+        bad_tx.data_root = DataRoot(H256::from_low_u64_be(42));
         bad_tx.data_size = 0;
         bad_tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
         bad_tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
@@ -1294,7 +1300,7 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
                 Some(IngressProofsList(vec![generate_ingress_proof_from_root(
                     &ctx_ref.config.signer(),
                     tx.id,
-                    tx.data_tree_root,
+                    tx.data_root,
                     tx.data_size,
                     0,
                     1,
@@ -1377,7 +1383,7 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
     // Case 1: Reject doubly-published tx via canonical-DB fallback (prior at height 1)
     {
         let mut tx = DataTransactionHeader::new(&ctx.config.consensus_config());
-        tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(0x517A_1EBA_DD15));
+        tx.data_root = DataRoot(H256::from_low_u64_be(0x517A_1EBA_DD15));
         tx.data_size = 1;
         tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
         tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
@@ -1425,7 +1431,7 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
     // Case 2: Accept publish when stranded `promoted_height` hint is stripped
     {
         let mut tx = DataTransactionHeader::new(&ctx.config.consensus_config());
-        tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(0xDEAD_BEEF_C0DE));
+        tx.data_root = DataRoot(H256::from_low_u64_be(0xDEAD_BEEF_C0DE));
         tx.data_size = 1;
         tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
         tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));
@@ -1495,7 +1501,7 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
     // Case 3: Ignore content-verified row inside the by-hash walk window (height 2)
     {
         let mut tx = DataTransactionHeader::new(&ctx.config.consensus_config());
-        tx.data_tree_root = DataTreeRoot(H256::from_low_u64_be(0x011D_E1DE_5EED));
+        tx.data_root = DataRoot(H256::from_low_u64_be(0x011D_E1DE_5EED));
         tx.data_size = 1;
         tx.term_fee = BoundedFee::from_u64(1_000_000_000_000_000_000);
         tx.perm_fee = Some(BoundedFee::from_u64(1_000_000_000_000_000_000));

@@ -114,7 +114,7 @@ impl ApiClientExt for IrysApiClient {
             let data = data?;
             let tx_offset = TxChunkOffset::from(std::convert::TryInto::<u32>::try_into(idx)?);
             let unpacked_chunk = UnpackedChunk {
-                data_tree_root: tx.header.data_tree_root,
+                data_root: tx.header.data_root,
                 data_size: tx.header.data_size,
                 data_path: tx.chunk_proof(tx_offset)?,
                 bytes: Base64(data),

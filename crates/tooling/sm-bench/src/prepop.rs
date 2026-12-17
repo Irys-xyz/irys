@@ -2,7 +2,7 @@
 //!
 //! Keys are `sha256("irys-sm-bench-prepop-v2" || index)`. One tx path covers 32
 //! chunk rows. Puts are idempotent. The counter in `bench-prepop.json` advances
-//! only after a commit. One data root keeps one data size: a count that ends
+//! only after a commit. One data commitment keeps one data size: a count that ends
 //! inside a tx is final, and a batch that would write a different size for a
 //! stored root is refused. No `PendingBodyMigrationsByOffset` rows are written:
 //! those are a work backlog, not index bulk.
@@ -18,8 +18,7 @@ use irys_database::tx_path_derive::tx_path_hash;
 use irys_domain::StorageModule;
 use irys_types::data_tree::{Geometry, TxRootTree};
 use irys_types::{
-    DataTransactionHeader, DataTreeRoot, H256, PartitionChunkOffset, RelativeChunkOffset,
-    hash_sha256,
+    DataRoot, DataTransactionHeader, H256, PartitionChunkOffset, RelativeChunkOffset, hash_sha256,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,7 +58,7 @@ pub(crate) fn prepopulate(
     let geometry = module.config.data_tree_geometry();
     // MDBX appends a DataRootInfo when the data_size differs. A count that
     // already ends inside a tx must not grow: that write would store a second
-    // size for the same data root. The same count replays equal infos.
+    // size for the same data commitment. The same count replays equal infos.
     if done < target && !done.is_multiple_of(TX_CHUNKS) {
         return Err(eyre!(
             "refusing to grow --prepopulate-index from {done} to {target}: {done} ends inside a tx, and a larger count would store a second data size for that data root"
@@ -118,7 +117,7 @@ fn write_batch(
         let data_size = chunk_count.saturating_mul(crate::guard::CHUNK_SIZE);
         let mut header = DataTransactionHeader::default();
         header.id = H256(tx_hash);
-        header.data_tree_root = DataTreeRoot(data_root);
+        header.data_root = DataRoot(data_root);
         header.data_size = data_size;
         let binding = TxLeafBinding::from_header(0, &header);
         let data_commitment = binding.data_commitment(geometry);
@@ -142,7 +141,7 @@ fn write_batch(
             &DataRootInfo {
                 start_offset: RelativeChunkOffset(start_i32),
                 data_size,
-                data_tree_root: DataTreeRoot(data_root),
+                data_root: DataRoot(data_root),
             },
         )?;
         let mut chunk = tx_start.max(from);
@@ -223,7 +222,7 @@ fn stored_size_conflict(module: &StorageModule, from: u64, to: u64) -> eyre::Res
         let tx_start = tx_index * TX_CHUNKS;
         let tx_end = tx_start.saturating_add(TX_CHUNKS - 1).min(to - 1);
         let written = (tx_end - tx_start + 1).saturating_mul(crate::guard::CHUNK_SIZE);
-        let root = DataTreeRoot(H256::from(keyed(b"tx", tx_index)));
+        let root = DataRoot(H256::from(keyed(b"tx", tx_index)));
         let start = PartitionChunkOffset::from(
             u32::try_from(tx_start).map_err(|_| eyre!("prepop offset exceeds u32"))?,
         );
@@ -316,7 +315,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("infos for tx {tx_index}: {error:#}"))
             .into_iter()
             .flat_map(|(_, infos)| infos.0)
-            .filter(|info| info.data_tree_root.0 == root)
+            .filter(|info| info.data_root.0 == root)
             .map(|info| (info.start_offset.0, info.data_size))
             .collect();
         pairs.sort_unstable();
@@ -326,7 +325,7 @@ mod tests {
     #[test]
     fn extend_past_a_short_final_tx_keeps_one_data_size() {
         // Breaks if a later count rewrites the short tx with a larger data_size.
-        // MDBX appends that info, so the data root then has two sizes.
+        // MDBX appends that info, so the data commitment then has two sizes.
         let tmp = TempDirBuilder::new().prefix("sm-prepop-extend-").build();
         let root = tmp.path().join("loadtest");
         let chunks = u32::try_from(TX_CHUNKS.saturating_mul(2)).unwrap();

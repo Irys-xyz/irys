@@ -63,6 +63,7 @@ use irys_types::{
 };
 use irys_types::{
     HandshakeRequest, HandshakeRequestV2, Interval, PartitionChunkOffset, ProtocolVersion,
+    partition_resize::PartitionGeometry,
 };
 use irys_vdf::compute_step_checkpoints;
 use irys_vdf::state::VdfStateReadonly;
@@ -228,6 +229,7 @@ pub async fn capacity_chunk_solution(
     partition_hash: H256,
     vdf_steps_guard: VdfStateReadonly,
     config: &Config,
+    geometry: PartitionGeometry,
     difficulty: U256,
     reset_seed: H256,
 ) -> SolutionContext {
@@ -268,16 +270,15 @@ pub async fn capacity_chunk_solution(
         // Determine recall range for this step
         let recall_range_idx = block_validation::get_recall_range(
             current_step,
-            &config.consensus,
+            geometry,
             &vdf_steps_guard,
             &partition_hash,
         )
         .expect("valid recall range");
 
         // Try each chunk within the recall range window
-        for local_idx in 0..config.consensus.num_chunks_in_recall_range {
-            let offset_u64 =
-                (recall_range_idx as u64) * config.consensus.num_chunks_in_recall_range + local_idx;
+        for local_idx in 0..geometry.recall_chunks {
+            let offset_u64 = (recall_range_idx as u64) * geometry.recall_chunks + local_idx;
             let partition_chunk_offset: u32 = offset_u64 as u32;
 
             // Compute the PoA chunk for this offset
@@ -340,12 +341,12 @@ pub async fn capacity_chunk_solution(
         .expect("steps available for fallback");
     let recall_range_idx = block_validation::get_recall_range(
         current_step,
-        &config.consensus,
+        geometry,
         &vdf_steps_guard,
         &partition_hash,
     )
     .expect("valid recall range");
-    let offset_u64 = (recall_range_idx as u64) * config.consensus.num_chunks_in_recall_range;
+    let offset_u64 = (recall_range_idx as u64) * geometry.recall_chunks;
     let partition_chunk_offset: u32 = offset_u64 as u32;
 
     let mut entropy_chunk = Vec::<u8>::with_capacity(config.consensus.chunk_size as usize);
@@ -3122,7 +3123,7 @@ impl IrysNodeTest<IrysNodeCtx> {
                         .chunk_size;
                     let expected_chunks = tx_header.data_size.div_ceil(chunk_size);
                     for i in 0..expected_chunks {
-                        // Read chunk directly from sender's DB cache by data_root + tx-relative offset
+                        // Read chunk directly from sender's DB cache by data_commitment + tx-relative offset
                         let tx_chunk_offset = irys_types::TxChunkOffset::from(i as u32);
                         let cached = self.node_ctx.db.view_cache_eyre(|tx| {
                             irys_database::cached_chunk_by_chunk_offset(
@@ -3136,7 +3137,7 @@ impl IrysNodeTest<IrysNodeCtx> {
                             && let Some(bytes) = cached_chunk.chunk
                         {
                             let unpacked = irys_types::UnpackedChunk {
-                                data_tree_root: tx_header.data_tree_root,
+                                data_root: tx_header.data_root,
                                 data_size: tx_header.data_size,
                                 data_path: irys_types::Base64(cached_chunk.data_path.0.clone()),
                                 bytes,
@@ -3336,7 +3337,7 @@ impl IrysNodeTest<IrysNodeCtx> {
         chunks: &[[u8; 32]],
     ) -> (reqwest::StatusCode, String) {
         let chunk = UnpackedChunk {
-            data_tree_root: tx.header.data_tree_root,
+            data_root: tx.header.data_root,
             data_size: tx.header.data_size,
             data_path: tx
                 .chunk_proof(TxChunkOffset::from(u32::try_from(chunk_index).unwrap()))
@@ -3371,14 +3372,14 @@ impl IrysNodeTest<IrysNodeCtx> {
         debug!("chunk_index: {:?}", chunk_index);
         assert_eq!(status, reqwest::StatusCode::OK);
         let offset = TxChunkOffset::from(u32::try_from(chunk_index).expect("chunk index fits u32"));
-        self.wait_until_chunk_accepted(tx.header.data_tree_root, tx.header.data_size, offset, 10)
+        self.wait_until_chunk_accepted(tx.header.data_root, tx.header.data_size, offset, 10)
             .await
             .expect("chunk accepted after POST /v1/chunk 200");
     }
 
     pub async fn wait_until_chunk_accepted(
         &self,
-        data_root: irys_types::DataTreeRoot,
+        data_root: irys_types::DataRoot,
         data_size: u64,
         tx_offset: TxChunkOffset,
         timeout_secs: usize,
@@ -4304,6 +4305,13 @@ pub async fn solution_context_for_miner_partition(
     partition_hash: H256,
 ) -> Result<SolutionContext, eyre::Error> {
     let prev_block = max_difficulty_block(node_ctx)?;
+    // The producer checks the recall range against the parent's epoch geometry.
+    let geometry = node_ctx
+        .block_tree_guard
+        .read()
+        .get_epoch_snapshot(&prev_block.block_hash)
+        .ok_or_else(|| eyre!("Parent epoch snapshot not found in block tree"))?
+        .geometry();
     let vdf_steps_guard = node_ctx.vdf_steps_guard.clone();
     let was_vdf_enabled = node_ctx.vdf_controller.is_enabled();
     if !was_vdf_enabled {
@@ -4314,6 +4322,7 @@ pub async fn solution_context_for_miner_partition(
         partition_hash,
         vdf_steps_guard.clone(),
         &node_ctx.config,
+        geometry,
         prev_block.diff,
         prev_block.vdf_limiter_info.next_seed,
     )
@@ -4769,7 +4778,7 @@ pub async fn post_chunk<T, B>(
     T: Service<actix_http::Request, Response = ServiceResponse<B>, Error = actix_web::Error>,
 {
     let chunk = UnpackedChunk {
-        data_tree_root: tx.header.data_tree_root,
+        data_root: tx.header.data_root,
         data_size: tx.header.data_size,
         data_path: tx
             .chunk_proof(TxChunkOffset::from(u32::try_from(chunk_index).unwrap()))
@@ -5065,7 +5074,7 @@ mod time_mode_tests {
     fn promoted_status_satisfies_an_ingress_proof_wait() {
         let status = irys_api_server::routes::tx::IngressStatus {
             tx_id: irys_types::H256::random(),
-            data_tree_root: irys_types::DataTreeRoot::default(),
+            data_root: irys_types::DataRoot::default(),
             as_of_block_height: 7,
             as_of_block_hash: irys_types::H256::random(),
             promotion_height: Some(7),

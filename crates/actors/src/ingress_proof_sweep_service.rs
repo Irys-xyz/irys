@@ -875,7 +875,7 @@ impl IngressProofSweepService {
                 resolved_tip_height: latest_height,
                 tx_id,
                 data_commitment,
-                data_tree_root: cached.data_tree_root,
+                data_root: cached.data_root,
                 data_size: cached.data_size,
                 chunk_start: start,
                 chunk_end: end,
@@ -1464,7 +1464,7 @@ struct BuildRequest {
     resolved_tip_height: u64,
     tx_id: H256,
     data_commitment: DataCommitment,
-    data_tree_root: irys_types::DataTreeRoot,
+    data_root: irys_types::DataRoot,
     data_size: u64,
     chunk_start: u32,
     chunk_end: u32,
@@ -1573,7 +1573,7 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
                 generation_state.remember_finished_ingress_root(
                     request.tx_id,
                     request.data_commitment,
-                    request.data_tree_root,
+                    request.data_root,
                     request.data_size,
                     request.chunk_start,
                     request.chunk_end,
@@ -1589,7 +1589,7 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
     let proof = generate_ingress_proof_from_root(
         &signer,
         request.tx_id,
-        request.data_tree_root,
+        request.data_root,
         request.data_size,
         request.chunk_start,
         request.chunk_end,
@@ -1665,7 +1665,7 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
             generation_state.remember_finished_ingress_root(
                 request.tx_id,
                 request.data_commitment,
-                request.data_tree_root,
+                request.data_root,
                 request.data_size,
                 request.chunk_start,
                 request.chunk_end,
@@ -1793,7 +1793,7 @@ fn reusable_ingress_root(
     if let Some(root) = generation_state.finished_ingress_root(
         request.tx_id,
         request.data_commitment,
-        request.data_tree_root,
+        request.data_root,
         request.data_size,
         request.chunk_start,
         request.chunk_end,
@@ -1805,7 +1805,7 @@ fn reusable_ingress_root(
         let Some(cached) = tx.get::<CachedDataRoots>(request.data_commitment)? else {
             return Ok(None);
         };
-        if cached.data_tree_root != request.data_tree_root
+        if cached.data_root != request.data_root
             || cached.data_size != request.data_size
             || !cached.txid_set.contains(&request.tx_id)
         {
@@ -1820,7 +1820,7 @@ fn reusable_ingress_root(
             }
             for compact in ingress_proofs_by_tx_signer(tx, tx_id, signer)? {
                 let proof = compact.proof.clone();
-                if proof.data_tree_root == request.data_tree_root
+                if proof.data_root == request.data_root
                     && proof.data_size == request.data_size
                     && proof.chunk_start == request.chunk_start
                     && proof.chunk_end == request.chunk_end
@@ -1846,7 +1846,7 @@ fn revalidate_build_request(request: &mut BuildRequest) -> eyre::Result<BuildRea
         .ok_or_else(|| eyre::eyre!("cached data root was removed"))?;
     eyre::ensure!(
         cached.txid_set.contains(&request.tx_id)
-            && cached.data_tree_root == request.data_tree_root
+            && cached.data_root == request.data_root
             && cached.data_size == request.data_size,
         "cached data root no longer matches the transaction"
     );
@@ -2108,11 +2108,11 @@ mod tests {
     };
     use irys_testing_utils::{IrysBlockHeaderTestExt as _, TempDirBuilder, new_mock_signed_header};
     use irys_types::{
-        Base64, BlockTransactions, CommitmentStatus, DataLedger, DataTransactionHeader,
+        Base64, BlockTransactions, CommitmentStatus, DataLedger, DataRoot, DataTransactionHeader,
         DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionLedger,
-        DataTransactionMetadata, DataTreeRoot, H256List, LedgerChunkOffset, LedgerChunkRange,
-        NodeConfig, SealedBlock, U256, UnixTimestamp, UnpackedChunk,
-        partition::PartitionAssignment, partition_chunk_offset_ie,
+        DataTransactionMetadata, H256List, LedgerChunkOffset, LedgerChunkRange, NodeConfig,
+        SealedBlock, U256, UnixTimestamp, UnpackedChunk, partition::PartitionAssignment,
+        partition_chunk_offset_ie,
     };
     use std::sync::RwLock;
 
@@ -2233,10 +2233,10 @@ mod tests {
             end: u32,
         ) -> eyre::Result<(DataCommitment, irys_database::db_cache::CachedDataRoot)> {
             let data_size = u64::from(chunk_count) * self.service.config.consensus.chunk_size;
-            let data_tree_root = DataTreeRoot(H256::random());
+            let data_root = DataRoot(H256::random());
             let data_commitment = irys_types::data_tree::data_commitment(
                 &self.service.config.data_tree_geometry(),
-                data_tree_root,
+                data_root,
                 data_size,
             );
             let cached = irys_database::db_cache::CachedDataRoot {
@@ -2245,7 +2245,7 @@ mod tests {
                 block_set: vec![self.anchor],
                 expiry_height: None,
                 cached_at: UnixTimestamp::now()?,
-                data_tree_root,
+                data_root,
             };
             let address = self.service.config.irys_signer().address();
             self.service.db.update_cache_eyre(|tx| {
@@ -2254,7 +2254,7 @@ mod tests {
                     irys_database::cache_chunk(
                         tx,
                         &UnpackedChunk {
-                            data_tree_root,
+                            data_root,
                             data_size,
                             data_path: Base64::default(),
                             bytes: Base64(vec![u8::try_from(offset).unwrap_or(0); 32]),
@@ -2291,7 +2291,7 @@ mod tests {
                     irys_database::cache_chunk(
                         tx,
                         &UnpackedChunk {
-                            data_tree_root: cached.data_tree_root,
+                            data_root: cached.data_root,
                             data_size: cached.data_size,
                             data_path: Base64::default(),
                             bytes: Base64(vec![u8::try_from(offset).unwrap_or(0); 32]),
@@ -2325,7 +2325,7 @@ mod tests {
         ) -> eyre::Result<IngressProof> {
             let mut proof = IngressProof::default();
             proof.tx_id = cached.txid_set[0];
-            proof.data_tree_root = cached.data_tree_root;
+            proof.data_root = cached.data_root;
             proof.data_size = cached.data_size;
             proof.chunk_start = chunk_start;
             proof.chunk_end = chunk_end;
@@ -2380,7 +2380,7 @@ mod tests {
                 resolved_tip_height,
                 tx_id: cached.txid_set[0],
                 data_commitment,
-                data_tree_root: cached.data_tree_root,
+                data_root: cached.data_root,
                 data_size: cached.data_size,
                 chunk_start,
                 chunk_end,
@@ -2581,13 +2581,13 @@ mod tests {
                 self.service.config.data_tree_geometry(),
                 &chunks.concat(),
             )?;
-            let data_tree_root = DataTreeRoot(H256(*tree.data_tree_root().as_bytes()));
+            let data_root = DataRoot(H256(*tree.data_root().as_bytes()));
             let data_paths = (0..tree.chunk_count())
                 .map(|chunk_index| tree.chunk_proof(chunk_index))
                 .collect::<Result<Vec<_>, _>>()?;
             let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                 tx: DataTransactionHeaderV1 {
-                    data_tree_root,
+                    data_root,
                     data_size,
                     ..Default::default()
                 },
@@ -2653,7 +2653,7 @@ mod tests {
                 ));
                 module.force_sync_pending_chunks()?;
                 module.write_data_chunk(&UnpackedChunk {
-                    data_tree_root,
+                    data_root,
                     data_size,
                     data_path: Base64(data_paths[id].clone().into_bytes()),
                     bytes: Base64(chunks[id].clone()),
@@ -2670,7 +2670,7 @@ mod tests {
                 block_set: vec![self.anchor],
                 expiry_height: None,
                 cached_at: UnixTimestamp::now()?,
-                data_tree_root,
+                data_root,
             };
             self.service.db.update_cache_eyre(|tx| {
                 tx.put::<CachedDataRoots>(data_commitment, cached.clone())?;
@@ -2865,7 +2865,7 @@ mod tests {
             block_set: vec![fixture.anchor],
             expiry_height: None,
             cached_at: UnixTimestamp::now()?,
-            data_tree_root: DataTreeRoot(H256::random()),
+            data_root: DataRoot(H256::random()),
         };
         fixture.service.db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(commitment, cached)?;
@@ -5133,7 +5133,7 @@ mod tests {
         crate::chunk_ingress_service::ingress_proofs::set_store_tip_sample_hook(move || {
             let mut proof = IngressProof::default();
             proof.tx_id = cached_proof.txid_set[0];
-            proof.data_tree_root = cached_proof.data_tree_root;
+            proof.data_root = cached_proof.data_root;
             proof.data_size = cached_proof.data_size;
             proof.chunk_start = 0;
             proof.chunk_end = 2;

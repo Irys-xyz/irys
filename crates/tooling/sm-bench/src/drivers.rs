@@ -25,7 +25,7 @@
 //! next commit while those chunks are paced. Production indexes on the chunk
 //! migration service and writes bodies on another task.
 
-use irys_types::{DataCommitment, DataTreeRoot};
+use irys_types::{DataCommitment, DataRoot};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -701,7 +701,7 @@ struct BuiltTx {
 fn bench_commitment(io: &BenchIo, root: H256, data_size: u64) -> DataCommitment {
     irys_types::data_tree::data_commitment(
         &io.module.config.data_tree_geometry(),
-        DataTreeRoot(root),
+        DataRoot(root),
         data_size,
     )
 }
@@ -710,7 +710,7 @@ fn build_tx(tag: &[u8], start: u32, chunks: u32, chunk_size: u64) -> BuiltTx {
     let root = keyed(tag, u64::from(start));
     let data_size = u64::from(chunks).saturating_mul(chunk_size);
     let mut header = DataTransactionHeader::default();
-    header.data_tree_root = DataTreeRoot(root);
+    header.data_root = DataRoot(root);
     header.data_size = data_size;
     let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
         header.ledger_id,
@@ -816,7 +816,7 @@ impl Drop for Prefetch {
 }
 
 /// Drop an indexed tx the generator will not write. The body-migration row is
-/// removed. The data-root and tx-path rows from that commit stay.
+/// removed. The data-commitment and tx-path rows from that commit stay.
 async fn undo_prefetch(io: &BenchIo, task: Prefetch) {
     let prepared = match task.join().await {
         Ok(prepared) => prepared,
@@ -879,7 +879,7 @@ fn unpacked(root: H256, data_size: u64, tx_offset: u32, chunk_size: u64) -> Unpa
     data_path.extend_from_slice(&hash_sha256(&keyed));
     data_path.extend_from_slice(&root.0);
     UnpackedChunk {
-        data_tree_root: DataTreeRoot(root),
+        data_root: DataRoot(root),
         data_size,
         data_path: Base64(data_path),
         bytes: Base64(vec![0x5A; usize::try_from(chunk_size).unwrap_or(0)]),

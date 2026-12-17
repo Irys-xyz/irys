@@ -317,7 +317,7 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
     let size = verify_size(
         &geometry,
         &input.commitment,
-        &input.data_tree_root,
+        &input.data_root,
         input.data_size,
     );
     assert!(

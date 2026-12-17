@@ -1,6 +1,6 @@
 use crate::utils::IrysNodeTest;
 use irys_database::db::{DatabaseProviderCacheExt as _, IrysDatabaseExt as _};
-use irys_types::DataTreeRoot;
+use irys_types::DataRoot;
 use irys_types::ingress::generate_ingress_proof;
 use irys_types::{
     DataTransactionHeader, DataTransactionHeaderV1, H256, IrysTransactionCommon as _, NodeConfig,
@@ -92,7 +92,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     let data_root_1 = signer_a
         .create_transaction(data_bytes_1.clone(), anchor)?
         .header
-        .data_tree_root
+        .data_root
         .0;
 
     let data_tx_1 = DataTransactionHeader::V1(irys_types::DataTransactionHeaderV1WithMetadata {
@@ -100,7 +100,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
             id: H256::zero(),
             anchor,
             signer: signer_a.address(),
-            data_tree_root: DataTreeRoot(data_root_1),
+            data_root: DataRoot(data_root_1),
             data_size: data_bytes_1.len() as u64,
             prefix_size: 0,
             term_fee: U256::from(1000).into(),
@@ -119,7 +119,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     let proof_1a1 = generate_ingress_proof(
         &signer_a,
         data_tx_1.id,
-        data_tx_1.data_tree_root,
+        data_tx_1.data_root,
         data_tx_1.data_size,
         0,
         geometry.chunk_count(data_tx_1.data_size)?,
@@ -130,7 +130,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     let proof_1a2 = generate_ingress_proof(
         &signer_a,
         data_tx_1.id,
-        data_tx_1.data_tree_root,
+        data_tx_1.data_root,
         data_tx_1.data_size,
         0,
         geometry.chunk_count(data_tx_1.data_size)?,
@@ -141,7 +141,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     let proof_1b = generate_ingress_proof(
         &signer_b,
         data_tx_1.id,
-        data_tx_1.data_tree_root,
+        data_tx_1.data_root,
         data_tx_1.data_size,
         0,
         geometry.chunk_count(data_tx_1.data_size)?,
@@ -155,7 +155,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     let data_root_2 = signer_a
         .create_transaction(data_bytes_2.clone(), anchor)?
         .header
-        .data_tree_root
+        .data_root
         .0;
     assert_ne!(data_root_1, data_root_2);
 
@@ -164,7 +164,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
             id: H256::zero(),
             anchor,
             signer: signer_a.address(),
-            data_tree_root: DataTreeRoot(data_root_2),
+            data_root: DataRoot(data_root_2),
             data_size: data_bytes_2.len() as u64,
             prefix_size: 0,
             term_fee: U256::from(1000).into(),
@@ -181,7 +181,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     let proof_2a = generate_ingress_proof(
         &signer_a,
         data_tx_2.id,
-        data_tx_2.data_tree_root,
+        data_tx_2.data_root,
         data_tx_2.data_size,
         0,
         geometry.chunk_count(data_tx_2.data_size)?,
@@ -192,7 +192,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
     let proof_2b = generate_ingress_proof(
         &signer_b,
         data_tx_2.id,
-        data_tx_2.data_tree_root,
+        data_tx_2.data_root,
         data_tx_2.data_size,
         0,
         geometry.chunk_count(data_tx_2.data_size)?,
@@ -445,7 +445,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
             generate_ingress_proof(
                 &signer_a,
                 data_tx_1.id,
-                data_tx_1.data_tree_root,
+                data_tx_1.data_root,
                 data_tx_1.data_size,
                 0,
                 2,
@@ -456,7 +456,7 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
             generate_ingress_proof(
                 &signer_a,
                 data_tx_1.id,
-                data_tx_1.data_tree_root,
+                data_tx_1.data_root,
                 data_tx_1.data_size,
                 1,
                 2,

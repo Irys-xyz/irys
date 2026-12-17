@@ -1,7 +1,7 @@
 //! Node-side data tree identifiers and the one seam to the `irys-data-tree`
 //! crate.
 //!
-//! Geometry binding: a data transaction header signs `data_tree_root` and
+//! Geometry binding: a data transaction header signs `data_root` and
 //! `data_size`, not the geometry. The geometry is trusted input: the node
 //! takes it from the consensus configuration. An unchanged proof, or a
 //! commitment already anchored under the correct geometry, fails under
@@ -131,11 +131,11 @@ macro_rules! h256_newtype {
 
 h256_newtype!(
     /// Merkle root of a data transaction's chunk tree. Signed in the header.
-    DataTreeRoot,
-    irys_data_tree::DataTreeRoot
+    DataRoot,
+    irys_data_tree::DataRoot
 );
 h256_newtype!(
-    /// Binds a [`DataTreeRoot`] to the `data_size` and geometry it was built for.
+    /// Binds a [`DataRoot`] to the `data_size` and geometry it was built for.
     /// Keys the data caches, and chunk storage.
     DataCommitment,
     irys_data_tree::DataCommitment
@@ -151,13 +151,9 @@ h256_newtype!(
     irys_data_tree::IngressRoot
 );
 
-/// The commitment for `data_tree_root` and `data_size` under `geometry`.
-pub fn data_commitment(
-    geometry: &Geometry,
-    data_tree_root: DataTreeRoot,
-    data_size: u64,
-) -> DataCommitment {
-    irys_data_tree::data_commitment(geometry, &data_tree_root.into(), data_size).into()
+/// The commitment for `data_root` and `data_size` under `geometry`.
+pub fn data_commitment(geometry: &Geometry, data_root: DataRoot, data_size: u64) -> DataCommitment {
+    irys_data_tree::data_commitment(geometry, &data_root.into(), data_size).into()
 }
 
 /// The key of chunk `chunk_index` under `data_commitment`.
@@ -260,7 +256,7 @@ mod tests {
     #[test]
     fn every_encoding_equals_the_h256_encoding() {
         let hash = H256::random();
-        assert_encodes_like_h256!(DataTreeRoot(hash), hash);
+        assert_encodes_like_h256!(DataRoot(hash), hash);
         assert_encodes_like_h256!(DataCommitment(hash), hash);
         assert_encodes_like_h256!(ChunkKey(hash), hash);
         assert_encodes_like_h256!(IngressRoot(hash), hash);
@@ -269,7 +265,7 @@ mod tests {
     #[test]
     fn data_commitment_equals_the_crate() {
         let geometry = Geometry::TESTING;
-        let root = DataTreeRoot(H256::random());
+        let root = DataRoot(H256::random());
         let expected = irys_data_tree::data_commitment(&geometry, &root.into(), 96);
         assert_eq!(
             irys_data_tree::DataCommitment::from(data_commitment(&geometry, root, 96)),
@@ -344,7 +340,7 @@ mod tests {
         // Use two proofs to test a proof mismatch.
         let data: Vec<u8> = (0..data_size).map(|byte| byte as u8).collect();
         let tx = signer.create_transaction(data, H256::zero()).unwrap();
-        let root = tx.header.data_tree_root;
+        let root = tx.header.data_root;
         let commitment = data_commitment(&geometry, root, data_size);
         let chunk = &tx.data_chunks().unwrap()[0];
         let proof = tx.chunk_proof(TxChunkOffset(0)).unwrap().0;
@@ -398,7 +394,7 @@ mod tests {
         assert_eq!(
             verify_data_chunk(
                 &geometry,
-                data_commitment(&geometry, DataTreeRoot(H256::random()), data_size),
+                data_commitment(&geometry, DataRoot(H256::random()), data_size),
                 data_size,
                 TxChunkOffset(0),
                 &chunk.bytes.0,
@@ -441,7 +437,7 @@ mod tests {
     proptest! {
         #[test]
         fn each_newtype_round_trips_every_codec(bytes in any::<[u8; 32]>()) {
-            assert_round_trips_every_codec!(DataTreeRoot, bytes);
+            assert_round_trips_every_codec!(DataRoot, bytes);
             assert_round_trips_every_codec!(DataCommitment, bytes);
             assert_round_trips_every_codec!(ChunkKey, bytes);
         }

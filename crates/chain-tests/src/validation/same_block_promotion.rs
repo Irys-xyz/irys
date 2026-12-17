@@ -155,7 +155,7 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
     let manual_proof = generate_ingress_proof(
         &genesis_signer,
         tx.header.id,
-        tx.header.data_tree_root,
+        tx.header.data_root,
         tx.header.data_size,
         0,
         genesis_config
@@ -173,7 +173,7 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
     let older_proof = generate_ingress_proof(
         &genesis_signer,
         older_tx.header.id,
-        older_tx.header.data_tree_root,
+        older_tx.header.data_root,
         older_tx.header.data_size,
         0,
         genesis_config
@@ -369,7 +369,7 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
     let first_proof = generate_ingress_proof(
         &signer,
         target_tx.header.id,
-        target_tx.header.data_tree_root,
+        target_tx.header.data_root,
         target_tx.header.data_size,
         0,
         6,
@@ -380,7 +380,7 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
     let second_proof = generate_ingress_proof(
         &signer,
         target_tx.header.id,
-        target_tx.header.data_tree_root,
+        target_tx.header.data_root,
         target_tx.header.data_size,
         6,
         10,

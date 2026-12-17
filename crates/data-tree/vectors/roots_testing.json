@@ -1,5 +1,5 @@
 {
-  "description": "Testing-geometry roots (spec §10): chunk_size 32, segments_per_chunk 4. Bytes are mod251, the pattern of the printed root table. The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_tree_root, size_witness, and data_commitment.",
+  "description": "Testing-geometry roots (spec §10): chunk_size 32, segments_per_chunk 4. Bytes are mod251, the pattern of the printed root table. The case holds the chunk roots, the chunk leaves chunk_leaf(c, R_c), data_root, size_witness, and data_commitment.",
   "geometry": {
     "chunk_size": 32,
     "segments_per_chunk": 4
@@ -15,7 +15,7 @@
       "chunk_leaves": [
         "f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382"
       ],
-      "data_tree_root": "f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382",
+      "data_root": "f2a0cb19ccdca6afbfac2fc7896e15749833407363fee574dbd09779fe6a1382",
       "size_witness": "a06ce7bcb7960d32e1e038b45a3015124b11f7fe5cf84809466efe4dc9525b24",
       "data_commitment": "8084dc38e4a1c9f35b41f4d7fc158db71085e1c4086ae1b5b6b1802850f7a5ce"
     },
@@ -29,7 +29,7 @@
       "chunk_leaves": [
         "7892def72f21fd1a39871622c80693a8182b488a2f79b419d91bc33512e26b2c"
       ],
-      "data_tree_root": "7892def72f21fd1a39871622c80693a8182b488a2f79b419d91bc33512e26b2c",
+      "data_root": "7892def72f21fd1a39871622c80693a8182b488a2f79b419d91bc33512e26b2c",
       "size_witness": "5495a5d583c06e9e62dc1ac61caaa29e6bfd88b52f58aa0f147ae0639c6e680e",
       "data_commitment": "2903d1bf3aa938b1edd54138f7443a8ede121ebaeec8ae2b1eb8e7aec5e7027f"
     },
@@ -43,7 +43,7 @@
       "chunk_leaves": [
         "64f7d0c3a015bad3bd0b3e04b83e4cfb80054edbeaf36bef7d791a677c346e6e"
       ],
-      "data_tree_root": "64f7d0c3a015bad3bd0b3e04b83e4cfb80054edbeaf36bef7d791a677c346e6e",
+      "data_root": "64f7d0c3a015bad3bd0b3e04b83e4cfb80054edbeaf36bef7d791a677c346e6e",
       "size_witness": "09c244fce9324ada78fe5d4980068f961a0309bfbc745e4eb0d313f8abc2aad4",
       "data_commitment": "f2c61bcf0914cfacac5059929d9ee85b30a933bd02291f130a9fd27f87f16b8b"
     },
@@ -57,7 +57,7 @@
       "chunk_leaves": [
         "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d"
       ],
-      "data_tree_root": "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
+      "data_root": "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
       "size_witness": "aa42c3899a535f9842a2162e6cf3dbf7f8818a7728d2f52ccd27cac0ee116141",
       "data_commitment": "22bb2ab489fc1ea466f1122832ac23537d4704200616e68207e0f18ff58e2ffa"
     },
@@ -73,7 +73,7 @@
         "4cebbf84774b22e1852979cd98c5c905a07e6f9e99fe5d344824796c9a45bf8d",
         "064ba0f341c791e0aed921211e6f07850ddcee3af61aa5da0a7a2740e71ca383"
       ],
-      "data_tree_root": "92e460157dc6ff6b6932a47d88072910ebf513dc7936158f800cdc15c508be2d",
+      "data_root": "92e460157dc6ff6b6932a47d88072910ebf513dc7936158f800cdc15c508be2d",
       "size_witness": "a7e46c6d0c817da25b36616af318dfe9752d538e5fa28e64c38ed3b881f7e9a0",
       "data_commitment": "2600dbbfde6c127299b6a30f01e6b49172cc4e4999870b354dbb80b7cec93b74"
     },
@@ -93,7 +93,7 @@
         "9f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd3972",
         "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742"
       ],
-      "data_tree_root": "fbe819b8e5a6a056cfd8d4b8243d5c5c6693afea2912bab29f2f7de68729e29b",
+      "data_root": "fbe819b8e5a6a056cfd8d4b8243d5c5c6693afea2912bab29f2f7de68729e29b",
       "size_witness": "2d4039ab06653a999ecb02f62bda0701f15d51c2efb424fe40e05b06c3c4a50d",
       "data_commitment": "8b38e3bba7ec37c9d3b984c223d2c1ee50e1e39c69a9d6d1c74313a5433edb9e"
     },
@@ -115,7 +115,7 @@
         "969863f803d4684c3b1d98e75fa3e18c2298f4dd52504ab459e686c715072310",
         "2c0770894561d52276b99fbe58778eaeb4a42cfd2f5b8cb007117bfa02b8371e"
       ],
-      "data_tree_root": "5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903",
+      "data_root": "5dde742c538c840a0ed31633c454aa9a0a007b8d58d3109eb0cf099ba583a903",
       "size_witness": "9f4109639c712f3cb90424870c8ee04edbc54c65173fe0502409f1339874a372",
       "data_commitment": "b5af0d58668e0e2dcbdefb6363b0cf4e5610e2553475b2acd837f50def867bb0"
     }

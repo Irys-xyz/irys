@@ -24,7 +24,7 @@ For transaction `tx` in `ledger_id`, define:
 entry = tagged_hash("irys/l1/tx-root/v2/tx-entry",
   be32(ledger_id)
   || tx.id[32]
-  || data_tree_root[32]
+  || data_root[32]
   || be64(data_size)
   || be64(prefix_size)
   || u8(metadata_format))
@@ -42,7 +42,7 @@ The data tree already commits to these bytes. The node did not check
 `prefix_hash` against the data. Thus, this field was a second commitment from
 the signer, and it could disagree with the data permanently.
 
-The tx entry binds `data_tree_root`, `data_size`, and `prefix_size`. A
+The tx entry binds `data_root`, `data_size`, and `prefix_size`. A
 transaction receipt proves this entry's inclusion. It does not prove the data
 content. A reader can fetch chunks separately and check them against the data
 tree with their data paths.
@@ -144,7 +144,7 @@ The V5 submodule record stores the inputs of one tx entry:
 
 - `ledger_id`
 - `tx_id`
-- `data_tree_root`
+- `data_root`
 - `data_size`
 - `prefix_size`
 - `metadata_format`
@@ -158,7 +158,7 @@ the stored binding, recomputes this key, and requires a path length of
 `16 + 32*d` for some integer `d`. This local check binds the path record to
 the transaction entry. It does not verify a root, position, or count. PoA
 validation gets these values from trusted block data and checks the full path.
-The node derives `data_commitment` from `data_tree_root` and `data_size` with
+The node derives `data_commitment` from `data_root` and `data_size` with
 the active consensus geometry.
 
 The RocksDB storage-module index does not persist transaction paths. Its

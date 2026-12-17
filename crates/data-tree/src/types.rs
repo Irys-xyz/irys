@@ -179,10 +179,10 @@ hash_id!(
     /// There is no `From<NodeHash>`. The newtypes stop accidental mix-ups in
     /// function signatures. They do not stop a deliberate conversion through
     /// raw bytes, which is a decode, not a proof.
-    DataTreeRoot
+    DataRoot
 );
 
-impl DataTreeRoot {
+impl DataRoot {
     pub(crate) const fn from_hash(hash: NodeHash) -> Self {
         Self(*hash.as_bytes())
     }
@@ -201,7 +201,7 @@ hash_id!(
     /// Verify a chunk or a segment only against an anchored commitment (spec §6).
     /// An anchored commitment is one taken from a source the verifier already
     /// trusts, for example a signature-checked header, and never one re-derived
-    /// from an unauthenticated `(data_tree_root, data_size)`. A commitment derived
+    /// from an unauthenticated `(data_root, data_size)`. A commitment derived
     /// that way, under a chosen geometry, binds nothing. The witness is not a
     /// secret. The attacker chooses the claimed
     /// size (smaller or larger) and the claimed index, and writes

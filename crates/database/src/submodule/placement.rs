@@ -6,8 +6,7 @@
 
 use eyre::eyre;
 use irys_types::{
-    DataCommitment, DataTreeRoot, H256, PartitionChunkOffset, RelativeChunkOffset,
-    data_tree::Geometry,
+    DataCommitment, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset, data_tree::Geometry,
 };
 
 use super::interval::IntervalRow;
@@ -44,7 +43,7 @@ pub(super) fn read_placements_in_range<R: SubmoduleRead + ?Sized>(
     Ok(out)
 }
 
-pub(super) fn read_placements_for_data_root<R: SubmoduleRead + ?Sized>(
+pub(super) fn read_placements_for_data_commitment<R: SubmoduleRead + ?Sized>(
     reader: &R,
     data_commitment: DataCommitment,
     geometry: &Geometry,
@@ -145,7 +144,7 @@ fn placement_for<R: SubmoduleRead + ?Sized>(
     )
 }
 
-/// One placement per data-root info whose start falls inside `interval`.
+/// One placement per data-commitment info whose start falls inside `interval`.
 ///
 /// Adjacent rows merge only when they share a tx-path hash. A start inside
 /// that span is the next placement. A negative start does not split: the tx
@@ -157,7 +156,7 @@ fn placements_for_interval<R: SubmoduleRead + ?Sized>(
     query_end: PartitionChunkOffset,
     geometry: &Geometry,
 ) -> eyre::Result<Vec<Placement>> {
-    let Some((data_tree_root, data_commitment)) =
+    let Some((data_root, data_commitment)) =
         data_root_for_stored_path(reader, interval.tx_path_hash, geometry)?
     else {
         return Ok(Vec::new());
@@ -189,7 +188,7 @@ fn placements_for_interval<R: SubmoduleRead + ?Sized>(
             continue;
         };
         out.push(Placement {
-            data_tree_root,
+            data_root,
             data_commitment,
             tx_start_offset: info.start_offset,
             data_size: info.data_size,
@@ -239,7 +238,7 @@ fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
     reader: &R,
     tx_path_hash: H256,
     geometry: &Geometry,
-) -> eyre::Result<Option<(DataTreeRoot, DataCommitment)>> {
+) -> eyre::Result<Option<(DataRoot, DataCommitment)>> {
     let Some(tx_path) = reader.get_full_tx_path(tx_path_hash)? else {
         return Ok(None);
     };
@@ -248,7 +247,7 @@ fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
         .ok_or_else(|| eyre!("missing tx_path binding for stored tx_path"))?;
     binding.check_stored_path(tx_path_hash, &tx_path)?;
     Ok(Some((
-        DataTreeRoot(binding.data_tree_root),
+        DataRoot(binding.data_root),
         binding.data_commitment(geometry),
     )))
 }
@@ -262,7 +261,7 @@ mod tests {
         let infos = [DataRootInfo {
             start_offset: RelativeChunkOffset(0),
             data_size: 1,
-            data_tree_root: DataTreeRoot::default(),
+            data_root: DataRoot::default(),
         }];
         let err = covering_info(&infos, PartitionChunkOffset((i32::MAX as u32) + 1))
             .expect_err("offset above i32::MAX");

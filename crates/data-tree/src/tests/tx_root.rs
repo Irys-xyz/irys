@@ -11,7 +11,7 @@ fn entry(index: usize, data_size: u64, chunk_size: u64) -> TxRootEntry {
     TxRootEntry {
         ledger_id: 1,
         tx_id: [byte; HASH_SIZE],
-        data_tree_root: [byte.wrapping_add(1); HASH_SIZE],
+        data_root: [byte.wrapping_add(1); HASH_SIZE],
         data_size,
         prefix_size: index as u64,
         metadata_format: byte,
@@ -97,7 +97,7 @@ fn verifier_rejects_every_path_field_and_entry_field() {
         match mutate {
             0 => entry.ledger_id ^= 1,
             1 => entry.tx_id[0] ^= 1,
-            2 => entry.data_tree_root[0] ^= 1,
+            2 => entry.data_root[0] ^= 1,
             3 => entry.data_size += entry.chunk_size,
             4 => entry.prefix_size ^= 1,
             5 => entry.metadata_format ^= 1,

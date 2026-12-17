@@ -57,7 +57,7 @@ use irys_types::{
     transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
 };
 use irys_types::{CommitmentTypeV2, IrysTransactionCommon, VersionDiscriminant as _};
-use irys_types::{DataCommitment, DataTreeRoot};
+use irys_types::{DataCommitment, DataRoot};
 use irys_types::{IngressProof, LedgerChunkOffset};
 use irys_types::{IrysTransactionId, u256_from_le_bytes as hash_to_number};
 use irys_vdf::last_step_checkpoints_is_valid;
@@ -2549,11 +2549,8 @@ pub async fn prevalidate_block(
         let tx_id = publish_txs
             .get(group.tx_index)
             .map_or_else(H256::zero, |tx| tx.id);
-        let data_commitment = irys_types::data_tree::data_commitment(
-            &geometry,
-            group.data_tree_root,
-            group.data_size,
-        );
+        let data_commitment =
+            irys_types::data_tree::data_commitment(&geometry, group.data_root, group.data_size);
         for proof in group.proofs {
             ingress_pairs.push((tx_id, proof, data_commitment));
         }
@@ -5067,18 +5064,21 @@ mod fork_local_recall_window_tests {
 
 pub fn get_recall_range(
     step_num: u64,
-    config: &ConsensusConfig,
+    geometry: PartitionGeometry,
     steps_guard: &VdfStateReadonly,
     partition_hash: &H256,
 ) -> eyre::Result<usize> {
-    let num_recall_ranges_in_partition =
-        irys_efficient_sampling::num_recall_ranges_in_partition(config);
-    let reset_step_number = irys_efficient_sampling::reset_step_number(step_num, config);
+    let num_recall_ranges_in_partition = geometry.recall_ranges();
+    let reset_step_number = irys_efficient_sampling::reset_step_from_origin(
+        step_num,
+        num_recall_ranges_in_partition,
+        geometry.sampling_origin,
+    )?;
     let steps = steps_guard
         .read()
         .get_steps(ii(reset_step_number, step_num))?;
     irys_efficient_sampling::get_recall_range(
-        num_recall_ranges_in_partition as usize,
+        usize::try_from(num_recall_ranges_in_partition)?,
         &steps,
         partition_hash,
     )
@@ -7603,7 +7603,7 @@ async fn ingress_proof_chunk_bytes_from_local(
     db: &DatabaseProvider,
     storage_modules: &StorageModulesReadGuard,
     config: &Config,
-    data_root: DataTreeRoot,
+    data_root: DataRoot,
     data_size: u64,
     tx_offset: irys_types::TxChunkOffset,
 ) -> Result<(Option<Vec<u8>>, bool), PreValidationError> {
@@ -8231,7 +8231,7 @@ pub async fn data_txs_are_valid(
                             db,
                             storage_modules,
                             config,
-                            tx_header.data_tree_root,
+                            tx_header.data_root,
                             tx_header.data_size,
                             tx_chunk_offset,
                         )
@@ -8344,14 +8344,14 @@ pub async fn data_txs_are_valid(
                                 Err(_elapsed) => {
                                     tracing::warn!(
                                         "Timed out waiting for chunk ingest completion for data_root {:?}, tx_offset {}",
-                                        tx_header.data_tree_root,
+                                        tx_header.data_root,
                                         tx_offset_u32
                                     );
                                 }
                                 Ok(Err(recv_err)) => {
                                     tracing::warn!(
                                         "IngestChunk oneshot channel error for data_root {:?}, tx_offset {}: {:?}",
-                                        tx_header.data_tree_root,
+                                        tx_header.data_root,
                                         tx_offset_u32,
                                         recv_err
                                     );
@@ -8360,14 +8360,14 @@ pub async fn data_txs_are_valid(
                                     Ok(()) => {
                                         tracing::debug!(
                                             "Chunk ingested successfully for data_root {:?}, tx_offset {}",
-                                            tx_header.data_tree_root,
+                                            tx_header.data_root,
                                             tx_offset_u32
                                         );
                                     }
                                     Err(e) => {
                                         tracing::warn!(
                                             "IngestChunk returned error for data_root {:?}, tx_offset {}: {:?}",
-                                            tx_header.data_tree_root,
+                                            tx_header.data_root,
                                             tx_offset_u32,
                                             e
                                         );
@@ -8381,7 +8381,7 @@ pub async fn data_txs_are_valid(
                                 db,
                                 storage_modules,
                                 config,
-                                tx_header.data_tree_root,
+                                tx_header.data_root,
                                 tx_header.data_size,
                                 tx_chunk_offset,
                             )
@@ -8400,7 +8400,7 @@ pub async fn data_txs_are_valid(
                             return Err(PreValidationError::DatabaseError {
                                 error: format!(
                                     "local storage read failed for data_root {:?} at tx offset {tx_offset_u32}",
-                                    tx_header.data_tree_root
+                                    tx_header.data_root
                                 ),
                             });
                         }
@@ -8409,7 +8409,7 @@ pub async fn data_txs_are_valid(
                                 tx_id: tx_header.id,
                                 reason: format!(
                                     "Data unavailable: missing chunk at offset {} for data_root {:?}",
-                                    tx_offset_u32, tx_header.data_tree_root
+                                    tx_offset_u32, tx_header.data_root
                                 ),
                             });
                         }
@@ -8545,7 +8545,7 @@ pub(crate) fn decode_publish_ingress_proof_groups<'a>(
 
     let tx_headers = publish_txs
         .iter()
-        .map(|tx| (tx.id, tx.data_tree_root, tx.data_size))
+        .map(|tx| (tx.id, tx.data_root, tx.data_size))
         .collect::<Vec<_>>();
     split_into_groups(
         proofs,
@@ -9613,12 +9613,12 @@ mod tests {
 
     fn publish_tx_header(
         tx_id: H256,
-        data_tree_root: DataTreeRoot,
+        data_root: DataRoot,
         data_size: u64,
     ) -> DataTransactionHeader {
         let mut tx = DataTransactionHeader::default();
         tx.id = tx_id;
-        tx.data_tree_root = data_tree_root;
+        tx.data_root = data_root;
         tx.data_size = data_size;
         let ample_fee = U256::from(u128::MAX / 4);
         tx.term_fee = ample_fee.into();
@@ -9629,7 +9629,7 @@ mod tests {
     fn signed_range_proof(
         signer: &IrysSigner,
         tx_id: H256,
-        data_tree_root: DataTreeRoot,
+        data_root: DataRoot,
         data_size: u64,
         chunk_start: u32,
         chunk_end: u32,
@@ -9637,7 +9637,7 @@ mod tests {
         let mut proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
             signature: Default::default(),
             tx_id,
-            data_tree_root,
+            data_root,
             data_size,
             chunk_start,
             chunk_end,
@@ -9702,12 +9702,12 @@ mod tests {
             },
         );
 
-        let root = DataTreeRoot(H256::repeat_byte(5));
+        let root = DataRoot(H256::repeat_byte(5));
         let tx = publish_tx_header(H256::repeat_byte(4), root, 32);
         let mut proof = IngressProof::V2(IngressProofV2 {
             signature: Default::default(),
             tx_id: tx.id,
-            data_tree_root: root,
+            data_root: root,
             data_size: 32,
             chunk_start: 0,
             chunk_end: 1,
@@ -9840,7 +9840,7 @@ mod tests {
         };
         let signer = IrysSigner::random_signer(&config.consensus);
         let tx_id = H256::repeat_byte(81);
-        let root = DataTreeRoot(H256::repeat_byte(82));
+        let root = DataRoot(H256::repeat_byte(82));
         let tx = publish_tx_header(tx_id, root, config.consensus.chunk_size);
         let proofs = (0..64)
             .map(|_| signed_range_proof(&signer, tx_id, root, config.consensus.chunk_size, 0, 1))
@@ -10012,7 +10012,7 @@ mod tests {
                     .find(|tx| tx.id == tx_id)
                     .cloned()
                     .unwrap_or_else(|| {
-                        publish_tx_header(tx_id, DataTreeRoot(H256::random()), data_size)
+                        publish_tx_header(tx_id, DataRoot(H256::random()), data_size)
                     })
             })
             .collect::<Vec<_>>();
@@ -10071,7 +10071,7 @@ mod tests {
         let consensus = ConsensusConfig::testing();
         let a = IrysSigner::random_signer(&consensus);
         let b = IrysSigner::random_signer(&consensus);
-        let root = DataTreeRoot(H256::repeat_byte(34));
+        let root = DataRoot(H256::repeat_byte(34));
         let tx_id = H256::repeat_byte(35);
         let (proofs, signers) = canonically_sorted_proofs(vec![
             (signed_range_proof(&a, tx_id, root, 10, 0, 10), a.address()),
@@ -10080,7 +10080,7 @@ mod tests {
         let group = IngressProofGroup {
             tx_id,
             tx_index: 0,
-            data_tree_root: root,
+            data_root: root,
             data_size: 10,
             proofs: &proofs,
         };
@@ -10113,7 +10113,7 @@ mod tests {
         let b = IrysSigner::random_signer(&consensus);
         let snapshot = snapshot_with_active_signers(&[&a, &b]);
         let tx_id = H256::repeat_byte(36);
-        let root = DataTreeRoot(H256::repeat_byte(37));
+        let root = DataRoot(H256::repeat_byte(37));
         let data_size = consensus.chunk_size * 10;
         let tx = publish_tx_header(tx_id, root, data_size);
         let ledger = DataTransactionLedger {
@@ -10148,7 +10148,7 @@ mod tests {
         let consensus = ConsensusConfig::testing();
         let assignee = IrysSigner::random_signer(&consensus);
         let other = IrysSigner::random_signer(&consensus);
-        let root = DataTreeRoot(H256::repeat_byte(38));
+        let root = DataRoot(H256::repeat_byte(38));
         let (proofs, signers) = canonically_sorted_proofs(vec![
             (
                 signed_range_proof(&assignee, H256::repeat_byte(39), root, 10, 6, 10),
@@ -10162,7 +10162,7 @@ mod tests {
         let group = IngressProofGroup {
             tx_id: H256::repeat_byte(39),
             tx_index: 0,
-            data_tree_root: root,
+            data_root: root,
             data_size: 10,
             proofs: &proofs,
         };
@@ -10214,7 +10214,7 @@ mod tests {
             &[(0, slot_zero.address()), (1, slot_one.address())],
         );
         let tx_id = H256::repeat_byte(47);
-        let root = DataTreeRoot(H256::repeat_byte(48));
+        let root = DataRoot(H256::repeat_byte(48));
         let data_size = 40;
         let tx = publish_tx_header(tx_id, root, data_size);
         let proofs = vec![
@@ -10225,7 +10225,7 @@ mod tests {
         let group = IngressProofGroup {
             tx_id,
             tx_index: 0,
-            data_tree_root: root,
+            data_root: root,
             data_size,
             proofs: &proofs,
         };
@@ -10305,9 +10305,9 @@ mod tests {
         let target_tx = H256::repeat_byte(40);
         let canonical_other_tx = H256::repeat_byte(41);
         let candidate_other_tx = H256::repeat_byte(42);
-        let root = DataTreeRoot(H256::repeat_byte(43));
+        let root = DataRoot(H256::repeat_byte(43));
         let tx = publish_tx_header(target_tx, root, 20);
-        let other = |id| publish_tx_header(id, DataTreeRoot(H256::random()), 20);
+        let other = |id| publish_tx_header(id, DataRoot(H256::random()), 20);
         let genesis = submit_offset_test_header(0, H256::zero(), 0, 25, vec![]);
         let canonical_submit = submit_offset_test_header(
             1,
@@ -10414,7 +10414,7 @@ mod tests {
         );
         let earlier_tx = H256::repeat_byte(44);
         let promoted_tx = H256::repeat_byte(45);
-        let root = DataTreeRoot(H256::repeat_byte(46));
+        let root = DataRoot(H256::repeat_byte(46));
         let tx = publish_tx_header(promoted_tx, root, 20);
         let parent = submit_offset_test_header(0, H256::zero(), 0, 25, vec![]);
         let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
@@ -10493,7 +10493,7 @@ mod tests {
         let config = Config::new_with_random_peer_id(node_config);
         let signer = IrysSigner::random_signer(&config.consensus);
         let snapshot = snapshot_with_submit_assignees(&config, &[&signer], &[]);
-        let roots = [41_u8, 42, 41, 43].map(|byte| DataTreeRoot(H256::repeat_byte(byte)));
+        let roots = [41_u8, 42, 41, 43].map(|byte| DataRoot(H256::repeat_byte(byte)));
         let txs = roots
             .iter()
             .enumerate()
@@ -10501,7 +10501,7 @@ mod tests {
             .collect::<Vec<_>>();
         let proofs = txs
             .iter()
-            .map(|tx| signed_range_proof(&signer, tx.id, tx.data_tree_root, 40, 0, 10))
+            .map(|tx| signed_range_proof(&signer, tx.id, tx.data_root, 40, 0, 10))
             .collect::<Vec<_>>();
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
@@ -10576,9 +10576,9 @@ mod tests {
     #[test]
     fn prevalidation_commitment_and_range_check_does_not_recover_signer() {
         let geometry = ConsensusConfig::testing().data_tree_geometry().unwrap();
-        let root = DataTreeRoot(H256::repeat_byte(47));
+        let root = DataRoot(H256::repeat_byte(47));
         let proof = IngressProof::V2(irys_types::ingress::IngressProofV2 {
-            data_tree_root: root,
+            data_root: root,
             data_size: geometry.chunk_size(),
             chunk_start: 0,
             chunk_end: 1,
@@ -10599,7 +10599,7 @@ mod tests {
     fn ingress_proof_for_another_size_is_rejected(#[case] different_chunk_count: bool) {
         let geometry = ConsensusConfig::testing().data_tree_geometry().unwrap();
         let chunk_size = geometry.chunk_size();
-        let root = DataTreeRoot(H256::repeat_byte(46));
+        let root = DataRoot(H256::repeat_byte(46));
         let data_size = chunk_size + 1;
         let signed_size = if different_chunk_count {
             chunk_size * 2 + 1
@@ -10609,7 +10609,7 @@ mod tests {
         let expected = irys_types::data_tree::data_commitment(&geometry, root, data_size);
         let proof_for = |size| {
             IngressProof::V2(irys_types::ingress::IngressProofV2 {
-                data_tree_root: root,
+                data_root: root,
                 data_size: size,
                 chunk_start: 0,
                 chunk_end: 1,
@@ -10640,8 +10640,8 @@ mod tests {
         } else {
             (&second, &first)
         };
-        let root_a = DataTreeRoot(H256::repeat_byte(44));
-        let root_b = DataTreeRoot(H256::repeat_byte(45));
+        let root_a = DataRoot(H256::repeat_byte(44));
+        let root_b = DataRoot(H256::repeat_byte(45));
         let data_size = consensus.chunk_size * 10;
         let tx_a = publish_tx_header(H256::repeat_byte(47), root_a, data_size);
         let tx_b = publish_tx_header(H256::repeat_byte(48), root_b, data_size);
@@ -10683,7 +10683,7 @@ mod tests {
         let unstaked = IrysSigner::random_signer(&consensus);
         let first_id = H256::repeat_byte(49);
         let second_id = H256::repeat_byte(50);
-        let root = DataTreeRoot(H256::repeat_byte(50));
+        let root = DataRoot(H256::repeat_byte(50));
         let data_size = consensus.chunk_size;
         let first_tx = publish_tx_header(first_id, root, data_size);
         let second_tx = publish_tx_header(second_id, root, data_size);
@@ -10699,14 +10699,14 @@ mod tests {
             IngressProofGroup {
                 tx_id: first_id,
                 tx_index: 0,
-                data_tree_root: root,
+                data_root: root,
                 data_size,
                 proofs: &first_proofs,
             },
             IngressProofGroup {
                 tx_id: second_id,
                 tx_index: 1,
-                data_tree_root: root,
+                data_root: root,
                 data_size,
                 proofs: &second_proofs,
             },
@@ -10739,14 +10739,14 @@ mod tests {
             IngressProofGroup {
                 tx_id: second_id,
                 tx_index: 0,
-                data_tree_root: root,
+                data_root: root,
                 data_size,
                 proofs: &second_proofs,
             },
             IngressProofGroup {
                 tx_id: first_id,
                 tx_index: 1,
-                data_tree_root: root,
+                data_root: root,
                 data_size,
                 proofs: &first_proofs,
             },
@@ -10797,7 +10797,7 @@ mod tests {
         let mut proofs = Vec::new();
         for byte in 1..=32 {
             let tx_id = H256::repeat_byte(byte);
-            let root = DataTreeRoot(H256::repeat_byte(byte.wrapping_add(64)));
+            let root = DataRoot(H256::repeat_byte(byte.wrapping_add(64)));
             txs.push(publish_tx_header(tx_id, root, data_size));
             proofs.push(signed_range_proof(&signer, tx_id, root, data_size, 0, 1));
         }
@@ -10839,8 +10839,8 @@ mod tests {
     #[test]
     fn prevalidation_decodes_groups_before_signature_recovery() {
         let tx_id = H256::repeat_byte(1);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(2));
-        let tx = publish_tx_header(tx_id, data_tree_root, 32);
+        let data_root = DataRoot(H256::repeat_byte(2));
+        let tx = publish_tx_header(tx_id, data_root, 32);
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
             tx_root: H256::zero(),
@@ -10879,7 +10879,7 @@ mod tests {
         let signer = IrysSigner::random_signer(&consensus);
         let tx_id = H256::repeat_byte(51);
         let trailing_tx_id = H256::repeat_byte(52);
-        let root = DataTreeRoot(H256::repeat_byte(53));
+        let root = DataRoot(H256::repeat_byte(53));
         let tx = publish_tx_header(tx_id, root, 32);
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
@@ -10908,7 +10908,7 @@ mod tests {
         let signer = IrysSigner::random_signer(&consensus);
         let first_id = H256::repeat_byte(54);
         let second_id = H256::repeat_byte(55);
-        let shared_root = DataTreeRoot(H256::repeat_byte(56));
+        let shared_root = DataRoot(H256::repeat_byte(56));
         let txs = vec![publish_tx_header(second_id, shared_root, 32)];
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
@@ -10941,8 +10941,8 @@ mod tests {
         let signer = IrysSigner::random_signer(&consensus);
         let snapshot = snapshot_with_active_signers(&[&signer]);
         let tx_id = H256::repeat_byte(3);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(4));
-        let tx = publish_tx_header(tx_id, data_tree_root, 96);
+        let data_root = DataRoot(H256::repeat_byte(4));
+        let tx = publish_tx_header(tx_id, data_root, 96);
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
             tx_root: H256::zero(),
@@ -10950,8 +10950,8 @@ mod tests {
             total_chunks: 0,
             expires: None,
             proofs: Some(irys_types::IngressProofsList(vec![
-                signed_range_proof(&signer, tx_id, data_tree_root, 96, 0, 2),
-                signed_range_proof(&signer, tx_id, data_tree_root, 96, 1, 3),
+                signed_range_proof(&signer, tx_id, data_root, 96, 0, 2),
+                signed_range_proof(&signer, tx_id, data_root, 96, 1, 3),
             ])),
             required_proof_count: Some(1),
         };
@@ -10976,16 +10976,16 @@ mod tests {
         let signer = IrysSigner::random_signer(&consensus);
         let snapshot = snapshot_with_active_signers(&[&signer]);
         let tx_id = H256::repeat_byte(5);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(6));
+        let data_root = DataRoot(H256::repeat_byte(6));
         let proof_count = usize::from(max_proofs_per_signer) + 1;
         let data_size = consensus.chunk_size * u64::try_from(proof_count).unwrap();
-        let tx = publish_tx_header(tx_id, data_tree_root, data_size);
+        let tx = publish_tx_header(tx_id, data_root, data_size);
         let proofs = (0..u32::try_from(proof_count).unwrap())
             .map(|chunk_start| {
                 signed_range_proof(
                     &signer,
                     tx_id,
-                    data_tree_root,
+                    data_root,
                     data_size,
                     chunk_start,
                     chunk_start + 1,
@@ -11035,23 +11035,23 @@ mod tests {
         let third = IrysSigner::random_signer(&consensus);
         let snapshot = snapshot_with_active_signers(&[&signer, &second, &third]);
         let tx_id = H256::repeat_byte(5);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(6));
-        let tx = publish_tx_header(tx_id, data_tree_root, 64);
+        let data_root = DataRoot(H256::repeat_byte(6));
+        let tx = publish_tx_header(tx_id, data_root, 64);
         let (proofs, _) = canonically_sorted_proofs(vec![
             (
-                signed_range_proof(&signer, tx_id, data_tree_root, 64, 0, 1),
+                signed_range_proof(&signer, tx_id, data_root, 64, 0, 1),
                 signer.address(),
             ),
             (
-                signed_range_proof(&second, tx_id, data_tree_root, 64, 1, 2),
+                signed_range_proof(&second, tx_id, data_root, 64, 1, 2),
                 second.address(),
             ),
             (
-                signed_range_proof(&third, tx_id, data_tree_root, 64, 0, 1),
+                signed_range_proof(&third, tx_id, data_root, 64, 0, 1),
                 third.address(),
             ),
             (
-                signed_range_proof(&signer, tx_id, data_tree_root, 64, 1, 2),
+                signed_range_proof(&signer, tx_id, data_root, 64, 1, 2),
                 signer.address(),
             ),
         ]);
@@ -11106,8 +11106,8 @@ mod tests {
             .data_partitions
             .insert(canonical_assignment.partition_hash, canonical_assignment);
         let tx_id = H256::repeat_byte(7);
-        let data_tree_root = DataTreeRoot(H256::repeat_byte(8));
-        let tx = publish_tx_header(tx_id, data_tree_root, 32);
+        let data_root = DataRoot(H256::repeat_byte(8));
+        let tx = publish_tx_header(tx_id, data_root, 32);
         let ledger = DataTransactionLedger {
             ledger_id: DataLedger::Publish.into(),
             tx_root: H256::zero(),
@@ -11115,12 +11115,7 @@ mod tests {
             total_chunks: 0,
             expires: None,
             proofs: Some(irys_types::IngressProofsList(vec![signed_range_proof(
-                &signer,
-                tx_id,
-                data_tree_root,
-                32,
-                0,
-                1,
+                &signer, tx_id, data_root, 32, 0, 1,
             )])),
             required_proof_count: Some(1),
         };
@@ -11178,7 +11173,7 @@ mod tests {
         let proof = signed_range_proof(
             &signer,
             H256::repeat_byte(9),
-            DataTreeRoot(H256::repeat_byte(9)),
+            DataRoot(H256::repeat_byte(9)),
             consensus.chunk_size * 5,
             2,
             4,
@@ -11205,7 +11200,7 @@ mod tests {
         let proof = irys_types::ingress::generate_ingress_proof(
             &signer,
             tx.header.id,
-            tx.header.data_tree_root,
+            tx.header.data_root,
             tx.header.data_size,
             0,
             2,
@@ -11898,7 +11893,7 @@ mod tests {
         header.id = H256([0xA1; 32]);
         header.ledger_id = DataLedger::Submit as u32;
         header.data_size = data_size;
-        header.data_tree_root = DataTreeRoot(H256(data_root));
+        header.data_root = DataRoot(H256(data_root));
         let (tx_root, tx_paths) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Submit.get_id(),
             std::slice::from_ref(&header),
@@ -11949,7 +11944,7 @@ mod tests {
         let built = index_authored_data_tree(
             &mut context,
             (chunk_len * 2) as u64,
-            *tree.data_tree_root().as_bytes(),
+            *tree.data_root().as_bytes(),
             &[&data[..chunk_len], &data[chunk_len..chunk_len * 2]],
             &proofs,
         );
@@ -13609,7 +13604,7 @@ mod ingress_proof_local_bytes_tests {
             cache_chunk(
                 wtx,
                 &UnpackedChunk {
-                    data_tree_root: tx.header.data_tree_root,
+                    data_root: tx.header.data_root,
                     data_size: tx.header.data_size,
                     data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
                     bytes: Base64(data.to_vec()),
@@ -13659,7 +13654,7 @@ mod ingress_proof_local_bytes_tests {
             db,
             modules,
             config,
-            DataTreeRoot(tx.header.data_tree_root.0),
+            DataRoot(tx.header.data_root.0),
             tx.header.data_size,
             TxChunkOffset::from(0_u32),
         )
@@ -13755,7 +13750,7 @@ mod ingress_proof_local_bytes_tests {
         ));
         sm.sync_pending_chunks().unwrap();
         sm.write_data_chunk(&UnpackedChunk {
-            data_tree_root: tx.header.data_tree_root,
+            data_root: tx.header.data_root,
             data_size: tx.header.data_size,
             data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
             bytes: Base64(data.clone()),
@@ -13829,7 +13824,7 @@ mod ingress_proof_local_bytes_tests {
         ));
         sm.sync_pending_chunks().unwrap();
         sm.write_data_chunk(&UnpackedChunk {
-            data_tree_root: tx.header.data_tree_root,
+            data_root: tx.header.data_root,
             data_size: tx.header.data_size,
             data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
             bytes: Base64(bytes.to_vec()),
@@ -13905,7 +13900,7 @@ mod ingress_proof_local_bytes_tests {
             &db,
             &modules,
             &config,
-            DataTreeRoot(tx.header.data_tree_root.0),
+            DataRoot(tx.header.data_root.0),
             tx.header.data_size,
             TxChunkOffset::from(0_u32),
         )
@@ -14003,7 +13998,7 @@ mod ingress_proof_local_bytes_tests {
         let mut proof = irys_types::ingress::generate_ingress_proof(
             &signer,
             tx.header.id,
-            tx.header.data_tree_root,
+            tx.header.data_root,
             tx.header.data_size,
             0,
             config
@@ -14021,7 +14016,7 @@ mod ingress_proof_local_bytes_tests {
                 let other_proof = irys_types::ingress::generate_ingress_proof(
                     &other_signer,
                     tx.header.id,
-                    tx.header.data_tree_root,
+                    tx.header.data_root,
                     tx.header.data_size,
                     0,
                     config
@@ -14635,7 +14630,7 @@ mod ingress_proof_local_bytes_tests {
             IngressPeers::OneUnpacked => (
                 vec![
                     serde_json::to_vec(&irys_types::ChunkFormat::Unpacked(UnpackedChunk {
-                        data_tree_root: tx.header.data_tree_root,
+                        data_root: tx.header.data_root,
                         data_size: tx.header.data_size,
                         data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
                         bytes: Base64(data.to_vec()),
@@ -14713,7 +14708,7 @@ mod ingress_proof_local_bytes_tests {
         let packed =
             irys_packing::packing_xor_vec_u8(entropy, plain).expect("plain fits the entropy");
         serde_json::to_vec(&irys_types::ChunkFormat::Packed(irys_types::PackedChunk {
-            data_tree_root: tx.header.data_tree_root,
+            data_root: tx.header.data_root,
             data_size: tx.header.data_size,
             data_path: tx.chunk_proof(TxChunkOffset::from(0_u32)).unwrap(),
             bytes: Base64(packed),
@@ -15285,7 +15280,10 @@ mod pending_resize_tests {
                 .is_ok()
         );
 
-        let unscheduled = EpochConsensusContext::new(&ConsensusConfig::testing(), None);
+        let mut unscheduled_config = ConsensusConfig::testing();
+        // Unscheduled control case: the testing preset now schedules Fission.
+        unscheduled_config.hardforks.fission = None;
+        let unscheduled = EpochConsensusContext::new(&unscheduled_config, None);
         assert!(
             data_ledgers_empty_while_pending_resize(&block_with_submit_chunks(1), &unscheduled)
                 .is_ok()

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use eyre::eyre;
 use irys_types::{
-    ChunkDataPath, DataCommitment, DataLedger, DataTransactionHeader, DataTransactionLedger,
-    DataTreeRoot, H256, PartitionChunkOffset, TxChunkOffset, TxPath, TxRootProof,
+    ChunkDataPath, DataCommitment, DataLedger, DataRoot, DataTransactionHeader,
+    DataTransactionLedger, H256, PartitionChunkOffset, TxChunkOffset, TxPath, TxRootProof,
     checked_tx_chunk_count,
     data_tree::{Geometry, TxRootEntry, TxRootTree, data_commitment, verify_data_chunk},
     expected_chunk_byte_range, hash_sha256,
@@ -52,7 +52,7 @@ pub struct DerivedTxPath {
     pub tx_id: H256,
     /// Number of txs in the ledger at that height. This is the tree width.
     pub tx_count: usize,
-    /// `data_tree_root` of the tx. The proof leaf commits to the complete receipt identity.
+    /// `data_root` of the tx. The proof leaf commits to the complete receipt identity.
     pub data_root: H256,
     /// Recomputed ledger `tx_root`.
     pub tx_root: H256,
@@ -82,7 +82,7 @@ impl DerivedTxPath {
         DataTransactionLedger::tx_entry_hash_fields(
             self.ledger.get_id(),
             self.tx_id,
-            DataTreeRoot(self.data_root),
+            DataRoot(self.data_root),
             self.data_size,
             self.prefix_size,
             self.metadata_format,
@@ -254,7 +254,7 @@ fn derive_tx_path_at_offset_timed(
             tx_index,
             tx_id: chosen.id,
             tx_count: headers.len(),
-            data_root: chosen.data_tree_root.0,
+            data_root: chosen.data_root.0,
             tx_root,
             ledger_start: bounds.start,
             tx_ledger_start,
@@ -347,7 +347,7 @@ pub fn derive_tx_path_at_offset_cached(
             tx_index,
             tx_id: chosen.id,
             tx_count: block.headers.len(),
-            data_root: chosen.data_tree_root.0,
+            data_root: chosen.data_root.0,
             tx_root: block.tx_root,
             ledger_start: block.bounds.start,
             tx_ledger_start,
@@ -525,7 +525,7 @@ pub fn derive_tx_path_synthetic_with(
             tx_index: leaf_index,
             tx_id: chosen.id,
             tx_count: headers.len(),
-            data_root: chosen.data_tree_root.0,
+            data_root: chosen.data_root.0,
             tx_root,
             ledger_start: 0,
             tx_ledger_start: 0,
@@ -923,7 +923,7 @@ pub fn cross_check_derived(
         TxRootEntry {
             ledger_id: derived.ledger.get_id(),
             tx_id: derived.tx_id.0,
-            data_tree_root: derived.data_root.0,
+            data_root: derived.data_root.0,
             data_size: derived.data_size,
             prefix_size: derived.prefix_size,
             metadata_format: derived.metadata_format,
@@ -933,7 +933,7 @@ pub fn cross_check_derived(
     )
     .map_err(|error| eyre!("derived tx path does not prove offset {ledger_offset}: {error}"))?;
     let derived_commitment =
-        data_commitment(geometry, DataTreeRoot(derived.data_root), derived.data_size);
+        data_commitment(geometry, DataRoot(derived.data_root), derived.data_size);
     verify_data_chunk(
         geometry,
         derived_commitment,
@@ -1010,7 +1010,7 @@ mod tests {
         insert_tx_header, open_or_create_db,
     };
     use irys_testing_utils::utils::TempDirBuilder;
-    use irys_types::DataTreeRoot;
+    use irys_types::DataRoot;
     use irys_types::data_tree::Geometry;
     use irys_types::{
         DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List, IrysBlockHeader,
@@ -1029,7 +1029,7 @@ mod tests {
     fn tx_at(n: u64, size: u64) -> DataTransactionHeader {
         let mut header = DataTransactionHeader::default();
         header.id = hid(n);
-        header.data_tree_root = DataTreeRoot(hid(n.saturating_add(100)));
+        header.data_root = DataRoot(hid(n.saturating_add(100)));
         header.data_size = size;
         header
     }
@@ -1156,10 +1156,10 @@ mod tests {
             &vec![7_u8; chunk_size as usize],
         )
         .expect("data tree");
-        let data_root = H256(*tree.data_tree_root().as_bytes());
+        let data_root = H256(*tree.data_root().as_bytes());
         let data_path = tree.chunk_proof(0).expect("chunk proof");
         let mut header = tx_at(1, chunk_size);
-        header.data_tree_root = DataTreeRoot(data_root);
+        header.data_root = DataRoot(data_root);
         let (tx_root, proof) = build_tx_root_proof(
             DataLedger::Publish.get_id(),
             std::slice::from_ref(&header),
@@ -1189,7 +1189,7 @@ mod tests {
         let placement = super::PlacementCheck {
             data_commitment: super::data_commitment(
                 &Geometry::TESTING,
-                DataTreeRoot(data_root),
+                DataRoot(data_root),
                 chunk_size,
             ),
             ledger: Some(DataLedger::Publish.get_id()),
@@ -1275,11 +1275,7 @@ mod tests {
 
         // Same root under another data_size is another commitment.
         let other_size = super::PlacementCheck {
-            data_commitment: super::data_commitment(
-                &geometry,
-                DataTreeRoot(data_root),
-                chunk_size * 2,
-            ),
+            data_commitment: super::data_commitment(&geometry, DataRoot(data_root), chunk_size * 2),
             ..placement
         };
         assert_ne!(other_size.data_commitment, placement.data_commitment);
@@ -1379,7 +1375,7 @@ mod tests {
             let mut header = tx_at(u64::try_from(index).unwrap_or(0).saturating_add(1), size);
             if size > 0 {
                 let (data_root, _) = data_tree(size);
-                header.data_tree_root = DataTreeRoot(data_root);
+                header.data_root = DataRoot(data_root);
             }
             chunk_total = chunk_total.saturating_add(
                 irys_types::checked_tx_chunk_count(size, chunk_size)
@@ -1415,7 +1411,7 @@ mod tests {
             let local = usize::try_from(offset - tx_start).unwrap_or(usize::MAX);
             let size = headers[tx_index].data_size;
             let (data_root, data_proofs) = data_tree(size);
-            assert_eq!(headers[tx_index].data_tree_root, DataTreeRoot(data_root));
+            assert_eq!(headers[tx_index].data_root, DataRoot(data_root));
             let data_path = &data_proofs[local];
             let derived = derived_for(
                 &headers, tx_index, &proof, tx_root, data_root, start, tx_start,
@@ -1455,7 +1451,7 @@ mod tests {
             .and_then(|_| {
                 let derived_commitment = irys_data_tree::data_commitment(
                     &geometry,
-                    &irys_data_tree::DataTreeRoot::from(derived.data_root.0),
+                    &irys_data_tree::DataRoot::from(derived.data_root.0),
                     derived.data_size,
                 );
                 irys_data_tree::verify_chunk(
@@ -1517,7 +1513,7 @@ mod tests {
                     .into_bytes()
             })
             .collect();
-        (H256(*tree.data_tree_root().as_bytes()), proofs)
+        (H256(*tree.data_root().as_bytes()), proofs)
     }
 
     fn derived_for(

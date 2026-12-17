@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use crate::error::{NotedError, SizeError, TxRootError};
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
 use crate::types::{
-    ChunkKey, DataCommitment, DataTreeRoot, HASH_SIZE, IngressRangeWitness, NodeHash, SizeWitness,
+    ChunkKey, DataCommitment, DataRoot, HASH_SIZE, IngressRangeWitness, NodeHash, SizeWitness,
 };
 
 /// `empty(0) ..= empty(MAX_SUBTREE_HEIGHT)` (spec §3, §8).
@@ -180,7 +180,7 @@ pub struct TxRootEntry {
     /// Transaction identifier. Included in the entry hash.
     pub tx_id: [u8; HASH_SIZE],
     /// Root of the transaction data tree. Included in the entry hash.
-    pub data_tree_root: [u8; HASH_SIZE],
+    pub data_root: [u8; HASH_SIZE],
     /// Raw transaction data size. Included in the entry hash.
     pub data_size: u64,
     /// Raw prefix size. Included in the entry hash.
@@ -220,7 +220,7 @@ pub fn tx_entry_hash(entry: &TxRootEntry) -> [u8; HASH_SIZE] {
     tx_entry_hash_fields(
         entry.ledger_id,
         entry.tx_id,
-        entry.data_tree_root,
+        entry.data_root,
         entry.data_size,
         entry.prefix_size,
         entry.metadata_format,
@@ -231,7 +231,7 @@ pub fn tx_entry_hash(entry: &TxRootEntry) -> [u8; HASH_SIZE] {
 pub fn tx_entry_hash_fields(
     ledger_id: u32,
     tx_id: [u8; HASH_SIZE],
-    data_tree_root: [u8; HASH_SIZE],
+    data_root: [u8; HASH_SIZE],
     data_size: u64,
     prefix_size: u64,
     metadata_format: u8,
@@ -241,7 +241,7 @@ pub fn tx_entry_hash_fields(
         &[
             &ledger_id.to_be_bytes(),
             &tx_id,
-            &data_tree_root,
+            &data_root,
             &data_size.to_be_bytes(),
             &prefix_size.to_be_bytes(),
             &[metadata_format],
@@ -504,11 +504,11 @@ pub fn empty(empty_height: SubtreeHeight) -> NodeHash {
     TABLE[index]
 }
 
-/// Tagged data commitment over `data_tree_root ‖ size_witness(G, data_size)` (spec §4).
+/// Tagged data commitment over `data_root ‖ size_witness(G, data_size)` (spec §4).
 ///
 /// A commitment has its own tag. Thus, a commitment cannot have the same hash
 /// form as an internal tree node.
-pub fn data_commitment(geometry: &Geometry, root: &DataTreeRoot, data_size: u64) -> DataCommitment {
+pub fn data_commitment(geometry: &Geometry, root: &DataRoot, data_size: u64) -> DataCommitment {
     let witness = size_witness(geometry, data_size);
     DataCommitment::from(digest(
         TreeDomainTag::DataCommitment,
@@ -559,7 +559,7 @@ mod tagged_hash_tests {
         let entry = TxRootEntry {
             ledger_id: 1,
             tx_id: [2; HASH_SIZE],
-            data_tree_root: [3; HASH_SIZE],
+            data_root: [3; HASH_SIZE],
             data_size: 4,
             prefix_size: 5,
             metadata_format: 6,
@@ -568,7 +568,7 @@ mod tagged_hash_tests {
         let mut entry_message = Vec::with_capacity(85);
         entry_message.extend_from_slice(&entry.ledger_id.to_be_bytes());
         entry_message.extend_from_slice(&entry.tx_id);
-        entry_message.extend_from_slice(&entry.data_tree_root);
+        entry_message.extend_from_slice(&entry.data_root);
         entry_message.extend_from_slice(&entry.data_size.to_be_bytes());
         entry_message.extend_from_slice(&entry.prefix_size.to_be_bytes());
         entry_message.push(entry.metadata_format);
