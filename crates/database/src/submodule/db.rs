@@ -86,6 +86,19 @@ pub fn open_submodule_index<P: AsRef<Path>>(
     Ok((env, stats))
 }
 
+/// First non-empty data path in offset order. An empty proof is skipped.
+pub fn first_stored_data_path<T: DbTx>(tx: &T) -> eyre::Result<Option<ChunkDataPath>> {
+    let mut cursor = tx.cursor_read::<ChunkDataPathByOffset>()?;
+    let mut current = cursor.first()?;
+    while let Some((_offset, path)) = current {
+        if !path.is_empty() {
+            return Ok(Some(path));
+        }
+        current = cursor.next()?;
+    }
+    Ok(None)
+}
+
 /// Full data path stored at `offset`.
 pub fn get_data_path_by_offset<T: DbTx>(
     tx: &T,

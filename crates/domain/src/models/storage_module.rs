@@ -171,6 +171,11 @@ fn covering_placement<'a>(
         .filter(|placement| placement.start <= offset && placement.end >= offset)
 }
 
+/// A v1 chunk path is a non-empty multiple of 32 bytes. A v2 path is 4 mod 32.
+fn stored_data_path_uses_old_format(path: &[u8]) -> bool {
+    !path.is_empty() && path.len().is_multiple_of(32)
+}
+
 /// Index rows for `[start, end]` resolved inside the caller's read transaction.
 ///
 /// A tx path, a data-commitment placement list, and a data path that several offsets
@@ -259,7 +264,8 @@ fn metas_in_tx(
         let Some(path_buff) = path_buff else {
             continue;
         };
-        // The placement gives the chunk index. The proof bytes never do.
+        // The placement gives the chunk index. The path's leading index must
+        // be that index. A mismatch is a bad row, not a row to serve.
         let tx_offset =
             match chunk_index_in_placement(tx_start_offset, data_size, offset, chunk_size) {
                 Ok(Some(tx_offset)) => tx_offset,
@@ -273,6 +279,19 @@ fn metas_in_tx(
                     continue;
                 }
             };
+        let embedded = path_buff.0.get(..4).and_then(|bytes| {
+            let array: [u8; 4] = bytes.try_into().ok()?;
+            Some(u32::from_be_bytes(array))
+        });
+        if embedded != Some(tx_offset.0) {
+            warn!(
+                partition.offset = offset.0,
+                embedded,
+                placement_index = tx_offset.0,
+                "skipping stored data path whose index is not the placement index"
+            );
+            continue;
+        }
         out.insert(
             offset,
             (data_root, data_size, path_buff, tx_offset, checksum),
@@ -2954,6 +2973,17 @@ impl StorageModule {
                 #[cfg(feature = "bench")]
                 index,
             )?;
+            // Read the stored path before interval repair. That repair drops
+            // proofs under a span that is not Data, and an old store must
+            // refuse to start instead of losing the path and continuing.
+            if let Some(path) = submodule_db.view(|tx| tx.first_stored_data_path())?
+                && stored_data_path_uses_old_format(&path)
+            {
+                eyre::bail!(
+                    "stored data path is {} bytes, the old data-path format; reset the data",
+                    path.len()
+                );
+            }
             let opened = Self::open_submodule_file(
                 &sub_base_path,
                 full_len,
@@ -13295,6 +13325,123 @@ mod tests {
         let (_rocks_tmp, rocks) = open("rocks_group_commit")?;
         let (_, rocks_sub) = rocks.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
         assert!(rocks_sub.db.group_commit_enabled());
+        Ok(())
+    }
+
+    /// An old path is a non-empty multiple of 32 bytes. Open refuses it and
+    /// says to reset the data. A v2 path and a one-byte path still open.
+    #[test]
+    fn open_refuses_an_old_data_path_and_starts_on_a_v2_path() -> eyre::Result<()> {
+        fn seed(prefix: &str, path: Vec<u8>) -> eyre::Result<Result<(), String>> {
+            let tmp = TempDirBuilder::new().prefix(prefix).build();
+            let config = testing_config(tmp.path(), 32, 5);
+            let info = one_span(4, "hdd0", None);
+            let path_len = path.len();
+            {
+                // A Data label keeps the proof across the next open. The
+                // startup check reads that proof before any repair.
+                let storage = StorageModule::new(&info, &config)?;
+                let offset = PartitionChunkOffset::from(0);
+                assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Data));
+                storage.force_sync_pending_chunks()?;
+                let root = H256::repeat_byte(1);
+                let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+                submodule.db.update(|tx| {
+                    // The interval row reads the binding from this same batch.
+                    tx.add_tx_leaf_binding(
+                        root,
+                        &test_binding(root, root, 32),
+                        &Geometry::TESTING,
+                    )?;
+                    tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
+                    tx.add_full_data_path(offset, path)?;
+                    Ok(())
+                })?;
+                let stored = submodule.db.view(|tx| tx.first_stored_data_path())?;
+                eyre::ensure!(
+                    stored
+                        .as_ref()
+                        .is_some_and(|stored| stored.len() == path_len),
+                    "the path was not stored"
+                );
+            }
+            match StorageModule::new(&info, &config) {
+                Ok(module) => {
+                    drop(module);
+                    Ok(Ok(()))
+                }
+                Err(error) => Ok(Err(format!("{error:#}"))),
+            }
+        }
+
+        let message =
+            seed("old_data_path", vec![1_u8; 32])?.expect_err("an old path must not open");
+        assert!(message.contains("reset the data"), "{message}");
+        assert!(message.contains("32 bytes"), "{message}");
+
+        seed("v2_data_path", vec![1_u8; 36])?.expect("a v2 path opens");
+        seed("short_data_path", vec![3])?.expect("a one-byte path is not an old store");
+        Ok(())
+    }
+
+    /// The path index has to equal the placement index. A short path and a
+    /// path that names another chunk are omitted.
+    #[test]
+    fn metas_in_tx_skips_a_path_whose_index_disagrees() -> eyre::Result<()> {
+        let (_tmp, module_dir) = fresh_module_dir("metas_embedded_index")?;
+        let index = open_submodule_index(&module_dir, &index_database())?;
+        let root = H256::repeat_byte(2);
+        let data_size = 96_u64;
+        let chunk_size = 32_u64;
+        index.update(|tx| {
+            tx.add_tx_leaf_binding(
+                root,
+                &test_binding(root, root, data_size),
+                &Geometry::TESTING,
+            )?;
+            tx.add_tx_path_hash_to_offset_range(
+                PartitionChunkOffset::from(0),
+                PartitionChunkOffset::from(2),
+                Some(root),
+            )?;
+            tx.add_data_root_info(
+                test_commitment(root, data_size),
+                &DataRootInfo {
+                    start_offset: RelativeChunkOffset(0),
+                    data_size,
+                    data_root: DataRoot(root),
+                },
+            )?;
+            let mut mismatch = vec![0_u8; 36];
+            mismatch[..4].copy_from_slice(&0_u32.to_be_bytes());
+            let mut matched = vec![0_u8; 36];
+            matched[..4].copy_from_slice(&2_u32.to_be_bytes());
+            tx.add_full_data_path(PartitionChunkOffset::from(0), vec![1, 2, 3])?;
+            tx.add_full_data_path(PartitionChunkOffset::from(1), mismatch)?;
+            tx.add_full_data_path(PartitionChunkOffset::from(2), matched)?;
+            Ok(())
+        })?;
+        let metas = index.view(|tx| {
+            metas_in_tx(
+                tx,
+                PartitionChunkOffset::from(0),
+                PartitionChunkOffset::from(2),
+                chunk_size,
+                &Geometry::TESTING,
+            )
+        })?;
+        assert!(
+            !metas.contains_key(&PartitionChunkOffset::from(0)),
+            "a path shorter than 4 bytes has no index"
+        );
+        assert!(
+            !metas.contains_key(&PartitionChunkOffset::from(1)),
+            "index 0 is not the placement index 1"
+        );
+        let kept = metas
+            .get(&PartitionChunkOffset::from(2))
+            .expect("index 2 matches the placement");
+        assert_eq!(kept.3, TxChunkOffset::from(2));
         Ok(())
     }
 
