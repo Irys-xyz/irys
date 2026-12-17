@@ -154,6 +154,7 @@ pub(crate) fn anchor_valid_ingress_proofs(
     block_tree: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     min_anchor_height: u64,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> eyre::Result<Vec<CachedIngressProof>> {
     let mut kept = Vec::with_capacity(proofs.len());
     for cached in proofs {
@@ -162,6 +163,7 @@ pub(crate) fn anchor_valid_ingress_proofs(
             db,
             min_anchor_height,
             &cached.proof,
+            geometry,
         )?;
         if valid {
             kept.push(cached);
@@ -203,13 +205,18 @@ pub(crate) struct PublishCoverageInput {
 }
 
 impl PublishCoverageInput {
-    pub(crate) fn select(&self, chunk_size: u64) -> Option<Vec<IngressProof>> {
+    pub(crate) fn select(
+        &self,
+        chunk_size: u64,
+        geometry: &irys_types::data_tree::Geometry,
+    ) -> Option<Vec<IngressProof>> {
         select_coverage(
             &self.candidates,
             &self.coverage_tx,
             chunk_size,
             self.max_proofs_per_tx,
             self.max_proofs_per_signer,
+            geometry,
         )
     }
 }
@@ -256,14 +263,15 @@ pub(crate) fn build_publish_coverage_input(
     // Direct cache rows can bypass external ingest's chain-id check.
     let stored_proofs = same_chain_ingress_proofs(stored_proofs, config.consensus.chain_id);
     let non_expired = unexpired_ingress_proofs(stored_proofs, block_tree, db, config);
+    let geometry = config.data_tree_geometry();
     // Ingress proof anchors have a maximum age but no minimum age.
     let anchor_valid = anchor_valid_ingress_proofs(
         non_expired,
         block_tree,
         db,
         min_ingress_proof_anchor_height(next_block_height, config),
+        &geometry,
     )?;
-    let geometry = config.data_tree_geometry();
     let data_commitment = tx_header.data_commitment(&geometry);
     let candidates = anchor_valid
         .into_iter()
@@ -282,7 +290,7 @@ pub(crate) fn build_publish_coverage_input(
                 Err(error) => {
                     warn!(
                         tx.id = ?tx_header.id,
-                        proof.id = ?cached.proof.id(),
+                        proof.id = ?cached.proof.id(&geometry),
                         %error,
                         "Stored ingress proof is invalid; skipping it"
                     );
@@ -394,6 +402,7 @@ pub(crate) fn select_coverage(
     chunk_size: u64,
     max_proofs_per_tx: usize,
     max_proofs_per_signer: usize,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> Option<Vec<IngressProof>> {
     if max_proofs_per_tx == 0 {
         return None;
@@ -410,7 +419,7 @@ pub(crate) fn select_coverage(
             Reverse(proof.chunk_end - proof.chunk_start),
             proof.chunk_start,
             proof.chunk_end,
-            proof.id(),
+            proof.id(geometry),
         )
     });
     candidate_order.dedup_by_key(|&mut index| {
@@ -482,7 +491,7 @@ pub(crate) fn select_coverage(
                         *signer,
                         proof.chunk_start,
                         proof.chunk_end,
-                        proof.id(),
+                        proof.id(geometry),
                     )
                 })?;
             selected[candidate_index] = true;
@@ -522,7 +531,7 @@ pub(crate) fn select_coverage(
                         ingress_proof_credit_order_key(*signer, tx.tx_id),
                         *signer,
                         proof.chunk_start,
-                        proof.id(),
+                        proof.id(geometry),
                     )
                 })?;
             selected[candidate_index] = true;
@@ -605,6 +614,7 @@ mod tests {
                 chunk_size,
                 max_proofs,
                 max_proofs_per_signer,
+                &irys_types::data_tree::Geometry::TESTING,
             ) else {
                 continue;
             };
@@ -914,6 +924,7 @@ mod tests {
             CHUNK_SIZE,
             usize::MAX,
             2_200,
+            &irys_types::data_tree::Geometry::TESTING,
         )
         .expect("two-slot publish selection");
         let proof_group_sizes =
@@ -925,8 +936,14 @@ mod tests {
             .map(|marker| n10_publish_group(marker, 3))
             .collect::<Vec<_>>();
         groups.push(n10_publish_group(100, 1));
-        let three_slot = select_publish_coverage_groups(groups, CHUNK_SIZE, usize::MAX, 2_200)
-            .expect("three-slot publish selection");
+        let three_slot = select_publish_coverage_groups(
+            groups,
+            CHUNK_SIZE,
+            usize::MAX,
+            2_200,
+            &irys_types::data_tree::Geometry::TESTING,
+        )
+        .expect("three-slot publish selection");
         assert_eq!(three_slot.txs.len(), 74);
         // The last tx has one slot, so its group has another size.
         let mut expected_sizes = vec![30; 73];

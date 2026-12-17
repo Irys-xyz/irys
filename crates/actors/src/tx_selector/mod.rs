@@ -953,6 +953,7 @@ fn select_publish_coverage_groups(
     chunk_size: u64,
     publish_cap: usize,
     max_proofs_per_block: usize,
+    geometry: &irys_types::data_tree::Geometry,
 ) -> eyre::Result<PublishCoverageSelection> {
     let mut selected = PublishCoverageSelection {
         txs: Vec::new(),
@@ -970,7 +971,7 @@ fn select_publish_coverage_groups(
             );
             break;
         }
-        let Some(proofs) = group.input.select(chunk_size) else {
+        let Some(proofs) = group.input.select(chunk_size, geometry) else {
             continue;
         };
         if !try_reserve_ingress_proof_group(
@@ -987,7 +988,7 @@ fn select_publish_coverage_groups(
                     .input
                     .candidates
                     .iter()
-                    .find(|(candidate, _)| candidate.id() == proof.id())
+                    .find(|(candidate, _)| candidate.id(geometry) == proof.id(geometry))
                     .map(|(_, signer)| *signer)
                     .ok_or_else(|| eyre!("selected ingress proof lost its recovered signer"))
             })
@@ -1253,6 +1254,7 @@ async fn get_publish_txs_and_proofs(
             ctx.config.consensus.chunk_size,
             publish_cap,
             max_proofs_per_block,
+            &ctx.config.data_tree_geometry(),
         )?
     };
     let publish_txs = selected.txs;

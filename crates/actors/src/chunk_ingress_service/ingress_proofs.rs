@@ -553,7 +553,7 @@ impl ChunkIngressServiceInner {
             return Err(IngressProofError::InvalidSignature);
         }
         let address = ingress_proof
-            .recover_signer()
+            .recover_signer(&geometry)
             .map_err(|_| IngressProofError::InvalidSignature)?;
 
         // Reject proofs from addresses not staked or pending stake (spam protection)
@@ -611,7 +611,7 @@ impl ChunkIngressServiceInner {
             .is_none_or(|cached| !cached.txid_set.contains(&ingress_proof.tx_id))
         {
             let tx_id = ingress_proof.tx_id;
-            let proof_id = ingress_proof.id();
+            let proof_id = ingress_proof.id(&geometry);
             let proof_data_root = ingress_proof.data_root;
             let proof_data_size = ingress_proof.data_size;
             before_park();
@@ -625,6 +625,7 @@ impl ChunkIngressServiceInner {
                     signer_cap,
                     anchor_height,
                     parked_at_height,
+                    &geometry,
                 );
             if !queued {
                 return Ok(false);
@@ -660,7 +661,7 @@ impl ChunkIngressServiceInner {
         .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
         let Some(new_anchor_height) = canonical_anchor_height else {
             let anchor = ingress_proof.anchor;
-            let proof_id = ingress_proof.id();
+            let proof_id = ingress_proof.id(&geometry);
             debug!(
                 ingress_proof.data_root = ?ingress_proof.data_root,
                 ingress_proof.anchor = ?anchor,
@@ -678,6 +679,7 @@ impl ChunkIngressServiceInner {
                         signer_cap,
                         anchor_height,
                         parked_at_height,
+                        &geometry,
                     )
             };
             if !queued {
@@ -763,7 +765,8 @@ impl ChunkIngressServiceInner {
         }
 
         let gossip_sender = &self.service_senders.gossip_broadcast;
-        let gossip_broadcast_message = GossipBroadcastMessageV2::from(ingress_proof);
+        let gossip_broadcast_message =
+            GossipBroadcastMessageV2::ingress_proof(ingress_proof, &geometry);
 
         if let Err(error) = gossip_sender.send_traced(gossip_broadcast_message) {
             tracing::error!(
@@ -826,7 +829,7 @@ impl ChunkIngressServiceInner {
         let mut requested_result = None;
         for pending in pending {
             let proof = pending.proof;
-            let proof_id = proof.id();
+            let proof_id = proof.id(&self.config.data_tree_geometry());
             let proof_anchor = proof.anchor;
             let result = self.handle_ingest_ingress_proof_with_before_park(
                 proof,
@@ -868,7 +871,7 @@ impl ChunkIngressServiceInner {
             .take_for_tx(tx_id, latest_height, anchor_expiry_depth);
         let mut requested_result = None;
         for pending in pending {
-            let proof_id = pending.proof.id();
+            let proof_id = pending.proof.id(&self.config.data_tree_geometry());
             let result = self.handle_ingest_ingress_proof_with_before_park(
                 pending.proof,
                 Some(pending.parked_at_height),
@@ -1556,7 +1559,10 @@ pub fn gossip_ingress_proof(
                 );
                 return;
             }
-            let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
+            let msg = GossipBroadcastMessageV2::ingress_proof(
+                ingress_proof.clone(),
+                &config.data_tree_geometry(),
+            );
             if let Err(e) = gossip_sender.send_traced(msg) {
                 tracing::error!(proof.data_root = ?ingress_proof.data_root, "Failed to gossip regenerated ingress proof: {e}");
             }
@@ -2463,7 +2469,7 @@ mod ingest_tests {
             inner.config.consensus.chain_id,
             side_chain_block.block_hash,
         );
-        let proof_id = proof.id();
+        let proof_id = proof.id(&inner.config.data_tree_geometry());
         let data_commitment = cache_data_root(&inner, &proof);
 
         assert_eq!(inner.handle_ingest_ingress_proof(proof.clone()), Ok(false));

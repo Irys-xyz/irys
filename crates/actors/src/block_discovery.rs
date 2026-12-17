@@ -782,6 +782,7 @@ impl BlockDiscoveryServiceInner {
         }
 
         // and for ingress proofs
+        let geometry = config.data_tree_geometry();
         for group in &decoded_ingress_proofs {
             let promotion_target_id = publish_txs[group.tx_index].id;
             // Validate the anchors (bounded by the ingress-proof window)
@@ -793,12 +794,12 @@ impl BlockDiscoveryServiceInner {
                         &bt_finished_height,
                         &min_ingress_proof_anchor_height,
                         &proof.anchor,
-                        &proof.id()
+                        &proof.id(&geometry)
                     );
                     return Err(BlockDiscoveryError::InvalidAnchor {
                         item_type: AnchorItemType::IngressProof {
                             promotion_target_id,
-                            id: proof.id(),
+                            id: proof.id(&geometry),
                         },
                         anchor: proof.anchor,
                     });
