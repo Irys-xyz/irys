@@ -15,10 +15,8 @@ irys-reward-curve.workspace = true
 irys-types.workspace = true
 
 reth.workspace = true
-alloy-eips.workspace = true
 awc.workspace = true
 socket2.workspace = true
-hex.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 async-stream = "0.3"
 serde_json = { workspace = true, features = ["std", "raw_value"] }
