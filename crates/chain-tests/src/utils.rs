@@ -3563,9 +3563,9 @@ impl IrysNodeTest<IrysNodeCtx> {
             Duration::from_secs(5),
             self.node_ctx.config.node_config.miner_address(),
             self.node_ctx.config.peer_id(),
+            &self.node_ctx.config.consensus,
             tokio::runtime::Handle::current(),
             self.node_ctx.config.node_config.max_peer_response_bytes,
-            self.node_ctx.config.consensus.chunk_size,
         )
     }
 
@@ -5066,7 +5066,11 @@ pub fn build_sealed_block(
         data_transactions: txs.all_data_txs().cloned().collect(),
         commitment_transactions: txs.all_system_txs().cloned().collect(),
     };
-    Ok(Arc::new(SealedBlock::new(header, block_body)?))
+    Ok(Arc::new(SealedBlock::new(
+        header,
+        block_body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?))
 }
 
 #[cfg(test)]

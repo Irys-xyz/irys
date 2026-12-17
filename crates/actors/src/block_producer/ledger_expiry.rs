@@ -3672,6 +3672,7 @@ mod tests {
                 data_transactions: vec![second.clone(), first.clone()],
                 commitment_transactions: vec![],
             },
+            irys_types::ConsensusConfig::testing().chain_id,
         )?);
         let sealed_parent = Arc::new(SealedBlock::new(
             parent.clone(),
@@ -3679,6 +3680,7 @@ mod tests {
                 block_hash: parent.block_hash,
                 ..Default::default()
             },
+            irys_types::ConsensusConfig::testing().chain_id,
         )?);
         let mut tree = BlockTree::new(&genesis, irys_types::ConsensusConfig::testing());
         tree.mark_tip(&genesis.block_hash)?;

@@ -131,7 +131,8 @@ impl TaggedHashDomain {
         self.name
     }
 
-    fn digest(&self, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
+    /// Return the tagged hash of the concatenated parts.
+    pub fn digest(&self, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
         let mut hasher = self
             .midstate
             .get_or_init(|| tagged_midstate(self.name))

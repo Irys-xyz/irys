@@ -3387,10 +3387,10 @@ mod tests {
                 Duration::from_secs(5),
                 IrysAddress::repeat_byte(0xFF),
                 IrysPeerId::from([0xAA_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 CircuitBreakerConfig::testing(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             );
             (peer_list, gossip_client)
         }
@@ -4220,10 +4220,10 @@ mod tests {
                 Duration::from_secs(5),
                 IrysAddress::repeat_byte(0xFF),
                 IrysPeerId::from([0xAA_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 CircuitBreakerConfig::testing(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 
@@ -5000,6 +5000,7 @@ mod tests {
                     data_transactions: vec![],
                     commitment_transactions: vec![],
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .expect("sealed block"),
         );
@@ -5075,6 +5076,7 @@ mod tests {
                     data_transactions: vec![],
                     commitment_transactions: vec![],
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .expect("sealed block"),
         );

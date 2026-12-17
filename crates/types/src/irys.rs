@@ -155,14 +155,12 @@ impl IrysSigner {
         // Store the signer address
         block_header.miner_address = IrysAddress::from_public_key(self.signer.verifying_key());
 
-        // Create the signature hash and sign it
-        let prehash = block_header.signature_hash();
-        let signature: Signature = self.signer.sign_prehash_recoverable(&prehash)?.into();
+        let digest = block_header.signing_digest(self.chain_id);
+        let signature: Signature = self.signer.sign_prehash_recoverable(&digest)?.into();
         block_header.signature = IrysSignature::new(signature);
 
-        // Derive the block hash by hashing the signature
-        let id: [u8; 32] = keccak256(signature.as_bytes()).into();
-        block_header.block_hash = H256::from(id);
+        // After the signature, because a version 1 block hash is its hash.
+        block_header.block_hash = block_header.compute_block_hash(self.chain_id);
         Ok(())
     }
 

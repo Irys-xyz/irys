@@ -1,0 +1,185 @@
+# Block header commitment
+
+This document defines the block hash and the block signature of a version 2
+block header. A block hash is a small tree of tagged hashes. A reader that
+trusts a block hash can check one part of the header with only the hashes of
+the other parts.
+
+The parent branch selects the header version. Genesis is always version 1. The
+block that activates Fission is version 1 also. Each later block on that branch
+is version 2. Version 1 does not change: its miner signs `keccak` of the RLP
+signing preimage, and its block hash is `keccak(signature)`.
+
+## Encoding
+
+- `||` joins bytes. Integers are big-endian: `be32`, `be64`, `be128`, `be256`.
+- `tagged(tag, message)` is the BIP-340 tagged SHA-256 from the data-tree spec.
+- `opt(x)` is `0x00 || zeros` for an absent value and `0x01 || x` for a present
+  value. The zeros have the width of `x`. Thus, an absent value and a present
+  zero have different bytes.
+- `bytes(x) = tagged("irys/l1/header/v2/bytes", x)`.
+- A list of hashes is the items one after the other, with no count. Each item
+  has 32 bytes, so the length gives the count.
+- A price is its inner amount as `be256`. A time is in milliseconds.
+- Lists keep the order that they have in the header.
+
+## Block hash
+
+```text
+block_hash = tagged("irys/l1/header/v2",
+  chain || detail || system_ledgers || data_ledgers)
+
+chain = tagged("irys/l1/header/v2/chain",
+  be64(chain_id)
+  || be64(height)
+  || previous_block_hash[32]
+  || be128(timestamp)
+  || be256(cumulative_diff)
+  || evm_block_hash[32]
+  || miner_address[20])
+
+detail = tagged("irys/l1/header/v2/detail", state || mining)
+
+state = tagged("irys/l1/header/v2/state",
+  be256(diff)
+  || be256(previous_cumulative_diff)
+  || be128(last_diff_timestamp)
+  || last_epoch_hash[32]
+  || reward_address[20]
+  || be256(reward_amount)
+  || be256(oracle_irys_price)
+  || be256(ema_irys_price)
+  || be256(treasury))
+
+mining = tagged("irys/l1/header/v2/mining",
+  solution_hash[32]
+  || previous_solution_hash[32]
+  || chunk_hash[32]
+  || be32(poa.partition_chunk_offset)
+  || poa.partition_hash[32]
+  || opt(be32(poa.ledger_id))
+  || opt(bytes(poa.tx_path))
+  || opt(bytes(poa.data_path))
+  || vdf.output[32]
+  || be64(vdf.global_step_number)
+  || vdf.seed[32]
+  || vdf.next_seed[32]
+  || vdf.prev_output[32]
+  || bytes(vdf.last_step_checkpoints)
+  || bytes(vdf.steps)
+  || opt(be64(vdf.vdf_difficulty))
+  || opt(be64(vdf.next_vdf_difficulty)))
+```
+
+`chain_id` comes from the consensus config of the reader. The header has no
+such field, so a header of another chain has another hash.
+
+### System ledgers
+
+```text
+system_ledger_i = tagged("irys/l1/header/v2/system-ledger",
+  be32(ledger_id) || bytes(tx_ids))
+system_ledgers = tagged("irys/l1/header/v2/system-ledgers",
+  system_ledger_0 || system_ledger_1 || ...)
+```
+
+### Data ledgers
+
+```text
+ledger_detail_i = tagged("irys/l1/header/v2/data-ledger-detail",
+  opt(be64(expires))
+  || opt(u8(required_proof_count))
+  || bytes(tx_ids)
+  || opt(proofs_hash))
+data_ledger_i = tagged("irys/l1/header/v2/data-ledger",
+  be32(ledger_id)
+  || tx_root[32]
+  || be64(total_chunks)
+  || ledger_detail_i)
+data_ledgers = tagged("irys/l1/header/v2/data-ledgers",
+  data_ledger_0 || data_ledger_1 || ...)
+```
+
+### Ingress proofs
+
+`proofs` has one group for each Publish transaction. The validator requires an
+equal count.
+
+```text
+proof = u8(version)
+  || signature[65]
+  || be32(chunk_start)
+  || be32(chunk_end)
+  || ingress_root[32]
+  || anchor[32]
+group_hash = tagged("irys/l1/header/v2/ingress-proof-group",
+  proof_0 || proof_1 || ...)
+proofs_hash = tagged("irys/l1/header/v2/ingress-proofs",
+  group_hash_0 || group_hash_1 || ...)
+```
+
+A signature is `be256(r) || be256(s) || u8(v)`, where `v` is 27 or 28. A block
+proof omits the transaction ID, the data root, the data size and the chain ID.
+`tx_ids`, `tx_root` and `chain` commit to these values.
+
+### Fields that the hash does not cover
+
+- `block_hash`: A hash cannot cover itself.
+- `signature`: The miner signs the hash.
+- `poa.chunk`: `chunk_hash` is the SHA-256 of the chunk, and `solution_hash`
+  also commits to the chunk. A node can delete an old chunk and the header
+  stays verifiable. A node must check a chunk against `chunk_hash` before it
+  uses the chunk.
+
+## Signature
+
+```text
+signature = sign_prehash(tagged("irys/l1/header/v2/signature", block_hash))
+```
+
+A reader does these steps:
+
+1. Calculate `block_hash` again from the header fields and the configured chain
+   ID. Require it to equal the `block_hash` field.
+2. Recover the signer from `tagged("irys/l1/header/v2/signature", block_hash)`.
+   Require it to equal `miner_address`.
+
+## Canonical form
+
+Validation rejects a version 2 header that has one of these values:
+
+- A PoA path that is present and empty, or one PoA path without the other.
+- `poa.ledger_id` without PoA paths. A capacity PoA names no ledger, also when
+  its partition is in a data ledger.
+- PoA paths without `poa.ledger_id`.
+- A system ledger entry with no transaction IDs. The header omits the entry.
+- A value in `vdf_difficulty` or `next_vdf_difficulty`. No rule reads these
+  fields. They keep their place in the hash, so a later fork can permit values
+  with no format change.
+
+`Some(0)` is a usual value for `poa.ledger_id`, because the Publish ledger has
+ID 0, and for `required_proof_count`.
+
+Every version rejects a block with no VDF steps and a ledger total that
+overflows `u64`.
+
+## Receipt header opening
+
+`ReceiptHeaderOpening` has the parts of the header that bind one data ledger to
+the block hash:
+
+- `ledger_position`: The position in the data ledger list, not the ledger ID.
+- `total_chunks`, `tx_root` and `ledger_detail_hash` of that ledger.
+- `other_data_ledger_hashes`: The hashes of the other data ledgers, in list order.
+- `chain`, `detail` and `system_ledgers`.
+
+[Ledger transaction root](04-transaction-root.md) gives the steps of the
+receipt verifier. A version 1 block hash is the hash of a signature, so a
+version 1 header has no opening.
+
+## Shared vectors
+
+`crates/types/vectors/header-commitment.json` contains headers with each inner
+hash, the block hash and the signature digest.
+`crates/types/tests/python/header_commitment_ref.py` rebuilds these values from
+the JSON header with no node code.

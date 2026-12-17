@@ -56,7 +56,21 @@ fn anchor_from_block_index(
         .iter()
         .find(|entry| entry.ledger == ledger)
         .ok_or_else(|| eyre::eyre!("block index receipt block has no {ledger:?} ledger"))?;
-    let previous_total_chunks = header
+    Ok(TxRootAnchor {
+        block_hash: item.block_hash,
+        ledger_id: u32::from(ledger),
+        tx_root: ledger_item.tx_root,
+        total_chunks: ledger_item.total_chunks,
+    })
+}
+
+fn previous_total_chunks(
+    node: &IrysNodeTest<IrysNodeCtx>,
+    header: &irys_types::IrysBlockHeader,
+    ledger: DataLedger,
+) -> u64 {
+    let index = node.node_ctx.block_index_guard.read();
+    header
         .height
         .checked_sub(1)
         .and_then(|height| index.get_item(height))
@@ -65,15 +79,7 @@ fn anchor_from_block_index(
                 .into_iter()
                 .find(|entry| entry.ledger == ledger)
         })
-        .map_or(0, |entry| entry.total_chunks);
-
-    Ok(TxRootAnchor {
-        block_hash: item.block_hash,
-        ledger_id: u32::from(ledger),
-        tx_root: ledger_item.tx_root,
-        total_chunks: ledger_item.total_chunks,
-        previous_total_chunks,
-    })
+        .map_or(0, |entry| entry.total_chunks)
 }
 
 #[test_log::test(tokio::test)]
@@ -142,16 +148,16 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
 
     let submit_anchor = anchor_from_block_index(&peer, &submit_header, DataLedger::Submit)?;
     let publish_anchor = anchor_from_block_index(&peer, &publish_header, DataLedger::Publish)?;
-    let submit_verified = verify_tx_receipt(
-        &submit,
-        &submit_header,
-        submit_anchor.previous_total_chunks,
-        &geometry,
-    )?;
+    let chain_id = peer.node_ctx.config.consensus.chain_id;
+    let submit_previous = previous_total_chunks(&peer, &submit_header, DataLedger::Submit);
+    let publish_previous = previous_total_chunks(&peer, &publish_header, DataLedger::Publish);
+    let submit_verified =
+        verify_tx_receipt(&submit, &submit_header, submit_previous, chain_id, &geometry)?;
     let publish_verified = verify_tx_receipt(
         &publish,
         &publish_header,
-        publish_anchor.previous_total_chunks,
+        publish_previous,
+        chain_id,
         &geometry,
     )?;
     assert_eq!(
@@ -172,14 +178,8 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         publish_verified.block_chunk_range,
         submit_verified.block_chunk_range
     );
-    assert_eq!(
-        submit_verified.ledger_chunk_offset,
-        submit_anchor.previous_total_chunks
-    );
-    assert_eq!(
-        publish_verified.ledger_chunk_offset,
-        publish_anchor.previous_total_chunks
-    );
+    assert_eq!(submit_verified.ledger_chunk_offset, submit_previous);
+    assert_eq!(publish_verified.ledger_chunk_offset, publish_previous);
     assert_eq!(submit.tx_path.as_ref(), publish.tx_path.as_ref());
     assert_eq!(submit.tx_path.as_ref().len(), 16);
     assert_eq!(

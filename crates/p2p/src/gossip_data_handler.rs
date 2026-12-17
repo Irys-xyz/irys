@@ -1022,7 +1022,7 @@ where
         // `solution_hash`. This cheap check binds the supplied chunk to `chunk_hash`.
         // Structural checks
         // (`block_header_fields_are_canonical`) and full validation still apply.
-        if !block_header.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size) {
+        if !block_header.is_signature_and_poa_chunk_valid(&self.config.consensus) {
             warn!(
                 "Node: {}: Block {} has an invalid signature or PoA chunk",
                 self.gossip_client.mining_address, block_header.block_hash
@@ -1226,17 +1226,21 @@ where
             data_source_ip.ip(),
         );
 
-        let sealed_block =
-            SealedBlock::new(Arc::clone(&block_header), block_body).map_err(|e| {
-                self.peer_list.decrease_peer_score_by_peer_id(
-                    &source_peer_id,
-                    ScoreDecreaseReason::BogusData(format!("{e:?}")),
-                );
-                GossipError::Internal(InternalGossipError::Unknown(format!(
-                    "Failed to create SealedBlock: {:?}",
-                    e
-                )))
-            })?;
+        let sealed_block = SealedBlock::new(
+            Arc::clone(&block_header),
+            block_body,
+            self.config.consensus.chain_id,
+        )
+        .map_err(|e| {
+            self.peer_list.decrease_peer_score_by_peer_id(
+                &source_peer_id,
+                ScoreDecreaseReason::BogusData(format!("{e:?}")),
+            );
+            GossipError::Internal(InternalGossipError::Unknown(format!(
+                "Failed to create SealedBlock: {:?}",
+                e
+            )))
+        })?;
 
         // Record block in cache only after header/body validation succeeds,
         // so invalid bodies don't poison the duplicate gate.
@@ -1510,7 +1514,7 @@ where
             GossipDataRequestV2::BlockHeader(block_hash) => {
                 let maybe_block = self.block_pool.get_block_header(block_hash).await?;
                 if let Some(block) = &maybe_block
-                    && !block.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size)
+                    && !block.is_signature_and_poa_chunk_valid(&self.config.consensus)
                 {
                     error!(
                         block.hash = ?block.block_hash,
@@ -1676,7 +1680,7 @@ where
                 .await
             {
                 Ok((source_peer_id, header)) => {
-                    if !header.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size) {
+                    if !header.is_signature_and_poa_chunk_valid(&self.config.consensus) {
                         warn!(
                             "Node: {}: Block {} fetched from {} has an invalid signature or PoA chunk (attempt {}/{})",
                             self.gossip_client.mining_address,
@@ -2380,6 +2384,7 @@ mod body_fetch_recovery_tests {
                     block_hash: header.block_hash,
                     ..Default::default()
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .expect("signed header seals"),
         )
@@ -2448,9 +2453,12 @@ mod body_fetch_recovery_tests {
         let honest = signed_v2_header();
         let mut invalid = honest.clone();
         tamper(&mut invalid);
-        assert!(invalid.is_signature_valid(), "the signature stays valid");
         assert!(
-            !invalid.is_signature_and_poa_chunk_valid(handler.config.consensus.chunk_size),
+            invalid.is_signature_valid(handler.config.consensus.chain_id),
+            "the signature stays valid"
+        );
+        assert!(
+            !invalid.is_signature_and_poa_chunk_valid(&handler.config.consensus),
             "the full-header authenticity check rejects the chunk"
         );
         let block_hash = honest.block_hash;
@@ -2546,8 +2554,11 @@ mod body_fetch_recovery_tests {
         let honest = signed_v2_header();
         let mut invalid = honest.clone();
         invalid.poa.chunk = Some(Base64(vec![0x5A; 32]));
-        assert!(invalid.is_signature_valid(), "the signature stays valid");
-        assert!(!invalid.is_signature_and_poa_chunk_valid(handler.config.consensus.chunk_size));
+        assert!(
+            invalid.is_signature_valid(handler.config.consensus.chain_id),
+            "the signature stays valid"
+        );
+        assert!(!invalid.is_signature_and_poa_chunk_valid(&handler.config.consensus));
 
         let invalid = Arc::new(invalid);
         let block_hash = invalid.block_hash;
@@ -2589,8 +2600,8 @@ mod body_fetch_recovery_tests {
         header.test_sign();
         assert!(matches!(header, IrysBlockHeader::V1(_)));
         assert_eq!(
-            header.is_signature_and_poa_chunk_valid(handler.config.consensus.chunk_size),
-            header.is_signature_valid()
+            header.is_signature_and_poa_chunk_valid(&handler.config.consensus),
+            header.is_signature_valid(handler.config.consensus.chain_id)
         );
 
         let pulls = Arc::new(AtomicUsize::new(0));
@@ -2682,7 +2693,7 @@ mod body_fetch_recovery_tests {
         let mut twin = honest.clone();
         twin.poa.ledger_id = None;
         assert!(
-            twin.is_signature_valid(),
+            twin.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id),
             "the twin keeps a valid signature"
         );
         let block_hash = honest.block_hash;
@@ -2849,10 +2860,10 @@ mod body_fetch_recovery_tests {
                 Duration::from_secs(5),
                 mining_address,
                 local_peer_id,
+                &irys_types::ConsensusConfig::testing(),
                 CircuitBreakerConfig::p2p_defaults(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             );
         }
 

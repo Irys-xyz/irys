@@ -1,4 +1,4 @@
-use crate::genesis_utilities::save_genesis_block_to_disk;
+use crate::genesis_utilities::{ensure_genesis_header_version, save_genesis_block_to_disk};
 use crate::metrics;
 use crate::peer_utilities::{fetch_genesis_block, fetch_genesis_commitments};
 use crate::vdf_seed_source::DbVdfSeedSource;
@@ -676,6 +676,7 @@ impl IrysNode {
         let genesis_block = database::block_header_by_hash(&tx, &block_item.block_hash, false)
             .unwrap()
             .expect("Expect to find genesis block header in irys_db");
+        ensure_genesis_header_version(&genesis_block).expect("genesis header must be version 1");
 
         // Find commitment ledger in system ledgers
         let commitment_ledger = genesis_block
@@ -760,8 +761,9 @@ impl IrysNode {
         .await
         .expect("Must be able to read genesis commitment tx from trusted peer");
 
-        // Validate the fetched genesis block
-        if !genesis_block.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size) {
+        // Validate the fetched genesis block. Genesis stays version 1.
+        ensure_genesis_header_version(&genesis_block).expect("genesis header must be version 1");
+        if !genesis_block.is_signature_and_poa_chunk_valid(&self.config.consensus) {
             panic!(
                 "FATAL: Invalid genesis block signature or PoA chunk from trusted peer. Block hash: {} miner: {}",
                 genesis_block.block_hash, genesis_block.miner_address
@@ -820,7 +822,11 @@ impl IrysNode {
                 data_transactions: vec![],
                 commitment_transactions: genesis_commitments.to_vec(),
             };
-            let genesis_sealed = SealedBlock::new(genesis_block.clone(), genesis_body)?;
+            let genesis_sealed = SealedBlock::new(
+                genesis_block.clone(),
+                genesis_body,
+                self.config.consensus.chain_id,
+            )?;
             BlockIndex::push_block(write_tx, &genesis_sealed, self.config.consensus.chunk_size)?;
             Ok(())
         })?;
@@ -1802,10 +1808,10 @@ impl IrysNode {
         let p2p_service = P2PService::with_circuit_breaker(
             config.node_config.miner_address(),
             config.peer_id(),
+            &config.consensus,
             receivers.gossip_broadcast,
             runtime_handle.clone(),
             config.node_config.max_peer_response_bytes,
-            config.consensus.chunk_size,
             gossip_circuit_breaker.clone(),
         );
         let sync_state = p2p_service.sync_state.clone();

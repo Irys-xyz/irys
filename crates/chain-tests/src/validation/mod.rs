@@ -729,7 +729,14 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
         genesis_signer.sign_block_header(&mut header)?;
         let mut tampered_body = block.to_block_body();
         tampered_body.block_hash = header.block_hash;
-        let tampered_block = Arc::new(SealedBlock::new(header, tampered_body).unwrap());
+        let tampered_block = Arc::new(
+            SealedBlock::new(
+                header,
+                tampered_body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )
+            .unwrap(),
+        );
 
         let block_discovery = BlockDiscoveryFacadeImpl::new(
             genesis_node
@@ -789,7 +796,11 @@ async fn block_commitment_and_metadata_validation_rejections() -> eyre::Result<(
         genesis_signer.sign_block_header(&mut header)?;
         let mut tampered_body = block.to_block_body();
         tampered_body.block_hash = header.block_hash;
-        let block = Arc::new(SealedBlock::new(header, tampered_body)?);
+        let block = Arc::new(SealedBlock::new(
+            header,
+            tampered_body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         gossip_commitment_to_node(&genesis_node, &pledge).await?;
         gossip_commitment_to_node(&genesis_node, &stake).await?;
@@ -1257,7 +1268,14 @@ async fn block_last_epoch_hash_and_unstake_order_validation() -> eyre::Result<()
         genesis_config.signer().sign_block_header(&mut header)?;
         let mut tampered_body = block.to_block_body();
         tampered_body.block_hash = header.block_hash;
-        let block = Arc::new(SealedBlock::new(header, tampered_body).unwrap());
+        let block = Arc::new(
+            SealedBlock::new(
+                header,
+                tampered_body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )
+            .unwrap(),
+        );
 
         let result = block_discovery.handle_block(block, false).await;
         assert!(
@@ -1309,7 +1327,14 @@ async fn block_last_epoch_hash_and_unstake_order_validation() -> eyre::Result<()
         genesis_config.signer().sign_block_header(&mut header)?;
         let mut tampered_body = block_after_epoch.to_block_body();
         tampered_body.block_hash = header.block_hash;
-        let block_after_epoch = Arc::new(SealedBlock::new(header, tampered_body).unwrap());
+        let block_after_epoch = Arc::new(
+            SealedBlock::new(
+                header,
+                tampered_body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )
+            .unwrap(),
+        );
 
         let result = block_discovery.handle_block(block_after_epoch, false).await;
         assert!(
@@ -1363,7 +1388,11 @@ async fn block_last_epoch_hash_and_unstake_order_validation() -> eyre::Result<()
         genesis_config.signer().sign_block_header(&mut header)?;
         let mut tampered_body = block.to_block_body();
         tampered_body.block_hash = header.block_hash;
-        let block = Arc::new(SealedBlock::new(header, tampered_body)?);
+        let block = Arc::new(SealedBlock::new(
+            header,
+            tampered_body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         gossip_commitment_to_node(&genesis_node, &unstake_low_fee).await?;
         gossip_commitment_to_node(&genesis_node, &unstake_high_fee).await?;

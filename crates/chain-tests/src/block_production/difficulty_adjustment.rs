@@ -126,7 +126,11 @@ async fn spiky_slow_heavy4_tip_updated_correctly_in_forks_with_variying_cumulati
             commitment_transactions: transactions.all_system_txs().cloned().collect(),
             data_transactions: transactions.all_data_txs().cloned().collect(),
         };
-        let sealed_block = Arc::new(SealedBlock::new(Arc::clone(block), body)?);
+        let sealed_block = Arc::new(SealedBlock::new(
+            Arc::clone(block),
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         send_block_to_block_tree(&genesis_node.node_ctx, sealed_block, false).await?;
     }

@@ -66,32 +66,28 @@ fn commitment_tx_signing_uses_discriminant() {
 }
 
 #[test]
-fn block_header_signing_uses_discriminant() {
+fn block_header_signs_the_digest_of_its_version() {
     let config = ConsensusConfig::testing();
     let signer = IrysSigner::random_signer(&config);
-    let mut block = IrysBlockHeader::new_mock_header();
+    let IrysBlockHeader::V1(fields) = IrysBlockHeader::new_mock_header() else {
+        unreachable!("the mock header is version 1");
+    };
 
-    // Test that the preimage used for signing starts with the version discriminant
-    let mut buf = Vec::new();
-    block.encode_for_signing(&mut buf);
-    // needs to be a slice so we can advance past the header
-    let buf = &mut &buf[..];
-    // decode the header
-    let _hdr = alloy_rlp::Header::decode(buf).unwrap();
-    assert_eq!(buf[0], 1);
+    let mut digests = Vec::new();
+    for mut block in [
+        IrysBlockHeader::V1(fields.clone()),
+        IrysBlockHeader::V2(fields),
+    ] {
+        signer
+            .sign_block_header(&mut block)
+            .expect("signing should succeed");
 
-    // Actually test signing works with the versioned structure
-    signer
-        .sign_block_header(&mut block)
-        .expect("signing should succeed");
-
-    // Verify the signature is valid
-    let sig_hash = block.signature_hash();
-    assert!(
-        block
-            .signature
-            .validate_signature(sig_hash, signer.address())
-    );
+        let digest = block.signing_digest(config.chain_id);
+        assert!(block.signature.validate_signature(digest, signer.address()));
+        assert!(block.is_signature_valid(config.chain_id));
+        digests.push(digest);
+    }
+    assert_ne!(digests[0], digests[1]);
 }
 
 #[test]

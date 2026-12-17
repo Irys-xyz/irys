@@ -23,6 +23,7 @@ pub mod data_tree;
 pub mod difficulty_adjustment_config;
 pub mod gossip;
 pub mod hardfork_config;
+mod header_commitment;
 pub mod ingress;
 pub mod irys;
 pub mod ledger_expiry;

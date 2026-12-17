@@ -1434,7 +1434,11 @@ mod data_tx_lookup_tests {
             data_transactions: vec![],
             commitment_transactions: vec![],
         };
-        let block = Arc::new(SealedBlock::new(header, body)?);
+        let block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
         let block_hash = block.header().block_hash;
 
         let tmp_dir = TempDirBuilder::new()
@@ -1595,7 +1599,11 @@ mod data_tx_lookup_tests {
             data_transactions: vec![publish_tx.clone()],
             commitment_transactions: vec![],
         };
-        let block = Arc::new(SealedBlock::new(header, body)?);
+        let block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         let tmp_with_cdr = TempDirBuilder::new().prefix("disc_with_cdr").build();
         let tmp_without_cdr = TempDirBuilder::new().prefix("disc_no_cdr").build();

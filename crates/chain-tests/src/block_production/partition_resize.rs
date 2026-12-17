@@ -243,7 +243,7 @@ async fn heavy_partition_resize_activation_and_restart() -> eyre::Result<()> {
     let stored_pre_fission = restarted.get_block_by_height_from_index(3, true)?;
     assert_eq!(stored_pre_fission.version(), 1);
     assert!(stored_pre_fission.poa.chunk.is_some());
-    assert!(stored_pre_fission.is_signature_valid());
+    assert!(stored_pre_fission.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id));
     // A historical entropy proof above the new bound remains reproducible
     // after its original disk suffix is gone. The same offset is invalid for children.
     let mut historical_poa = previous.poa.clone();

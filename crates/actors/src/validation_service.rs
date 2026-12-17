@@ -2129,6 +2129,7 @@ mod tests {
                         block_hash: hdr.block_hash,
                         ..Default::default()
                     },
+                    irys_types::ConsensusConfig::testing().chain_id,
                 )
                 .unwrap(),
             );

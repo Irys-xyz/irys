@@ -13,11 +13,11 @@ use irys_domain::execution_payload_cache::validate_payload_body;
 use irys_domain::{PeerList, ScoreDecreaseReason, ScoreIncreaseReason};
 use irys_types::v2::{GossipDataRequestV2, GossipDataV2};
 use irys_types::{
-    BlockBody, BlockHash, BlockIndexItem, BlockIndexQuery, DATA_REQUEST_RETRIES, GossipCacheKey,
-    H256, HandshakeRequest, HandshakeRequestV2, HandshakeResponseV1, HandshakeResponseV2,
-    IrysAddress, IrysBlockHeader, IrysPeerId, IrysTransactionCommon as _, IrysTransactionResponse,
-    NodeInfo, PeerAddress, PeerListItem, PeerNetworkError, PeerResponse, ProtocolVersion,
-    SealedBlock, UnpackedChunk,
+    BlockBody, BlockHash, BlockIndexItem, BlockIndexQuery, ConsensusConfig, DATA_REQUEST_RETRIES,
+    GossipCacheKey, H256, HandshakeRequest, HandshakeRequestV2, HandshakeResponseV1,
+    HandshakeResponseV2, IrysAddress, IrysBlockHeader, IrysPeerId, IrysTransactionCommon as _,
+    IrysTransactionResponse, NodeInfo, PeerAddress, PeerListItem, PeerNetworkError, PeerResponse,
+    ProtocolVersion, SealedBlock, UnpackedChunk,
 };
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
 use opentelemetry::propagation::Injector;
@@ -284,10 +284,11 @@ pub enum GossipClientError {
 pub struct GossipClient {
     pub mining_address: IrysAddress,
     pub peer_id: IrysPeerId,
+    /// Chain id for block signatures, and chunk size for a pulled PoA chunk.
+    /// One config value keeps those two `u64`s from being swapped.
+    consensus: ConsensusConfig,
     client: Client,
     max_peer_response_bytes: u64,
-    /// Chunk size of the chain. It bounds the PoA chunk of a pulled header.
-    chunk_size: u64,
     circuit_breaker: CircuitBreakerManager<IrysPeerId>,
     runtime_handle: tokio::runtime::Handle,
     /// Where the next `hydrate_peers_online_status` pass starts in the peer
@@ -377,18 +378,18 @@ impl GossipClient {
         timeout: Duration,
         mining_address: IrysAddress,
         peer_id: IrysPeerId,
+        consensus: &ConsensusConfig,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
-        chunk_size: u64,
     ) -> Self {
         Self::with_circuit_breaker_config(
             timeout,
             mining_address,
             peer_id,
+            consensus,
             CircuitBreakerConfig::p2p_defaults(),
             runtime_handle,
             max_peer_response_bytes,
-            chunk_size,
         )
     }
 
@@ -397,19 +398,19 @@ impl GossipClient {
         timeout: Duration,
         mining_address: IrysAddress,
         peer_id: IrysPeerId,
+        consensus: &ConsensusConfig,
         circuit_config: CircuitBreakerConfig,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
-        chunk_size: u64,
     ) -> Self {
         let circuit_breaker = CircuitBreakerManager::new(circuit_config);
         Self::with_circuit_breaker(
             timeout,
             mining_address,
             peer_id,
+            consensus,
             runtime_handle,
             max_peer_response_bytes,
-            chunk_size,
             circuit_breaker,
         )
     }
@@ -424,20 +425,20 @@ impl GossipClient {
         timeout: Duration,
         mining_address: IrysAddress,
         peer_id: IrysPeerId,
+        consensus: &ConsensusConfig,
         runtime_handle: tokio::runtime::Handle,
         max_peer_response_bytes: u64,
-        chunk_size: u64,
         circuit_breaker: CircuitBreakerManager<IrysPeerId>,
     ) -> Self {
         Self {
             mining_address,
             peer_id,
+            consensus: consensus.clone(),
             client: Client::builder()
                 .timeout(timeout)
                 .build()
                 .expect("Failed to create reqwest client"),
             max_peer_response_bytes,
-            chunk_size,
             circuit_breaker,
             runtime_handle,
             hydrate_cursor: Arc::new(AtomicUsize::new(0)),
@@ -2308,11 +2309,14 @@ impl GossipClient {
             use_trusted_peers_only,
             peer_list,
             |gossip_data| match gossip_data {
-                GossipDataV2::BlockBody(body) => {
-                    SealedBlock::new(Arc::clone(&header), Arc::unwrap_or_clone(body)).map_err(|e| {
-                        PeerNetworkError::UnexpectedData(format!("Invalid block body: {e:?}"))
-                    })
-                }
+                GossipDataV2::BlockBody(body) => SealedBlock::new(
+                    Arc::clone(&header),
+                    Arc::unwrap_or_clone(body),
+                    self.consensus.chain_id,
+                )
+                .map_err(|e| {
+                    PeerNetworkError::UnexpectedData(format!("Invalid block body: {e:?}"))
+                }),
                 GossipDataV2::Chunk(_)
                 | GossipDataV2::Transaction(_)
                 | GossipDataV2::CommitmentTransaction(_)
@@ -2346,13 +2350,15 @@ impl GossipClient {
             )
             .await?;
 
-        let sealed =
-            SealedBlock::new(Arc::clone(header), Arc::unwrap_or_clone(body)).map_err(|e| {
-                PeerNetworkError::InvalidBlockBody {
-                    peer_id,
-                    reason: format!("{e:?}"),
-                }
-            })?;
+        let sealed = SealedBlock::new(
+            Arc::clone(header),
+            Arc::unwrap_or_clone(body),
+            self.consensus.chain_id,
+        )
+        .map_err(|e| PeerNetworkError::InvalidBlockBody {
+            peer_id,
+            reason: format!("{e:?}"),
+        })?;
         Ok((peer_id, sealed))
     }
 
@@ -2481,7 +2487,7 @@ impl GossipClient {
         &self,
         header: &IrysBlockHeader,
     ) -> Result<(), PeerNetworkError> {
-        if !header.is_signature_and_poa_chunk_valid(self.chunk_size) {
+        if !header.is_signature_and_poa_chunk_valid(&self.consensus) {
             return Err(PeerNetworkError::UnexpectedData(
                 "Invalid block signature or PoA chunk".into(),
             ));
@@ -3505,10 +3511,10 @@ mod tests {
                     Duration::from_secs(1),
                     IrysAddress::from([1_u8; 20]),
                     IrysPeerId::from([1_u8; 20]),
+                    &irys_types::ConsensusConfig::testing(),
                     CircuitBreakerConfig::testing(),
                     tokio::runtime::Handle::current(),
                     irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                    irys_types::ConsensusConfig::CHUNK_SIZE,
                 ),
             }
         }
@@ -3519,10 +3525,10 @@ mod tests {
                     timeout,
                     IrysAddress::from([1_u8; 20]),
                     IrysPeerId::from([1_u8; 20]),
+                    &irys_types::ConsensusConfig::testing(),
                     CircuitBreakerConfig::testing(),
                     tokio::runtime::Handle::current(),
                     irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                    irys_types::ConsensusConfig::CHUNK_SIZE,
                 ),
             }
         }
@@ -3533,10 +3539,10 @@ mod tests {
             Duration::from_secs(5),
             IrysAddress::from([1_u8; 20]),
             IrysPeerId::from([1_u8; 20]),
+            &irys_types::ConsensusConfig::testing(),
             CircuitBreakerConfig::testing(),
             tokio::runtime::Handle::current(),
             cap,
-            irys_types::ConsensusConfig::CHUNK_SIZE,
         )
     }
 
@@ -4301,10 +4307,10 @@ mod tests {
                 Duration::from_secs(1),
                 IrysAddress::from([1_u8; 20]),
                 IrysPeerId::from([1_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 CircuitBreakerConfig::p2p_defaults(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 
@@ -4564,10 +4570,10 @@ mod tests {
                 Duration::from_secs(1),
                 IrysAddress::from([1_u8; 20]),
                 IrysPeerId::from([1_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 CircuitBreakerConfig::p2p_defaults(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 
@@ -4787,10 +4793,10 @@ mod tests {
                 Duration::from_secs(2),
                 IrysAddress::from([3_u8; 20]),
                 IrysPeerId::from([4_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 config,
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
             .with_push_backpressure_backoff(Duration::from_millis(5))
         }
@@ -5118,10 +5124,10 @@ mod tests {
                 Duration::from_secs(2),
                 IrysAddress::from([6_u8; 20]),
                 IrysPeerId::from([7_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 config,
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             );
             let (peer_list, peer_id, peer, _) = peer_aimed_at(6, server.addr);
             let cache = Arc::new(GossipCache::new());
@@ -5544,10 +5550,10 @@ mod tests {
                 Duration::from_secs(1),
                 IrysAddress::from([1_u8; 20]),
                 IrysPeerId::from([1_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 breaker_config,
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             );
             let peer_list = PeerList::test_mock().expect("peer list");
             let (peer_id, peer) = make_test_peer(7);
@@ -5872,10 +5878,10 @@ mod tests {
                 Duration::from_secs(1),
                 IrysAddress::from([1_u8; 20]),
                 IrysPeerId::from([1_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 CircuitBreakerConfig::p2p_defaults(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 
@@ -6158,10 +6164,10 @@ mod tests {
                 Duration::from_secs(5),
                 IrysAddress::from([1_u8; 20]),
                 IrysPeerId::from([2_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 breaker_config,
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             );
 
             let pulls = Arc::new(AtomicUsize::new(0));
@@ -6977,10 +6983,12 @@ mod tests {
         fn changed_chunk(header: &IrysBlockHeader) -> Arc<IrysBlockHeader> {
             let mut changed = header.clone();
             changed.poa.chunk = Some(Base64(vec![0x5A; 32]));
-            assert!(changed.is_signature_valid(), "the signature stays valid");
             assert!(
-                !changed.is_signature_and_poa_chunk_valid(irys_types::ConsensusConfig::CHUNK_SIZE)
+                changed.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id),
+                "the signature stays valid"
             );
+            assert!(!changed
+                .is_signature_and_poa_chunk_valid(&irys_types::ConsensusConfig::testing()));
             Arc::new(changed)
         }
 
@@ -6989,9 +6997,9 @@ mod tests {
                 Duration::from_secs(5),
                 IrysAddress::from([1_u8; 20]),
                 IrysPeerId::from([2_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 
@@ -7211,9 +7219,9 @@ mod tests {
                 Duration::from_secs(5),
                 IrysAddress::from([1_u8; 20]),
                 IrysPeerId::from([2_u8; 20]),
+                &irys_types::ConsensusConfig::testing(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
-                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 

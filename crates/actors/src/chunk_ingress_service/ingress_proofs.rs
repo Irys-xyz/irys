@@ -2111,6 +2111,7 @@ mod ingest_tests {
                     block_hash: tip.block_hash,
                     ..Default::default()
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .expect("seal test tip"),
         );
@@ -2132,6 +2133,7 @@ mod ingest_tests {
                     block_hash: side_chain_block.block_hash,
                     ..Default::default()
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .expect("seal side-chain block"),
         );
@@ -2275,6 +2277,7 @@ mod ingest_tests {
                     block_hash: side_tip.block_hash,
                     ..Default::default()
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .expect("seal side-chain tip"),
         );
@@ -2323,6 +2326,7 @@ mod ingest_tests {
                         block_hash: next.block_hash,
                         ..Default::default()
                     },
+                    irys_types::ConsensusConfig::testing().chain_id,
                 )
                 .expect("seal canonical extension"),
             );

@@ -50,7 +50,11 @@ fn discovery(node: &IrysNodeTest<IrysNodeCtx>) -> BlockDiscoveryFacadeImpl {
 fn reseal(block: &SealedBlock, header: IrysBlockHeader) -> eyre::Result<Arc<SealedBlock>> {
     let mut body = block.to_block_body();
     body.block_hash = header.block_hash;
-    Ok(Arc::new(SealedBlock::new(header, body)?))
+    Ok(Arc::new(SealedBlock::new(
+        header,
+        body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?))
 }
 
 async fn produce_block(node: &IrysNodeTest<IrysNodeCtx>) -> eyre::Result<Arc<SealedBlock>> {
@@ -233,8 +237,20 @@ impl BlockProdStrategy for UnownedPartitionStrategy {
             .expect("parent epoch snapshot")
             .resolve_reward_address(solution.mining_address);
 
+        let header_version = {
+            let snapshot = self
+                .inner()
+                .block_tree_guard
+                .read()
+                .get_epoch_snapshot(&prev_block_header.block_hash)
+                .expect("parent epoch snapshot");
+            match snapshot.consensus_context().fission() {
+                irys_types::hardfork_config::Activation::Active(_) => 2,
+                irys_types::hardfork_config::Activation::Inactive => 1,
+            }
+        };
         let Some((poa, _)) = self
-            .create_poa_data(solution, None)
+            .create_poa_data(solution, None, header_version)
             .await
             .map_err(BlockProductionError::recoverable("poa_data"))?
         else {

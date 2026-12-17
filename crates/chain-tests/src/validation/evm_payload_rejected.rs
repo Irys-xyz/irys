@@ -103,7 +103,11 @@ async fn assert_mutated_payload_rejected(
         data_transactions: vec![],
         commitment_transactions: vec![],
     };
-    let sealed_block = Arc::new(IrysSealedBlock::new(header, body)?);
+    let sealed_block = Arc::new(IrysSealedBlock::new(
+        header,
+        body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?);
 
     // Send block for validation
     let outcome = send_block_and_read_state(&genesis_node.node_ctx, sealed_block, true).await?;
@@ -271,7 +275,11 @@ async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
         data_transactions: transactions.all_data_txs().cloned().collect(),
         commitment_transactions: transactions.all_system_txs().cloned().collect(),
     };
-    let mismatched = Arc::new(IrysSealedBlock::new(header, body)?);
+    let mismatched = Arc::new(IrysSealedBlock::new(
+        header,
+        body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?);
 
     inject_payload_into_cache(&genesis_node.node_ctx, eth_payload.block().clone()).await;
 

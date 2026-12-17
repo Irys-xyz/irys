@@ -1811,7 +1811,14 @@ mod tests {
         header.test_sign();
         // Ensure body.block_hash matches header.block_hash for consistency
         body.block_hash = header.block_hash();
-        Arc::new(SealedBlock::new(header, body).expect("Failed to create SealedBlock"))
+        Arc::new(
+            SealedBlock::new(
+                header,
+                body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )
+            .expect("Failed to create SealedBlock"),
+        )
     }
 
     #[test]
@@ -2207,8 +2214,12 @@ mod tests {
         };
 
         // Execute ordering function
-        let sealed_block =
-            SealedBlock::new(header, body).expect("Should succeed with matching header/body");
+        let sealed_block = SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )
+        .expect("Should succeed with matching header/body");
         let result = sealed_block.transactions();
 
         // Verify transaction ordering matches header's ledger ID order
@@ -2288,7 +2299,11 @@ mod tests {
         };
 
         // Execute ordering function - it should return an error
-        let result = SealedBlock::new(header, body);
+        let result = SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        );
 
         // Verify the function returns an error for the mismatch
         assert!(
@@ -2367,7 +2382,11 @@ mod tests {
             commitment_transactions: commitment_txs,
         };
 
-        let result = SealedBlock::new(header, body);
+        let result = SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        );
 
         // This should return an error because tx_id1 is expected in Submit but not provided
         assert!(
@@ -2425,7 +2444,11 @@ mod tests {
         };
 
         // Execute ordering function - should return error
-        let result = SealedBlock::new(header, body);
+        let result = SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        );
 
         // Verify the function returns an error for the mismatch
         assert!(
@@ -2494,8 +2517,12 @@ mod tests {
         };
 
         // Execute ordering function
-        let sealed_block = SealedBlock::new(header, body)
-            .expect("Should succeed with transaction in both ledgers");
+        let sealed_block = SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )
+        .expect("Should succeed with transaction in both ledgers");
         let result = sealed_block.transactions();
 
         let submit_txs = result.data_txs.get(&DataLedger::Submit).unwrap();

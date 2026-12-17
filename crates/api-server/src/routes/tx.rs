@@ -21,8 +21,8 @@ use irys_database::{
 use irys_domain::EpochSnapshot;
 use irys_types::{
     Base64, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
-    IrysBlockHeader, IrysTransactionResponse, TxReceipt, TxRootAnchor, UnixTimestamp,
-    option_u64_stringify, u64_stringify, verify_tx_receipt_against_anchor,
+    IrysTransactionResponse, TxReceipt, TxRootAnchor, UnixTimestamp, option_u64_stringify,
+    u64_stringify, verify_tx_receipt_against_anchor,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -135,8 +135,6 @@ async fn build_tx_receipt(
             err: String::from("rebuilt transaction root does not match the block header"),
         });
     }
-    let previous_total_chunks = receipt_previous_total_chunks(state, &block, ledger)?;
-
     let receipt = TxReceipt {
         block_hash: block.block_hash(),
         ledger_id: u32::from(ledger),
@@ -156,7 +154,6 @@ async fn build_tx_receipt(
             ledger_id: ledger_entry.ledger_id,
             tx_root: ledger_entry.tx_root,
             total_chunks: ledger_entry.total_chunks,
-            previous_total_chunks,
         },
         &geometry,
     )
@@ -164,63 +161,6 @@ async fn build_tx_receipt(
         err: format!("built receipt failed verification: {error}"),
     })?;
     Ok(receipt)
-}
-
-fn receipt_previous_total_chunks(
-    state: &ApiState,
-    block: &IrysBlockHeader,
-    ledger: DataLedger,
-) -> Result<u64, ApiError> {
-    if block.height == 0 {
-        return Ok(0);
-    }
-
-    let index = state.block_index.read();
-    let is_migrated = index
-        .get_item(block.height)
-        .is_some_and(|item| item.block_hash == block.block_hash());
-    if is_migrated {
-        let previous = index
-            .get_item(block.height - 1)
-            .ok_or_else(|| ApiError::Internal {
-                err: format!(
-                    "block index has no previous item at height {}",
-                    block.height - 1
-                ),
-            })?;
-        return previous
-            .ledgers
-            .iter()
-            .find(|entry| entry.ledger == ledger)
-            .map(|entry| entry.total_chunks)
-            .ok_or_else(|| ApiError::Internal {
-                err: format!("previous block index item has no {ledger:?} ledger"),
-            });
-    }
-
-    let previous = block_tree_service::get_block_header(
-        &state.block_tree,
-        &state.db,
-        block.previous_block_hash,
-        false,
-    )
-    .map_err(|error| ApiError::Internal {
-        err: format!("cannot load receipt parent by hash: {error:#}"),
-    })?
-    .ok_or_else(|| ApiError::Internal {
-        err: format!(
-            "parent block {} is not available",
-            block.previous_block_hash
-        ),
-    })?;
-    previous
-        .data_ledgers
-        .iter()
-        .find(|entry| entry.ledger_id == u32::from(ledger))
-        .map(|entry| entry.total_chunks)
-        .ok_or_else(|| ApiError::Internal {
-            err: format!("receipt parent has no {ledger:?} ledger"),
-        })
 }
 
 #[derive(Clone, Copy, Debug)]
