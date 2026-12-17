@@ -16,7 +16,7 @@ use irys_types::{
     Base64, BoundedFee, CommitmentStatus, CommitmentTransaction, Compact as _, Config,
     ConsensusOptions, DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List,
     IngressProofsList, IngressRoot, IrysBlockHeader, IrysTransactionCommon as _, NodeConfig,
-    SealedBlock, SystemLedger, U256, UnixTimestampMs,
+    SealedBlock, SystemLedger, U256, UnixTimestampMs, VersionDiscriminant as _,
     ingress::{IngressProof, generate_ingress_proof_from_root},
 };
 use std::sync::Arc;
@@ -137,14 +137,16 @@ async fn canonical_header_rules_reject_through_prevalidation() -> Result<()> {
         })
     );
 
+    // Testing consensus activates fission at timestamp 0, so this header is version 2.
     let mut header = (**ctx.block.header()).clone();
+    assert_eq!(header.version(), 2);
     header.vdf_limiter_info.vdf_difficulty = Some(0);
     header.vdf_limiter_info.next_vdf_difficulty = Some(7);
     let block = ctx.reseal_header(header)?;
     assert_eq!(
         ctx.prevalidate(&block).await,
         Err(PreValidationError::VDFCheckpointsInvalid(
-            "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
+            "v2 header must leave vdf_difficulty and next_vdf_difficulty unset".to_owned(),
         ))
     );
 
