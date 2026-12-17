@@ -1579,8 +1579,10 @@ fn prepare_v2_placement<S: SubmoduleStore>(
             binding,
         },
         |_root, data_commitment| {
-            if bound_commitment == Some(data_commitment) {
-                return Ok(infos.take().map(|infos| infos.0).unwrap_or_default());
+            if bound_commitment == Some(data_commitment)
+                && let Some(DataRootInfos(infos)) = infos.take()
+            {
+                return Ok(infos);
             }
             stored_infos_for(src, data_commitment)
         },
@@ -1595,9 +1597,7 @@ fn stored_infos_for<S: SubmoduleStore>(
 ) -> eyre::Result<Vec<DataRootInfo>> {
     let infos = src.view(|tx| tx.get_data_root_infos_for_commitment(data_commitment))?;
     infos.map(|DataRootInfos(infos)| infos).ok_or_else(|| {
-        eyre::eyre!(
-            "no tx leaf binding and no data-commitment info for data commitment {data_commitment}"
-        )
+        eyre::eyre!("no data-root info is stored for data commitment {data_commitment}")
     })
 }
 
@@ -6079,6 +6079,34 @@ mod tests {
         let err = convert_mdbx_to_rocks(&mdbx, &rocks, &options).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("partition offset"), "{message}");
+        assert!(!rocks.join("SCHEMA").exists());
+        Ok(())
+    }
+
+    /// An index from before a commitment change has its infos under another
+    /// commitment. The converter must not write placements without a size,
+    /// because the startup check for an old store cannot see them.
+    #[test]
+    fn convert_refuses_a_bound_placement_with_no_stored_info() -> eyre::Result<()> {
+        let Populated {
+            root: _root,
+            consensus,
+            mdbx,
+            rocks,
+            options,
+        } = populated("convert-no-info")?;
+        let commitment = derived_pair(&consensus)?
+            .binding_a
+            .data_commitment(&Geometry::TESTING);
+        {
+            let store = MdbxSubmoduleStore::open(&mdbx, testing_args()?)?;
+            store.update(|tx| {
+                tx.set_data_root_infos_for_commitment(commitment, DataRootInfos(Vec::new()))
+            })?;
+        }
+        let err = convert_mdbx_to_rocks(&mdbx, &rocks, &options).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("no data-root info is stored"), "{message}");
         assert!(!rocks.join("SCHEMA").exists());
         Ok(())
     }
