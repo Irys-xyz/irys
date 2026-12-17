@@ -1,8 +1,7 @@
 use crate::chunk_ingress_service::ingress_proofs::{
     IngressProofGenerationError, IngressProofGenerationLease, IngressProofGenerationState,
-    gossip_ingress_proof, latest_migrated_anchor, live_tip_height,
-    reanchor_and_store_held_ingress_proof, reject_if_stored_anchor_misses_live_signing_floor,
-    select_migrated_anchor,
+    StoreAndGossipOutcome, latest_migrated_anchor, live_tip_height, publish_stored_ingress_proof,
+    reanchor_and_store_held_ingress_proof, select_migrated_anchor,
 };
 use crate::ingress_proof_coverage::{
     assigned_slot_ranges_to_prove, live_submit_module_intervals, live_submit_modules,
@@ -14,7 +13,7 @@ use irys_database::metadata::MetadataKey;
 use irys_database::tables::{
     CacheMetadata, CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots,
 };
-use irys_database::{DatabaseProvider, StoreOutcome, get_cache_size, ingress_proofs_by_tx_signer};
+use irys_database::{DatabaseProvider, get_cache_size, ingress_proofs_by_tx_signer};
 use irys_domain::{
     BlockIndexReadGuard, BlockTreeReadGuard, EpochSnapshot, StorageModule, StorageModulesReadGuard,
 };
@@ -51,6 +50,7 @@ struct SweepStats {
     wraps: u64,
     stored: u64,
     reanchored: u64,
+    unincludable: u64,
     skipped: u64,
     lease_deferred: u64,
     duplicate: u64,
@@ -71,6 +71,7 @@ impl SweepStats {
             &[
                 ("stored", self.stored),
                 ("reanchored", self.reanchored),
+                ("unincludable", self.unincludable),
                 ("skipped", self.skipped),
                 ("lease_deferred", self.lease_deferred),
                 ("duplicate", self.duplicate),
@@ -104,7 +105,7 @@ struct BuildResult {
 }
 
 enum BuildDisposition {
-    Stored(StoreOutcome),
+    Stored(StoreAndGossipOutcome),
     SkippedFresh,
     /// The block index lags the tip, so the migrated anchor is below the signing floor.
     SkippedAnchorLag,
@@ -259,7 +260,7 @@ impl IngressProofSweepService {
                 Ok(Ok(result)) => {
                     let rejected_over_limit = matches!(
                         &result.disposition,
-                        BuildDisposition::Stored(StoreOutcome::RejectedOverLimit)
+                        BuildDisposition::Stored(StoreAndGossipOutcome::RejectedOverLimit)
                     );
                     stats.large_completed = 1;
                     stats.body_chunks += result.body_chunks;
@@ -803,17 +804,20 @@ impl IngressProofSweepService {
                     Ok(Ok(Some((proof, outcome)))) => {
                         *signatures_left -= 1;
                         match outcome {
-                            StoreOutcome::Stored | StoreOutcome::Replaced => {
+                            StoreAndGossipOutcome::Published => {
                                 stats.reanchored += 1;
+                                info!(
+                                    ?data_commitment,
+                                    proof.chunk_start,
+                                    proof.chunk_end,
+                                    "Reanchored held ingress proof"
+                                );
                             }
-                            StoreOutcome::DroppedAsDuplicate => stats.duplicate += 1,
-                            StoreOutcome::RejectedOverLimit => stats.over_limit += 1,
-                        }
-                        if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
-                            info!(
-                                ?data_commitment,
-                                proof.chunk_start, proof.chunk_end, "Reanchored held ingress proof"
-                            );
+                            StoreAndGossipOutcome::StoredNotGossiped { .. } => {
+                                stats.unincludable += 1;
+                            }
+                            StoreAndGossipOutcome::DroppedAsDuplicate => stats.duplicate += 1,
+                            StoreAndGossipOutcome::RejectedOverLimit => stats.over_limit += 1,
                         }
                     }
                     Ok(Ok(None)) => stats.skipped += 1,
@@ -829,6 +833,9 @@ impl IngressProofSweepService {
                     }
                     Ok(Err(error)) if error.is_benign() => stats.lease_deferred += 1,
                     Ok(Err(error)) => {
+                        if matches!(error, IngressProofGenerationError::PublicationFailed(_)) {
+                            *signatures_left = signatures_left.saturating_sub(1);
+                        }
                         stats.failed += 1;
                         warn!(
                             ?data_commitment,
@@ -956,6 +963,9 @@ impl IngressProofSweepService {
                             unattempted_runs: true,
                         };
                     }
+                    if is_publication_failed(&error) {
+                        *signatures_left = signatures_left.saturating_sub(1);
+                    }
                     *leaf_hashes_left = leaf_hashes_left.saturating_sub(end - start);
                     *body_chunks_left = body_chunks_left.saturating_sub(body_chunks);
                     stats.failed += 1;
@@ -1047,11 +1057,12 @@ impl IngressProofSweepService {
         self.persist_cursor().await;
         stats.record(cached, self.active_remaining(), self.last_tick.elapsed());
         self.last_tick = Instant::now();
-        if stats.stored + stats.reanchored + stats.failed > 0 {
+        if should_log_tick_complete_at_info(&stats) {
             info!(
                 sweep.checked = stats.checked,
                 sweep.stored = stats.stored,
                 sweep.reanchored = stats.reanchored,
+                sweep.unincludable = stats.unincludable,
                 sweep.failed = stats.failed,
                 ?elapsed,
                 "Ingress-proof sweep tick complete"
@@ -1678,32 +1689,22 @@ fn build_range(mut request: BuildRequest) -> eyre::Result<BuildResult> {
         }
         Err(error) => return Err(error),
     };
-    if matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced) {
-        if let Err(error) = reject_if_stored_anchor_misses_live_signing_floor(
-            &request.block_tree,
-            &request.config,
-            anchor_height,
-            proof.anchor,
-        ) {
-            if matches!(
-                error,
-                IngressProofGenerationError::MigratedAnchorTooOld { .. }
-            ) {
-                return Ok(BuildResult {
-                    disposition: BuildDisposition::SkippedAnchorLag,
-                    body_chunks,
-                });
-            }
-            return Err(error.into());
-        }
-        gossip_ingress_proof(
-            &request.gossip,
-            &proof,
-            &request.block_tree,
-            &request.db,
-            &request.config,
+    let outcome = publish_stored_ingress_proof(
+        &request.gossip,
+        &proof,
+        outcome,
+        Some(anchor_height),
+        &request.block_tree,
+        &request.db,
+        &request.config,
+    )?;
+    if outcome == StoreAndGossipOutcome::Published {
+        info!(
+            proof.data_commitment = ?request.data_commitment,
+            proof.chunk_start,
+            proof.chunk_end,
+            "Stored swept ingress proof"
         );
-        info!(proof.data_commitment = ?request.data_commitment, proof.chunk_start, proof.chunk_end, "Stored swept ingress proof");
     }
     Ok(BuildResult {
         disposition: BuildDisposition::Stored(outcome),
@@ -1720,6 +1721,12 @@ fn is_migrated_anchor_lag(error: &eyre::Report) -> bool {
                 IngressProofGenerationError::MigratedAnchorTooOld { .. }
             )
         })
+}
+
+fn is_publication_failed(error: &eyre::Report) -> bool {
+    error
+        .downcast_ref::<IngressProofGenerationError>()
+        .is_some_and(|error| matches!(error, IngressProofGenerationError::PublicationFailed(_)))
 }
 
 fn for_leaf_batches(
@@ -2070,11 +2077,16 @@ fn fill_module_leaf_batch(
     Ok(())
 }
 
-fn classify_store_outcome(outcome: StoreOutcome, stats: &mut SweepStats) {
+fn should_log_tick_complete_at_info(stats: &SweepStats) -> bool {
+    stats.stored + stats.reanchored + stats.unincludable + stats.failed > 0
+}
+
+fn classify_store_outcome(outcome: StoreAndGossipOutcome, stats: &mut SweepStats) {
     match outcome {
-        StoreOutcome::Stored | StoreOutcome::Replaced => stats.stored += 1,
-        StoreOutcome::DroppedAsDuplicate => stats.duplicate += 1,
-        StoreOutcome::RejectedOverLimit => stats.over_limit += 1,
+        StoreAndGossipOutcome::Published => stats.stored += 1,
+        StoreAndGossipOutcome::StoredNotGossiped { .. } => stats.unincludable += 1,
+        StoreAndGossipOutcome::DroppedAsDuplicate => stats.duplicate += 1,
+        StoreAndGossipOutcome::RejectedOverLimit => stats.over_limit += 1,
     }
 }
 
@@ -2118,6 +2130,7 @@ mod tests {
 
     struct SweepFixture {
         service: IngressProofSweepService,
+        gossip_rx: tokio::sync::mpsc::UnboundedReceiver<Traced<GossipBroadcastMessageV2>>,
         snapshot: Arc<EpochSnapshot>,
         anchor: H256,
         _temp: irys_testing_utils::utils::tempfile::TempDir,
@@ -2200,7 +2213,7 @@ mod tests {
                 .epoch_snapshot = Arc::clone(&snapshot);
             let block_tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
             let modules = StorageModulesReadGuard::new(Arc::new(RwLock::new(Vec::new())));
-            let (gossip, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (gossip, gossip_rx) = tokio::sync::mpsc::unbounded_channel();
             let service = IngressProofSweepService {
                 db,
                 block_tree,
@@ -2220,6 +2233,7 @@ mod tests {
             };
             Ok(Self {
                 service,
+                gossip_rx,
                 snapshot,
                 anchor,
                 _temp: temp,
@@ -3135,7 +3149,7 @@ mod tests {
             remaining: Arc::new(AtomicU64::new(0)),
             handle: tokio::task::spawn_blocking(|| {
                 Ok(BuildResult {
-                    disposition: BuildDisposition::Stored(StoreOutcome::RejectedOverLimit),
+                    disposition: BuildDisposition::Stored(StoreAndGossipOutcome::RejectedOverLimit),
                     body_chunks: 0,
                 })
             }),
@@ -4567,7 +4581,10 @@ mod tests {
         );
         assert!(matches!(
             result.disposition,
-            BuildDisposition::SkippedAnchorLag
+            BuildDisposition::Stored(StoreAndGossipOutcome::StoredNotGossiped {
+                anchor_height: 0,
+                min_anchor_height: 1,
+            })
         ));
         assert_eq!(
             fixture.stored_local_anchors(cached.txid_set[0])?,
@@ -4707,10 +4724,13 @@ mod tests {
         );
         assert!(matches!(
             lagged,
-            Err(IngressProofGenerationError::MigratedAnchorTooOld {
-                anchor_height: 5,
-                min_anchor_height: 6,
-            })
+            Ok(Some((
+                _,
+                StoreAndGossipOutcome::StoredNotGossiped {
+                    anchor_height: 5,
+                    min_anchor_height: 6,
+                }
+            )))
         ));
         assert_eq!(
             fixture.stored_local_anchors(cached.txid_set[0])?,
@@ -4885,9 +4905,10 @@ mod tests {
             &fixture.service.generation_state,
         )?
         .expect("the re-anchored proof is signed");
-        assert!(
-            matches!(outcome, StoreOutcome::Stored | StoreOutcome::Replaced),
-            "the store accepts the re-anchor, got {outcome:?}"
+        assert_eq!(
+            outcome,
+            StoreAndGossipOutcome::Published,
+            "the store accepts and gossips the re-anchor, got {outcome:?}"
         );
         assert_eq!(refreshed.anchor, next_anchor);
         assert_eq!(fixture.stored_local_anchors(tx_id)?, vec![next_anchor]);
@@ -4966,7 +4987,7 @@ mod tests {
 
         assert!(matches!(
             rebuilt.disposition,
-            BuildDisposition::Stored(StoreOutcome::Replaced)
+            BuildDisposition::Stored(StoreAndGossipOutcome::Published)
         ));
         assert_eq!(batches.load(Ordering::Relaxed), 1);
         assert_eq!(
@@ -5036,7 +5057,7 @@ mod tests {
         )?
         .expect("the next-block-dead proof is replaced");
 
-        assert_eq!(outcome, StoreOutcome::Replaced);
+        assert_eq!(outcome, StoreAndGossipOutcome::Published);
         assert_eq!(refreshed.anchor, hashes[7]);
         assert_eq!(
             fixture.stored_local_anchors(cached.txid_set[0])?,
@@ -5156,7 +5177,7 @@ mod tests {
 
         assert!(matches!(
             result.disposition,
-            BuildDisposition::Stored(StoreOutcome::Replaced)
+            BuildDisposition::Stored(StoreAndGossipOutcome::Published)
         ));
         assert_eq!(
             fixture.stored_local_anchors(cached.txid_set[0])?,
@@ -5388,6 +5409,466 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(batches.load(Ordering::SeqCst), 2);
         assert!(!state.is_generating(tx_id, 0, chunk_end));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::at_expiry_boundary(8)]
+    #[case::past_expiry_boundary(9)]
+    #[tokio::test]
+    async fn small_build_stored_not_gossiped_charges_budgets_counts_unincludable_and_continues_tick(
+        #[case] advance_steps: u64,
+    ) -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached, _modules, _chunks) =
+            fixture.seed_straddling_module_copy(9, true)?;
+        let block_tree = fixture.service.block_tree.clone();
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&hook_ran);
+        let _hook_guard =
+            crate::chunk_ingress_service::ingress_proofs::set_post_store_signing_floor_hook_for_tx(
+                cached.txid_set[0],
+                move || {
+                    // Anchor height 0, expiry 8: advance by 8 -> tip == anchor + E; 9 -> tip == anchor + E + 1.
+                    advance_canonical_tip(&block_tree, advance_steps);
+                    ran.store(true, Ordering::Release);
+                },
+            );
+        let mut signatures = 4;
+        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut stats = SweepStats::default();
+
+        let result = fixture
+            .service
+            .process_commitment(
+                commitment,
+                &cached,
+                &[(9, 2)],
+                0,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                true,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
+
+        assert!(hook_ran.load(Ordering::Acquire), "post-store hook must run");
+        assert!(
+            !result.unattempted_runs,
+            "StoredNotGossiped must not abort the rest of the tick as anchor lag"
+        );
+        assert_eq!(signatures, 3, "signature budget must be charged");
+        assert_eq!(
+            leaves,
+            MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK - 2,
+            "leaf-hash budget must be charged"
+        );
+        assert_eq!(
+            bodies,
+            MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK - 2,
+            "body-chunk budget must be charged"
+        );
+        assert_eq!(stats.body_chunks, 2);
+        assert_eq!(stats.unincludable, 1);
+        assert_eq!(stats.stored, 0);
+        assert_eq!(stats.reanchored, 0);
+        assert_eq!(stats.failed, 0);
+        assert!(fixture.gossip_rx.try_recv().is_err());
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![fixture.anchor]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reanchor_stored_not_gossiped_charges_signature_and_counts_unincludable()
+    -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached) = fixture.seed_cached_run(4, 0, 4)?;
+        let (indexed_hash, indexed_height, latest_hash) =
+            fixture.migrated_parent_under_tip(cached.txid_set[0], 4);
+        fixture.store_local_proof(&cached, 0, 4, fixture.anchor)?;
+        let block_tree = fixture.service.block_tree.clone();
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&hook_ran);
+        let _hook_guard =
+            crate::chunk_ingress_service::ingress_proofs::set_post_store_signing_floor_hook_for_tx(
+                cached.txid_set[0],
+                move || {
+                    // Tip 6 accepts anchor height 5. Advancing 2 blocks pushes signing floor to 6.
+                    advance_canonical_tip(&block_tree, 2);
+                    ran.store(true, Ordering::Release);
+                },
+            );
+        let mut signatures = 4;
+        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut stats = SweepStats::default();
+
+        let result = fixture
+            .service
+            .process_tx(
+                cached.txid_set[0],
+                commitment,
+                &cached,
+                &[(0, 4)],
+                latest_hash,
+                indexed_height + 1,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                false,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
+
+        assert!(hook_ran.load(Ordering::Acquire), "post-store hook must run");
+        assert!(!result.unattempted_runs);
+        assert_eq!(signatures, 3);
+        assert_eq!(stats.unincludable, 1);
+        assert_eq!(stats.reanchored, 0);
+        assert_eq!(stats.stored, 0);
+        assert_eq!(stats.failed, 0);
+        assert!(fixture.gossip_rx.try_recv().is_err());
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![indexed_hash]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_build_stored_not_gossiped_counts_unincludable_and_preserves_cursor()
+    -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let pair = (
+            DataCommitment(H256::from_low_u64_be(1)),
+            H256::from_low_u64_be(2),
+        );
+        fixture.service.cursor = Some(pair);
+        fixture.service.active_build = Some(ActiveBuild {
+            tx_id: pair.1,
+            data_commitment: pair.0,
+            resume_cursor: None,
+            remaining: Arc::new(AtomicU64::new(0)),
+            handle: tokio::task::spawn_blocking(|| {
+                Ok(BuildResult {
+                    disposition: BuildDisposition::Stored(
+                        StoreAndGossipOutcome::StoredNotGossiped {
+                            anchor_height: 0,
+                            min_anchor_height: 1,
+                        },
+                    ),
+                    body_chunks: 3,
+                })
+            }),
+        });
+        while !fixture
+            .service
+            .active_build
+            .as_ref()
+            .expect("active build")
+            .handle
+            .is_finished()
+        {
+            tokio::task::yield_now().await;
+        }
+        fixture.service.shutdown.store(true, Ordering::Release);
+
+        fixture.service.tick().await;
+
+        assert!(fixture.service.active_build.is_none());
+        assert_eq!(
+            fixture.service.cursor,
+            Some(pair),
+            "StoredNotGossiped on large-build completion must leave self.cursor unchanged"
+        );
+
+        let mut stats = SweepStats::default();
+        classify_build_disposition(
+            BuildDisposition::Stored(StoreAndGossipOutcome::StoredNotGossiped {
+                anchor_height: 0,
+                min_anchor_height: 1,
+            }),
+            &mut stats,
+        );
+        assert_eq!(stats.unincludable, 1);
+        assert_eq!(stats.stored, 0);
+        assert_eq!(stats.reanchored, 0);
+        assert_eq!(stats.failed, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn build_range_and_reanchor_fail_on_closed_gossip_channel() -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed_rx);
+        fixture.service.gossip = closed_tx;
+
+        let build_err = build_range(fixture.build_request(commitment, &cached, 0, 2))
+            .err()
+            .expect("closed gossip channel must fail build_range");
+        assert!(
+            build_err
+                .downcast_ref::<IngressProofGenerationError>()
+                .is_some_and(|e| matches!(e, IngressProofGenerationError::PublicationFailed(_))),
+            "expected PublicationFailed, got {build_err:?}"
+        );
+
+        let mut reanchor_fixture = SweepFixture::new()?;
+        let (_commitment, cached) = reanchor_fixture.seed_cached_run(2, 0, 2)?;
+        reanchor_fixture.migrated_parent_under_tip(cached.txid_set[0], 2);
+        let proof = reanchor_fixture.store_local_proof(&cached, 0, 2, reanchor_fixture.anchor)?;
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed_rx);
+        reanchor_fixture.service.gossip = closed_tx;
+        let reanchor_err = reanchor_and_store_held_ingress_proof(
+            &reanchor_fixture.service.block_tree,
+            &reanchor_fixture.service.block_index,
+            &reanchor_fixture.service.db,
+            &reanchor_fixture.service.config,
+            &reanchor_fixture.service.modules,
+            &proof,
+            &reanchor_fixture.service.gossip,
+            &reanchor_fixture.service.generation_state,
+        )
+        .expect_err("closed gossip channel must fail reanchor");
+        assert!(matches!(
+            reanchor_err,
+            IngressProofGenerationError::PublicationFailed(_)
+        ));
+        assert!(!reanchor_err.is_benign());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::at_expiry_boundary(8)]
+    #[case::past_expiry_boundary(9)]
+    #[tokio::test]
+    async fn sweep_reanchors_stored_not_gossiped_proof_without_rehashing_leaves(
+        #[case] advance_steps: u64,
+    ) -> eyre::Result<()> {
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached) = fixture.seed_cached_run(2, 0, 2)?;
+        let tx_id = cached.txid_set[0];
+        let block_tree = fixture.service.block_tree.clone();
+        let _hook_guard =
+            crate::chunk_ingress_service::ingress_proofs::PostStoreSigningFloorHookGuard;
+        crate::chunk_ingress_service::ingress_proofs::set_post_store_signing_floor_hook(
+            move || {
+                advance_canonical_tip(&block_tree, advance_steps);
+            },
+        );
+
+        let initial = build_range(fixture.build_request(commitment, &cached, 0, 2))?;
+        assert!(matches!(
+            initial.disposition,
+            BuildDisposition::Stored(StoreAndGossipOutcome::StoredNotGossiped { .. })
+        ));
+        assert!(fixture.gossip_rx.try_recv().is_err());
+        assert_eq!(fixture.stored_local_anchors(tx_id)?, vec![fixture.anchor]);
+
+        // Advance one more block carrying the Submit tx, and index a migrated anchor that meets
+        // the signing floor for the new tip.
+        let tip_hash = fixture.push_child(Some(tx_id), 2);
+        let tip_height = fixture
+            .service
+            .block_tree
+            .latest_canonical_block_height()
+            .expect("canonical tip");
+        let migrated_height = tip_height - 1;
+        let migrated_hash = fixture
+            .service
+            .block_tree
+            .read()
+            .get_canonical_chain()
+            .0
+            .iter()
+            .find(|entry| entry.height() == migrated_height)
+            .expect("migrated block in canonical chain")
+            .block_hash();
+        fixture.index_block(migrated_hash, migrated_height);
+
+        // Observe batches and reset build_range_calls: re-anchoring must reuse the stored
+        // ingress_root without calling build_range or hashing leaves.
+        let batches = Arc::new(AtomicU64::new(0));
+        let observed_batches = Arc::clone(&batches);
+        fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
+            observed_batches.fetch_add(1, Ordering::SeqCst);
+        }));
+        fixture.service.build_range_calls.store(0, Ordering::SeqCst);
+
+        let mut signatures = 4;
+        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut stats = SweepStats::default();
+        let result = fixture
+            .service
+            .process_tx(
+                tx_id,
+                commitment,
+                &cached,
+                &[(0, 2)],
+                tip_hash,
+                tip_height,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                false,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
+
+        assert!(!result.unattempted_runs);
+        assert_eq!(stats.reanchored, 1);
+        assert_eq!(stats.stored, 0);
+        assert_eq!(stats.unincludable, 0);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(
+            fixture.service.build_range_calls.load(Ordering::SeqCst),
+            0,
+            "sweep must re-anchor without invoking build_range"
+        );
+        assert_eq!(
+            batches.load(Ordering::SeqCst),
+            0,
+            "sweep must not re-hash leaves"
+        );
+        assert_eq!(fixture.stored_local_anchors(tx_id)?, vec![migrated_hash]);
+        fixture
+            .gossip_rx
+            .try_recv()
+            .expect("re-anchored proof is gossiped");
+        Ok(())
+    }
+
+    #[test]
+    fn finish_tick_info_promotion_includes_unincludable() {
+        assert!(!should_log_tick_complete_at_info(&SweepStats::default()));
+        assert!(should_log_tick_complete_at_info(&SweepStats {
+            stored: 1,
+            ..Default::default()
+        }));
+        assert!(should_log_tick_complete_at_info(&SweepStats {
+            reanchored: 1,
+            ..Default::default()
+        }));
+        assert!(should_log_tick_complete_at_info(&SweepStats {
+            unincludable: 1,
+            ..Default::default()
+        }));
+        assert!(should_log_tick_complete_at_info(&SweepStats {
+            failed: 1,
+            ..Default::default()
+        }));
+    }
+
+    #[tokio::test]
+    async fn publication_failed_charges_signature_budget_on_small_build_and_reanchor()
+    -> eyre::Result<()> {
+        // Small-build path: signing and storage succeed before closed gossip returns PublicationFailed.
+        let mut fixture = SweepFixture::new()?;
+        let (commitment, cached, _modules, _chunks) =
+            fixture.seed_straddling_module_copy(9, true)?;
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed_rx);
+        fixture.service.gossip = closed_tx;
+
+        let mut signatures = 4;
+        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut stats = SweepStats::default();
+        let result = fixture
+            .service
+            .process_commitment(
+                commitment,
+                &cached,
+                &[(9, 2)],
+                0,
+                UnixTimestamp::from_secs(0),
+                &fixture.snapshot,
+                true,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
+
+        assert!(!result.unattempted_runs);
+        assert_eq!(
+            signatures, 3,
+            "small-build PublicationFailed must charge signature budget"
+        );
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.stored, 0);
+        assert_eq!(
+            fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![fixture.anchor]
+        );
+
+        // Re-anchor path: signing and storage succeed before closed gossip returns PublicationFailed.
+        let mut reanchor_fixture = SweepFixture::new()?;
+        let (commitment, cached) = reanchor_fixture.seed_cached_run(4, 0, 4)?;
+        let (indexed_hash, indexed_height, latest_hash) =
+            reanchor_fixture.migrated_parent_under_tip(cached.txid_set[0], 4);
+        reanchor_fixture.store_local_proof(&cached, 0, 4, reanchor_fixture.anchor)?;
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(closed_rx);
+        reanchor_fixture.service.gossip = closed_tx;
+
+        let mut signatures = 4;
+        let mut bodies = MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+        let mut leaves = MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK;
+        let mut stats = SweepStats::default();
+        let result = reanchor_fixture
+            .service
+            .process_tx(
+                cached.txid_set[0],
+                commitment,
+                &cached,
+                &[(0, 4)],
+                latest_hash,
+                indexed_height + 1,
+                UnixTimestamp::from_secs(0),
+                &reanchor_fixture.snapshot,
+                false,
+                &mut signatures,
+                &mut bodies,
+                &mut leaves,
+                &mut stats,
+            )
+            .await;
+
+        assert!(!result.unattempted_runs);
+        assert_eq!(
+            signatures, 3,
+            "reanchor PublicationFailed must charge signature budget"
+        );
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.reanchored, 0);
+        assert_eq!(
+            reanchor_fixture.stored_local_anchors(cached.txid_set[0])?,
+            vec![indexed_hash]
+        );
+
+        assert!(is_publication_failed(&eyre::Report::new(
+            IngressProofGenerationError::PublicationFailed("closed".to_owned()),
+        )));
+        assert!(!is_publication_failed(&eyre::Report::new(
+            IngressProofGenerationError::GenerationFailed("pre-sign".to_owned()),
+        )));
         Ok(())
     }
 }

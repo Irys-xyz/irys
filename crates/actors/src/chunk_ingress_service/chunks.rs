@@ -1,6 +1,7 @@
 use super::ChunkIngressServiceInner;
 use super::ingress_proofs::{
-    IngressProofGenerationError, generate_and_store_ingress_proof_from_chunk_roots,
+    IngressProofGenerationError, StoreAndGossipOutcome,
+    generate_and_store_ingress_proof_from_chunk_roots,
 };
 use super::metrics::{
     record_cache_commit_duration, record_chunk_duplicate, record_chunk_error,
@@ -1804,6 +1805,22 @@ impl IngressProofReadinessContext {
                         || {},
                     )
                 }) {
+                    Ok((
+                        _,
+                        StoreAndGossipOutcome::StoredNotGossiped {
+                            anchor_height,
+                            min_anchor_height,
+                        },
+                    )) => {
+                        generation_state.clear_retries(tx_id);
+                        debug!(
+                            proof.data_commitment = ?data_commitment,
+                            proof.tx_id = %tx_id,
+                            proof.anchor_height = anchor_height,
+                            proof.min_anchor_height = min_anchor_height,
+                            "Stored ingress proof without gossip; sweep will re-anchor"
+                        );
+                    }
                     Ok(_) => generation_state.clear_retries(tx_id),
                     Err(error) if error.is_benign() => {
                         debug!(proof.data_commitment = ?data_commitment, "Skipped ingress proof generation: {error}");
@@ -2533,7 +2550,7 @@ fn generate_and_store_upload_ingress_proof_from_chunk_roots(
     generation_lease: super::ingress_proofs::IngressProofGenerationLease,
     after_fold: impl FnOnce(),
     after_revalidation: impl FnOnce(),
-) -> Result<(IngressProof, irys_database::StoreOutcome), IngressProofGenerationError> {
+) -> Result<(IngressProof, StoreAndGossipOutcome), IngressProofGenerationError> {
     generate_and_store_ingress_proof_from_chunk_roots(
         block_tree,
         block_index,
@@ -2624,7 +2641,7 @@ pub fn generate_ingress_proof(
     signing_snapshot: impl FnOnce() -> eyre::Result<u64>,
 ) -> eyre::Result<(IngressProof, irys_database::StoreOutcome)> {
     let generation_state = super::ingress_proofs::IngressProofGenerationState::default();
-    generate_ingress_proof_with_store_check(
+    let (proof, _anchor_height, store_outcome) = generate_ingress_proof_with_store_check(
         block_tree,
         block_index,
         db,
@@ -2644,7 +2661,8 @@ pub fn generate_ingress_proof(
         after_fold,
         || signing_snapshot().map(|tip_height| (tip_height, ())),
         |_, ()| Ok(()),
-    )
+    )?;
+    Ok((proof, store_outcome))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2671,7 +2689,7 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
         &irys_database::scoped_tx::ScopedTxMut<irys_database::scoped_tx::Cache>,
         &S,
     ) -> eyre::Result<()>,
-) -> eyre::Result<(IngressProof, irys_database::StoreOutcome)> {
+) -> eyre::Result<(IngressProof, u64, irys_database::StoreOutcome)> {
     let cached_data_root = db
         .view_cache_eyre(|read_tx| {
             irys_database::cached_data_root_by_commitment(read_tx, data_commitment)
@@ -2836,20 +2854,8 @@ pub(super) fn generate_ingress_proof_with_store_check<S>(
         }
         Err(error) => return Err(error),
     };
-    if matches!(
-        store_outcome,
-        irys_database::StoreOutcome::Stored | irys_database::StoreOutcome::Replaced
-    ) {
-        super::ingress_proofs::reject_if_stored_anchor_misses_live_signing_floor(
-            block_tree,
-            config,
-            new_anchor_height,
-            proof.anchor,
-        )
-        .map_err(eyre::Report::new)?;
-    }
 
-    Ok((proof, store_outcome))
+    Ok((proof, new_anchor_height, store_outcome))
 }
 
 /// Wait before redraining a data commitment after a pre-commit error or a chunk
@@ -8328,7 +8334,7 @@ mod tests {
         let tmp = irys_testing_utils::utils::TempDirBuilder::new()
             .prefix("upload-proof-store-possession-control")
             .build();
-        let (inner, _, data_commitment) = runtime.block_on(async {
+        let (inner, _receivers, data_commitment) = runtime.block_on(async {
             hot_generation_promotion_fixture(
                 &tmp,
                 false,
@@ -8383,7 +8389,7 @@ mod tests {
             || {},
             || {},
         )?;
-        assert_eq!(outcome, irys_database::StoreOutcome::Stored);
+        assert_eq!(outcome, StoreAndGossipOutcome::Published);
         let own = inner.irys_db.view_cache_eyre(|tx| {
             irys_database::ingress_proofs_by_tx_signer(
                 tx,
@@ -8885,7 +8891,7 @@ mod tests {
     fn sign_upload_range(
         inner: &ChunkIngressServiceInner,
         data_commitment: DataCommitment,
-    ) -> Result<(IngressProof, irys_database::StoreOutcome), IngressProofGenerationError> {
+    ) -> Result<(IngressProof, StoreAndGossipOutcome), IngressProofGenerationError> {
         let cached = inner
             .irys_db
             .view_cache_eyre(|tx| Ok(tx.get::<CachedDataRoots>(data_commitment)?.expect("root")))
@@ -8934,7 +8940,7 @@ mod tests {
         inner: &ChunkIngressServiceInner,
         data_commitment: DataCommitment,
         after_fold: impl FnOnce(),
-    ) -> Result<(IngressProof, irys_database::StoreOutcome), IngressProofGenerationError> {
+    ) -> Result<(IngressProof, StoreAndGossipOutcome), IngressProofGenerationError> {
         let cached = inner
             .irys_db
             .view_cache_eyre(|tx| Ok(tx.get::<CachedDataRoots>(data_commitment)?.expect("root")))
@@ -9084,7 +9090,7 @@ mod tests {
             5,
         )?;
         let (proof, outcome) = sign_upload_range(&inner, data_commitment)?;
-        assert_eq!(outcome, irys_database::StoreOutcome::Stored);
+        assert_eq!(outcome, StoreAndGossipOutcome::Published);
         assert_eq!(proof.anchor, hashes[5]);
         assert_ne!(proof.anchor, hashes[6]);
         Ok(())
@@ -9123,7 +9129,7 @@ mod tests {
                 }
                 *recorded.lock().expect("advanced hashes") = hashes;
             })?;
-        assert_eq!(outcome, irys_database::StoreOutcome::Stored);
+        assert_eq!(outcome, StoreAndGossipOutcome::Published);
         let anchor = *advanced
             .lock()
             .expect("advanced hashes")
@@ -9178,7 +9184,7 @@ mod tests {
 
         let (proof, outcome) = sign_upload_range_with_fold_hook(&inner, data_commitment, || {})?;
 
-        assert_eq!(outcome, irys_database::StoreOutcome::Stored);
+        assert_eq!(outcome, StoreAndGossipOutcome::Published);
         assert_eq!(proof.anchor, *hashes.last().expect("indexed anchor"));
         Ok(())
     }
@@ -9249,10 +9255,13 @@ mod tests {
         );
         assert!(matches!(
             lagged,
-            Err(IngressProofGenerationError::MigratedAnchorTooOld {
-                anchor_height: 3,
-                min_anchor_height: 4,
-            })
+            Ok((
+                _,
+                StoreAndGossipOutcome::StoredNotGossiped {
+                    anchor_height: 3,
+                    min_anchor_height: 4,
+                }
+            ))
         ));
         let tx_id = inner.irys_db.view_cache_eyre(|tx| {
             Ok(tx
@@ -9271,6 +9280,123 @@ mod tests {
         })?;
         assert_eq!(anchors, vec![hashes[3]]);
         assert!(receivers.gossip_broadcast.try_recv().is_err());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::at_expiry_boundary_with_migration(2, 5)]
+    #[case::past_expiry_boundary_with_migration(2, 6)]
+    #[case::at_expiry_boundary_zero_migration(0, 5)]
+    #[tokio::test]
+    async fn upload_readiness_clears_retries_and_suppresses_gossip_on_post_store_tip_advance(
+        #[case] block_migration_depth: u32,
+        #[case] advance_steps: u64,
+    ) -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("upload-post-store-clear-retries")
+            .build();
+        // tight_window sets expiry = 5. Starting at tip = 3, anchor_height = 3:
+        // advance_steps = 5 -> live_tip = 8 == anchor_height + E;
+        // advance_steps = 6 -> live_tip = 9 == anchor_height + E + 1.
+        let (mut inner, mut receivers, data_commitment, hashes) =
+            upload_chain_fixture(&tmp, true, 3, 3)?;
+        let mut node_config = inner.config.node_config.clone();
+        node_config.consensus.get_mut().block_migration_depth = block_migration_depth;
+        inner.config = irys_types::Config::new_with_random_peer_id(node_config);
+        let tx_id = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(tx
+                .get::<CachedDataRoots>(data_commitment)?
+                .expect("root")
+                .txid_set[0])
+        })?;
+        // Seed a prior failed retry so the next reserve_retry would return 2s unless cleared.
+        assert_eq!(
+            inner.ingress_proof_generation_state.reserve_retry(tx_id),
+            Some(std::time::Duration::from_secs(1))
+        );
+        inner
+            .ingress_proof_generation_state
+            .mark_retry_dispatched(tx_id);
+
+        let block_tree = inner.block_tree_read_guard.clone();
+        let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran = Arc::clone(&hook_ran);
+        let _hook_guard =
+            crate::chunk_ingress_service::ingress_proofs::PostStoreSigningFloorHookGuard;
+        crate::chunk_ingress_service::ingress_proofs::set_post_store_signing_floor_hook(
+            move || {
+                advance_canonical_tip(&block_tree, advance_steps);
+                ran.store(true, std::sync::atomic::Ordering::Release);
+            },
+        );
+
+        let mut context = IngressProofReadinessContext::from(&inner);
+        context.generate_inline = true;
+        context.try_generate_ingress_proof_for_root(data_commitment)?;
+
+        assert!(
+            hook_ran.load(std::sync::atomic::Ordering::Acquire),
+            "post-store hook must run"
+        );
+        let address = inner.config.irys_signer().address();
+        let anchors = inner.irys_db.view_cache_eyre(|tx| {
+            Ok(
+                irys_database::ingress_proofs_by_tx_signer(tx, tx_id, address)?
+                    .into_iter()
+                    .map(|compact| compact.proof.anchor)
+                    .collect::<Vec<_>>(),
+            )
+        })?;
+        assert_eq!(anchors, vec![hashes[3]]);
+        assert!(receivers.gossip_broadcast.try_recv().is_err());
+        assert_eq!(
+            inner.ingress_proof_generation_state.reserve_retry(tx_id),
+            Some(std::time::Duration::from_secs(1)),
+            "StoredNotGossiped must call clear_retries(tx_id)"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_generation_maps_closed_gossip_channel_to_non_benign_publication_failed()
+    -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("upload-closed-gossip")
+            .build();
+        let (inner, receivers, data_commitment, _hashes) = upload_chain_fixture(&tmp, true, 3, 3)?;
+        drop(receivers.gossip_broadcast);
+
+        let err = sign_upload_range(&inner, data_commitment)
+            .expect_err("closed gossip channel must fail publication");
+        assert!(matches!(
+            err,
+            IngressProofGenerationError::PublicationFailed(_)
+        ));
+        assert!(!err.is_benign(), "PublicationFailed must be non-benign");
+
+        // Also verify readiness worker schedules a retry rather than clearing retries.
+        let tmp_retry = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("upload-closed-gossip-retry")
+            .build();
+        let (inner_retry, receivers_retry, data_commitment_retry, _hashes) =
+            upload_chain_fixture(&tmp_retry, true, 3, 3)?;
+        let tx_id = inner_retry.irys_db.view_cache_eyre(|tx| {
+            Ok(tx
+                .get::<CachedDataRoots>(data_commitment_retry)?
+                .expect("root")
+                .txid_set[0])
+        })?;
+        drop(receivers_retry.gossip_broadcast);
+        let mut context = IngressProofReadinessContext::from(&inner_retry);
+        context.generate_inline = true;
+        context.try_generate_ingress_proof_for_root(data_commitment_retry)?;
+        assert_eq!(
+            inner_retry
+                .ingress_proof_generation_state
+                .reserve_retry(tx_id),
+            None,
+            "non-benign PublicationFailed must reserve a retry"
+        );
         Ok(())
     }
 
@@ -9300,7 +9426,7 @@ mod tests {
                 &inner.service_senders.gossip_broadcast,
                 &inner.ingress_proof_generation_state,
             )?;
-        assert_eq!(outcome, irys_database::StoreOutcome::Stored);
+        assert_eq!(outcome, StoreAndGossipOutcome::Published);
         assert_eq!(proof.anchor, hashes[1]);
         assert_ne!(proof.anchor, hashes[2]);
         Ok(())
