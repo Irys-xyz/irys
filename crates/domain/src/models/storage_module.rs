@@ -59,7 +59,7 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     drive_verdict::DriveAction,
-    index_read_metrics::{self, MIGRATION, RECALL},
+    index_read_metrics::{self, MIGRATION, RECALL, SERVE_CHUNK_PATH},
 };
 use crate::{CircularBuffer, StorageModulesReadGuard};
 
@@ -427,6 +427,14 @@ where
     let loaded = load()?;
     cache.insert(key, loaded.clone());
     Ok(loaded)
+}
+
+/// Data paths at the requested partition offsets, and the offsets whose view failed.
+///
+/// A path from a view that opened is kept when a later view fails.
+pub(crate) struct DataPathsAt {
+    pub paths: BTreeMap<PartitionChunkOffset, ChunkDataPath>,
+    pub errors: Vec<(PartitionChunkOffset, String)>,
 }
 
 // In-memory chunk data indexed by offset within partition
@@ -9525,7 +9533,7 @@ impl StorageModule {
         while cursor <= range_end {
             let (interval, submodule) =
                 self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
-            let submodule_end = *interval.end();
+            let submodule_end = interval.end().0;
             let slice_end = submodule_end.min(range_end);
             let mut piece = cursor;
             while piece <= slice_end {
@@ -9579,7 +9587,7 @@ impl StorageModule {
         while cursor <= range_end {
             let (interval, submodule) =
                 self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
-            let submodule_end = *interval.end();
+            let submodule_end = interval.end().0;
             submodule.db.update(|tx| {
                 // RocksDB v1 data-commitment rows belong to their intervals. Clearing
                 // the interval removes the row. Trimming the info list here
@@ -10467,6 +10475,67 @@ impl StorageModule {
             out.extend(slice);
         }
         Ok(out)
+    }
+
+    /// Data paths at `offsets`. One view per submodule. Only those offsets are scanned.
+    ///
+    /// Checksum-only rows and missing rows are absent. The caller is
+    /// [`SERVE_CHUNK_PATH`], not a mining recall.
+    pub(crate) fn read_data_paths_at(&self, offsets: &[PartitionChunkOffset]) -> DataPathsAt {
+        let mut wanted = offsets.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut out = DataPathsAt {
+            paths: BTreeMap::new(),
+            errors: Vec::new(),
+        };
+        let mut rest = wanted.as_slice();
+        while let Some(&first) = rest.first() {
+            let (interval, submodule) = match self.get_submodule_for_offset(first) {
+                Ok(found) => found,
+                Err(error) => {
+                    out.errors.push((first, error.to_string()));
+                    rest = &rest[1..];
+                    continue;
+                }
+            };
+            let submodule_end = interval.end().0;
+            let (group, tail) =
+                rest.split_at(rest.partition_point(|offset| offset.0 <= submodule_end));
+            rest = tail;
+            let read = index_read_metrics::with_caller(SERVE_CHUNK_PATH, || {
+                let paths = submodule.db.view(|tx| {
+                    let mut found = BTreeMap::new();
+                    for run in group.chunk_by(|a, b| a.0.checked_add(1) == Some(b.0)) {
+                        index_read_metrics::note("offset_walk");
+                        for (offset, meta) in
+                            tx.offset_metas_in_range(run[0], run[run.len() - 1])?
+                        {
+                            if let Some(proof) = meta.proof {
+                                found.insert(offset, proof);
+                            }
+                        }
+                    }
+                    Ok(found)
+                })?;
+                index_read_metrics::note_view(group.len() as u64);
+                Ok::<_, eyre::Report>(paths)
+            });
+            match read {
+                Ok(paths) => {
+                    #[cfg(any(test, feature = "test-utils"))]
+                    self.index_views.fetch_add(1, Ordering::SeqCst);
+                    out.paths.extend(paths);
+                }
+                Err(error) => {
+                    let text = error.to_string();
+                    for offset in group {
+                        out.errors.push((*offset, text.clone()));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Calls `map_slice` once per submodule that covers `[start, end]`.
