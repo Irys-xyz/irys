@@ -1,6 +1,7 @@
 use crate::ApiState;
 use crate::error::ApiError;
-use actix_web::web::{Data, Json};
+use crate::extract::Json;
+use actix_web::web::Data;
 use irys_domain::get_canonical_chain;
 use irys_types::{
     VDFLimiterInfo,

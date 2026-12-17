@@ -1,5 +1,4 @@
 use actix_web::{HttpResponse, ResponseError as _, web};
-use awc::http::StatusCode;
 use irys_types::{
     IrysBlockHeader,
     serialization::{string_u64, string_u128},
@@ -50,10 +49,9 @@ pub async fn get_block_tree_forks(state: web::Data<ApiState>) -> HttpResponse {
     let tip_block = match block_tree.get_block(&tip_hash) {
         Some(block) => block,
         None => {
-            return ApiError::CustomWithStatus(
-                "Failed to get the tip block".to_owned(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )
+            return ApiError::Internal {
+                err: "failed to get the tip block".to_owned(),
+            }
             .error_response();
         }
     };

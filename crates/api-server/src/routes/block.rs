@@ -1,9 +1,7 @@
 use crate::ApiState;
 use crate::error::ApiError;
-use actix_web::{
-    Result,
-    web::{self, Json},
-};
+use crate::extract::{Json, Path};
+use actix_web::{Result, web};
 use irys_actors::block_tree_service;
 use irys_types::ToBase58 as _;
 use irys_types::{CombinedBlockHeader, ExecutionHeader, H256};
@@ -13,14 +11,14 @@ use std::{fmt::Display, str::FromStr};
 
 pub async fn get_block_with_poa(
     state: web::Data<ApiState>,
-    path: web::Path<String>,
+    path: Path<String>,
 ) -> Result<Json<CombinedBlockHeader>, ApiError> {
     get_block(state, path, true).await
 }
 
 pub async fn get_block_without_poa(
     state: web::Data<ApiState>,
-    path: web::Path<String>,
+    path: Path<String>,
 ) -> Result<Json<CombinedBlockHeader>, ApiError> {
     get_block(state, path, false).await
 }
@@ -28,11 +26,12 @@ pub async fn get_block_without_poa(
 #[expect(clippy::unused_async, reason = "actix-web handlers must be async")]
 pub async fn get_block(
     state: web::Data<ApiState>,
-    path: web::Path<String>,
+    path: Path<String>,
     with_poa: bool,
 ) -> Result<Json<CombinedBlockHeader>, ApiError> {
-    let tag_param = BlockParam::from_str(&path).map_err(|_| ApiError::InvalidBlockParameter {
-        parameter: path.to_string(),
+    let tag_param = BlockParam::from_str(&path).map_err(|_| ApiError::InvalidPathParameter {
+        name: "block_tag",
+        err: path.to_string(),
     })?;
 
     let block_hash: H256 = match tag_param {
@@ -125,7 +124,7 @@ fn get_block_by_hash(
         },
     };
 
-    Ok(web::Json(cbh))
+    Ok(Json(cbh))
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]

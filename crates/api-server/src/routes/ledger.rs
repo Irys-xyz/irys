@@ -1,8 +1,8 @@
 use crate::ApiState;
 use crate::error::ApiError;
+use crate::extract::{Json, Path, Query};
 use crate::routes::parse_ledger_id;
-use actix_web::web::{Data, Json, Path, Query};
-use awc::http::StatusCode;
+use actix_web::web::Data;
 use irys_database::{block_header_by_hash, database, db::IrysDatabaseExt as _};
 use irys_domain::{BlockBounds, BlockBoundsError, BlockIndex};
 use irys_types::partition_resize::PartitionGeometry;
@@ -450,9 +450,10 @@ fn build_epoch_ledger_summary_response(
     tip_total_chunks: u64,
     num_chunks_in_partition: u64,
 ) -> Result<EpochLedgerSummaryResponse, ApiError> {
-    let meta = ledgers
-        .ledger_meta_for(ledger)
-        .ok_or(("ledger is not currently active", StatusCode::NOT_FOUND))?;
+    let meta = ledgers.ledger_meta_for(ledger).ok_or(ApiError::ErrNoId {
+        id: ledger.to_string(),
+        err: "ledger is not currently active".to_owned(),
+    })?;
 
     let num_slots = meta.num_slots;
     let write_head =
@@ -476,8 +477,9 @@ pub async fn get_epoch_ledger_summary(
     app_state: Data<ApiState>,
     ledger_id: Path<u32>,
 ) -> Result<Json<EpochLedgerSummaryResponse>, ApiError> {
-    let ledger = DataLedger::try_from(*ledger_id)
-        .map_err(|_| ("unknown ledger id", StatusCode::BAD_REQUEST))?;
+    let ledger = DataLedger::try_from(*ledger_id).map_err(|_| ApiError::InvalidLedger {
+        err: format!("unknown ledger id: {}", *ledger_id),
+    })?;
 
     // One lock: the epoch snapshot and the canonical tip header must come
     // from the same consistent block_tree view. chain_height and
@@ -516,12 +518,16 @@ fn build_ledger_slot_response(
     ledger: DataLedger,
     slot_number: usize,
 ) -> Result<LedgerSlotDetailResponse, ApiError> {
-    let meta = ledgers
-        .ledger_meta_for(ledger)
-        .ok_or(("ledger is not currently active", StatusCode::NOT_FOUND))?;
+    let meta = ledgers.ledger_meta_for(ledger).ok_or(ApiError::ErrNoId {
+        id: ledger.to_string(),
+        err: "ledger is not currently active".to_owned(),
+    })?;
 
     if slot_number >= meta.num_slots {
-        return Err(("slot number out of range", StatusCode::NOT_FOUND).into());
+        return Err(ApiError::ErrNoId {
+            id: slot_number.to_string(),
+            err: "slot number out of range".to_owned(),
+        });
     }
 
     let slot = &ledgers.get_slots(ledger)[slot_number];
@@ -550,8 +556,9 @@ pub async fn get_ledger_slot(
     app_state: Data<ApiState>,
     path: Path<LedgerSlotPath>,
 ) -> Result<Json<LedgerSlotDetailResponse>, ApiError> {
-    let ledger = DataLedger::try_from(path.ledger_id)
-        .map_err(|_| ("unknown ledger id", StatusCode::BAD_REQUEST))?;
+    let ledger = DataLedger::try_from(path.ledger_id).map_err(|_| ApiError::InvalidLedger {
+        err: format!("unknown ledger id: {}", path.ledger_id),
+    })?;
     let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
     let response = build_ledger_slot_response(
         &epoch_snapshot.ledgers,
@@ -681,20 +688,20 @@ pub async fn get_tx_by_slot_offset(
     let geometry = get_canonical_epoch_snapshot(&state).geometry();
     let ledger_offset =
         slot_to_ledger_offset(path.slot_index, path.slot_offset, geometry.partition_chunks)
-            .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
+            .map_err(|err| ApiError::RangeInvalid { err })?;
     resolve_tx_by_ledger_offset(&state, geometry, ledger, ledger_offset)
         .map(Json)
         .map_err(|err| match err {
             // Restate not-found errors in the client's slot coordinates — the
             // absolute offset in the inner message never appeared in the
             // request, so on its own it can't be correlated with it.
-            ApiError::CustomWithStatus(msg, StatusCode::NOT_FOUND) => ApiError::CustomWithStatus(
-                format!(
-                    "{msg} (requested slot {}, slot offset {})",
+            ApiError::ErrNoId { id, err } => ApiError::ErrNoId {
+                id,
+                err: format!(
+                    "{err} (requested slot {}, slot offset {})",
                     path.slot_index, path.slot_offset
                 ),
-                StatusCode::NOT_FOUND,
-            ),
+            },
             other => other,
         })
 }
@@ -741,27 +748,30 @@ pub async fn get_txs_by_slot_offset_range(
         query.to,
         geometry.partition_chunks,
     )
-    .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
+    .map_err(|err| ApiError::RangeInvalid { err })?;
     resolve_txs_by_ledger_range(&state, geometry, ledger, from, to)
         .map(Json)
         .map_err(|err| match err {
-            ApiError::CustomWithStatus(msg, StatusCode::NOT_FOUND) => ApiError::CustomWithStatus(
-                format!(
-                    "{msg} (requested slot {}, slot offsets [{}, {}))",
+            ApiError::ErrNoId { id, err } => ApiError::ErrNoId {
+                id,
+                err: format!(
+                    "{err} (requested slot {}, slot offsets [{}, {}))",
                     path.slot_index, query.from, query.to
                 ),
-                StatusCode::NOT_FOUND,
-            ),
+            },
             other => other,
         })
 }
 
 fn internal(msg: impl Into<String>) -> ApiError {
-    ApiError::CustomWithStatus(msg.into(), StatusCode::INTERNAL_SERVER_ERROR)
+    ApiError::Internal { err: msg.into() }
 }
 
 fn not_found(msg: String) -> ApiError {
-    ApiError::CustomWithStatus(msg, StatusCode::NOT_FOUND)
+    ApiError::ErrNoId {
+        id: "ledger offset".to_owned(),
+        err: msg,
+    }
 }
 
 /// Converts a slot-relative offset into an absolute ledger offset. Every data
@@ -936,7 +946,7 @@ fn resolve_txs_by_ledger_range(
     let num_chunks_in_partition = geometry.partition_chunks;
 
     validate_ledger_tx_range(from, to, num_chunks_in_partition)
-        .map_err(|msg| ApiError::CustomWithStatus(msg, StatusCode::BAD_REQUEST))?;
+        .map_err(|err| ApiError::RangeInvalid { err })?;
 
     if from == to {
         return Ok(LedgerOffsetTxsResponse { txs: vec![] });
@@ -991,12 +1001,12 @@ fn resolve_txs_by_ledger_range(
 
                 for attr in overlapping {
                     if txs.len() >= MAX_LEDGER_TX_RANGE {
-                        return Ok(Err(ApiError::CustomWithStatus(
-                            format!(
+                        return Ok(Err(ApiError::TooManyItems {
+                            limit: MAX_LEDGER_TX_RANGE as u64,
+                            err: format!(
                                 "Range [{from}, {to}) matches more than {MAX_LEDGER_TX_RANGE} transactions; narrow `from`/`to`"
                             ),
-                            StatusCode::BAD_REQUEST,
-                        )));
+                        }));
                     }
                     match ledger_tx_range_item(ledger, num_chunks_in_partition, &bounds, attr) {
                         Ok(item) => txs.push(item),

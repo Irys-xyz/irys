@@ -1,11 +1,10 @@
-use crate::{ApiState, error::ApiError};
+use crate::{ApiState, error::ApiError, extract::Path};
 use actix_web::{
     HttpResponse,
     http::header::ContentType,
     web::{self},
 };
 
-use awc::http::StatusCode;
 use irys_types::{ChunkFormat, DataCommitment, H256};
 use serde::Deserialize;
 use tracing::debug;
@@ -18,7 +17,7 @@ pub struct LedgerChunkApiPath {
 
 pub async fn get_chunk_by_ledger_offset(
     state: web::Data<ApiState>,
-    path: web::Path<LedgerChunkApiPath>,
+    path: Path<LedgerChunkApiPath>,
 ) -> Result<HttpResponse, ApiError> {
     let ledger = crate::routes::parse_ledger_id(path.ledger_id)?;
 
@@ -29,17 +28,18 @@ pub async fn get_chunk_by_ledger_offset(
         Ok(Some(chunk)) => Ok(HttpResponse::Ok()
             .content_type(ContentType::json())
             .json(ChunkFormat::Packed(chunk))),
-        Ok(None) => Err(("Chunk not found", StatusCode::NOT_FOUND).into()),
+        Ok(None) => Err(ApiError::ErrNoId {
+            id: format!("{}:{}", path.ledger_id, path.ledger_offset),
+            err: "chunk not found".to_owned(),
+        }),
         Err(e) => {
             debug!(
                 "Error retrieving chunk: ledger_id:{} chunk_offset: {} {}",
                 path.ledger_id, path.ledger_offset, e
             );
-            Err((
-                format!("Error retrieving chunk: {e}"),
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )
-                .into())
+            Err(ApiError::Internal {
+                err: format!("error retrieving chunk: {e}"),
+            })
         }
     }
 }
@@ -54,13 +54,7 @@ pub struct DataCommitmentChunkApiPath {
 /// Parses the base58 text of a data commitment. A malformed one is the
 /// client's error.
 fn parse_data_commitment(text: &str) -> Result<DataCommitment, ApiError> {
-    let invalid = |reason: String| -> ApiError {
-        (
-            format!("Invalid data commitment: {reason}"),
-            StatusCode::BAD_REQUEST,
-        )
-            .into()
-    };
+    let invalid = |reason: String| ApiError::InvalidCommitment { err: reason };
     let hash = irys_types::decode_base58_exact::<32>(text).map_err(|e| invalid(e.to_string()))?;
     Ok(DataCommitment(H256(hash)))
 }
@@ -72,7 +66,7 @@ fn parse_data_commitment(text: &str) -> Result<DataCommitment, ApiError> {
 /// commitment, then the chunk cache row of the commitment.
 pub async fn get_chunk_by_data_commitment_offset(
     state: web::Data<ApiState>,
-    path: web::Path<DataCommitmentChunkApiPath>,
+    path: Path<DataCommitmentChunkApiPath>,
 ) -> Result<HttpResponse, ApiError> {
     let ledger = crate::routes::parse_ledger_id(path.ledger_id)?;
     let data_commitment = parse_data_commitment(&path.data_commitment)?;
@@ -92,25 +86,25 @@ fn data_commitment_chunk_response(
         Ok(Some(chunk)) => Ok(HttpResponse::Ok()
             .content_type(ContentType::json())
             .json(chunk)),
-        Ok(None) => Err(("Chunk not found", StatusCode::NOT_FOUND).into()),
-        Err(e) => Err((
-            format!("Error retrieving chunk: {e}"),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
-            .into()),
+        Ok(None) => Err(ApiError::ErrNoId {
+            id: "data commitment chunk".to_owned(),
+            err: "chunk not found".to_owned(),
+        }),
+        Err(e) => Err(ApiError::Internal {
+            err: format!("error retrieving chunk: {e}"),
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::http::StatusCode;
     use actix_web::{App, ResponseError as _, test};
     use irys_types::ToBase58 as _;
 
     async fn commitment_status(uri: &str) -> StatusCode {
-        async fn handler(
-            path: web::Path<DataCommitmentChunkApiPath>,
-        ) -> Result<HttpResponse, ApiError> {
+        async fn handler(path: Path<DataCommitmentChunkApiPath>) -> Result<HttpResponse, ApiError> {
             let data_commitment = parse_data_commitment(&path.data_commitment)?;
             // Only the known commitment has a chunk.
             let known = DataCommitment(H256::repeat_byte(1));

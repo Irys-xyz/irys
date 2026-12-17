@@ -1,4 +1,4 @@
-use crate::ApiState;
+use crate::{ApiState, error::ApiError, extract::Query};
 use actix_web::{HttpResponse, Result, web};
 use irys_actors::mempool_service::{
     MEMPOOL_TXS_DEFAULT_LIMIT, MEMPOOL_TXS_MAX_LIMIT, MempoolPendingTxs, MempoolTxsCursor,
@@ -39,15 +39,15 @@ fn effective_mempool_txs_limit(requested: Option<usize>) -> usize {
 /// When `truncated`, continue with `?cursor=<next_cursor>`. See `MempoolPendingTxs`.
 pub async fn get_mempool_txs(
     state: web::Data<ApiState>,
-    query: web::Query<MempoolTxsQuery>,
-) -> Result<HttpResponse> {
+    query: Query<MempoolTxsQuery>,
+) -> Result<HttpResponse, ApiError> {
     let limit = effective_mempool_txs_limit(query.limit);
 
     let cursor = match query.cursor.as_deref() {
         Some(s) => match MempoolTxsCursor::decode(s) {
             Ok(c) => c,
             Err(e) => {
-                return Ok(HttpResponse::BadRequest().body(format!("invalid cursor: {e}")));
+                return Err(ApiError::CursorInvalid { err: e });
             }
         },
         None => MempoolTxsCursor::default(),

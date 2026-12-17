@@ -83,7 +83,11 @@ pub async fn validate_funding(
             tx.signer = %commitment_tx.signer(),
             "Insufficient balance for commitment tx"
         );
-        return Err(TxIngressError::Unfunded(commitment_tx.id()));
+        return Err(TxIngressError::Unfunded {
+            tx_id: commitment_tx.id(),
+            required,
+            balance,
+        });
     }
 
     tracing::debug!(
@@ -2484,8 +2488,12 @@ pub enum TxIngressError {
     #[error("UpdateRewardAddress commitment type not allowed before Borealis hardfork")]
     UpdateRewardAddressNotAllowed,
     /// The account does not have enough tokens to fund this transaction
-    #[error("Account has insufficient funds for transaction {0}")]
-    Unfunded(H256),
+    #[error("Account has insufficient funds for transaction {tx_id}")]
+    Unfunded {
+        tx_id: H256,
+        required: U256,
+        balance: U256,
+    },
     /// This transaction id is already in the cache
     #[error("Transaction already exists in cache")]
     Skipped,
@@ -4104,7 +4112,11 @@ mod reorg_reingress_classification_tests {
     fn non_skipped_errors_do_not_match_skipped() {
         let errors = [
             TxIngressError::InvalidSignature(irys_types::IrysAddress::random()),
-            TxIngressError::Unfunded(H256::zero()),
+            TxIngressError::Unfunded {
+                tx_id: H256::zero(),
+                required: U256::zero(),
+                balance: U256::zero(),
+            },
             TxIngressError::InvalidAnchor(H256::zero()),
             TxIngressError::MempoolFull("test".to_owned()),
             TxIngressError::Other("test".to_owned()),

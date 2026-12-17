@@ -14,8 +14,11 @@
 
 use crate::ApiState;
 use crate::error::ApiError;
-use actix_web::{HttpResponse, dev::HttpServiceFactory, web};
+use crate::extract::{Json, Path, Query};
+use crate::registration::register;
+use actix_web::{HttpResponse, dev::HttpServiceFactory, middleware::from_fn, web};
 use irys_actors::block_tree_service::get_block_header;
+use irys_api_routes::{InternalRoute, Method};
 use irys_database::db::IrysDatabaseExt as _;
 use irys_domain::BlockTreeEntry;
 use irys_types::block_stream::{BlockEvent, EventsPage, StreamFrame};
@@ -25,12 +28,37 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub fn internal_routes() -> impl HttpServiceFactory {
-    web::scope("internal")
-        .route("/blocks/stream", web::get().to(blocks_stream))
-        .route("/blocks/events", web::get().to(blocks_events))
-        .route("/blocks/{height}", web::get().to(block_by_height))
-        .route("/blocks", web::get().to(blocks_range))
-        .route("/chunks", web::get().to(chunks_range))
+    web::scope("")
+        .guard(actix_web::guard::fn_guard(|context| {
+            context.head().uri.path().starts_with("/internal/")
+        }))
+        .configure(crate::conventions::configure)
+        .wrap(from_fn(crate::reject_compressed_requests))
+        .service(
+            register(InternalRoute::BlocksStream)
+                .on(Method::Get, blocks_stream)
+                .finish(),
+        )
+        .service(
+            register(InternalRoute::BlocksEvents)
+                .on(Method::Get, blocks_events)
+                .finish(),
+        )
+        .service(
+            register(InternalRoute::BlockByHeight)
+                .on(Method::Get, block_by_height)
+                .finish(),
+        )
+        .service(
+            register(InternalRoute::BlocksRange)
+                .on(Method::Get, blocks_range)
+                .finish(),
+        )
+        .service(
+            register(InternalRoute::ChunksRange)
+                .on(Method::Get, chunks_range)
+                .finish(),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,7 +72,7 @@ struct StreamQuery {
 /// live frames, each framed as `data: {json}\n\n`.
 async fn blocks_stream(
     state: web::Data<ApiState>,
-    query: web::Query<StreamQuery>,
+    query: Query<StreamQuery>,
 ) -> Result<HttpResponse, ApiError> {
     let (start, end, mut live) = state
         .block_stream
@@ -106,20 +134,20 @@ const DEFAULT_EVENTS_PAGE: u64 = 256;
 /// `has_more`, `truncated`, `lowest_retained_seq`) is built by `events_page` on the block-stream handle.
 async fn blocks_events(
     state: web::Data<ApiState>,
-    query: web::Query<EventsQuery>,
-) -> Result<web::Json<EventsPage>, ApiError> {
+    query: Query<EventsQuery>,
+) -> Result<Json<EventsPage>, ApiError> {
     let page = state
         .block_stream
         .events_page(query.from_seq, query.limit.unwrap_or(DEFAULT_EVENTS_PAGE))
         .map_err(|e| ApiError::Internal { err: e.to_string() })?;
-    Ok(web::Json(page))
+    Ok(Json(page))
 }
 
 /// `GET /internal/blocks/{height}` — the canonical block at `height` as a `BlockEvent`, or `404`.
 async fn block_by_height(
     state: web::Data<ApiState>,
-    path: web::Path<u64>,
-) -> Result<web::Json<BlockEvent>, ApiError> {
+    path: Path<u64>,
+) -> Result<Json<BlockEvent>, ApiError> {
     let height = path.into_inner();
     // Resolve through the same stabilised snapshot the range path uses (a single-height span), so a
     // reorg landing mid-read cannot return a block that has just been orphaned.
@@ -128,7 +156,7 @@ async fn block_by_height(
         .next()
         .map(|source| resolve_snapshot_block(&state, source))
         .transpose()?
-        .map(web::Json)
+        .map(Json)
         .ok_or(ApiError::ErrNoId {
             id: height.to_string(),
             err: "no canonical block at height".to_string(),
@@ -148,14 +176,14 @@ const CANONICAL_SNAPSHOT_ATTEMPTS: usize = 3;
 /// `GET /internal/blocks?from_height=&to_height=` — the canonical blocks in `[from, to]`, ascending.
 async fn blocks_range(
     state: web::Data<ApiState>,
-    query: web::Query<RangeQuery>,
-) -> Result<web::Json<Vec<BlockEvent>>, ApiError> {
+    query: Query<RangeQuery>,
+) -> Result<Json<Vec<BlockEvent>>, ApiError> {
     // An inverted range is a malformed request, not an empty span: answering `200 []` here would
     // be indistinguishable from a genuinely empty canonical range on the endpoint a follower uses
     // to reconcile after truncation.
     if query.from_height > query.to_height {
-        return Err(ApiError::InvalidBlockParameter {
-            parameter: format!(
+        return Err(ApiError::RangeInvalid {
+            err: format!(
                 "block range {}..={} is inverted (from_height exceeds to_height)",
                 query.from_height, query.to_height
             ),
@@ -168,8 +196,9 @@ async fn blocks_range(
         .saturating_sub(query.from_height)
         .saturating_add(1);
     if height_count > MAX_BLOCK_RANGE {
-        return Err(ApiError::InvalidBlockParameter {
-            parameter: format!(
+        return Err(ApiError::RangeTooLarge {
+            limit: MAX_BLOCK_RANGE,
+            err: format!(
                 "block range {}..={} spans {height_count} heights, exceeding the maximum {MAX_BLOCK_RANGE}",
                 query.from_height, query.to_height
             ),
@@ -189,7 +218,7 @@ async fn blocks_range(
                 .to_string(),
         });
     }
-    Ok(web::Json(events))
+    Ok(Json(events))
 }
 
 #[derive(Debug, Deserialize)]
@@ -236,22 +265,22 @@ fn parse_offset_span(s: &str) -> Option<(u64, u64)> {
 /// node, so absence must stay distinguishable from a malformed request (which 400s).
 async fn chunks_range(
     state: web::Data<ApiState>,
-    query: web::Query<ChunksQuery>,
-) -> Result<web::Json<Vec<ChunkRead>>, ApiError> {
+    query: Query<ChunksQuery>,
+) -> Result<Json<Vec<ChunkRead>>, ApiError> {
     let ledger = crate::routes::parse_ledger_id(query.ledger)?;
     let Some((from, to)) = parse_offset_span(&query.offset) else {
-        return Err(ApiError::InvalidBlockParameter {
-            parameter: format!(
+        return Err(ApiError::InvalidQueryParameter {
+            name: "offset",
+            err: format!(
                 "offset span {:?} is malformed: expected from-to with from <= to",
                 query.offset
             ),
         });
     };
     if to - from >= MAX_CHUNK_SPAN {
-        return Err(ApiError::InvalidBlockParameter {
-            parameter: format!(
-                "chunk span {from}-{to} exceeds the maximum of {MAX_CHUNK_SPAN} chunks"
-            ),
+        return Err(ApiError::RangeTooLarge {
+            limit: MAX_CHUNK_SPAN,
+            err: format!("chunk span {from}-{to} exceeds the maximum of {MAX_CHUNK_SPAN} chunks"),
         });
     }
     // Unpacking recomputes packing entropy per chunk (CPU-bound, millions of hash rounds at
@@ -282,7 +311,7 @@ async fn chunks_range(
             proof: unpacked.data_path.0,
         })
         .collect();
-    Ok(web::Json(out))
+    Ok(Json(out))
 }
 
 enum CanonicalBlockSource {

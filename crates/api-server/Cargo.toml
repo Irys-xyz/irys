@@ -6,6 +6,7 @@ version = "0.1.0"
 [dependencies]
 # Irys
 irys-actors.workspace = true
+irys-api-routes.workspace = true
 irys-database.workspace = true
 irys-utils.workspace = true
 irys-domain.workspace = true
@@ -23,12 +24,19 @@ async-stream = "0.3"
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 serde.workspace = true
 actix-web.workspace = true
+actix-router.workspace = true
 actix-cors = "0.7"
 tracing.workspace = true
+tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true
 tracing-actix-web = { version = "0.7", features = ["opentelemetry_0_31"] }
 eyre.workspace = true
 thiserror.workspace = true
+rand.workspace = true
+futures-util.workspace = true
+form_urlencoded.workspace = true
+serde_path_to_error.workspace = true
+serde_urlencoded.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true

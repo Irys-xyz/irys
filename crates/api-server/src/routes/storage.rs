@@ -1,9 +1,9 @@
 use crate::ApiState;
 #[path = "storage_capacity.rs"]
 pub mod capacity;
-use crate::error::ApiError;
-use actix_web::web::{self, Data, Json, Path, Query};
-use awc::http::StatusCode;
+use crate::error::{ADMISSION_SATURATED_RETRY_AFTER, ApiError};
+use crate::extract::{Json, Path, Query};
+use actix_web::web::{self, Data};
 use irys_actors::chunk_fetcher::{
     MAX_PERSISTED_QUERY_ENTRIES, PersistedOffsetsResponse, PersistedQueryEntry,
 };
@@ -210,10 +210,9 @@ pub async fn get_intervals(
     let start = query.start.unwrap_or(0);
     let end = query.end.unwrap_or(u32::MAX);
     if start > end {
-        return Err(ApiError::CustomWithStatus(
-            format!("interval window start {start} is above end {end}"),
-            StatusCode::BAD_REQUEST,
-        ));
+        return Err(ApiError::RangeInvalid {
+            err: format!("interval window start {start} is above end {end}"),
+        });
     }
     let (intervals, covered_end) = storage_module
         .map(|sm| {
@@ -237,12 +236,12 @@ pub struct PersistedParams {
 
 fn check_persisted_query_size(entries: usize) -> Result<(), ApiError> {
     if entries > MAX_PERSISTED_QUERY_ENTRIES {
-        return Err(ApiError::CustomWithStatus(
-            format!(
+        return Err(ApiError::TooManyItems {
+            err: format!(
                 "persisted query has {entries} entries; the limit is {MAX_PERSISTED_QUERY_ENTRIES}"
             ),
-            StatusCode::BAD_REQUEST,
-        ));
+            limit: MAX_PERSISTED_QUERY_ENTRIES as u64,
+        });
     }
     Ok(())
 }
@@ -257,12 +256,12 @@ pub const MAX_IN_FLIGHT_PERSISTED_QUERIES: usize = 8;
 /// querying node that gets no answer attests nothing and keeps its bodies,
 /// so shedding cannot cause a deletion.
 fn admit_persisted_query(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
-    Arc::clone(admission).try_acquire_owned().map_err(|_| {
-        ApiError::from((
-            "Too many persisted lookups in flight. Please try again later.",
-            StatusCode::SERVICE_UNAVAILABLE,
-        ))
-    })
+    Arc::clone(admission)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::Unavailable {
+            err: "too many persisted lookups in flight".to_owned(),
+            retry_after: ADMISSION_SATURATED_RETRY_AFTER,
+        })
 }
 
 /// First-seen exact `(offset, data_commitment, tx_offset)` triples, in request
@@ -361,11 +360,8 @@ pub async fn post_persisted(
                 )
             })
             .await
-            .map_err(|error| {
-                ApiError::CustomWithStatus(
-                    format!("persisted lookup failed: {error}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
+            .map_err(|error| ApiError::Internal {
+                err: format!("persisted lookup failed: {error}"),
             })?
         }
         None => Vec::new(),
@@ -400,11 +396,9 @@ pub struct PartitionIntervalsResponse {
 }
 
 fn parse_partition_hash(raw: &str) -> Result<H256, ApiError> {
-    H256::from_base58_result(raw).map_err(|e| {
-        ApiError::CustomWithStatus(
-            format!("Invalid partition hash '{raw}': {e}"),
-            StatusCode::BAD_REQUEST,
-        )
+    H256::from_base58_result(raw).map_err(|e| ApiError::InvalidPathParameter {
+        name: "partition_hash",
+        err: format!("'{raw}': {e}"),
     })
 }
 
@@ -426,14 +420,13 @@ fn find_module_by_partition_hash(
     let first = matches.next().cloned();
     let extra = matches.count();
     if extra > 0 {
-        return Err(ApiError::CustomWithStatus(
-            format!(
+        return Err(ApiError::Internal {
+            err: format!(
                 "{} local storage modules claim partition hash {partition_hash}; \
                  the storage-module registry violates its one-module-per-partition invariant",
                 extra + 1
             ),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        ));
+        });
     }
     Ok(first)
 }
@@ -451,10 +444,10 @@ pub async fn get_partition_intervals(
         find_module_by_partition_hash(&storage_modules, partition_hash)?
     };
     let Some(module) = module else {
-        return Err(ApiError::CustomWithStatus(
-            format!("Partition {partition_hash} is not hosted by this node"),
-            StatusCode::NOT_FOUND,
-        ));
+        return Err(ApiError::ErrNoId {
+            id: partition_hash.to_string(),
+            err: "partition is not hosted by this node".to_owned(),
+        });
     };
 
     Ok(Json(PartitionIntervalsResponse {

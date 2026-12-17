@@ -127,7 +127,7 @@ impl From<TxIngressError> for GossipError {
                 // Invalid signature, decrease source reputation
                 Self::InvalidData(InvalidDataError::TransactionSignature(address))
             }
-            TxIngressError::Unfunded(tx_id) => {
+            TxIngressError::Unfunded { tx_id, .. } => {
                 // Unfunded transaction, decrease source reputation
                 Self::InvalidData(InvalidDataError::TransactionUnfunded(tx_id))
             }

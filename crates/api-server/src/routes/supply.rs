@@ -1,5 +1,4 @@
 use actix_web::{HttpResponse, Responder, ResponseError as _, web};
-use awc::http::StatusCode;
 use eyre::{Result, eyre};
 use irys_database::{block_header_by_hash, db::IrysDatabaseExt as _};
 use irys_reward_curve::HalvingCurve;
@@ -38,10 +37,9 @@ pub struct SupplyResponse {
 pub async fn supply(state: web::Data<ApiState>) -> impl Responder {
     match calculate_supply(&state) {
         Ok(response) => HttpResponse::Ok().json(response),
-        Err(e) => ApiError::CustomWithStatus(
-            format!("Error calculating supply: {}", e),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
+        Err(e) => ApiError::Internal {
+            err: format!("error calculating supply: {e}"),
+        }
         .error_response(),
     }
 }

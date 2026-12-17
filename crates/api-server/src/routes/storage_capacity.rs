@@ -1,6 +1,6 @@
 //! Separates protocol allocation, replica assignments and this node's packing.
-use crate::{ApiState, error::ApiError};
-use actix_web::web::{Data, Json};
+use crate::{ApiState, error::ApiError, extract::Json};
+use actix_web::web::Data;
 use irys_domain::{ChunkType, EpochSnapshot, StorageModule};
 use irys_types::{H256, IrysBlockHeader, partition_resize::PartitionGeometry};
 use serde::Serialize;

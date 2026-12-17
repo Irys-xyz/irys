@@ -123,13 +123,13 @@ async fn partition_intervals_endpoint() -> eyre::Result<()> {
         assert_eq!(status, StatusCode::BAD_REQUEST, "input {bad:?}");
     }
 
-    // Garbage chunk type follows the API-wide Path-extractor convention: 404
+    // A path segment that does not parse is a 400 Problem.
     let (status, _) = get(
         &app,
         &format!("/v1/storage/partition/{capacity_hash}/intervals/NotAChunkType"),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     node.stop().await;
     Ok(())

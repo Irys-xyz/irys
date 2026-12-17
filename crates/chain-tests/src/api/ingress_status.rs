@@ -35,14 +35,9 @@ async fn slow_ingress_status_endpoint_reports_proofs_then_promotion() -> eyre::R
     assert_eq!(missing_raw.status(), reqwest::StatusCode::NOT_FOUND);
 
     let malformed = client_request(&format!("{base}/tx/not-a-valid-id/ingress-status")).await;
-    // `web::Path<H256>` rejects invalid base58 with actix's path-extractor 404,
-    // the same status as an unknown transaction. The body identifies the decode.
-    assert_eq!(malformed.status(), reqwest::StatusCode::NOT_FOUND);
-    let malformed_body = malformed.text().await?;
-    assert!(
-        malformed_body.contains("Failed to decode H256"),
-        "malformed path id body: {malformed_body}"
-    );
+    assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
+    let malformed_body: serde_json::Value = malformed.json().await?;
+    assert_eq!(malformed_body["code"], "INVALID_PATH_PARAMETER");
 
     let tx = ctx
         .create_signed_data_tx(

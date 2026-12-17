@@ -351,7 +351,11 @@ impl Inner {
                 "Insufficient balance for data tx"
             );
             metrics::record_data_tx_unfunded();
-            return Err(TxIngressError::Unfunded(tx.id));
+            return Err(TxIngressError::Unfunded {
+                tx_id: tx.id,
+                required: required.get(),
+                balance,
+            });
         }
 
         tracing::debug!(

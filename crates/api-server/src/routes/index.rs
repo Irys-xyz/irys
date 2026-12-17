@@ -4,7 +4,6 @@ use actix_web::{
     http::header::ContentType,
     web::{self},
 };
-use awc::http::StatusCode;
 use irys_domain::get_node_info;
 
 pub async fn info_route(state: web::Data<ApiState>) -> HttpResponse {
@@ -25,11 +24,7 @@ pub async fn info_route(state: web::Data<ApiState>) -> HttpResponse {
             .json(node_info),
         Err(e) => {
             tracing::error!(error = %e, "Failed to retrieve node info");
-            ApiError::from((
-                "Failed to retrieve node info",
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ))
-            .error_response()
+            ApiError::Internal { err: e.to_string() }.error_response()
         }
     }
 }
@@ -55,10 +50,9 @@ pub async fn genesis_route(state: web::Data<ApiState>) -> HttpResponse {
             .content_type(ContentType::json())
             .body(serde_json::to_string_pretty(&genesis_info).unwrap())
     } else {
-        std::convert::Into::<ApiError>::into((
-            "Genesis block not found in block index".to_owned(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        ))
+        ApiError::Internal {
+            err: "genesis block not found in block index".to_owned(),
+        }
         .error_response()
     }
 }

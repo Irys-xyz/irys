@@ -20,7 +20,7 @@ test = false
 
 ### BEGIN HAKARI SECTION
 [dependencies]
-actix-router = { version = "0.5", default-features = false, features = ["http", "unicode"] }
+actix-router = { version = "0.5" }
 ahash = { version = "0.8", default-features = false, features = ["runtime-rng"] }
 alloy-consensus = { version = "1", default-features = false, features = ["arbitrary", "k256", "kzg", "serde", "serde-bincode-compat"] }
 alloy-consensus-any = { version = "1", default-features = false, features = ["arbitrary", "serde"] }
@@ -215,7 +215,7 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 zeroize = { version = "1", features = ["zeroize_derive"] }
 
 [build-dependencies]
-actix-router = { version = "0.5", default-features = false, features = ["http", "unicode"] }
+actix-router = { version = "0.5" }
 alloy-json-abi = { version = "1", default-features = false, features = ["serde_json", "std"] }
 alloy-primitives = { version = "1", features = ["arbitrary", "k256", "map-indexmap", "rand", "rlp", "serde"] }
 alloy-rlp = { version = "0.3", features = ["arrayvec", "core-error", "core-net", "derive"] }

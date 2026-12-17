@@ -1,0 +1,19 @@
+[package]
+edition.workspace = true
+name = "irys-api-routes"
+version = "0.1.0"
+
+[features]
+openapi = ["dep:utoipa"]
+
+[dependencies]
+data-encoding = "2"
+serde.workspace = true
+serde_json.workspace = true
+utoipa = { workspace = true, optional = true }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+
+[lints]
+workspace = true

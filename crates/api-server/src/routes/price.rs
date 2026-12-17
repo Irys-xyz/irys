@@ -1,8 +1,4 @@
-use actix_web::{
-    HttpResponse, Result as ActixResult,
-    web::{self, Path},
-};
-use awc::http::StatusCode;
+use actix_web::{HttpResponse, Result as ActixResult, web};
 use irys_types::{
     CommitmentTransaction, DataLedger, IrysAddress, PledgeDataProvider as _, U256,
     serialization::string_u64,
@@ -11,7 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use irys_domain::HardforkConfigExt as _;
 
-use crate::{ApiState, error::ApiError};
+use crate::{
+    ApiState,
+    error::{ApiError, NO_CANONICAL_CHAIN_RETRY_AFTER},
+    extract::Path,
+};
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -46,8 +46,9 @@ pub async fn get_price(
     let chunk_size = state.config.consensus.chunk_size;
 
     // Convert ledger to enum, or bail out with an HTTP 400
-    let data_ledger = DataLedger::try_from(ledger)
-        .map_err(|_| ("Ledger type not supported", StatusCode::BAD_REQUEST))?;
+    let data_ledger = DataLedger::try_from(ledger).map_err(|_| ApiError::InvalidLedger {
+        err: format!("ledger type {ledger} is not supported"),
+    })?;
 
     // enforce that the requested size is at least equal to a single chunk,
     // rounded up to the next multiple of chunk_size
@@ -61,14 +62,10 @@ pub async fn get_price(
         .checked_mul(chunk_size)
         .expect("validated admission cap and chunk size fit u64");
     if chunks > max_chunks {
-        return Err((
-            format!(
-                "Data size exceeds the maximum transaction size of {} bytes",
-                max_bytes
-            ),
-            StatusCode::BAD_REQUEST,
-        )
-            .into());
+        return Err(ApiError::DataSizeTooLarge {
+            err: format!("data size exceeds the maximum transaction size of {max_bytes} bytes"),
+            max_bytes,
+        });
     }
     let bytes_to_store = chunks
         .checked_mul(chunk_size)
@@ -82,10 +79,10 @@ pub async fn get_price(
             let last_block_entry = canonical.last().ok_or(ApiError::EmptyCanonicalChain)?;
             let ema = tree
                 .get_ema_snapshot(&last_block_entry.block_hash())
-                .ok_or((
-                    "EMA snapshot not available",
-                    StatusCode::SERVICE_UNAVAILABLE,
-                ))?;
+                .ok_or(ApiError::Unavailable {
+                    err: "EMA snapshot not available".to_owned(),
+                    retry_after: NO_CANONICAL_CHAIN_RETRY_AFTER,
+                })?;
             // Get the actual block to access its timestamp
             // Convert block timestamp from millis to seconds for hardfork params
             let latest_block_timestamp_secs = last_block_entry.header().timestamp_secs();
@@ -115,11 +112,8 @@ pub async fn get_price(
                     bytes_to_store,
                     pricing_ema,
                 )
-                .map_err(|e| {
-                    (
-                        format!("Failed to calculate term fee: {e:?}"),
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                    )
+                .map_err(|e| ApiError::Internal {
+                    err: format!("failed to calculate term fee: {e:?}"),
                 })?;
 
             tracing::debug!(
@@ -143,11 +137,8 @@ pub async fn get_price(
                     term_fee,
                     term_fee,
                 )
-                .map_err(|e| {
-                    (
-                        format!("Failed to calculate perm fee: {e:?}"),
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                    )
+                .map_err(|e| ApiError::Internal {
+                    err: format!("failed to calculate perm fee: {e:?}"),
                 })?;
 
             Ok(HttpResponse::Ok().json(PriceInfo {
@@ -157,11 +148,9 @@ pub async fn get_price(
                 bytes: bytes_to_store,
             }))
         }
-        DataLedger::Submit => Err((
-            "Submit ledger is not user-targetable",
-            StatusCode::BAD_REQUEST,
-        )
-            .into()),
+        DataLedger::Submit => Err(ApiError::InvalidLedger {
+            err: "Submit ledger is not user-targetable".to_owned(),
+        }),
         DataLedger::OneYear | DataLedger::ThirtyDay => {
             // Term ledger pricing — term-fee only, no perm_fee
             // Single lock scope: cascade gating + fee/pricing inputs from same snapshot
@@ -174,32 +163,27 @@ pub async fn get_price(
                 .cascade_for_epoch(&epoch_snapshot)
                 .is_active();
             if !cascade_active {
-                return Err((
-                    format!(
-                        "{:?} ledger not available: Cascade hardfork not active",
-                        data_ledger
+                return Err(ApiError::LedgerNotActive {
+                    err: format!(
+                        "{data_ledger:?} ledger not available: Cascade hardfork not active"
                     ),
-                    StatusCode::BAD_REQUEST,
-                )
-                    .into());
+                });
             }
 
             if state.config.consensus.hardforks.cascade.is_none() {
-                return Err((
-                    "Cascade hardfork not configured",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into());
+                return Err(ApiError::Internal {
+                    err: "Cascade hardfork not configured".to_owned(),
+                });
             }
 
             let (canonical, _) = tree.get_canonical_chain();
             let last_block_entry = canonical.last().ok_or(ApiError::EmptyCanonicalChain)?;
             let ema = tree
                 .get_ema_snapshot(&last_block_entry.block_hash())
-                .ok_or((
-                    "EMA snapshot not available",
-                    StatusCode::SERVICE_UNAVAILABLE,
-                ))?;
+                .ok_or(ApiError::Unavailable {
+                    err: "EMA snapshot not available".to_owned(),
+                    retry_after: NO_CANONICAL_CHAIN_RETRY_AFTER,
+                })?;
             let latest_block_timestamp_secs = last_block_entry.header().timestamp_secs();
             let tip_height = last_block_entry.height();
             drop(tree);
@@ -220,11 +204,8 @@ pub async fn get_price(
                     bytes_to_store,
                     pricing_ema,
                 )
-                .map_err(|e| {
-                    (
-                        format!("Failed to calculate term fee: {e:?}"),
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                    )
+                .map_err(|e| ApiError::Internal {
+                    err: format!("failed to calculate term fee: {e:?}"),
                 })?;
 
             Ok(HttpResponse::Ok().json(PriceInfo {

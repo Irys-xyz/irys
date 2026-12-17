@@ -1,5 +1,9 @@
-use crate::{ApiState, error::ApiError};
-use actix_web::web::{self, Json};
+use crate::{
+    ApiState,
+    error::ApiError,
+    extract::{Json, Query},
+};
+use actix_web::web;
 use irys_types::{BlockIndexItem, BlockIndexQuery};
 
 /// Maximum number of blocks that can be requested in a single query.
@@ -18,9 +22,10 @@ fn resolve_limit(limit: usize) -> Result<usize, ApiError> {
     };
 
     if effective > MAX_BLOCK_INDEX_QUERY_LIMIT {
-        return Err(ApiError::Custom(format!(
-            "limit exceeds maximum allowed value of {MAX_BLOCK_INDEX_QUERY_LIMIT}"
-        )));
+        return Err(ApiError::RangeTooLarge {
+            err: format!("limit exceeds maximum allowed value of {MAX_BLOCK_INDEX_QUERY_LIMIT}"),
+            limit: MAX_BLOCK_INDEX_QUERY_LIMIT as u64,
+        });
     }
 
     Ok(effective)
@@ -28,7 +33,7 @@ fn resolve_limit(limit: usize) -> Result<usize, ApiError> {
 
 pub async fn block_index_route(
     state: web::Data<ApiState>,
-    query: web::Query<BlockIndexQuery>,
+    query: Query<BlockIndexQuery>,
 ) -> Result<Json<Vec<BlockIndexItem>>, ApiError> {
     let limit = resolve_limit(query.limit)?;
     let height = query.height;

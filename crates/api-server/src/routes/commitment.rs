@@ -1,13 +1,10 @@
 use crate::{
     ApiState,
-    error::ApiError,
+    error::{ApiError, MEMPOOL_FULL_RETRY_AFTER, NO_CANONICAL_CHAIN_RETRY_AFTER},
+    extract::Json,
     routes::tx_ingress::{MEMPOOL_REPLY_TIMEOUT, ingest_via_mempool},
 };
-use actix_web::{
-    HttpResponse,
-    web::{self, Json},
-};
-use awc::http::StatusCode;
+use actix_web::{HttpResponse, web};
 use irys_actors::mempool_service::{MempoolServiceMessage, TxIngressError};
 use irys_types::{CommitmentTransaction, UnixTimestamp, VersionDiscriminant as _};
 
@@ -17,18 +14,16 @@ pub async fn post_commitment_tx(
 ) -> Result<HttpResponse, ApiError> {
     let tx = body.into_inner();
 
-    let now = UnixTimestamp::now()
-        .map_err(|_| ApiError::from(("System time error", StatusCode::INTERNAL_SERVER_ERROR)))?;
+    let now = UnixTimestamp::now().map_err(|error| ApiError::Internal {
+        err: format!("system time error: {error}"),
+    })?;
 
     let hardforks = &state.config.consensus.hardforks;
     if !hardforks.is_commitment_version_valid(tx.version(), now) {
         let minimum = hardforks
             .minimum_commitment_version_at(now)
-            .ok_or_else(|| {
-                ApiError::from((
-                    "Internal configuration error",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                ))
+            .ok_or_else(|| ApiError::Internal {
+                err: "no minimum commitment version is configured".to_owned(),
             })?;
         return Err(ApiError::InvalidTransactionVersion {
             version: tx.version(),
@@ -53,82 +48,80 @@ async fn process_commitment_transaction(
     if let Err(err) = inner_result {
         tracing::warn!("API: {}", err);
         return match err {
-            TxIngressError::InvalidSignature(address) => Err(ApiError::from((
-                format!("{err} (address: {address})"),
-                StatusCode::BAD_REQUEST,
-            ))),
-            TxIngressError::Unfunded(_) => Err(ApiError::from((
-                err.to_string(),
-                StatusCode::PAYMENT_REQUIRED,
-            ))),
+            TxIngressError::InvalidSignature(address) => Err(ApiError::InvalidSignature {
+                err: format!("{err} (address: {address})"),
+            }),
+            TxIngressError::Unfunded {
+                tx_id,
+                required,
+                balance,
+            } => Err(ApiError::InsufficientBalance {
+                tx_id,
+                required,
+                balance,
+            }),
             TxIngressError::Skipped => Ok(HttpResponse::Ok().body(err.to_string())),
             TxIngressError::Other(err) => {
                 tracing::error!("API: {}", err);
                 // we explicitly don't forward these to the user
-                Err(ApiError::from((
-                    "Failed to ingest transaction (other)",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )))
+                Err(ApiError::Internal {
+                    err: "failed to ingest transaction".to_owned(),
+                })
             }
-            TxIngressError::InvalidAnchor(_) => {
-                Err(ApiError::from((err.to_string(), StatusCode::BAD_REQUEST)))
-            }
+            TxIngressError::InvalidAnchor(_) => Err(ApiError::InvalidAnchor {
+                err: err.to_string(),
+            }),
             TxIngressError::DatabaseError(ref db_err) => {
                 tracing::error!("API: Database error: {}", db_err);
 
-                Err(ApiError::from((
-                    "Internal database error",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )))
+                Err(ApiError::Internal {
+                    err: db_err.clone(),
+                })
             }
             TxIngressError::ServiceUninitialized => {
                 tracing::error!("API: {}", err);
 
-                Err(ApiError::from((
-                    "Internal service error".to_owned(),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )))
+                Err(ApiError::Internal {
+                    err: err.to_string(),
+                })
             }
-            TxIngressError::CommitmentValidationError(_) => {
-                Err(ApiError::from((err.to_string(), StatusCode::BAD_REQUEST)))
-            }
-            TxIngressError::InvalidLedger(_) => {
-                Err(ApiError::from((err.to_string(), StatusCode::BAD_REQUEST)))
-            }
+            TxIngressError::CommitmentValidationError(_) => Err(ApiError::InvalidCommitment {
+                err: err.to_string(),
+            }),
+            TxIngressError::InvalidLedger(_) => Err(ApiError::InvalidLedger {
+                err: err.to_string(),
+            }),
             // A commitment tx signed for another chain is rejected at ingress.
-            TxIngressError::ChainIdMismatch { .. } => {
-                Err(ApiError::from((err.to_string(), StatusCode::BAD_REQUEST)))
-            }
+            TxIngressError::ChainIdMismatch { .. } => Err(ApiError::ChainIdMismatch {
+                err: err.to_string(),
+            }),
             // These variants are only produced by the data-tx ingress path, so they are
             // unreachable here, but the match must stay exhaustive over the shared
             // `TxIngressError`.
             TxIngressError::ZeroDataSize(_)
             | TxIngressError::PrefixSizeExceedsDataSize(_)
-            | TxIngressError::DataSizeExceedsMax { .. } => {
-                Err(ApiError::from((err.to_string(), StatusCode::BAD_REQUEST)))
-            }
+            | TxIngressError::DataSizeExceedsMax { .. } => Err(ApiError::Internal {
+                err: err.to_string(),
+            }),
             TxIngressError::BalanceFetchError { address, reason } => {
                 tracing::error!("API: Balance fetch error for {}: {}", address, reason);
 
-                Err(ApiError::from((
-                    "Unable to verify balance".to_owned(),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )))
+                Err(ApiError::Unavailable {
+                    err: "unable to verify balance".to_owned(),
+                    retry_after: NO_CANONICAL_CHAIN_RETRY_AFTER,
+                })
             }
             TxIngressError::MempoolFull(reason) => {
                 tracing::warn!("API: Mempool at capacity: {}", reason);
 
-                Err(ApiError::from((
-                    "Mempool is at capacity. Please try again later.".to_owned(),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )))
+                Err(ApiError::Unavailable {
+                    err: "mempool is at capacity".to_owned(),
+                    retry_after: MEMPOOL_FULL_RETRY_AFTER,
+                })
             }
             TxIngressError::FundMisalignment(reason) => {
                 tracing::debug!("Tx has invalid funding params: {}", reason);
-                Err(ApiError::from((
-                    "Funding for tx is invalid".to_owned(),
-                    StatusCode::BAD_REQUEST,
-                )))
+                Err(ApiError::InvalidFee { err: reason })
             }
             TxIngressError::InvalidVersion { version, minimum } => {
                 // This path is reached when API check passes but mempool check fails,
@@ -141,7 +134,9 @@ async fn process_commitment_transaction(
                 Err(ApiError::InvalidTransactionVersion { version, minimum })
             }
             TxIngressError::UpdateRewardAddressNotAllowed => {
-                Err(ApiError::from((err.to_string(), StatusCode::BAD_REQUEST)))
+                Err(ApiError::RewardAddressUpdateNotAllowed {
+                    err: err.to_string(),
+                })
             }
         };
     }

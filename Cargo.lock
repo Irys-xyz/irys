@@ -5002,17 +5002,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "irys-api-routes"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "serde",
+ "serde_json",
+ "utoipa",
+ "workspace-hack",
+]
+
+[[package]]
 name = "irys-api-server"
 version = "0.1.0"
 dependencies = [
  "actix-cors",
+ "actix-router",
  "actix-web",
  "alloy-eips",
  "async-stream",
  "awc",
  "eyre",
+ "form_urlencoded",
+ "futures-util",
  "hex",
  "irys-actors",
+ "irys-api-routes",
  "irys-config",
  "irys-database",
  "irys-domain",
@@ -5025,16 +5040,20 @@ dependencies = [
  "irys-vdf",
  "opentelemetry",
  "proptest",
+ "rand 0.8.5",
  "reth",
  "rstest",
  "serde",
  "serde_json",
+ "serde_path_to_error",
+ "serde_urlencoded",
  "socket2 0.5.10",
  "test-log",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
  "tracing-actix-web",
+ "tracing-opentelemetry",
  "workspace-hack",
 ]
 
@@ -12044,6 +12063,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_spanned"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13770,6 +13800,30 @@ name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
+
+[[package]]
+name = "utoipa"
+version = "5.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bde15df68e80b16c7d16b9616e80770ad158988daa56a27dccd1e55558b0160"
+dependencies = [
+ "indexmap 2.13.0",
+ "serde",
+ "serde_json",
+ "utoipa-gen",
+]
+
+[[package]]
+name = "utoipa-gen"
+version = "5.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ba0b99ee52df3028635d93840c797102da61f8a7bb3cf751032455895b52ef8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "regex",
+ "syn 2.0.117",
+]
 
 [[package]]
 name = "uuid"

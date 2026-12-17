@@ -26,11 +26,7 @@ pub mod tx_ingress;
 pub(crate) fn parse_ledger_id(
     ledger_id: u32,
 ) -> Result<irys_types::DataLedger, crate::error::ApiError> {
-    irys_types::DataLedger::try_from(ledger_id).map_err(|_| {
-        (
-            format!("Invalid ledger id: {ledger_id}"),
-            awc::http::StatusCode::BAD_REQUEST,
-        )
-            .into()
+    irys_types::DataLedger::try_from(ledger_id).map_err(|_| crate::error::ApiError::InvalidLedger {
+        err: format!("invalid ledger id: {ledger_id}"),
     })
 }

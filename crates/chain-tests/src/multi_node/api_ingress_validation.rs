@@ -151,7 +151,7 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
             .sign_transaction(tx)
             .expect("to sign the storage transaction");
         match genesis_node.ingest_data_tx(tx.header.clone()).await {
-            Err(AddTxError::TxIngress(TxIngressError::Unfunded(_))) => {}
+            Err(AddTxError::TxIngress(TxIngressError::Unfunded { .. })) => {}
             Ok(_) => {
                 panic!(
                     "Expected transaction to be rejected due to insufficient funds but it was accepted"
@@ -180,7 +180,7 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
             .sign_transaction(tx)
             .expect("to sign the storage transaction");
         match genesis_node.ingest_data_tx(tx.header.clone()).await {
-            Err(AddTxError::TxIngress(TxIngressError::Unfunded(_))) => {}
+            Err(AddTxError::TxIngress(TxIngressError::Unfunded { .. })) => {}
             Ok(_) => {
                 panic!(
                     "Expected transaction to be rejected due to zero balance but it was accepted"

@@ -3,13 +3,17 @@ use actix_web::{
     web::{self, Data, Payload},
 };
 use awc::Client;
+use irys_api_routes::problem::{CommonCode, NodeCode};
 use std::time::Duration;
 
-use crate::ApiState;
+use crate::{
+    ApiState,
+    conventions::{ProblemResponse, passthrough_response},
+};
 
 #[derive(Debug)]
 pub enum ProxyError {
-    RequestError(awc::error::SendRequestError),
+    RequestError(String),
     ParseError(String),
     MethodNotAllowed,
 }
@@ -27,9 +31,13 @@ impl std::fmt::Display for ProxyError {
 impl actix_web::ResponseError for ProxyError {
     fn error_response(&self) -> HttpResponse {
         match self {
-            Self::RequestError(_) => HttpResponse::BadGateway().finish(),
-            Self::ParseError(_) => HttpResponse::BadRequest().finish(),
-            Self::MethodNotAllowed => HttpResponse::MethodNotAllowed().finish(),
+            Self::RequestError(error) => ProblemResponse::new(NodeCode::UpstreamFailed)
+                .internal(error)
+                .finish(),
+            Self::ParseError(error) => ProblemResponse::new(CommonCode::MalformedBody)
+                .internal(error)
+                .finish(),
+            Self::MethodNotAllowed => ProblemResponse::new(CommonCode::MethodNotAllowed).finish(),
         }
     }
 }
@@ -71,8 +79,11 @@ pub async fn proxy(
         | &actix_web::http::Method::PATCH => client_req
             .send_stream(payload)
             .await
-            .map_err(ProxyError::RequestError)?,
-        _ => client_req.send().await.map_err(ProxyError::RequestError)?,
+            .map_err(|error| ProxyError::RequestError(error.to_string()))?,
+        _ => client_req
+            .send()
+            .await
+            .map_err(|error| ProxyError::RequestError(error.to_string()))?,
     };
 
     // Build response
@@ -86,7 +97,7 @@ pub async fn proxy(
     }
 
     // Stream the response body
-    Ok(client_response.streaming(response))
+    Ok(passthrough_response(client_response.streaming(response)))
 }
 
 const HOP_BY_HOP_HEADERS: [&str; 8] = [
@@ -107,6 +118,8 @@ fn is_hop_by_hop_header(header: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conventions::problem_layer;
+    use actix_web::{App, middleware::from_fn, test as actix_test};
     use rstest::rstest;
 
     #[rstest]
@@ -128,5 +141,22 @@ mod tests {
     #[case("x-custom-header", false)]
     fn hop_by_hop_detection(#[case] header: &str, #[case] expected: bool) {
         assert_eq!(is_hop_by_hop_header(header), expected);
+    }
+
+    #[actix_web::test]
+    async fn proxy_failure_is_a_bad_gateway_problem() {
+        let app = actix_test::init_service(App::new().wrap(from_fn(problem_layer)).route(
+            "/",
+            web::get().to(|| async {
+                Err::<HttpResponse, _>(ProxyError::RequestError("upstream closed".to_owned()))
+            }),
+        ))
+        .await;
+        let response =
+            actix_test::call_service(&app, actix_test::TestRequest::get().uri("/").to_request())
+                .await;
+        assert_eq!(response.status(), actix_web::http::StatusCode::BAD_GATEWAY);
+        let problem: serde_json::Value = actix_test::read_body_json(response).await;
+        assert_eq!(problem["code"], "UPSTREAM_FAILED");
     }
 }

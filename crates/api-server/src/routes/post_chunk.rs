@@ -1,26 +1,31 @@
 use crate::{
     ApiState,
-    error::ApiError,
+    error::{ADMISSION_SATURATED_RETRY_AFTER, ApiError, CACHE_FULL_RETRY_AFTER},
+    extract::Json,
     metrics::{record_chunk_error, record_chunk_processing_duration, record_chunk_received},
 };
-use actix_web::{
-    HttpResponse,
-    http::header::ContentType,
-    web::{self, Json},
-};
-use awc::http::StatusCode;
+use actix_web::{HttpResponse, http::header::ContentType, web};
 use irys_actors::{HttpChunkEnqueueError, enqueue_http_chunk};
 use irys_types::UnpackedChunk;
 use irys_utils::ElapsedMs as _;
 use std::time::{Duration, Instant};
 use tracing::{info, instrument};
 
-fn enqueue_error_status(err: &HttpChunkEnqueueError) -> StatusCode {
-    match err {
-        HttpChunkEnqueueError::WaitersSaturated
-        | HttpChunkEnqueueError::AdmissionTimeout
-        | HttpChunkEnqueueError::CacheFull => StatusCode::SERVICE_UNAVAILABLE,
-        HttpChunkEnqueueError::ChannelClosed => StatusCode::INTERNAL_SERVER_ERROR,
+fn enqueue_error(err: &HttpChunkEnqueueError) -> ApiError {
+    let retry_after = match err {
+        HttpChunkEnqueueError::WaitersSaturated | HttpChunkEnqueueError::AdmissionTimeout => {
+            ADMISSION_SATURATED_RETRY_AFTER
+        }
+        HttpChunkEnqueueError::CacheFull => CACHE_FULL_RETRY_AFTER,
+        HttpChunkEnqueueError::ChannelClosed => {
+            return ApiError::Internal {
+                err: err.to_string(),
+            };
+        }
+    };
+    ApiError::Unavailable {
+        err: err.to_string(),
+        retry_after,
     }
 }
 
@@ -76,8 +81,7 @@ pub async fn post_chunk(
             let error_type = enqueue_error_type(&err);
             let advisory = !matches!(err, HttpChunkEnqueueError::ChannelClosed);
             record_chunk_error(error_type, advisory);
-            let status = enqueue_error_status(&err);
-            Err((err.to_string(), status).into())
+            Err(enqueue_error(&err))
         }
     }
 }
@@ -85,20 +89,21 @@ pub async fn post_chunk(
 #[cfg(test)]
 mod enqueue_status_tests {
     use super::*;
+    use actix_web::{ResponseError as _, http::StatusCode};
     use irys_actors::HttpChunkEnqueueError;
 
     #[test]
     fn waiters_and_timeout_are_503_channel_is_500() {
         assert_eq!(
-            enqueue_error_status(&HttpChunkEnqueueError::WaitersSaturated),
+            enqueue_error(&HttpChunkEnqueueError::WaitersSaturated).status_code(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            enqueue_error_status(&HttpChunkEnqueueError::AdmissionTimeout),
+            enqueue_error(&HttpChunkEnqueueError::AdmissionTimeout).status_code(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            enqueue_error_status(&HttpChunkEnqueueError::ChannelClosed),
+            enqueue_error(&HttpChunkEnqueueError::ChannelClosed).status_code(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
     }
@@ -106,7 +111,7 @@ mod enqueue_status_tests {
     #[test]
     fn cache_full_is_503_cache_full() {
         assert_eq!(
-            enqueue_error_status(&HttpChunkEnqueueError::CacheFull),
+            enqueue_error(&HttpChunkEnqueueError::CacheFull).status_code(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(

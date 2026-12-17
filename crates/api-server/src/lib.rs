@@ -1,5 +1,8 @@
+pub mod conventions;
 pub mod error;
+pub mod extract;
 pub mod metrics;
+pub mod registration;
 pub mod routes;
 
 use actix_cors::Cors;
@@ -7,10 +10,10 @@ use actix_web::{
     App, HttpResponse, HttpServer,
     body::{EitherBody, MessageBody},
     dev::{HttpServiceFactory, Server, ServiceRequest, ServiceResponse},
-    error::InternalError,
+    guard,
     http::header::CONTENT_ENCODING,
     middleware::{Next, from_fn},
-    web::{self, JsonConfig, Redirect},
+    web::{self, Redirect},
 };
 use irys_actors::{
     block_tree_service::BlockTreeLifecycleTimestamps,
@@ -19,6 +22,7 @@ use irys_actors::{
     mempool_service::MempoolServiceMessage,
     pledge_provider::MempoolPledgeProvider,
 };
+use irys_api_routes::{Method, PublicRoute};
 use irys_database::DatabaseProvider;
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_domain::{
@@ -36,9 +40,10 @@ use std::{
     time::Instant,
 };
 use tokio::sync::{Semaphore, mpsc::UnboundedSender};
-use tracing::{info, warn};
+use tracing::info;
 use tracing_actix_web::TracingLogger;
 
+use crate::registration::register;
 use crate::routes::anchor;
 
 /// API version prefix for all routes
@@ -88,173 +93,297 @@ impl ApiState {
 /// it has CORS like the routes in [`routes`].
 fn root_redirect() -> impl HttpServiceFactory {
     // not a permanent redirect, so we can redirect to the highest API version
-    web::resource("/")
-        .wrap(Cors::permissive())
-        .route(web::get().to(|| async { Redirect::to("/v1/info") }))
+    register(PublicRoute::Index)
+        .on(Method::Get, || async { Redirect::to("/v1/info") })
+        .finish()
+        .wrap(from_fn(reject_compressed_requests))
+        .wrap(public_cors())
+}
+
+fn public_cors() -> Cors {
+    Cors::permissive().expose_headers(["Retry-After", "traceparent"])
 }
 
 pub fn routes() -> impl HttpServiceFactory {
     // CORS covers only the public API; the unauthenticated `/internal/*` routes get none.
-    web::scope(API_VERSION)
-        .wrap(Cors::permissive())
-        .route("/", web::get().to(index::info_route))
-        .route("/ready", web::get().to(index::ready_route))
-        .route(
-            "/block/{block_tag}",
-            web::get().to(block::get_block_without_poa),
+    web::scope("")
+        .guard(guard::fn_guard(|context| {
+            !context.head().uri.path().starts_with("/internal/")
+        }))
+        .configure(conventions::configure)
+        .wrap(from_fn(reject_compressed_requests))
+        .wrap(public_cors())
+        .service(
+            register(PublicRoute::InfoRoot)
+                .on(Method::Get, index::info_route)
+                .finish(),
         )
-        .route(
-            "/block/{block_tag}/full",
-            web::get().to(block::get_block_with_poa),
+        .service(
+            register(PublicRoute::Ready)
+                .on(Method::Get, index::ready_route)
+                .finish(),
         )
-        .route(
-            "/block-index",
-            web::get().to(block_index::block_index_route),
+        .service(
+            register(PublicRoute::Block)
+                .on(Method::Get, block::get_block_without_poa)
+                .finish(),
         )
-        .route(
-            "/block-tree/forks",
-            web::get().to(block_tree::get_block_tree_forks),
+        .service(
+            register(PublicRoute::BlockFull)
+                .on(Method::Get, block::get_block_with_poa)
+                .finish(),
         )
-        .route(
-            "/commitment-tx",
-            web::post().to(commitment::post_commitment_tx),
+        .service(
+            register(PublicRoute::BlockIndex)
+                .on(Method::Get, block_index::block_index_route)
+                .finish(),
         )
-        .route("/chunk", web::post().to(post_chunk::post_chunk))
-        .route(
-            "/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}",
-            web::get().to(get_chunk::get_chunk_by_data_commitment_offset),
+        .service(
+            register(PublicRoute::BlockTreeForks)
+                .on(Method::Get, block_tree::get_block_tree_forks)
+                .finish(),
         )
-        .route(
-            "/chunk/ledger/{ledger_id}/{ledger_offset}",
-            web::get().to(get_chunk::get_chunk_by_ledger_offset),
+        .service(
+            register(PublicRoute::CommitmentTx)
+                .on(Method::Post, commitment::post_commitment_tx)
+                .finish(),
         )
-        .route("/execution-rpc", web::to(proxy))
-        .route("/info", web::get().to(index::info_route))
-        .route("/tip", web::get().to(tip::tip_route))
-        .route("/genesis", web::get().to(index::genesis_route))
+        .service(
+            register(PublicRoute::Chunk)
+                .on(Method::Post, post_chunk::post_chunk)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::ChunkByDataCommitmentOffset)
+                .on(Method::Get, get_chunk::get_chunk_by_data_commitment_offset)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::ChunkByLedgerOffset)
+                .on(Method::Get, get_chunk::get_chunk_by_ledger_offset)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::ExecutionRpc)
+                .on(Method::Post, proxy)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::Info)
+                .on(Method::Get, index::info_route)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::Tip)
+                .on(Method::Get, tip::tip_route)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::Genesis)
+                .on(Method::Get, index::genesis_route)
+                .finish(),
+        )
         // TODO: need to fix serialization here
-        .route("/network/config", web::get().to(config::get_config))
-        .route("/peer-list", web::get().to(peer_list::peer_list_route))
-        .route(
-            "/network/peers",
-            web::get().to(peer_list::network_peers_route),
+        .service(
+            register(PublicRoute::NetworkConfig)
+                .on(Method::Get, config::get_config)
+                .finish(),
         )
-        .route(
-            "/price/commitment/stake",
-            web::get().to(price::get_stake_price),
+        .service(
+            register(PublicRoute::PeerList)
+                .on(Method::Get, peer_list::peer_list_route)
+                .finish(),
         )
-        .route(
-            "/price/commitment/unstake",
-            web::get().to(price::get_unstake_price),
+        .service(
+            register(PublicRoute::NetworkPeers)
+                .on(Method::Get, peer_list::network_peers_route)
+                .finish(),
         )
-        .route(
-            "/price/commitment/pledge/{user_address}",
-            web::get().to(price::get_pledge_price),
+        .service(
+            register(PublicRoute::PriceStake)
+                .on(Method::Get, price::get_stake_price)
+                .finish(),
         )
-        .route(
-            "/price/commitment/unpledge/{user_address}",
-            web::get().to(price::get_unpledge_price),
+        .service(
+            register(PublicRoute::PriceUnstake)
+                .on(Method::Get, price::get_unstake_price)
+                .finish(),
         )
-        .route("/price/{ledger}/{size}", web::get().to(price::get_price))
-        .route("/tx", web::post().to(tx::post_tx))
-        .route("/tx/{tx_id}", web::get().to(tx::get_transaction_api))
-        .route("/tx/{tx_id}/status", web::get().to(tx::get_tx_status))
-        .route(
-            "/tx/{tx_id}/promotion-status",
-            web::get().to(tx::get_tx_promotion_status),
+        .service(
+            register(PublicRoute::PricePledge)
+                .on(Method::Get, price::get_pledge_price)
+                .finish(),
         )
-        .route(
-            "/tx/{tx_id}/ingress-status",
-            web::get().to(tx::get_tx_ingress_status),
+        .service(
+            register(PublicRoute::PriceUnpledge)
+                .on(Method::Get, price::get_unpledge_price)
+                .finish(),
         )
-        .route(
-            "/tx/{tx_id}/local/data-start-offset",
-            web::get().to(tx::get_tx_local_start_offset),
+        .service(
+            register(PublicRoute::Price)
+                .on(Method::Get, price::get_price)
+                .finish(),
         )
-        .route("/anchor", web::get().to(anchor::anchor_route))
-        .route("/balance/{address}", web::get().to(balance::get_balance))
+        .service(
+            register(PublicRoute::Tx)
+                .on(Method::Post, tx::post_tx)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::TxById)
+                .on(Method::Get, tx::get_transaction_api)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::TxStatus)
+                .on(Method::Get, tx::get_tx_status)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::TxPromotionStatus)
+                .on(Method::Get, tx::get_tx_promotion_status)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::TxIngressStatus)
+                .on(Method::Get, tx::get_tx_ingress_status)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::TxLocalDataStartOffset)
+                .on(Method::Get, tx::get_tx_local_start_offset)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::Anchor)
+                .on(Method::Get, anchor::anchor_route)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::Balance)
+                .on(Method::Get, balance::get_balance)
+                .finish(),
+        )
         // Ledger endpoints
-        .route(
-            "/ledger/submit/{miner_address}/summary",
-            web::get().to(ledger::get_submit_summary),
+        .service(
+            register(PublicRoute::LedgerSubmitSummary)
+                .on(Method::Get, ledger::get_submit_summary)
+                .finish(),
         )
-        .route(
-            "/ledger/publish/{miner_address}/summary",
-            web::get().to(ledger::get_publish_summary),
+        .service(
+            register(PublicRoute::LedgerPublishSummary)
+                .on(Method::Get, ledger::get_publish_summary)
+                .finish(),
         )
-        .route(
-            "/ledger/submit/{miner_address}/assignments",
-            web::get().to(ledger::get_submit_assignments),
+        .service(
+            register(PublicRoute::LedgerSubmitAssignments)
+                .on(Method::Get, ledger::get_submit_assignments)
+                .finish(),
         )
-        .route(
-            "/ledger/publish/{miner_address}/assignments",
-            web::get().to(ledger::get_publish_assignments),
+        .service(
+            register(PublicRoute::LedgerPublishAssignments)
+                .on(Method::Get, ledger::get_publish_assignments)
+                .finish(),
         )
-        .route(
-            "/ledger/{miner_address}/assignments",
-            web::get().to(ledger::get_all_assignments),
+        .service(
+            register(PublicRoute::LedgerAllAssignments)
+                .on(Method::Get, ledger::get_all_assignments)
+                .finish(),
         )
-        .route(
-            "/ledger/{ledger_id}/offset/{ledger_offset}/tx",
-            web::get().to(ledger::get_tx_by_ledger_offset),
+        .service(
+            register(PublicRoute::LedgerOffsetTx)
+                .on(Method::Get, ledger::get_tx_by_ledger_offset)
+                .finish(),
         )
-        .route(
-            "/ledger/{ledger_id}/slot/{slot_index}/offset/{slot_offset}/tx",
-            web::get().to(ledger::get_tx_by_slot_offset),
+        .service(
+            register(PublicRoute::LedgerSlotTx)
+                .on(Method::Get, ledger::get_tx_by_slot_offset)
+                .finish(),
         )
-        .route(
-            "/ledger/{ledger_id}/txs",
-            web::get().to(ledger::get_txs_by_ledger_offset_range),
+        .service(
+            register(PublicRoute::LedgerTxs)
+                .on(Method::Get, ledger::get_txs_by_ledger_offset_range)
+                .finish(),
         )
-        .route(
-            "/ledger/{ledger_id}/slot/{slot_index}/txs",
-            web::get().to(ledger::get_txs_by_slot_offset_range),
+        .service(
+            register(PublicRoute::LedgerSlotTxs)
+                .on(Method::Get, ledger::get_txs_by_slot_offset_range)
+                .finish(),
         )
         // Epoch endpoints
-        .route("/epoch/current", web::get().to(ledger::get_current_epoch))
-        .route(
-            "/epoch/current/partition-assignments",
-            web::get().to(ledger::get_current_partition_assignments),
+        .service(
+            register(PublicRoute::EpochCurrent)
+                .on(Method::Get, ledger::get_current_epoch)
+                .finish(),
         )
-        .route("/epoch/latest", web::get().to(ledger::get_epoch_latest))
-        .route(
-            "/epoch/latest/ledger/{ledger_id}",
-            web::get().to(ledger::get_epoch_ledger_summary),
+        .service(
+            register(PublicRoute::EpochCurrentPartitionAssignments)
+                .on(Method::Get, ledger::get_current_partition_assignments)
+                .finish(),
         )
-        .route(
-            "/epoch/latest/ledger/{ledger_id}/slot/{slot_number}",
-            web::get().to(ledger::get_ledger_slot),
+        .service(
+            register(PublicRoute::EpochLatest)
+                .on(Method::Get, ledger::get_epoch_latest)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::EpochLedgerSummary)
+                .on(Method::Get, ledger::get_epoch_ledger_summary)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::LedgerSlot)
+                .on(Method::Get, ledger::get_ledger_slot)
+                .finish(),
         )
         // Storage endpoints
-        .route(
-            "/storage/capacity",
-            web::get().to(storage::capacity::get_capacity),
+        .service(
+            register(PublicRoute::StorageCapacity)
+                .on(Method::Get, storage::capacity::get_capacity)
+                .finish(),
         )
-        .route(
-            storage::INTERVALS_ROUTE,
-            web::get().to(storage::get_intervals),
+        .service(
+            register(PublicRoute::StorageIntervals)
+                .on(Method::Get, storage::get_intervals)
+                .finish(),
         )
-        .route(
-            storage::COUNTS_ROUTE,
-            web::get().to(storage::get_chunk_counts),
+        .service(
+            register(PublicRoute::StorageCounts)
+                .on(Method::Get, storage::get_chunk_counts)
+                .finish(),
         )
-        .route(
-            storage::PARTITION_INTERVALS_ROUTE,
-            web::get().to(storage::get_partition_intervals),
+        .service(
+            register(PublicRoute::PartitionIntervals)
+                .on(Method::Get, storage::get_partition_intervals)
+                .finish(),
         )
-        .route(
-            storage::PERSISTED_ROUTE,
-            web::post().to(storage::post_persisted),
+        .service(
+            register(PublicRoute::StoragePersisted)
+                .on(Method::Post, storage::post_persisted)
+                .finish(),
         )
-        .route(
-            "/mempool/status",
-            web::get().to(mempool::get_mempool_status),
+        .service(
+            register(PublicRoute::MempoolStatus)
+                .on(Method::Get, mempool::get_mempool_status)
+                .finish(),
         )
-        .route("/mempool/txs", web::get().to(mempool::get_mempool_txs))
+        .service(
+            register(PublicRoute::MempoolTxs)
+                .on(Method::Get, mempool::get_mempool_txs)
+                .finish(),
+        )
         // Mining endpoint
-        .route("/mining/info", web::get().to(mining::get_mining_info))
+        .service(
+            register(PublicRoute::MiningInfo)
+                .on(Method::Get, mining::get_mining_info)
+                .finish(),
+        )
         // Supply endpoint
-        .route("/supply", web::get().to(routes::supply::supply))
+        .service(
+            register(PublicRoute::Supply)
+                .on(Method::Get, routes::supply::supply)
+                .finish(),
+        )
 }
 
 pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
@@ -278,19 +407,7 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
         let app = App::new()
             .app_data(state.clone())
             .app_data(web::Data::new(awc_client))
-            .app_data(
-                JsonConfig::default()
-                    .limit(1024 * 1024) // Set JSON payload limit to 1MB
-                    .error_handler(|err, req| {
-                        warn!("JSON decode error for req {} - {}", &req.path(), &err);
-                        let error_message = format!("JSON decode/parse error: {}", err);
-                        InternalError::from_response(
-                            err,
-                            HttpResponse::BadRequest().body(error_message),
-                        )
-                        .into()
-                    }),
-            )
+            .configure(conventions::configure)
             .service(root_redirect())
             .service(routes());
         let app = if expose_internal_api {
@@ -298,7 +415,7 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
         } else {
             app
         };
-        app.wrap(from_fn(reject_compressed_requests))
+        app.wrap(from_fn(conventions::problem_layer))
             .wrap(TracingLogger::default())
             .wrap(metrics::RequestMetrics)
     })
@@ -512,11 +629,13 @@ mod cors_tests {
 
         let app = test::init_service(
             App::new()
-                .app_data(JsonConfig::default().limit(1024))
+                .configure(conventions::configure)
+                .app_data(crate::extract::JsonBodyConfig::default().limit(1024))
                 .wrap(from_fn(reject_compressed_requests))
+                .wrap(from_fn(conventions::problem_layer))
                 .route(
                     "/echo",
-                    web::post().to(|body: web::Json<serde_json::Value>| async move {
+                    web::post().to(|body: crate::extract::Json<serde_json::Value>| async move {
                         HttpResponse::Ok().json(body.into_inner())
                     }),
                 ),
@@ -536,6 +655,12 @@ mod cors_tests {
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "encoding {encoding:?} must be rejected with 415 before decompression"
             );
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "application/problem+json"
+            );
+            let problem: serde_json::Value = test::read_body_json(resp).await;
+            assert_eq!(problem["code"], "UNSUPPORTED_MEDIA_TYPE");
         }
 
         // Plain and explicit `identity` requests pass through normally.
@@ -550,5 +675,441 @@ mod cors_tests {
             let resp = test::call_service(&app, req).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
+    }
+}
+
+#[cfg(test)]
+mod route_contract_tests {
+    use actix_web::{App, http::StatusCode, test};
+    use irys_api_routes::{InternalRoute, Method, PublicRoute, Route};
+
+    use super::*;
+
+    fn concrete_path(template: &str) -> String {
+        let mut path = String::new();
+        let mut in_parameter = false;
+        for character in template.chars() {
+            match character {
+                '{' => {
+                    in_parameter = true;
+                    path.push('1');
+                }
+                '}' => in_parameter = false,
+                _ if !in_parameter => path.push(character),
+                _ => {}
+            }
+        }
+        path
+    }
+
+    async fn assert_wrong_method_is_405<R: Route>(routes_to_check: &[R], internal: bool) {
+        for route in routes_to_check {
+            let app = if internal {
+                test::init_service(
+                    App::new()
+                        .service(root_redirect())
+                        .service(routes())
+                        .service(routes::internal::internal_routes()),
+                )
+                .await
+            } else {
+                test::init_service(App::new().service(root_redirect()).service(routes())).await
+            };
+            let method = if route.methods().contains(&Method::Post) {
+                actix_web::http::Method::GET
+            } else {
+                actix_web::http::Method::POST
+            };
+            let response = test::call_service(
+                &app,
+                test::TestRequest::default()
+                    .method(method)
+                    .uri(&concrete_path(route.template()))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{} is not registered as one resource",
+                route.template()
+            );
+        }
+    }
+
+    async fn assert_get_and_head_match<R: Route>(routes_to_check: &[R], internal: bool) {
+        for route in routes_to_check
+            .iter()
+            .filter(|route| route.methods().contains(&Method::Get) && route.head_exempt().is_none())
+        {
+            let app = if internal {
+                test::init_service(
+                    App::new()
+                        .service(root_redirect())
+                        .service(routes())
+                        .service(routes::internal::internal_routes()),
+                )
+                .await
+            } else {
+                test::init_service(App::new().service(root_redirect()).service(routes())).await
+            };
+            let path = concrete_path(route.template());
+            let get =
+                test::call_service(&app, test::TestRequest::get().uri(&path).to_request()).await;
+            let head = test::call_service(
+                &app,
+                test::TestRequest::default()
+                    .method(actix_web::http::Method::HEAD)
+                    .uri(&path)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(
+                head.status(),
+                get.status(),
+                "HEAD differs for {}",
+                route.template()
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn served_paths_equal_the_catalog() {
+        assert_wrong_method_is_405(PublicRoute::ALL, false).await;
+        assert_wrong_method_is_405(InternalRoute::ALL, true).await;
+    }
+
+    #[actix_web::test]
+    async fn every_catalog_get_answers_head() {
+        assert_get_and_head_match(PublicRoute::ALL, false).await;
+        assert_get_and_head_match(InternalRoute::ALL, true).await;
+    }
+
+    #[actix_web::test]
+    async fn internal_routes_are_absent_when_not_mounted() {
+        let app = test::init_service(App::new().service(root_redirect()).service(routes())).await;
+        for route in InternalRoute::ALL {
+            let response = test::call_service(
+                &app,
+                test::TestRequest::get()
+                    .uri(&concrete_path(route.template()))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{}",
+                route.template()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod problem_contract_tests {
+    use actix_web::{
+        App, HttpResponse,
+        http::{StatusCode, header},
+        test, web,
+    };
+    use irys_types::{H256, U256};
+    use serde::Deserialize;
+
+    use super::*;
+    use crate::error::ApiError;
+
+    #[derive(Deserialize)]
+    struct Body {
+        count: u64,
+    }
+
+    async fn accept_body(body: crate::extract::Json<Body>) -> HttpResponse {
+        HttpResponse::Ok().json(body.count)
+    }
+
+    async fn accept_query(query: crate::extract::Query<Body>) -> HttpResponse {
+        HttpResponse::Ok().json(query.count)
+    }
+
+    fn assert_problem_headers(response: &actix_web::dev::ServiceResponse) {
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/problem+json"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert!(response.headers().contains_key("traceparent"));
+    }
+
+    #[actix_web::test]
+    async fn an_unmatched_route_is_a_route_not_found_problem() {
+        let app = test::init_service(
+            App::new()
+                .configure(conventions::configure)
+                .service(root_redirect())
+                .service(routes())
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/v1/not-a-route").to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_problem_headers(&response);
+        let body: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(body["code"], "ROUTE_NOT_FOUND");
+        assert!(
+            body["traceId"]
+                .as_str()
+                .is_some_and(|value| value.len() == 32)
+        );
+    }
+
+    #[actix_web::test]
+    async fn malformed_json_does_not_echo_input() {
+        let marker = "private-marker";
+        let app = test::init_service(
+            App::new()
+                .configure(conventions::configure)
+                .route("/body", web::post().to(accept_body))
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/body")
+                .insert_header((header::CONTENT_TYPE, "application/json"))
+                .set_payload(format!(r#"{{"count":"{marker}"}}"#))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_problem_headers(&response);
+        let bytes = test::read_body(response).await;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("MALFORMED_BODY"));
+        assert!(!text.contains(marker));
+    }
+
+    #[actix_web::test]
+    async fn body_limit_and_content_type_are_problems() {
+        let app = test::init_service(
+            App::new()
+                .configure(conventions::configure)
+                .app_data(crate::extract::JsonBodyConfig::default().limit(8))
+                .route("/body", web::post().to(accept_body))
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+
+        let oversized = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/body")
+                .insert_header((header::CONTENT_TYPE, "application/json"))
+                .set_payload(r#"{"count":123456}"#)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_problem_headers(&oversized);
+
+        for content_type in [None, Some("text/plain")] {
+            let mut request = test::TestRequest::post().uri("/body");
+            if let Some(content_type) = content_type {
+                request = request.insert_header((header::CONTENT_TYPE, content_type));
+            }
+            let unsupported =
+                test::call_service(&app, request.set_payload(r#"{"count":1}"#).to_request()).await;
+            assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            assert_problem_headers(&unsupported);
+        }
+    }
+
+    #[actix_web::test]
+    async fn existing_body_unknown_members_remain_accepted() {
+        let app = test::init_service(
+            App::new()
+                .configure(conventions::configure)
+                .route("/body", web::post().to(accept_body))
+                .route("/query", web::get().to(accept_query))
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/body")
+                .insert_header((header::CONTENT_TYPE, "application/json"))
+                .set_payload(r#"{"count":1,"future":true}"#)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/query?count=1&future=true")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[actix_web::test]
+    async fn malformed_path_is_400_and_method_error_preserves_allow() {
+        let path_app = test::init_service(
+            App::new()
+                .configure(conventions::configure)
+                .route(
+                    "/items/{id}",
+                    web::get().to(|_: crate::extract::Path<u64>| async { "ok" }),
+                )
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+        let invalid = test::call_service(
+            &path_app,
+            test::TestRequest::get()
+                .uri("/items/not-a-number")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_problem_headers(&invalid);
+        let problem: serde_json::Value = test::read_body_json(invalid).await;
+        assert_eq!(problem["code"], "INVALID_PATH_PARAMETER");
+
+        let route_app = test::init_service(
+            App::new()
+                .configure(conventions::configure)
+                .service(routes())
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+        let wrong_method = test::call_service(
+            &route_app,
+            test::TestRequest::post().uri("/v1/info").to_request(),
+        )
+        .await;
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_problem_headers(&wrong_method);
+        assert!(wrong_method.headers().contains_key(header::ALLOW));
+        let problem: serde_json::Value = test::read_body_json(wrong_method).await;
+        assert_eq!(problem["code"], "METHOD_NOT_ALLOWED");
+    }
+
+    #[actix_web::test]
+    async fn incoming_trace_id_is_returned_and_cors_covers_errors() {
+        let trace_id = "11111111111111111111111111111111";
+        let app = test::init_service(
+            App::new()
+                .configure(conventions::configure)
+                .service(routes())
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri("/v1/info")
+                .insert_header((header::ORIGIN, "https://example.com"))
+                .insert_header(("traceparent", format!("00-{trace_id}-2222222222222222-01")))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_problem_headers(&response);
+        assert!(
+            response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.to_ascii_lowercase().contains("traceparent"))
+        );
+        let problem: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(problem["traceId"], trace_id);
+    }
+
+    #[actix_web::test]
+    async fn handler_refusals_name_the_limit_or_the_parameter_but_not_the_input() {
+        let app = test::init_service(
+            App::new()
+                .route(
+                    "/limit",
+                    web::get().to(|| async {
+                        Err::<HttpResponse, _>(ApiError::RangeTooLarge {
+                            err: "private-marker".to_owned(),
+                            limit: 64,
+                        })
+                    }),
+                )
+                .route(
+                    "/query",
+                    web::get().to(|| async {
+                        Err::<HttpResponse, _>(ApiError::InvalidQueryParameter {
+                            name: "block",
+                            err: "private-marker".to_owned(),
+                        })
+                    }),
+                )
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+
+        let response =
+            test::call_service(&app, test::TestRequest::get().uri("/limit").to_request()).await;
+        let problem: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(problem["code"], "RANGE_TOO_LARGE");
+        assert_eq!(problem["detail"], "The limit for one request is 64.");
+        assert!(!problem.to_string().contains("private-marker"));
+
+        let response =
+            test::call_service(&app, test::TestRequest::get().uri("/query").to_request()).await;
+        let problem: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(problem["code"], "INVALID_QUERY_PARAMETER");
+        assert_eq!(problem["errors"][0]["in"], "QUERY");
+        assert_eq!(problem["errors"][0]["name"], "block");
+        assert!(!problem.to_string().contains("private-marker"));
+    }
+
+    #[actix_web::test]
+    async fn insufficient_balance_includes_the_refusal_amounts() {
+        let app = test::init_service(
+            App::new()
+                .configure(conventions::configure)
+                .route(
+                    "/balance",
+                    web::get().to(|| async {
+                        Err::<HttpResponse, _>(ApiError::InsufficientBalance {
+                            tx_id: H256::zero(),
+                            required: U256::from(9),
+                            balance: U256::from(4),
+                        })
+                    }),
+                )
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+        let response =
+            test::call_service(&app, test::TestRequest::get().uri("/balance").to_request()).await;
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_problem_headers(&response);
+        let problem: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(problem["code"], "INSUFFICIENT_BALANCE");
+        assert_eq!(problem["requiredAmount"], "9");
+        assert_eq!(problem["balance"], "4");
     }
 }

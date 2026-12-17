@@ -1,0 +1,316 @@
+//! The one place the node's HTTP route layout is written down.
+
+pub mod problem;
+
+/// An HTTP method a catalog route serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Patch,
+}
+
+impl Method {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+            Self::Patch => "PATCH",
+        }
+    }
+}
+
+impl std::fmt::Display for Method {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One surface of the route catalog.
+pub trait Route: Copy + std::fmt::Debug + 'static {
+    const ALL: &'static [Self];
+    fn template(self) -> &'static str;
+    fn methods(self) -> &'static [Method];
+    fn operation_id(self, method: Method) -> Option<&'static str>;
+    fn passthrough(self) -> Option<&'static str>;
+    fn head_exempt(self) -> Option<&'static str>;
+}
+
+macro_rules! routes {
+    (
+        $(#[$enum_meta:meta])*
+        pub enum $name:ident {
+            $(
+                $(#[$variant_meta:meta])*
+                $variant:ident => $template:literal
+                { $($method:ident $(= $operation_id:literal)?),+ $(,)? }
+                $(, passthrough = $passthrough:literal)?
+                $(, no_head = $no_head:literal)?
+                $(, fn $constructor:ident($($argument:ident : $argument_type:ty),+ $(,)?))?
+                ;
+            )+
+        }
+    ) => {
+        $(#[$enum_meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$variant_meta])* $variant,)+
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            #[must_use]
+            pub const fn template(self) -> &'static str {
+                match self { $(Self::$variant => $template,)+ }
+            }
+
+            #[must_use]
+            pub const fn methods(self) -> &'static [Method] {
+                match self {
+                    $(Self::$variant => routes!(@methods $($no_head)? ; $($method),+),)+
+                }
+            }
+
+            #[must_use]
+            pub const fn operation_id(self, method: Method) -> Option<&'static str> {
+                match (self, method) {
+                    $($((Self::$variant, Method::$method) => routes!(@optional $($operation_id)?),)+)+
+                    _ => None,
+                }
+            }
+
+            #[must_use]
+            pub const fn documented_operation_id(self, method: Method) -> &'static str {
+                match self.operation_id(method) {
+                    Some(operation_id) => operation_id,
+                    None => panic!("route method is not a documented operation"),
+                }
+            }
+
+            #[must_use]
+            pub const fn passthrough(self) -> Option<&'static str> {
+                match self { $(Self::$variant => routes!(@optional $($passthrough)?),)+ }
+            }
+
+            #[must_use]
+            pub const fn head_exempt(self) -> Option<&'static str> {
+                match self { $(Self::$variant => routes!(@optional $($no_head)?),)+ }
+            }
+
+            $($(
+                #[doc = concat!("Build the request path for `", $template, "`.")]
+                #[must_use]
+                pub fn $constructor($($argument: $argument_type),+) -> String {
+                    format!($template)
+                }
+            )?)+
+        }
+
+        impl Route for $name {
+            const ALL: &'static [Self] = Self::ALL;
+            fn template(self) -> &'static str { Self::template(self) }
+            fn methods(self) -> &'static [Method] { Self::methods(self) }
+            fn operation_id(self, method: Method) -> Option<&'static str> {
+                Self::operation_id(self, method)
+            }
+            fn passthrough(self) -> Option<&'static str> { Self::passthrough(self) }
+            fn head_exempt(self) -> Option<&'static str> { Self::head_exempt(self) }
+        }
+
+        $($(const _: () = assert!(!$passthrough.is_empty(), "passthrough reason is empty");)?)+
+        $($(const _: () = assert!(!$no_head.is_empty(), "no_head reason is empty");)?)+
+    };
+    (@optional) => { None };
+    (@optional $value:literal) => { Some($value) };
+    (@methods $reason:literal ; $($method:ident),+) => {{
+        routes!(@no_head_check $($method)*);
+        &[$(Method::$method),+]
+    }};
+    (@no_head_check Head $($rest:ident)*) => { compile_error!("a no_head route also declares Head") };
+    (@no_head_check $method:ident $($rest:ident)*) => { routes!(@no_head_check $($rest)*) };
+    (@no_head_check) => { () };
+    (@methods ; $($method:ident),+) => { routes!(@scan [$($method)*] $($method)*) };
+    (@scan [$($all:ident)*] Head $($rest:ident)*) => { &[$(Method::$all),*] };
+    (@scan [$($all:ident)*] $method:ident $($rest:ident)*) => {
+        routes!(@scan [$($all)*] $($rest)*)
+    };
+    (@scan [$($all:ident)*]) => { routes!(@insert [] $($all)*) };
+    (@insert [$($output:ident)*] Get $($rest:ident)*) => {
+        &[$(Method::$output,)* Method::Get, Method::Head, $(Method::$rest),*]
+    };
+    (@insert [$($output:ident)*] $method:ident $($rest:ident)*) => {
+        routes!(@insert [$($output)* $method] $($rest)*)
+    };
+    (@insert [$($output:ident)*]) => { &[$(Method::$output),*] };
+}
+
+routes! {
+    /// Routes served on the public listener.
+    pub enum PublicRoute {
+        Index => "/" { Get };
+        InfoRoot => "/v1/" { Get };
+        Info => "/v1/info" { Get = "getNodeInfo" };
+        Ready => "/v1/ready" { Get = "getReady" };
+        Block => "/v1/block/{block_tag}" { Get = "getBlock" }, fn block(block_tag: &str);
+        BlockFull => "/v1/block/{block_tag}/full" { Get = "getBlockFull" }, fn block_full(block_tag: &str);
+        BlockIndex => "/v1/block-index" { Get = "getBlockIndex" };
+        BlockTreeForks => "/v1/block-tree/forks" { Get = "getBlockTreeForks" };
+        CommitmentTx => "/v1/commitment-tx" { Post = "submitCommitmentTx" };
+        Chunk => "/v1/chunk" { Post = "submitChunk" };
+        ChunkByDataCommitmentOffset => "/v1/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}"
+            { Get = "getChunkByDataCommitmentOffset" },
+            fn chunk_by_data_commitment_offset(ledger_id: u32, data_commitment: &str, offset: u64);
+        ChunkByLedgerOffset => "/v1/chunk/ledger/{ledger_id}/{ledger_offset}"
+            { Get = "getChunkByLedgerOffset" },
+            fn chunk_by_ledger_offset(ledger_id: u32, ledger_offset: u64);
+        ExecutionRpc => "/v1/execution-rpc" { Post = "executionRpc" },
+            passthrough = "the reth JSON-RPC response is forwarded unchanged";
+        Genesis => "/v1/genesis" { Get = "getGenesis" };
+        NetworkConfig => "/v1/network/config" { Get = "getNetworkConfig" };
+        PeerList => "/v1/peer-list" { Get = "getPeerList" };
+        NetworkPeers => "/v1/network/peers" { Get = "getNetworkPeers" };
+        Tip => "/v1/tip" { Get = "getTip" };
+        PriceStake => "/v1/price/commitment/stake" { Get = "getStakePrice" };
+        PriceUnstake => "/v1/price/commitment/unstake" { Get = "getUnstakePrice" };
+        PricePledge => "/v1/price/commitment/pledge/{user_address}"
+            { Get = "getPledgePrice" }, fn price_pledge(user_address: &str);
+        PriceUnpledge => "/v1/price/commitment/unpledge/{user_address}"
+            { Get = "getUnpledgePrice" }, fn price_unpledge(user_address: &str);
+        Price => "/v1/price/{ledger}/{size}" { Get = "getPrice" },
+            fn price(ledger: u32, size: u64);
+        Tx => "/v1/tx" { Post = "submitTx" };
+        TxById => "/v1/tx/{tx_id}" { Get = "getTx" }, fn tx_by_id(tx_id: &str);
+        TxStatus => "/v1/tx/{tx_id}/status" { Get = "getTxStatus" }, fn tx_status(tx_id: &str);
+        TxPromotionStatus => "/v1/tx/{tx_id}/promotion-status" { Get = "getTxPromotionStatus" },
+            fn tx_promotion_status(tx_id: &str);
+        TxIngressStatus => "/v1/tx/{tx_id}/ingress-status" { Get = "getTxIngressStatus" },
+            fn tx_ingress_status(tx_id: &str);
+        TxLocalDataStartOffset => "/v1/tx/{tx_id}/local/data-start-offset"
+            { Get = "getTxLocalDataStartOffset" }, fn tx_local_data_start_offset(tx_id: &str);
+        Anchor => "/v1/anchor" { Get = "getAnchor" };
+        Balance => "/v1/balance/{address}" { Get = "getBalance" }, fn balance(address: &str);
+        LedgerSubmitSummary => "/v1/ledger/submit/{miner_address}/summary"
+            { Get = "getSubmitSummary" }, fn ledger_submit_summary(miner_address: &str);
+        LedgerPublishSummary => "/v1/ledger/publish/{miner_address}/summary"
+            { Get = "getPublishSummary" }, fn ledger_publish_summary(miner_address: &str);
+        LedgerSubmitAssignments => "/v1/ledger/submit/{miner_address}/assignments"
+            { Get = "getSubmitAssignments" }, fn ledger_submit_assignments(miner_address: &str);
+        LedgerPublishAssignments => "/v1/ledger/publish/{miner_address}/assignments"
+            { Get = "getPublishAssignments" }, fn ledger_publish_assignments(miner_address: &str);
+        LedgerAllAssignments => "/v1/ledger/{miner_address}/assignments"
+            { Get = "getAllAssignments" }, fn ledger_all_assignments(miner_address: &str);
+        LedgerOffsetTx => "/v1/ledger/{ledger_id}/offset/{ledger_offset}/tx"
+            { Get = "getTxByLedgerOffset" }, fn ledger_offset_tx(ledger_id: u32, ledger_offset: u64);
+        LedgerSlotTx => "/v1/ledger/{ledger_id}/slot/{slot_index}/offset/{slot_offset}/tx"
+            { Get = "getTxBySlotOffset" },
+            fn ledger_slot_tx(ledger_id: u32, slot_index: u64, slot_offset: u64);
+        LedgerTxs => "/v1/ledger/{ledger_id}/txs" { Get = "getTxsByLedgerOffsetRange" },
+            fn ledger_txs(ledger_id: u32);
+        LedgerSlotTxs => "/v1/ledger/{ledger_id}/slot/{slot_index}/txs"
+            { Get = "getTxsBySlotOffsetRange" }, fn ledger_slot_txs(ledger_id: u32, slot_index: u64);
+        EpochCurrent => "/v1/epoch/current" { Get = "getCurrentEpoch" };
+        EpochCurrentPartitionAssignments => "/v1/epoch/current/partition-assignments"
+            { Get = "getCurrentEpochPartitionAssignments" };
+        EpochLatest => "/v1/epoch/latest" { Get = "getEpochLatest" };
+        EpochLedgerSummary => "/v1/epoch/latest/ledger/{ledger_id}"
+            { Get = "getEpochLedgerSummary" }, fn epoch_ledger_summary(ledger_id: u32);
+        LedgerSlot => "/v1/epoch/latest/ledger/{ledger_id}/slot/{slot_number}"
+            { Get = "getLedgerSlot" }, fn ledger_slot(ledger_id: u32, slot_number: usize);
+        StorageCapacity => "/v1/storage/capacity" { Get = "getStorageCapacity" };
+        StorageIntervals => "/v1/storage/intervals/{ledger}/{slot_index}/{chunk_type}"
+            { Get = "getStorageIntervals" },
+            fn storage_intervals(ledger: &str, slot_index: usize, chunk_type: &str);
+        StorageCounts => "/v1/storage/counts/{ledger}/{slot_index}"
+            { Get = "getStorageCounts" }, fn storage_counts(ledger: &str, slot_index: usize);
+        PartitionIntervals => "/v1/storage/partition/{partition_hash}/intervals/{chunk_type}"
+            { Get = "getPartitionIntervals" },
+            fn partition_intervals(partition_hash: &str, chunk_type: &str);
+        StoragePersisted => "/v1/storage/persisted/{ledger}/{slot_index}"
+            { Post = "submitPersistedOffsets" }, fn storage_persisted(ledger: &str, slot_index: usize);
+        MempoolStatus => "/v1/mempool/status" { Get = "getMempoolStatus" };
+        MempoolTxs => "/v1/mempool/txs" { Get = "getMempoolTxs" };
+        MiningInfo => "/v1/mining/info" { Get = "getMiningInfo" };
+        Supply => "/v1/supply" { Get = "getSupply" };
+    }
+}
+
+routes! {
+    /// Routes mounted only when the internal API is enabled.
+    pub enum InternalRoute {
+        BlocksStream => "/internal/blocks/stream" { Get },
+            no_head = "the response is an unbounded event stream";
+        BlocksEvents => "/internal/blocks/events" { Get };
+        BlockByHeight => "/internal/blocks/{height}" { Get }, fn block_by_height(height: u64);
+        BlocksRange => "/internal/blocks" { Get };
+        ChunksRange => "/internal/chunks" { Get };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{InternalRoute, Method, PublicRoute, Route};
+
+    fn assert_surface<R: Route>(routes: &[R]) {
+        let templates: BTreeSet<_> = routes.iter().map(|route| route.template()).collect();
+        assert_eq!(
+            templates.len(),
+            routes.len(),
+            "route templates must be unique"
+        );
+
+        let operation_ids: Vec<_> = routes
+            .iter()
+            .flat_map(|route| {
+                route
+                    .methods()
+                    .iter()
+                    .filter_map(|method| route.operation_id(*method))
+            })
+            .collect();
+        let unique_operation_ids: BTreeSet<_> = operation_ids.iter().copied().collect();
+        assert_eq!(unique_operation_ids.len(), operation_ids.len());
+
+        for route in routes {
+            assert!(
+                !route.methods().is_empty(),
+                "{} has no method",
+                route.template()
+            );
+            let methods: BTreeSet<_> = route.methods().iter().copied().collect();
+            assert_eq!(methods.len(), route.methods().len());
+            if route.methods().contains(&Method::Get) && route.head_exempt().is_none() {
+                assert!(route.methods().contains(&Method::Head));
+            }
+        }
+    }
+
+    #[test]
+    fn public_route_catalog_is_well_formed() {
+        assert_surface(PublicRoute::ALL);
+    }
+
+    #[test]
+    fn internal_route_catalog_is_well_formed() {
+        assert_surface(InternalRoute::ALL);
+        assert_eq!(
+            InternalRoute::BlocksStream.head_exempt(),
+            Some("the response is an unbounded event stream")
+        );
+    }
+
+    #[test]
+    fn execution_rpc_is_post_only_passthrough() {
+        assert_eq!(PublicRoute::ExecutionRpc.methods(), &[Method::Post]);
+        assert!(PublicRoute::ExecutionRpc.passthrough().is_some());
+    }
+}

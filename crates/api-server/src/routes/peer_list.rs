@@ -1,6 +1,5 @@
 use crate::{ApiState, error::ApiError};
 use actix_web::{HttpResponse, ResponseError as _, http::header::ContentType, web};
-use awc::http::StatusCode;
 use irys_domain::PeerList;
 use irys_types::{
     Config, H256, IrysAddress, PeerAddress, PeerListItem, ProtocolVersion,
@@ -19,10 +18,9 @@ pub async fn peer_list_route(state: web::Data<ApiState>) -> HttpResponse {
         Ok(json_body) => HttpResponse::Ok()
             .content_type(ContentType::json())
             .body(json_body),
-        Err(e) => ApiError::CustomWithStatus(
-            format!("Serialization error: {e}"),
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )
+        Err(e) => ApiError::Internal {
+            err: format!("serialization error: {e}"),
+        }
         .error_response(),
     }
 }

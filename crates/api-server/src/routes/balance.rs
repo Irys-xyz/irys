@@ -1,5 +1,9 @@
-use crate::{ApiState, error::ApiError};
-use actix_web::web::{self, Json, Path, Query};
+use crate::{
+    ApiState,
+    error::ApiError,
+    extract::{Json, Path, Query},
+};
+use actix_web::web;
 use alloy_eips::BlockNumberOrTag;
 use irys_actors::block_tree_service;
 use irys_types::{BlockHash, IrysAddress, U256, u64_stringify};
@@ -169,8 +173,9 @@ fn parse_block_parameter(block: &str) -> Result<BlockParameter, ApiError> {
             if let Some(hex_str) = block.strip_prefix("0x") {
                 if hex_str.len() == 64 {
                     let hash_bytes =
-                        hex::decode(hex_str).map_err(|_| ApiError::InvalidBlockParameter {
-                            parameter: block.to_string(),
+                        hex::decode(hex_str).map_err(|_| ApiError::InvalidQueryParameter {
+                            name: "block",
+                            err: block.to_string(),
                         })?;
 
                     let irys_block_hash = BlockHash::from_slice(&hash_bytes);
@@ -187,8 +192,9 @@ fn parse_block_parameter(block: &str) -> Result<BlockParameter, ApiError> {
                 return Ok(BlockParameter::IrysBlockHash(irys_block_hash));
             }
 
-            Err(ApiError::InvalidBlockParameter {
-                parameter: block.to_string(),
+            Err(ApiError::InvalidQueryParameter {
+                name: "block",
+                err: block.to_string(),
             })
         }
     }

@@ -1,5 +1,4 @@
-use crate::error::ApiError;
-use awc::http::StatusCode;
+use crate::error::{ADMISSION_SATURATED_RETRY_AFTER, ApiError, MEMPOOL_REPLY_TIMEOUT_RETRY_AFTER};
 use irys_actors::mempool_service::{MempoolServiceMessage, TxIngressError};
 use irys_types::{SendTraced as _, Traced};
 use std::{sync::Arc, time::Duration};
@@ -26,19 +25,18 @@ pub(crate) async fn ingest_via_mempool(
 ) -> Result<Result<(), TxIngressError>, ApiError> {
     let permit = Arc::clone(admission).try_acquire_owned().map_err(|_| {
         tracing::warn!("API: tx ingress admission limit reached");
-        ApiError::from((
-            "Too many transactions in flight. Please try again later.",
-            StatusCode::SERVICE_UNAVAILABLE,
-        ))
+        ApiError::Unavailable {
+            err: "too many transactions in flight".to_owned(),
+            retry_after: ADMISSION_SATURATED_RETRY_AFTER,
+        }
     })?;
 
     let (reply_tx, reply_rx) = oneshot::channel();
     if let Err(err) = mempool.send_traced(build_message(reply_tx)) {
         tracing::error!("API: {}", err);
-        return Err(ApiError::from((
-            "Failed to deliver transaction",
-            StatusCode::INTERNAL_SERVER_ERROR,
-        )));
+        return Err(ApiError::Internal {
+            err: format!("failed to deliver transaction: {err}"),
+        });
     }
 
     // The task owns the permit, and dropping its handle does not stop it.
@@ -52,24 +50,22 @@ pub(crate) async fn ingest_via_mempool(
         Ok(Ok(Ok(result))) => Ok(result),
         Ok(Ok(Err(err))) => {
             tracing::error!("API: {}", err);
-            Err(ApiError::from((
-                "Failed to deliver transaction",
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )))
+            Err(ApiError::Internal {
+                err: format!("failed to deliver transaction: {err}"),
+            })
         }
         Ok(Err(err)) => {
             tracing::error!("API: tx ingress reply task failed: {}", err);
-            Err(ApiError::from((
-                "Failed to deliver transaction",
-                StatusCode::INTERNAL_SERVER_ERROR,
-            )))
+            Err(ApiError::Internal {
+                err: format!("transaction reply task failed: {err}"),
+            })
         }
         Err(_) => {
             tracing::warn!("API: mempool did not reply to tx ingress in time");
-            Err(ApiError::from((
-                "Mempool did not respond in time. Please try again later.",
-                StatusCode::SERVICE_UNAVAILABLE,
-            )))
+            Err(ApiError::Unavailable {
+                err: "mempool did not respond in time".to_owned(),
+                retry_after: MEMPOOL_REPLY_TIMEOUT_RETRY_AFTER,
+            })
         }
     }
 }
@@ -78,6 +74,7 @@ pub(crate) async fn ingest_via_mempool(
 mod tests {
     use super::*;
     use actix_web::ResponseError as _;
+    use actix_web::http::StatusCode;
     use irys_types::DataTransactionHeader;
     use tokio::sync::mpsc::unbounded_channel;
 

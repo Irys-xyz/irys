@@ -1,6 +1,5 @@
 use crate::{ApiState, error::ApiError};
 use actix_web::{HttpResponse, ResponseError as _, http::header::ContentType, web};
-use awc::http::StatusCode;
 use irys_domain::get_canonical_chain;
 use irys_types::{H256, U256};
 
@@ -19,16 +18,11 @@ pub async fn tip_route(state: web::Data<ApiState>) -> HttpResponse {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(error = %e, "Failed to read canonical chain");
-            return ApiError::from((
-                "Failed to read canonical chain",
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ))
-            .error_response();
+            return ApiError::canonical_chain_error(e).error_response();
         }
     };
     let Some(tip) = chain.last() else {
-        return ApiError::from(("No canonical tip", StatusCode::SERVICE_UNAVAILABLE))
-            .error_response();
+        return ApiError::EmptyCanonicalChain.error_response();
     };
     let header = tip.header();
     let body = TipResponse {

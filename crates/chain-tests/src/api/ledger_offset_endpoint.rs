@@ -258,11 +258,10 @@ async fn heavy_ledger_offset_tx_endpoint() -> eyre::Result<()> {
         get_status(&app, "/v1/ledger/999/offset/0/tx").await,
         StatusCode::BAD_REQUEST
     );
-    // Malformed offset: actix's Path extractor maps deserialization failures
-    // to 404 by default, like every other typed-path endpoint in this API
+    // A path segment that does not parse is a 400 Problem.
     assert_eq!(
         get_status(&app, "/v1/ledger/1/offset/notanumber/tx").await,
-        StatusCode::NOT_FOUND
+        StatusCode::BAD_REQUEST
     );
     // Slot offset must be < num_chunks_in_partition
     assert_eq!(

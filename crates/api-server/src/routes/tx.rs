@@ -1,10 +1,10 @@
 use crate::ApiState;
-use crate::error::{ApiError, ApiStatusResponse};
-use crate::routes::tx_ingress::{MEMPOOL_REPLY_TIMEOUT, ingest_via_mempool};
-use actix_web::{
-    HttpResponse, Result,
-    web::{self, Json},
+use crate::error::{
+    ApiError, ApiStatusResponse, MEMPOOL_FULL_RETRY_AFTER, NO_CANONICAL_CHAIN_RETRY_AFTER,
 };
+use crate::extract::{Json, Path};
+use crate::routes::tx_ingress::{MEMPOOL_REPLY_TIMEOUT, ingest_via_mempool};
+use actix_web::{HttpResponse, Result, web};
 use awc::http::StatusCode;
 use irys_actors::ingress_status::{
     self, IngressProofAssessment, IngressProofSigner, IngressStatusQuery,
@@ -44,16 +44,18 @@ pub async fn post_tx(
     if let Err(err) = inner_result {
         tracing::warn!("API: {}", err);
         return match err {
-            TxIngressError::InvalidSignature(address) => Err((
-                format!("Invalid Signature: {err} (address: {address})"),
-                StatusCode::BAD_REQUEST,
-            )
-                .into()),
-            TxIngressError::Unfunded(tx_id) => Err((
-                format!("Unfunded: {err} (tx_id: {tx_id})"),
-                StatusCode::PAYMENT_REQUIRED,
-            )
-                .into()),
+            TxIngressError::InvalidSignature(address) => Err(ApiError::InvalidSignature {
+                err: format!("{err} (address: {address})"),
+            }),
+            TxIngressError::Unfunded {
+                tx_id,
+                required,
+                balance,
+            } => Err(ApiError::InsufficientBalance {
+                tx_id,
+                required,
+                balance,
+            }),
             TxIngressError::Skipped => Ok(ApiStatusResponse(
                 "Already processed: the transaction was previously handled".to_owned(),
                 StatusCode::OK,
@@ -62,82 +64,73 @@ pub async fn post_tx(
             TxIngressError::Other(err) => {
                 tracing::error!("API: {}", err);
                 // we explicitly don't forward these to the user
-                Err((
-                    format!("Failed to deliver transaction: {err}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into())
+                Err(ApiError::Internal { err })
             }
-            TxIngressError::InvalidAnchor(anchor) => Err((
-                format!("Invalid Anchor: {err} (anchor: {anchor})"),
-                StatusCode::BAD_REQUEST,
-            )
-                .into()),
+            TxIngressError::InvalidAnchor(anchor) => Err(ApiError::InvalidAnchor {
+                err: format!("{err} (anchor: {anchor})"),
+            }),
             TxIngressError::DatabaseError(ref db_err) => {
                 tracing::error!("API: {}", err);
-                Err((
-                    format!("Internal database error: {db_err}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into())
+                Err(ApiError::Internal {
+                    err: db_err.clone(),
+                })
             }
             TxIngressError::ServiceUninitialized => {
                 tracing::error!("API: {}", err);
-                Err((
-                    format!("Internal service error: {err}"),
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                )
-                    .into())
+                Err(ApiError::Internal {
+                    err: err.to_string(),
+                })
             }
-            TxIngressError::CommitmentValidationError(commitment_validation_error) => Err((
-                format!("Commitment validation error: {commitment_validation_error}"),
-                StatusCode::BAD_REQUEST,
-            )
-                .into()),
-            TxIngressError::InvalidLedger(_) => {
-                Err((format!("Invalid ledger ID: {err}"), StatusCode::BAD_REQUEST).into())
+            TxIngressError::CommitmentValidationError(commitment_validation_error) => {
+                Err(ApiError::InvalidCommitment {
+                    err: commitment_validation_error.to_string(),
+                })
             }
+            TxIngressError::InvalidLedger(_) => Err(ApiError::InvalidLedger {
+                err: err.to_string(),
+            }),
             TxIngressError::BalanceFetchError { address, reason } => {
                 tracing::error!("API: Balance fetch error for {}: {}", address, reason);
-                Err((
-                    format!("Unable to verify balance for {address}"),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                    .into())
+                Err(ApiError::Unavailable {
+                    err: format!("unable to verify balance for {address}"),
+                    retry_after: NO_CANONICAL_CHAIN_RETRY_AFTER,
+                })
             }
             TxIngressError::MempoolFull(reason) => {
                 tracing::warn!("API: Mempool at capacity: {}", reason);
-                Err((
-                    format!("Mempool is at capacity. Please try again later. {reason}"),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                )
-                    .into())
+                Err(ApiError::Unavailable {
+                    err: reason,
+                    retry_after: MEMPOOL_FULL_RETRY_AFTER,
+                })
             }
             TxIngressError::FundMisalignment(reason) => {
                 tracing::debug!("Tx has invalid funding params: {}", reason);
-                Err((
-                    format!("Funding for tx is invalid. {reason}"),
-                    StatusCode::BAD_REQUEST,
-                )
-                    .into())
+                Err(ApiError::InvalidFee { err: reason })
             }
             TxIngressError::InvalidVersion { version, minimum } => {
                 Err(ApiError::InvalidTransactionVersion { version, minimum })
             }
             TxIngressError::UpdateRewardAddressNotAllowed => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
+                Err(ApiError::RewardAddressUpdateNotAllowed {
+                    err: err.to_string(),
+                })
             }
-            TxIngressError::ZeroDataSize(_) => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
+            TxIngressError::ZeroDataSize(_) => Err(ApiError::ZeroDataSize {
+                err: err.to_string(),
+            }),
             TxIngressError::PrefixSizeExceedsDataSize(_) => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
+                Err(ApiError::PrefixSizeExceedsDataSize {
+                    err: err.to_string(),
+                })
             }
-            TxIngressError::ChainIdMismatch { .. } => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
-            }
-            TxIngressError::DataSizeExceedsMax { .. } => {
-                Err((err.to_string(), StatusCode::BAD_REQUEST).into())
+            TxIngressError::ChainIdMismatch { .. } => Err(ApiError::ChainIdMismatch {
+                err: err.to_string(),
+            }),
+            TxIngressError::DataSizeExceedsMax { max_chunks, .. } => {
+                Err(ApiError::DataSizeTooLarge {
+                    err: err.to_string(),
+                    max_bytes: max_chunks.saturating_mul(state.config.consensus.chunk_size),
+                })
             }
         };
     }
@@ -148,11 +141,11 @@ pub async fn post_tx(
 
 pub async fn get_transaction_api(
     state: web::Data<ApiState>,
-    path: web::Path<H256>,
+    path: Path<H256>,
 ) -> Result<Json<IrysTransactionResponse>, ApiError> {
     let tx_id: H256 = path.into_inner();
     info!("Get tx by tx_id: {}", tx_id);
-    get_transaction(&state, tx_id).await.map(web::Json)
+    get_transaction(&state, tx_id).await.map(Json)
 }
 /// Helper function to retrieve DataTransactionHeader from mdbx
 pub fn get_storage_transaction(
@@ -228,7 +221,7 @@ pub struct TxOffset {
 // Modified to work only with storage transactions
 pub async fn get_tx_local_start_offset(
     state: web::Data<ApiState>,
-    path: web::Path<H256>,
+    path: Path<H256>,
 ) -> Result<Json<TxOffset>, ApiError> {
     let tx_id: H256 = path.into_inner();
     info!("Get tx data metadata by tx_id: {}", tx_id);
@@ -255,7 +248,7 @@ pub async fn get_tx_local_start_offset(
             let offset = offsets.first().copied().ok_or(ApiError::Internal {
                 err: String::from("ChunkProvider error"), // the ChunkProvider should only return a Some if the vec has at least one element
             })?;
-            Ok(web::Json(TxOffset {
+            Ok(Json(TxOffset {
                 data_start_offset: offset,
             }))
         }
@@ -275,7 +268,7 @@ pub struct PromotionStatus {
 ///  which only occurs when it's been promoted.
 pub async fn get_tx_promotion_status(
     state: web::Data<ApiState>,
-    path: web::Path<H256>,
+    path: Path<H256>,
 ) -> Result<Json<PromotionStatus>, ApiError> {
     let tx_id: H256 = path.into_inner();
     debug!("Get tx_is_promoted by tx_id: {}", tx_id);
@@ -311,7 +304,7 @@ pub async fn get_tx_promotion_status(
         },
     };
 
-    Ok(web::Json(PromotionStatus { promotion_height }))
+    Ok(Json(PromotionStatus { promotion_height }))
 }
 
 /// Read-only Submit-ledger ingress status for one data transaction.
@@ -408,7 +401,7 @@ struct CanonicalTip {
 /// Counts treat it as the parent of the block that would be produced now.
 pub async fn get_tx_ingress_status(
     state: web::Data<ApiState>,
-    path: web::Path<H256>,
+    path: Path<H256>,
 ) -> Result<Json<IngressStatus>, ApiError> {
     let tx_id: H256 = path.into_inner();
     debug!("Get ingress status by tx_id: {}", tx_id);
@@ -417,10 +410,12 @@ pub async fn get_tx_ingress_status(
     // Only Publish-targeting txs are promoted. A term-ledger tx would report
     // proofs and deficits for a promotion that cannot happen.
     if header.ledger_id != u32::from(DataLedger::Publish) {
-        return Err(ApiError::Custom(format!(
-            "tx {tx_id} targets ledger {}, not Publish; it is never promoted",
-            header.ledger_id
-        )));
+        return Err(ApiError::TxNotPromotable {
+            err: format!(
+                "tx {tx_id} targets ledger {}, not Publish; it is never promoted",
+                header.ledger_id
+            ),
+        });
     }
     let tip = read_canonical_tip(&state)?;
     // Publish membership on the tip's branch, the check the selector uses. The
@@ -457,7 +452,7 @@ pub async fn get_tx_ingress_status(
             unpromoted_ingress_status(&header, &tip, &assessment)
         };
 
-    Ok(web::Json(status))
+    Ok(Json(status))
 }
 
 /// Mempool first, then the database. A read error is an internal failure.
@@ -581,7 +576,7 @@ fn unpromoted_ingress_status(
 /// Returns the current status of a transaction
 pub async fn get_tx_status(
     state: web::Data<ApiState>,
-    path: web::Path<H256>,
+    path: Path<H256>,
 ) -> Result<Json<irys_types::TransactionStatusResponse>, ApiError> {
     let tx_id: H256 = path.into_inner();
     info!("Get tx status by tx_id: {}", tx_id);
