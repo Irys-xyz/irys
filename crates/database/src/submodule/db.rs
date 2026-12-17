@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use irys_types::{
-    ChunkDataPath, ChunkPathHash, DataCommitment, H256, PartitionChunkOffset, TxPath, TxPathHash,
-    data_tree::Geometry,
+    ChunkDataPath, ChunkPathHash, DataCommitment, DataRoot, H256, PartitionChunkOffset, TxPath,
+    TxPathHash, data_tree::Geometry,
 };
 use reth_db::{
     DatabaseEnv,
@@ -86,17 +86,20 @@ pub fn open_submodule_index<P: AsRef<Path>>(
     Ok((env, stats))
 }
 
-/// First non-empty data path in offset order. An empty proof is skipped.
-pub fn first_stored_data_path<T: DbTx>(tx: &T) -> eyre::Result<Option<ChunkDataPath>> {
-    let mut cursor = tx.cursor_read::<ChunkDataPathByOffset>()?;
-    let mut current = cursor.first()?;
-    while let Some((_offset, path)) = current {
-        if !path.is_empty() {
-            return Ok(Some(path));
-        }
-        current = cursor.next()?;
-    }
-    Ok(None)
+/// First `DataRootInfosByDataRoot` row: data root, data size, stored commitment.
+///
+/// One row. An empty info list is not a placement.
+pub fn first_placement_identity<T: DbTx>(
+    tx: &T,
+) -> eyre::Result<Option<(DataRoot, u64, DataCommitment)>> {
+    let mut cursor = tx.cursor_read::<DataRootInfosByDataRoot>()?;
+    let Some((commitment, infos)) = cursor.first()? else {
+        return Ok(None);
+    };
+    let Some(info) = infos.0.first() else {
+        return Ok(None);
+    };
+    Ok(Some((info.data_root, info.data_size, commitment)))
 }
 
 /// Full data path stored at `offset`.

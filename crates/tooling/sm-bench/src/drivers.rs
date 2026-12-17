@@ -872,7 +872,6 @@ impl Drop for PermitLease {
 
 fn unpacked(root: H256, data_size: u64, tx_offset: u32, chunk_size: u64) -> UnpackedChunk {
     // `be32(c) ‖ R_c ‖ one sibling`. The sibling differs per chunk.
-    // 68 bytes is 4 mod 32, so open does not treat the path as the old format.
     let mut keyed = root.0.to_vec();
     keyed.extend_from_slice(&tx_offset.to_be_bytes());
     let mut data_path = Vec::with_capacity(68);

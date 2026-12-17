@@ -147,8 +147,7 @@ fn write_batch(
         let mut chunk = tx_start.max(from);
         while chunk <= tx_end {
             let path_hash_bytes = keyed(b"chunk", chunk);
-            // `be32(c) ‖ R_c ‖ one sibling`: 68 bytes, 4 mod 32. A 64-byte
-            // path is the old format and open refuses it.
+            // `be32(c) ‖ R_c ‖ one sibling`: 68 bytes.
             let chunk_index = u32::try_from(chunk - tx_start).expect("a tx holds 32 chunks");
             let mut data_path = Vec::with_capacity(68);
             data_path.extend_from_slice(&chunk_index.to_be_bytes());

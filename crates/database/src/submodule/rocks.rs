@@ -6160,18 +6160,22 @@ impl SubmoduleRead for Rows<'_> {
         Ok(self.get_offset_meta(offset)?.and_then(|meta| meta.proof))
     }
 
-    fn first_stored_data_path(&self) -> eyre::Result<Option<ChunkDataPath>> {
+    fn first_placement_identity(&self) -> eyre::Result<Option<(DataRoot, u64, DataCommitment)>> {
         if self.layout != IndexLayout::RocksV1 {
             return Ok(None);
         }
-        let mut cursor = self.cursor(Cf::OffsetMeta, None)?;
-        while let Some((_key, bytes)) = cursor.next_kv()? {
-            let meta = stored_offset_meta(&bytes)?;
-            if let Some(proof) = meta.proof.filter(|proof| !proof.is_empty()) {
-                return Ok(Some(proof));
-            }
-        }
-        Ok(None)
+        // These rows exist only for a placement that has its size.
+        let mut cursor = self.cursor(Cf::DataRoots, None)?;
+        let Some((key, bytes)) = cursor.next_kv()? else {
+            return Ok(None);
+        };
+        let (commitment, _start) = records::decode_data_root_key(&key)?;
+        let row = records::decode_data_root(&bytes)?;
+        Ok(Some((
+            DataRoot(H256(row.data_root)),
+            row.data_size,
+            commitment,
+        )))
     }
 
     fn get_offset_meta(&self, offset: PartitionChunkOffset) -> eyre::Result<Option<OffsetMeta>> {
@@ -6429,7 +6433,7 @@ impl_batch_read! {
     interval_data_commitment(interval: &IntervalRow, geometry: &Geometry) -> eyre::Result<DataCommitment>;
     stores_offset_crc() -> bool;
     get_data_path_by_offset(offset: PartitionChunkOffset) -> eyre::Result<Option<ChunkDataPath>>;
-    first_stored_data_path() -> eyre::Result<Option<ChunkDataPath>>;
+    first_placement_identity() -> eyre::Result<Option<(DataRoot, u64, DataCommitment)>>;
     get_offset_meta(offset: PartitionChunkOffset) -> eyre::Result<Option<OffsetMeta>>;
     offset_metas_in_range(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<Vec<(PartitionChunkOffset, OffsetMeta)>>;
     offset_crc_missing(start: PartitionChunkOffset, end: PartitionChunkOffset) -> eyre::Result<bool>;

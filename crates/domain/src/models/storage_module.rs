@@ -171,9 +171,18 @@ fn covering_placement<'a>(
         .filter(|placement| placement.start <= offset && placement.end >= offset)
 }
 
-/// A v1 chunk path is a non-empty multiple of 32 bytes. A v2 path is 4 mod 32.
-fn stored_data_path_uses_old_format(path: &[u8]) -> bool {
-    !path.is_empty() && path.len().is_multiple_of(32)
+fn refuse_old_placement(index: &SubmoduleIndex, geometry: &Geometry) -> eyre::Result<()> {
+    // One row keeps startup independent of the store size. An old path with no
+    // placement is not detected. A path is verified before its chunk is used.
+    let Some((data_root, data_size, stored)) = index.view(|tx| tx.first_placement_identity())?
+    else {
+        return Ok(());
+    };
+    let recomputed = irys_types::data_tree::data_commitment(geometry, data_root, data_size);
+    if recomputed != stored {
+        eyre::bail!("stored placement uses the old data-path format; reset the data");
+    }
+    Ok(())
 }
 
 /// Index rows for `[start, end]` resolved inside the caller's read transaction.
@@ -2973,17 +2982,9 @@ impl StorageModule {
                 #[cfg(feature = "bench")]
                 index,
             )?;
-            // Read the stored path before interval repair. That repair drops
-            // proofs under a span that is not Data, and an old store must
-            // refuse to start instead of losing the path and continuing.
-            if let Some(path) = submodule_db.view(|tx| tx.first_stored_data_path())?
-                && stored_data_path_uses_old_format(&path)
-            {
-                eyre::bail!(
-                    "stored data path is {} bytes, the old data-path format; reset the data",
-                    path.len()
-                );
-            }
+            // Before interval repair. That repair can drop the placement, and
+            // an old store must refuse to start.
+            refuse_old_placement(&submodule_db, &config.data_tree_geometry())?;
             let opened = Self::open_submodule_file(
                 &sub_base_path,
                 full_len,
@@ -13328,70 +13329,198 @@ mod tests {
         Ok(())
     }
 
-    /// An old path is a non-empty multiple of 32 bytes. Open refuses it and
-    /// says to reset the data. A v2 path and a one-byte path still open.
+    /// Open reads one placement. A stored commitment that is not the commitment
+    /// of that row's root and size is an old store. Both index engines.
     #[test]
-    fn open_refuses_an_old_data_path_and_starts_on_a_v2_path() -> eyre::Result<()> {
-        fn seed(prefix: &str, path: Vec<u8>) -> eyre::Result<Result<(), String>> {
-            let tmp = TempDirBuilder::new().prefix(prefix).build();
-            let config = testing_config(tmp.path(), 32, 5);
-            let info = one_span(4, "hdd0", None);
-            let path_len = path.len();
-            {
-                // A Data label keeps the proof across the next open. The
-                // startup check reads that proof before any repair.
-                let storage = StorageModule::new(&info, &config)?;
-                let offset = PartitionChunkOffset::from(0);
-                assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Data));
-                storage.force_sync_pending_chunks()?;
-                let root = H256::repeat_byte(1);
-                let (_, submodule) = storage.get_submodule_for_offset(offset)?;
-                submodule.db.update(|tx| {
-                    // The interval row reads the binding from this same batch.
-                    tx.add_tx_leaf_binding(
-                        root,
-                        &test_binding(root, root, 32),
-                        &Geometry::TESTING,
-                    )?;
-                    tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
-                    tx.add_full_data_path(offset, path)?;
-                    Ok(())
-                })?;
-                let stored = submodule.db.view(|tx| tx.first_stored_data_path())?;
-                eyre::ensure!(
-                    stored
-                        .as_ref()
-                        .is_some_and(|stored| stored.len() == path_len),
-                    "the path was not stored"
-                );
-            }
-            match StorageModule::new(&info, &config) {
-                Ok(module) => {
-                    drop(module);
-                    Ok(Ok(()))
+    fn open_checks_the_first_placement_on_both_engines() -> eyre::Result<()> {
+        #[derive(Clone, Copy)]
+        enum IndexEngine {
+            Rocks,
+            #[cfg(feature = "bench")]
+            Mdbx,
+        }
+
+        fn engines() -> Vec<IndexEngine> {
+            let mut engines = vec![IndexEngine::Rocks];
+            // MDBX-SUBMODULE-INDEX: delete this open. The RocksDB case stays.
+            #[cfg(feature = "bench")]
+            engines.push(IndexEngine::Mdbx);
+            engines
+        }
+
+        fn open_engine(engine: IndexEngine, tmp: &Path) -> eyre::Result<StorageModule> {
+            match engine {
+                IndexEngine::Rocks => {
+                    let config = testing_config(tmp, 32, 5);
+                    StorageModule::new(&one_span(4, "hdd0", None), &config)
                 }
-                Err(error) => Ok(Err(format!("{error:#}"))),
+                #[cfg(feature = "bench")]
+                IndexEngine::Mdbx => try_open_split_mdbx(tmp),
             }
         }
 
-        let message =
-            seed("old_data_path", vec![1_u8; 32])?.expect_err("an old path must not open");
-        assert!(message.contains("reset the data"), "{message}");
-        assert!(message.contains("32 bytes"), "{message}");
+        fn prefix(engine: IndexEngine, name: &str) -> String {
+            match engine {
+                IndexEngine::Rocks => format!("{name}_rocks"),
+                #[cfg(feature = "bench")]
+                IndexEngine::Mdbx => format!("{name}_mdbx"),
+            }
+        }
 
-        seed("v2_data_path", vec![1_u8; 36])?.expect("a v2 path opens");
-        seed("short_data_path", vec![3])?.expect("a one-byte path is not an old store");
+        /// `info_size` is what the placement row stores. The commitment is the
+        /// binding's. They differ when the store is old.
+        fn seed_placement(
+            storage: &StorageModule,
+            binding_size: u64,
+            info_size: u64,
+            path: Option<Vec<u8>>,
+        ) -> eyre::Result<DataCommitment> {
+            let offset = PartitionChunkOffset::from(0);
+            let root = H256::repeat_byte(1);
+            let geometry = storage.config.data_tree_geometry();
+            let binding = test_binding(root, root, binding_size);
+            let commitment = binding.data_commitment(&geometry);
+            let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+            submodule.db.update(|tx| {
+                tx.add_tx_leaf_binding(root, &binding, &geometry)?;
+                tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
+                tx.add_data_root_info(
+                    commitment,
+                    &DataRootInfo {
+                        start_offset: RelativeChunkOffset(0),
+                        data_size: info_size,
+                        data_root: DataRoot(root),
+                    },
+                )?;
+                if let Some(path) = path {
+                    // The hash row is what the MDBX walk lists. Rocks hashes the proof.
+                    tx.write_data_path_updates(vec![(offset, H256::repeat_byte(9), path)])?;
+                }
+                Ok(())
+            })?;
+            Ok(commitment)
+        }
 
-        // MDBX-SUBMODULE-INDEX: delete this open. The RocksDB case above stays.
-        #[cfg(feature = "bench")]
-        {
-            let message = reopen_split_mdbx("old_data_path_mdbx", vec![1_u8; 32])?
-                .expect_err("an old path must not open");
-            assert!(message.contains("reset the data"), "{message}");
-            assert!(message.contains("32 bytes"), "{message}");
-            reopen_split_mdbx("v2_data_path_mdbx", vec![1_u8; 36])?.expect("a v2 path opens");
-            reopen_split_mdbx("short_data_path_mdbx", vec![3])?
-                .expect("a one-byte path is not an old store");
+        fn clear_placement(
+            storage: &StorageModule,
+            commitment: DataCommitment,
+        ) -> eyre::Result<()> {
+            let offset = PartitionChunkOffset::from(0);
+            let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+            submodule.db.update(|tx| {
+                tx.add_tx_path_hash_to_offset_range(offset, offset, None)?;
+                tx.set_data_root_infos_for_commitment(commitment, DataRootInfos(Vec::new()))?;
+                Ok(())
+            })?;
+            Ok(())
+        }
+
+        fn seed_and_reopen(
+            engine: IndexEngine,
+            name: &str,
+            seed: impl FnOnce(&StorageModule) -> eyre::Result<()>,
+        ) -> eyre::Result<(
+            irys_testing_utils::utils::tempfile::TempDir,
+            Result<StorageModule, String>,
+        )> {
+            let label = prefix(engine, name);
+            let tmp = TempDirBuilder::new().prefix(&label).build();
+            {
+                let storage = open_engine(engine, tmp.path())?;
+                seed(&storage)?;
+            }
+            let reopened = match open_engine(engine, tmp.path()) {
+                Ok(module) => Ok(module),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            Ok((tmp, reopened))
+        }
+
+        fn expect_reset(result: Result<StorageModule, String>, case: &str) {
+            let message = result.unwrap_err();
+            assert!(
+                message.contains("old data-path format; reset the data"),
+                "{case}: {message}"
+            );
+        }
+
+        let offset = PartitionChunkOffset::from(0);
+        for engine in engines() {
+            let (_tmp, reopened) = seed_and_reopen(engine, "old_placement", |storage| {
+                seed_placement(storage, 32, 64, None)?;
+                Ok(())
+            })?;
+            expect_reset(reopened, "old placement with no path");
+            // 36 bytes is not a multiple of 32. Refusal is the placement.
+            let (_tmp, reopened) = seed_and_reopen(engine, "old_placement_path", |storage| {
+                seed_placement(storage, 32, 64, Some(vec![1_u8; 36]))?;
+                Ok(())
+            })?;
+            expect_reset(reopened, "old placement with a path");
+            let (_tmp, reopened) = seed_and_reopen(engine, "correct_placement", |storage| {
+                seed_placement(storage, 32, 32, Some(vec![1_u8; 36]))?;
+                Ok(())
+            })?;
+            reopened.expect("correct placements open");
+            let (_tmp, reopened) = seed_and_reopen(engine, "empty_store", |_| Ok(()))?;
+            reopened.expect("an empty store opens");
+            let (_tmp, reopened) = seed_and_reopen(engine, "capacity_rows", |storage| {
+                assert!(storage.write_chunk(offset, vec![0x22; 32], ChunkType::Entropy));
+                storage.force_sync_pending_chunks()?;
+                let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+                if submodule.db.stores_offset_crc() {
+                    let meta = submodule
+                        .db
+                        .view(|tx| tx.get_offset_meta(offset))?
+                        .expect("one capacity row");
+                    assert!(meta.proof.is_none(), "a capacity row has no proof");
+                    assert!(meta.crc.is_some(), "a capacity row keeps its checksum");
+                }
+                Ok(())
+            })?;
+            reopened.expect("capacity rows open");
+
+            let label = prefix(engine, "old_path_no_placement");
+            let tmp = TempDirBuilder::new().prefix(&label).build();
+            let path = vec![2_u8; 32];
+            {
+                let storage = open_engine(engine, tmp.path())?;
+                // A Data label keeps the proof across the next open.
+                assert!(storage.write_chunk(offset, vec![0x11; 32], ChunkType::Data));
+                storage.force_sync_pending_chunks()?;
+                let commitment = seed_placement(&storage, 32, 32, Some(path.clone()))?;
+                clear_placement(&storage, commitment)?;
+                let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+                let stored = submodule.db.view(|tx| tx.get_data_path_by_offset(offset))?;
+                assert_eq!(
+                    stored.as_deref(),
+                    Some(path.as_slice()),
+                    "clearing the placement leaves the path"
+                );
+            }
+            let storage =
+                open_engine(engine, tmp.path()).expect("an old path with no placement opens");
+            let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+            let stored = submodule.db.view(|tx| tx.get_data_path_by_offset(offset))?;
+            assert_eq!(
+                stored.as_deref(),
+                Some(path.as_slice()),
+                "open keeps the unplaced path"
+            );
+            let geometry = storage.config.data_tree_geometry();
+            let metas = submodule.db.view(|tx| {
+                metas_in_tx(
+                    tx,
+                    offset,
+                    offset,
+                    storage.config.consensus.chunk_size,
+                    &geometry,
+                )
+            })?;
+            assert!(
+                !metas.contains_key(&offset),
+                "the index walk does not return an unplaced path"
+            );
         }
         Ok(())
     }
@@ -18807,39 +18936,6 @@ mod tests {
         let config = testing_config(tmp, 32, 4);
         let info = one_span(3, "sub", None);
         StorageModule::open_split(&info, &config, split, BenchIndex::Mdbx)
-    }
-
-    /// Seed one path, close, and open the same MDBX split again.
-    #[cfg(feature = "bench")]
-    fn reopen_split_mdbx(prefix: &str, path: Vec<u8>) -> eyre::Result<Result<(), String>> {
-        let tmp = TempDirBuilder::new().prefix(prefix).build();
-        let path_len = path.len();
-        {
-            let storage = try_open_split_mdbx(tmp.path())?;
-            let offset = PartitionChunkOffset::from(0);
-            let root = H256::repeat_byte(1);
-            let (_, submodule) = storage.get_submodule_for_offset(offset)?;
-            submodule.db.update(|tx| {
-                tx.add_tx_leaf_binding(root, &test_binding(root, root, 32), &Geometry::TESTING)?;
-                tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
-                tx.add_full_data_path(offset, path)?;
-                Ok(())
-            })?;
-            let stored = submodule.db.view(|tx| tx.first_stored_data_path())?;
-            eyre::ensure!(
-                stored
-                    .as_ref()
-                    .is_some_and(|stored| stored.len() == path_len),
-                "the path was not stored"
-            );
-        }
-        match try_open_split_mdbx(tmp.path()) {
-            Ok(module) => {
-                drop(module);
-                Ok(Ok(()))
-            }
-            Err(error) => Ok(Err(format!("{error:#}"))),
-        }
     }
 
     /// `db`, `rocks`, and `intervals.json` must not be symlinks, including
