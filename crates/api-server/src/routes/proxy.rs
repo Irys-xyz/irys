@@ -1,5 +1,6 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
+use actix_web::error::PayloadError;
 use actix_web::http::header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, TRAILER};
 use actix_web::{HttpRequest, HttpResponse, web};
 use awc::{
@@ -17,6 +18,7 @@ use crate::{
 
 const REQUEST_BODY_LIMIT: usize = 5 * 1024 * 1024;
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const PERMIT_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
@@ -66,9 +68,9 @@ pub async fn proxy(
     client: web::Data<Client>,
     state: web::Data<ApiState>,
 ) -> Result<HttpResponse, ProxyError> {
-    let permit = acquire_permit(&state.execution_rpc_admission).await?;
+    let (body, permit) =
+        admit_request(&request, &mut payload, &state.execution_rpc_admission).await?;
     let deadline = tokio::time::Instant::now() + TOTAL_TIMEOUT;
-    let body = read_request_body(&request, &mut payload, deadline).await?;
 
     let mut upstream_request = client
         .post(&state.reth_http_url)
@@ -97,6 +99,23 @@ pub async fn proxy(
     Ok(passthrough_response(response.streaming(body)))
 }
 
+/// Reads the body before it takes a permit: a client that stops sending must not hold one.
+async fn admit_request<S>(
+    request: &HttpRequest,
+    payload: &mut S,
+    admission: &Arc<Semaphore>,
+) -> Result<(web::Bytes, OwnedSemaphorePermit), ProxyError>
+where
+    S: Stream<Item = Result<web::Bytes, PayloadError>> + Unpin,
+{
+    let body = tokio::time::timeout(REQUEST_BODY_TIMEOUT, read_request_body(request, payload))
+        .await
+        .map_err(|_| {
+            ProxyError::ParseError("the request body did not arrive in time".to_owned())
+        })??;
+    Ok((body, acquire_permit(admission).await?))
+}
+
 async fn acquire_permit(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ProxyError> {
     tokio::time::timeout(PERMIT_WAIT, Arc::clone(admission).acquire_owned())
         .await
@@ -104,11 +123,13 @@ async fn acquire_permit(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePerm
         .map_err(|error| ProxyError::RequestError(error.to_string()))
 }
 
-async fn read_request_body(
+async fn read_request_body<S>(
     request: &HttpRequest,
-    payload: &mut web::Payload,
-    deadline: tokio::time::Instant,
-) -> Result<web::Bytes, ProxyError> {
+    payload: &mut S,
+) -> Result<web::Bytes, ProxyError>
+where
+    S: Stream<Item = Result<web::Bytes, PayloadError>> + Unpin,
+{
     if request
         .headers()
         .get(CONTENT_LENGTH)
@@ -119,13 +140,7 @@ async fn read_request_body(
         return Err(ProxyError::ContentTooLarge);
     }
     let mut body = web::BytesMut::new();
-    loop {
-        let next = tokio::time::timeout_at(deadline, payload.next())
-            .await
-            .map_err(|_| ProxyError::Timeout)?;
-        let Some(chunk) = next else {
-            break;
-        };
+    while let Some(chunk) = payload.next().await {
         let chunk = chunk.map_err(|error| ProxyError::ParseError(error.to_string()))?;
         let length = body
             .len()
@@ -284,6 +299,31 @@ mod tests {
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_GATEWAY);
         let problem: serde_json::Value = actix_test::read_body_json(response).await;
         assert_eq!(problem["code"], "UPSTREAM_FAILED");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_sending_holds_no_permit() {
+        let admission = Arc::new(Semaphore::new(1));
+        let request = actix_test::TestRequest::post().to_http_request();
+        let mut stalled = futures_util::stream::pending::<Result<web::Bytes, PayloadError>>();
+        let stalled_request = admit_request(&request, &mut stalled, &admission);
+        tokio::pin!(stalled_request);
+        assert!(
+            tokio::time::timeout(REQUEST_BODY_TIMEOUT / 2, stalled_request.as_mut())
+                .await
+                .is_err()
+        );
+
+        let mut sent = futures_util::stream::iter([Ok(web::Bytes::from_static(b"{}"))]);
+        let (body, _permit) = admit_request(&request, &mut sent, &admission)
+            .await
+            .expect("the permit is free");
+        assert_eq!(body, "{}");
+
+        assert!(matches!(
+            stalled_request.await,
+            Err(ProxyError::ParseError(_))
+        ));
     }
 
     #[actix_web::test]

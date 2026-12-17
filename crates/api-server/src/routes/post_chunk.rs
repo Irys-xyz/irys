@@ -175,7 +175,7 @@ pub(crate) async fn post_chunk_inner(
     let ingress_state = state.chunk_ingress_state.clone();
     let cache_watermark_reached = state
         .blocking_pools
-        .chunk
+        .cache_size
         .run(move || ingress_state.cache_watermark_reached())
         .await?;
     let guard = match admit_http_chunk(

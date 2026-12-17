@@ -83,7 +83,7 @@ async fn blocks_stream(
     let from_seq = query.from_seq;
     let (start, end, mut live) = state
         .blocking_pools
-        .database
+        .internal
         .run(move || handle.subscribe(from_seq))
         .await?
         .map_err(|error| ApiError::Internal {
@@ -94,12 +94,12 @@ async fn blocks_stream(
     let body = async_stream::try_stream! {
         // Replay the immutable [start, end) snapshot one bounded page at a time. replay_page caps each
         // page by `end` (not events_page's has_more, which tracks a moving tip), so the live tail begins
-        // exactly at seq=end. Each page takes its own database permit and releases it before the next.
+        // exactly at seq=end. Each page takes its own permit and releases it before the next.
         let mut cursor = start;
         while cursor < end {
             let page_handle = Arc::clone(&handle);
             let page = pools
-                .database
+                .internal
                 .run(move || page_handle.replay_page(cursor, end))
                 .await
                 .map_err(|error| replay_failed(&error))?
@@ -156,7 +156,7 @@ async fn blocks_events(
     let limit = query.limit.unwrap_or(DEFAULT_EVENTS_PAGE);
     let page = state
         .blocking_pools
-        .database
+        .internal
         .run(move || handle.events_page(from_seq, limit))
         .await?
         .map_err(|error| ApiError::Internal {
@@ -351,7 +351,7 @@ async fn snapshot_canonical_events(
         let database = state.db.clone();
         let migrated = state
             .blocking_pools
-            .database
+            .internal
             .run(move || {
                 database.view_eyre(|tx| {
                     let mut migrated = BTreeMap::new();

@@ -9,6 +9,11 @@ const PERMIT_WAIT: Duration = Duration::from_secs(1);
 /// Unpacking computes packing entropy, so each job keeps one core busy that
 /// mining could use.
 const UNPACK_PERMITS: usize = 4;
+/// `/internal` has its own group, so public load cannot end a follower's block stream.
+const INTERNAL_PERMITS: usize = 4;
+/// The cache size read before chunk admission is short. Its own group keeps chunk
+/// downloads from blocking uploads.
+const CACHE_SIZE_PERMITS: usize = 2;
 
 #[derive(Clone)]
 pub struct BlockingPool {
@@ -64,6 +69,8 @@ pub struct BlockingPools {
     pub state: BlockingPool,
     pub proof: BlockingPool,
     pub unpack: BlockingPool,
+    pub internal: BlockingPool,
+    pub cache_size: BlockingPool,
 }
 
 impl BlockingPools {
@@ -74,6 +81,8 @@ impl BlockingPools {
             state: BlockingPool::new("state", config.state),
             proof: BlockingPool::new("proof", config.proof),
             unpack: BlockingPool::new("unpack", UNPACK_PERMITS),
+            internal: BlockingPool::new("internal", INTERNAL_PERMITS),
+            cache_size: BlockingPool::new("cache_size", CACHE_SIZE_PERMITS),
         }
     }
 }
@@ -83,7 +92,10 @@ impl BlockingPools {
 pub(crate) fn threads_for_all_permits(config: HttpBlockingPoolConfig) -> usize {
     [config.chunk, config.database, config.state, config.proof]
         .into_iter()
-        .fold(UNPACK_PERMITS, usize::saturating_add)
+        .fold(
+            UNPACK_PERMITS + INTERNAL_PERMITS + CACHE_SIZE_PERMITS,
+            usize::saturating_add,
+        )
 }
 
 #[cfg(test)]
