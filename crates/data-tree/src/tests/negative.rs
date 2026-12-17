@@ -242,6 +242,35 @@ fn bytes_free_path_proves_the_count_and_not_the_size() {
     }
 }
 
+/// A path of a chunk that is not the last does not prove the count `c + 1`.
+/// `C = 3`: chunk 0 is 100 bytes and `C' = 1` expects 36; chunk 1 is 100 bytes
+/// and `C' = 2` expects 68.
+#[test]
+fn a_path_of_a_chunk_that_is_not_the_last_fails_when_the_claimed_count_is_one_higher() {
+    let geometry = Geometry::TESTING;
+    let data_size = 3 * geometry.chunk_size();
+    let data = pattern(usize::try_from(data_size).unwrap());
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let path0 = tree.chunk_proof(0).unwrap();
+    let path1 = tree.chunk_proof(1).unwrap();
+    assert_eq!(path0.as_bytes().len(), CHUNK_ROOT_ITEM_SIZE + 2 * HASH_SIZE);
+    assert_eq!(path1.as_bytes().len(), CHUNK_ROOT_ITEM_SIZE + 2 * HASH_SIZE);
+
+    let one_chunk = geometry.chunk_size();
+    let rederived = hash::data_commitment(&geometry, &tree.data_root(), one_chunk);
+    assert!(
+        verify_chunk_root(&geometry, &rederived, one_chunk, 0, &path0).is_err(),
+        "chunk 0 claimed as the only chunk"
+    );
+
+    let two_chunks = 2 * geometry.chunk_size();
+    let rederived = hash::data_commitment(&geometry, &tree.data_root(), two_chunks);
+    assert!(
+        verify_chunk_root(&geometry, &rederived, two_chunks, 1, &path1).is_err(),
+        "chunk 1 claimed as the last of two"
+    );
+}
+
 #[test]
 fn chunk_path_opens_the_root_without_bytes() {
     let geometry = Geometry::TESTING;

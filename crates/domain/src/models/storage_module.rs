@@ -13381,28 +13381,38 @@ mod tests {
 
         seed("v2_data_path", vec![1_u8; 36])?.expect("a v2 path opens");
         seed("short_data_path", vec![3])?.expect("a one-byte path is not an old store");
+
+        // MDBX-SUBMODULE-INDEX: delete this open. The RocksDB case above stays.
+        #[cfg(feature = "bench")]
+        {
+            let message = reopen_split_mdbx("old_data_path_mdbx", vec![1_u8; 32])?
+                .expect_err("an old path must not open");
+            assert!(message.contains("reset the data"), "{message}");
+            assert!(message.contains("32 bytes"), "{message}");
+            reopen_split_mdbx("v2_data_path_mdbx", vec![1_u8; 36])?.expect("a v2 path opens");
+            reopen_split_mdbx("short_data_path_mdbx", vec![3])?
+                .expect("a one-byte path is not an old store");
+        }
         Ok(())
     }
 
     /// The path index has to equal the placement index. A short path and a
-    /// path that names another chunk are omitted.
-    #[test]
-    fn metas_in_tx_skips_a_path_whose_index_disagrees() -> eyre::Result<()> {
-        let (_tmp, module_dir) = fresh_module_dir("metas_embedded_index")?;
-        let index = open_submodule_index(&module_dir, &index_database())?;
+    /// path that names another chunk are omitted. Both index engines.
+    fn assert_metas_skip_a_disagreeing_index(index: &SubmoduleIndex) -> eyre::Result<()> {
         let root = H256::repeat_byte(2);
         let data_size = 96_u64;
         let chunk_size = 32_u64;
+        // MDBX recovers the placement from the stored tx path. Rocks stores
+        // the same facts on the interval and does not read the path bytes.
+        let (binding, tx_path) = stored_binding(root, root, data_size);
+        let path_hash = tx_path_hash(binding.tx_entry_hash(), &tx_path);
         index.update(|tx| {
-            tx.add_tx_leaf_binding(
-                root,
-                &test_binding(root, root, data_size),
-                &Geometry::TESTING,
-            )?;
+            tx.add_full_tx_path(path_hash, tx_path.clone())?;
+            tx.add_tx_leaf_binding(path_hash, &binding, &Geometry::TESTING)?;
             tx.add_tx_path_hash_to_offset_range(
                 PartitionChunkOffset::from(0),
                 PartitionChunkOffset::from(2),
-                Some(root),
+                Some(path_hash),
             )?;
             tx.add_data_root_info(
                 test_commitment(root, data_size),
@@ -13416,9 +13426,24 @@ mod tests {
             mismatch[..4].copy_from_slice(&0_u32.to_be_bytes());
             let mut matched = vec![0_u8; 36];
             matched[..4].copy_from_slice(&2_u32.to_be_bytes());
-            tx.add_full_data_path(PartitionChunkOffset::from(0), vec![1, 2, 3])?;
-            tx.add_full_data_path(PartitionChunkOffset::from(1), mismatch)?;
-            tx.add_full_data_path(PartitionChunkOffset::from(2), matched)?;
+            // The hash row is what MDBX lists. RocksDB hashes the stored proof.
+            tx.write_data_path_updates(vec![
+                (
+                    PartitionChunkOffset::from(0),
+                    H256::repeat_byte(0x11),
+                    vec![1, 2, 3],
+                ),
+                (
+                    PartitionChunkOffset::from(1),
+                    H256::repeat_byte(0x22),
+                    mismatch,
+                ),
+                (
+                    PartitionChunkOffset::from(2),
+                    H256::repeat_byte(0x33),
+                    matched,
+                ),
+            ])?;
             Ok(())
         })?;
         let metas = index.view(|tx| {
@@ -13442,6 +13467,26 @@ mod tests {
             .get(&PartitionChunkOffset::from(2))
             .expect("index 2 matches the placement");
         assert_eq!(kept.3, TxChunkOffset::from(2));
+        Ok(())
+    }
+
+    #[test]
+    fn metas_in_tx_skips_a_path_whose_index_disagrees() -> eyre::Result<()> {
+        let (_tmp, module_dir) = fresh_module_dir("metas_embedded_index")?;
+        let rocks = open_submodule_index(&module_dir, &index_database())?;
+        assert_metas_skip_a_disagreeing_index(&rocks)?;
+
+        let mdbx_tmp = TempDirBuilder::new()
+            .prefix("metas_embedded_index_mdbx")
+            .build();
+        let mdbx = {
+            use irys_database::IrysDatabaseArgs as _;
+            SubmoduleIndex::open_mdbx(
+                mdbx_tmp.path().join("db"),
+                reth_db::mdbx::DatabaseArguments::irys_testing()?,
+            )?
+        };
+        assert_metas_skip_a_disagreeing_index(&mdbx)?;
         Ok(())
     }
 
@@ -18762,6 +18807,39 @@ mod tests {
         let config = testing_config(tmp, 32, 4);
         let info = one_span(3, "sub", None);
         StorageModule::open_split(&info, &config, split, BenchIndex::Mdbx)
+    }
+
+    /// Seed one path, close, and open the same MDBX split again.
+    #[cfg(feature = "bench")]
+    fn reopen_split_mdbx(prefix: &str, path: Vec<u8>) -> eyre::Result<Result<(), String>> {
+        let tmp = TempDirBuilder::new().prefix(prefix).build();
+        let path_len = path.len();
+        {
+            let storage = try_open_split_mdbx(tmp.path())?;
+            let offset = PartitionChunkOffset::from(0);
+            let root = H256::repeat_byte(1);
+            let (_, submodule) = storage.get_submodule_for_offset(offset)?;
+            submodule.db.update(|tx| {
+                tx.add_tx_leaf_binding(root, &test_binding(root, root, 32), &Geometry::TESTING)?;
+                tx.add_tx_path_hash_to_offset_range(offset, offset, Some(root))?;
+                tx.add_full_data_path(offset, path)?;
+                Ok(())
+            })?;
+            let stored = submodule.db.view(|tx| tx.first_stored_data_path())?;
+            eyre::ensure!(
+                stored
+                    .as_ref()
+                    .is_some_and(|stored| stored.len() == path_len),
+                "the path was not stored"
+            );
+        }
+        match try_open_split_mdbx(tmp.path()) {
+            Ok(module) => {
+                drop(module);
+                Ok(Ok(()))
+            }
+            Err(error) => Ok(Err(format!("{error:#}"))),
+        }
     }
 
     /// `db`, `rocks`, and `intervals.json` must not be symlinks, including

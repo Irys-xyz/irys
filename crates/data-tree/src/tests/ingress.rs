@@ -1050,6 +1050,23 @@ fn ingress_path_without_bytes_rejects_every_changed_field() {
             })
         );
     }
+    // Same chunk size, another segment count. The path length stays.
+    // The commitment does not.
+    let other_geometry = Geometry::new(32, 2).unwrap();
+    assert_eq!(
+        verify_ingress_chunk_root(
+            &other_geometry,
+            &root,
+            size,
+            ingress_root,
+            &SIGNER,
+            1,
+            5,
+            2,
+            &path,
+        ),
+        Err(VerifyError::CommitmentMismatch)
+    );
 }
 
 #[test]

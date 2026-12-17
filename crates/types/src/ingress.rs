@@ -983,6 +983,34 @@ mod tests {
             error(&other_proof, &other_full, None, 17),
             "Ingress proof range bytes are not the named data"
         );
+
+        // A different signer over the same fields. The root was bound to the first signer.
+        let full = proof_for_range(&signer, data_root, tree.data_size(), 0, 3, &chunks)?;
+        let full_part = tree.chunk_root_range_proof(0, 3)?;
+        let mut signed_by_another = full.clone();
+        signed_by_another.signature = Default::default();
+        IrysSigner::random_signer(&config).sign_ingress_proof(&mut signed_by_another)?;
+        assert_eq!(
+            error(&signed_by_another, &chunks, Some(&full_part), 17),
+            "Ingress proof root mismatch"
+        );
+
+        // The middle chunk root of the part, not its index prefix.
+        let mut middle = full_part.into_bytes();
+        let middle_root = irys_data_tree::CHUNK_ROOT_ITEM_SIZE + 4;
+        middle[middle_root] ^= 1;
+        let middle = DataPath::from_untrusted_bytes(middle);
+        let middle_error = error(&full, &chunks, Some(&middle), 17);
+        assert_ne!(
+            middle_error, "Ingress proof range bytes are not the named data",
+            "the part must fail before the chunk bytes"
+        );
+        assert!(
+            middle_error.contains("Chunk root mismatch")
+                || middle_error.contains("Commitment mismatch")
+                || middle_error.contains("commitment"),
+            "{middle_error}"
+        );
         Ok(())
     }
 
@@ -1017,6 +1045,9 @@ mod tests {
         assert!(
             super::verify_ingress_chunk_root(&signed_by_another, 2, &path, 17, &geometry).is_err()
         );
+        // Same chunk size, another segment count. The path length stays.
+        let other_geometry = irys_data_tree::Geometry::new(32, 2).expect("valid geometry");
+        assert!(super::verify_ingress_chunk_root(&proof, 2, &path, 17, &other_geometry).is_err());
         let mut another_range = proof;
         another_range.chunk_start = 0;
         another_range.signature = Default::default();
