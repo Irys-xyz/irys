@@ -1506,7 +1506,14 @@ impl PeerListDataInner {
         let peer_id = peer.peer_id;
         let mining_addr = peer.mining_address;
 
-        if let Some(old_peer_id) = self.find_peer_id_sharing_gossip(gossip_addr, peer_id) {
+        // Migrate only when `peer_id` has no row: a move onto an existing row
+        // leaves its lookups stale, or puts the id in both caches. Otherwise
+        // `evict_duplicate_identities` drops the other row and the update below
+        // refreshes the existing one.
+        if let Some(old_peer_id) = self.find_peer_id_sharing_gossip(gossip_addr, peer_id)
+            && !self.persistent_peers_cache.contains_key(&peer_id)
+            && !self.unstaked_peer_purgatory.contains(&peer_id)
+        {
             debug!(
                 "Peer {:?} changed peer_id from {:?} to {:?}, migrating entry",
                 mining_addr, old_peer_id, peer_id
@@ -1560,6 +1567,11 @@ impl PeerListDataInner {
 
         let in_persistent = self.persistent_peers_cache.contains_key(&peer_id);
         let in_purgatory = self.unstaked_peer_purgatory.contains(&peer_id);
+
+        if is_staked || in_persistent {
+            // A removal staged earlier must not delete the row of a peer that is back.
+            self.pending_db_removals.remove(&peer_id);
+        }
 
         match (is_staked, in_persistent, in_purgatory) {
             // Case 1: Update peer in persistent cache (both staked and unstaked peers)
@@ -3248,6 +3260,85 @@ mod tests {
         );
     }
 
+    /// `kept_is_staked` is the cache of the id the handshake names.
+    /// `dropped_is_staked` is the cache of the row that already uses that gossip socket.
+    #[rstest::rstest]
+    #[case::both_persistent(true, true)]
+    #[case::both_in_purgatory(false, false)]
+    #[case::persistent_row_onto_a_purgatory_id(false, true)]
+    #[case::purgatory_row_onto_a_persistent_id(true, false)]
+    fn peer_id_migration_does_not_overwrite_an_existing_row(
+        #[case] kept_is_staked: bool,
+        #[case] dropped_is_staked: bool,
+    ) {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (old_mining, kept_id, mut kept) = create_test_peer(1);
+        let (dropped_mining, dropped_id, mut dropped) = create_test_peer(2);
+        let new_mining = IrysAddress::from([9_u8; 20]);
+        kept.last_seen = 1_000;
+        dropped.last_seen = 1_000;
+
+        peer_list.add_or_update_peer(kept.clone(), kept_is_staked);
+        peer_list.add_or_update_peer(dropped.clone(), dropped_is_staked);
+
+        let mut handshake = kept;
+        handshake.mining_address = new_mining;
+        handshake.address.gossip = dropped.address.gossip;
+        handshake.last_seen = 2_000;
+        peer_list.add_or_update_peer(handshake, kept_is_staked);
+
+        let inner = peer_list.read();
+        let in_persistent = inner.persistent_peers_cache.contains_key(&kept_id);
+        let in_purgatory = inner.unstaked_peer_purgatory.contains(&kept_id);
+        assert!(
+            in_persistent ^ in_purgatory,
+            "the kept id must be in exactly one cache (persistent={in_persistent}, purgatory={in_purgatory})"
+        );
+        assert_eq!(
+            in_persistent, kept_is_staked,
+            "the handshake must update the existing row in its current cache"
+        );
+        assert!(
+            !inner.persistent_peers_cache.contains_key(&dropped_id)
+                && !inner.unstaked_peer_purgatory.contains(&dropped_id),
+            "the row that shared the gossip socket must be gone"
+        );
+        drop(inner);
+
+        assert!(
+            peer_list.peer_by_mining_address(&old_mining).is_none(),
+            "the previous mining address of the kept id must not resolve"
+        );
+        assert!(
+            peer_list.peer_by_mining_address(&dropped_mining).is_none(),
+            "the dropped row's mining address must not resolve"
+        );
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&new_mining)
+                .map(|peer| peer.peer_id),
+            Some(kept_id)
+        );
+        assert_eq!(
+            peer_list
+                .peer_by_id(&kept_id)
+                .map(|peer| peer.mining_address),
+            Some(new_mining)
+        );
+        assert!(peer_list.peer_by_id(&dropped_id).is_none());
+
+        let pending = peer_list.take_pending_db_removals();
+        assert!(
+            pending.contains(&dropped_id),
+            "the dropped id must be staged for database deletion"
+        );
+        assert!(
+            !pending.contains(&kept_id),
+            "the kept id must not be staged for database deletion"
+        );
+    }
+
     /// Evicting a peer that no longer owns its API lookup must not discard an
     /// observed handshake for the next peer on that API address.
     #[test]
@@ -3279,6 +3370,28 @@ mod tests {
             peer_list.peer_by_id(&next_id).unwrap().software_version,
             Some(version)
         );
+    }
+
+    /// A peer that returns before the next flush must not be deleted from the database.
+    #[test]
+    fn returning_persistent_peer_is_not_staged_for_database_deletion() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (_, returning_id, mut returning) = create_test_peer(1);
+        let (_, other_id, mut other) = create_test_peer(2);
+        peer_list.add_or_update_peer(returning.clone(), true);
+        peer_list.add_or_update_peer(other.clone(), true);
+
+        other.address.gossip = returning.address.gossip;
+        peer_list.add_or_update_peer(other, true);
+        assert!(peer_list.peer_by_id(&returning_id).is_none());
+
+        returning.address.gossip.set_port(7_777);
+        peer_list.add_or_update_peer(returning, true);
+
+        let pending = peer_list.take_pending_db_removals();
+        assert!(!pending.contains(&returning_id));
+        assert!(!pending.contains(&other_id));
     }
 
     #[test]
