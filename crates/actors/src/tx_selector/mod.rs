@@ -943,7 +943,7 @@ struct PublishCoverageGroup {
 
 struct PublishCoverageSelection {
     txs: Vec<DataTransactionHeader>,
-    proofs: Vec<IngressProof>,
+    proofs: Vec<Vec<IngressProof>>,
     signers: Vec<Vec<IrysAddress>>,
     submit_start_offsets: Vec<u64>,
 }
@@ -960,6 +960,7 @@ fn select_publish_coverage_groups(
         signers: Vec::new(),
         submit_start_offsets: Vec::new(),
     };
+    let mut selected_proof_count = 0;
     for group in coverage_groups {
         if selected.txs.len() >= publish_cap {
             info!(
@@ -973,7 +974,7 @@ fn select_publish_coverage_groups(
             continue;
         };
         if !try_reserve_ingress_proof_group(
-            selected.proofs.len(),
+            selected_proof_count,
             proofs.len(),
             max_proofs_per_block,
         ) {
@@ -1001,7 +1002,8 @@ fn select_publish_coverage_groups(
             .submit_start_offsets
             .push(group.submit_start_offset);
         selected.signers.push(selected_signers);
-        selected.proofs.extend(proofs);
+        selected_proof_count += proofs.len();
+        selected.proofs.push(proofs);
     }
     Ok(selected)
 }
@@ -1268,7 +1270,7 @@ async fn get_publish_txs_and_proofs(
         proofs: if publish_proofs.is_empty() {
             None
         } else {
-            Some(IngressProofsList::from(publish_proofs))
+            Some(IngressProofsList::from_full_proofs(&publish_proofs))
         },
         submit_start_offsets: publish_submit_start_offsets,
         recovered_signers: publish_signers,

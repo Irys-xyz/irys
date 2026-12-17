@@ -154,7 +154,13 @@ impl BlockProdStrategy for ForgedIngressProofStrategy {
                     self.proofs
                         .0
                         .iter()
-                        .map(|proof| proof.recover_signer().expect("valid test proof"))
+                        .flatten()
+                        .map(|proof| {
+                            proof
+                                .to_ingress_proof(&self.data_tx, self.data_tx.chain_id)
+                                .recover_signer()
+                                .expect("valid test proof")
+                        })
                         .collect(),
                 ],
             },
@@ -215,7 +221,13 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
                         self.evil_proofs
                             .0
                             .iter()
-                            .map(|proof| proof.recover_signer().expect("valid test proof"))
+                            .flatten()
+                            .map(|proof| {
+                                proof
+                                    .to_ingress_proof(&self.data_tx, self.data_tx.chain_id)
+                                    .recover_signer()
+                                    .expect("valid test proof")
+                            })
                             .collect(),
                     ],
                 },
@@ -307,7 +319,7 @@ async fn unstaked_and_pending_stake_ingress_proof_validation() -> eyre::Result<(
 
     let block_prod_strategy = EvilBlockProdStrategy {
         data_tx: tx.header.clone(),
-        evil_proofs: IngressProofsList(vec![evil_proof]),
+        evil_proofs: IngressProofsList(vec![vec![evil_proof.to_block_proof()]]),
         prod: ProductionStrategy {
             inner: genesis_node.node_ctx.block_producer_inner.clone(),
         },
@@ -406,7 +418,7 @@ async fn block_with_an_under_covered_chunk_is_rejected() -> eyre::Result<()> {
             inner: node.node_ctx.block_producer_inner.clone(),
         },
         data_tx: tx.header.clone(),
-        proofs: IngressProofsList(vec![honest_proof]),
+        proofs: IngressProofsList(vec![vec![honest_proof.to_block_proof()]]),
     };
     let (honest_block, _, _) = strategy
         .fully_produce_new_block_without_gossip(&solution_context(&node.node_ctx).await?)
@@ -417,7 +429,7 @@ async fn block_with_an_under_covered_chunk_is_rejected() -> eyre::Result<()> {
     // validation service must reject the under-covered chunk.
     let mut forged_header = (**honest_block.header()).clone();
     forged_header.data_ledgers[DataLedger::Publish].proofs =
-        Some(IngressProofsList(vec![forged_proof]));
+        Some(IngressProofsList(vec![vec![forged_proof.to_block_proof()]]));
     node.node_ctx
         .config
         .irys_signer()
@@ -499,7 +511,7 @@ async fn heavy_peer_rejects_block_with_idle_proof() -> eyre::Result<()> {
         .data_tree_geometry()
         .chunk_count(tx.header.data_size)?;
     let anchor = producer.get_anchor().await?;
-    let mut proofs = vec![
+    let mut proofs = [
         generate_ingress_proof(
             &signer,
             tx.header.id,
@@ -529,14 +541,16 @@ async fn heavy_peer_rejects_block_with_idle_proof() -> eyre::Result<()> {
             inner: producer.node_ctx.block_producer_inner.clone(),
         },
         data_tx: tx.header.clone(),
-        proofs: IngressProofsList(vec![proofs[0].clone()]),
+        proofs: IngressProofsList(vec![vec![proofs[0].to_block_proof()]]),
     };
     let (honest_block, _, _) = strategy
         .fully_produce_new_block_without_gossip(&solution_context(&producer.node_ctx).await?)
         .await?
         .expect("the one-proof producer should build a block");
     let mut forged_header = (**honest_block.header()).clone();
-    forged_header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(proofs));
+    forged_header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![
+        proofs.iter().map(IngressProof::to_block_proof).collect(),
+    ]));
     producer
         .node_ctx
         .config
@@ -614,7 +628,7 @@ async fn wrong_chain_id_proof_is_rejected_without_full_validation() -> eyre::Res
             inner: node.node_ctx.block_producer_inner.clone(),
         },
         data_tx: tx.header.clone(),
-        proofs: IngressProofsList(vec![proof]),
+        proofs: IngressProofsList(vec![vec![proof.to_block_proof()]]),
     };
     let (block, _, _) = strategy
         .fully_produce_new_block_without_gossip(&solution_context(&node.node_ctx).await?)
@@ -628,7 +642,7 @@ async fn wrong_chain_id_proof_is_rejected_without_full_validation() -> eyre::Res
     assert!(matches!(
         result,
         Err(BlockDiscoveryError::BlockValidationError(
-            PreValidationError::InvalidIngressProof { .. }
+            PreValidationError::UnstakedIngressProofSigner { .. }
         ))
     ));
     Ok(())
@@ -703,15 +717,16 @@ async fn block_without_a_required_assignee_proof_is_rejected() -> eyre::Result<(
             inner: node.node_ctx.block_producer_inner.clone(),
         },
         data_tx: tx.header.clone(),
-        proofs: IngressProofsList(vec![valid_proof]),
+        proofs: IngressProofsList(vec![vec![valid_proof.to_block_proof()]]),
     };
     let (honest_block, _, _) = strategy
         .fully_produce_new_block_without_gossip(&solution_context(&node.node_ctx).await?)
         .await?
         .expect("the valid assignee proof should build a block");
     let mut forged_header = (**honest_block.header()).clone();
-    forged_header.data_ledgers[DataLedger::Publish].proofs =
-        Some(IngressProofsList(vec![non_assignee_proof]));
+    forged_header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(vec![vec![
+        non_assignee_proof.to_block_proof(),
+    ]]));
     node.node_ctx
         .config
         .irys_signer()
@@ -931,7 +946,9 @@ async fn mempool_filters_unstaked_ingress_proofs() -> eyre::Result<()> {
         .as_ref()
         .expect("Block should have ingress proofs for the promoted transaction");
 
-    for proof in block_proofs.0.iter() {
+    for proof in block_proofs.0.iter().flatten() {
+        let proof =
+            proof.to_ingress_proof(&tx.header, genesis_node.node_ctx.config.consensus.chain_id);
         let signer = proof.recover_signer()?;
 
         // Refresh epoch snapshot at the promoted height
