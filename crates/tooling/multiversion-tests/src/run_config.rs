@@ -26,10 +26,10 @@ pub const SUPPORTED_KEEP_DEFAULT_FIELDS: &[&str] = &["metadata_format", "prefix_
 #[serde(default, deny_unknown_fields)]
 pub struct RunConfig {
     /// Cross-version handling for `DataTransactionHeader` JSON returned
-    /// by `/v1/tx/{id}` and compared against the originally-signed tx.
+    /// by the target version's transaction route and compared against the originally-signed tx.
     pub tx_header: SchemaConfig,
     /// Cross-version handling for `BlockHeader` JSON returned by
-    /// `/v1/block/{hash}` and compared across cluster nodes.
+    /// the target version's block route and compared across cluster nodes.
     pub block_header: SchemaConfig,
     /// Tx-build overrides applied before signing. See [`TxBuildConfig`].
     pub tx_build: TxBuildConfig,

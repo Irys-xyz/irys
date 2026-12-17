@@ -243,7 +243,7 @@ impl ApiClient {
         let migrated_height = current_height - block_migration_depth;
 
         // Get the block at migrated height
-        let block_endpoint = format!("/block/{}", migrated_height);
+        let block_endpoint = format!("/blocks/{}", migrated_height);
         let block: serde_json::Value = self
             .get_with_cancellation(node_url, &block_endpoint, None)
             .await

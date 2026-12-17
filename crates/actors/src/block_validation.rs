@@ -8175,13 +8175,15 @@ pub async fn data_txs_are_valid(
                     if chunk_bytes.is_none() {
                         for api_addr in api_addrs.iter() {
                             // Build data_commitment/offset fetch URL using peer API address.
-                            let url = format!(
-                                "http://{}/v1/chunk/data-commitment/{}/{}/{}",
-                                api_addr,
-                                publish_ledger.ledger_id,
-                                tx_header.data_commitment(&config.data_tree_geometry()),
-                                tx_offset_u32,
-                            );
+                            let data_commitment =
+                                tx_header.data_commitment(&config.data_tree_geometry());
+                            let path =
+                                irys_api_routes::PublicRoute::chunk_by_data_commitment_offset(
+                                    publish_ledger.ledger_id,
+                                    &data_commitment.to_string(),
+                                    u64::from(tx_offset_u32),
+                                );
+                            let url = format!("http://{api_addr}{path}");
 
                             // Fetch with short timeout
                             let resp = tokio::time::timeout(

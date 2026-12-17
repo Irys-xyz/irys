@@ -31,14 +31,14 @@ pub(crate) async fn block_index_endpoint_request(
     limit: u64,
 ) -> reqwest::Response {
     client_request(&format!(
-        "{}{}?height={}&limit={}",
-        address, "/v1/block-index", height, limit
+        "{}{}?fromHeight={}&order=ASC&limit={}",
+        address, "/v1/blocks", height, limit
     ))
     .await
 }
 
 pub(crate) async fn chunk_endpoint_request(address: &str) -> reqwest::Response {
-    client_request(&format!("{}{}", address, "/v1/chunk/ledger/0/0")).await
+    client_request(&format!("{}{}", address, "/v1/chunks/ledger/0/0")).await
 }
 
 pub(crate) async fn price_endpoint_request(
@@ -47,7 +47,10 @@ pub(crate) async fn price_endpoint_request(
     data_size_bytes: u64,
 ) -> reqwest::Response {
     let ledger = u32::from(ledger);
-    client_request(&format!("{address:}/v1/price/{ledger:}/{data_size_bytes:}")).await
+    client_request(&format!(
+        "{address:}/v1/prices/{ledger:}/{data_size_bytes:}"
+    ))
+    .await
 }
 
 pub(crate) async fn network_config_endpoint_request(address: &str) -> reqwest::Response {

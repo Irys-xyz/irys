@@ -8,7 +8,7 @@ use crate::{
 };
 use actix_web::http::header::ContentType;
 use irys_testing_utils::initialize_tracing;
-use irys_types::{BlockIndexItem, IrysBlockHeader, NodeInfo};
+use irys_types::{IrysBlockHeader, NodeInfo};
 use reqwest::StatusCode;
 use tracing::info;
 
@@ -83,27 +83,22 @@ async fn external_api() -> eyre::Result<()> {
 
     // For this endpoint:
     // - height is the start index (0-based), inclusive
-    // - limit == 0 means "use default limit", which is large enough to include all
-    //   remaining items from height onward, so expected = total_entries - height
-    // - otherwise, expected = min(limit, total_entries - height)
+    // - limit is clamped to at least one
+    // - expected = min(limit, total_entries - height)
     fn expected_count(total_entries: u64, height: u64, limit: u64) -> u64 {
         let remaining = total_entries.saturating_sub(height);
-        if limit == 0 {
-            remaining
-        } else {
-            remaining.min(limit)
-        }
+        remaining.min(limit.max(1))
     }
 
-    let response = client_request(&format!("{}/v1/block/1", address)).await;
+    let response = client_request(&format!("{}/v1/blocks/1", address)).await;
     let json: IrysBlockHeader = response.json().await.unwrap();
     assert!(json.poa.chunk.is_none());
 
-    let response = client_request(&format!("{}/v1/block/1/full", address)).await;
+    let response = client_request(&format!("{}/v1/blocks/1/full", address)).await;
     let json: IrysBlockHeader = response.json().await.unwrap();
     assert!(json.poa.chunk.is_some());
 
-    // tests should check total number of json objects returned are equal to the expected number.
+    // Tests should check total number of JSON objects returned are equal to the expected number.
     for limit in 0..2 {
         for height in 0..2 {
             let response = block_index_endpoint_request(&address, height, limit).await;
@@ -112,7 +107,8 @@ async fn external_api() -> eyre::Result<()> {
                 response.headers().get("content-type").unwrap(),
                 &ContentType::json().to_string()
             );
-            let items: Vec<BlockIndexItem> = response.json().await.expect("valid BlockIndexItem");
+            let page: serde_json::Value = response.json().await.expect("valid block index page");
+            let items = page["items"].as_array().expect("items array");
             let expected = expected_count(total_entries, height, limit);
             assert_eq!(
                 items.len() as u64,
@@ -144,15 +140,15 @@ async fn unknown_and_malformed_ids_are_client_errors() -> eyre::Result<()> {
     let unknown = irys_types::H256::repeat_byte(7);
     let address = ctx.node_ctx.config.node_config.miner_address();
     for (path, expected) in [
-        ("block/not-a-tag".to_owned(), StatusCode::BAD_REQUEST),
-        (format!("block/{unknown}"), StatusCode::NOT_FOUND),
-        (format!("tx/{unknown}"), StatusCode::NOT_FOUND),
+        ("blocks/not-a-tag".to_owned(), StatusCode::BAD_REQUEST),
+        (format!("blocks/{unknown}"), StatusCode::NOT_FOUND),
+        (format!("txs/{unknown}"), StatusCode::NOT_FOUND),
         (
-            format!("balance/{address}?block=999999"),
+            format!("balances/{address}?block=999999"),
             StatusCode::NOT_FOUND,
         ),
         (
-            format!("balance/{address}?block={unknown}"),
+            format!("balances/{address}?block={unknown}"),
             StatusCode::NOT_FOUND,
         ),
     ] {
@@ -164,7 +160,7 @@ async fn unknown_and_malformed_ids_are_client_errors() -> eyre::Result<()> {
     let block = ctx.get_block_by_height(1).await?;
     let mut balances = Vec::new();
     for selector in [block.height.to_string(), block.block_hash.to_string()] {
-        let response = client_request(&format!("{api}/balance/{address}?block={selector}")).await;
+        let response = client_request(&format!("{api}/balances/{address}?block={selector}")).await;
         assert_eq!(response.status(), StatusCode::OK, "{selector}");
         let body: serde_json::Value = response.json().await?;
         assert_eq!(body["blockHeight"], "1", "{selector}");

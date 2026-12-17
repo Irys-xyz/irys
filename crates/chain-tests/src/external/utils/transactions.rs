@@ -108,7 +108,7 @@ pub(crate) async fn post_chunk(
     client: &RemoteNodeClient,
     chunk: &irys_types::UnpackedChunk,
 ) -> Result<()> {
-    let url = format!("{}/v1/chunk", client.url);
+    let url = format!("{}/v1/chunks", client.url);
 
     let response = client.http_client.post(&url).json(&chunk).send().await?;
 

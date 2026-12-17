@@ -3264,7 +3264,7 @@ impl IrysNodeTest<IrysNodeCtx> {
 
         let client = reqwest::Client::new();
         let api_uri = self.node_ctx.config.node_config.local_api_url();
-        let url = format!("{}/v1/tx", api_uri);
+        let url = format!("{}/v1/txs", api_uri);
         let response = client
             .post(&url)
             .json(&tx.header)
@@ -3273,7 +3273,7 @@ impl IrysNodeTest<IrysNodeCtx> {
             .expect("client post failed");
 
         let status = response.status();
-        if status != 200 {
+        if status != reqwest::StatusCode::NO_CONTENT {
             // Read the response body
             let body_str = response
                 .text()
@@ -3299,7 +3299,7 @@ impl IrysNodeTest<IrysNodeCtx> {
     pub async fn post_data_tx_raw(&self, tx: &DataTransactionHeader) {
         let client = reqwest::Client::new();
         let api_uri = self.node_ctx.config.node_config.local_api_url();
-        let url = format!("{}/v1/tx", api_uri);
+        let url = format!("{}/v1/txs", api_uri);
         let response = client
             .post(&url)
             .json(&tx)
@@ -3308,7 +3308,7 @@ impl IrysNodeTest<IrysNodeCtx> {
             .expect("client post failed");
 
         let status = response.status();
-        if status != 200 {
+        if status != reqwest::StatusCode::NO_CONTENT {
             // Read the response body
             let body_str = response
                 .text()
@@ -3348,7 +3348,7 @@ impl IrysNodeTest<IrysNodeCtx> {
 
         let client = reqwest::Client::new();
         let api_uri = self.node_ctx.config.node_config.local_api_url();
-        let url = format!("{}/v1/chunk", api_uri);
+        let url = format!("{}/v1/chunks", api_uri);
         let response = client
             .post(&url)
             .json(&chunk)
@@ -3370,11 +3370,11 @@ impl IrysNodeTest<IrysNodeCtx> {
             .await;
 
         debug!("chunk_index: {:?}", chunk_index);
-        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(status, reqwest::StatusCode::ACCEPTED);
         let offset = TxChunkOffset::from(u32::try_from(chunk_index).expect("chunk index fits u32"));
         self.wait_until_chunk_accepted(tx.header.data_root, tx.header.data_size, offset, 10)
             .await
-            .expect("chunk accepted after POST /v1/chunk 200");
+            .expect("chunk admitted after POST /v1/chunks 202");
     }
 
     pub async fn wait_until_chunk_accepted(
@@ -3453,7 +3453,7 @@ impl IrysNodeTest<IrysNodeCtx> {
         let client = reqwest::Client::new();
         let api_uri = self.node_ctx.config.node_config.local_api_url();
         let url = format!(
-            "{}/v1/chunk/ledger/{}/{}",
+            "{}/v1/chunks/ledger/{}/{}",
             api_uri, ledger as usize, chunk_offset
         );
 
@@ -3732,7 +3732,7 @@ impl IrysNodeTest<IrysNodeCtx> {
     pub async fn get_stake_price(&self) -> eyre::Result<CommitmentPriceInfo> {
         let client = reqwest::Client::new();
         let api_uri = self.node_ctx.config.node_config.local_api_url();
-        let url = format!("{}/v1/price/commitment/stake", api_uri);
+        let url = format!("{}/v1/prices/commitment/stake", api_uri);
 
         let response = client
             .get(&url)
@@ -3754,7 +3754,7 @@ impl IrysNodeTest<IrysNodeCtx> {
     ) -> eyre::Result<CommitmentPriceInfo> {
         let client = reqwest::Client::new();
         let api_uri = self.node_ctx.config.node_config.local_api_url();
-        let url = format!("{}/v1/price/commitment/pledge/{}", api_uri, user_address);
+        let url = format!("{}/v1/prices/commitment/pledge/{}", api_uri, user_address);
 
         let response = client
             .get(&url)
@@ -3988,7 +3988,7 @@ impl IrysNodeTest<IrysNodeCtx> {
         info!("Posting Commitment TX: {}", commitment_tx.id());
 
         let client = reqwest::Client::new();
-        let url = format!("{}/v1/commitment-tx", api_uri);
+        let url = format!("{}/v1/commitment-txs", api_uri);
         let result = client.post(&url).json(commitment_tx).send().await;
 
         let response = match result {
@@ -4003,7 +4003,7 @@ impl IrysNodeTest<IrysNodeCtx> {
         };
 
         let status = response.status();
-        if status != 200 {
+        if status != reqwest::StatusCode::NO_CONTENT {
             // Read the response body for logging
             let body_str = match response.text().await {
                 Ok(text) => text,
@@ -4768,7 +4768,7 @@ pub async fn wait_for_block_event(
 }
 
 /// Helper function for testing chunk uploads. Posts a single chunk of transaction data
-/// to the /v1/chunk endpoint and verifies successful response.
+/// to the `/v1/chunks` endpoint and verifies successful response.
 pub async fn post_chunk<T, B>(
     app: &T,
     tx: &DataTransaction,
@@ -4790,19 +4790,19 @@ pub async fn post_chunk<T, B>(
     let resp = test::call_service(
         app,
         test::TestRequest::post()
-            .uri("/v1/chunk")
+            .uri("/v1/chunks")
             .set_json(&chunk)
             .to_request(),
     )
     .await;
 
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
 }
 
 /// Posts a storage transaction to the node via HTTP POST request using the actix-web test framework.
 ///
-/// This function submits the transaction header to the `/v1/tx` endpoint and verifies
-/// that the response has a successful HTTP 200 status code. The response body is logged
+/// This function submits the transaction header to the `/v1/txs` endpoint and verifies
+/// that the response has a successful HTTP 204 status code. The response body is logged
 /// for debugging purposes.
 ///
 /// # Arguments
@@ -4810,14 +4810,14 @@ pub async fn post_chunk<T, B>(
 /// * `tx` - The Irys transaction to submit (only the header is sent)
 ///
 /// # Panics
-/// Panics if the response status is not HTTP 200 OK.
+/// Panics if the response status is not HTTP 204 No Content.
 pub async fn post_data_tx<T, B>(app: &T, tx: &DataTransaction)
 where
     T: Service<actix_http::Request, Response = ServiceResponse<B>, Error = actix_web::Error>,
     B: MessageBody + Unpin,
 {
     let req = TestRequest::post()
-        .uri("/v1/tx")
+        .uri("/v1/txs")
         .set_json(tx.header.clone())
         .to_request();
 
@@ -4825,7 +4825,7 @@ where
     let status = resp.status();
     let body = test::read_body(resp).await;
     debug!("Response body: {:#?}", body);
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
 #[deprecated]
@@ -4835,7 +4835,7 @@ where
     B: MessageBody + Unpin,
 {
     let req = TestRequest::post()
-        .uri("/v1/commitment-tx")
+        .uri("/v1/commitment-txs")
         .set_json(tx.clone())
         .to_request();
 
@@ -4843,7 +4843,7 @@ where
     let status = resp.status();
     let body = test::read_body(resp).await;
     debug!("Response body: {:#?}", body);
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
 pub fn new_stake_tx(
@@ -4887,7 +4887,7 @@ where
 {
     let req = test::TestRequest::get()
         .uri(&format!(
-            "/v1/chunk/ledger/{}/{}",
+            "/v1/chunks/ledger/{}/{}",
             ledger as usize, chunk_offset
         ))
         .to_request();

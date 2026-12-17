@@ -310,7 +310,7 @@ async fn heavy_ledger_offset_tx_endpoint() -> eyre::Result<()> {
     for _ in 0..30 {
         let req = TestRequest::get()
             .uri(&format!(
-                "/v1/tx/{}/local/data-start-offset",
+                "/v1/txs/{}/local/data-start-offset",
                 tx_a.header.id
             ))
             .to_request();

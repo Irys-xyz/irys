@@ -97,7 +97,7 @@ pub struct MempoolStatus {
     pub commitment_address_capacity_pct: f64,
 }
 
-/// Pending data-tx entry for `GET /v1/mempool/txs` (id matches ledger / `/v1/tx/{id}`).
+/// Pending data-tx entry for `GET /v1/mempool/txs` (id matches ledger / `/v1/txs/{id}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MempoolPendingDataTx {
     pub id: H256,

@@ -100,7 +100,7 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
         let header = &tx.header;
         unconfirmed_tx.push(header.clone());
         let req = TestRequest::post()
-            .uri("/v1/tx")
+            .uri("/v1/txs")
             .set_json(header)
             .to_request();
 
@@ -108,7 +108,7 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
         let status = resp.status();
         let body = test::read_body(resp).await;
         debug!("Response body: {:#?}", body);
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     // Wait for all the transactions to be confirmed
@@ -327,7 +327,7 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
         let header = &tx.header;
         unconfirmed_tx.push(header.clone());
         let req = TestRequest::post()
-            .uri("/v1/tx")
+            .uri("/v1/txs")
             .set_json(header)
             .to_request();
 
@@ -335,7 +335,7 @@ async fn heavy_double_root_data_promotion_test() -> eyre::Result<()> {
         let status = resp.status();
         let body = test::read_body(resp).await;
         debug!("Response body: {:#?}", body);
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     // Wait for all the transactions to be confirmed

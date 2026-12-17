@@ -2,6 +2,7 @@ pub mod conventions;
 pub mod error;
 pub mod extract;
 pub mod metrics;
+pub mod pagination;
 pub mod registration;
 pub mod routes;
 
@@ -101,7 +102,7 @@ fn root_redirect() -> impl HttpServiceFactory {
 }
 
 fn public_cors() -> Cors {
-    Cors::permissive().expose_headers(["Retry-After", "traceparent"])
+    Cors::permissive().expose_headers(["Deprecation", "Retry-After", "traceparent"])
 }
 
 pub fn routes() -> impl HttpServiceFactory {
@@ -134,8 +135,8 @@ pub fn routes() -> impl HttpServiceFactory {
                 .finish(),
         )
         .service(
-            register(PublicRoute::BlockIndex)
-                .on(Method::Get, block_index::block_index_route)
+            register(PublicRoute::Blocks)
+                .on(Method::Get, block_index::blocks_route)
                 .finish(),
         )
         .service(
@@ -384,6 +385,7 @@ pub fn routes() -> impl HttpServiceFactory {
                 .on(Method::Get, routes::supply::supply)
                 .finish(),
         )
+        .service(routes::legacy::routes())
 }
 
 pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
@@ -681,7 +683,7 @@ mod cors_tests {
 #[cfg(test)]
 mod route_contract_tests {
     use actix_web::{App, http::StatusCode, test};
-    use irys_api_routes::{InternalRoute, Method, PublicRoute, Route};
+    use irys_api_routes::{InternalRoute, LegacyRoute, Method, PublicRoute, Route};
 
     use super::*;
 
@@ -776,12 +778,108 @@ mod route_contract_tests {
     #[actix_web::test]
     async fn served_paths_equal_the_catalog() {
         assert_wrong_method_is_405(PublicRoute::ALL, false).await;
+        assert_wrong_method_is_405(LegacyRoute::ALL, false).await;
         assert_wrong_method_is_405(InternalRoute::ALL, true).await;
+    }
+
+    #[actix_web::test]
+    async fn path_parameters_match_the_real_route_table() {
+        let requests = [
+            (actix_web::http::Method::GET, "/v1/blocks/1"),
+            (actix_web::http::Method::GET, "/v1/blocks/1/full"),
+            (actix_web::http::Method::GET, "/v1/blocks"),
+            (actix_web::http::Method::POST, "/v1/txs"),
+            (actix_web::http::Method::POST, "/v1/commitment-txs"),
+            (actix_web::http::Method::POST, "/v1/chunks"),
+            (
+                actix_web::http::Method::GET,
+                "/v1/chunks/data-commitment/1/11111111111111111111111111111111/0",
+            ),
+            (actix_web::http::Method::GET, "/v1/chunks/ledger/1/0"),
+            (
+                actix_web::http::Method::GET,
+                "/v1/txs/11111111111111111111111111111111",
+            ),
+            (
+                actix_web::http::Method::GET,
+                "/v1/txs/11111111111111111111111111111111/status",
+            ),
+            (
+                actix_web::http::Method::GET,
+                "/v1/txs/11111111111111111111111111111111/promotion-status",
+            ),
+            (
+                actix_web::http::Method::GET,
+                "/v1/txs/11111111111111111111111111111111/ingress-status",
+            ),
+            (
+                actix_web::http::Method::GET,
+                "/v1/txs/11111111111111111111111111111111/local/data-start-offset",
+            ),
+            (actix_web::http::Method::GET, "/v1/balances/1"),
+            (actix_web::http::Method::GET, "/v1/prices/1/262144"),
+            (actix_web::http::Method::GET, "/v1/prices/commitment/stake"),
+            (
+                actix_web::http::Method::GET,
+                "/v1/prices/commitment/unstake",
+            ),
+            (
+                actix_web::http::Method::GET,
+                "/v1/prices/commitment/pledge/1",
+            ),
+            (
+                actix_web::http::Method::GET,
+                "/v1/prices/commitment/unpledge/1",
+            ),
+            (actix_web::http::Method::GET, "/v1/anchor"),
+        ];
+
+        for (method, path) in requests {
+            let app = test::init_service(App::new().service(routes())).await;
+            let response = test::call_service(
+                &app,
+                test::TestRequest::default()
+                    .method(method)
+                    .uri(path)
+                    .to_request(),
+            )
+            .await;
+            if response.status() == StatusCode::NOT_FOUND {
+                let problem: serde_json::Value = test::read_body_json(response).await;
+                assert_ne!(
+                    problem["code"], "ROUTE_NOT_FOUND",
+                    "{path} did not match the real route table"
+                );
+            }
+        }
+    }
+
+    #[actix_web::test]
+    async fn legacy_routes_send_the_deprecation_header() {
+        let app = test::init_service(App::new().service(routes())).await;
+        let legacy = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/v1/block/not-a-selector")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(legacy.headers().get("Deprecation").unwrap(), "true");
+
+        let current = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/v1/blocks/not-a-selector")
+                .to_request(),
+        )
+        .await;
+        assert!(!current.headers().contains_key("Deprecation"));
     }
 
     #[actix_web::test]
     async fn every_catalog_get_answers_head() {
         assert_get_and_head_match(PublicRoute::ALL, false).await;
+        assert_get_and_head_match(LegacyRoute::ALL, false).await;
         assert_get_and_head_match(InternalRoute::ALL, true).await;
     }
 
@@ -964,6 +1062,143 @@ mod problem_contract_tests {
     }
 
     #[actix_web::test]
+    async fn new_transaction_and_chunk_bodies_are_closed_but_legacy_bodies_are_tolerant() {
+        async fn data(
+            _: crate::extract::Json<crate::routes::tx::DataTransactionRequest>,
+        ) -> HttpResponse {
+            HttpResponse::NoContent().finish()
+        }
+        async fn commitment(
+            _: crate::extract::Json<crate::routes::commitment::CommitmentTransactionRequest>,
+        ) -> HttpResponse {
+            HttpResponse::NoContent().finish()
+        }
+        async fn chunk(
+            _: crate::extract::Json<crate::routes::post_chunk::ChunkRequest>,
+        ) -> HttpResponse {
+            HttpResponse::Accepted().finish()
+        }
+        async fn legacy(
+            _: crate::extract::Json<irys_types::DataTransactionHeader>,
+        ) -> HttpResponse {
+            HttpResponse::Ok().finish()
+        }
+        async fn legacy_chunk(_: crate::extract::Json<irys_types::UnpackedChunk>) -> HttpResponse {
+            HttpResponse::Ok().finish()
+        }
+
+        let app = test::init_service(
+            App::new()
+                .configure(conventions::configure)
+                .route("/data", web::post().to(data))
+                .route("/commitment", web::post().to(commitment))
+                .route("/chunk", web::post().to(chunk))
+                .route("/legacy", web::post().to(legacy))
+                .route("/legacy-chunk", web::post().to(legacy_chunk))
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+        let bodies = [
+            (
+                "/data",
+                serde_json::to_value(irys_types::DataTransactionHeader::default()).unwrap(),
+            ),
+            (
+                "/commitment",
+                serde_json::to_value(irys_types::CommitmentTransaction::default()).unwrap(),
+            ),
+            (
+                "/chunk",
+                serde_json::to_value(irys_types::UnpackedChunk::default()).unwrap(),
+            ),
+        ];
+        for (path, mut body) in bodies {
+            body.as_object_mut()
+                .expect("request object")
+                .insert("future".to_owned(), serde_json::Value::Bool(true));
+            let response = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri(path)
+                    .set_json(body)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let problem: serde_json::Value = test::read_body_json(response).await;
+            assert_eq!(problem["code"], "UNKNOWN_FIELD", "{path}");
+            assert_eq!(problem["errors"][0]["name"], "/future", "{path}");
+        }
+
+        for (path, mut legacy_body) in [
+            (
+                "/legacy",
+                serde_json::to_value(irys_types::DataTransactionHeader::default()).unwrap(),
+            ),
+            (
+                "/legacy-chunk",
+                serde_json::to_value(irys_types::UnpackedChunk::default()).unwrap(),
+            ),
+        ] {
+            legacy_body
+                .as_object_mut()
+                .expect("legacy request object")
+                .insert("future".to_owned(), serde_json::Value::Bool(true));
+            let legacy_response = test::call_service(
+                &app,
+                test::TestRequest::post()
+                    .uri(path)
+                    .set_json(legacy_body)
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(legacy_response.status(), StatusCode::OK, "{path}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn new_queries_are_closed() {
+        async fn blocks(
+            _: crate::extract::Query<crate::routes::block_index::BlocksQuery>,
+        ) -> HttpResponse {
+            HttpResponse::Ok().finish()
+        }
+        async fn balance(
+            _: crate::extract::Query<crate::routes::balance::BalanceQuery>,
+        ) -> HttpResponse {
+            HttpResponse::Ok().finish()
+        }
+        async fn legacy(_: crate::extract::Query<irys_types::BlockIndexQuery>) -> HttpResponse {
+            HttpResponse::Ok().finish()
+        }
+        let app = test::init_service(
+            App::new()
+                .configure(conventions::configure)
+                .route("/blocks", web::get().to(blocks))
+                .route("/balance", web::get().to(balance))
+                .route("/legacy", web::get().to(legacy))
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+        for path in ["/blocks?future=true", "/balance?future=true"] {
+            let response =
+                test::call_service(&app, test::TestRequest::get().uri(path).to_request()).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let problem: serde_json::Value = test::read_body_json(response).await;
+            assert_eq!(problem["code"], "UNKNOWN_FIELD", "{path}");
+            assert_eq!(problem["errors"][0]["name"], "future", "{path}");
+        }
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/legacy?height=0&limit=1&future=true")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[actix_web::test]
     async fn malformed_path_is_400_and_method_error_preserves_allow() {
         let path_app = test::init_service(
             App::new()
@@ -1038,6 +1273,13 @@ mod problem_contract_tests {
                 .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.to_ascii_lowercase().contains("traceparent"))
+        );
+        assert!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.to_ascii_lowercase().contains("deprecation"))
         );
         let problem: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(problem["traceId"], trace_id);

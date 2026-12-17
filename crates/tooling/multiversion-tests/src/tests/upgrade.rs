@@ -7,7 +7,7 @@ use std::time::Duration;
 /// Submits a data tx through `target_node` with `label` baked into the
 /// payload, uploads its chunks, waits for promotion, then asserts every
 /// running node serves the new tx *and* every previously submitted tx
-/// via `/v1/tx/{id}` — and that every node still reports each tx as
+/// via its version's transaction route — and that every node still reports each tx as
 /// promoted. This is the property we actually care about across upgrades
 /// and rollbacks: a node must not silently lose historical data (header
 /// content *or* promotion state) when its binary changes.
@@ -30,8 +30,8 @@ async fn submit_and_assert_full_history(
     // Re-verify the entire tx history on every running node — proves no
     // node silently dropped or corrupted prior records when a peer's
     // binary swapped underneath the cluster.
-    let urls = cluster
-        .checked_api_urls()
+    let targets = cluster
+        .checked_api_targets()
         .unwrap_or_else(|e| panic!("nodes unhealthy after {label}: {e}"));
     let client = reqwest::Client::builder()
         .timeout(crate::cluster::DATA_CLIENT_TIMEOUT)
@@ -39,8 +39,8 @@ async fn submit_and_assert_full_history(
         .expect("build data client");
     for tx in history.iter() {
         let tx_id = tx.header.id;
-        for url in &urls {
-            crate::data_tx::wait_for_tx_visible(&client, url, tx_id, timeout)
+        for (url, kind) in &targets {
+            crate::data_tx::wait_for_tx_visible(&client, url, *kind, tx_id, timeout)
                 .await
                 .unwrap_or_else(|e| {
                     panic!("after {label}: tx {tx_id} not visible at {url}: {e}");
@@ -75,7 +75,7 @@ async fn assert_history_promoted(
 }
 
 /// Strict counterpart of [`submit_and_assert_full_history`]'s history check:
-/// instead of just confirming `/v1/tx/{id}` returns *some* 2xx body on every
+/// instead of just confirming the transaction route returns *some* 2xx body on every
 /// node, this asserts each node returns the **full** signed header — every
 /// shared field, byte-for-byte against what we originally submitted. This
 /// is the post-rollback sanity check — it catches the failure mode where

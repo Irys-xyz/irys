@@ -1,4 +1,5 @@
 use eyre::Result;
+use irys_api_routes::PublicRoute;
 use irys_types::{
     BlockIndexItem, BlockIndexQuery, CombinedBlockHeader, CommitmentTransaction,
     DataTransactionHeader, H256, IrysTransactionResponse, NodeInfo,
@@ -12,6 +13,27 @@ pub mod ext;
 pub use ext::ApiClientExt;
 
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether a peer's answer means that it does not have the new route. A Problem with another
+/// code means that the peer has the route and the entity is absent: a second request to the
+/// old path would only ask the same question again.
+fn should_fallback_to_legacy(status: StatusCode, content_type: Option<&str>, body: &[u8]) -> bool {
+    if status != StatusCode::NOT_FOUND {
+        return false;
+    }
+    let is_problem = content_type
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| {
+            value
+                .trim()
+                .eq_ignore_ascii_case("application/problem+json")
+        });
+    if !is_problem {
+        return true;
+    }
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|problem| problem["code"] == "ROUTE_NOT_FOUND")
+}
 
 pub fn peer_base_url(peer: SocketAddr) -> Result<Url> {
     if let std::net::SocketAddr::V6(v6) = &peer
@@ -37,9 +59,66 @@ fn extend_url(base: &Url, segments: &[&str]) -> Result<Url> {
     Ok(url)
 }
 
+fn route_url(base: &Url, path: &str) -> Result<Url> {
+    let relative = path
+        .strip_prefix("/v1/")
+        .ok_or_else(|| eyre::eyre!("public route does not start with /v1/: {path}"))?;
+    let segments: Vec<_> = relative.split('/').collect();
+    extend_url(base, &segments)
+}
+
+#[derive(Clone, Copy)]
 pub enum Method {
     GET,
     POST,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum BlockIndexResponse {
+    Page { items: Vec<BlockIndexEntry> },
+    Legacy(Vec<BlockIndexItem>),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockIndexEntry {
+    block_hash: H256,
+    num_ledgers: u8,
+    ledgers: Vec<LedgerIndexEntry>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LedgerIndexEntry {
+    #[serde(with = "irys_types::serialization::string_u64")]
+    total_chunks: u64,
+    tx_root: H256,
+    ledger_id: u32,
+}
+
+impl TryFrom<BlockIndexEntry> for BlockIndexItem {
+    type Error = eyre::Error;
+
+    fn try_from(value: BlockIndexEntry) -> Result<Self> {
+        Ok(Self {
+            block_hash: value.block_hash,
+            num_ledgers: value.num_ledgers,
+            ledgers: value
+                .ledgers
+                .into_iter()
+                .map(|item| {
+                    Ok(irys_types::LedgerIndexItem {
+                        total_chunks: item.total_chunks,
+                        tx_root: item.tx_root,
+                        ledger: irys_types::DataLedger::try_from(item.ledger_id).map_err(|_| {
+                            eyre::eyre!("peer returned invalid ledger id {}", item.ledger_id)
+                        })?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+        })
+    }
 }
 
 /// Trait defining the interface for the API client
@@ -174,8 +253,13 @@ impl IrysApiClient {
         path: &str,
         body: Option<&REQBODY>,
     ) -> Result<Option<RESBODY>> {
-        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        let url = extend_url(&peer_base_url(peer)?, &segments)?;
+        let base = peer_base_url(peer)?;
+        let url = if path.starts_with("/v1/") {
+            route_url(&base, path)?
+        } else {
+            let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            extend_url(&base, &segments)?
+        };
         self.make_request_url(url.as_str(), method, body).await
     }
 
@@ -185,6 +269,16 @@ impl IrysApiClient {
         method: Method,
         body: Option<&REQBODY>,
     ) -> Result<Option<RESBODY>> {
+        let response = self.send_request(url, method, body).await?;
+        self.decode_response(url, response).await
+    }
+
+    async fn send_request<REQBODY: Serialize>(
+        &self,
+        url: &str,
+        method: Method,
+        body: Option<&REQBODY>,
+    ) -> Result<reqwest::Response> {
         let mut request = match method {
             Method::GET => self.client.get(url),
             Method::POST => self.client.post(url),
@@ -194,11 +288,18 @@ impl IrysApiClient {
             request = request.json(body);
         }
 
-        let response = request.send().await?;
+        Ok(request.send().await?)
+    }
+
+    async fn decode_response<RESBODY: DeserializeOwned>(
+        &self,
+        url: &str,
+        response: reqwest::Response,
+    ) -> Result<Option<RESBODY>> {
         let status = response.status();
 
         match status {
-            StatusCode::OK => {
+            status if status.is_success() => {
                 let bytes = self
                     .read_capped_bytes(response)
                     .await
@@ -234,13 +335,62 @@ impl IrysApiClient {
         }
     }
 
+    pub(crate) async fn make_request_with_fallback<
+        RESBODY: DeserializeOwned,
+        REQBODY: Serialize,
+    >(
+        &self,
+        peer: SocketAddr,
+        method: Method,
+        new_path: &str,
+        legacy_path: &str,
+        body: Option<&REQBODY>,
+    ) -> Result<Option<RESBODY>> {
+        let base = peer_base_url(peer)?;
+        let new_url = route_url(&base, new_path)?;
+        let legacy_url = route_url(&base, legacy_path)?;
+        self.make_request_url_with_url_fallback(&new_url, &legacy_url, method, body)
+            .await
+    }
+
+    async fn make_request_url_with_url_fallback<RESBODY: DeserializeOwned, REQBODY: Serialize>(
+        &self,
+        new_url: &Url,
+        legacy_url: &Url,
+        method: Method,
+        body: Option<&REQBODY>,
+    ) -> Result<Option<RESBODY>> {
+        let response = self.send_request(new_url.as_str(), method, body).await?;
+        if response.status() != StatusCode::NOT_FOUND {
+            return self.decode_response(new_url.as_str(), response).await;
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = self
+            .read_capped_bytes(response)
+            .await
+            .map_err(|error| eyre::eyre!(error))?;
+        if !should_fallback_to_legacy(StatusCode::NOT_FOUND, content_type.as_deref(), &bytes) {
+            return Ok(None);
+        }
+
+        self.make_request_url(legacy_url.as_str(), method, body)
+            .await
+    }
+
     pub async fn get_transaction_url(
         &self,
         url: &Url,
         tx_id: H256,
     ) -> Result<IrysTransactionResponse> {
-        let url = extend_url(url, &["tx", &tx_id.to_string()])?;
-        self.make_request_url(url.as_str(), Method::GET, None::<&()>)
+        let new_path = PublicRoute::tx_by_id(&tx_id.to_string());
+        let new_url = route_url(url, &new_path)?;
+        let legacy_url = extend_url(url, &["tx", &tx_id.to_string()])?;
+        self.make_request_url_with_url_fallback(&new_url, &legacy_url, Method::GET, None::<&()>)
             .await?
             .ok_or_else(|| eyre::eyre!("Expected transaction response to have a body: {}", tx_id))
     }
@@ -250,9 +400,15 @@ impl IrysApiClient {
         url: &Url,
         transaction: DataTransactionHeader,
     ) -> Result<()> {
-        let url = extend_url(url, &["tx"])?;
-        self.make_request_url::<(), _>(url.as_str(), Method::POST, Some(&transaction))
-            .await?;
+        let new_url = route_url(url, PublicRoute::Tx.template())?;
+        let legacy_url = extend_url(url, &["tx"])?;
+        self.make_request_url_with_url_fallback::<(), _>(
+            &new_url,
+            &legacy_url,
+            Method::POST,
+            Some(&transaction),
+        )
+        .await?;
         Ok(())
     }
 
@@ -261,7 +417,7 @@ impl IrysApiClient {
         url: &Url,
         transaction: CommitmentTransaction,
     ) -> Result<()> {
-        let url = extend_url(url, &["commitment-tx"])?;
+        let url = route_url(url, PublicRoute::CommitmentTx.template())?;
         self.make_request_url::<(), _>(url.as_str(), Method::POST, Some(&transaction))
             .await?;
         Ok(())
@@ -287,14 +443,7 @@ impl IrysApiClient {
         with_poa: bool,
     ) -> Result<Option<CombinedBlockHeader>> {
         let hash_str = block_hash.to_string();
-        let segments: &[&str] = if with_poa {
-            &["block", &hash_str, "full"]
-        } else {
-            &["block", &hash_str]
-        };
-        let url = extend_url(url, segments)?;
-        self.make_request_url::<CombinedBlockHeader, _>(url.as_str(), Method::GET, None::<&()>)
-            .await
+        self.get_block_url(url, &hash_str, with_poa).await
     }
 
     pub async fn get_block_by_height_url(
@@ -304,14 +453,7 @@ impl IrysApiClient {
         with_poa: bool,
     ) -> Result<Option<CombinedBlockHeader>> {
         let height_str = block_height.to_string();
-        let segments: &[&str] = if with_poa {
-            &["block", &height_str, "full"]
-        } else {
-            &["block", &height_str]
-        };
-        let url = extend_url(url, segments)?;
-        self.make_request_url::<CombinedBlockHeader, _>(url.as_str(), Method::GET, None::<&()>)
-            .await
+        self.get_block_url(url, &height_str, with_poa).await
     }
 
     pub async fn get_latest_block_url(
@@ -319,13 +461,28 @@ impl IrysApiClient {
         url: &Url,
         with_poa: bool,
     ) -> Result<Option<CombinedBlockHeader>> {
-        let segments: &[&str] = if with_poa {
-            &["block", "latest", "full"]
+        self.get_block_url(url, "latest", with_poa).await
+    }
+
+    async fn get_block_url(
+        &self,
+        base: &Url,
+        block: &str,
+        with_poa: bool,
+    ) -> Result<Option<CombinedBlockHeader>> {
+        let new_path = if with_poa {
+            PublicRoute::block_full(block)
         } else {
-            &["block", "latest"]
+            PublicRoute::block(block)
         };
-        let url = extend_url(url, segments)?;
-        self.make_request_url::<CombinedBlockHeader, _>(url.as_str(), Method::GET, None::<&()>)
+        let new_url = route_url(base, &new_path)?;
+        let legacy_segments: &[&str] = if with_poa {
+            &["block", block, "full"]
+        } else {
+            &["block", block]
+        };
+        let legacy_url = extend_url(base, legacy_segments)?;
+        self.make_request_url_with_url_fallback(&new_url, &legacy_url, Method::GET, None::<&()>)
             .await
     }
 
@@ -334,15 +491,35 @@ impl IrysApiClient {
         url: &Url,
         block_index_query: BlockIndexQuery,
     ) -> Result<Vec<BlockIndexItem>> {
-        let mut url = extend_url(url, &["block-index"])?;
-        url.query_pairs_mut()
+        let mut new_url = route_url(url, PublicRoute::Blocks.template())?;
+        let limit = if block_index_query.limit == 0 {
+            100
+        } else {
+            block_index_query.limit
+        };
+        new_url
+            .query_pairs_mut()
+            .append_pair("fromHeight", &block_index_query.height.to_string())
+            .append_pair("order", "ASC")
+            .append_pair("limit", &limit.to_string());
+        let mut legacy_url = extend_url(url, &["block-index"])?;
+        legacy_url
+            .query_pairs_mut()
             .append_pair("height", &block_index_query.height.to_string())
             .append_pair("limit", &block_index_query.limit.to_string());
         let response = self
-            .make_request_url::<Vec<BlockIndexItem>, _>(url.as_str(), Method::GET, None::<&()>)
+            .make_request_url_with_url_fallback::<BlockIndexResponse, _>(
+                &new_url,
+                &legacy_url,
+                Method::GET,
+                None::<&()>,
+            )
             .await;
         match response {
-            Ok(Some(block_index)) => Ok(block_index),
+            Ok(Some(BlockIndexResponse::Legacy(block_index))) => Ok(block_index),
+            Ok(Some(BlockIndexResponse::Page { items })) => {
+                items.into_iter().map(BlockIndexItem::try_from).collect()
+            }
             Ok(None) => Ok(vec![]),
             Err(e) => Err(e),
         }
@@ -365,9 +542,11 @@ impl IrysApiClient {
         url: &Url,
         tx_id: H256,
     ) -> Result<Option<TransactionStatusResponse>> {
-        let url = extend_url(url, &["tx", &tx_id.to_string(), "status"])?;
-        self.make_request_url::<TransactionStatusResponse, _>(
-            url.as_str(),
+        let new_url = route_url(url, &PublicRoute::tx_status(&tx_id.to_string()))?;
+        let legacy_url = extend_url(url, &["tx", &tx_id.to_string(), "status"])?;
+        self.make_request_url_with_url_fallback::<TransactionStatusResponse, _>(
+            &new_url,
+            &legacy_url,
             Method::GET,
             None::<&()>,
         )
@@ -557,6 +736,43 @@ pub mod test_utils {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+    };
+
+    fn spawn_responses(responses: Vec<String>) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let recorded_paths = Arc::clone(&paths);
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = [0_u8; 4096];
+                let length = stream.read(&mut request).expect("read request");
+                let request = std::str::from_utf8(&request[..length]).expect("request utf-8");
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .expect("request path")
+                    .to_owned();
+                recorded_paths.lock().expect("path lock").push(path);
+                stream.write_all(response.as_bytes()).expect("response");
+                stream.flush().expect("flush");
+            }
+        });
+        (port, paths)
+    }
+
+    fn response(status: &str, content_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
 
     #[derive(Default, Clone)]
     pub(crate) struct MockApiClient {
@@ -673,6 +889,74 @@ mod tests {
             _ => panic!("Expected storage transaction"),
         };
         assert!(result_header.eq_tx(&tx_header));
+    }
+
+    #[tokio::test]
+    async fn old_peer_falls_back_to_the_legacy_path() {
+        let (port, paths) = spawn_responses(vec![
+            response("404 Not Found", "text/plain", "not found"),
+            response("200 OK", "application/json", r#"{"source":"legacy"}"#),
+        ]);
+        let client = IrysApiClient::default();
+        let base = Url::parse(&format!("http://127.0.0.1:{port}/v1")).expect("base URL");
+        let new_url = route_url(&base, "/v1/txs/id").expect("new URL");
+        let legacy_url = route_url(&base, "/v1/tx/id").expect("legacy URL");
+
+        let body: serde_json::Value = client
+            .make_request_url_with_url_fallback(&new_url, &legacy_url, Method::GET, None::<&()>)
+            .await
+            .expect("request")
+            .expect("response body");
+
+        assert_eq!(body["source"], "legacy");
+        assert_eq!(
+            *paths.lock().expect("path lock"),
+            ["/v1/txs/id", "/v1/tx/id"]
+        );
+    }
+
+    #[tokio::test]
+    async fn new_peer_entity_not_found_does_not_fall_back() {
+        let problem = r#"{"code":"NOT_FOUND"}"#;
+        let (port, paths) = spawn_responses(vec![response(
+            "404 Not Found",
+            "application/problem+json",
+            problem,
+        )]);
+        let client = IrysApiClient::default();
+        let base = Url::parse(&format!("http://127.0.0.1:{port}/v1")).expect("base URL");
+        let new_url = route_url(&base, "/v1/txs/id").expect("new URL");
+        let legacy_url = route_url(&base, "/v1/tx/id").expect("legacy URL");
+
+        let body: Option<serde_json::Value> = client
+            .make_request_url_with_url_fallback(&new_url, &legacy_url, Method::GET, None::<&()>)
+            .await
+            .expect("request");
+
+        assert!(body.is_none());
+        assert_eq!(*paths.lock().expect("path lock"), ["/v1/txs/id"]);
+    }
+
+    #[tokio::test]
+    async fn new_peer_entity_present_uses_only_the_new_path() {
+        let (port, paths) = spawn_responses(vec![response(
+            "200 OK",
+            "application/json",
+            r#"{"source":"new"}"#,
+        )]);
+        let client = IrysApiClient::default();
+        let base = Url::parse(&format!("http://127.0.0.1:{port}/v1")).expect("base URL");
+        let new_url = route_url(&base, "/v1/txs/id").expect("new URL");
+        let legacy_url = route_url(&base, "/v1/tx/id").expect("legacy URL");
+
+        let body: serde_json::Value = client
+            .make_request_url_with_url_fallback(&new_url, &legacy_url, Method::GET, None::<&()>)
+            .await
+            .expect("request")
+            .expect("response body");
+
+        assert_eq!(body["source"], "new");
+        assert_eq!(*paths.lock().expect("path lock"), ["/v1/txs/id"]);
     }
 
     use proptest::prelude::*;

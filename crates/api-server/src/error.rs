@@ -84,6 +84,8 @@ pub enum ApiError {
     TooManyItems { err: String, limit: u64 },
     #[error("Invalid cursor: {err}")]
     CursorInvalid { err: String },
+    #[error("Cursor expired: {err}")]
+    CursorExpired { err: String },
     #[error("Transaction cannot be promoted: {err}")]
     TxNotPromotable { err: String },
     #[error("Service unavailable: {err}")]
@@ -130,6 +132,7 @@ impl ApiError {
             Self::RangeTooLarge { .. } => NodeCode::RangeTooLarge,
             Self::TooManyItems { .. } => NodeCode::TooManyItems,
             Self::CursorInvalid { .. } => NodeCode::CursorInvalid,
+            Self::CursorExpired { .. } => NodeCode::CursorExpired,
             Self::TxNotPromotable { .. } => NodeCode::TxNotPromotable,
             Self::UpstreamFailed { .. } => NodeCode::UpstreamFailed,
         }
@@ -140,7 +143,7 @@ impl ApiError {
     fn detail(&self) -> Option<String> {
         let detail = match self {
             Self::InvalidTransactionVersion { minimum, .. } => {
-                format!("The minimum transaction version is {minimum}.")
+                format!("This transaction version is not accepted. The minimum is {minimum}.")
             }
             Self::DataSizeTooLarge { max_bytes, .. } => {
                 format!("The largest data size is {max_bytes} bytes.")
@@ -323,6 +326,7 @@ mod tests {
                 limit: 1,
             },
             ApiError::CursorInvalid { err: "x".into() },
+            ApiError::CursorExpired { err: "x".into() },
             ApiError::TxNotPromotable { err: "x".into() },
             ApiError::Unavailable {
                 err: "x".into(),

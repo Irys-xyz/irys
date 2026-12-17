@@ -26,6 +26,7 @@ serde.workspace = true
 actix-web.workspace = true
 actix-router.workspace = true
 actix-cors = "0.7"
+base64-url.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true

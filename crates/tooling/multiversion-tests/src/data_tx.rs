@@ -1,13 +1,13 @@
 //! Data-transaction submission helpers used by the upgrade and e2e tests to
 //! prove a cluster is *actually* functional — not just that nodes booted.
 //!
-//! The harness speaks plain HTTP against `/v1/anchor`, `/v1/price`, `/v1/tx`,
-//! and `/v1/tx/{id}`. It uses HEAD's `irys-types` for signing because we need
+//! The harness speaks plain HTTP against the route form served by each target
+//! version. It uses HEAD's `irys-types` for signing because we need
 //! a working signer somewhere; the on-the-wire shape of `DataTransactionHeader`
 //! is what determines OLD/NEW compatibility, and any drift there is a real
 //! v1 wire-compat bug — exactly what these tests exist to flush out.
 
-use crate::run_config::SchemaConfig;
+use crate::{binary::BinaryKind, run_config::SchemaConfig};
 use irys_types::{
     BoundedFee, DataLedger, DataTransaction, H256, U256, data_tree::Geometry, irys::IrysSigner,
 };
@@ -23,6 +23,13 @@ pub const DEV_PRIVATE_KEY_HEX: &str =
     "db793353b633df950842415065f769699541160845d73db902eadee6bc5042d0";
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+fn route(kind: BinaryKind, legacy: &'static str, new: &'static str) -> &'static str {
+    match kind {
+        BinaryKind::Old => legacy,
+        BinaryKind::New => new,
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DataTxError {
@@ -117,6 +124,7 @@ pub fn geometry_for_chunk_size(chunk_size: u64) -> Result<Geometry, DataTxError>
 pub async fn submit_data_tx(
     client: &reqwest::Client,
     api_url: &str,
+    target_kind: BinaryKind,
     signer: &IrysSigner,
     data: Vec<u8>,
     tx_build: &crate::run_config::TxBuildConfig,
@@ -144,8 +152,9 @@ pub async fn submit_data_tx(
             source: e,
         })?;
 
+    let price_path = route(target_kind, "price", "prices");
     let price_url = format!(
-        "{api_url}/v1/price/{}/{data_size}",
+        "{api_url}/v1/{price_path}/{}/{data_size}",
         DataLedger::Publish as u32
     );
     let price: PriceWire = client
@@ -204,7 +213,8 @@ pub async fn submit_data_tx(
         .sign_transaction(tx)
         .map_err(|e| DataTxError::TxBuild(e.to_string()))?;
 
-    let post_url = format!("{api_url}/v1/tx");
+    let tx_path = route(target_kind, "tx", "txs");
+    let post_url = format!("{api_url}/v1/{tx_path}");
     let response = client
         .post(&post_url)
         .json(&tx.header)
@@ -228,23 +238,23 @@ pub async fn submit_data_tx(
     Ok(tx)
 }
 
-/// POSTs every chunk of a `DataTransaction` to `/v1/chunk`. Promotion of
+/// POSTs every chunk of a `DataTransaction` to the target version's chunk route. Promotion of
 /// a Publish-ledger tx requires the chunks to be available so storage
 /// nodes can generate ingress proofs — without this step a tx will sit
 /// in the Submit ledger forever and never get a `promoted_height`.
 ///
-/// The `/v1/chunk` route accepts an [`irys_types::UnpackedChunk`] body
-/// in both OLD and NEW (same wire shape), so we don't need a per-version
-/// branch here.
+/// Both route forms accept an [`irys_types::UnpackedChunk`] body with the same wire shape.
 pub async fn upload_chunks_for_tx(
     client: &reqwest::Client,
     api_url: &str,
+    target_kind: BinaryKind,
     tx: &DataTransaction,
 ) -> Result<(), DataTxError> {
     let chunks = tx
         .data_chunks()
         .map_err(|e| DataTxError::TxBuild(format!("data_chunks(): {e}")))?;
-    let post_url = format!("{api_url}/v1/chunk");
+    let chunk_path = route(target_kind, "chunk", "chunks");
+    let post_url = format!("{api_url}/v1/{chunk_path}");
     for (idx, chunk) in chunks.into_iter().enumerate() {
         let response = client
             .post(&post_url)
@@ -268,7 +278,7 @@ pub async fn upload_chunks_for_tx(
     Ok(())
 }
 
-/// Polls `/v1/tx/{tx_id}/promotion-status` on `api_url` until the node
+/// Polls the target version's promotion-status route until the node
 /// reports a `promotion_height` (i.e. the tx has been promoted from the
 /// Submit ledger to the Publish ledger). Returns the promoted height.
 ///
@@ -278,16 +288,17 @@ pub async fn upload_chunks_for_tx(
 ///     produce an ingress proof
 ///   * enough subsequent blocks to commit the promotion
 ///
-/// `/v1/tx/{tx_id}/promotion-status` exists on both OLD (d071fc03) and
-/// NEW with the same response shape (`{ promotion_height: Option<u64> }`),
-/// so this works across versions without a per-version branch.
+/// OLD sends a null `promotion_height` while waiting. NEW omits the absent
+/// `promotionHeight` member.
 pub async fn wait_for_promotion(
     client: &reqwest::Client,
     api_url: &str,
+    target_kind: BinaryKind,
     tx_id: H256,
     timeout: Duration,
 ) -> Result<u64, DataTxError> {
-    let url = format!("{api_url}/v1/tx/{tx_id}/promotion-status");
+    let tx_path = route(target_kind, "tx", "txs");
+    let url = format!("{api_url}/v1/{tx_path}/{tx_id}/promotion-status");
     let start = Instant::now();
     let mut last_status: Option<u16> = None;
     let mut last_request_error: Option<String> = None;
@@ -310,6 +321,9 @@ pub async fn wait_for_promotion(
                         .get("promotion_height")
                         .or_else(|| body.get("promotionHeight"))
                     {
+                        None if target_kind == BinaryKind::New => {
+                            // New responses omit members whose value is absent.
+                        }
                         None => {
                             return Err(DataTxError::UnexpectedPromotionResponse {
                                 tx_id,
@@ -373,7 +387,7 @@ pub async fn wait_for_promotion(
     }
 }
 
-/// Polls `/v1/tx/{tx_id}` on `api_url` until the node responds 2xx. Used to
+/// Polls the target version's transaction route until the node responds 2xx. Used to
 /// assert a transaction propagated to a specific node — call once per node
 /// to verify cluster-wide visibility.
 ///
@@ -386,10 +400,12 @@ pub async fn wait_for_promotion(
 pub async fn wait_for_tx_visible(
     client: &reqwest::Client,
     api_url: &str,
+    target_kind: BinaryKind,
     tx_id: H256,
     timeout: Duration,
 ) -> Result<(), DataTxError> {
-    let url = format!("{api_url}/v1/tx/{tx_id}");
+    let tx_path = route(target_kind, "tx", "txs");
+    let url = format!("{api_url}/v1/{tx_path}/{tx_id}");
     let start = Instant::now();
     let mut last_status: Option<u16> = None;
     let mut last_request_error: Option<String> = None;
@@ -423,7 +439,7 @@ pub async fn wait_for_tx_visible(
     }
 }
 
-/// Fetches `/v1/tx/{tx_id}` and asserts the returned JSON header matches
+/// Fetches the target version's transaction route and asserts the returned JSON header matches
 /// the originally-submitted transaction across **every** field that
 /// appears on both sides — not just a hand-picked sample. Catches the
 /// failure mode the status-code-only check misses: a binary mis-decoding
@@ -440,11 +456,13 @@ pub async fn wait_for_tx_visible(
 pub async fn assert_tx_matches_original(
     client: &reqwest::Client,
     api_url: &str,
+    target_kind: BinaryKind,
     expected: &DataTransaction,
     schema: &SchemaConfig,
 ) -> Result<(), DataTxError> {
     let tx_id = expected.header.id;
-    let url = format!("{api_url}/v1/tx/{tx_id}");
+    let tx_path = route(target_kind, "tx", "txs");
+    let url = format!("{api_url}/v1/{tx_path}/{tx_id}");
     let response = client
         .get(&url)
         .send()
@@ -615,7 +633,7 @@ fn json_values_equivalent(a: &serde_json::Value, b: &serde_json::Value) -> bool 
     }
 }
 
-/// Fetches `/v1/block-index?height=0&limit=N` and returns the list of
+/// Fetches the target version's block page and returns the list of
 /// block hashes the node knows about. Used by the cluster-consistency
 /// check to enumerate every block that ought to be byte-identical across
 /// running nodes — works on both OLD and NEW since the endpoint shape
@@ -629,9 +647,13 @@ fn json_values_equivalent(a: &serde_json::Value, b: &serde_json::Value) -> bool 
 pub async fn fetch_block_index_hashes(
     client: &reqwest::Client,
     api_url: &str,
+    target_kind: BinaryKind,
     limit: u64,
 ) -> Result<Vec<String>, DataTxError> {
-    let url = format!("{api_url}/v1/block-index?height=0&limit={limit}");
+    let url = match target_kind {
+        BinaryKind::Old => format!("{api_url}/v1/block-index?height=0&limit={limit}"),
+        BinaryKind::New => format!("{api_url}/v1/blocks?fromHeight=0&order=ASC&limit={limit}"),
+    };
     let response = client
         .get(&url)
         .send()
@@ -645,12 +667,24 @@ pub async fn fetch_block_index_hashes(
             url: url.clone(),
             source: e,
         })?;
-    let body: Vec<serde_json::Value> = response.json().await.map_err(|e| DataTxError::Http {
+    let body: serde_json::Value = response.json().await.map_err(|e| DataTxError::Http {
         url: url.clone(),
         source: e,
     })?;
-    let mut hashes = Vec::with_capacity(body.len());
-    for (idx, item) in body.iter().enumerate() {
+    let items = match &body {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(object) => object
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| DataTxError::TxBuild(format!("block page from {url} has no items")))?,
+        _ => {
+            return Err(DataTxError::TxBuild(format!(
+                "block page from {url} is not an object or array"
+            )));
+        }
+    };
+    let mut hashes = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
         let hash = item
             .get("blockHash")
             .or_else(|| item.get("block_hash"))
@@ -666,16 +700,18 @@ pub async fn fetch_block_index_hashes(
     Ok(hashes)
 }
 
-/// Fetches a block header (as raw JSON) from `/v1/block/{block_hash}`.
+/// Fetches a block header as raw JSON from the target version's block route.
 /// We deliberately don't deserialize through HEAD's typed model because
 /// that would impose HEAD's struct shape on responses from an OLDer node;
 /// callers compare the JSON object directly via [`compare_full_object`].
 pub async fn fetch_block_header(
     client: &reqwest::Client,
     api_url: &str,
+    target_kind: BinaryKind,
     block_hash: &str,
 ) -> Result<serde_json::Value, DataTxError> {
-    let url = format!("{api_url}/v1/block/{block_hash}");
+    let block_path = route(target_kind, "block", "blocks");
+    let url = format!("{api_url}/v1/{block_path}/{block_hash}");
     let response = client
         .get(&url)
         .send()
@@ -696,7 +732,7 @@ pub async fn fetch_block_header(
 }
 
 /// Polls a chunk GET URL until it returns 2xx with a JSON body, or the
-/// timeout elapses. A tx becomes visible via `/v1/tx/{id}` before its chunks
+/// timeout elapses. A tx becomes visible via its transaction route before its chunks
 /// are necessarily retrievable by data-commitment (the storage node still has to
 /// finish ingress-proof generation and land the chunk in the Publish-ledger
 /// partition), so the read-back check polls rather than assuming the chunk is
@@ -742,7 +778,7 @@ async fn fetch_chunk_until_available(
 }
 
 /// For every chunk of `tx`, fetches it back from `api_url` via
-/// `/v1/chunk/data-commitment/{ledger}/{data_commitment}/{offset}` and asserts the
+/// the target version's data-commitment chunk route and asserts the
 /// packing-invariant fields (`dataRoot`, `dataSize`, `dataPath`, `txOffset`)
 /// match the chunk we originally built and uploaded.
 ///
@@ -760,6 +796,7 @@ async fn fetch_chunk_until_available(
 pub async fn assert_chunks_match_original(
     client: &reqwest::Client,
     api_url: &str,
+    target_kind: BinaryKind,
     tx: &DataTransaction,
     geometry: &Geometry,
     timeout: Duration,
@@ -777,8 +814,10 @@ pub async fn assert_chunks_match_original(
     };
 
     for (offset, chunk) in chunks.into_iter().enumerate() {
-        let url =
-            format!("{api_url}/v1/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}");
+        let chunk_path = route(target_kind, "chunk", "chunks");
+        let url = format!(
+            "{api_url}/v1/{chunk_path}/data-commitment/{ledger_id}/{data_commitment}/{offset}"
+        );
         let served = fetch_chunk_until_available(client, &url, tx.header.id, timeout).await?;
         let expected =
             serde_json::to_value(&chunk).map_err(|e| DataTxError::TxBuild(e.to_string()))?;

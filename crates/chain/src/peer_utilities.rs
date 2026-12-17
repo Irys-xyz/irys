@@ -1,5 +1,6 @@
 use crate::metrics;
 use irys_api_client::{ApiClient as _, IrysApiClient};
+use irys_api_routes::PublicRoute;
 pub use irys_reth_node_bridge::node::{RethNode, RethNodeAddOns, RethNodeHandle, RethNodeProvider};
 use irys_types::{
     BlockIndexItem, BlockIndexQuery, CommitmentTransaction, H256, IrysBlockHeader,
@@ -23,14 +24,22 @@ pub async fn block_index_endpoint_request(
     limit: u64,
 ) -> reqwest::Response {
     client_request(&format!(
-        "{}{}?height={}&limit={}",
-        address, "/v1/block-index", height, limit
+        "{}{}?fromHeight={}&order=ASC&limit={}",
+        address,
+        PublicRoute::Blocks.template(),
+        height,
+        limit
     ))
     .await
 }
 
 pub async fn chunk_endpoint_request(address: &str) -> reqwest::Response {
-    client_request(&format!("{}{}", address, "/v1/chunk/ledger/0/0")).await
+    client_request(&format!(
+        "{}{}",
+        address,
+        PublicRoute::chunk_by_ledger_offset(0, 0)
+    ))
+    .await
 }
 
 pub async fn network_config_endpoint_request(address: &str) -> reqwest::Response {
@@ -93,35 +102,13 @@ pub async fn fetch_genesis_commitments(
 #[tracing::instrument(level = "trace", skip_all, fields(peer.address = %peer, tx.id = %txn_id))]
 pub async fn fetch_txn(
     peer: &SocketAddr,
-    client: &reqwest::Client,
+    api_client: &IrysApiClient,
     txn_id: H256,
 ) -> Option<IrysTransactionResponse> {
-    let url = format!("http://{}/v1/tx/{}", peer, txn_id);
-
-    match client.get(&url).send().await {
-        Ok(response) => match response.error_for_status() {
-            Ok(ok) => match ok.json::<IrysTransactionResponse>().await {
-                Ok(txn) => Some(txn),
-                Err(e) => {
-                    let msg = format!("Error reading body from {}: {}", url, e);
-                    warn!(msg);
-                    metrics::record_peer_fetch_error("txn_body_parse");
-                    None
-                }
-            },
-            Err(e) => {
-                let msg = format!(
-                    "Non-success from {}: {}",
-                    url,
-                    e.status().unwrap_or_default()
-                );
-                warn!(msg);
-                metrics::record_peer_fetch_error("txn_http_error");
-                None
-            }
-        },
-        Err(e) => {
-            warn!("Request to {} failed: {}", &url, e);
+    match api_client.get_transaction(*peer, txn_id).await {
+        Ok(transaction) => Some(transaction),
+        Err(error) => {
+            warn!("Failed to fetch transaction {txn_id} from {peer}: {error}");
             metrics::record_peer_fetch_error("txn_request_failed");
             None
         }
@@ -135,7 +122,11 @@ pub async fn fetch_block(
     api_client: &IrysApiClient,
     block_index_item: &BlockIndexItem,
 ) -> Option<IrysBlockHeader> {
-    let url = format!("http://{}/v1/block/{}", peer, block_index_item.block_hash);
+    let url = format!(
+        "http://{}{}",
+        peer,
+        PublicRoute::block(&block_index_item.block_hash.to_string())
+    );
     match api_client
         .get_block_by_hash(*peer, block_index_item.block_hash, false)
         .await

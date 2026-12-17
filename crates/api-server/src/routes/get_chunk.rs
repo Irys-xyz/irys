@@ -10,6 +10,7 @@ use serde::Deserialize;
 use tracing::debug;
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LedgerChunkApiPath {
     ledger_id: u32,
     ledger_offset: u64,
@@ -45,6 +46,7 @@ pub async fn get_chunk_by_ledger_offset(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DataCommitmentChunkApiPath {
     ledger_id: u32,
     data_commitment: String,
@@ -115,7 +117,7 @@ mod tests {
             })))
         }
         let app = test::init_service(App::new().route(
-            "/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}",
+            "/chunks/data-commitment/{ledgerId}/{dataCommitment}/{offset}",
             web::get().to(handler),
         ))
         .await;
@@ -127,14 +129,14 @@ mod tests {
     #[actix_web::test]
     async fn commitment_path_is_ok_for_a_known_commitment() {
         let known = H256::repeat_byte(1).0.to_base58();
-        let uri = format!("/chunk/data-commitment/1/{known}/0");
+        let uri = format!("/chunks/data-commitment/1/{known}/0");
         assert_eq!(commitment_status(&uri).await, StatusCode::OK);
     }
 
     #[actix_web::test]
     async fn unknown_commitment_is_not_found() {
         let unknown = H256::repeat_byte(2).0.to_base58();
-        let uri = format!("/chunk/data-commitment/1/{unknown}/0");
+        let uri = format!("/chunks/data-commitment/1/{unknown}/0");
         assert_eq!(commitment_status(&uri).await, StatusCode::NOT_FOUND);
     }
 
@@ -145,7 +147,7 @@ mod tests {
             assert_eq!(error.status_code(), StatusCode::BAD_REQUEST, "{malformed}");
         }
         assert_eq!(
-            commitment_status("/chunk/data-commitment/1/abc/0").await,
+            commitment_status("/chunks/data-commitment/1/abc/0").await,
             StatusCode::BAD_REQUEST
         );
     }

@@ -2,79 +2,330 @@ use crate::{
     ApiState,
     error::ApiError,
     extract::{Json, Query},
+    pagination::{decode_cursor, encode_cursor},
 };
 use actix_web::web;
-use irys_types::{BlockIndexItem, BlockIndexQuery};
+use irys_types::{BlockIndexItem, BlockIndexQuery, H256, LedgerIndexItem, string_u64};
+use serde::{Deserialize, Serialize};
 
-/// Maximum number of blocks that can be requested in a single query.
-///
-/// A hard limit protects the API from requests that would otherwise
-/// require the server to iterate over a very large range of blocks,
-/// potentially leading to excessive memory usage or denial of service.
-const MAX_BLOCK_INDEX_QUERY_LIMIT: usize = 1_000;
-const DEFAULT_BLOCK_INDEX_QUERY_LIMIT: usize = 100;
+const MAX_BLOCK_INDEX_QUERY_LIMIT: u32 = 1_000;
+const DEFAULT_BLOCK_INDEX_QUERY_LIMIT: u32 = 100;
+const BLOCK_CURSOR_VERSION: u8 = 1;
 
-fn resolve_limit(limit: usize) -> Result<usize, ApiError> {
-    let effective = if limit == 0 {
-        DEFAULT_BLOCK_INDEX_QUERY_LIMIT
-    } else {
-        limit
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BlockOrder {
+    Asc,
+    #[default]
+    Desc,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BlocksQuery {
+    pub from_height: Option<u64>,
+    #[serde(default)]
+    pub order: BlockOrder,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BlockCursor {
+    version: u8,
+    order: BlockOrder,
+    from_height: Option<u64>,
+    #[serde(with = "string_u64")]
+    last_height: u64,
+    last_hash: H256,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockIndexEntry {
+    #[serde(with = "string_u64")]
+    pub height: u64,
+    pub block_hash: H256,
+    pub num_ledgers: u8,
+    pub ledgers: Vec<LedgerIndexEntry>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerIndexEntry {
+    #[serde(with = "string_u64")]
+    pub total_chunks: u64,
+    pub tx_root: H256,
+    pub ledger_id: u32,
+}
+
+impl BlockIndexEntry {
+    fn from_domain(height: u64, item: BlockIndexItem) -> Self {
+        Self {
+            height,
+            block_hash: item.block_hash,
+            num_ledgers: item.num_ledgers,
+            ledgers: item
+                .ledgers
+                .into_iter()
+                .map(LedgerIndexEntry::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<LedgerIndexItem> for LedgerIndexEntry {
+    fn from(item: LedgerIndexItem) -> Self {
+        Self {
+            total_chunks: item.total_chunks,
+            tx_root: item.tx_root,
+            ledger_id: item.ledger.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlocksPage {
+    pub items: Vec<BlockIndexEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+pub async fn blocks_route(
+    state: web::Data<ApiState>,
+    query: Query<BlocksQuery>,
+) -> Result<Json<BlocksPage>, ApiError> {
+    let query = query.into_inner();
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_BLOCK_INDEX_QUERY_LIMIT)
+        .clamp(1, MAX_BLOCK_INDEX_QUERY_LIMIT);
+    let block_index = state.block_index.read();
+    let latest = block_index
+        .try_latest_item()
+        .map_err(|error| ApiError::Internal {
+            err: format!("failed to read latest block index item: {error:#}"),
+        })?;
+    build_page(&query, limit, latest, |height| block_index.get_item(height)).map(Json)
+}
+
+fn build_page(
+    query: &BlocksQuery,
+    limit: u32,
+    latest: Option<(u64, BlockIndexItem)>,
+    mut item_at: impl FnMut(u64) -> Option<BlockIndexItem>,
+) -> Result<BlocksPage, ApiError> {
+    let Some((latest_height, _)) = latest else {
+        return Ok(BlocksPage {
+            items: Vec::new(),
+            next_cursor: None,
+        });
     };
 
-    if effective > MAX_BLOCK_INDEX_QUERY_LIMIT {
-        return Err(ApiError::RangeTooLarge {
-            err: format!("limit exceeds maximum allowed value of {MAX_BLOCK_INDEX_QUERY_LIMIT}"),
-            limit: MAX_BLOCK_INDEX_QUERY_LIMIT as u64,
+    let start = if let Some(cursor) = query.cursor.as_deref() {
+        let cursor: BlockCursor = decode_cursor(cursor)?;
+        if cursor.version != BLOCK_CURSOR_VERSION
+            || cursor.order != query.order
+            || cursor.from_height != query.from_height
+        {
+            return Err(ApiError::CursorInvalid {
+                err: "cursor does not match the query".to_owned(),
+            });
+        }
+        let current = item_at(cursor.last_height).ok_or_else(|| ApiError::CursorExpired {
+            err: "cursor block is no longer indexed".to_owned(),
+        })?;
+        if current.block_hash != cursor.last_hash {
+            return Err(ApiError::CursorExpired {
+                err: "cursor block was replaced".to_owned(),
+            });
+        }
+        match query.order {
+            BlockOrder::Asc => cursor.last_height.checked_add(1),
+            BlockOrder::Desc => cursor.last_height.checked_sub(1),
+        }
+    } else {
+        match query.order {
+            BlockOrder::Asc => Some(query.from_height.unwrap_or(0)),
+            BlockOrder::Desc => Some(
+                query
+                    .from_height
+                    .unwrap_or(latest_height)
+                    .min(latest_height),
+            ),
+        }
+    };
+
+    let Some(mut height) = start else {
+        return Ok(BlocksPage {
+            items: Vec::new(),
+            next_cursor: None,
+        });
+    };
+    if query.order == BlockOrder::Asc && height > latest_height {
+        return Ok(BlocksPage {
+            items: Vec::new(),
+            next_cursor: None,
         });
     }
 
+    let capacity = usize::try_from(limit).map_err(|error| ApiError::Internal {
+        err: format!("block page limit conversion failed: {error}"),
+    })?;
+    let mut items = Vec::with_capacity(capacity);
+    while items.len() < capacity {
+        let Some(item) = item_at(height) else {
+            break;
+        };
+        items.push(BlockIndexEntry::from_domain(height, item));
+        let next = match query.order {
+            BlockOrder::Asc if height < latest_height => height.checked_add(1),
+            BlockOrder::Desc => height.checked_sub(1),
+            BlockOrder::Asc => None,
+        };
+        let Some(next) = next else {
+            break;
+        };
+        height = next;
+    }
+
+    let next_height = items.last().and_then(|last| match query.order {
+        BlockOrder::Asc if last.height < latest_height => last.height.checked_add(1),
+        BlockOrder::Desc => last.height.checked_sub(1),
+        BlockOrder::Asc => None,
+    });
+    let has_more = next_height.is_some_and(|height| item_at(height).is_some());
+    let next_cursor = if has_more {
+        let last = items.last().ok_or_else(|| ApiError::Internal {
+            err: "non-empty block page lost its last item".to_owned(),
+        })?;
+        Some(encode_cursor(&BlockCursor {
+            version: BLOCK_CURSOR_VERSION,
+            order: query.order,
+            from_height: query.from_height,
+            last_height: last.height,
+            last_hash: last.block_hash,
+        })?)
+    } else {
+        None
+    };
+
+    Ok(BlocksPage { items, next_cursor })
+}
+
+fn resolve_legacy_limit(limit: usize) -> Result<usize, ApiError> {
+    let effective = if limit == 0 {
+        usize::try_from(DEFAULT_BLOCK_INDEX_QUERY_LIMIT).unwrap_or(100)
+    } else {
+        limit
+    };
+    let maximum = usize::try_from(MAX_BLOCK_INDEX_QUERY_LIMIT).unwrap_or(1_000);
+    if effective > maximum {
+        return Err(ApiError::RangeTooLarge {
+            err: format!("limit exceeds maximum allowed value of {maximum}"),
+            limit: u64::from(MAX_BLOCK_INDEX_QUERY_LIMIT),
+        });
+    }
     Ok(effective)
 }
 
-pub async fn block_index_route(
+pub(crate) async fn legacy_block_index_route(
     state: web::Data<ApiState>,
     query: Query<BlockIndexQuery>,
 ) -> Result<Json<Vec<BlockIndexItem>>, ApiError> {
-    let limit = resolve_limit(query.limit)?;
-    let height = query.height;
-
-    // Clone only the requested range while holding the read lock briefly
-    let requested_blocks = state.block_index.read().get_range(height as u64, limit);
-
-    Ok(Json(requested_blocks))
+    let limit = resolve_legacy_limit(query.limit)?;
+    Ok(Json(
+        state
+            .block_index
+            .read()
+            .get_range(query.height as u64, limit),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rstest::rstest;
 
-    #[rstest]
-    #[case(0, Ok(DEFAULT_BLOCK_INDEX_QUERY_LIMIT))]
-    #[case(1, Ok(1))]
-    #[case(999, Ok(999))]
-    #[case(1_000, Ok(1_000))]
-    #[case(1_001, Err(()))]
-    #[case(usize::MAX, Err(()))]
-    fn resolve_limit_boundary_cases(#[case] input: usize, #[case] expected: Result<usize, ()>) {
-        let result = resolve_limit(input);
-        match expected {
-            Ok(v) => assert_eq!(result.unwrap(), v),
-            Err(()) => assert!(result.is_err()),
+    fn item(height: u64) -> BlockIndexItem {
+        BlockIndexItem {
+            block_hash: H256::from_low_u64_be(height + 1),
+            ..Default::default()
         }
     }
 
-    mod resolve_limit_proptest {
-        use super::*;
-        use proptest::prelude::*;
+    fn page(
+        query: &BlocksQuery,
+        limit: u32,
+        indexed: &[BlockIndexItem],
+    ) -> Result<BlocksPage, ApiError> {
+        let latest = indexed.last().cloned().map(|item| {
+            let height = u64::try_from(indexed.len() - 1).expect("test index height");
+            (height, item)
+        });
+        build_page(query, limit, latest, |height| {
+            usize::try_from(height)
+                .ok()
+                .and_then(|height| indexed.get(height))
+                .cloned()
+        })
+    }
 
-        proptest! {
-            #[test]
-            fn result_in_valid_range(limit in 0_usize..=MAX_BLOCK_INDEX_QUERY_LIMIT) {
-                let result = resolve_limit(limit).unwrap();
-                prop_assert!(result >= 1);
-                prop_assert!(result <= MAX_BLOCK_INDEX_QUERY_LIMIT);
-            }
-        }
+    #[test]
+    fn blocks_page_orders_and_bounds() {
+        let indexed: Vec<_> = (0..5).map(item).collect();
+        let desc = page(&BlocksQuery::default(), 2, &indexed).expect("desc page");
+        assert_eq!(
+            desc.items
+                .iter()
+                .map(|item| item.height)
+                .collect::<Vec<_>>(),
+            [4, 3]
+        );
+        assert!(desc.next_cursor.is_some());
+
+        let asc = page(
+            &BlocksQuery {
+                from_height: Some(1),
+                order: BlockOrder::Asc,
+                ..Default::default()
+            },
+            10,
+            &indexed,
+        )
+        .expect("asc page");
+        assert_eq!(
+            asc.items.iter().map(|item| item.height).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert!(asc.next_cursor.is_none());
+
+        let past_end = page(
+            &BlocksQuery {
+                from_height: Some(9),
+                order: BlockOrder::Asc,
+                ..Default::default()
+            },
+            2,
+            &indexed,
+        )
+        .expect("past end");
+        assert!(past_end.items.is_empty());
+    }
+
+    #[test]
+    fn cursor_expires_after_index_truncation() {
+        let indexed: Vec<_> = (0..5).map(item).collect();
+        let first = page(&BlocksQuery::default(), 2, &indexed).expect("first page");
+        let query = BlocksQuery {
+            cursor: first.next_cursor,
+            ..Default::default()
+        };
+        let truncated = &indexed[..3];
+        assert!(matches!(
+            page(&query, 2, truncated),
+            Err(ApiError::CursorExpired { .. })
+        ));
     }
 }

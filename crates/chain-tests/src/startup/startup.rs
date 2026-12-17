@@ -49,7 +49,7 @@ async fn slow_heavy_test_cold_restart_resumes_chain_and_reth_from_block_index() 
         .wait_for_idle(Some(Duration::from_secs(10)))
         .await?;
 
-    // Verify HTTP `/v1/info` is up and post a Publish tx via `/v1/tx`
+    // Verify HTTP `/v1/info` is up and post a Publish tx via `/v1/txs`.
     let http_url = format!(
         "http://127.0.0.1:{}",
         ctx.node_ctx.config.node_config.http.bind_port
@@ -70,11 +70,11 @@ async fn slow_heavy_test_cold_restart_resumes_chain_and_reth_from_block_index() 
     )?;
     let tx = account1.sign_transaction(tx)?;
     let post_resp = client
-        .post(format!("{http_url}/v1/tx"))
+        .post(format!("{http_url}/v1/txs"))
         .json(&tx.header)
         .send()
         .await?;
-    assert_eq!(post_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(post_resp.status(), reqwest::StatusCode::NO_CONTENT);
     ctx.wait_for_mempool(tx.header.id, WAIT_SECS as usize)
         .await?;
 

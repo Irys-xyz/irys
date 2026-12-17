@@ -422,8 +422,8 @@ async fn wait_for_required_coverage(
         let assigned_slots_ready = coverage.assignees_required == 0
             || (!coverage.assigned_slots.is_empty()
                 && coverage.assigned_slots.iter().all(|slot| {
-                    let required = coverage.assignees_required.min(slot.assignees.len() as u64);
-                    slot.proofs.len() as u64 >= required
+                    let required = (coverage.assignees_required as usize).min(slot.assignees.len());
+                    slot.proofs.len() >= required
                 }));
         if coverage.lowest_chunk_coverage >= coverage.required && assigned_slots_ready {
             return Ok(());

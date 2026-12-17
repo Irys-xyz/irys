@@ -102,12 +102,12 @@ async fn heavy_epoch_pruning_keeps_bodies_on_a_live_publish_slot() -> eyre::Resu
 
     // post data tx
     let resp = client
-        .post(format!("{}/v1/tx", http_url))
+        .post(format!("{}/v1/txs", http_url))
         .json(&tx.header)
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
 
     node.mine_block().await?;
     assert_eq!(node.get_canonical_chain_height().await, 2_u64);
@@ -116,13 +116,13 @@ async fn heavy_epoch_pruning_keeps_bodies_on_a_live_publish_slot() -> eyre::Resu
     for chunk in tx.data_chunks()? {
         // Make a POST request with JSON payload
         let resp = client
-            .post(format!("{}/v1/chunk", http_url))
+            .post(format!("{}/v1/chunks", http_url))
             .json(&chunk)
             .send()
             .await
             .unwrap();
 
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
     }
 
     let expected_cached =
@@ -222,7 +222,7 @@ async fn heavy_epoch_pruning_keeps_bodies_on_a_live_publish_slot() -> eyre::Resu
     // make sure we can read the chunks after migration
     let chunk_res = client
         .get(format!(
-            "{}/v1/chunk/ledger/{}/{}",
+            "{}/v1/chunks/ledger/{}/{}",
             http_url,
             DataLedger::Publish as usize,
             0_u64,

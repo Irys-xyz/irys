@@ -1,19 +1,21 @@
-use crate::ApiState;
-use actix_web::{HttpResponse, http::header::ContentType, web};
+use crate::{ApiState, error::ApiError};
+use actix_web::{HttpResponse, web};
 use irys_types::BlockHash;
 use serde::{Deserialize, Serialize};
 
-pub async fn anchor_route(state: web::Data<ApiState>) -> HttpResponse {
-    if let Some(tip) = { state.block_index.read().get_latest_item() } {
-        let resp = AnchorResponse {
-            block_hash: tip.block_hash,
-        };
-        HttpResponse::Ok()
-            .content_type(ContentType::json())
-            .body(serde_json::to_string(&resp).unwrap())
-    } else {
-        HttpResponse::NoContent().finish()
-    }
+pub async fn anchor_route(state: web::Data<ApiState>) -> Result<HttpResponse, ApiError> {
+    let tip = state
+        .block_index
+        .read()
+        .try_latest_item()
+        .map_err(|error| ApiError::Internal {
+            err: format!("failed to read anchor: {error:#}"),
+        })?
+        .ok_or(ApiError::EmptyCanonicalChain)?
+        .1;
+    Ok(HttpResponse::Ok().json(AnchorResponse {
+        block_hash: tip.block_hash,
+    }))
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

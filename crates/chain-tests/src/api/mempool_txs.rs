@@ -197,14 +197,14 @@ async fn test_mempool_txs_lifecycle_and_mixed_paging() -> eyre::Result<()> {
         "mixed paging must not omit/dup commitment txs"
     );
 
-    // 4. Invalid cursor → 400; GET /v1/tx/{tx_id} succeeds for a listed pending id.
+    // 4. Invalid cursor → 400; GET /v1/txs/{tx_id} succeeds for a listed pending id.
     let bad = client
         .get(format!("{base}/v1/mempool/txs?cursor=not-a-valid-cursor"))
         .send()
         .await?;
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    let tx_resp = client.get(format!("{base}/v1/tx/{tx_id}")).send().await?;
+    let tx_resp = client.get(format!("{base}/v1/txs/{tx_id}")).send().await?;
     assert_eq!(tx_resp.status(), StatusCode::OK);
     let fetched: IrysTransactionResponse = tx_resp.json().await?;
     match fetched {

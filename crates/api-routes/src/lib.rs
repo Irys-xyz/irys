@@ -1,4 +1,8 @@
 //! The one place the node's HTTP route layout is written down.
+#![expect(
+    non_snake_case,
+    reason = "path parameter names are camelCase on the wire"
+)]
 
 pub mod problem;
 
@@ -159,18 +163,18 @@ routes! {
         InfoRoot => "/v1/" { Get };
         Info => "/v1/info" { Get = "getNodeInfo" };
         Ready => "/v1/ready" { Get = "getReady" };
-        Block => "/v1/block/{block_tag}" { Get = "getBlock" }, fn block(block_tag: &str);
-        BlockFull => "/v1/block/{block_tag}/full" { Get = "getBlockFull" }, fn block_full(block_tag: &str);
-        BlockIndex => "/v1/block-index" { Get = "getBlockIndex" };
+        Block => "/v1/blocks/{block}" { Get = "getBlock" }, fn block(block: &str);
+        BlockFull => "/v1/blocks/{block}/full" { Get = "getBlockFull" }, fn block_full(block: &str);
+        Blocks => "/v1/blocks" { Get = "getBlocks" };
         BlockTreeForks => "/v1/block-tree/forks" { Get = "getBlockTreeForks" };
-        CommitmentTx => "/v1/commitment-tx" { Post = "submitCommitmentTx" };
-        Chunk => "/v1/chunk" { Post = "submitChunk" };
-        ChunkByDataCommitmentOffset => "/v1/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}"
+        CommitmentTx => "/v1/commitment-txs" { Post = "submitCommitmentTx" };
+        Chunk => "/v1/chunks" { Post = "submitChunk" };
+        ChunkByDataCommitmentOffset => "/v1/chunks/data-commitment/{ledgerId}/{dataCommitment}/{offset}"
             { Get = "getChunkByDataCommitmentOffset" },
-            fn chunk_by_data_commitment_offset(ledger_id: u32, data_commitment: &str, offset: u64);
-        ChunkByLedgerOffset => "/v1/chunk/ledger/{ledger_id}/{ledger_offset}"
+            fn chunk_by_data_commitment_offset(ledgerId: u32, dataCommitment: &str, offset: u64);
+        ChunkByLedgerOffset => "/v1/chunks/ledger/{ledgerId}/{ledgerOffset}"
             { Get = "getChunkByLedgerOffset" },
-            fn chunk_by_ledger_offset(ledger_id: u32, ledger_offset: u64);
+            fn chunk_by_ledger_offset(ledgerId: u32, ledgerOffset: u64);
         ExecutionRpc => "/v1/execution-rpc" { Post = "executionRpc" },
             passthrough = "the reth JSON-RPC response is forwarded unchanged";
         Genesis => "/v1/genesis" { Get = "getGenesis" };
@@ -178,25 +182,25 @@ routes! {
         PeerList => "/v1/peer-list" { Get = "getPeerList" };
         NetworkPeers => "/v1/network/peers" { Get = "getNetworkPeers" };
         Tip => "/v1/tip" { Get = "getTip" };
-        PriceStake => "/v1/price/commitment/stake" { Get = "getStakePrice" };
-        PriceUnstake => "/v1/price/commitment/unstake" { Get = "getUnstakePrice" };
-        PricePledge => "/v1/price/commitment/pledge/{user_address}"
-            { Get = "getPledgePrice" }, fn price_pledge(user_address: &str);
-        PriceUnpledge => "/v1/price/commitment/unpledge/{user_address}"
-            { Get = "getUnpledgePrice" }, fn price_unpledge(user_address: &str);
-        Price => "/v1/price/{ledger}/{size}" { Get = "getPrice" },
-            fn price(ledger: u32, size: u64);
-        Tx => "/v1/tx" { Post = "submitTx" };
-        TxById => "/v1/tx/{tx_id}" { Get = "getTx" }, fn tx_by_id(tx_id: &str);
-        TxStatus => "/v1/tx/{tx_id}/status" { Get = "getTxStatus" }, fn tx_status(tx_id: &str);
-        TxPromotionStatus => "/v1/tx/{tx_id}/promotion-status" { Get = "getTxPromotionStatus" },
-            fn tx_promotion_status(tx_id: &str);
-        TxIngressStatus => "/v1/tx/{tx_id}/ingress-status" { Get = "getTxIngressStatus" },
-            fn tx_ingress_status(tx_id: &str);
-        TxLocalDataStartOffset => "/v1/tx/{tx_id}/local/data-start-offset"
-            { Get = "getTxLocalDataStartOffset" }, fn tx_local_data_start_offset(tx_id: &str);
+        PriceStake => "/v1/prices/commitment/stake" { Get = "getStakePrice" };
+        PriceUnstake => "/v1/prices/commitment/unstake" { Get = "getUnstakePrice" };
+        PricePledge => "/v1/prices/commitment/pledge/{userAddress}"
+            { Get = "getPledgePrice" }, fn price_pledge(userAddress: &str);
+        PriceUnpledge => "/v1/prices/commitment/unpledge/{userAddress}"
+            { Get = "getUnpledgePrice" }, fn price_unpledge(userAddress: &str);
+        Price => "/v1/prices/{ledgerId}/{size}" { Get = "getPrice" },
+            fn price(ledgerId: u32, size: u64);
+        Tx => "/v1/txs" { Post = "submitTx" };
+        TxById => "/v1/txs/{txId}" { Get = "getTx" }, fn tx_by_id(txId: &str);
+        TxStatus => "/v1/txs/{txId}/status" { Get = "getTxStatus" }, fn tx_status(txId: &str);
+        TxPromotionStatus => "/v1/txs/{txId}/promotion-status" { Get = "getTxPromotionStatus" },
+            fn tx_promotion_status(txId: &str);
+        TxIngressStatus => "/v1/txs/{txId}/ingress-status" { Get = "getTxIngressStatus" },
+            fn tx_ingress_status(txId: &str);
+        TxLocalDataStartOffset => "/v1/txs/{txId}/local/data-start-offset"
+            { Get = "getTxLocalDataStartOffset" }, fn tx_local_data_start_offset(txId: &str);
         Anchor => "/v1/anchor" { Get = "getAnchor" };
-        Balance => "/v1/balance/{address}" { Get = "getBalance" }, fn balance(address: &str);
+        Balance => "/v1/balances/{address}" { Get = "getBalance" }, fn balance(address: &str);
         LedgerSubmitSummary => "/v1/ledger/submit/{miner_address}/summary"
             { Get = "getSubmitSummary" }, fn ledger_submit_summary(miner_address: &str);
         LedgerPublishSummary => "/v1/ledger/publish/{miner_address}/summary"
@@ -243,6 +247,22 @@ routes! {
 }
 
 routes! {
+    /// Compatibility routes for callers of the previous release.
+    pub enum LegacyRoute {
+        Block => "/v1/block/{block}" { Get };
+        BlockFull => "/v1/block/{block}/full" { Get };
+        BlockIndex => "/v1/block-index" { Get };
+        Tx => "/v1/tx" { Post };
+        TxById => "/v1/tx/{txId}" { Get };
+        TxStatus => "/v1/tx/{txId}/status" { Get };
+        TxPromotionStatus => "/v1/tx/{txId}/promotion-status" { Get };
+        TxLocalDataStartOffset => "/v1/tx/{txId}/local/data-start-offset" { Get };
+        Chunk => "/v1/chunk" { Post };
+        Price => "/v1/price/{ledgerId}/{size}" { Get };
+    }
+}
+
+routes! {
     /// Routes mounted only when the internal API is enabled.
     pub enum InternalRoute {
         BlocksStream => "/internal/blocks/stream" { Get },
@@ -258,7 +278,7 @@ routes! {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{InternalRoute, Method, PublicRoute, Route};
+    use super::{InternalRoute, LegacyRoute, Method, PublicRoute, Route};
 
     fn assert_surface<R: Route>(routes: &[R]) {
         let templates: BTreeSet<_> = routes.iter().map(|route| route.template()).collect();
@@ -306,6 +326,17 @@ mod tests {
             InternalRoute::BlocksStream.head_exempt(),
             Some("the response is an unbounded event stream")
         );
+    }
+
+    #[test]
+    fn legacy_route_catalog_is_well_formed() {
+        assert_surface(LegacyRoute::ALL);
+        assert!(LegacyRoute::ALL.iter().all(|route| {
+            route
+                .methods()
+                .iter()
+                .all(|method| route.operation_id(*method).is_none())
+        }));
     }
 
     #[test]

@@ -418,10 +418,11 @@ impl ChunkFetcher for HttpChunkFetcher {
         api_addr: SocketAddr,
         timeout: Duration,
     ) -> Result<ChunkFormat, ChunkFetchError> {
-        let url = format!(
-            "http://{}/v1/chunk/ledger/{}/{}",
-            api_addr, self.ledger_id, ledger_chunk_offset
+        let path = irys_api_routes::PublicRoute::chunk_by_ledger_offset(
+            self.ledger_id,
+            ledger_chunk_offset.into(),
         );
+        let url = format!("http://{api_addr}{path}");
         self.get_chunk_json(url, timeout, format!("ledger_offset={ledger_chunk_offset}"))
             .await
     }
@@ -434,10 +435,12 @@ impl ChunkFetcher for HttpChunkFetcher {
         timeout: Duration,
     ) -> Result<ChunkFormat, ChunkFetchError> {
         // Non-assignee proof generators serve from cache via this route (PR1).
-        let url = format!(
-            "http://{}/v1/chunk/data-commitment/{}/{}/{}",
-            api_addr, self.ledger_id, data_commitment, *tx_offset
+        let path = irys_api_routes::PublicRoute::chunk_by_data_commitment_offset(
+            self.ledger_id,
+            &data_commitment.to_string(),
+            u64::from(*tx_offset),
         );
+        let url = format!("http://{api_addr}{path}");
         self.get_chunk_json(
             url,
             timeout,

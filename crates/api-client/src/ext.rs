@@ -1,5 +1,6 @@
 use crate::{ApiClient, IrysApiClient, Method};
 use eyre::OptionExt as _;
+use irys_api_routes::PublicRoute;
 pub use irys_api_server::routes::block::BlockParam;
 use irys_api_server::routes::{
     anchor::AnchorResponse,
@@ -76,10 +77,11 @@ impl ApiClientExt for IrysApiClient {
         param: BlockParam,
     ) -> eyre::Result<CombinedBlockHeader> {
         let r = self
-            .make_request::<CombinedBlockHeader, _>(
+            .make_request_with_fallback::<CombinedBlockHeader, _>(
                 peer,
                 Method::GET,
-                &format!("/block/{param}"),
+                &PublicRoute::block(&param.to_string()),
+                &format!("/v1/block/{param}"),
                 None::<&()>,
             )
             .await?;
@@ -89,7 +91,13 @@ impl ApiClientExt for IrysApiClient {
     async fn upload_chunks(&self, peer: SocketAddr, tx: &DataTransaction) -> eyre::Result<()> {
         for chunk in tx.data_chunks()? {
             let _response = self
-                .make_request::<(), _>(peer, Method::POST, "/chunk", Some(&chunk))
+                .make_request_with_fallback::<(), _>(
+                    peer,
+                    Method::POST,
+                    PublicRoute::Chunk.template(),
+                    "/v1/chunk",
+                    Some(&chunk),
+                )
                 .await?;
         }
 
@@ -114,7 +122,13 @@ impl ApiClientExt for IrysApiClient {
             };
             let now = Instant::now();
             let _response = self
-                .make_request::<(), _>(peer, Method::POST, "/chunk", Some(&unpacked_chunk))
+                .make_request_with_fallback::<(), _>(
+                    peer,
+                    Method::POST,
+                    PublicRoute::Chunk.template(),
+                    "/v1/chunk",
+                    Some(&unpacked_chunk),
+                )
                 .await?;
             debug!("Uploading chunk {} took {:.3?}", idx, now.elapsed());
         }
@@ -130,10 +144,11 @@ impl ApiClientExt for IrysApiClient {
     ) -> eyre::Result<()> {
         for _i in 0..attempts {
             let status = self
-                .make_request::<PromotionStatus, _>(
+                .make_request_with_fallback::<PromotionStatus, _>(
                     peer,
                     Method::GET,
-                    &format!("/tx/{tx_id}/promotion-status"),
+                    &PublicRoute::tx_promotion_status(&tx_id.to_string()),
+                    &format!("/v1/tx/{tx_id}/promotion-status"),
                     None::<&()>,
                 )
                 .await?;
@@ -161,7 +176,7 @@ impl ApiClientExt for IrysApiClient {
         self.make_request(
             peer,
             Method::GET,
-            &format!("/tx/{tx_id}/ingress-status"),
+            &PublicRoute::tx_ingress_status(&tx_id.to_string()),
             None::<&()>,
         )
         .await
@@ -175,10 +190,11 @@ impl ApiClientExt for IrysApiClient {
     ) -> eyre::Result<PriceInfo> {
         let ledger_id = u32::from(ledger);
         let response = self
-            .make_request(
+            .make_request_with_fallback(
                 peer,
                 Method::GET,
-                &format!("/price/{ledger_id}/{data_size}"),
+                &PublicRoute::price(ledger_id, data_size),
+                &format!("/v1/price/{ledger_id}/{data_size}"),
                 None::<&()>,
             )
             .await?;
@@ -196,7 +212,11 @@ impl ApiClientExt for IrysApiClient {
         self.make_request(
             peer,
             Method::GET,
-            &format!("/chunk/data-commitment/{ledger_num}/{data_commitment}/{offset}"),
+            &PublicRoute::chunk_by_data_commitment_offset(
+                ledger_num,
+                &data_commitment.to_string(),
+                u64::from(offset),
+            ),
             None::<&()>,
         )
         .await?
@@ -205,7 +225,12 @@ impl ApiClientExt for IrysApiClient {
 
     async fn get_anchor(&self, peer: SocketAddr) -> eyre::Result<BlockHash> {
         Ok(self
-            .make_request::<AnchorResponse, _>(peer, Method::GET, "/anchor", None::<&()>)
+            .make_request::<AnchorResponse, _>(
+                peer,
+                Method::GET,
+                PublicRoute::Anchor.template(),
+                None::<&()>,
+            )
             .await?
             .ok_or_eyre("Unable to fetch anchor")?
             .block_hash)

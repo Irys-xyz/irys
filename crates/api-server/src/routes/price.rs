@@ -18,9 +18,23 @@ use crate::{
 pub struct PriceInfo {
     pub perm_fee: U256,
     pub term_fee: U256,
+    #[serde(rename = "ledgerId", alias = "ledger")]
     pub ledger: u32,
     #[serde(with = "string_u64")]
     pub bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PricePath {
+    ledger_id: u32,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserAddressPath {
+    user_address: IrysAddress,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -39,10 +53,41 @@ pub struct CommitmentPriceInfo {
 }
 
 pub async fn get_price(
-    path: Path<(u32, u64)>,
+    path: Path<PricePath>,
     state: web::Data<ApiState>,
 ) -> Result<HttpResponse, ApiError> {
-    let (ledger, bytes_to_store) = path.into_inner();
+    let quote = calculate_price(path.ledger_id, path.size, &state)?;
+    Ok(HttpResponse::Ok().json(quote))
+}
+
+pub(crate) async fn get_legacy_price(
+    path: Path<PricePath>,
+    state: web::Data<ApiState>,
+) -> Result<HttpResponse, ApiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyPriceInfo {
+        perm_fee: U256,
+        term_fee: U256,
+        ledger: u32,
+        #[serde(with = "string_u64")]
+        bytes: u64,
+    }
+
+    let quote = calculate_price(path.ledger_id, path.size, &state)?;
+    Ok(HttpResponse::Ok().json(LegacyPriceInfo {
+        perm_fee: quote.perm_fee,
+        term_fee: quote.term_fee,
+        ledger: quote.ledger,
+        bytes: quote.bytes,
+    }))
+}
+
+fn calculate_price(
+    ledger: u32,
+    bytes_to_store: u64,
+    state: &ApiState,
+) -> Result<PriceInfo, ApiError> {
     let chunk_size = state.config.consensus.chunk_size;
 
     // Convert ledger to enum, or bail out with an HTTP 400
@@ -141,12 +186,12 @@ pub async fn get_price(
                     err: format!("failed to calculate perm fee: {e:?}"),
                 })?;
 
-            Ok(HttpResponse::Ok().json(PriceInfo {
+            Ok(PriceInfo {
                 perm_fee: total_perm_cost.amount,
                 term_fee,
                 ledger,
                 bytes: bytes_to_store,
-            }))
+            })
         }
         DataLedger::Submit => Err(ApiError::InvalidLedger {
             err: "Submit ledger is not user-targetable".to_owned(),
@@ -208,12 +253,12 @@ pub async fn get_price(
                     err: format!("failed to calculate term fee: {e:?}"),
                 })?;
 
-            Ok(HttpResponse::Ok().json(PriceInfo {
+            Ok(PriceInfo {
                 perm_fee: U256::from(0),
                 term_fee,
                 ledger,
                 bytes: bytes_to_store,
-            }))
+            })
         }
     }
 }
@@ -243,10 +288,10 @@ pub async fn get_unstake_price(state: web::Data<ApiState>) -> ActixResult<HttpRe
 }
 
 pub async fn get_pledge_price(
-    address: Path<IrysAddress>,
+    address: Path<UserAddressPath>,
     state: web::Data<ApiState>,
 ) -> ActixResult<HttpResponse> {
-    let user_address = address.into_inner();
+    let user_address = address.user_address;
 
     // Use the MempoolPledgeProvider to get accurate pledge count
     let pledge_count = state
@@ -271,10 +316,10 @@ pub async fn get_pledge_price(
 }
 
 pub async fn get_unpledge_price(
-    address: Path<IrysAddress>,
+    address: Path<UserAddressPath>,
     state: web::Data<ApiState>,
 ) -> ActixResult<HttpResponse> {
-    let user_address = address.into_inner();
+    let user_address = address.user_address;
 
     // Use the MempoolPledgeProvider to get accurate pledge count
     let pledge_count = state

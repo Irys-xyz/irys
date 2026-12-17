@@ -57,7 +57,7 @@ async fn post_chunk_claiming(
         tx_offset,
     };
     let url = format!(
-        "{}/v1/chunk",
+        "{}/v1/chunks",
         node.node_ctx.config.node_config.local_api_url()
     );
     reqwest::Client::new()
@@ -80,7 +80,7 @@ async fn upload_all_chunks(node: &IrysNodeTest<IrysNodeCtx>, tx: &DataTransactio
             tx.header.data_size,
         )
         .await;
-        assert_eq!(status, reqwest::StatusCode::OK, "chunk {chunk_index}");
+        assert_eq!(status, reqwest::StatusCode::ACCEPTED, "chunk {chunk_index}");
     }
 }
 
@@ -303,14 +303,17 @@ async fn heavy_same_root_two_sizes_do_not_block_each_other(
         [&other.header, &honest.header]
     };
     let client = reqwest::Client::new();
-    let tx_url = format!("{}/v1/tx", node.node_ctx.config.node_config.local_api_url());
+    let tx_url = format!(
+        "{}/v1/txs",
+        node.node_ctx.config.node_config.local_api_url()
+    );
     for header in headers {
         let response = client.post(&tx_url).json(header).send().await?;
         let status = response.status();
         let body = response.text().await?;
         assert_eq!(
             status,
-            reqwest::StatusCode::OK,
+            reqwest::StatusCode::NO_CONTENT,
             "header {} must be admitted: {body}",
             header.id
         );

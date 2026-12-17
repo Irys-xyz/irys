@@ -147,7 +147,7 @@ async fn api_client_all_endpoints_should_work() {
     check_get_block_index_endpoint(&api_client, api_address, &ctx).await;
     check_info_endpoint(&api_client, api_address, &ctx).await;
 
-    // Commitment tx status lifecycle (PENDING -> CONFIRMED|FINALIZED) & GET /v1/tx/{id}
+    // Commitment tx status lifecycle (PENDING -> CONFIRMED|FINALIZED) & GET /v1/txs/{id}
     let anchor = ctx.get_anchor().await.expect("expected anchor");
     let signer = ctx.node_ctx.config.irys_signer();
     let mut pledge_tx = irys_types::CommitmentTransaction::new_pledge(
@@ -344,7 +344,7 @@ async fn api_tx_status_finalized_survives_restart() {
         "block_height should be identical after restart"
     );
 
-    // Exercise MDBX-only `GET /v1/tx/{id}` lookup (tx is finalized and not in mempool
+    // Exercise MDBX-only `GET /v1/txs/{id}` lookup (tx is finalized and not in mempool
     // after restart) for both Storage and Commitment variants.
     let fetched_storage = api_client
         .get_transaction(api_address, tx_id)

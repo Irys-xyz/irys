@@ -42,7 +42,7 @@ pub(crate) struct NetworkConfigResponse {
     pub entropy_packing_iterations: u32,
 }
 
-/// Response from /v1/block/latest endpoint - only the fields we need
+/// Response from /v1/blocks/latest endpoint - only the fields we need
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct BlockHeightResponse {
     #[serde(deserialize_with = "deserialize_string_u64")]

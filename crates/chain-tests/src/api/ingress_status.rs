@@ -1,4 +1,4 @@
-//! `GET /v1/tx/{tx_id}/ingress-status` against a live node.
+//! `GET /v1/txs/{tx_id}/ingress-status` against a live node.
 
 use crate::api::client_request;
 use crate::utils::{IrysNodeTest, coverage_adjusted_timeout};
@@ -31,10 +31,10 @@ async fn slow_ingress_status_endpoint_reports_proofs_then_promotion() -> eyre::R
         missing.is_none(),
         "unknown id is 404, which the client maps to None"
     );
-    let missing_raw = client_request(&format!("{base}/tx/{unknown}/ingress-status")).await;
+    let missing_raw = client_request(&format!("{base}/txs/{unknown}/ingress-status")).await;
     assert_eq!(missing_raw.status(), reqwest::StatusCode::NOT_FOUND);
 
-    let malformed = client_request(&format!("{base}/tx/not-a-valid-id/ingress-status")).await;
+    let malformed = client_request(&format!("{base}/txs/not-a-valid-id/ingress-status")).await;
     assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
     let malformed_body: serde_json::Value = malformed.json().await?;
     assert_eq!(malformed_body["code"], "INVALID_PATH_PARAMETER");

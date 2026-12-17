@@ -61,7 +61,7 @@ async fn spiky_heavy_api_end_to_end_test_256kb() -> eyre::Result<()> {
 
     // Make a POST request with JSON payload
     let req = test::TestRequest::post()
-        .uri("/v1/tx")
+        .uri("/v1/txs")
         .set_json(&tx.header)
         .to_request();
 
@@ -72,14 +72,14 @@ async fn spiky_heavy_api_end_to_end_test_256kb() -> eyre::Result<()> {
     let status = resp.status();
     let body = test::read_body(resp).await;
     info!("Response body: {:#?}", body);
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::NO_CONTENT);
     info!("Transaction was posted");
 
     // Loop though each of the transaction chunks
     for chunk in tx.data_chunks()? {
         // Make a POST request with JSON payload
         let req = test::TestRequest::post()
-            .uri("/v1/chunk")
+            .uri("/v1/chunks")
             .set_json(&chunk)
             .to_request();
 
@@ -87,7 +87,7 @@ async fn spiky_heavy_api_end_to_end_test_256kb() -> eyre::Result<()> {
         let status = resp.status();
         let body = test::read_body(resp).await;
         debug!("Response body: {:#?}", body);
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::ACCEPTED);
     }
     let id: String = tx.header.id.to_string();
     let mut attempts = 1;
@@ -98,7 +98,7 @@ async fn spiky_heavy_api_end_to_end_test_256kb() -> eyre::Result<()> {
     // polls for tx being stored
     while attempts < max_attempts {
         let req = test::TestRequest::get()
-            .uri(&format!("/v1/tx/{}", id))
+            .uri(&format!("/v1/txs/{}", id))
             .to_request();
 
         let resp = test::call_service(&app, req).await;
@@ -130,7 +130,7 @@ async fn spiky_heavy_api_end_to_end_test_256kb() -> eyre::Result<()> {
         let chunk = missing_chunks.pop().unwrap();
         info!("Retrieving chunk: {} attempt: {}", chunk, attempts);
         let req = test::TestRequest::get()
-            .uri(&format!("/v1/chunk/ledger/{}/{}", ledger, chunk))
+            .uri(&format!("/v1/chunks/ledger/{}/{}", ledger, chunk))
             .to_request();
 
         let resp = test::call_service(&app, req).await;

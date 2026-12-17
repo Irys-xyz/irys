@@ -251,6 +251,15 @@ impl Cluster {
     /// For a best-effort list that includes stopped nodes, use
     /// [`api_urls`](Self::api_urls).
     pub fn checked_api_urls(&mut self) -> Result<Vec<String>, ClusterError> {
+        Ok(self
+            .checked_api_targets()?
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect())
+    }
+
+    /// Returns every healthy node's API URL and binary kind.
+    pub fn checked_api_targets(&mut self) -> Result<Vec<(String, BinaryKind)>, ClusterError> {
         let mut urls = Vec::with_capacity(self.nodes.len());
         for (name, node) in &mut self.nodes {
             if !node.is_running() {
@@ -261,7 +270,12 @@ impl Cluster {
                     logs,
                 });
             }
-            urls.push(node.api_url());
+            let kind = self
+                .identities
+                .get(name)
+                .ok_or_else(|| ClusterError::NodeNotFound(name.clone()))?
+                .kind;
+            urls.push((node.api_url(), kind));
         }
         Ok(urls)
     }
@@ -339,7 +353,7 @@ impl Cluster {
     }
 
     /// Submits a data transaction to one node and asserts every running node
-    /// in the cluster eventually serves it on `/v1/tx/{id}`. The chain has to
+    /// in the cluster eventually serves it on its version's transaction route. The chain has to
     /// produce at least one block after the submit for the tx to be visible
     /// via the API, so we re-use the cluster's existing `wait_for_*` budget
     /// for that.
@@ -363,11 +377,17 @@ impl Cluster {
             .get_mut(target_node)
             .ok_or_else(|| ClusterError::NodeNotFound(target_node.into()))?
             .api_url();
+        let target_kind = self
+            .identities
+            .get(target_node)
+            .ok_or_else(|| ClusterError::NodeNotFound(target_node.into()))?
+            .kind;
 
         let client = self.client.clone();
         let tx = crate::data_tx::submit_data_tx(
             &client,
             &target_url,
+            target_kind,
             &signer,
             data,
             &self.run_config.tx_build,
@@ -381,9 +401,9 @@ impl Cluster {
             "submitted data tx; waiting for cluster-wide visibility"
         );
 
-        let urls = self.checked_api_urls()?;
-        for url in &urls {
-            crate::data_tx::wait_for_tx_visible(&client, url, tx_id, timeout)
+        let targets = self.checked_api_targets()?;
+        for (url, kind) in &targets {
+            crate::data_tx::wait_for_tx_visible(&client, url, *kind, tx_id, timeout)
                 .await
                 .map_err(|e| ClusterError::DataTx(e.to_string()))?;
         }
@@ -418,11 +438,17 @@ impl Cluster {
             .get_mut(target_node)
             .ok_or_else(|| ClusterError::NodeNotFound(target_node.into()))?
             .api_url();
+        let target_kind = self
+            .identities
+            .get(target_node)
+            .ok_or_else(|| ClusterError::NodeNotFound(target_node.into()))?
+            .kind;
 
         let client = self.client.clone();
         let tx = crate::data_tx::submit_data_tx(
             &client,
             &target_url,
+            target_kind,
             &signer,
             data,
             &self.run_config.tx_build,
@@ -436,27 +462,28 @@ impl Cluster {
             "submitted data tx; uploading chunks for promotion"
         );
 
-        crate::data_tx::upload_chunks_for_tx(&client, &target_url, &tx)
+        crate::data_tx::upload_chunks_for_tx(&client, &target_url, target_kind, &tx)
             .await
             .map_err(|e| ClusterError::DataTx(format!("uploading chunks: {e}")))?;
 
-        let urls = self.checked_api_urls()?;
-        for url in &urls {
-            crate::data_tx::wait_for_tx_visible(&client, url, tx_id, timeout)
+        let targets = self.checked_api_targets()?;
+        for (url, kind) in &targets {
+            crate::data_tx::wait_for_tx_visible(&client, url, *kind, tx_id, timeout)
                 .await
                 .map_err(|e| ClusterError::DataTx(e.to_string()))?;
         }
 
-        let genesis_url = self.find_running_genesis_url()?;
-        let height = crate::data_tx::wait_for_promotion(&client, &genesis_url, tx_id, timeout)
-            .await
-            .map_err(|e| ClusterError::DataTx(format!("wait_for_promotion: {e}")))?;
+        let (genesis_url, genesis_kind) = self.find_running_genesis_target()?;
+        let height =
+            crate::data_tx::wait_for_promotion(&client, &genesis_url, genesis_kind, tx_id, timeout)
+                .await
+                .map_err(|e| ClusterError::DataTx(format!("wait_for_promotion: {e}")))?;
         tracing::info!(tx_id = %tx_id, promotion_height = height, "tx promoted");
 
         // Wait for the chain to advance past `block_migration_depth` after
         // the promotion block. Until then, peer nodes have only seen the
         // promotion in their in-memory block tree — `IrysDataTxMetadata`
-        // (the table backing `/v1/tx/{id}/promotion-status`) is only
+        // (the table backing the promotion-status route) is only
         // written when the block_migration_service migrates a block past
         // that depth. Without this wait, assertions that poll every node
         // for promotion can race the migration on slower peers (the case
@@ -489,9 +516,9 @@ impl Cluster {
         timeout: Duration,
     ) -> Result<(), ClusterError> {
         let client = self.client.clone();
-        let urls = self.checked_api_urls()?;
-        for url in &urls {
-            crate::data_tx::wait_for_promotion(&client, url, tx_id, timeout)
+        let targets = self.checked_api_targets()?;
+        for (url, kind) in &targets {
+            crate::data_tx::wait_for_promotion(&client, url, *kind, tx_id, timeout)
                 .await
                 .map_err(|e| {
                     ClusterError::DataTx(format!(
@@ -505,7 +532,7 @@ impl Cluster {
     /// Strict assertion that **every** running node returns content for the
     /// given transaction that exactly matches what we originally signed and
     /// submitted. The plain `submit_and_verify_data` flow only checks that
-    /// `/v1/tx/{id}` responds 2xx — that's enough to catch missing data
+    /// the transaction route responds 2xx — that's enough to catch missing data
     /// but not silent corruption from cross-version mis-decoding. Use this
     /// after operations that change a node's binary version on top of a
     /// populated database (in particular: rollbacks).
@@ -514,11 +541,12 @@ impl Cluster {
         expected: &irys_types::DataTransaction,
     ) -> Result<(), ClusterError> {
         let client = self.client.clone();
-        let urls = self.checked_api_urls()?;
-        for url in &urls {
+        let targets = self.checked_api_targets()?;
+        for (url, kind) in &targets {
             crate::data_tx::assert_tx_matches_original(
                 &client,
                 url,
+                *kind,
                 expected,
                 &self.run_config.tx_header,
             )
@@ -529,9 +557,9 @@ impl Cluster {
     }
 
     /// Asserts every block the cluster has finalized is served byte-
-    /// identically by every running node. Enumerates `/v1/block-index`
+    /// identically by every running node. Enumerates the genesis block page
     /// from the genesis, then for each block hash fetches the full
-    /// `/v1/block/{hash}` from every other node and diffs against the
+    /// matching block from every other node and diffs against the
     /// genesis's view via [`crate::data_tx::compare_full_object`].
     ///
     /// This catches a class of cross-version drift the tx-header check
@@ -539,34 +567,37 @@ impl Cluster {
     /// ledger metadata, signatures) whose `Compact`/JSON shape can drift
     /// across schema versions independently of the tx-header layout.
     /// Iterating the whole index — rather than tracking per-tx block
-    /// hashes via `/v1/tx/{id}/status` — keeps the check working on
+    /// hashes via transaction status — keeps the check working on
     /// OLD-only and OLD/NEW-mixed clusters, since `block-index` exists
     /// on both versions but `/status` is HEAD-only.
     pub async fn assert_block_index_consistent(&mut self) -> Result<(), ClusterError> {
         let client = self.client.clone();
-        let genesis_url = self.find_running_genesis_url()?;
-        let block_hashes =
-            crate::data_tx::fetch_block_index_hashes(&client, &genesis_url, BLOCK_INDEX_LIMIT)
-                .await
-                .map_err(|e| {
-                    ClusterError::DataTx(format!("fetching block-index from genesis: {e}"))
-                })?;
+        let (genesis_url, genesis_kind) = self.find_running_genesis_target()?;
+        let block_hashes = crate::data_tx::fetch_block_index_hashes(
+            &client,
+            &genesis_url,
+            genesis_kind,
+            BLOCK_INDEX_LIMIT,
+        )
+        .await
+        .map_err(|e| ClusterError::DataTx(format!("fetching block-index from genesis: {e}")))?;
 
-        let urls = self.checked_api_urls()?;
+        let targets = self.checked_api_targets()?;
         for block_hash in &block_hashes {
-            let reference = crate::data_tx::fetch_block_header(&client, &genesis_url, block_hash)
-                .await
-                .map_err(|e| {
-                    ClusterError::DataTx(format!(
-                        "fetching reference block {block_hash} from genesis: {e}"
-                    ))
-                })?;
+            let reference =
+                crate::data_tx::fetch_block_header(&client, &genesis_url, genesis_kind, block_hash)
+                    .await
+                    .map_err(|e| {
+                        ClusterError::DataTx(format!(
+                            "fetching reference block {block_hash} from genesis: {e}"
+                        ))
+                    })?;
 
-            for url in &urls {
+            for (url, kind) in &targets {
                 if url == &genesis_url {
                     continue;
                 }
-                let actual = crate::data_tx::fetch_block_header(&client, url, block_hash)
+                let actual = crate::data_tx::fetch_block_header(&client, url, *kind, block_hash)
                     .await
                     .map_err(|e| {
                         ClusterError::DataTx(format!("fetching block {block_hash} from {url}: {e}"))
@@ -609,14 +640,21 @@ impl Cluster {
         tx: &irys_types::DataTransaction,
         timeout: Duration,
     ) -> Result<(), ClusterError> {
-        let genesis_url = self.find_running_genesis_url()?;
+        let (genesis_url, genesis_kind) = self.find_running_genesis_target()?;
         let client = self.client.clone();
         let geometry =
             crate::data_tx::geometry_for_chunk_size(self.fetch_chain_params().await?.chunk_size)
                 .map_err(|e| ClusterError::DataTx(format!("data tree geometry: {e}")))?;
-        crate::data_tx::assert_chunks_match_original(&client, &genesis_url, tx, &geometry, timeout)
-            .await
-            .map_err(|e| ClusterError::DataTx(format!("chunk read-back on genesis: {e}")))
+        crate::data_tx::assert_chunks_match_original(
+            &client,
+            &genesis_url,
+            genesis_kind,
+            tx,
+            &geometry,
+            timeout,
+        )
+        .await
+        .map_err(|e| ClusterError::DataTx(format!("chunk read-back on genesis: {e}")))
     }
 
     /// Shuts down every node except `keep`, leaving it with no peer to
@@ -677,12 +715,18 @@ impl Cluster {
             .get_mut(keep)
             .ok_or_else(|| ClusterError::NodeNotFound(keep.into()))?
             .api_url();
+        let kind = self
+            .identities
+            .get(keep)
+            .ok_or_else(|| ClusterError::NodeNotFound(keep.into()))?
+            .kind;
         let client = self.client.clone();
         for tx in history {
             let tx_id = tx.header.id;
             crate::data_tx::assert_tx_matches_original(
                 &client,
                 &url,
+                kind,
                 tx,
                 &self.run_config.tx_header,
             )
@@ -692,7 +736,7 @@ impl Cluster {
                     "isolated {keep}: tx {tx_id} header does not match original from its own DB: {e}"
                 ))
             })?;
-            crate::data_tx::wait_for_promotion(&client, &url, tx_id, timeout)
+            crate::data_tx::wait_for_promotion(&client, &url, kind, tx_id, timeout)
                 .await
                 .map_err(|e| {
                     ClusterError::DataTx(format!(
@@ -836,7 +880,7 @@ impl Cluster {
     /// running. Used by peer upgrades to re-fetch the chain's consensus
     /// config + genesis hash. Takes `&mut self` because `NodeProcess::is_running`
     /// reaps the child process, which requires mutable access.
-    fn find_running_genesis_url(&mut self) -> Result<String, ClusterError> {
+    fn find_running_genesis_target(&mut self) -> Result<(String, BinaryKind), ClusterError> {
         let genesis_name = self
             .identities
             .iter()
@@ -862,7 +906,16 @@ impl Cluster {
                 logs,
             });
         }
-        Ok(node.api_url())
+        let kind = self
+            .identities
+            .get(&genesis_name)
+            .ok_or(ClusterError::MissingGenesis)?
+            .kind;
+        Ok((node.api_url(), kind))
+    }
+
+    fn find_running_genesis_url(&mut self) -> Result<String, ClusterError> {
+        self.find_running_genesis_target().map(|(url, _)| url)
     }
 
     pub async fn shutdown(&mut self) {

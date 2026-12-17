@@ -13,8 +13,10 @@ use irys_actors::mempool_service::{MempoolServiceMessage, TxIngressError};
 use irys_database::{database, db::IrysDatabaseExt as _};
 use irys_domain::EpochSnapshot;
 use irys_types::{
-    CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
-    IrysTransactionResponse, UnixTimestamp, option_u64_stringify, u64_stringify,
+    BoundedFee, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader,
+    DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionMetadata, H256,
+    IrysAddress, IrysSignature, IrysTransactionResponse, UnixTimestamp, VersionDiscriminant as _,
+    option_u64_stringify, string_u64, u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -25,12 +27,126 @@ use tracing::{debug, info};
 /// encapsulates it into a `TxIngressMessage` for further processing by the
 /// mempool actor, and manages error handling based on the results of message
 /// delivery and transaction validation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DataTransactionRequest {
+    version: u8,
+    id: H256,
+    anchor: H256,
+    signer: IrysAddress,
+    data_root: DataRoot,
+    #[serde(with = "string_u64")]
+    data_size: u64,
+    #[serde(with = "string_u64")]
+    prefix_size: u64,
+    prefix_hash: H256,
+    term_fee: BoundedFee,
+    ledger_id: u32,
+    #[serde(with = "string_u64")]
+    chain_id: u64,
+    signature: IrysSignature,
+    #[serde(default)]
+    metadata_format: u8,
+    #[serde(default)]
+    perm_fee: Option<BoundedFee>,
+}
+
+impl From<DataTransactionHeader> for DataTransactionRequest {
+    fn from(value: DataTransactionHeader) -> Self {
+        let version = value.version();
+        let DataTransactionHeader::V1(wrapper) = value;
+        let tx = wrapper.tx;
+        Self {
+            version,
+            id: tx.id,
+            anchor: tx.anchor,
+            signer: tx.signer,
+            data_root: tx.data_root,
+            data_size: tx.data_size,
+            prefix_size: tx.prefix_size,
+            prefix_hash: tx.prefix_hash,
+            term_fee: tx.term_fee,
+            ledger_id: tx.ledger_id,
+            chain_id: tx.chain_id,
+            signature: tx.signature,
+            metadata_format: tx.metadata_format,
+            perm_fee: tx.perm_fee,
+        }
+    }
+}
+
+impl TryFrom<DataTransactionRequest> for DataTransactionHeader {
+    type Error = ApiError;
+
+    fn try_from(value: DataTransactionRequest) -> Result<Self, Self::Error> {
+        if value.version != 1 {
+            return Err(ApiError::InvalidTransactionVersion {
+                version: value.version,
+                minimum: 1,
+            });
+        }
+        Ok(Self::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: value.id,
+                anchor: value.anchor,
+                signer: value.signer,
+                data_root: value.data_root,
+                data_size: value.data_size,
+                prefix_size: value.prefix_size,
+                prefix_hash: value.prefix_hash,
+                term_fee: value.term_fee,
+                ledger_id: value.ledger_id,
+                chain_id: value.chain_id,
+                signature: value.signature,
+                metadata_format: value.metadata_format,
+                perm_fee: value.perm_fee,
+            },
+            metadata: DataTransactionMetadata::new(),
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PostTxResponse {
+    NoContent,
+    Legacy,
+}
+
+fn post_tx_response(response: PostTxResponse, already_processed: bool) -> HttpResponse {
+    match (response, already_processed) {
+        (PostTxResponse::NoContent, _) => HttpResponse::NoContent().finish(),
+        (PostTxResponse::Legacy, true) => ApiStatusResponse(
+            "Already processed: the transaction was previously handled".to_owned(),
+            StatusCode::OK,
+        )
+        .into(),
+        (PostTxResponse::Legacy, false) => HttpResponse::Ok().finish(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxPath {
+    tx_id: H256,
+}
+
 pub async fn post_tx(
     state: web::Data<ApiState>,
-    body: Json<DataTransactionHeader>,
+    body: Json<DataTransactionRequest>,
 ) -> Result<HttpResponse, ApiError> {
-    let tx = body.into_inner();
+    post_tx_inner(
+        state,
+        body.into_inner().try_into()?,
+        PostTxResponse::NoContent,
+    )
+    .await
+}
 
+pub(crate) async fn post_tx_inner(
+    state: web::Data<ApiState>,
+    tx: DataTransactionHeader,
+    response: PostTxResponse,
+) -> Result<HttpResponse, ApiError> {
     // Validate transaction is valid. Check balances etc etc.
     let inner_result = ingest_via_mempool(
         &state.tx_ingress_admission,
@@ -56,11 +172,7 @@ pub async fn post_tx(
                 required,
                 balance,
             }),
-            TxIngressError::Skipped => Ok(ApiStatusResponse(
-                "Already processed: the transaction was previously handled".to_owned(),
-                StatusCode::OK,
-            )
-            .into()),
+            TxIngressError::Skipped => Ok(post_tx_response(response, true)),
             TxIngressError::Other(err) => {
                 tracing::error!("API: {}", err);
                 // we explicitly don't forward these to the user
@@ -135,15 +247,14 @@ pub async fn post_tx(
         };
     }
 
-    // If everything succeeded, return an HTTP 200 OK response
-    Ok(HttpResponse::Ok().finish())
+    Ok(post_tx_response(response, false))
 }
 
 pub async fn get_transaction_api(
     state: web::Data<ApiState>,
-    path: Path<H256>,
+    path: Path<TxPath>,
 ) -> Result<Json<IrysTransactionResponse>, ApiError> {
-    let tx_id: H256 = path.into_inner();
+    let tx_id = path.tx_id;
     info!("Get tx by tx_id: {}", tx_id);
     get_transaction(&state, tx_id).await.map(Json)
 }
@@ -221,9 +332,9 @@ pub struct TxOffset {
 // Modified to work only with storage transactions
 pub async fn get_tx_local_start_offset(
     state: web::Data<ApiState>,
-    path: Path<H256>,
+    path: Path<TxPath>,
 ) -> Result<Json<TxOffset>, ApiError> {
-    let tx_id: H256 = path.into_inner();
+    let tx_id = path.tx_id;
     info!("Get tx data metadata by tx_id: {}", tx_id);
 
     // Only works for storage transaction header
@@ -258,7 +369,11 @@ pub async fn get_tx_local_start_offset(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PromotionStatus {
-    #[serde(default, with = "option_u64_stringify")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_u64_stringify"
+    )]
     pub promotion_height: Option<u64>,
 }
 
@@ -268,9 +383,18 @@ pub struct PromotionStatus {
 ///  which only occurs when it's been promoted.
 pub async fn get_tx_promotion_status(
     state: web::Data<ApiState>,
-    path: Path<H256>,
+    path: Path<TxPath>,
 ) -> Result<Json<PromotionStatus>, ApiError> {
-    let tx_id: H256 = path.into_inner();
+    get_tx_promotion_status_inner(state, path)
+        .await
+        .map(|promotion_height| Json(PromotionStatus { promotion_height }))
+}
+
+pub(crate) async fn get_tx_promotion_status_inner(
+    state: web::Data<ApiState>,
+    path: Path<TxPath>,
+) -> Result<Option<u64>, ApiError> {
+    let tx_id = path.tx_id;
     debug!("Get tx_is_promoted by tx_id: {}", tx_id);
 
     // DB metadata is authoritative; fetch it first
@@ -304,19 +428,19 @@ pub async fn get_tx_promotion_status(
         },
     };
 
-    Ok(Json(PromotionStatus { promotion_height }))
+    Ok(promotion_height)
 }
 
 /// Read-only Submit-ledger ingress status for one data transaction.
 ///
 /// `promotion_height` is the only evidence of promotion. Enough eligible
-/// proofs leave it null. `proof_requirements_met` is true when the producer's
+/// proofs leave it absent. `proof_requirements_met` is true when the producer's
 /// proof selector can build a valid promotion set. It does not promise
 /// inclusion in the next block.
 /// The deficits overlap: do not add `remaining.total` and `remaining.assigned`.
 ///
 /// Once promoted, `proofs`, `requirements`, `remaining`, `coverage`, and
-/// `proof_requirements_met` are null. Cached rows are not the historical
+/// `proof_requirements_met` are absent. Cached rows are not the historical
 /// promotion set, and current configured requirements say nothing about the
 /// gate the promotion actually passed.
 ///
@@ -330,7 +454,7 @@ pub async fn get_tx_promotion_status(
 ///
 /// Counts are this node's stored proofs for the data commitment, deduplicated by
 /// the stored signer. Heights are decimal strings. Counts are JSON numbers.
-/// Null fields are present.
+/// Absent fields are omitted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IngressStatus {
@@ -339,21 +463,75 @@ pub struct IngressStatus {
     #[serde(with = "u64_stringify")]
     pub as_of_block_height: u64,
     pub as_of_block_hash: H256,
-    /// Block that promoted the transaction, or null when it has not.
-    #[serde(with = "option_u64_stringify")]
+    /// Block that promoted the transaction, or absent when it has not.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_u64_stringify"
+    )]
     pub promotion_height: Option<u64>,
-    /// Null once promoted. Present, with zero counts, for a confirmed empty cache.
+    /// Absent once promoted. Present, with zero counts, for a confirmed empty cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub proofs: Option<IngressProofCounts>,
-    /// Null once promoted.
+    /// Absent once promoted.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub requirements: Option<IngressProofPair>,
-    /// Null once promoted. `total` is the deficit at the least-covered chunk.
+    /// Absent once promoted. `total` is the deficit at the least-covered chunk.
     /// `assigned` is the largest assignee deficit across touched slots. If placement
     /// is unknown, `assigned` is the configured assignee requirement.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining: Option<IngressProofPair>,
-    /// Null once promoted. Otherwise true when a valid promotion proof set exists.
+    /// Absent once promoted. Otherwise true when a valid promotion proof set exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub proof_requirements_met: Option<bool>,
-    /// Null once promoted.
-    pub coverage: Option<ingress_status::IngressCoverage>,
+    /// Absent once promoted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<IngressCoverage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngressCoverage {
+    pub lowest_chunk_coverage: u32,
+    pub required: u32,
+    pub assignees_required: u32,
+    pub assigned_slots: Vec<AssignedSlotIngressProofs>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssignedSlotIngressProofs {
+    pub slot_index: u32,
+    pub chunk_start: u32,
+    pub chunk_end: u32,
+    pub assignees: Vec<IrysAddress>,
+    pub proofs: Vec<IrysAddress>,
+}
+
+/// Proof, miner and slot counts stay far below the limit, so they are JSON integers.
+fn count(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+impl From<ingress_status::IngressCoverage> for IngressCoverage {
+    fn from(coverage: ingress_status::IngressCoverage) -> Self {
+        Self {
+            lowest_chunk_coverage: count(coverage.lowest_chunk_coverage),
+            required: count(coverage.required),
+            assignees_required: count(coverage.assignees_required),
+            assigned_slots: coverage
+                .assigned_slots
+                .into_iter()
+                .map(|slot| AssignedSlotIngressProofs {
+                    slot_index: count(slot.slot_index),
+                    chunk_start: slot.chunk_start,
+                    chunk_end: slot.chunk_end,
+                    assignees: slot.assignees,
+                    proofs: slot.proofs,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Counts derived from [`IngressProofCounts::miners`].
@@ -366,12 +544,12 @@ pub struct IngressStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IngressProofCounts {
-    pub observed: u64,
-    pub assigned: u64,
-    pub unassigned: u64,
-    pub eligible: u64,
-    pub eligible_assigned: u64,
-    pub eligible_unassigned: u64,
+    pub observed: u32,
+    pub assigned: u32,
+    pub unassigned: u32,
+    pub eligible: u32,
+    pub eligible_assigned: u32,
+    pub eligible_unassigned: u32,
     pub miners: Vec<IngressProofSigner>,
 }
 
@@ -382,8 +560,8 @@ pub struct IngressProofCounts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IngressProofPair {
-    pub total: u64,
-    pub assigned: u64,
+    pub total: u32,
+    pub assigned: u32,
 }
 
 struct CanonicalTip {
@@ -393,7 +571,7 @@ struct CanonicalTip {
     epoch: Arc<EpochSnapshot>,
 }
 
-/// GET /v1/tx/{tx_id}/ingress-status
+/// GET /v1/txs/{tx_id}/ingress-status
 ///
 /// Header lookup, then one canonical-tip read (height, hash, timestamp, epoch
 /// snapshot), then promotion on that tip's branch. The proof cache is read only
@@ -401,9 +579,9 @@ struct CanonicalTip {
 /// Counts treat it as the parent of the block that would be produced now.
 pub async fn get_tx_ingress_status(
     state: web::Data<ApiState>,
-    path: Path<H256>,
+    path: Path<TxPath>,
 ) -> Result<Json<IngressStatus>, ApiError> {
-    let tx_id: H256 = path.into_inner();
+    let tx_id = path.tx_id;
     debug!("Get ingress status by tx_id: {}", tx_id);
 
     let header = lookup_data_tx_header(&state, tx_id).await?;
@@ -551,34 +729,34 @@ fn unpromoted_ingress_status(
         as_of_block_hash: tip.hash,
         promotion_height: None,
         proofs: Some(IngressProofCounts {
-            observed: assessment.observed(),
-            assigned: assessment.assigned(),
-            unassigned: assessment.unassigned(),
-            eligible: assessment.eligible(),
-            eligible_assigned: assessment.eligible_assigned(),
-            eligible_unassigned: assessment.eligible_unassigned(),
+            observed: count(assessment.observed()),
+            assigned: count(assessment.assigned()),
+            unassigned: count(assessment.unassigned()),
+            eligible: count(assessment.eligible()),
+            eligible_assigned: count(assessment.eligible_assigned()),
+            eligible_unassigned: count(assessment.eligible_unassigned()),
             miners: assessment.signers.clone(),
         }),
         requirements: Some(IngressProofPair {
-            total: assessment.required_total,
-            assigned: assessment.required_assigned,
+            total: count(assessment.required_total),
+            assigned: count(assessment.required_assigned),
         }),
         remaining: Some(IngressProofPair {
-            total: assessment.remaining_total(),
-            assigned: assessment.remaining_assigned(),
+            total: count(assessment.remaining_total()),
+            assigned: count(assessment.remaining_assigned()),
         }),
         proof_requirements_met: Some(assessment.proof_requirements_met()),
-        coverage: assessment.coverage.clone(),
+        coverage: assessment.coverage.clone().map(Into::into),
     }
 }
 
-/// GET /v1/tx/{tx_id}/status
+/// GET /v1/txs/{tx_id}/status
 /// Returns the current status of a transaction
 pub async fn get_tx_status(
     state: web::Data<ApiState>,
-    path: Path<H256>,
+    path: Path<TxPath>,
 ) -> Result<Json<irys_types::TransactionStatusResponse>, ApiError> {
-    let tx_id: H256 = path.into_inner();
+    let tx_id = path.tx_id;
     info!("Get tx status by tx_id: {}", tx_id);
 
     let current_head_height = {
@@ -637,8 +815,67 @@ mod tests {
     use super::*;
     use irys_types::{
         DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionMetadata,
-        IrysAddress,
+        IrysAddress, Signable as _,
     };
+    use proptest::prelude::*;
+
+    #[actix_web::test]
+    async fn transaction_post_success_forms_preserve_legacy_behavior() {
+        use actix_web::{body::to_bytes, http::StatusCode};
+
+        for already_processed in [false, true] {
+            assert_eq!(
+                post_tx_response(PostTxResponse::NoContent, already_processed).status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(
+            post_tx_response(PostTxResponse::Legacy, false).status(),
+            StatusCode::OK
+        );
+        let already_processed = post_tx_response(PostTxResponse::Legacy, true);
+        assert_eq!(already_processed.status(), StatusCode::OK);
+        let body = to_bytes(already_processed.into_body())
+            .await
+            .expect("response body");
+        assert!(!body.is_empty());
+    }
+
+    proptest! {
+        #[test]
+        fn closed_data_transaction_round_trip_preserves_value_and_signing_hash(
+            id: [u8; 32],
+            anchor: [u8; 32],
+            root: [u8; 32],
+            data_size: u64,
+            prefix_size: u64,
+            chain_id: u64,
+            ledger_id: u32,
+            fee: u64,
+            metadata_format: u8,
+            has_perm_fee: bool,
+        ) {
+            let mut domain = DataTransactionHeader::default();
+            domain.id = H256(id);
+            domain.anchor = H256(anchor);
+            domain.data_root = DataRoot(H256(root));
+            domain.data_size = data_size;
+            domain.prefix_size = prefix_size;
+            domain.chain_id = chain_id;
+            domain.ledger_id = ledger_id;
+            domain.term_fee = BoundedFee::from_u64(fee);
+            domain.metadata_format = metadata_format;
+            domain.perm_fee = has_perm_fee.then(|| BoundedFee::from_u64(fee.wrapping_add(1)));
+
+            let json = serde_json::to_value(&domain).expect("serialize domain transaction");
+            let request: DataTransactionRequest =
+                serde_json::from_value(json).expect("parse closed transaction");
+            let round_trip = DataTransactionHeader::try_from(request).expect("convert transaction");
+
+            prop_assert!(domain.eq_tx(&round_trip));
+            prop_assert_eq!(domain.signature_hash(), round_trip.signature_hash());
+        }
+    }
 
     fn header(tx_id: H256, data_root: H256) -> DataTransactionHeader {
         DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
@@ -703,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn ingress_status_json_contract_and_promotion_nulls() {
+    fn ingress_status_json_contract_omits_absent_members() {
         let tx_id = H256::repeat_byte(1);
         let data_root = H256::repeat_byte(2);
         let header = header(tx_id, data_root);
@@ -718,8 +955,7 @@ mod tests {
         assert_eq!(value["dataRoot"], serde_json::to_value(data_root).unwrap());
         assert_eq!(value["asOfBlockHeight"], "33957");
         assert!(value["asOfBlockHash"].is_string());
-        assert!(value.get("promotionHeight").is_some());
-        assert!(value["promotionHeight"].is_null());
+        assert!(value.get("promotionHeight").is_none());
         assert!(value.get("tx_id").is_none());
         assert_eq!(value["proofs"]["observed"], 5);
         assert_eq!(value["proofs"]["assigned"], 2);
@@ -727,7 +963,6 @@ mod tests {
         assert_eq!(value["proofs"]["eligible"], 4);
         assert_eq!(value["proofs"]["eligibleAssigned"], 2);
         assert_eq!(value["proofs"]["eligibleUnassigned"], 2);
-        assert!(value["proofs"]["observed"].is_u64());
         let miners = value["proofs"]["miners"].as_array().expect("miners");
         assert_eq!(miners.len(), 5);
         assert_eq!(
@@ -769,7 +1004,7 @@ mod tests {
         assert_eq!(parsed, awaiting);
 
         // Eligible counts do not imply promotion. The assembler leaves the
-        // height null; the handler sets it only from a promotion record.
+        // height absent; the handler sets it only from a promotion record.
         let met = IngressProofAssessment {
             required_total: 1,
             required_assigned: 0,
@@ -805,20 +1040,15 @@ mod tests {
         let promoted_json = serde_json::to_value(&promoted).expect("serialize promoted");
         assert_eq!(promoted_json["promotionHeight"], "33958");
         assert_eq!(promoted_json["asOfBlockHeight"], "33958");
-        assert!(promoted_json.get("proofs").is_some());
-        assert!(promoted_json["proofs"].is_null());
+        assert!(promoted_json.get("proofs").is_none());
         assert!(
             promoted_json.get("miners").is_none(),
-            "miner attribution is inside proofs and is null once promoted"
+            "miner attribution is inside proofs and is absent once promoted"
         );
-        assert!(promoted_json.get("remaining").is_some());
-        assert!(promoted_json["remaining"].is_null());
-        assert!(promoted_json.get("proofRequirementsMet").is_some());
-        assert!(promoted_json["proofRequirementsMet"].is_null());
-        assert!(promoted_json.get("requirements").is_some());
-        assert!(promoted_json["requirements"].is_null());
-        assert!(promoted_json.get("coverage").is_some());
-        assert!(promoted_json["coverage"].is_null());
+        assert!(promoted_json.get("remaining").is_none());
+        assert!(promoted_json.get("proofRequirementsMet").is_none());
+        assert!(promoted_json.get("requirements").is_none());
+        assert!(promoted_json.get("coverage").is_none());
         assert!(promoted_json.get("copies").is_none());
         let promoted_parsed: IngressStatus =
             serde_json::from_value(promoted_json).expect("promoted round trip");

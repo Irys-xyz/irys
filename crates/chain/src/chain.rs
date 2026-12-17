@@ -3126,8 +3126,10 @@ async fn stake_and_pledge(
     let api_uri = config.node_config.local_api_url();
 
     let post_commitment_tx = async |commitment_tx: &CommitmentTransaction| -> eyre::Result<()> {
+        use irys_api_routes::PublicRoute;
+
         let client = reqwest::Client::new();
-        let url = format!("{}/v1/commitment-tx", api_uri);
+        let url = format!("{}{}", api_uri, PublicRoute::CommitmentTx.template());
 
         let resp = client
             .post(&url)

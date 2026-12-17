@@ -454,12 +454,12 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
         let resp = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/v1/chunk")
+                .uri("/v1/chunks")
                 .set_json(&chunk)
                 .to_request(),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
         genesis_node.wait_for_http_chunk_idle(10).await?;
         genesis_node.wait_for_chunk_cache_count(0, 3).await?;
@@ -495,12 +495,12 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
         let resp = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/v1/chunk")
+                .uri("/v1/chunks")
                 .set_json(&chunk)
                 .to_request(),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
         genesis_node.wait_for_http_chunk_idle(10).await?;
         genesis_node.wait_for_chunk_cache_count(0, 3).await?;
@@ -688,12 +688,12 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
             let resp = test::call_service(
                 &app,
                 test::TestRequest::post()
-                    .uri("/v1/chunk")
+                    .uri("/v1/chunks")
                     .set_json(&chunk)
                     .to_request(),
             )
             .await;
-            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.status(), StatusCode::ACCEPTED);
         }
         for offset in 0..preheader_cap {
             genesis_node
@@ -710,12 +710,12 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
         let resp = test::call_service(
             &app,
             test::TestRequest::post()
-                .uri("/v1/chunk")
+                .uri("/v1/chunks")
                 .set_json(&overflow_chunk)
                 .to_request(),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
 
         genesis_node.wait_for_http_chunk_idle(10).await?;
         assert!(
