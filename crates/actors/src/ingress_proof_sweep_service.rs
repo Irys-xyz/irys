@@ -96,7 +96,6 @@ struct ActiveBuild {
     data_commitment: DataCommitment,
     chunk_start: u32,
     chunk_end: u32,
-    started_from_deferred_large_run: bool,
     next_large_candidate: Option<((DataCommitment, H256), (u32, u32))>,
     remaining: Arc<AtomicU64>,
     handle: tokio::task::JoinHandle<eyre::Result<BuildResult>>,
@@ -524,10 +523,12 @@ impl IngressProofSweepService {
             if let Some(target) = self.deferred_large_build_cursor
                 && cyclic_step_reaches(self.last_scanned_pair, pair, target)
             {
-                self.deferred_large_build_cursor = None;
-                let saved_run = self.deferred_large_build_run.take();
-                if pair == target {
-                    preferred_large_run = saved_run;
+                if pair != target {
+                    self.deferred_large_build_cursor = None;
+                    self.deferred_large_build_run = None;
+                } else if budget.new_builds_left > 0 && self.active_build.is_none() {
+                    self.deferred_large_build_cursor = None;
+                    preferred_large_run = self.deferred_large_build_run.take();
                 }
             }
             let deferral = TxDeferral {
@@ -564,7 +565,6 @@ impl IngressProofSweepService {
                     self.deferred_build_run = None;
                 }
             } else if result.build_stalled
-                && preferred_run.is_none()
                 && let Some(run) = result.post_stall_skipped_run
                 && self.deferred_build_cursor.is_none()
             {
@@ -767,11 +767,15 @@ impl IngressProofSweepService {
             budget.reanchors_left > 0 && (!own.live_stale.is_empty() || !own.dead.is_empty());
         let build_budget_allows =
             budget.can_run_new_build_for_tx(chunk_count, self.active_build.is_some());
-        let can_new_build = !deferral.new_builds_deferred
-            && budget.can_run_new_build_for_tx(
-                chunk_count,
-                self.active_build.is_some() || deferral.large_builds_deferred,
-            );
+        let can_preferred_large = deferral.preferred_large_run.is_some()
+            && self.active_build.is_none()
+            && budget.new_builds_left > 0;
+        let can_new_build = can_preferred_large
+            || (!deferral.new_builds_deferred
+                && budget.can_run_new_build_for_tx(
+                    chunk_count,
+                    self.active_build.is_some() || deferral.large_builds_deferred,
+                ));
         if !can_reanchor && !can_new_build {
             if !deferral.new_builds_deferred
                 && !deferral.large_builds_deferred
@@ -918,13 +922,10 @@ impl IngressProofSweepService {
             placements,
         );
         runs.sort_by_key(|&(start, end)| {
-            let is_preferred = deferral.preferred_run == Some((start, end))
-                || deferral.preferred_large_run == Some((start, end));
             let contains_assigned = assigned
                 .iter()
                 .any(|range| start <= range.chunk_start && end >= range.chunk_end);
             (
-                std::cmp::Reverse(is_preferred),
                 std::cmp::Reverse(contains_assigned),
                 std::cmp::Reverse(end - start),
                 start,
@@ -933,11 +934,35 @@ impl IngressProofSweepService {
         runs.truncate(usize::from(
             irys_types::MAX_STORED_INGRESS_PROOFS_PER_SIGNER,
         ));
+        let preferred_run_idx = deferral
+            .preferred_run
+            .and_then(|target| runs.iter().position(|&run| run == target));
+        let mut active_large_run_idx = self
+            .active_build
+            .as_ref()
+            .filter(|active| (active.data_commitment, active.tx_id) == (data_commitment, tx_id))
+            .and_then(|active| {
+                runs.iter()
+                    .position(|&run| run == (active.chunk_start, active.chunk_end))
+            });
+        let mut indexed_runs: Vec<(usize, (u32, u32))> = runs.into_iter().enumerate().collect();
+        if let Some(target) = deferral.preferred_run.or(deferral.preferred_large_run)
+            && let Some(pos) = indexed_runs.iter().position(|&(_, run)| run == target)
+        {
+            indexed_runs.rotate_left(pos);
+        }
+        if let Some(target) = deferral.preferred_large_run
+            && let Some(pos) = indexed_runs.iter().position(|&(_, run)| run == target)
+            && pos > 0
+        {
+            let item = indexed_runs.remove(pos);
+            indexed_runs.insert(0, item);
+        }
 
         let mut build_budget_skipped = false;
         let mut build_stalled = false;
         let mut post_stall_skipped_run = None;
-        for (start, end) in runs {
+        for (base_idx, (start, end)) in indexed_runs {
             if self.shutdown.load(Ordering::Acquire) {
                 return ProcessResult {
                     stop_tick: true,
@@ -1050,21 +1075,26 @@ impl IngressProofSweepService {
                 }
                 continue;
             }
-            if deferral.new_builds_deferred {
-                stats.skipped += 1;
-                continue;
-            }
-            if budget.new_builds_left == 0 {
-                build_budget_skipped = true;
-                if build_stalled {
-                    post_stall_skipped_run.get_or_insert((start, end));
-                }
+            let is_preferred_large_run = deferral.preferred_large_run == Some((start, end));
+            if deferral.new_builds_deferred && !is_preferred_large_run {
                 stats.skipped += 1;
                 continue;
             }
             let body_chunks = (end - start).saturating_sub(covered_len(start, end, &cache_runs));
             let large = end - start > MAX_INGRESS_PROOF_SWEEP_LEAF_HASHES_PER_TICK
                 || body_chunks > MAX_INGRESS_PROOF_SWEEP_BODY_CHUNKS_PER_TICK;
+            if deferral.new_builds_deferred && !large {
+                stats.skipped += 1;
+                continue;
+            }
+            if budget.new_builds_left == 0 {
+                build_budget_skipped = true;
+                if build_stalled && preferred_run_idx.is_none_or(|idx| base_idx > idx) {
+                    post_stall_skipped_run.get_or_insert((start, end));
+                }
+                stats.skipped += 1;
+                continue;
+            }
             if !large
                 && (end - start > budget.leaf_hashes_left || body_chunks > budget.body_chunks_left)
             {
@@ -1077,7 +1107,7 @@ impl IngressProofSweepService {
                     };
                 }
                 build_budget_skipped = true;
-                if build_stalled {
+                if build_stalled && preferred_run_idx.is_none_or(|idx| base_idx > idx) {
                     post_stall_skipped_run.get_or_insert((start, end));
                 }
                 stats.skipped += 1;
@@ -1089,8 +1119,8 @@ impl IngressProofSweepService {
                         (active.data_commitment, active.tx_id) == (data_commitment, tx_id);
                     let same_range =
                         same_tx && (active.chunk_start, active.chunk_end) == (start, end);
-                    let eligible_candidate =
-                        !same_range && (!same_tx || !active.started_from_deferred_large_run);
+                    let eligible_candidate = !same_range
+                        && (!same_tx || active_large_run_idx.is_none_or(|idx| base_idx > idx));
                     if eligible_candidate {
                         active
                             .next_large_candidate
@@ -1168,12 +1198,11 @@ impl IngressProofSweepService {
                     data_commitment,
                     chunk_start: start,
                     chunk_end: end,
-                    started_from_deferred_large_run: deferral.preferred_large_run
-                        == Some((start, end)),
                     next_large_candidate: None,
                     remaining,
                     handle,
                 });
+                active_large_run_idx = Some(base_idx);
                 budget.new_builds_left -= 1;
                 stats.large_started += 1;
                 continue;
@@ -2976,7 +3005,7 @@ mod tests {
             &self,
             chunk_count: u32,
             mut predicate: impl FnMut(DataCommitment) -> bool,
-        ) -> eyre::Result<(DataCommitment, DataTreeRoot, Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+        ) -> eyre::Result<(DataCommitment, DataRoot, Vec<Vec<u8>>, Vec<Vec<u8>>)> {
             let geometry = self.service.config.data_tree_geometry();
             let chunk_size = usize::try_from(self.service.config.consensus.chunk_size)?;
             let data_size = u64::from(chunk_count) * self.service.config.consensus.chunk_size;
@@ -2992,14 +3021,14 @@ mod tests {
                     chunks.push(chunk);
                 }
                 let tree = irys_data_tree::DataTree::from_bytes(geometry, &chunks.concat())?;
-                let data_tree_root = DataTreeRoot(H256(*tree.data_tree_root().as_bytes()));
+                let data_root = DataRoot(H256(*tree.data_root().as_bytes()));
                 let commitment =
-                    irys_types::data_tree::data_commitment(&geometry, data_tree_root, data_size);
+                    irys_types::data_tree::data_commitment(&geometry, data_root, data_size);
                 if predicate(commitment) {
                     let data_paths = (0..tree.chunk_count())
                         .map(|chunk_index| tree.chunk_proof(chunk_index))
                         .collect::<Result<Vec<_>, _>>()?;
-                    return Ok((commitment, data_tree_root, chunks, data_paths));
+                    return Ok((commitment, data_root, chunks, data_paths));
                 }
             }
             eyre::bail!("could not find payload matching commitment predicate")
@@ -3010,13 +3039,7 @@ mod tests {
         /// small builds fail and charge `body_chunks_left`.
         fn seed_module_txs_in_single_slot(
             &mut self,
-            specs: &[(
-                DataCommitment,
-                DataTreeRoot,
-                Vec<Vec<u8>>,
-                Vec<Vec<u8>>,
-                bool,
-            )],
+            specs: &[(DataCommitment, DataRoot, Vec<Vec<u8>>, Vec<Vec<u8>>, bool)],
         ) -> eyre::Result<Vec<(DataCommitment, irys_database::db_cache::CachedDataRoot, u32)>>
         {
             let local_address = self.service.config.irys_signer().address();
@@ -3029,6 +3052,9 @@ mod tests {
                         miner_address: local_address,
                         ledger_id: Some(irys_types::DataLedger::Submit.into()),
                         slot_index: Some(0),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &self.service.config.consensus,
+                        ),
                     }),
                     submodules: vec![(
                         partition_chunk_offset_ie!(0, u32::try_from(partition_chunks)?),
@@ -3045,7 +3071,7 @@ mod tests {
                 let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
                     tx: DataTransactionHeaderV1 {
                         id: commitment.0,
-                        data_tree_root: *data_tree_root,
+                        data_root: *data_tree_root,
                         data_size,
                         ..Default::default()
                     },
@@ -3084,7 +3110,7 @@ mod tests {
                 module.force_sync_pending_chunks()?;
                 for (offset, (bytes, path)) in chunks.iter().zip(data_paths).enumerate() {
                     module.write_data_chunk(&UnpackedChunk {
-                        data_tree_root: *data_tree_root,
+                        data_root: *data_tree_root,
                         data_size,
                         data_path: Base64(path.clone()),
                         bytes: Base64(bytes.clone()),
@@ -3106,7 +3132,7 @@ mod tests {
                     block_set: vec![self.anchor],
                     expiry_height: None,
                     cached_at: UnixTimestamp::now()?,
-                    data_tree_root: *data_tree_root,
+                    data_root: *data_tree_root,
                 };
                 self.service.db.update_cache_eyre(|tx| {
                     tx.put::<CachedDataRoots>(*commitment, cached.clone())?;
@@ -3473,7 +3499,6 @@ mod tests {
             data_commitment: DataCommitment(H256::repeat_byte(0xaa)),
             chunk_start: 0,
             chunk_end: 1,
-            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(move || {
@@ -3538,7 +3563,6 @@ mod tests {
             data_commitment: DataCommitment(H256::repeat_byte(0xbb)),
             chunk_start: 0,
             chunk_end: 1,
-            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(move || {
@@ -3609,7 +3633,6 @@ mod tests {
             data_commitment: DataCommitment(H256::repeat_byte(0xdd)),
             chunk_start: 0,
             chunk_end: 1,
-            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(move || {
@@ -3650,10 +3673,10 @@ mod tests {
                 fixture.seed_cached_run(large_chunks, 0, large_chunks)?;
             let tx2_id = tx2_cached.txid_set[0];
             let tx0_commitment = DataCommitment(H256::from_low_u64_be(1));
-            // Find a real DataTreeRoot for tx1 whose commitment satisfies tx0 < tx1 < tx2.
+            // Find a real DataRoot for tx1 whose commitment satisfies tx0 < tx1 < tx2.
             let tx1_data_size = 2 * fixture.service.config.consensus.chunk_size;
             let (tx1_tree_root, tx1_commitment) = loop {
-                let root = DataTreeRoot(H256::random());
+                let root = DataRoot(H256::random());
                 let commitment = irys_types::data_tree::data_commitment(
                     &fixture.service.config.data_tree_geometry(),
                     root,
@@ -3670,7 +3693,7 @@ mod tests {
                 block_set: vec![fixture.anchor],
                 expiry_height: None,
                 cached_at: UnixTimestamp::now()?,
-                data_tree_root: tx1_tree_root,
+                data_root: tx1_tree_root,
             };
             let address = fixture.service.config.irys_signer().address();
             fixture.service.db.update_cache_eyre(|tx| {
@@ -3679,7 +3702,7 @@ mod tests {
                     irys_database::cache_chunk(
                         tx,
                         &UnpackedChunk {
-                            data_tree_root: tx1_tree_root,
+                            data_root: tx1_tree_root,
                             data_size: tx1_data_size,
                             data_path: Base64::default(),
                             bytes: Base64(vec![u8::try_from(offset).unwrap_or(0); 32]),
@@ -3720,17 +3743,31 @@ mod tests {
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let started_once = Arc::new(AtomicBool::new(false));
+            let release_timed_out = Arc::new(AtomicBool::new(false));
+            let observer_timed_out = Arc::clone(&release_timed_out);
             let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
             fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
                 if !started_once.swap(true, Ordering::AcqRel) {
                     let _ = started_tx.send(());
-                    let _ = release_rx.lock().expect("release lock").recv();
+                    if matches!(
+                        release_rx
+                            .lock()
+                            .expect("release lock")
+                            .recv_timeout(Duration::from_secs(5)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        observer_timed_out.store(true, Ordering::Release);
+                    }
                 }
             }));
             fixture.service.cursor = Some((tx2_commitment, tx2_id));
 
             // Tick 1 starts the large build on tx2 and wraps cursor onto tx1 < tx2.
             fixture.service.tick().await;
+            assert!(
+                !release_timed_out.load(Ordering::Acquire),
+                "observer timed out waiting for release; tick() may have awaited the large worker"
+            );
             started_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("large build did not enter first batch before timeout");
@@ -3778,7 +3815,6 @@ mod tests {
                         data_commitment: tx2_commitment,
                         chunk_start: 0,
                         chunk_end: large_chunks,
-                        started_from_deferred_large_run: false,
                         next_large_candidate: None,
                         remaining: Arc::new(AtomicU64::new(0)),
                         handle: tokio::task::spawn_blocking(|| {
@@ -3911,7 +3947,6 @@ mod tests {
             data_commitment: commitment,
             chunk_start: 0,
             chunk_end: chunk_count,
-            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(|| eyre::bail!("terminal build failure")),
@@ -4103,7 +4138,6 @@ mod tests {
             data_commitment: DataCommitment(H256::repeat_byte(0xef)),
             chunk_start: 0,
             chunk_end: 1,
-            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(move || {
@@ -5012,7 +5046,6 @@ mod tests {
             data_commitment: current,
             chunk_start: 0,
             chunk_end: 1,
-            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(0)),
             handle: tokio::task::spawn_blocking(|| {
@@ -5033,7 +5066,6 @@ mod tests {
             data_commitment: current,
             chunk_start: 0,
             chunk_end: 1,
-            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(|| eyre::bail!("interrupted")),
@@ -5066,7 +5098,6 @@ mod tests {
             data_commitment: current,
             chunk_start: 0,
             chunk_end: 1,
-            started_from_deferred_large_run: false,
             next_large_candidate: None,
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(|| eyre::bail!("shutdown")),
@@ -6520,6 +6551,9 @@ mod tests {
                     miner_address: local_address,
                     ledger_id: Some(irys_types::DataLedger::Submit.into()),
                     slot_index: Some(0),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &fixture.service.config.consensus,
+                    ),
                 }),
                 submodules: vec![(
                     partition_chunk_offset_ie!(0, u32::try_from(partition_chunks)?),
@@ -6531,7 +6565,7 @@ mod tests {
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: commitment.0,
-                data_tree_root,
+                data_root: data_tree_root,
                 data_size,
                 ..Default::default()
             },
@@ -6570,7 +6604,7 @@ mod tests {
         for offset in (0..corrupt_len).chain((corrupt_len + 1)..total_chunks) {
             let idx = usize::try_from(offset)?;
             module.write_data_chunk(&UnpackedChunk {
-                data_tree_root,
+                data_root: data_tree_root,
                 data_size,
                 data_path: Base64(data_paths[idx].clone()),
                 bytes: Base64(chunks[idx].clone()),
@@ -6591,7 +6625,7 @@ mod tests {
             block_set: vec![fixture.anchor],
             expiry_height: None,
             cached_at: UnixTimestamp::now()?,
-            data_tree_root,
+            data_root: data_tree_root,
         };
         fixture.service.db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(commitment, cached.clone())?;
@@ -6647,11 +6681,21 @@ mod tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let started_once = Arc::new(AtomicBool::new(false));
+        let release_timed_out = Arc::new(AtomicBool::new(false));
+        let observer_timed_out = Arc::clone(&release_timed_out);
         let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
         fixture.service.build_batch_observer = Some(Arc::new(move |_, _| {
             if !started_once.swap(true, Ordering::AcqRel) {
                 let _ = started_tx.send(());
-                let _ = release_rx.lock().expect("release lock").recv();
+                if matches!(
+                    release_rx
+                        .lock()
+                        .expect("release lock")
+                        .recv_timeout(Duration::from_secs(5)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    observer_timed_out.store(true, Ordering::Release);
+                }
             }
         }));
         fixture.service.cursor = Some((first_c, first_tx));
@@ -6659,6 +6703,10 @@ mod tests {
         // Tick 1: starts large build on first_tx, skips second_tx (recorded as next_large_candidate),
         // and wraps cursor back onto first_tx.
         fixture.service.tick().await;
+        assert!(
+            !release_timed_out.load(Ordering::Acquire),
+            "observer timed out waiting for release; tick() may have awaited the large worker"
+        );
         started_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("first large build did not start before timeout");
@@ -6875,7 +6923,6 @@ mod tests {
             data_commitment: failed_pair.0,
             chunk_start: 0,
             chunk_end: candidate_run.1,
-            started_from_deferred_large_run: false,
             next_large_candidate: Some((candidate_pair, candidate_run)),
             remaining: Arc::new(AtomicU64::new(1)),
             handle: tokio::task::spawn_blocking(|| eyre::bail!("worker failed while unstaked")),
@@ -6936,7 +6983,7 @@ mod tests {
             })?;
         let mut stale_txs = Vec::new();
         while stale_txs.len() < 4 {
-            let root = DataTreeRoot(H256::random());
+            let root = DataRoot(H256::random());
             let data_size = 2 * fixture.service.config.consensus.chunk_size;
             let commitment = irys_types::data_tree::data_commitment(
                 &fixture.service.config.data_tree_geometry(),
@@ -6954,7 +7001,7 @@ mod tests {
                     block_set: vec![fixture.anchor],
                     expiry_height: None,
                     cached_at: UnixTimestamp::now()?,
-                    data_tree_root: root,
+                    data_root: root,
                 };
                 let address = fixture.service.config.irys_signer().address();
                 fixture.service.db.update_cache_eyre(|tx| {
@@ -6963,7 +7010,7 @@ mod tests {
                         irys_database::cache_chunk(
                             tx,
                             &UnpackedChunk {
-                                data_tree_root: root,
+                                data_root: root,
                                 data_size,
                                 data_path: Base64::default(),
                                 bytes: Base64(vec![u8::try_from(offset).unwrap_or(0); 32]),
@@ -6992,7 +7039,7 @@ mod tests {
 
         // Cached-only tx sorted strictly after c_body_small.
         let (c_cached_only, cached_only) = loop {
-            let root = DataTreeRoot(H256::random());
+            let root = DataRoot(H256::random());
             let data_size = 2 * fixture.service.config.consensus.chunk_size;
             let commitment = irys_types::data_tree::data_commitment(
                 &fixture.service.config.data_tree_geometry(),
@@ -7006,7 +7053,7 @@ mod tests {
                     block_set: vec![fixture.anchor],
                     expiry_height: None,
                     cached_at: UnixTimestamp::now()?,
-                    data_tree_root: root,
+                    data_root: root,
                 };
                 let address = fixture.service.config.irys_signer().address();
                 fixture.service.db.update_cache_eyre(|tx| {
@@ -7015,7 +7062,7 @@ mod tests {
                         irys_database::cache_chunk(
                             tx,
                             &UnpackedChunk {
-                                data_tree_root: root,
+                                data_root: root,
                                 data_size,
                                 data_path: Base64::default(),
                                 bytes: Base64(vec![u8::try_from(offset).unwrap_or(0); 32]),
@@ -7108,6 +7155,9 @@ mod tests {
                     miner_address: local_address,
                     ledger_id: Some(irys_types::DataLedger::Submit.into()),
                     slot_index: Some(0),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &fixture.service.config.consensus,
+                    ),
                 }),
                 submodules: vec![(
                     partition_chunk_offset_ie!(0, u32::try_from(partition_chunks)?),
@@ -7119,7 +7169,7 @@ mod tests {
         let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 id: commitment.0,
-                data_tree_root,
+                data_root: data_tree_root,
                 data_size,
                 ..Default::default()
             },
@@ -7158,7 +7208,7 @@ mod tests {
         for offset in (0..run_len).chain(second_start..total_chunks) {
             let idx = usize::try_from(offset)?;
             module.write_data_chunk(&UnpackedChunk {
-                data_tree_root,
+                data_root: data_tree_root,
                 data_size,
                 data_path: Base64(data_paths[idx].clone()),
                 bytes: Base64(chunks[idx].clone()),
@@ -7179,7 +7229,7 @@ mod tests {
             block_set: vec![fixture.anchor],
             expiry_height: None,
             cached_at: UnixTimestamp::now()?,
-            data_tree_root,
+            data_root: data_tree_root,
         };
         fixture.service.db.update_cache_eyre(|tx| {
             tx.put::<CachedDataRoots>(commitment, cached.clone())?;
