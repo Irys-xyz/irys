@@ -321,11 +321,24 @@ mod packed_path_checks {
     }
 }
 
+/// The placement a route captured, when it captured one.
+fn route_placement(route: DeliveryRoute) -> Option<(DataRoot, TxChunkOffset, u64)> {
+    match route {
+        DeliveryRoute::Direct {
+            data_root,
+            tx_offset,
+            data_size,
+        } => Some((data_root, tx_offset, data_size)),
+        DeliveryRoute::Ingress { expected_placement } => expected_placement,
+    }
+}
+
 /// Unpack a peer body on the blocking pool. At mainnet packing iterations
 /// one 256 KiB chunk is tens of milliseconds of hashing, which must not hold
 /// the data-sync loop.
 async fn unpack_off_loop(
     chunk: ChunkFormat,
+    route: DeliveryRoute,
     pipeline: &DeliveryPipeline,
 ) -> Result<UnpackedChunk, DeliveryError> {
     let chunk_size = usize::try_from(pipeline.data_tree_geometry.chunk_size())
@@ -356,13 +369,33 @@ async fn unpack_off_loop(
         }
         return Err(DeliveryError::InvalidBody(error.to_string()));
     }
-    // The path is the peer's own claim. It is a filter, checked before the
-    // unpack hashes the packed bytes. An anchored check follows later.
+    // Packing is already checked. A route that carries a placement is the
+    // trusted triple: the peer must name it, and the path must open under it.
+    // With no placement the path is checked against the peer's own fields.
+    // Both run before the unpack permit. An anchored check follows unpack.
+    let (data_root, data_size, tx_offset) = match route_placement(route) {
+        Some((data_root, tx_offset, data_size)) => {
+            if packed.data_root != data_root
+                || packed.tx_offset != tx_offset
+                || packed.data_size != data_size
+            {
+                return Err(DeliveryError::PlacementMismatch {
+                    expected: (data_root, tx_offset, data_size),
+                    detail: format!(
+                        "fetched data_root {} tx_offset {} data_size {} does not match the local data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
+                        packed.data_root, packed.tx_offset, packed.data_size,
+                    ),
+                });
+            }
+            (data_root, data_size, tx_offset)
+        }
+        None => (packed.data_root, packed.data_size, packed.tx_offset),
+    };
     if let Err(error) = reject_unopened_packed_path(
         &pipeline.data_tree_geometry,
-        packed.data_root,
-        packed.data_size,
-        packed.tx_offset,
+        data_root,
+        data_size,
+        tx_offset,
         &packed.data_path.0,
     ) {
         return Err(DeliveryError::InvalidBody(error));
@@ -401,7 +434,7 @@ async fn process_delivered_body(
     route: DeliveryRoute,
     pipeline: &DeliveryPipeline,
 ) -> Result<UnpackedChunk, DeliveryError> {
-    let unpacked = unpack_off_loop(chunk, pipeline).await?;
+    let unpacked = unpack_off_loop(chunk, route, pipeline).await?;
     let unpacked = match route {
         DeliveryRoute::Direct {
             data_root,
@@ -2643,7 +2676,7 @@ mod peer_event_channel_tests {
 #[cfg(test)]
 mod ingress_handoff_tests {
     use super::{
-        DeliveryError, DeliveryPipeline, forward_chunk_to_ingress,
+        DeliveryError, DeliveryPipeline, DeliveryRoute, forward_chunk_to_ingress,
         ingress_error_is_invalid_peer_data, settle_delivery, unpack_off_loop,
     };
     use crate::chunk_ingress_service::{
@@ -2724,6 +2757,13 @@ mod ingress_handoff_tests {
                 1_000,
             ),
         )
+    }
+
+    /// No captured placement: the path is checked against the peer's fields.
+    fn no_placement() -> DeliveryRoute {
+        DeliveryRoute::Ingress {
+            expected_placement: None,
+        }
     }
 
     fn packed_chunk(data: &[u8], chunk_size: usize) -> PackedChunk {
@@ -2810,7 +2850,7 @@ mod ingress_handoff_tests {
         let permits = Arc::clone(&blocked.unpack_permits);
         let waiting = tokio::spawn({
             let packed = packed.clone();
-            async move { unpack_off_loop(ChunkFormat::Packed(packed), &blocked).await }
+            async move { unpack_off_loop(ChunkFormat::Packed(packed), no_placement(), &blocked).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiting.is_finished(), "no permit, so no unpack");
@@ -2835,6 +2875,7 @@ mod ingress_handoff_tests {
         };
         let passed = unpack_off_loop(
             ChunkFormat::Unpacked(already.clone()),
+            no_placement(),
             &pipeline(0, chunk_size as u64),
         )
         .await
@@ -2866,7 +2907,7 @@ mod ingress_handoff_tests {
         };
         let result = tokio::time::timeout(
             super::DELIVERY_TIMEOUT,
-            unpack_off_loop(ChunkFormat::Packed(packed), &pipe),
+            unpack_off_loop(ChunkFormat::Packed(packed), no_placement(), &pipe),
         )
         .await
         .expect("the packing check rejects the chunk inside the delivery timeout");
@@ -2887,9 +2928,13 @@ mod ingress_handoff_tests {
         let chunk_size = 64_usize;
         let mut packed = packed_chunk(&[0_u8; 64], chunk_size);
         packed.bytes.0.push(0);
-        let error = unpack_off_loop(ChunkFormat::Packed(packed), &pipeline(1, 64))
-            .await
-            .expect_err("an oversized body is rejected");
+        let error = unpack_off_loop(
+            ChunkFormat::Packed(packed),
+            no_placement(),
+            &pipeline(1, 64),
+        )
+        .await
+        .expect_err("an oversized body is rejected");
         assert!(matches!(error, DeliveryError::InvalidBody(_)), "{error}");
         assert!(error.is_peer_fault());
         assert!(!DeliveryError::Local("timeout".to_string()).is_peer_fault());
@@ -2906,12 +2951,100 @@ mod ingress_handoff_tests {
         };
         let error = unpack_off_loop(
             ChunkFormat::Unpacked(unpacked),
+            no_placement(),
             &pipeline(0, chunk_size as u64),
         )
         .await
         .expect_err("an oversized unpacked body is rejected");
         assert!(matches!(error, DeliveryError::InvalidBody(_)), "{error}");
         assert!(error.is_peer_fault());
+    }
+
+    /// The peer's path would open under its own fields. The route names another
+    /// placement, so the body is rejected before the unpack permit.
+    #[tokio::test]
+    async fn packed_body_for_another_placement_is_rejected_before_the_unpack_permit() {
+        let chunk_size = 32_usize;
+        let packed = packed_chunk(&[7_u8; 32], chunk_size);
+        let pipe = pipeline(0, chunk_size as u64);
+        let route = DeliveryRoute::Direct {
+            data_root: DataRoot(H256::repeat_byte(0x99)),
+            tx_offset: packed.tx_offset,
+            data_size: packed.data_size,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            unpack_off_loop(ChunkFormat::Packed(packed), route, &pipe),
+        )
+        .await
+        .expect("a placement mismatch returns before the unpack permit");
+        assert!(
+            matches!(result, Err(DeliveryError::PlacementMismatch { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// The fields match the placement. A path that does not open under that
+    /// placement is the peer's fault, and it returns before the unpack permit.
+    #[tokio::test]
+    async fn a_path_that_does_not_open_under_the_placement_is_rejected_before_the_permit() {
+        let chunk_size = 32_usize;
+        let mut packed = packed_chunk(&[7_u8; 32], chunk_size);
+        packed.data_path.0[4] ^= 1;
+        let pipe = pipeline(0, chunk_size as u64);
+        let route = DeliveryRoute::Ingress {
+            expected_placement: Some((packed.data_root, packed.tx_offset, packed.data_size)),
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            unpack_off_loop(ChunkFormat::Packed(packed), route, &pipe),
+        )
+        .await
+        .expect("a bad path returns before the unpack permit");
+        let Err(DeliveryError::InvalidBody(message)) = result else {
+            panic!("expected InvalidBody, got {result:?}");
+        };
+        assert!(message.contains("before unpack"), "{message}");
+    }
+
+    /// Wrong packing and a placement mismatch together. Packing is checked
+    /// first, so the body is invalid peer data and not a placement mismatch.
+    #[tokio::test]
+    async fn packing_is_checked_before_the_placement() {
+        let partition_hash = H256::repeat_byte(0x44);
+        let miner_a = IrysAddress::repeat_byte(0xA1);
+        let pipe = pipeline_for(
+            0,
+            32,
+            block_tree_with_assignment(partition_hash, miner_a, 3),
+        );
+        let packed = PackedChunk {
+            partition_hash,
+            packing_address: miner_a,
+            bytes: Base64(vec![1_u8; 32]),
+            data_size: 32,
+            ..PackedChunk::for_test(PartitionPacking::Sha256Matrix {
+                iterations: u32::MAX,
+            })
+        };
+        let route = DeliveryRoute::Direct {
+            data_root: DataRoot(H256::repeat_byte(0x99)),
+            tx_offset: TxChunkOffset::from(1),
+            data_size: 64,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            unpack_off_loop(ChunkFormat::Packed(packed), route, &pipe),
+        )
+        .await
+        .expect("the packing check returns before the unpack permit");
+        let Err(DeliveryError::InvalidBody(message)) = result else {
+            panic!("expected the packing check, got {result:?}");
+        };
+        assert!(
+            message.contains("assignment packing"),
+            "packing check must run before the placement check, got {message}"
+        );
     }
 
     #[tokio::test]
