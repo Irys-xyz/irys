@@ -7455,6 +7455,25 @@ enum PackedUnpackError {
     BadBody(String),
 }
 
+/// The packed body must name this transaction and open its path.
+///
+/// Call it before unpack. A miss means the next peer.
+fn packed_chunk_opens_under_tx(
+    geometry: &irys_types::data_tree::Geometry,
+    packed: &irys_types::PackedChunk,
+    data_root: irys_types::DataRoot,
+    data_size: u64,
+    tx_offset: TxChunkOffset,
+) -> bool {
+    let header = irys_types::data_tree::data_commitment(geometry, data_root, data_size);
+    let claimed =
+        irys_types::data_tree::data_commitment(geometry, packed.data_root, packed.data_size);
+    claimed == header
+        && packed.tx_offset == tx_offset
+        && verify_data_chunk_path(geometry, header, data_size, tx_offset, &packed.data_path.0)
+            .is_ok()
+}
+
 /// Entropy unpack is sequential hashing. It runs off the async worker.
 /// A body longer than the entropy buffer is [`PackedUnpackError::BadBody`].
 async fn unpack_packed_chunk(
@@ -7520,6 +7539,46 @@ mod peer_chunk_length_tests {
             ..Default::default()
         });
         assert!(peer_chunk_fits(&fitting, chunk_size));
+    }
+
+    /// Commitment, offset, and path are checked against the transaction
+    /// before any unpack. Each miss is a rejection.
+    #[test]
+    fn packed_peer_chunk_must_open_under_the_transaction() {
+        let geometry = irys_types::data_tree::Geometry::TESTING;
+        let data = vec![9_u8; 32];
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, &data).expect("one chunk");
+        let root = irys_types::DataRoot(irys_types::H256(*tree.data_root().as_bytes()));
+        let path = tree.chunk_proof(0).expect("chunk 0").into_bytes();
+        let packed = irys_types::PackedChunk {
+            data_root: root,
+            data_size: 32,
+            data_path: irys_types::Base64(path),
+            tx_offset: irys_types::TxChunkOffset::from(0),
+            bytes: irys_types::Base64(vec![1_u8; 32]),
+            ..irys_types::PackedChunk::for_test(
+                irys_types::partition_packing::PartitionPacking::Sha256Matrix { iterations: 1 },
+            )
+        };
+        let opens = |packed: &irys_types::PackedChunk, size: u64, offset: u32| {
+            super::packed_chunk_opens_under_tx(
+                &geometry,
+                packed,
+                root,
+                size,
+                irys_types::TxChunkOffset::from(offset),
+            )
+        };
+        assert!(opens(&packed, 32, 0));
+
+        assert!(!opens(&packed, 32, 1), "another offset");
+        assert!(!opens(&packed, 64, 0), "another size");
+        let mut other_root = packed.clone();
+        other_root.data_root = irys_types::DataRoot(irys_types::H256::repeat_byte(1));
+        assert!(!opens(&other_root, 32, 0), "another data root");
+        let mut bad_path = packed;
+        bad_path.data_path.0[4] ^= 1;
+        assert!(!opens(&bad_path, 32, 0), "a changed chunk root");
     }
 }
 
@@ -8226,6 +8285,20 @@ pub async fn data_txs_are_valid(
                                     // depend on the canonical tip, which can be another fork.
                                     if check_peer_chunk_packing(&p, parent_epoch_snapshot).is_err()
                                     {
+                                        continue;
+                                    }
+                                    // The header is the trusted triple. A packed
+                                    // body that names another chunk, or whose
+                                    // path does not open under the header, is
+                                    // the next peer. Unpack runs only after this.
+                                    let geometry = config.data_tree_geometry();
+                                    if !packed_chunk_opens_under_tx(
+                                        &geometry,
+                                        &p,
+                                        tx_header.data_root,
+                                        tx_header.data_size,
+                                        tx_chunk_offset,
+                                    ) {
                                         continue;
                                     }
                                     match unpack_packed_chunk(
