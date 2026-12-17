@@ -614,12 +614,13 @@ impl PeerList {
             .cloned()
     }
 
-    /// Evict a peer (identified by its API address) from the in-memory cache and
-    /// every lookup index, returning the removed peer if it was present. Used
-    /// when a handshake is rejected on network-membership grounds (e.g. a
-    /// `chain_id` mismatch): the gossip data plane (`check_peer_v*`) trusts cache
-    /// membership, so a peer we can no longer peer with must be removed from the
-    /// cache, not merely left un-handshaked.
+    /// Evict a peer (identified by its API address) from the in-memory cache.
+    /// Lookups this peer owns are cleared. A mining address that another peer
+    /// still uses is rebound to that peer. Returns the removed peer if it was
+    /// present. Used when a handshake is rejected on network-membership grounds
+    /// (e.g. a `chain_id` mismatch): the gossip data plane (`check_peer_v*`)
+    /// trusts cache membership, so a peer we can no longer peer with must be
+    /// removed from the cache, not merely left un-handshaked.
     pub fn remove_peer_by_api_address(&self, api_address: &SocketAddr) -> Option<PeerListItem> {
         let mut guard = self.0.write().expect("PeerListDataInner lock poisoned");
         guard.remove_peer_by_api_address(api_address)
@@ -1138,21 +1139,17 @@ impl PeerListDataInner {
 
             if should_evict && let Some(peer) = self.unstaked_peer_purgatory.pop(peer_id) {
                 let mining_addr = peer.mining_address;
-                self.gossip_addr_to_peer_id_map
-                    .remove(&peer.address.gossip.ip());
-                self.api_addr_to_peer_id_map.remove(&peer.address.api);
-                self.miner_addr_to_peer_id_map.remove(&mining_addr);
-                self.peer_id_to_miner_addr_map.remove(peer_id);
-                self.not_gossiping.remove(peer_id);
+                self.unlink_peer_lookups(*peer_id, &peer);
                 debug!("Removed unstaked peer {:?} from all caches", peer_id);
                 self.emit_peer_event(PeerEvent::PeerRemoved { mining_addr, peer });
             }
         }
     }
 
-    /// Remove a peer from the persistent cache (or purgatory) and every lookup
-    /// map, mirroring the purgatory-eviction cleanup above. Emits `PeerRemoved`.
-    /// Returns the removed peer if it was present.
+    /// Remove a peer from the persistent cache or purgatory. Lookups this peer
+    /// owns are cleared. A mining address that another peer still uses is
+    /// rebound to that peer. Emits `PeerRemoved`. Returns the removed peer if
+    /// it was present.
     fn remove_peer_by_api_address(&mut self, api_address: &SocketAddr) -> Option<PeerListItem> {
         let peer_id = *self.api_addr_to_peer_id_map.get(api_address)?;
         let peer = self
@@ -1160,12 +1157,7 @@ impl PeerListDataInner {
             .remove(&peer_id)
             .or_else(|| self.unstaked_peer_purgatory.pop(&peer_id))?;
         let mining_addr = peer.mining_address;
-        self.gossip_addr_to_peer_id_map
-            .remove(&peer.address.gossip.ip());
-        self.api_addr_to_peer_id_map.remove(&peer.address.api);
-        self.miner_addr_to_peer_id_map.remove(&mining_addr);
-        self.peer_id_to_miner_addr_map.remove(&peer_id);
-        self.not_gossiping.remove(&peer_id);
+        self.unlink_peer_lookups(peer_id, &peer);
         debug!(
             "Evicted peer {:?} (api {:?}) from all caches",
             peer_id, api_address
@@ -1374,26 +1366,7 @@ impl PeerListDataInner {
 
         // The handshake signature proves the new mining key only. It does not
         // prove ownership of the peer id.
-        if self.miner_addr_to_peer_id_map.get(&old_mining_addr) == Some(&peer_id) {
-            // A mining address is not unique to one peer. If another peer still
-            // uses the old address, V1 gossip checks must find that peer.
-            let other_peer_id = self
-                .persistent_peers_cache
-                .iter()
-                .chain(self.unstaked_peer_purgatory.iter())
-                .filter(|(id, peer)| **id != peer_id && peer.mining_address == old_mining_addr)
-                .max_by_key(|(_, peer)| peer.last_seen)
-                .map(|(id, _)| *id);
-            match other_peer_id {
-                Some(other_peer_id) => {
-                    self.miner_addr_to_peer_id_map
-                        .insert(old_mining_addr, other_peer_id);
-                }
-                None => {
-                    self.miner_addr_to_peer_id_map.remove(&old_mining_addr);
-                }
-            }
-        }
+        self.release_mining_address_lookup(peer_id, old_mining_addr);
         self.miner_addr_to_peer_id_map
             .insert(new_mining_addr, peer_id);
         self.peer_id_to_miner_addr_map
@@ -1426,6 +1399,31 @@ impl PeerListDataInner {
         }
     }
 
+    /// Drop `peer_id`'s claim on the lookup for `mining_addr`. The caller has
+    /// already removed the peer or is changing its address.
+    fn release_mining_address_lookup(&mut self, peer_id: IrysPeerId, mining_addr: IrysAddress) {
+        if self.miner_addr_to_peer_id_map.get(&mining_addr) == Some(&peer_id) {
+            // A mining address is not unique to one peer. If another peer still
+            // uses the address, data sync and replica custody must find that peer.
+            let other_peer_id = self
+                .persistent_peers_cache
+                .iter()
+                .chain(self.unstaked_peer_purgatory.iter())
+                .filter(|(id, peer)| **id != peer_id && peer.mining_address == mining_addr)
+                .max_by_key(|(_, peer)| peer.last_seen)
+                .map(|(id, _)| *id);
+            match other_peer_id {
+                Some(other_peer_id) => {
+                    self.miner_addr_to_peer_id_map
+                        .insert(mining_addr, other_peer_id);
+                }
+                None => {
+                    self.miner_addr_to_peer_id_map.remove(&mining_addr);
+                }
+            }
+        }
+    }
+
     fn unlink_peer_lookups(&mut self, peer_id: IrysPeerId, peer: &PeerListItem) {
         if self
             .gossip_addr_to_peer_id_map
@@ -1437,13 +1435,11 @@ impl PeerListDataInner {
         }
         if self.api_addr_to_peer_id_map.get(&peer.address.api) == Some(&peer_id) {
             self.api_addr_to_peer_id_map.remove(&peer.address.api);
+            self.pending_handshake.pop(&peer.address.api);
         }
-        if self.miner_addr_to_peer_id_map.get(&peer.mining_address) == Some(&peer_id) {
-            self.miner_addr_to_peer_id_map.remove(&peer.mining_address);
-        }
+        self.release_mining_address_lookup(peer_id, peer.mining_address);
         self.peer_id_to_miner_addr_map.remove(&peer_id);
         self.not_gossiping.remove(&peer_id);
-        self.pending_handshake.pop(&peer.address.api);
     }
 
     fn find_peer_id_sharing_gossip(
@@ -3086,6 +3082,202 @@ mod tests {
         assert!(
             peer_list.take_pending_db_removals().contains(&v1_id),
             "old peer_id must be staged so flush deletes the leftover DB row"
+        );
+    }
+
+    /// Two unstaked peers share a mining address. The second insert owns the
+    /// lookup. Eviction must leave that lookup pointing at a peer that still
+    /// uses the address.
+    #[rstest::rstest]
+    #[case::removes_lookup_owner(true)]
+    #[case::removes_peer_that_does_not_own_the_lookup(false)]
+    fn purgatory_score_eviction_keeps_a_shared_mining_lookup(#[case] remove_owner: bool) {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining_addr, owner_id, mut owner) = create_test_peer(1);
+        let (_, other_id, mut other) = create_test_peer(2);
+        other.mining_address = mining_addr;
+        // One Offline step from here crosses ACTIVE_THRESHOLD and evicts.
+        let near_eviction = PeerScore::new(PeerScore::ACTIVE_THRESHOLD + 2);
+        owner.reputation_score = near_eviction;
+        other.reputation_score = near_eviction;
+
+        // The other peer is inserted first, so the owner holds the lookup.
+        peer_list.add_or_update_peer(other, false);
+        peer_list.add_or_update_peer(owner, false);
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(owner_id)
+        );
+
+        let (removed_id, expected_id) = if remove_owner {
+            (owner_id, other_id)
+        } else {
+            (other_id, owner_id)
+        };
+        peer_list.decrease_peer_score_by_peer_id(
+            &removed_id,
+            ScoreDecreaseReason::Offline("offline".into()),
+        );
+
+        assert!(peer_list.peer_by_id(&removed_id).is_none());
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(expected_id),
+            "the mining-address lookup must find the peer that still uses it"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::removes_lookup_owner(true)]
+    #[case::removes_peer_that_does_not_own_the_lookup(false)]
+    fn remove_by_api_address_keeps_a_shared_mining_lookup(#[case] remove_owner: bool) {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining_addr, owner_id, owner) = create_test_peer(1);
+        let (_, other_id, mut other) = create_test_peer(2);
+        other.mining_address = mining_addr;
+
+        peer_list.add_or_update_peer(other.clone(), false);
+        peer_list.add_or_update_peer(owner.clone(), false);
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(owner_id)
+        );
+
+        let (removed, expected_id) = if remove_owner {
+            (&owner, other_id)
+        } else {
+            (&other, owner_id)
+        };
+        let removed_id = peer_list
+            .remove_peer_by_api_address(&removed.address.api)
+            .map(|peer| peer.peer_id);
+        assert_eq!(removed_id, Some(removed.peer_id));
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(expected_id),
+            "the mining-address lookup must find the peer that still uses it"
+        );
+    }
+
+    fn filler_unstaked_peer(index: u16) -> PeerListItem {
+        let mut peer_id_bytes = [0xA5; 20];
+        peer_id_bytes[18] = (index >> 8) as u8;
+        peer_id_bytes[19] = index as u8;
+        let mut mining_bytes = [0x5A; 20];
+        mining_bytes[18] = (index >> 8) as u8;
+        mining_bytes[19] = index as u8;
+        let gossip = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(10, (index >> 8) as u8, index as u8, 1)),
+            8000,
+        );
+        let api = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(10, (index >> 8) as u8, index as u8, 2)),
+            9000,
+        );
+        PeerListItem {
+            peer_id: IrysPeerId::from(peer_id_bytes),
+            mining_address: IrysAddress::from(mining_bytes),
+            address: PeerAddress {
+                gossip,
+                api,
+                execution: RethPeerInfo::default(),
+            },
+            reputation_score: PeerScore::new(PeerScore::INITIAL),
+            response_time: 100,
+            is_online: true,
+            last_seen: 1_000,
+            protocol_version: ProtocolVersion::default(),
+            ..Default::default()
+        }
+    }
+
+    /// Purgatory is full and the lookup owner is the least recently used peer.
+    /// Eviction goes through `unlink_peer_lookups` and must rebind the lookup.
+    #[test]
+    fn lru_eviction_rebinds_a_shared_mining_lookup() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining_addr, owner_id, owner) = create_test_peer(1);
+        let (_, remaining_id, mut remaining) = create_test_peer(2);
+        remaining.mining_address = mining_addr;
+
+        peer_list.add_or_update_peer(remaining.clone(), false);
+        peer_list.add_or_update_peer(owner, false);
+        // Refresh the remaining peer so the owner becomes the LRU entry.
+        peer_list.add_or_update_peer(remaining, false);
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(owner_id)
+        );
+
+        let fillers_until_full = UNSTAKED_PEER_PURGATORY_CAPACITY - 2;
+        for index in 0..fillers_until_full {
+            peer_list.add_or_update_peer(filler_unstaked_peer(index as u16), false);
+        }
+        assert_eq!(
+            peer_list
+                .read()
+                .unstaked_peer_purgatory
+                .peek_lru()
+                .map(|(id, _)| *id),
+            Some(owner_id),
+            "the lookup owner must be the least recently used purgatory entry"
+        );
+
+        peer_list.add_or_update_peer(filler_unstaked_peer(fillers_until_full as u16), false);
+
+        assert!(peer_list.peer_by_id(&owner_id).is_none());
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(remaining_id),
+            "LRU eviction must move the mining-address lookup to the remaining peer"
+        );
+    }
+
+    /// Evicting a peer that no longer owns its API lookup must not discard an
+    /// observed handshake for the next peer on that API address.
+    #[test]
+    fn eviction_keeps_a_pending_handshake_for_an_unowned_api_address() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (_, stale_id, mut stale) = create_test_peer(1);
+        let (_, _, mut api_owner) = create_test_peer(2);
+        let (_, next_id, mut next) = create_test_peer(3);
+        let shared_api = stale.address.api;
+        api_owner.address.api = shared_api;
+        next.address.api = shared_api;
+        stale.reputation_score = PeerScore::new(PeerScore::ACTIVE_THRESHOLD + 2);
+
+        peer_list.add_or_update_peer(stale, false);
+        peer_list.add_or_update_peer(api_owner, false);
+        peer_list.remove_peer_by_api_address(&shared_api);
+
+        let version: semver::Version = "9.9.9".parse().unwrap();
+        peer_list.observe_handshake(shared_api, Some(version.clone()), None);
+        peer_list.decrease_peer_score_by_peer_id(
+            &stale_id,
+            ScoreDecreaseReason::Offline("offline".into()),
+        );
+        assert!(peer_list.peer_by_id(&stale_id).is_none());
+
+        peer_list.add_or_update_peer(next, false);
+        assert_eq!(
+            peer_list.peer_by_id(&next_id).unwrap().software_version,
+            Some(version)
         );
     }
 
