@@ -1174,9 +1174,10 @@ impl IrysNode {
                 // too low, and the network rejects the commitments.
                 // Operators can share one list of trusted peers, so it can contain this
                 // node. Its own tip proves nothing.
-                let own_api_address = config.node_config.peer_address().api;
+                let own_address = config.node_config.peer_address();
                 let mut trusted_peers = config.node_config.trusted_peers.clone();
-                trusted_peers.retain(|peer| peer.api != own_api_address);
+                trusted_peers.retain(|peer| {
+ peer.gossip != own_address.gossip && peer.api != own_address.api });
                 let caught_up = wait_for_peer_tip(
                     &trusted_peers,
                     &peer_list,
@@ -3161,6 +3162,7 @@ pub async fn stake_and_pledge(
     if mempool_pledge_provider
         .has_pending_unstake_or_unpledge(&address)
         .await
+        .context("checking for a pending unstake or unpledge")?
     {
         warn!(
             ?address,

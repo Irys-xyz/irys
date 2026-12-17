@@ -4726,6 +4726,12 @@ mod tests {
                 "the wait ended before its limit"
             );
             tokio::time::pause();
+            assert!(
+                tokio::time::timeout(UNTRUSTED_PEER_TIP_WAIT_LIMIT.mul_f32(0.9), &mut wait)
+                    .await
+                    .is_err(),
+                "the wait ended before its limit"
+            );
             tokio::time::timeout(UNTRUSTED_PEER_TIP_WAIT_LIMIT, wait)
                 .await
                 .expect("the wait ends at its limit");

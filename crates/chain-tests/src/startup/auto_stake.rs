@@ -270,6 +270,7 @@ fn epoch_pledge_count(node: &RunningNode, address: IrysAddress) -> usize {
 }
 
 async fn wait_for_count(
+    node: &RunningNode,
     seconds: u64,
     mut count: impl FnMut() -> usize,
     expected: usize,
@@ -281,7 +282,10 @@ async fn wait_for_count(
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
-            eyre::bail!("pledge count stayed at {got}, expected {expected}");
+            eyre::bail!(
+                "pledge count stayed at {got}, expected {expected}; {}",
+                node.sync_state_snapshot().await
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -348,6 +352,7 @@ async fn heavy_test_auto_stake_posts_one_stake_and_one_pledge_per_drive() -> eyr
     peer.wait_for_block_at_height(block.height, seconds_to_wait as usize)
         .await?;
     wait_for_count(
+        &peer,
         seconds_to_wait,
         || snapshot_pledge_count(&peer, address),
         drives,
@@ -370,6 +375,7 @@ async fn heavy_test_auto_stake_posts_one_stake_and_one_pledge_per_drive() -> eyr
     peer.wait_for_block_at_height(height, seconds_to_wait as usize)
         .await?;
     wait_for_count(
+        &peer,
         seconds_to_wait,
         || epoch_pledge_count(&peer, address),
         drives,

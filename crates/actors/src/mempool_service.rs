@@ -1144,19 +1144,10 @@ impl AtomicMempoolState {
         &self,
         user_address: &IrysAddress,
         commitment_type_filter: impl Fn(CommitmentTypeV2) -> bool,
-    ) -> HashSet<H256> {
-        let mempool = match self.read().await {
-            Ok(g) => g,
-            Err(e) => {
-                warn!(
-                    ?e,
-                    "Mempool read lock contention; pending_commitment_ids returning none"
-                );
-                return HashSet::new();
-            }
-        };
+    ) -> Result<HashSet<H256>, MempoolError> {
+        let mempool = self.read().await?;
 
-        mempool
+        Ok(mempool
             .valid_commitment_tx
             .get(user_address)
             .into_iter()
@@ -1164,7 +1155,7 @@ impl AtomicMempoolState {
             .filter(|tx| tx.metadata().included_height.is_none())
             .filter(|tx| commitment_type_filter(tx.commitment_type()))
             .map(CommitmentTransaction::id)
-            .collect()
+            .collect())
     }
 
     /// Inserts tx into the mempool and marks it as recently valid.

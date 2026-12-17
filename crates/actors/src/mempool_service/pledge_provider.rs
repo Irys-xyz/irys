@@ -1,8 +1,10 @@
-use crate::mempool_service::AtomicMempoolState;
+use crate::mempool_service::{AtomicMempoolState, MempoolError};
 use irys_domain::BlockTreeReadGuard;
 use irys_types::{
-    CommitmentTransaction, CommitmentTypeV2, IrysAddress, transaction::PledgeDataProvider,
+    CommitmentTransaction, CommitmentTypeV2, H256, IrysAddress, transaction::PledgeDataProvider,
 };
+use std::collections::HashSet;
+use tracing::warn;
 
 /// A pledge data provider that combines both canonical chain state and mempool pending transactions
 /// to provide an accurate count of pledges for fee calculation.
@@ -25,7 +27,11 @@ impl MempoolPledgeProvider {
 
     /// True when an unstake or an unpledge from `user_address` waits for the next epoch, in the
     /// canonical commitment snapshot or in the mempool.
-    pub async fn has_pending_unstake_or_unpledge(&self, user_address: &IrysAddress) -> bool {
+    /// An error means that the mempool could not be read, so the answer is not known.
+    pub async fn has_pending_unstake_or_unpledge(
+        &self,
+        user_address: &IrysAddress,
+    ) -> Result<bool, MempoolError> {
         // Read the mempool first, see `pledge_count`.
         let pending_ids = self
             .mempool_state
@@ -35,16 +41,34 @@ impl MempoolPledgeProvider {
                     CommitmentTypeV2::Unstake | CommitmentTypeV2::Unpledge { .. }
                 )
             })
-            .await;
+            .await?;
 
-        !pending_ids.is_empty()
+        Ok(!pending_ids.is_empty()
             || self
                 .block_tree_read_guard
                 .read()
                 .canonical_commitment_snapshot()
                 .commitments
                 .get(user_address)
-                .is_some_and(|miner| miner.unstake.is_some() || !miner.unpledges.is_empty())
+                .is_some_and(|miner| miner.unstake.is_some() || !miner.unpledges.is_empty()))
+    }
+
+    /// Unconfirmed commitments in the mempool. None when the mempool could not be read.
+    async fn pending_ids_or_none(
+        &self,
+        user_address: &IrysAddress,
+        commitment_type_filter: impl Fn(CommitmentTypeV2) -> bool,
+    ) -> HashSet<H256> {
+        self.mempool_state
+            .pending_commitment_ids(user_address, commitment_type_filter)
+            .await
+            .unwrap_or_else(|error| {
+                warn!(
+                    ?error,
+                    "Mempool read failed, counting only chain commitments"
+                );
+                HashSet::new()
+            })
     }
 }
 
@@ -54,14 +78,12 @@ impl PledgeDataProvider for MempoolPledgeProvider {
         // Read the mempool before the block tree. A tx that is confirmed between the two reads is
         // then seen in both, and the id sets count it once. In the other order it is missed.
         let mut pledge_ids = self
-            .mempool_state
-            .pending_commitment_ids(&user_address, |ct| {
+            .pending_ids_or_none(&user_address, |ct| {
                 matches!(ct, CommitmentTypeV2::Pledge { .. })
             })
             .await;
         let mut unpledge_ids = self
-            .mempool_state
-            .pending_commitment_ids(&user_address, |ct| {
+            .pending_ids_or_none(&user_address, |ct| {
                 matches!(ct, CommitmentTypeV2::Unpledge { .. })
             })
             .await;
@@ -98,8 +120,8 @@ mod tests {
     };
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_types::{
-        BlockBody, CommitmentStatus, ConsensusConfig, H256, IrysBlockHeader, MempoolConfig,
-        SealedBlock, U256,
+        BlockBody, CommitmentStatus, ConsensusConfig, IrysBlockHeader, MempoolConfig, SealedBlock,
+        U256,
     };
     use std::sync::{Arc, RwLock};
 
@@ -237,7 +259,12 @@ mod tests {
         for executed in [executed_unpledge, executed_pledge] {
             let after_epoch = provider(guard.clone(), address, vec![executed]);
             assert_eq!(after_epoch.pledge_count(address).await, 2);
-            assert!(!after_epoch.has_pending_unstake_or_unpledge(&address).await);
+            assert!(
+                !after_epoch
+                    .has_pending_unstake_or_unpledge(&address)
+                    .await
+                    .unwrap()
+            );
         }
 
         let before_inclusion = provider(guard, address, vec![unconfirmed]);
@@ -246,6 +273,7 @@ mod tests {
             before_inclusion
                 .has_pending_unstake_or_unpledge(&address)
                 .await
+                .unwrap()
         );
     }
 }
