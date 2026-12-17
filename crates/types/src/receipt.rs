@@ -1200,12 +1200,7 @@ mod tests {
         );
         fixture.receipt.block_hash = trusted;
         assert_eq!(
-            verify_tx_receipt_with_header_opening(
-                &fixture.receipt,
-                &opening,
-                trusted,
-                &GEOMETRY,
-            ),
+            verify_tx_receipt_with_header_opening(&fixture.receipt, &opening, trusted, &GEOMETRY,),
             Err(TxReceiptError::TotalChunksBelowBlockTotal {
                 total_chunks: 1,
                 block_total: 6,

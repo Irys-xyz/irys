@@ -6987,8 +6987,9 @@ mod tests {
                 changed.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id),
                 "the signature stays valid"
             );
-            assert!(!changed
-                .is_signature_and_poa_chunk_valid(&irys_types::ConsensusConfig::testing()));
+            assert!(
+                !changed.is_signature_and_poa_chunk_valid(&irys_types::ConsensusConfig::testing())
+            );
             Arc::new(changed)
         }
 

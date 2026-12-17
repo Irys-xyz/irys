@@ -151,8 +151,13 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     let chain_id = peer.node_ctx.config.consensus.chain_id;
     let submit_previous = previous_total_chunks(&peer, &submit_header, DataLedger::Submit);
     let publish_previous = previous_total_chunks(&peer, &publish_header, DataLedger::Publish);
-    let submit_verified =
-        verify_tx_receipt(&submit, &submit_header, submit_previous, chain_id, &geometry)?;
+    let submit_verified = verify_tx_receipt(
+        &submit,
+        &submit_header,
+        submit_previous,
+        chain_id,
+        &geometry,
+    )?;
     let publish_verified = verify_tx_receipt(
         &publish,
         &publish_header,
