@@ -23,6 +23,7 @@ pub async fn peer_list_route(state: web::Data<ApiState>) -> HttpResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct NetworkPeerAddress {
     pub gossip: String,
     pub api: String,
@@ -30,13 +31,16 @@ pub struct NetworkPeerAddress {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct NetworkPeer {
     pub peer_id: String,
+    #[schema(value_type = irys_types::IrysAddress)]
     pub mining_address: String,
     pub version: String,
     pub protocol_version: u32,
     pub is_online: bool,
     pub is_self: bool,
+    #[schema(value_type = Option<irys_types::openapi::DateTimeString>)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
     pub address: NetworkPeerAddress,
@@ -46,12 +50,25 @@ pub struct NetworkPeer {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct NetworkPeersResponse {
     #[serde(rename = "self")]
     pub self_peer: NetworkPeer,
     pub peers: Vec<NetworkPeer>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/network/peers",
+    operation_id = "getNetworkPeers",
+    summary = "Peers",
+    description = "Peers this node currently knows.",
+    responses(
+        (status = 200, description = "Known peers.", body = NetworkPeersResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json")
+    )
+)]
 pub async fn network_peers_route(state: web::Data<ApiState>) -> HttpResponse {
     let response = build_network_peers_response(
         &state.peer_list,

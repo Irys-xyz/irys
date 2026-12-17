@@ -6,18 +6,25 @@ use crate::{ApiState, error::ApiError};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct BlockAtHeight {
+    #[schema(value_type = irys_types::H256)]
     pub block_hash: String,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     pub cumulative_diff: String,
+    #[schema(value_type = Option<irys_types::openapi::DateTimeString>)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mined_at: Option<String>,
+    #[schema(value_type = irys_types::H256)]
     pub solution_hash: String,
     pub is_tip: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ForkInfo {
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub height: u64,
     pub block_count: u32,
@@ -26,9 +33,12 @@ pub struct ForkInfo {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct BlockTreeForksResponse {
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub current_tip_height: u64,
+    #[schema(value_type = irys_types::H256)]
     pub current_tip_hash: String,
     pub forks: Vec<ForkInfo>,
     pub total_fork_count: u32,
@@ -39,6 +49,18 @@ fn heaviest_first(blocks: &mut [&IrysBlockHeader]) {
     blocks.sort_by(|a, b| b.cumulative_diff.cmp(&a.cumulative_diff));
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/block-tree/forks",
+    operation_id = "getBlockTreeForks",
+    summary = "Block tree forks",
+    description = "Forks the node is currently tracking.",
+    responses(
+        (status = 200, description = "Forks at each height.", body = BlockTreeForksResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json")
+    )
+)]
 pub async fn get_block_tree_forks(state: web::Data<ApiState>) -> HttpResponse {
     let block_tree = state.block_tree.read();
 

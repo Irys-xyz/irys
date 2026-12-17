@@ -4,18 +4,35 @@ use irys_types::{H256, U256, serialization::string_u64};
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct TipResponse {
     pub hash: H256,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub height: u64,
     pub cumulative_diff: U256,
     pub parent_hash: H256,
+    #[schema(value_type = Option<irys_types::openapi::DateTimeString>)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_reorg_at: Option<String>,
+    #[schema(value_type = Option<irys_types::openapi::DateTimeString>)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_block_at: Option<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/tip",
+    operation_id = "getTip",
+    summary = "Canonical tip",
+    description = "The canonical chain tip.",
+    responses(
+        (status = 200, description = "Canonical tip.", body = TipResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn tip_route(state: web::Data<ApiState>) -> HttpResponse {
     let tip = state.block_tree.read().canonical_tip();
     let Some(tip) = tip else {

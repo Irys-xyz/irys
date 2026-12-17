@@ -16,15 +16,18 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", tag = "type", deny_unknown_fields)]
+#[derive(utoipa::ToSchema)]
 pub enum CommitmentTypeRequest {
     // Empty braces: serde ignores unknown members of a tagged unit variant.
     Stake {},
     Pledge {
+        #[schema(value_type = irys_types::openapi::DecimalString)]
         #[serde(rename = "pledgeCountBeforeExecuting")]
         #[serde(with = "string_u64")]
         pledge_count_before_executing: u64,
     },
     Unpledge {
+        #[schema(value_type = irys_types::openapi::DecimalString)]
         #[serde(rename = "pledgeCountBeforeExecuting")]
         #[serde(with = "string_u64")]
         pledge_count_before_executing: u64,
@@ -40,14 +43,17 @@ pub enum CommitmentTypeRequest {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(utoipa::ToSchema)]
 pub struct CommitmentTransactionRequest {
     version: u8,
     id: H256,
     anchor: H256,
     signer: IrysAddress,
     commitment_type: CommitmentTypeRequest,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     chain_id: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     fee: u64,
     value: U256,
@@ -247,6 +253,22 @@ fn commitment_v2(
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/v1/commitment-txs",
+    operation_id = "submitCommitmentTx",
+    summary = "Submit a commitment",
+    description = "Accept a commitment transaction.",
+    responses(
+        (status = 204, description = "The commitment was accepted."),
+        (status = 400, description = "Problem (`MALFORMED_BODY`, `UNKNOWN_FIELD`, `INVALID_TRANSACTION_VERSION`, `INVALID_SIGNATURE`, `INVALID_ANCHOR`, `INVALID_COMMITMENT`, `INVALID_LEDGER`, `CHAIN_ID_MISMATCH`, `INVALID_FEE`, `REWARD_ADDRESS_UPDATE_NOT_ALLOWED`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 413, description = "Problem (`CONTENT_TOO_LARGE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try."))),
+        (status = 402, description = "Problem (`INSUFFICIENT_BALANCE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json")
+    )
+)]
 pub async fn post_commitment_tx(
     state: web::Data<ApiState>,
     body: Json<CommitmentTransactionRequest>,

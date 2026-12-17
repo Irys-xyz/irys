@@ -14,6 +14,7 @@ const BLOCK_CURSOR_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(utoipa::ToSchema)]
 pub enum BlockOrder {
     Asc,
     #[default]
@@ -22,7 +23,9 @@ pub enum BlockOrder {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(utoipa::IntoParams)]
 pub struct BlocksQuery {
+    #[param(value_type = Option<irys_types::openapi::DecimalString>)]
     pub from_height: Option<u64>,
     #[serde(default)]
     pub order: BlockOrder,
@@ -43,7 +46,9 @@ struct BlockCursor {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct BlockIndexEntry {
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub height: u64,
     pub block_hash: H256,
@@ -53,10 +58,13 @@ pub struct BlockIndexEntry {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct LedgerIndexEntry {
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub total_chunks: u64,
     pub tx_root: H256,
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     pub ledger_id: u32,
 }
 
@@ -87,12 +95,27 @@ impl From<LedgerIndexItem> for LedgerIndexEntry {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct BlocksPage {
     pub items: Vec<BlockIndexEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/blocks",
+    operation_id = "getBlocks",
+    summary = "Block index page",
+    description = "One page of the block index.",
+    responses(
+        (status = 200, description = "One page of block index entries.", body = BlocksPage),
+        (status = 400, description = "Problem (`INVALID_QUERY_PARAMETER`, `UNKNOWN_FIELD`, `CURSOR_INVALID`, `CURSOR_EXPIRED`, `RANGE_TOO_LARGE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn blocks_route(
     state: web::Data<ApiState>,
     query: Query<BlocksQuery>,

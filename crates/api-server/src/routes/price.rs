@@ -16,35 +16,44 @@ use crate::{
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct PriceInfo {
     pub perm_fee: U256,
     pub term_fee: U256,
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     #[serde(rename = "ledgerId", alias = "ledger")]
     pub ledger: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub bytes: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct PricePath {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
+    #[param(value_type = irys_types::openapi::DecimalString)]
     size: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct UserAddressPath {
     user_address: IrysAddress,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct CommitmentPriceInfo {
     pub value: U256,
     pub fee: U256,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_address: Option<IrysAddress>,
+    #[schema(value_type = Option<irys_types::openapi::DecimalString>)]
     #[serde(
         skip_serializing_if = "Option::is_none",
         default,
@@ -53,6 +62,21 @@ pub struct CommitmentPriceInfo {
     pub pledge_count: Option<u64>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/prices/{ledgerId}/{size}",
+    operation_id = "getPrice",
+    summary = "Storage price",
+    description = "Price to store a payload of the given size on a ledger.",
+    responses(
+        (status = 200, description = "Storage price.", body = PriceInfo),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`, `INVALID_LEDGER`, `DATA_SIZE_TOO_LARGE`, `LEDGER_NOT_ACTIVE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_price(
     path: Path<PricePath>,
     state: web::Data<ApiState>,
@@ -272,6 +296,19 @@ fn calculate_price(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/prices/commitment/stake",
+    operation_id = "getStakePrice",
+    summary = "Stake price",
+    description = "Price to stake.",
+    responses(
+        (status = 200, description = "Stake price.", body = CommitmentPriceInfo),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_stake_price(state: web::Data<ApiState>) -> ActixResult<HttpResponse> {
     let stake_value = state.config.consensus.stake_value;
     let commitment_fee = state.config.consensus.mempool.commitment_fee;
@@ -284,6 +321,19 @@ pub async fn get_stake_price(state: web::Data<ApiState>) -> ActixResult<HttpResp
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/prices/commitment/unstake",
+    operation_id = "getUnstakePrice",
+    summary = "Unstake price",
+    description = "Price to unstake.",
+    responses(
+        (status = 200, description = "Unstake price.", body = CommitmentPriceInfo),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_unstake_price(state: web::Data<ApiState>) -> ActixResult<HttpResponse> {
     let stake_value = state.config.consensus.stake_value;
     let commitment_fee = state.config.consensus.mempool.commitment_fee;
@@ -296,6 +346,20 @@ pub async fn get_unstake_price(state: web::Data<ApiState>) -> ActixResult<HttpRe
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/prices/commitment/pledge/{userAddress}",
+    operation_id = "getPledgePrice",
+    summary = "Pledge price",
+    description = "Price for the next pledge of an address.",
+    responses(
+        (status = 200, description = "Pledge price.", body = CommitmentPriceInfo),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_pledge_price(
     address: Path<UserAddressPath>,
     state: web::Data<ApiState>,
@@ -324,6 +388,20 @@ pub async fn get_pledge_price(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/prices/commitment/unpledge/{userAddress}",
+    operation_id = "getUnpledgePrice",
+    summary = "Unpledge price",
+    description = "Price to unpledge an address.",
+    responses(
+        (status = 200, description = "Unpledge price.", body = CommitmentPriceInfo),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_unpledge_price(
     address: Path<UserAddressPath>,
     state: web::Data<ApiState>,

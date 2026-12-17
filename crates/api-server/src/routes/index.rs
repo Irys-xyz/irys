@@ -12,22 +12,29 @@ use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 struct NodeInfoResponse {
     version: String,
     peer_count: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     chain_id: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     height: u64,
     block_hash: H256,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     block_index_height: u64,
     block_index_hash: H256,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pending_blocks: u64,
     is_syncing: bool,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     current_sync_height: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     uptime_secs: u64,
     mining_address: IrysAddress,
@@ -62,6 +69,19 @@ impl NodeInfoResponse {
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/info",
+    operation_id = "getNodeInfo",
+    summary = "Node information",
+    description = "Canonical tip, sync state, and node build.",
+    responses(
+        (status = 200, description = "Node information.", body = NodeInfoResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn info_route(state: web::Data<ApiState>) -> HttpResponse {
     let block_index = state.block_index.inner();
     let indexed = state
@@ -123,15 +143,28 @@ pub async fn legacy_ready_route() -> HttpResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(utoipa::ToSchema)]
 enum HealthStatus {
     Ok,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 struct HealthResponse {
     status: HealthStatus,
 }
 
+#[utoipa::path(
+    get,
+    path = "/health",
+    operation_id = "getHealth",
+    summary = "Liveness",
+    description = "The process is running.",
+    responses(
+        (status = 200, description = "The process is running.", body = HealthResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json")
+    )
+)]
 pub async fn health_route() -> HttpResponse {
     probe_response(HttpResponse::Ok().json(HealthResponse {
         status: HealthStatus::Ok,
@@ -140,6 +173,7 @@ pub async fn health_route() -> HttpResponse {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(utoipa::ToSchema)]
 enum ReadinessReason {
     StoreUnreadable,
     Syncing,
@@ -147,6 +181,7 @@ enum ReadinessReason {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 struct ReadinessResponse {
     ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -172,6 +207,19 @@ fn store_was_unreadable<E>(outcome: Result<Result<(), E>, ApiError>) -> bool {
     matches!(outcome, Ok(Err(_)))
 }
 
+#[utoipa::path(
+    get,
+    path = "/readyz",
+    operation_id = "getReadiness",
+    summary = "Readiness",
+    description = "Whether this node can serve reads.",
+    responses(
+        (status = 200, description = "The node can serve reads.", body = ReadinessResponse),
+        (status = 503, description = "The store could not be read.", body = ReadinessResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json")
+    )
+)]
 pub async fn readyz_route(state: web::Data<ApiState>) -> HttpResponse {
     let database = state.db.clone();
     let check = state
@@ -189,8 +237,10 @@ pub async fn readyz_route(state: web::Data<ApiState>) -> HttpResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 struct GenesisResponse {
     genesis_block_hash: H256,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     height: u64,
 }
@@ -201,6 +251,19 @@ fn genesis_read_error(error: &dyn std::fmt::Display) -> ApiError {
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/genesis",
+    operation_id = "getGenesis",
+    summary = "Genesis block",
+    description = "Hash and height of the genesis block.",
+    responses(
+        (status = 200, description = "Genesis block.", body = GenesisResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn genesis_route(state: web::Data<ApiState>) -> HttpResponse {
     let block_index = state.block_index.inner();
     let item = match state

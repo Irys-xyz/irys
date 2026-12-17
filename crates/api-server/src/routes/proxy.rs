@@ -62,6 +62,24 @@ impl actix_web::ResponseError for ProxyError {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/v1/execution-rpc",
+    operation_id = "executionRpc",
+    summary = "Execution JSON-RPC",
+    description = "Forward a JSON-RPC request to the execution client. A successful response is the execution client body, unchanged.",
+    request_body(content = serde_json::Value, description = "A JSON-RPC request."),
+    responses(
+        (status = 200, description = "The execution client response, forwarded unchanged.", body = serde_json::Value),
+        (status = 400, description = "Problem (`MALFORMED_BODY`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 413, description = "Problem (`CONTENT_TOO_LARGE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 502, description = "Problem (`UPSTREAM_FAILED`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try."))),
+        (status = 504, description = "Problem (`UPSTREAM_TIMEOUT`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn proxy(
     request: HttpRequest,
     mut payload: web::Payload,

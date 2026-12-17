@@ -239,6 +239,8 @@ routes! {
         MempoolTxs => "/v1/mempool/txs" { Get = "getMempoolTxs" };
         MiningInfo => "/v1/mining/info" { Get = "getMiningInfo" };
         Supply => "/v1/supply" { Get = "getSupply" };
+        // No operation id: the document is not an operation inside itself.
+        OpenApi => "/openapi.json" { Get };
     }
 }
 

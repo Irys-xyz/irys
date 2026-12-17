@@ -38,7 +38,7 @@ workspace-hack.workspace = true
 irys-database = { workspace = true, features = ["test-utils"] }
 irys-config = { workspace = true, features = ["test-utils"] }
 irys-testing-utils.workspace = true
-irys-types = { workspace = true, features = ["test-utils"] }
+irys-types = { workspace = true, features = ["openapi", "test-utils"] }
 jsonrpsee = { workspace = true, features = ["server"] }
 proptest.workspace = true
 rstest.workspace = true

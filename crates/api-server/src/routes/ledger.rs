@@ -21,8 +21,11 @@ use std::collections::BTreeMap;
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct LedgerSummary {
+    #[schema(value_type = irys_types::IrysAddress)]
     miner_address: String,
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     assignment_count: u32,
 }
@@ -33,6 +36,7 @@ pub struct LedgerSummary {
     rename_all = "SCREAMING_SNAKE_CASE",
     rename_all_fields = "camelCase"
 )]
+#[derive(utoipa::ToSchema)]
 pub enum HttpPartitionPacking {
     Sha256Matrix { iterations: u32 },
 }
@@ -47,9 +51,11 @@ impl From<PartitionPacking> for HttpPartitionPacking {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct HttpPartitionAssignment {
     pub partition_hash: H256,
     pub miner_address: IrysAddress,
+    #[schema(value_type = Option<irys_types::openapi::LedgerId>)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,9 +77,12 @@ impl From<PartitionAssignment> for HttpPartitionAssignment {
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct PartitionAssignmentsResponse {
+    #[schema(value_type = irys_types::IrysAddress)]
     miner_address: String,
     assignments: Vec<HttpPartitionAssignment>,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     epoch_height: u64,
     assignment_status: AssignmentStatus,
@@ -82,6 +91,7 @@ pub struct PartitionAssignmentsResponse {
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, Eq, PartialEq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(utoipa::ToSchema)]
 pub enum AssignmentStatus {
     FullyAssigned,
     PartiallyAssigned,
@@ -90,6 +100,7 @@ pub enum AssignmentStatus {
 
 #[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct HashAnalysis {
     total_hashes: u32,
     unique_hashes: u32,
@@ -219,11 +230,28 @@ async fn get_ledger_summary(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct LedgerMinerPath {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     miner_address: IrysAddress,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/ledgers/{ledgerId}/miners/{minerAddress}/summary",
+    operation_id = "getLedgerMinerSummary",
+    summary = "Miner ledger summary",
+    description = "How many partitions a miner has on one ledger.",
+    responses(
+        (status = 200, description = "Miner summary.", body = LedgerSummary),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_miner_summary(
     path: Path<LedgerMinerPath>,
     app_state: Data<ApiState>,
@@ -232,6 +260,21 @@ pub async fn get_miner_summary(
     get_ledger_summary(path.miner_address, app_state, ledger).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/ledgers/{ledgerId}/miners/{minerAddress}/assignments",
+    operation_id = "getLedgerMinerAssignments",
+    summary = "Miner ledger assignments",
+    description = "Partition assignments for a miner on one ledger.",
+    responses(
+        (status = 200, description = "Assignments.", body = PartitionAssignmentsResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_ledger_assignments(
     path: Path<LedgerMinerPath>,
     app_state: Data<ApiState>,
@@ -258,6 +301,20 @@ pub async fn get_ledger_assignments(
     Ok(Json(response))
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/miners/{minerAddress}/assignments",
+    operation_id = "getMinerAssignments",
+    summary = "Miner assignments",
+    description = "Partition assignments for a miner on every ledger.",
+    responses(
+        (status = 200, description = "Assignments.", body = PartitionAssignmentsResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_all_assignments(
     app_state: Data<ApiState>,
     path: Path<MinerPath>,
@@ -280,21 +337,37 @@ pub async fn get_all_assignments(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct MinerPath {
     miner_address: IrysAddress,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct EpochInfoResponse {
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     current_epoch: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     epoch_block_height: u64,
     total_active_partitions: u32,
     unassigned_partitions: u32,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/epochs/current",
+    operation_id = "getCurrentEpoch",
+    summary = "Current epoch",
+    description = "The epoch the canonical tip belongs to.",
+    responses(
+        (status = 200, description = "Current epoch.", body = EpochInfoResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json")
+    )
+)]
 pub async fn get_current_epoch(
     app_state: Data<ApiState>,
 ) -> Result<Json<EpochInfoResponse>, ApiError> {
@@ -317,6 +390,7 @@ const MAX_EPOCH_ASSIGNMENTS_LIMIT: u64 = 1_000;
     rename_all = "SCREAMING_SNAKE_CASE",
     rename_all_fields = "camelCase"
 )]
+#[derive(utoipa::ToSchema)]
 pub enum EpochPartitionAssignmentItem {
     Data {
         #[serde(flatten)]
@@ -326,13 +400,14 @@ pub enum EpochPartitionAssignmentItem {
         #[serde(flatten)]
         assignment: HttpPartitionAssignment,
     },
-    Unassigned {
-        partition_hash: H256,
-    },
+    // utoipa does not read `rename_all_fields`.
+    #[serde(rename_all = "camelCase")]
+    Unassigned { partition_hash: H256 },
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(utoipa::IntoParams)]
 pub struct EpochAssignmentsQuery {
     limit: Option<u64>,
     cursor: Option<String>,
@@ -340,9 +415,12 @@ pub struct EpochAssignmentsQuery {
 
 #[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct EpochPartitionAssignmentsPage {
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub epoch_height: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub epoch_block_height: u64,
     pub items: Vec<EpochPartitionAssignmentItem>,
@@ -461,6 +539,20 @@ fn build_epoch_partition_assignments_page(
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/epochs/current/partition-assignments",
+    operation_id = "getCurrentEpochPartitionAssignments",
+    summary = "Current partition assignments",
+    description = "One page of partition assignments in the current epoch.",
+    responses(
+        (status = 200, description = "One page of assignments.", body = EpochPartitionAssignmentsPage),
+        (status = 400, description = "Problem (`INVALID_QUERY_PARAMETER`, `UNKNOWN_FIELD`, `CURSOR_INVALID`, `CURSOR_EXPIRED`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_current_partition_assignments(
     app_state: Data<ApiState>,
     query: Query<EpochAssignmentsQuery>,
@@ -477,8 +569,11 @@ pub async fn get_current_partition_assignments(
 
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct EpochLedgerEntry {
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
+    #[schema(value_type = Option<irys_types::openapi::DecimalString>)]
     #[serde(with = "option_u64_stringify", skip_serializing_if = "Option::is_none")]
     epoch_length: Option<u64>,
     num_slots: u32,
@@ -487,11 +582,15 @@ pub struct EpochLedgerEntry {
 
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct EpochLatestResponse {
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     current_epoch: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     epoch_block_height: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     num_blocks_in_epoch: u64,
     total_active_partitions: u32,
@@ -525,6 +624,18 @@ fn build_epoch_latest_response(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/epochs/latest",
+    operation_id = "getEpochLatest",
+    summary = "Latest epoch",
+    description = "Summary of the latest epoch.",
+    responses(
+        (status = 200, description = "Latest epoch.", body = EpochLatestResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json")
+    )
+)]
 pub async fn get_epoch_latest(
     app_state: Data<ApiState>,
 ) -> Result<Json<EpochLatestResponse>, ApiError> {
@@ -540,6 +651,7 @@ pub async fn get_epoch_latest(
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct PartitionReplica {
     partition_hash: H256,
     miner_address: IrysAddress,
@@ -547,9 +659,11 @@ pub struct PartitionReplica {
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct LedgerSlotDetailResponse {
     slot_index: u32,
     is_expired: bool,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     last_height: u64,
     partitions: Vec<PartitionReplica>,
@@ -557,18 +671,24 @@ pub struct LedgerSlotDetailResponse {
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct EpochLedgerSummaryResponse {
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
+    #[schema(value_type = Option<irys_types::openapi::DecimalString>)]
     #[serde(with = "option_u64_stringify", skip_serializing_if = "Option::is_none")]
     epoch_length: Option<u64>,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     num_blocks_in_epoch: u64,
     num_partitions_per_slot: u32,
     num_slots: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     capacity_head: Option<u32>,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     chain_height: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     total_chunks: u64,
     write_head: u32,
@@ -612,11 +732,25 @@ fn build_epoch_ledger_summary_response(
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/epochs/latest/ledgers/{ledgerId}",
+    operation_id = "getEpochLedgerSummary",
+    summary = "Epoch ledger summary",
+    description = "One ledger inside the latest epoch.",
+    responses(
+        (status = 200, description = "Ledger summary.", body = EpochLedgerSummaryResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json")
+    )
+)]
 pub async fn get_epoch_ledger_summary(
     app_state: Data<ApiState>,
-    ledger_id: Path<u32>,
+    path: Path<LedgerIdPath>,
 ) -> Result<Json<EpochLedgerSummaryResponse>, ApiError> {
-    let ledger = parse_ledger_id(*ledger_id)?;
+    let ledger = parse_ledger_id(path.ledger_id)?;
 
     // One lock: the epoch snapshot and the canonical tip header must come
     // from the same consistent block_tree view. chain_height and
@@ -643,7 +777,9 @@ pub async fn get_epoch_ledger_summary(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct LedgerSlotPath {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     slot_index: u32,
 }
@@ -692,6 +828,21 @@ fn build_ledger_slot_response(
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/epochs/latest/ledgers/{ledgerId}/slots/{slotIndex}",
+    operation_id = "getLedgerSlot",
+    summary = "Ledger slot",
+    description = "One slot of a ledger in the latest epoch.",
+    responses(
+        (status = 200, description = "Slot detail.", body = LedgerSlotDetailResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_ledger_slot(
     app_state: Data<ApiState>,
     path: Path<LedgerSlotPath>,
@@ -761,27 +912,37 @@ pub struct LedgerOffsetTxResponse {
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct HttpLedgerOffsetTxResponse {
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     pub ledger_id: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub ledger_offset: u64,
     pub slot_index: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub slot_offset: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub block_height: u64,
     pub block_hash: H256,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub block_start_offset: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub block_end_offset: u64,
     pub tx_id: H256,
     pub data_root: H256,
     pub tx_index: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub tx_start_offset: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub tx_end_offset: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub chunks_in_tx: u64,
 }
@@ -812,34 +973,48 @@ impl From<LedgerOffsetTxResponse> for HttpLedgerOffsetTxResponse {
 /// offset (`ledgerOffset` / `slotOffset`).
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+#[schema(
+    description = "One transaction whose chunks overlap the range. `txEndOffset` is exclusive."
+)]
 pub struct LedgerTxRangeItem {
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     pub ledger_id: u32,
     pub slot_index: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub block_height: u64,
     pub block_hash: H256,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub block_start_offset: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub block_end_offset: u64,
     pub tx_id: H256,
     pub data_root: H256,
     pub tx_index: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub tx_start_offset: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub tx_end_offset: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub chunks_in_tx: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct LedgerOffsetTxsResponse {
     pub items: Vec<LedgerTxRangeItem>,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     /// The range as absolute ledger offsets, also on the slot route.
     #[serde(with = "string_u64")]
     pub from: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub to: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -852,11 +1027,29 @@ const MAX_LEDGER_TX_SCAN_OFFSETS: u64 = 10_000;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct LedgerOffsetPath {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
+    #[param(value_type = irys_types::openapi::DecimalString)]
     offset: u64,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/ledgers/{ledgerId}/offsets/{offset}/tx",
+    operation_id = "getTxByLedgerOffset",
+    summary = "Transaction at a ledger offset",
+    description = "The transaction that owns one ledger chunk offset.",
+    responses(
+        (status = 200, description = "The transaction at that offset.", body = HttpLedgerOffsetTxResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_tx_by_ledger_offset(
     state: Data<ApiState>,
     path: Path<LedgerOffsetPath>,
@@ -891,12 +1084,30 @@ pub async fn get_legacy_tx_by_ledger_offset(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct SlotOffsetPath {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     slot_index: u32,
+    #[param(value_type = irys_types::openapi::DecimalString)]
     offset: u64,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/ledgers/{ledgerId}/slots/{slotIndex}/offsets/{offset}/tx",
+    operation_id = "getTxBySlotOffset",
+    summary = "Transaction at a slot offset",
+    description = "The transaction that owns one slot chunk offset.",
+    responses(
+        (status = 200, description = "The transaction at that offset.", body = HttpLedgerOffsetTxResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`, `RANGE_INVALID`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_tx_by_slot_offset(
     state: Data<ApiState>,
     path: Path<SlotOffsetPath>,
@@ -933,26 +1144,48 @@ pub async fn get_tx_by_slot_offset(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct LedgerIdPath {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct LedgerSlotIndexPath {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     slot_index: u32,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(utoipa::IntoParams)]
 pub struct LedgerTxRangeQuery {
+    #[param(value_type = irys_types::openapi::DecimalString)]
     from: u64,
+    #[param(value_type = irys_types::openapi::DecimalString)]
     to: u64,
     limit: Option<u64>,
     cursor: Option<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/ledgers/{ledgerId}/txs",
+    operation_id = "getTxsByLedgerOffsetRange",
+    summary = "Transactions in a ledger range",
+    description = "One page of transactions whose chunks overlap a ledger offset range.",
+    responses(
+        (status = 200, description = "One page of transactions.", body = LedgerOffsetTxsResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`, `INVALID_QUERY_PARAMETER`, `UNKNOWN_FIELD`, `CURSOR_INVALID`, `RANGE_INVALID`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_txs_by_ledger_offset_range(
     state: Data<ApiState>,
     path: Path<LedgerIdPath>,
@@ -979,6 +1212,21 @@ pub async fn get_txs_by_ledger_offset_range(
         .map(Json)
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/ledgers/{ledgerId}/slots/{slotIndex}/txs",
+    operation_id = "getTxsBySlotOffsetRange",
+    summary = "Transactions in a slot range",
+    description = "One page of transactions whose chunks overlap a slot offset range.",
+    responses(
+        (status = 200, description = "One page of transactions.", body = LedgerOffsetTxsResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`, `INVALID_QUERY_PARAMETER`, `UNKNOWN_FIELD`, `CURSOR_INVALID`, `RANGE_INVALID`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_txs_by_slot_offset_range(
     state: Data<ApiState>,
     path: Path<LedgerSlotIndexPath>,

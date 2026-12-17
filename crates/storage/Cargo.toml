@@ -22,7 +22,7 @@ reth-db.workspace = true
 test-utils = []
 
 [dev-dependencies]
-irys-types = { workspace = true, features = ["test-utils"] }
+irys-types = { workspace = true, features = ["openapi", "test-utils"] }
 workspace-hack.workspace = true
 irys-storage = { workspace = true, features = ["test-utils"] }
 irys-database = { workspace = true, features = ["test-utils"] }

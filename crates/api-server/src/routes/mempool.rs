@@ -14,15 +14,18 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MempoolConfigResponse {
     max_data_txs_per_block: u32,
     max_publish_txs_per_block: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     max_data_tx_chunks: u64,
     max_commitment_txs_per_block: u32,
     tx_anchor_expiry_depth: u32,
     ingress_proof_anchor_expiry_depth: u32,
     commitment_anchor_expiry_depth: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     commitment_fee: String,
 }
 
@@ -43,6 +46,7 @@ impl From<MempoolConsensusConfig> for MempoolConfigResponse {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MempoolStatusResponse {
     data_tx_count: u32,
     commitment_tx_count: u32,
@@ -50,6 +54,7 @@ pub struct MempoolStatusResponse {
     pending_pledges_count: u32,
     recent_valid_tx_count: u32,
     recent_invalid_tx_count: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     data_tx_total_size: u64,
     config: MempoolConfigResponse,
@@ -77,6 +82,19 @@ impl From<MempoolStatus> for MempoolStatusResponse {
 /// GET /v1/mempool/status
 ///
 /// Aggregate counters only; `/v1/mempool/txs` has the pending list.
+#[utoipa::path(
+    get,
+    path = "/v1/mempool/status",
+    operation_id = "getMempoolStatus",
+    summary = "Mempool status",
+    description = "Counts of what the mempool currently holds.",
+    responses(
+        (status = 200, description = "Mempool status.", body = MempoolStatusResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_mempool_status(
     state: web::Data<ApiState>,
 ) -> Result<Json<MempoolStatusResponse>, ApiError> {
@@ -94,6 +112,7 @@ pub async fn get_mempool_status(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(utoipa::IntoParams)]
 pub struct MempoolTxsQuery {
     pub limit: Option<u32>,
     pub cursor: Option<String>,
@@ -114,14 +133,20 @@ fn effective_mempool_txs_limit(requested: Option<u32>) -> usize {
     rename_all = "SCREAMING_SNAKE_CASE",
     rename_all_fields = "camelCase"
 )]
+#[derive(utoipa::ToSchema)]
 pub enum MempoolTxItem {
+    // utoipa does not read `rename_all_fields`.
+    #[serde(rename_all = "camelCase")]
     Data {
         id: H256,
+        #[schema(value_type = irys_types::openapi::DecimalString)]
         #[serde(with = "string_u64")]
         byte_size: u64,
+        #[schema(value_type = irys_types::openapi::DecimalString)]
         #[serde(with = "string_u64")]
         chunks: u64,
         data_root: H256,
+        #[schema(value_type = irys_types::openapi::LedgerId)]
         ledger_id: u32,
     },
     Commitment {
@@ -153,6 +178,7 @@ impl From<&MempoolPendingCommitmentTx> for MempoolTxItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MempoolTxsPage {
     pub items: Vec<MempoolTxItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,6 +220,20 @@ fn mempool_page(
 
 /// GET /v1/mempool/txs: a live view of the pending transactions. An empty pool
 /// is `200` with no items.
+#[utoipa::path(
+    get,
+    path = "/v1/mempool/txs",
+    operation_id = "getMempoolTxs",
+    summary = "Mempool transactions",
+    description = "One page of pending mempool transactions.",
+    responses(
+        (status = 200, description = "One page of pending transactions.", body = MempoolTxsPage),
+        (status = 400, description = "Problem (`INVALID_QUERY_PARAMETER`, `UNKNOWN_FIELD`, `CURSOR_INVALID`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_mempool_txs(
     state: web::Data<ApiState>,
     query: Query<MempoolTxsQuery>,

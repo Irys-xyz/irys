@@ -59,7 +59,7 @@ proptest.workspace = true
 rust_decimal.workspace = true
 rust_decimal_macros.workspace = true
 irys-testing-utils.workspace = true
-irys-types = { workspace = true, features = ["test-utils"] }
+irys-types = { workspace = true, features = ["openapi", "test-utils"] }
 
 [lints]
 workspace = true

@@ -3,6 +3,7 @@ pub mod conventions;
 pub mod error;
 pub mod extract;
 pub mod metrics;
+pub mod openapi;
 pub mod pagination;
 pub mod registration;
 pub mod routes;
@@ -421,6 +422,11 @@ pub fn routes() -> impl HttpServiceFactory {
                 .on(Method::Get, routes::supply::supply)
                 .finish(),
         )
+        .service(
+            register(PublicRoute::OpenApi)
+                .on(Method::Get, openapi::openapi_route)
+                .finish(),
+        )
         .service(routes::legacy::routes())
 }
 
@@ -439,6 +445,7 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
     let blocking_threads =
         blocking::threads_for_all_permits(app_state.config.node_config.http.blocking_pools);
     let state = web::Data::new(app_state);
+    let declared_codes = web::Data::new(openapi::declared_codes());
     let mut server = HttpServer::new(move || {
         let span = tracing::info_span!(target: "irys-api-http", "api_server");
         let _guard = span.enter();
@@ -446,6 +453,7 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
         let awc_client = awc::Client::new();
         let app = App::new()
             .app_data(state.clone())
+            .app_data(declared_codes.clone())
             .app_data(web::Data::new(awc_client))
             .configure(conventions::configure)
             .service(root_redirect())

@@ -28,6 +28,8 @@ pub mod irys;
 pub mod ledger_expiry;
 mod merkle;
 pub mod node_version;
+#[cfg(feature = "openapi")]
+pub mod openapi;
 pub mod partition;
 pub mod partition_packing;
 pub mod partition_resize;

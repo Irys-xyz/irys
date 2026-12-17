@@ -14,10 +14,28 @@ use std::str::FromStr as _;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct BlockPath {
     block: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/blocks/{block}/full",
+    operation_id = "getBlockFull",
+    summary = "Block header with proof",
+    description = "A block header with the proof-of-access chunk.",
+    responses(
+        (status = 200, description = "Block header with proof.", body = irys_types::CombinedBlockHeader),
+        (status = 304, description = "`If-None-Match` names the current `ETag`. Only a migrated block read by hash has one."),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 501, description = "Problem (`NOT_IMPLEMENTED`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_block_with_poa(
     request: HttpRequest,
     state: web::Data<ApiState>,
@@ -26,6 +44,23 @@ pub async fn get_block_with_poa(
     get_block(request, state, path, true).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/blocks/{block}",
+    operation_id = "getBlock",
+    summary = "Block header",
+    description = "A block header. `poa.chunk` is null.",
+    responses(
+        (status = 200, description = "Block header.", body = irys_types::CombinedBlockHeader),
+        (status = 304, description = "`If-None-Match` names the current `ETag`. Only a migrated block read by hash has one."),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 501, description = "Problem (`NOT_IMPLEMENTED`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_block_without_poa(
     request: HttpRequest,
     state: web::Data<ApiState>,

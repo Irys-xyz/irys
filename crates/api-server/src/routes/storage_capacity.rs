@@ -8,11 +8,14 @@ use std::sync::Arc;
 
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 struct LocalCapacity {
     partitions: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     /// Observed entropy + data chunks, including pending writes, clipped to geometry.
     #[serde(with = "irys_types::serialization::string_u64")]
     packed_chunks: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     /// Entropy on ledger-assigned modules accepting data writes. Capacity-pool
     /// entropy is packed but cannot accept ledger data until it is assigned.
     #[serde(with = "irys_types::serialization::string_u64")]
@@ -21,11 +24,15 @@ struct LocalCapacity {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 struct LedgerCapacity {
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "irys_types::serialization::string_u64")]
     reserved_chunks: u64,
     allocated_slots: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "irys_types::serialization::string_u64")]
     allocated_headroom_chunks: u64,
     required_replicas: u32,
@@ -36,20 +43,26 @@ struct LedgerCapacity {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct StorageCapacityResponse {
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "irys_types::serialization::string_u64")]
     chain_height: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "irys_types::serialization::string_u64")]
     epoch_height: u64,
     epoch_hash: H256,
     geometry: PartitionGeometry,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "irys_types::serialization::string_u64")]
     chunk_bytes: u64,
+    #[schema(value_type = Option<irys_types::openapi::DecimalString>)]
     #[serde(
         skip_serializing_if = "Option::is_none",
         with = "irys_types::serialization::optional_string_u64"
     )]
     target_ingress_bytes_per_second: Option<u64>,
+    #[schema(value_type = Option<irys_types::openapi::DecimalString>)]
     #[serde(
         skip_serializing_if = "Option::is_none",
         with = "irys_types::serialization::optional_string_u64"
@@ -166,6 +179,19 @@ fn capacity_report(
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/storage/capacity",
+    operation_id = "getStorageCapacity",
+    summary = "Storage capacity",
+    description = "Protocol allocation and this node's packing.",
+    responses(
+        (status = 200, description = "Storage capacity.", body = StorageCapacityResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_capacity(
     state: Data<ApiState>,
 ) -> Result<Json<StorageCapacityResponse>, ApiError> {

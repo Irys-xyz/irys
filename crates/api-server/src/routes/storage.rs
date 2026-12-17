@@ -31,6 +31,7 @@ pub const PERSISTED_ROUTE: &str = "/storage/ledgers/{ledgerId}/slots/{slotIndex}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(utoipa::ToSchema)]
 pub enum HttpChunkType {
     Data,
     Entropy,
@@ -47,7 +48,9 @@ impl From<HttpChunkType> for ChunkType {
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct StorageIntervalsParams {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     slot_index: u32,
     chunk_type: HttpChunkType,
@@ -57,6 +60,7 @@ pub struct StorageIntervalsParams {
 /// partition-relative and inclusive; by default they span the partition.
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(deny_unknown_fields)]
+#[derive(utoipa::IntoParams)]
 pub struct StorageIntervalsQuery {
     #[serde(skip_serializing_if = "Option::is_none")]
     start: Option<u32>,
@@ -78,6 +82,7 @@ const MAX_LABEL_RUNS_PER_PAGE: usize = 32_768;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ChunkInterval {
     start: u32,
     end: u32,
@@ -85,7 +90,9 @@ pub struct ChunkInterval {
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct StorageIntervalsResponse {
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     slot_index: u32,
     chunk_type: HttpChunkType,
@@ -102,18 +109,24 @@ pub struct StorageIntervalsResponse {
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct ChunkCountsParams {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     slot_index: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ChunkCountsResponse {
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     slot_index: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     data_chunks: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     packed_chunks: u64,
 }
@@ -285,6 +298,21 @@ fn read_intervals_page(
     })
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/storage/ledgers/{ledgerId}/slots/{slotIndex}/intervals/{chunkType}",
+    operation_id = "getStorageIntervals",
+    summary = "Stored intervals",
+    description = "One page of chunk intervals this node has stored for a slot.",
+    responses(
+        (status = 200, description = "One page of intervals.", body = StorageIntervalsResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`, `INVALID_QUERY_PARAMETER`, `UNKNOWN_FIELD`, `CURSOR_INVALID`, `RANGE_INVALID`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_intervals(
     params: Path<StorageIntervalsParams>,
     query: Query<StorageIntervalsQuery>,
@@ -322,20 +350,26 @@ pub async fn get_intervals(
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct PersistedParams {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     slot_index: u32,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(utoipa::ToSchema)]
 pub struct PersistedRequest {
+    #[schema(value_type = Vec<crate::openapi::PersistedQueryItem>)]
     items: Vec<PersistedQueryEntry>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct PersistedOffsetsResponse {
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
     slot_index: u32,
     assigned: bool,
@@ -441,6 +475,22 @@ fn slot_module(
 /// Which requested chunks this node holds as crash-safe placements in its
 /// storage module for the ledger slot. A node that accepted an upload asks
 /// this of the slot's assignees before it deletes a body only it holds.
+#[utoipa::path(
+    post,
+    path = "/v1/storage/ledgers/{ledgerId}/slots/{slotIndex}/persisted",
+    operation_id = "submitPersistedOffsets",
+    summary = "Persisted placements",
+    description = "Which of the requested chunks this node holds as durable placements.",
+    responses(
+        (status = 200, description = "Persisted offsets.", body = PersistedOffsetsResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`, `MALFORMED_BODY`, `UNKNOWN_FIELD`, `TOO_MANY_ITEMS`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 413, description = "Problem (`CONTENT_TOO_LARGE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn post_persisted(
     params: Path<PersistedParams>,
     request: Json<PersistedRequest>,
@@ -487,7 +537,9 @@ pub async fn post_persisted(
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct PartitionIntervalsParams {
+    #[param(value_type = irys_types::H256)]
     // Kept as a String so a malformed hash maps to an explicit 400 instead
     // of the extractor's opaque 404
     partition_hash: String,
@@ -501,6 +553,10 @@ pub struct PartitionIntervalsParams {
 /// [`INTERVALS_ROUTE`].
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+#[schema(
+    description = "The chunk intervals this node has recorded for one partition it hosts. A capacity partition has no ledger or slot."
+)]
 pub struct PartitionIntervalsResponse {
     partition_hash: H256,
     chunk_type: HttpChunkType,
@@ -547,6 +603,21 @@ fn find_module_by_partition_hash(
     Ok(first)
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/storage/partitions/{partitionHash}/intervals/{chunkType}",
+    operation_id = "getPartitionIntervals",
+    summary = "Partition intervals",
+    description = "One page of chunk intervals this node has stored for a partition.",
+    responses(
+        (status = 200, description = "One page of intervals.", body = PartitionIntervalsResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`, `INVALID_QUERY_PARAMETER`, `UNKNOWN_FIELD`, `CURSOR_INVALID`, `RANGE_INVALID`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_partition_intervals(
     params: Path<PartitionIntervalsParams>,
     query: Query<StorageIntervalsQuery>,
@@ -589,6 +660,21 @@ pub async fn get_partition_intervals(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/storage/ledgers/{ledgerId}/slots/{slotIndex}/counts",
+    operation_id = "getStorageCounts",
+    summary = "Stored chunk counts",
+    description = "How many data and packed chunks this node has in a slot.",
+    responses(
+        (status = 200, description = "Chunk counts.", body = ChunkCountsResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_chunk_counts(
     params: Path<ChunkCountsParams>,
     app_state: Data<ApiState>,

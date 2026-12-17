@@ -118,6 +118,7 @@ impl DataTransactionMetadata {
 
 /// Transaction status as exposed via API
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TransactionStatus {
     /// Transaction is in the mempool but not yet in any block
@@ -130,10 +131,15 @@ pub enum TransactionStatus {
 
 /// API response for transaction status queries
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionStatusResponse {
     pub status: TransactionStatus,
     /// Only present if status is CONFIRMED or FINALIZED
+    #[cfg_attr(
+        feature = "openapi",
+        schema(value_type = Option<crate::openapi::DecimalString>)
+    )]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -142,6 +148,10 @@ pub struct TransactionStatusResponse {
     pub block_height: Option<u64>,
     /// Only present if status is CONFIRMED or FINALIZED
     /// Calculated as: current_head_height - block_height
+    #[cfg_attr(
+        feature = "openapi",
+        schema(value_type = Option<crate::openapi::DecimalString>)
+    )]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

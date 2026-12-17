@@ -23,6 +23,9 @@ db = [
   "dep:reth-db-api",
   "dep:reth-tasks",
 ]
+# OpenAPI schemas for the node HTTP document. The server turns this on.
+# A binary that does not serve that document leaves it off.
+openapi = ["dep:utoipa"]
 
 [dependencies]
 semver.workspace = true
@@ -81,10 +84,11 @@ irys-macros-integer-tagged.workspace = true
 irys-data-tree.workspace = true
 proptest = { workspace = true, optional = true }
 chrono.workspace = true
+utoipa = { workspace = true, optional = true }
 
 [dev-dependencies]
 workspace-hack.workspace = true
-irys-types = { workspace = true, features = ["arbitrary", "test-utils"] }
+irys-types = { workspace = true, features = ["arbitrary", "openapi", "test-utils"] }
 test-fuzz.workspace = true
 rstest.workspace = true
 pretty_assertions.workspace = true

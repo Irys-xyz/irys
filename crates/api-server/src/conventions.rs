@@ -298,12 +298,39 @@ fn finish(
     }
     let cause = response.response().error().map(ToString::to_string);
     let pending = complete(pending, status, cause);
+    let pending = enforce_documented(response.request(), pending);
     let is_head = response.request().method() == actix_web::http::Method::HEAD;
     let (request, old_response) = response.into_parts();
     ServiceResponse::new(
         request,
         render(old_response.headers(), pending, trace, is_head).response(),
     )
+}
+
+/// A debug build replaces a code the operation does not name. Release builds keep the answer.
+///
+/// Missing app data means a test app that does not serve the document. Those answers stay as written.
+fn enforce_documented(request: &actix_web::HttpRequest, pending: PendingProblem) -> PendingProblem {
+    if !cfg!(debug_assertions) {
+        return pending;
+    }
+    let Some(declared) = request.app_data::<web::Data<crate::openapi::DeclaredCodes>>() else {
+        return pending;
+    };
+    let Some(pattern) = request.match_pattern() else {
+        return pending;
+    };
+    let method = request.method().as_str();
+    let outcome = declared.enforce(method, pattern.as_str(), pending.status, pending.code);
+    if outcome == crate::openapi::Enforcement::Keep {
+        return pending;
+    }
+    let mut replacement = PendingProblem::new(CommonCode::Internal);
+    replacement.internal = Some(format!(
+        "{method} {pattern} returned {} {}, which the operation does not declare",
+        pending.status, pending.code
+    ));
+    replacement
 }
 
 fn complete(

@@ -23,29 +23,31 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{debug, info};
 
-/// Handles the HTTP POST request for adding a transaction to the mempool.
-/// This function takes in a JSON payload of a `DataTransactionHeader` type,
-/// encapsulates it into a `TxIngressMessage` for further processing by the
-/// mempool actor, and manages error handling based on the results of message
-/// delivery and transaction validation.
+/// A signed data transaction header.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(utoipa::ToSchema)]
 pub struct DataTransactionRequest {
     version: u8,
     id: H256,
     anchor: H256,
     signer: IrysAddress,
     data_root: DataRoot,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     data_size: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     prefix_size: u64,
     prefix_hash: H256,
     term_fee: BoundedFee,
+    #[schema(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     chain_id: u64,
     signature: IrysSignature,
+    #[schema(value_type = irys_types::openapi::MetadataFormat)]
     #[serde(default)]
     metadata_format: u8,
     #[serde(default)]
@@ -127,10 +129,32 @@ fn post_tx_response(response: PostTxResponse, already_processed: bool) -> HttpRe
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct TxPath {
     tx_id: H256,
 }
 
+/// Handles the HTTP POST request for adding a transaction to the mempool.
+/// This function takes in a JSON payload of a [`DataTransactionRequest`] type,
+/// encapsulates it into a `TxIngressMessage` for further processing by the
+/// mempool actor, and manages error handling based on the results of message
+/// delivery and transaction validation.
+#[utoipa::path(
+    post,
+    path = "/v1/txs",
+    operation_id = "submitTx",
+    summary = "Submit a data transaction",
+    description = "Accept a data transaction header.",
+    responses(
+        (status = 204, description = "The transaction was accepted."),
+        (status = 400, description = "Problem (`MALFORMED_BODY`, `UNKNOWN_FIELD`, `INVALID_TRANSACTION_VERSION`, `INVALID_SIGNATURE`, `INVALID_ANCHOR`, `INVALID_COMMITMENT`, `INVALID_LEDGER`, `CHAIN_ID_MISMATCH`, `INVALID_FEE`, `REWARD_ADDRESS_UPDATE_NOT_ALLOWED`, `ZERO_DATA_SIZE`, `PREFIX_SIZE_EXCEEDS_DATA_SIZE`, `DATA_SIZE_TOO_LARGE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 413, description = "Problem (`CONTENT_TOO_LARGE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try."))),
+        (status = 402, description = "Problem (`INSUFFICIENT_BALANCE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json")
+    )
+)]
 pub async fn post_tx(
     state: web::Data<ApiState>,
     body: Json<DataTransactionRequest>,
@@ -251,6 +275,21 @@ pub(crate) async fn post_tx_inner(
     Ok(post_tx_response(response, false))
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/txs/{txId}",
+    operation_id = "getTx",
+    summary = "Transaction",
+    description = "One stored or pending transaction header.",
+    responses(
+        (status = 200, description = "The transaction.", body = irys_types::IrysTransactionResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_transaction_api(
     state: web::Data<ApiState>,
     path: Path<TxPath>,
@@ -331,12 +370,29 @@ pub async fn get_transaction(
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[derive(utoipa::ToSchema)]
 pub struct TxOffset {
+    #[schema(value_type = irys_types::openapi::DecimalString, required)]
     #[serde(default, with = "u64_stringify")]
     pub data_start_offset: u64,
 }
 
 // Modified to work only with storage transactions
+#[utoipa::path(
+    get,
+    path = "/v1/txs/{txId}/local/data-start-offset",
+    operation_id = "getTxLocalDataStartOffset",
+    summary = "Local data start offset",
+    description = "Ledger offset where this node stored the transaction data.",
+    responses(
+        (status = 200, description = "Local data start offset.", body = TxOffset),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_tx_local_start_offset(
     state: web::Data<ApiState>,
     path: Path<TxPath>,
@@ -379,7 +435,9 @@ pub async fn get_tx_local_start_offset(
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[derive(utoipa::ToSchema)]
 pub struct PromotionStatus {
+    #[schema(value_type = Option<irys_types::openapi::DecimalString>)]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -392,6 +450,21 @@ pub struct PromotionStatus {
 /// Returns whether or not a transaction has been promoted
 /// by checking if the ingress_proofs field of the tx's header is `Some`,
 ///  which only occurs when it's been promoted.
+#[utoipa::path(
+    get,
+    path = "/v1/txs/{txId}/promotion-status",
+    operation_id = "getTxPromotionStatus",
+    summary = "Promotion status",
+    description = "Height at which a data transaction was promoted, when it has been.",
+    responses(
+        (status = 200, description = "Promotion status.", body = PromotionStatus),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_tx_promotion_status(
     state: web::Data<ApiState>,
     path: Path<TxPath>,
@@ -474,13 +547,19 @@ pub(crate) async fn get_tx_promotion_status_inner(
 /// Absent fields are omitted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+#[schema(
+    description = "Ingress status of one data transaction, as this node sees it. The proof fields are absent once the transaction is promoted."
+)]
 pub struct IngressStatus {
     pub tx_id: H256,
     pub data_root: DataRoot,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "u64_stringify")]
     pub as_of_block_height: u64,
     pub as_of_block_hash: H256,
     /// Block that promoted the transaction, or absent when it has not.
+    #[schema(value_type = Option<irys_types::openapi::DecimalString>)]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -508,6 +587,7 @@ pub struct IngressStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct IngressCoverage {
     pub lowest_chunk_coverage: u32,
     pub required: u32,
@@ -517,6 +597,7 @@ pub struct IngressCoverage {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct AssignedSlotIngressProofs {
     pub slot_index: u32,
     pub chunk_start: u32,
@@ -555,6 +636,10 @@ impl From<ingress_status::IngressCoverage> for IngressCoverage {
 /// on this node are absent, so a deficit stays a count.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
+#[schema(
+    description = "Counts of the ingress proofs this node has stored, one per signer. A signer is eligible when its proof is active."
+)]
 pub struct IngressProofCounts {
     pub observed: u32,
     pub assigned: u32,
@@ -562,6 +647,7 @@ pub struct IngressProofCounts {
     pub eligible: u32,
     pub eligible_assigned: u32,
     pub eligible_unassigned: u32,
+    #[schema(value_type = Vec<crate::openapi::IngressProofSigner>)]
     pub miners: Vec<IngressProofSigner>,
 }
 
@@ -571,6 +657,7 @@ pub struct IngressProofCounts {
 /// fields are deficits against the eligible counts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct IngressProofPair {
     pub total: u32,
     pub assigned: u32,
@@ -589,6 +676,21 @@ struct CanonicalTip {
 /// snapshot), then promotion on that tip's branch. The proof cache is read only
 /// when the transaction has not been promoted. `as_of_block_*` is that tip.
 /// Counts treat it as the parent of the block that would be produced now.
+#[utoipa::path(
+    get,
+    path = "/v1/txs/{txId}/ingress-status",
+    operation_id = "getTxIngressStatus",
+    summary = "Ingress status",
+    description = "Ingress proofs this node has stored for a data transaction.",
+    responses(
+        (status = 200, description = "Ingress status.", body = IngressStatus),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`, `TX_NOT_PROMOTABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_tx_ingress_status(
     state: web::Data<ApiState>,
     path: Path<TxPath>,
@@ -784,6 +886,21 @@ fn unpromoted_ingress_status(
 
 /// GET /v1/txs/{tx_id}/status
 /// Returns the current status of a transaction
+#[utoipa::path(
+    get,
+    path = "/v1/txs/{txId}/status",
+    operation_id = "getTxStatus",
+    summary = "Transaction status",
+    description = "Pending, confirmed, or finalized.",
+    responses(
+        (status = 200, description = "Transaction status.", body = irys_types::TransactionStatusResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_tx_status(
     state: web::Data<ApiState>,
     path: Path<TxPath>,

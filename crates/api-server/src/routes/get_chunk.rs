@@ -11,11 +11,29 @@ use tracing::debug;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct LedgerChunkApiPath {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
+    #[param(value_type = irys_types::openapi::DecimalString)]
     ledger_offset: u64,
 }
 
+#[utoipa::path(
+    get,
+    path = "/v1/chunks/ledger/{ledgerId}/{ledgerOffset}",
+    operation_id = "getChunkByLedgerOffset",
+    summary = "Chunk by ledger offset",
+    description = "One packed chunk at a ledger offset.",
+    responses(
+        (status = 200, description = "The packed chunk.", body = irys_types::ChunkFormat),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_chunk_by_ledger_offset(
     state: web::Data<ApiState>,
     path: Path<LedgerChunkApiPath>,
@@ -51,9 +69,13 @@ pub async fn get_chunk_by_ledger_offset(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct DataCommitmentChunkApiPath {
+    #[param(value_type = irys_types::openapi::LedgerId)]
     ledger_id: u32,
+    #[param(value_type = irys_types::H256)]
     data_commitment: String,
+    #[param(value_type = irys_types::openapi::DecimalString)]
     offset: u32,
 }
 
@@ -70,6 +92,21 @@ fn parse_data_commitment(text: &str) -> Result<DataCommitment, ApiError> {
 /// Data is keyed by the data commitment, which fixes the tree root and the
 /// data size. The lookup is a point lookup: the local placements of the
 /// commitment, then the chunk cache row of the commitment.
+#[utoipa::path(
+    get,
+    path = "/v1/chunks/data-commitment/{ledgerId}/{dataCommitment}/{offset}",
+    operation_id = "getChunkByDataCommitmentOffset",
+    summary = "Chunk by data commitment",
+    description = "One packed chunk addressed by its data commitment and offset.",
+    responses(
+        (status = 200, description = "The packed chunk.", body = irys_types::ChunkFormat),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`, `INVALID_COMMITMENT`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_chunk_by_data_commitment_offset(
     state: web::Data<ApiState>,
     path: Path<DataCommitmentChunkApiPath>,

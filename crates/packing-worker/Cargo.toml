@@ -33,7 +33,7 @@ irys-utils.workspace = true
 
 [dev-dependencies]
 workspace-hack.workspace = true
-irys-types = { workspace = true, features = ["arbitrary", "test-utils"] }
+irys-types = { workspace = true, features = ["arbitrary", "openapi", "test-utils"] }
 reqwest.workspace = true
 proptest.workspace = true
 rstest.workspace = true

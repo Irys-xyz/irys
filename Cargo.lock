@@ -5008,6 +5008,7 @@ name = "irys-api-routes"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
+ "irys-api-routes",
  "serde",
  "serde_json",
  "utoipa",
@@ -5058,6 +5059,7 @@ dependencies = [
  "tracing",
  "tracing-actix-web",
  "tracing-opentelemetry",
+ "utoipa",
  "workspace-hack",
 ]
 
@@ -5826,6 +5828,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "uint 0.9.5",
+ "utoipa",
  "workspace-hack",
  "zerocopy",
 ]

@@ -15,9 +15,11 @@ use super::block_selector::BlockSelector;
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct BalanceResponse {
     pub address: IrysAddress,
     pub balance: U256,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "u64_stringify")]
     pub block_height: u64,
     pub block_parameter: String,
@@ -25,6 +27,7 @@ pub struct BalanceResponse {
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(utoipa::IntoParams)]
 pub struct BalanceQuery {
     #[serde(default = "default_block_param")]
     pub block: String,
@@ -37,11 +40,28 @@ fn default_block_param() -> String {
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
 pub struct BalancePath {
     address: IrysAddress,
 }
 
 /// Query account balance at specified block.
+#[utoipa::path(
+    get,
+    path = "/v1/balances/{address}",
+    operation_id = "getBalance",
+    summary = "Balance",
+    description = "Account balance at a block.",
+    responses(
+        (status = 200, description = "Account balance.", body = BalanceResponse),
+        (status = 400, description = "Problem (`INVALID_PATH_PARAMETER`, `INVALID_QUERY_PARAMETER`, `UNKNOWN_FIELD`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 404, description = "Problem (`NOT_FOUND`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 501, description = "Problem (`NOT_IMPLEMENTED`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn get_balance(
     state: web::Data<ApiState>,
     address: Path<BalancePath>,

@@ -17,8 +17,10 @@ use tracing::{error, info, instrument};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(utoipa::ToSchema)]
 pub struct ChunkRequest {
     data_root: DataRoot,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     data_size: u64,
     data_path: Base64,
@@ -148,6 +150,22 @@ fn enqueue_error_type(err: &HttpChunkEnqueueError) -> &'static str {
 /// or the chunk is already stored. 202 when the proof is valid and no header
 /// for this commitment is known yet. 400 when the chunk is rejected.
 #[instrument(level = "info", skip_all)]
+#[utoipa::path(
+    post,
+    path = "/v1/chunks",
+    operation_id = "submitChunk",
+    summary = "Submit a chunk",
+    description = "Accept one unpacked chunk.",
+    responses(
+        (status = 204, description = "The chunk is stored, or its proof was already known."),
+        (status = 202, description = "The proof is valid and no header for this data is known yet."),
+        (status = 400, description = "Problem (`MALFORMED_BODY`, `UNKNOWN_FIELD`, `INVALID_PROOF`, `INVALID_CHUNK_SIZE`, `INVALID_DATA_SIZE`, `INVALID_OFFSET`, `OVERSIZED_BYTES`, `OVERSIZED_DATA_PATH`, `OFFSET_EXCEEDS_SIZE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 413, description = "Problem (`CONTENT_TOO_LARGE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn post_chunk(
     state: web::Data<ApiState>,
     body: Json<ChunkRequest>,

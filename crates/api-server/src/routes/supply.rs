@@ -12,6 +12,7 @@ const PERCENT_DIVISOR: u128 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(utoipa::ToSchema)]
 pub enum CalculationMethod {
     Actual,
     Estimated,
@@ -19,12 +20,18 @@ pub enum CalculationMethod {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SupplyResponse {
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     pub total_supply: String,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     pub genesis_supply: String,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     pub emitted_supply: String,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     #[serde(with = "string_u64")]
     pub block_height: u64,
+    #[schema(value_type = irys_types::openapi::DecimalString)]
     pub inflation_cap: String,
     pub inflation_progress_percent: String,
     pub calculation_method: CalculationMethod,
@@ -32,6 +39,19 @@ pub struct SupplyResponse {
 
 /// GET /supply - Returns total token supply.
 /// Uses actual cumulative emissions when available, falls back to estimated if not ready.
+#[utoipa::path(
+    get,
+    path = "/v1/supply",
+    operation_id = "getSupply",
+    summary = "Token supply",
+    description = "Circulating and capped supply at the canonical tip.",
+    responses(
+        (status = 200, description = "Token supply.", body = SupplyResponse),
+        (status = 415, description = "Problem (`UNSUPPORTED_MEDIA_TYPE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 500, description = "Problem (`INTERNAL`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json"),
+        (status = 503, description = "Problem (`UNAVAILABLE`).", body = irys_api_routes::problem::Problem<irys_api_routes::problem::NodeCode>, content_type = "application/problem+json", headers(("Retry-After" = String, description = "Seconds to wait before the next try.")))
+    )
+)]
 pub async fn supply(
     state: web::Data<ApiState>,
 ) -> std::result::Result<crate::extract::Json<SupplyResponse>, ApiError> {
