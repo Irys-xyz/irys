@@ -224,6 +224,10 @@ where
 
 /// Mines the capacity (entropy) chunks of `partition_hash`. Validators only
 /// accept the solution if the partition is assigned to `miner_addr`.
+///
+/// `entropy_packing_iterations` is the assignment's packing count. After
+/// Fission that count is not the legacy consensus field. The validator
+/// recomputes with the assignment, so this helper must use the same count.
 pub async fn capacity_chunk_solution(
     miner_addr: IrysAddress,
     partition_hash: H256,
@@ -232,6 +236,7 @@ pub async fn capacity_chunk_solution(
     geometry: PartitionGeometry,
     difficulty: U256,
     reset_seed: H256,
+    entropy_packing_iterations: u32,
 ) -> SolutionContext {
     // Wait until we have at least 2 new VDF steps so we can compute checkpoints for (step-1, step)
     let max_wait_retries = 20;
@@ -287,7 +292,7 @@ pub async fn capacity_chunk_solution(
                 miner_addr,
                 offset_u64,
                 partition_hash.into(),
-                config.consensus.entropy_packing_iterations,
+                entropy_packing_iterations,
                 config.consensus.chunk_size as usize,
                 &mut entropy_chunk,
                 config.consensus.chain_id,
@@ -354,7 +359,7 @@ pub async fn capacity_chunk_solution(
         miner_addr,
         offset_u64,
         partition_hash.into(),
-        config.consensus.entropy_packing_iterations,
+        entropy_packing_iterations,
         config.consensus.chunk_size as usize,
         &mut entropy_chunk,
         config.consensus.chain_id,
@@ -3560,6 +3565,7 @@ impl IrysNodeTest<IrysNodeCtx> {
             self.node_ctx.config.peer_id(),
             tokio::runtime::Handle::current(),
             self.node_ctx.config.node_config.max_peer_response_bytes,
+            self.node_ctx.config.consensus.chunk_size,
         )
     }
 
@@ -4306,12 +4312,22 @@ pub async fn solution_context_for_miner_partition(
 ) -> Result<SolutionContext, eyre::Error> {
     let prev_block = max_difficulty_block(node_ctx)?;
     // The producer checks the recall range against the parent's epoch geometry.
-    let geometry = node_ctx
+    // Capacity bytes must use that snapshot's assignment packing: validation
+    // recomputes with it, and Fission does not copy the legacy iteration count.
+    let epoch_snapshot = node_ctx
         .block_tree_guard
         .read()
         .get_epoch_snapshot(&prev_block.block_hash)
-        .ok_or_else(|| eyre!("Parent epoch snapshot not found in block tree"))?
-        .geometry();
+        .ok_or_else(|| eyre!("Parent epoch snapshot not found in block tree"))?;
+    let geometry = epoch_snapshot.geometry();
+    let entropy_packing_iterations = epoch_snapshot
+        .partition_assignments
+        .get_assignment(partition_hash)
+        .map(|assignment| assignment.packing.iterations())
+        .unwrap_or_else(|| {
+            irys_types::partition_packing::PartitionPacking::legacy(&node_ctx.config.consensus)
+                .iterations()
+        });
     let vdf_steps_guard = node_ctx.vdf_steps_guard.clone();
     let was_vdf_enabled = node_ctx.vdf_controller.is_enabled();
     if !was_vdf_enabled {
@@ -4325,6 +4341,7 @@ pub async fn solution_context_for_miner_partition(
         geometry,
         prev_block.diff,
         prev_block.vdf_limiter_info.next_seed,
+        entropy_packing_iterations,
     )
     .await;
     if !was_vdf_enabled {

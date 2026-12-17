@@ -207,6 +207,29 @@ pub fn verify_data_chunk(
     )
 }
 
+/// Opens the chunk root of chunk `chunk_index` from `proof`, with no chunk bytes.
+///
+/// The check costs a few small hashes. Run it before work on the chunk bytes.
+/// It does not prove that the bytes exist: [`verify_data_chunk`] must follow
+/// before the chunk is trusted. The anchoring rule of [`verify_data_chunk`]
+/// applies here too.
+pub fn verify_data_chunk_path(
+    geometry: &Geometry,
+    data_commitment: DataCommitment,
+    data_size: u64,
+    chunk_index: TxChunkOffset,
+    proof: &[u8],
+) -> Result<H256, VerifyError> {
+    irys_data_tree::verify_chunk_root(
+        geometry,
+        &data_commitment.into(),
+        data_size,
+        chunk_index.0,
+        &DataPath::from_untrusted_bytes(proof.to_vec()),
+    )
+    .map(|chunk_root| H256::from(*chunk_root.as_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,7 +396,7 @@ mod tests {
             verify(0, &chunk.bytes.0, &proof[1..]),
             Err(irys_data_tree::VerifyError::InvalidProofLength { .. })
         ));
-        // Another size changes the size witness, so the honest proof fails.
+        // Another size changes the commitment, so the honest proof fails.
         assert_eq!(
             verify_data_chunk(
                 &geometry,
@@ -383,12 +406,15 @@ mod tests {
                 &chunk.bytes.0,
                 &proof,
             ),
-            Err(irys_data_tree::VerifyError::SizeWitnessMismatch)
+            Err(irys_data_tree::VerifyError::CommitmentMismatch)
         );
         // A proof for another chunk does not open this one.
         assert_eq!(
             verify(0, &chunk.bytes.0, &other_proof),
-            Err(irys_data_tree::VerifyError::CommitmentMismatch)
+            Err(irys_data_tree::VerifyError::ChunkIndexMismatch {
+                expected: 0,
+                actual: 1,
+            })
         );
         // Another root does not open this proof.
         assert_eq!(
@@ -402,6 +428,39 @@ mod tests {
             ),
             Err(irys_data_tree::VerifyError::CommitmentMismatch)
         );
+    }
+
+    #[test]
+    fn path_seam_opens_the_chunk_root_without_bytes() {
+        let config = crate::ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry().unwrap();
+        let signer = crate::irys::IrysSigner::random_signer(&config);
+        let data_size = geometry.chunk_size() * 2 + 5;
+        let data: Vec<u8> = (0..data_size).map(|byte| byte as u8).collect();
+        let tx = signer.create_transaction(data, H256::zero()).unwrap();
+        let commitment = tx.header.data_commitment(&geometry);
+
+        for chunk in &tx.data_chunks().unwrap() {
+            let proof = tx.chunk_proof(chunk.tx_offset).unwrap().0;
+            let expected = irys_data_tree::chunk_root(&geometry, &chunk.bytes.0).unwrap();
+            assert_eq!(
+                verify_data_chunk_path(&geometry, commitment, data_size, chunk.tx_offset, &proof),
+                Ok(H256::from(*expected.as_bytes()))
+            );
+
+            let mut other_root = proof.clone();
+            other_root[4] ^= 1;
+            assert_eq!(
+                verify_data_chunk_path(
+                    &geometry,
+                    commitment,
+                    data_size,
+                    chunk.tx_offset,
+                    &other_root
+                ),
+                Err(VerifyError::CommitmentMismatch)
+            );
+        }
     }
 
     macro_rules! assert_round_trips_every_codec {

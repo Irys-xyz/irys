@@ -287,6 +287,7 @@ fn is_permanent_chunk_reject(err: &ChunkIngressError) -> bool {
         ) | ChunkIngressError::Advisory(
             AdvisoryChunkIngressError::PreHeaderOversizedBytes
                 | AdvisoryChunkIngressError::PreHeaderOversizedDataPath
+                | AdvisoryChunkIngressError::PreHeaderMalformedDataPath
                 | AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap
                 | AdvisoryChunkIngressError::PreHeaderInvalidOffset(_)
         )
@@ -681,6 +682,17 @@ impl ChunkIngressServiceInner {
                 preheader_data_path_max_bytes
             );
             return Err(AdvisoryChunkIngressError::PreHeaderOversizedDataPath);
+        }
+        // The config cap is a DoS limit. A shorter path still has to be a
+        // chunk path: 36 bytes plus a multiple of 32, at most the protocol max.
+        if !irys_data_tree::is_chunk_path_length(chunk.data_path.0.len()) {
+            warn!(
+                "Dropping pre-header chunk for {} at offset {}: data_path is {} bytes, not a chunk path",
+                &chunk.data_root,
+                &chunk.tx_offset,
+                chunk.data_path.0.len()
+            );
+            return Err(AdvisoryChunkIngressError::PreHeaderMalformedDataPath);
         }
 
         if !chunk.is_valid_offset(chunk_size) {
@@ -2042,6 +2054,8 @@ fn ingest_error_for_verify_failure(error: VerifyError) -> CriticalChunkIngressEr
 pub enum AdvisoryChunkIngressError {
     PreHeaderOversizedBytes,
     PreHeaderOversizedDataPath,
+    /// The path is within the config cap and is not a chunk-path length.
+    PreHeaderMalformedDataPath,
     PreHeaderOffsetExceedsCap,
     PreHeaderInvalidOffset(String),
     /// Service is at capacity and cannot accept the chunk right now. Caller
@@ -2059,6 +2073,7 @@ impl AdvisoryChunkIngressError {
         match self {
             Self::PreHeaderOversizedBytes => "pre_header_oversized_bytes",
             Self::PreHeaderOversizedDataPath => "pre_header_oversized_data_path",
+            Self::PreHeaderMalformedDataPath => "pre_header_malformed_data_path",
             Self::PreHeaderOffsetExceedsCap => "pre_header_offset_exceeds_cap",
             Self::PreHeaderInvalidOffset(_) => "pre_header_invalid_offset",
             Self::Overloaded => "overloaded",
@@ -3413,6 +3428,7 @@ mod tests {
             ChunkIngressError::Critical(CriticalChunkIngressError::InvalidOffset("offset".into())),
             ChunkIngressError::Advisory(AdvisoryChunkIngressError::PreHeaderOversizedBytes),
             ChunkIngressError::Advisory(AdvisoryChunkIngressError::PreHeaderOversizedDataPath),
+            ChunkIngressError::Advisory(AdvisoryChunkIngressError::PreHeaderMalformedDataPath),
             ChunkIngressError::Advisory(AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap),
             ChunkIngressError::Advisory(AdvisoryChunkIngressError::PreHeaderInvalidOffset(
                 "offset".into(),
@@ -3453,7 +3469,10 @@ mod tests {
                 expected: 64,
                 actual: 63,
             },
-            VerifyError::SizeWitnessMismatch,
+            VerifyError::ChunkIndexMismatch {
+                expected: 0,
+                actual: 1,
+            },
             VerifyError::CommitmentMismatch,
         ];
         for failure in failures {
@@ -3822,15 +3841,13 @@ mod tests {
     }
 
     /// A header that names a chunk-aligned prefix size of a larger v2 tree
-    /// never completes. Under v2 the root binds the tree shape. The honest
-    /// proofs of the 96-byte tree carry its size witness, so none verifies
-    /// under the 64-byte header. A forged proof of chunk 1 fails too: chunk
-    /// 2's proof with the 64-byte size witness has the steps of chunk 1 of
-    /// 64 bytes, but the chunk leaf binds the chunk index (data tree spec
-    /// §3 and §9), so chunk 2's bytes do not climb to the root as chunk 1. Chunk 0
-    /// can never verify: it would need a chunk root equal to `node(c0, c1)`,
-    /// which the domain tags forbid. So the ingress leaves stay incomplete
-    /// and no ingress proof is made.
+    /// never completes. The commitment binds the size, so the honest proofs
+    /// of the 96-byte tree do not open the 64-byte header. A forged proof of
+    /// chunk 1 fails too: chunk 2's path has the length of chunk 1 of 64
+    /// bytes, and rewriting its leading index to 1 makes the embedded index
+    /// match, but the chunk leaf binds the index (data tree spec §3 and §5),
+    /// so the sibling does not climb to the prefix commitment. The ingress
+    /// leaves stay incomplete and no ingress proof is made.
     #[tokio::test]
     async fn prefix_header_of_a_larger_tree_never_completes() -> eyre::Result<()> {
         const PREFIX_DATA_SIZE: u64 = 64;
@@ -3873,15 +3890,17 @@ mod tests {
             );
         }
 
-        // Chunk 2's proof is `[node(c0, c1), size_witness(96)]`. With the
-        // 64-byte witness it tries to open chunk 2's bytes as chunk 1 of 64
-        // bytes. The chunk leaf of index 1 is not the chunk leaf of index 2.
+        // Chunk 2 of three chunks has depth 1: `be32(2) ‖ R_2 ‖ sibling`.
+        // That length is also chunk 1 of the two-chunk prefix. Rewriting the
+        // leading index makes the embedded index match. The sibling was
+        // computed for chunk leaf 2, so the climb does not open the prefix.
         let mut forged_proof = proofs[2].clone();
-        let witness_start = forged_proof.len() - irys_data_tree::HASH_SIZE;
-        forged_proof[witness_start..].copy_from_slice(
-            irys_data_tree::size_witness(&irys_data_tree::Geometry::TESTING, PREFIX_DATA_SIZE)
-                .as_bytes(),
+        assert_eq!(
+            &forged_proof[..4],
+            &2_u32.to_be_bytes(),
+            "chunk 2's path starts with its index"
         );
+        forged_proof[..4].copy_from_slice(&1_u32.to_be_bytes());
         let error = inner
             .handle_chunk_ingress_message(
                 UnpackedChunk {
@@ -7283,6 +7302,77 @@ mod tests {
         assert!(receivers.chunk_ingress.try_recv().is_err());
     }
 
+    /// A path inside the config cap is still rejected when it is not a chunk path.
+    /// A 36-byte path is a one-chunk path and is parked until its header arrives.
+    #[tokio::test]
+    async fn preheader_chunk_rejects_a_data_path_that_is_not_a_chunk_path() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-claim-malformed-path")
+            .build();
+        let (inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
+        let data_root = H256([0xC5; 32]);
+
+        for length in [32_usize, 64] {
+            let mut incoming = chunk_with(data_root, 0, 0xAB, 64);
+            incoming.data_path = vec![0_u8; length].into();
+            let err = inner
+                .handle_chunk_ingress_message(
+                    incoming,
+                    ChunkIngressSource::Sent,
+                    ChunkBroadcastMode::Push,
+                    ModuleWritePolicy::Await,
+                )
+                .await
+                .expect_err("a data path that is not a chunk path must be rejected");
+            assert!(
+                matches!(
+                    err,
+                    ChunkIngressError::Advisory(
+                        AdvisoryChunkIngressError::PreHeaderMalformedDataPath
+                    )
+                ),
+                "{length}: {err:?}"
+            );
+            assert!(
+                inner
+                    .pending_chunks
+                    .read()
+                    .await
+                    .get(&size_key(data_root, 64))
+                    .is_none(),
+                "{length}: a rejected chunk must not be parked"
+            );
+        }
+
+        // One chunk has a 36-byte path. The body matches that chunk, so the
+        // length check lets it through and it waits for its header.
+        let parked = valid_chunk_with(32, 0, 0xC6);
+        assert_eq!(
+            parked.data_path.0.len(),
+            irys_data_tree::CHUNK_ROOT_ITEM_SIZE
+        );
+        let parked_root = parked.data_root.0;
+        inner
+            .handle_chunk_ingress_message(
+                parked,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect("a one-chunk path is a chunk-path length and waits for its header");
+        assert!(
+            inner
+                .pending_chunks
+                .read()
+                .await
+                .get(&size_key(parked_root, 32))
+                .is_some(),
+            "a chunk-path length is parked, not rejected for its length"
+        );
+        assert!(receivers.chunk_ingress.try_recv().is_err());
+    }
+
     /// `chunk_size` 32 and `data_size` 32 admit only offset 0.
     #[tokio::test]
     async fn preheader_chunk_rejects_offset_past_claimed_size() {
@@ -7290,8 +7380,11 @@ mod tests {
             .prefix("ingress-claim-bad-offset")
             .build();
         let (inner, mut receivers) = test_ingress_inner(&tmp, 8, 8);
-        let data_root = H256([0xC4; 32]);
-        let incoming = chunk_with(data_root, 1, 0xAB, 32);
+        // A real one-chunk path passes the length check. Offset 1 is past a
+        // 32-byte claim, so the offset check is what rejects it.
+        let mut incoming = valid_chunk_with(32, 0, 0xC4);
+        let data_root = incoming.data_root.0;
+        incoming.tx_offset = TxChunkOffset::from(1);
 
         let err = inner
             .handle_chunk_ingress_message(

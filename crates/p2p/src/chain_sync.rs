@@ -3390,6 +3390,7 @@ mod tests {
                 CircuitBreakerConfig::testing(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
             );
             (peer_list, gossip_client)
         }
@@ -4222,6 +4223,7 @@ mod tests {
                 CircuitBreakerConfig::testing(),
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+                irys_types::ConsensusConfig::CHUNK_SIZE,
             )
         }
 

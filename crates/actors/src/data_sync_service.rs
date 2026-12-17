@@ -279,6 +279,48 @@ impl Drop for HeldBody {
     }
 }
 
+/// The packed path opens `tx_offset` of the commitment the chunk claims.
+///
+/// This does not hash the chunk bytes. Call it before unpack.
+fn reject_unopened_packed_path(
+    geometry: &Geometry,
+    data_root: DataRoot,
+    data_size: u64,
+    tx_offset: TxChunkOffset,
+    data_path: &[u8],
+) -> Result<(), String> {
+    let commitment = irys_types::data_tree::data_commitment(geometry, data_root, data_size);
+    irys_types::data_tree::verify_data_chunk_path(
+        geometry, commitment, data_size, tx_offset, data_path,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("peer chunk data path failed before unpack: {error}"))
+}
+
+#[cfg(test)]
+mod packed_path_checks {
+    use super::reject_unopened_packed_path;
+    use irys_types::data_tree::Geometry;
+    use irys_types::{DataRoot, H256, TxChunkOffset};
+
+    #[test]
+    fn a_rewritten_chunk_index_fails_before_the_bytes_are_hashed() {
+        let geometry = Geometry::TESTING;
+        let data = vec![7_u8; 32];
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, &data).expect("one chunk");
+        let proof = tree.chunk_proof(0).expect("chunk 0").into_bytes();
+        let root = DataRoot(H256(*tree.data_root().as_bytes()));
+        reject_unopened_packed_path(&geometry, root, 32, TxChunkOffset::from(0), &proof)
+            .expect("the honest path opens chunk 0");
+        let mut forged = proof;
+        forged[..4].copy_from_slice(&1_u32.to_be_bytes());
+        let error =
+            reject_unopened_packed_path(&geometry, root, 32, TxChunkOffset::from(0), &forged)
+                .expect_err("the embedded index is not the caller's index");
+        assert!(error.contains("before unpack"), "{error}");
+    }
+}
+
 /// Unpack a peer body on the blocking pool. At mainnet packing iterations
 /// one 256 KiB chunk is tens of milliseconds of hashing, which must not hold
 /// the data-sync loop.
@@ -313,6 +355,17 @@ async fn unpack_off_loop(
             return Err(DeliveryError::UnconfirmedPacking(error.to_string()));
         }
         return Err(DeliveryError::InvalidBody(error.to_string()));
+    }
+    // The path is the peer's own claim. It is a filter, checked before the
+    // unpack hashes the packed bytes. An anchored check follows later.
+    if let Err(error) = reject_unopened_packed_path(
+        &pipeline.data_tree_geometry,
+        packed.data_root,
+        packed.data_size,
+        packed.tx_offset,
+        &packed.data_path.0,
+    ) {
+        return Err(DeliveryError::InvalidBody(error));
     }
     let unpack_failed =
         |error: String| DeliveryError::Local(format!("could not unpack the peer chunk: {error}"));
@@ -2687,10 +2740,15 @@ mod ingress_handoff_tests {
             &mut entropy,
             7,
         );
+        // The path is checked before the unpack permit. A stand-in path
+        // returns at once and never waits for that permit.
+        let geometry = irys_types::data_tree::Geometry::new(chunk_size as u64, 1)
+            .expect("one segment per chunk");
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, data).expect("test data tree");
         PackedChunk {
-            data_root: DataRoot(H256::repeat_byte(0x31)),
-            data_size: chunk_size as u64,
-            data_path: Base64(vec![1, 2, 3]),
+            data_root: DataRoot(H256(*tree.data_root().as_bytes())),
+            data_size: u64::try_from(data.len()).expect("data length"),
+            data_path: Base64(tree.chunk_proof(0).expect("chunk 0").into_bytes()),
             bytes: Base64(
                 irys_packing::packing_xor_vec_u8(entropy, data)
                     .expect("test data fits the entropy buffer"),
@@ -3708,10 +3766,7 @@ mod peer_chunk_validation_tests {
         )
         .await
         .expect_err("bytes the proof does not open must not be stored");
-        assert!(
-            err.to_string().contains("commitment does not match"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("proven chunk root"), "{err}");
         assert!(!sm.is_data_write_pending_at(offset));
         assert!(
             inner.chunk_orchestrators[&sm.id].chunk_requests[&offset]
@@ -4567,10 +4622,7 @@ mod peer_chunk_validation_tests {
         )
         .await
         .expect_err("bytes the proof does not open must not be stored");
-        assert!(
-            error.to_string().contains("commitment does not match"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("proven chunk root"), "{error}");
         assert!(!h.sm.is_data_write_pending_at(offset));
         assert_eq!(h.ingested.load(Ordering::SeqCst), 0);
     }

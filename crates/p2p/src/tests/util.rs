@@ -485,6 +485,7 @@ impl GossipServiceTestFixture {
             self.gossip_receiver.take().expect("to take receiver"),
             tokio::runtime::Handle::current(),
             self.config.node_config.max_peer_response_bytes,
+            self.config.consensus.chunk_size,
         );
         if let Some(limits) = self.chunk_announce_limits {
             gossip_service = gossip_service.with_chunk_announce_state(Arc::new(
@@ -1332,6 +1333,7 @@ pub(crate) fn data_handler_stub_with_sync(
             CircuitBreakerConfig::testing(),
             tokio::runtime::Handle::current(),
             irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+            irys_types::ConsensusConfig::CHUNK_SIZE,
         ),
         peer_list: peer_list_guard.clone(),
         sync_state,
@@ -1408,6 +1410,7 @@ pub(crate) fn data_handler_with_stubbed_pool(
             CircuitBreakerConfig::testing(),
             tokio::runtime::Handle::current(),
             irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
+            irys_types::ConsensusConfig::CHUNK_SIZE,
         ),
         peer_list: peer_list_guard.clone(),
         sync_state,
