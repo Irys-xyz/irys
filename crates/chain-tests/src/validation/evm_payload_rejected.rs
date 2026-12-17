@@ -3,10 +3,13 @@ use std::sync::Arc;
 use super::send_block_and_read_state;
 use crate::utils::{IrysNodeTest, assert_validation_error, solution_context};
 use alloy_consensus::proofs::{calculate_transaction_root, calculate_withdrawals_root};
-use alloy_consensus::{EthereumTxEnvelope, SignableTransaction as _, TxEip4844};
+use alloy_consensus::transaction::SignerRecoverable as _;
+use alloy_consensus::{EthereumTxEnvelope, SignableTransaction as _, TxEip1559, TxEip4844};
 use alloy_eips::eip4895::{Withdrawal, Withdrawals};
+use alloy_network::TxSignerSync as _;
 use alloy_primitives::Signature as AlloySignature;
 use alloy_primitives::{B256, Bytes, U256};
+use alloy_signer_local::PrivateKeySigner;
 use irys_actors::BlockProdStrategy as _;
 use irys_actors::ProductionStrategy;
 use irys_actors::block_validation::ValidationError;
@@ -112,15 +115,57 @@ async fn assert_mutated_payload_rejected(
     Ok(())
 }
 
+// A normal transaction whose signature does not recover.
+fn unrecoverable_transaction(
+    genesis_node: &IrysNodeTest<IrysNodeCtx>,
+) -> EthereumTxEnvelope<TxEip4844> {
+    let tx = TxEip1559 {
+        chain_id: genesis_node.node_ctx.config.consensus.chain_id,
+        gas_limit: 21_000,
+        max_fee_per_gas: 1_000_000_000_000_u128,
+        ..Default::default()
+    };
+    let unrecoverable = AlloySignature::new(U256::ZERO, U256::ONE, false);
+    let env = EthereumTxEnvelope::Eip1559(tx.into_signed(unrecoverable));
+    assert!(env.recover_signer().is_err());
+    env
+}
+
+// Changes the unsigned fields of the block's first shadow transaction and signs it again with the
+// miner's key, so that only the changed field is wrong.
+fn change_shadow_transaction(
+    signer: &irys_types::irys::IrysSigner,
+    block: &mut Block,
+    mutate: fn(&mut TxEip1559),
+) {
+    let shadow_tx = &mut block.body.transactions[0];
+    let mut tx = shadow_tx
+        .as_eip1559()
+        .expect("a shadow transaction is EIP-1559")
+        .tx()
+        .clone();
+    mutate(&mut tx);
+    let signature = PrivateKeySigner::from(signer.signer.clone())
+        .sign_transaction_sync(&mut tx)
+        .expect("the miner can sign");
+    *shadow_tx = EthereumTxEnvelope::Eip1559(tx.into_signed(signature));
+}
+
 /// Validates that malformed EVM payloads (`blob_gas_used`, `excess_blob_gas`,
-/// `withdrawals`, EIP-4844 `versioned_hashes`, non-empty EIP-7685 `requests_hash`)
-/// and spoofed `reward_address` vs EVM coinbase are all rejected by full validation.
+/// `withdrawals`, EIP-4844 `versioned_hashes`, non-empty EIP-7685 `requests_hash`,
+/// unrecoverable transaction signature, EVM gas limit above the maximum, more transactions than
+/// the gas limit allows, non-canonical shadow transaction envelope) and spoofed `reward_address`
+/// vs EVM coinbase are all rejected by full validation.
 #[test_log::test(tokio::test)]
 async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     let num_blocks_in_epoch = 4;
     let seconds_to_wait = 20;
     let mut genesis_config = NodeConfig::testing_with_epochs(num_blocks_in_epoch);
     genesis_config.consensus.get_mut().chunk_size = 32;
+    // One block can reach this maximum. Reth's default target would go above it.
+    let reth = &mut genesis_config.consensus.get_mut().reth;
+    reth.max_gas_limit = reth.gas_limit + 1_000;
+    let max_gas_limit = reth.max_gas_limit;
 
     let signer = genesis_config.signer().clone();
     let configured_reward = genesis_config.reward_address;
@@ -136,6 +181,11 @@ async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     genesis_node.mine_block().await?;
 
     let (irys_block, transactions, eth_payload) = produce_block(&genesis_node).await?;
+    assert_eq!(
+        eth_payload.block().header().gas_limit,
+        max_gas_limit,
+        "the producer must build to the configured maximum gas limit"
+    );
 
     // 1. Mutate: set blob_gas_used in the EVM header to non-zero
     assert_mutated_payload_rejected(
@@ -243,7 +293,86 @@ async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     )
     .await?;
 
-    // 6. Spoof header `reward_address` while keeping original EVM coinbase
+    // 6. Mutate: append a normal transaction whose signature does not recover
+    assert_mutated_payload_rejected(
+        &genesis_node,
+        &signer,
+        &irys_block,
+        &eth_payload,
+        |genesis_node, blk| {
+            blk.body
+                .transactions
+                .push(unrecoverable_transaction(genesis_node));
+        },
+        |e| {
+            matches!(e, ValidationError::ShadowTransactionInvalid(msg)
+                if msg.contains("signature"))
+        },
+        "block with an unrecoverable transaction signature should be rejected",
+    )
+    .await?;
+
+    // 7. Mutate: set an EVM gas limit above the maximum
+    assert_mutated_payload_rejected(
+        &genesis_node,
+        &signer,
+        &irys_block,
+        &eth_payload,
+        |_node, blk| blk.header.gas_limit = max_gas_limit + 1,
+        |e| {
+            matches!(e, ValidationError::ShadowTransactionInvalid(msg)
+                if msg.contains("EVM gas limit"))
+        },
+        "block with an EVM gas limit above the maximum should be rejected",
+    )
+    .await?;
+
+    // 8. Mutate: two normal transactions with a gas limit that is one too low for both. With one
+    // more gas, the number is allowed and validation continues to the signatures.
+    for (gas_limit, expected) in [(41_999, "normal transactions"), (42_000, "signature")] {
+        assert_mutated_payload_rejected(
+            &genesis_node,
+            &signer,
+            &irys_block,
+            &eth_payload,
+            |genesis_node, blk| {
+                blk.header.gas_limit = gas_limit;
+                let tx = unrecoverable_transaction(genesis_node);
+                blk.body.transactions.extend([tx.clone(), tx]);
+            },
+            |e| {
+                matches!(e, ValidationError::ShadowTransactionInvalid(msg)
+                    if msg.contains(expected))
+            },
+            "the gas limit must limit the number of normal transactions",
+        )
+        .await?;
+    }
+
+    // 9. Mutate: a shadow transaction with the correct packet, fee and signer, but another field
+    // that is not canonical
+    let mutations: [fn(&mut TxEip1559); 3] = [
+        |tx| tx.nonce = 1,
+        |tx| tx.gas_limit += 1,
+        |tx| tx.access_list.0.push(Default::default()),
+    ];
+    for mutate in mutations {
+        assert_mutated_payload_rejected(
+            &genesis_node,
+            &signer,
+            &irys_block,
+            &eth_payload,
+            |_node, blk| change_shadow_transaction(&signer, blk, mutate),
+            |e| {
+                matches!(e, ValidationError::ShadowTransactionInvalid(msg)
+                    if msg.contains("Shadow transaction envelope mismatch"))
+            },
+            "block with a non-canonical shadow transaction should be rejected",
+        )
+        .await?;
+    }
+
+    // 10. Spoof header `reward_address` while keeping original EVM coinbase
     // (absorbed from reward_address_coinbase.rs).
     let coinbase = eth_payload.block().header().beneficiary;
     assert_eq!(
