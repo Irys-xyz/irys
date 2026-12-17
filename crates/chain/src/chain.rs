@@ -168,6 +168,7 @@ pub struct IrysNodeCtx {
 
 impl IrysNodeCtx {
     pub fn get_api_state(&self) -> ApiState {
+        let http = &self.config.node_config.http;
         ApiState {
             mempool_service: self.service_senders.mempool.clone(),
             chunk_ingress: self.service_senders.chunk_ingress.clone(),
@@ -188,6 +189,9 @@ impl IrysNodeCtx {
             http_chunk_waiters: Arc::clone(&self.http_chunk_waiters),
             tx_ingress_admission: Arc::clone(&self.tx_ingress_admission),
             persisted_query_admission: Arc::clone(&self.persisted_query_admission),
+            blocking_pools: irys_api_server::blocking::BlockingPools::new(http.blocking_pools),
+            execution_rpc_admission: Arc::new(Semaphore::new(http.execution_rpc_permits)),
+            cache: Arc::new(irys_api_server::ApiCache::new(&self.config)),
             started_at: self.started_at,
             mining_address: self.config.node_config.miner_address(),
             block_tree_lifecycle: self.block_tree_lifecycle.clone(),
@@ -2503,6 +2507,13 @@ impl IrysNode {
                 http_chunk_waiters: Arc::clone(&irys_node_ctx.http_chunk_waiters),
                 tx_ingress_admission: Arc::clone(&irys_node_ctx.tx_ingress_admission),
                 persisted_query_admission: Arc::clone(&irys_node_ctx.persisted_query_admission),
+                blocking_pools: irys_api_server::blocking::BlockingPools::new(
+                    config.node_config.http.blocking_pools,
+                ),
+                execution_rpc_admission: Arc::new(Semaphore::new(
+                    config.node_config.http.execution_rpc_permits,
+                )),
+                cache: Arc::new(irys_api_server::ApiCache::new(&config)),
                 started_at: irys_node_ctx.started_at,
                 mining_address: irys_node_ctx.config.node_config.miner_address(),
                 block_tree_lifecycle: irys_node_ctx.block_tree_lifecycle.clone(),

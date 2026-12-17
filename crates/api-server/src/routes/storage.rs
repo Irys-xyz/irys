@@ -7,7 +7,7 @@ use crate::pagination::{
     OffsetRoute, PAGE_CURSOR_VERSION, PageCursor, decode_cursor, encode_cursor,
 };
 use crate::routes::parse_ledger_id;
-use actix_web::web::{self, Data};
+use actix_web::web::Data;
 use irys_actors::chunk_fetcher::{MAX_PERSISTED_QUERY_ENTRIES, PersistedQueryEntry};
 use irys_domain::{ChunkType, StorageModule};
 use irys_types::{
@@ -291,27 +291,29 @@ pub async fn get_intervals(
     app_state: Data<ApiState>,
 ) -> Result<Json<StorageIntervalsResponse>, ApiError> {
     let ledger = parse_ledger_id(params.ledger_id)?;
-    let module = slot_module(
-        &app_state.chunk_provider.storage_modules_guard.read(),
-        ledger,
-        params.slot_index,
-    );
-    let page = read_intervals_page(
-        module.as_deref(),
-        IntervalsScope {
-            route: OffsetRoute::StorageLedgerIntervals,
-            ledger_id: Some(params.ledger_id),
-            slot_index: Some(params.slot_index),
-            partition_hash: None,
-            chunk_type: params.chunk_type,
-        },
-        &query,
-    )?;
+    let module = {
+        let modules = app_state.chunk_provider.storage_modules_guard.read();
+        slot_module(&modules, ledger, params.slot_index)
+    };
+    let assigned = module.is_some();
+    let scope = IntervalsScope {
+        route: OffsetRoute::StorageLedgerIntervals,
+        ledger_id: Some(params.ledger_id),
+        slot_index: Some(params.slot_index),
+        partition_hash: None,
+        chunk_type: params.chunk_type,
+    };
+    let query = query.into_inner();
+    let page = app_state
+        .blocking_pools
+        .chunk
+        .run(move || read_intervals_page(module.as_deref(), scope, &query))
+        .await??;
     Ok(Json(StorageIntervalsResponse {
         ledger_id: params.ledger_id,
         slot_index: params.slot_index,
         chunk_type: params.chunk_type,
-        assigned: module.is_some(),
+        assigned,
         scanned_end: page.scanned_end,
         items: page.items,
         next_cursor: page.next_cursor,
@@ -460,18 +462,18 @@ pub async fn post_persisted(
             // Up to one index point read per entry: keep them off the
             // actix worker. The blocking task owns the permit, because a
             // dropped request does not stop it.
-            web::block(move || {
-                let _permit = permit;
-                persisted_offsets(
-                    &entries,
-                    |offset| module.is_data_chunk_persisted_at(offset),
-                    |offset| indexed_commitment_and_tx_offset(&module, offset),
-                )
-            })
-            .await
-            .map_err(|error| ApiError::Internal {
-                err: format!("persisted lookup failed: {error}"),
-            })?
+            app_state
+                .blocking_pools
+                .chunk
+                .run(move || {
+                    let _permit = permit;
+                    persisted_offsets(
+                        &entries,
+                        |offset| module.is_data_chunk_persisted_at(offset),
+                        |offset| indexed_commitment_and_tx_offset(&module, offset),
+                    )
+                })
+                .await?
         }
         None => Vec::new(),
     };
@@ -565,17 +567,19 @@ pub async fn get_partition_intervals(
         });
     };
 
-    let page = read_intervals_page(
-        Some(&module),
-        IntervalsScope {
-            route: OffsetRoute::StoragePartitionIntervals,
-            ledger_id: None,
-            slot_index: None,
-            partition_hash: Some(partition_hash),
-            chunk_type: params.chunk_type,
-        },
-        &query,
-    )?;
+    let scope = IntervalsScope {
+        route: OffsetRoute::StoragePartitionIntervals,
+        ledger_id: None,
+        slot_index: None,
+        partition_hash: Some(partition_hash),
+        chunk_type: params.chunk_type,
+    };
+    let query = query.into_inner();
+    let page = app_state
+        .blocking_pools
+        .chunk
+        .run(move || read_intervals_page(Some(&module), scope, &query))
+        .await??;
     Ok(Json(PartitionIntervalsResponse {
         partition_hash,
         chunk_type: params.chunk_type,
@@ -590,38 +594,43 @@ pub async fn get_chunk_counts(
     app_state: Data<ApiState>,
 ) -> Result<Json<ChunkCountsResponse>, ApiError> {
     let ledger = parse_ledger_id(params.ledger_id)?;
-    let storage_module = slot_module(
-        &app_state.chunk_provider.storage_modules_guard.read(),
-        ledger,
-        params.slot_index,
-    );
-
-    let (data_chunks, packed_chunks) = if let Some(sm) = storage_module {
-        let data_intervals = sm.get_intervals(ChunkType::Data);
-        let packed_intervals = sm.get_intervals(ChunkType::Entropy);
-
-        let data_count: u64 = data_intervals
-            .iter()
-            .map(|interval| {
-                let start: u32 = interval.start().into();
-                let end: u32 = interval.end().into();
-                u64::from(end) - u64::from(start) + 1
-            })
-            .sum();
-
-        let packed_count: u64 = packed_intervals
-            .iter()
-            .map(|interval| {
-                let start: u32 = interval.start().into();
-                let end: u32 = interval.end().into();
-                u64::from(end) - u64::from(start) + 1
-            })
-            .sum();
-
-        (data_count, packed_count)
-    } else {
-        (0, 0)
+    let storage_module = {
+        let modules = app_state.chunk_provider.storage_modules_guard.read();
+        slot_module(&modules, ledger, params.slot_index)
     };
+
+    let (data_chunks, packed_chunks) = app_state
+        .blocking_pools
+        .chunk
+        .run(move || {
+            if let Some(sm) = storage_module {
+                let data_intervals = sm.get_intervals(ChunkType::Data);
+                let packed_intervals = sm.get_intervals(ChunkType::Entropy);
+
+                let data_count: u64 = data_intervals
+                    .iter()
+                    .map(|interval| {
+                        let start: u32 = interval.start().into();
+                        let end: u32 = interval.end().into();
+                        u64::from(end) - u64::from(start) + 1
+                    })
+                    .sum();
+
+                let packed_count: u64 = packed_intervals
+                    .iter()
+                    .map(|interval| {
+                        let start: u32 = interval.start().into();
+                        let end: u32 = interval.end().into();
+                        u64::from(end) - u64::from(start) + 1
+                    })
+                    .sum();
+
+                (data_count, packed_count)
+            } else {
+                (0, 0)
+            }
+        })
+        .await?;
 
     Ok(Json(ChunkCountsResponse::new(
         &params,

@@ -260,13 +260,16 @@ pub async fn get_transaction_api(
     get_transaction(&state, tx_id).await.map(Json)
 }
 /// Helper function to retrieve DataTransactionHeader from mdbx
-pub fn get_storage_transaction(
+pub async fn get_storage_transaction(
     state: &web::Data<ApiState>,
     tx_id: H256,
 ) -> Result<DataTransactionHeader, ApiError> {
+    let database = state.db.clone();
     let opt = state
-        .db
-        .view_eyre(|tx| database::tx_header_by_txid(tx, &tx_id))
+        .blocking_pools
+        .database
+        .run(move || database.view_eyre(|tx| database::tx_header_by_txid(tx, &tx_id)))
+        .await?
         .map_err(|_| ApiError::Internal {
             err: String::from("db error while looking up Irys transaction"),
         })?;
@@ -277,13 +280,16 @@ pub fn get_storage_transaction(
 }
 
 // Helper function to retrieve CommitmentTransaction from mdbx
-pub fn get_commitment_transaction(
+pub async fn get_commitment_transaction(
     state: &web::Data<ApiState>,
     tx_id: H256,
 ) -> Result<CommitmentTransaction, ApiError> {
+    let database = state.db.clone();
     let opt = state
-        .db
-        .view_eyre(|tx| database::commitment_tx_by_txid(tx, &tx_id))
+        .blocking_pools
+        .database
+        .run(move || database.view_eyre(|tx| database::commitment_tx_by_txid(tx, &tx_id)))
+        .await?
         .map_err(|_| ApiError::Internal {
             err: String::from("db error while looking up commitment transaction"),
         })?;
@@ -312,7 +318,7 @@ pub async fn get_transaction(
     if let Some(tx) = pooled {
         return Ok(IrysTransactionResponse::Commitment(tx));
     }
-    match get_commitment_transaction(state, tx_id) {
+    match get_commitment_transaction(state, tx_id).await {
         Ok(tx) => return Ok(IrysTransactionResponse::Commitment(tx)),
         Err(ApiError::ErrNoId { .. }) => {}
         Err(error) => return Err(error),
@@ -340,15 +346,19 @@ pub async fn get_tx_local_start_offset(
 
     // Only works for storage transaction header
     // read storage tx from mempool or database
-    let tx_header = get_storage_transaction(&state, tx_id)?;
+    let tx_header = get_storage_transaction(&state, tx_id).await?;
     let ledger = DataLedger::try_from(tx_header.ledger_id).map_err(|_| ApiError::Internal {
         err: String::from("invalid ledger id"),
     })?;
 
-    match state.chunk_provider.get_ledger_offsets_for_commitment(
-        ledger,
-        tx_header.data_commitment(&state.config.data_tree_geometry()),
-    ) {
+    let provider = state.chunk_provider.clone();
+    let commitment = tx_header.data_commitment(&state.config.data_tree_geometry());
+    let lookup = state
+        .blocking_pools
+        .chunk
+        .run(move || provider.get_ledger_offsets_for_commitment(ledger, commitment))
+        .await?;
+    match lookup {
         Err(_error) => Err(ApiError::Internal {
             err: String::from("db error"),
         }),
@@ -399,11 +409,17 @@ pub(crate) async fn get_tx_promotion_status_inner(
     debug!("Get tx_is_promoted by tx_id: {}", tx_id);
 
     // DB metadata is authoritative; fetch it first
+    let database = state.db.clone();
     let db_metadata = state
-        .db
-        .view_eyre(|db_tx| {
-            irys_database::get_data_tx_metadata(db_tx, &tx_id).map_err(|e| eyre::eyre!("{:?}", e))
+        .blocking_pools
+        .database
+        .run(move || {
+            database.view_eyre(|db_tx| {
+                irys_database::get_data_tx_metadata(db_tx, &tx_id)
+                    .map_err(|e| eyre::eyre!("{:?}", e))
+            })
         })
+        .await?
         .map_err(|e| ApiError::Internal {
             err: format!("Database error: {}", e),
         })?;
@@ -594,37 +610,53 @@ pub async fn get_tx_ingress_status(
     let tip = read_canonical_tip(&state)?;
     // Publish membership on the tip's branch, the check the selector uses. The
     // header's `promoted_height` is a branch-variant local hint.
-    let promotion_height = ingress_status::canonical_promotion_height(
-        tx_id,
-        tip.hash,
-        tip.height,
-        &state.config,
-        &state.block_tree,
-        &state.db,
-    )
-    .map_err(|e| ApiError::Internal {
-        err: format!("promotion lookup failed: {e:#}"),
-    })?;
-
-    // A sufficient eligible count is not promotion. Only a recorded height is.
-    let status =
-        if let Some(height) = promotion_height {
-            promoted_ingress_status(&header, &tip, height)
-        } else {
+    let config = state.config.clone();
+    let block_tree = state.block_tree.clone();
+    let database = state.db.clone();
+    let epoch = tip.epoch.clone();
+    let parent_height = tip.height;
+    let parent_hash = tip.hash;
+    let requirement_timestamp = child_requirement_timestamp(tip.timestamp)?;
+    let read_header = header.clone();
+    let assessment = state
+        .blocking_pools
+        .database
+        .run(move || -> Result<_, ApiError> {
+            let promotion_height = ingress_status::canonical_promotion_height(
+                tx_id,
+                parent_hash,
+                parent_height,
+                &config,
+                &block_tree,
+                &database,
+            )
+            .map_err(|e| ApiError::Internal {
+                err: format!("promotion lookup failed: {e:#}"),
+            })?;
+            if let Some(height) = promotion_height {
+                return Ok(Ok(height));
+            }
             let query = IngressStatusQuery {
-                parent_height: tip.height,
-                requirement_timestamp: child_requirement_timestamp(tip.timestamp)?,
-                block_tree: &state.block_tree,
-                db: &state.db,
-                config: &state.config,
-                epoch_snapshot: &tip.epoch,
+                parent_height,
+                requirement_timestamp,
+                block_tree: &block_tree,
+                db: &database,
+                config: &config,
+                epoch_snapshot: &epoch,
             };
-            let assessment = ingress_status::load_submit_ingress_assessment(&header, &query)
+            ingress_status::load_submit_ingress_assessment(&read_header, &query)
                 .map_err(|e| ApiError::Internal {
                     err: format!("ingress status assessment failed: {e:#}"),
-                })?;
-            unpromoted_ingress_status(&header, &tip, &assessment)
-        };
+                })
+                .map(Err)
+        })
+        .await??;
+
+    // A sufficient eligible count is not promotion. Only a recorded height is.
+    let status = match assessment {
+        Ok(height) => promoted_ingress_status(&header, &tip, height),
+        Err(assessment) => unpromoted_ingress_status(&header, &tip, &assessment),
+    };
 
     Ok(Json(status))
 }
@@ -648,9 +680,12 @@ async fn lookup_data_tx_header(
         }
     }
 
+    let database = state.db.clone();
     state
-        .db
-        .view_eyre(|tx| database::tx_header_by_txid(tx, &tx_id))
+        .blocking_pools
+        .database
+        .run(move || database.view_eyre(|tx| database::tx_header_by_txid(tx, &tx_id)))
+        .await?
         .map_err(|e| ApiError::Internal {
             err: format!("data tx header lookup failed: {e:#}"),
         })?
@@ -662,8 +697,9 @@ async fn lookup_data_tx_header(
 
 fn read_canonical_tip(state: &ApiState) -> Result<CanonicalTip, ApiError> {
     let block_tree = state.block_tree.read();
-    let (chain, _) = block_tree.get_canonical_chain();
-    let tip = chain.last().ok_or(ApiError::EmptyCanonicalChain)?;
+    let tip = block_tree
+        .canonical_tip()
+        .ok_or(ApiError::EmptyCanonicalChain)?;
     let hash = tip.block_hash();
     let epoch = block_tree
         .get_epoch_snapshot(&hash)
@@ -768,34 +804,37 @@ pub async fn get_tx_status(
     };
 
     // Load metadata from DB (if present) - check both data and commitment transactions metadata
-    let db_metadata = state
-        .db
-        .view_eyre(|db_tx| {
-            let data_metadata = irys_database::get_data_tx_metadata(db_tx, &tx_id)
-                .map_err(|e| eyre::eyre!("{:?}", e))?;
-            let commitment_metadata = irys_database::get_commitment_tx_metadata(db_tx, &tx_id)
-                .map_err(|e| eyre::eyre!("{:?}", e))?;
-            Ok(irys_actors::db_metadata_to_tx_metadata(
-                commitment_metadata,
-                data_metadata,
-            ))
+    let database = state.db.clone();
+    let (db_metadata, latest_indexed_height) = state
+        .blocking_pools
+        .database
+        .run(move || {
+            database.view_eyre(|db_tx| {
+                let data_metadata = irys_database::get_data_tx_metadata(db_tx, &tx_id)
+                    .map_err(|e| eyre::eyre!("{:?}", e))?;
+                let commitment_metadata = irys_database::get_commitment_tx_metadata(db_tx, &tx_id)
+                    .map_err(|e| eyre::eyre!("{:?}", e))?;
+                Ok((
+                    irys_actors::db_metadata_to_tx_metadata(commitment_metadata, data_metadata),
+                    irys_database::block_index_latest_height(db_tx)?,
+                ))
+            })
         })
+        .await?
         .map_err(|e| ApiError::Internal {
             err: format!("Database error: {}", e),
         })?;
 
-    // Compute status (async mempool reads)
+    let mempool_metadata = state.mempool_guard.get_tx_metadata(&tx_id).await;
+    let in_mempool =
+        mempool_metadata.is_some() || state.mempool_guard.is_recent_valid_tx(&tx_id).await;
     let status = irys_actors::compute_transaction_status(
         db_metadata,
-        &tx_id,
-        &state.block_index,
+        mempool_metadata,
+        in_mempool,
+        latest_indexed_height,
         current_head_height,
-        &state.mempool_guard,
-    )
-    .await
-    .map_err(|e| ApiError::Internal {
-        err: format!("Status computation error: {}", e),
-    })?;
+    );
 
     match status {
         Some(status) => Ok(Json(status)),

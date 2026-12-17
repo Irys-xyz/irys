@@ -823,6 +823,43 @@ impl BlockTree {
         self.longest_chain_cache.clone()
     }
 
+    /// Returns the canonical tip without cloning the whole cached chain.
+    pub fn canonical_tip(&self) -> Option<BlockTreeEntry> {
+        self.longest_chain_cache.0.last().cloned()
+    }
+
+    /// Returns one canonical entry without cloning the whole cached chain.
+    pub fn canonical_entry_at_height(&self, height: u64) -> Option<BlockTreeEntry> {
+        self.longest_chain_cache
+            .0
+            .iter()
+            .find(|entry| entry.height() == height)
+            .cloned()
+    }
+
+    /// Returns only the requested canonical range.
+    pub fn canonical_range(&self, from: u64, to: u64) -> Vec<BlockTreeEntry> {
+        self.longest_chain_cache
+            .0
+            .iter()
+            .filter(|entry| (from..=to).contains(&entry.height()))
+            .cloned()
+            .collect()
+    }
+
+    pub fn canonical_pending_count(&self) -> usize {
+        self.longest_chain_cache.1
+    }
+
+    /// Height and block hash of each canonical entry. Copies no headers.
+    pub fn canonical_ids(&self) -> Vec<(u64, H256)> {
+        self.longest_chain_cache
+            .0
+            .iter()
+            .map(|entry| (entry.height(), entry.block_hash()))
+            .collect()
+    }
+
     #[must_use]
     pub fn get_latest_canonical_entry(&self) -> &BlockTreeEntry {
         self.longest_chain_cache
@@ -3521,6 +3558,29 @@ mod tests {
         add_validated(&mut cache, &mut c2);
         cache.mark_tip(&c2.block_hash).expect("mark_tip");
         (cache, [genesis, c1, c2])
+    }
+
+    #[test]
+    fn canonical_point_reads_agree_with_the_full_chain() {
+        let (tree, _) = canonical_chain_of_three();
+        let (chain, pending) = tree.get_canonical_chain();
+        assert_eq!(tree.canonical_tip(), chain.last().cloned());
+        assert_eq!(tree.canonical_pending_count(), pending);
+        for entry in &chain {
+            assert_eq!(
+                tree.canonical_entry_at_height(entry.height()),
+                Some(entry.clone())
+            );
+        }
+        assert_eq!(tree.canonical_range(1, 2), chain[1..=2]);
+        assert_eq!(
+            tree.canonical_ids(),
+            chain
+                .iter()
+                .map(|entry| (entry.height(), entry.block_hash()))
+                .collect::<Vec<_>>()
+        );
+        assert!(tree.canonical_entry_at_height(u64::MAX).is_none());
     }
 
     fn remove_and_get_max(cache: &mut BlockTree, block_hash: &BlockHash) -> (U256, BlockHash) {

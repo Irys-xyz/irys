@@ -140,24 +140,6 @@ pub struct MempoolPendingTxs {
     pub total_commitment_tx_count: Option<usize>,
 }
 
-impl MempoolPendingTxs {
-    /// Empty pool (HTTP 200, not 404).
-    #[must_use]
-    pub fn empty(pending_chunks_count: usize) -> Self {
-        Self {
-            data_txs: Vec::new(),
-            commitment_txs: Vec::new(),
-            data_tx_count: 0,
-            commitment_tx_count: 0,
-            pending_chunks_count,
-            truncated: false,
-            next_cursor: None,
-            total_data_tx_count: None,
-            total_commitment_tx_count: None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod cursor_tests {
     use super::*;

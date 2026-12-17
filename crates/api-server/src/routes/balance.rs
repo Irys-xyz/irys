@@ -4,7 +4,7 @@ use crate::{
     extract::{Json, Path, Query},
 };
 use actix_web::web;
-use irys_actors::block_tree_service;
+use irys_database::{block_header_by_hash, db::IrysDatabaseExt as _};
 use irys_types::{IrysAddress, U256, u64_stringify};
 use reth::providers::{BlockNumReader as _, ProviderError, StateProviderFactory};
 use serde::{Deserialize, Serialize};
@@ -54,62 +54,90 @@ pub async fn get_balance(
             name: "block",
             err: error,
         })?;
-    let provider = &state.reth_provider.provider;
-
     let (balance, block_height) = match block_param {
         BlockSelector::Latest => {
-            let resolved_block_num = provider.last_block_number().map_err(|e| {
-                error!("Failed to get latest block number: {}", e);
-                ApiError::BalanceUnavailable {
-                    reason: "Unable to retrieve latest block".to_string(),
-                }
-            })?;
-            let state_provider = provider
-                .history_by_block_number(resolved_block_num)
-                .map_err(|e| state_lookup_error(&e, &block))?;
-            let balance = query_balance(&state_provider, &address)?;
-
-            (balance, resolved_block_num)
+            let provider = state.reth_provider.provider.clone();
+            let received = block.clone();
+            state
+                .blocking_pools
+                .state
+                .run(move || -> Result<_, ApiError> {
+                    let resolved_block_num = provider.last_block_number().map_err(|e| {
+                        error!("Failed to get latest block number: {}", e);
+                        ApiError::BalanceUnavailable {
+                            reason: "Unable to retrieve latest block".to_string(),
+                        }
+                    })?;
+                    balance_at_height(&provider, &address, resolved_block_num, &received)
+                })
+                .await??
         }
         BlockSelector::Earliest | BlockSelector::Height(0) => {
-            balance_at_height(provider, &address, 0, &block)?
+            let provider = state.reth_provider.provider.clone();
+            let received = block.clone();
+            state
+                .blocking_pools
+                .state
+                .run(move || balance_at_height(&provider, &address, 0, &received))
+                .await??
         }
-        BlockSelector::Height(height) => balance_at_height(provider, &address, height, &block)?,
+        BlockSelector::Height(height) => {
+            let provider = state.reth_provider.provider.clone();
+            let received = block.clone();
+            state
+                .blocking_pools
+                .state
+                .run(move || balance_at_height(&provider, &address, height, &received))
+                .await??
+        }
         BlockSelector::Pending | BlockSelector::Safe | BlockSelector::Finalized => {
             return Err(ApiError::NotImplemented {
                 feature: format!("Block parameter '{block}' not supported"),
             });
         }
         BlockSelector::Hash(irys_block_hash) => {
-            let irys_block_header = block_tree_service::get_block_header(
-                &state.block_tree,
-                &state.db,
-                irys_block_hash,
-                false,
-            )
-            .map_err(|e| {
-                error!("Error looking up block header: {}", e);
-                ApiError::BalanceUnavailable {
-                    reason: "Unable to retrieve block header".to_string(),
-                }
-            })?
-            .ok_or_else(|| {
-                error!(block.hash = %irys_block_hash, "Irys block not found in block tree or database");
-                ApiError::BlockNotFound {
-                    block_hash: irys_block_hash.to_string(),
-                }
-            })?;
+            let in_tree = state.block_tree.read().get_block(&irys_block_hash).cloned();
+            let irys_block_header = if let Some(header) = in_tree {
+                header
+            } else {
+                let database = state.db.clone();
+                state
+                    .blocking_pools
+                    .database
+                    .run(move || {
+                        database.view_eyre(|tx| block_header_by_hash(tx, &irys_block_hash, false))
+                    })
+                    .await?
+                    .map_err(|e| {
+                        error!("Error looking up block header: {}", e);
+                        ApiError::BalanceUnavailable {
+                            reason: "Unable to retrieve block header".to_string(),
+                        }
+                    })?
+                    .ok_or_else(|| ApiError::BlockNotFound {
+                        block_hash: irys_block_hash.to_string(),
+                    })?
+            };
 
             let resolved_block_num = irys_block_header.height;
-
-            // By the EVM hash, not by the height: for a block on a fork, the height
-            // names the canonical block, whose state is different.
-            let state_provider = provider
-                .history_by_block_hash(irys_block_header.evm_block_hash)
-                .map_err(|e| state_lookup_error(&e, &block))?;
-            let balance = query_balance(&state_provider, &address)?;
-
-            (balance, resolved_block_num)
+            let provider = state.reth_provider.provider.clone();
+            let evm_block_hash = irys_block_header.evm_block_hash;
+            let received = block.clone();
+            state
+                .blocking_pools
+                .state
+                .run(move || -> Result<_, ApiError> {
+                    // By the EVM hash, not by the height: for a block on a fork, the height
+                    // names the canonical block, whose state is different.
+                    let state_provider = provider
+                        .history_by_block_hash(evm_block_hash)
+                        .map_err(|e| state_lookup_error(&e, &received))?;
+                    Ok((
+                        query_balance(&state_provider, &address)?,
+                        resolved_block_num,
+                    ))
+                })
+                .await??
         }
     };
 

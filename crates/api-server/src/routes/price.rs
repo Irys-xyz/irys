@@ -121,8 +121,7 @@ fn calculate_price(
         DataLedger::Publish => {
             // Get the latest EMA for pricing calculations from the canonical chain
             let tree = state.block_tree.read();
-            let (canonical, _) = tree.get_canonical_chain();
-            let last_block_entry = canonical.last().ok_or(ApiError::EmptyCanonicalChain)?;
+            let last_block_entry = tree.canonical_tip().ok_or(ApiError::EmptyCanonicalChain)?;
             let ema = tree
                 .get_ema_snapshot(&last_block_entry.block_hash())
                 .ok_or(ApiError::Unavailable {
@@ -135,7 +134,12 @@ fn calculate_price(
             drop(tree);
 
             let tip_height = last_block_entry.height();
-            let next_block_height = tip_height + 1;
+            let next_block_height =
+                tip_height
+                    .checked_add(1)
+                    .ok_or_else(|| ApiError::Internal {
+                        err: "tip height cannot advance".to_owned(),
+                    })?;
 
             // Determine pricing EMA for public quotes with special handling in
             // the last quarter of the adjustment interval.
@@ -222,8 +226,7 @@ fn calculate_price(
                 });
             }
 
-            let (canonical, _) = tree.get_canonical_chain();
-            let last_block_entry = canonical.last().ok_or(ApiError::EmptyCanonicalChain)?;
+            let last_block_entry = tree.canonical_tip().ok_or(ApiError::EmptyCanonicalChain)?;
             let ema = tree
                 .get_ema_snapshot(&last_block_entry.block_hash())
                 .ok_or(ApiError::Unavailable {
@@ -234,7 +237,12 @@ fn calculate_price(
             let tip_height = last_block_entry.height();
             drop(tree);
 
-            let next_block_height = tip_height + 1;
+            let next_block_height =
+                tip_height
+                    .checked_add(1)
+                    .ok_or_else(|| ApiError::Internal {
+                        err: "tip height cannot advance".to_owned(),
+                    })?;
             let pricing_ema = ema.ema_for_public_quote_at(
                 tip_height,
                 latest_block_timestamp_secs,

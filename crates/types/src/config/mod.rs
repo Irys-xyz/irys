@@ -247,6 +247,27 @@ impl Config {
 
     // validate configuration invariants
     pub fn validate(&self) -> eyre::Result<()> {
+        let blocking_pools = self.node_config.http.blocking_pools;
+        ensure!(
+            blocking_pools.chunk > 0,
+            "http.blocking_pools.chunk must be > 0"
+        );
+        ensure!(
+            blocking_pools.database > 0,
+            "http.blocking_pools.database must be > 0"
+        );
+        ensure!(
+            blocking_pools.state > 0,
+            "http.blocking_pools.state must be > 0"
+        );
+        ensure!(
+            blocking_pools.proof > 0,
+            "http.blocking_pools.proof must be > 0"
+        );
+        ensure!(
+            self.node_config.http.execution_rpc_permits > 0,
+            "http.execution_rpc_permits must be > 0"
+        );
         ensure!(
             self.node_config.storage.max_pending_write_bytes != Some(0),
             "storage.max_pending_write_bytes must be > 0 (or omitted for the derived default): \
@@ -3936,5 +3957,31 @@ mod validate_tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn http_permit_groups_have_defaults_and_reject_zero() {
+        let defaults = NodeConfig::testing().http;
+        assert_eq!(defaults.blocking_pools.chunk, 16);
+        assert_eq!(defaults.blocking_pools.database, 32);
+        assert_eq!(defaults.blocking_pools.state, 8);
+        assert_eq!(defaults.blocking_pools.proof, 8);
+        assert_eq!(defaults.execution_rpc_permits, 64);
+
+        for name in ["chunk", "database", "state", "proof", "execution_rpc"] {
+            let config = config_with_node(|node| match name {
+                "chunk" => node.http.blocking_pools.chunk = 0,
+                "database" => node.http.blocking_pools.database = 0,
+                "state" => node.http.blocking_pools.state = 0,
+                "proof" => node.http.blocking_pools.proof = 0,
+                "execution_rpc" => node.http.execution_rpc_permits = 0,
+                _ => unreachable!(),
+            });
+            let error = config
+                .validate()
+                .expect_err("zero permit group")
+                .to_string();
+            assert!(error.contains(name), "{name}: {error}");
+        }
     }
 }

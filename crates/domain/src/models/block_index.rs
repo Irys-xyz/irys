@@ -113,6 +113,12 @@ impl BlockIndex {
             .ok()
     }
 
+    /// Fallible point read. A missing height is reported by the database.
+    pub fn try_get_item(&self, block_height: u64) -> eyre::Result<BlockIndexItem> {
+        self.db
+            .view_eyre(|tx| block_index_item_by_height(tx, &block_height))
+    }
+
     /// Fallible variant of [`Self::get_latest_item`] that also returns the
     /// item's height. Both rows come from one read transaction. `Ok(None)`
     /// means the index is empty; a read error propagates.
@@ -137,18 +143,25 @@ impl BlockIndex {
 
     /// Retrieves a range of [`BlockIndexItem`]s from the block index
     pub fn get_range(&self, start_height: u64, limit: usize) -> Vec<BlockIndexItem> {
-        self.db
-            .view_eyre(|tx| {
-                let total = block_index_num_blocks(tx)?;
-                let start = (start_height).min(total);
-                let end = start.saturating_add(limit as u64).min(total);
-                let mut items = Vec::with_capacity((end - start) as usize);
-                for h in start..end {
-                    items.push(block_index_item_by_height(tx, &h)?);
-                }
-                Ok(items)
-            })
-            .unwrap_or_default()
+        self.try_get_range(start_height, limit).unwrap_or_default()
+    }
+
+    /// Fallible range read in one database snapshot.
+    pub fn try_get_range(
+        &self,
+        start_height: u64,
+        limit: usize,
+    ) -> eyre::Result<Vec<BlockIndexItem>> {
+        self.db.view_eyre(|tx| {
+            let total = block_index_num_blocks(tx)?;
+            let start = (start_height).min(total);
+            let end = start.saturating_add(limit as u64).min(total);
+            let mut items = Vec::with_capacity((end - start) as usize);
+            for h in start..end {
+                items.push(block_index_item_by_height(tx, &h)?);
+            }
+            Ok(items)
+        })
     }
 
     /// Removes all block index entries above `target_height`.

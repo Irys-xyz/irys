@@ -102,20 +102,38 @@ pub async fn blocks_route(
         .limit
         .unwrap_or(DEFAULT_BLOCK_INDEX_QUERY_LIMIT)
         .clamp(1, MAX_BLOCK_INDEX_QUERY_LIMIT);
-    let block_index = state.block_index.read();
-    let latest = block_index
-        .try_latest_item()
-        .map_err(|error| ApiError::Internal {
-            err: format!("failed to read latest block index item: {error:#}"),
-        })?;
-    build_page(&query, limit, latest, |height| block_index.get_item(height)).map(Json)
+    let block_index = state.block_index.inner();
+    let page = state
+        .blocking_pools
+        .database
+        .run(move || -> Result<_, ApiError> {
+            let latest = block_index
+                .try_latest_item()
+                .map_err(|error| ApiError::Internal {
+                    err: format!("failed to read latest block index item: {error:#}"),
+                })?;
+            let latest_height = latest.as_ref().map(|(height, _)| *height);
+            build_page(&query, limit, latest, |height| {
+                if latest_height.is_none_or(|latest| height > latest) {
+                    return Ok(None);
+                }
+                block_index
+                    .try_get_item(height)
+                    .map(Some)
+                    .map_err(|error| ApiError::Internal {
+                        err: format!("failed to read block index height {height}: {error:#}"),
+                    })
+            })
+        })
+        .await??;
+    Ok(Json(page))
 }
 
 fn build_page(
     query: &BlocksQuery,
     limit: u32,
     latest: Option<(u64, BlockIndexItem)>,
-    mut item_at: impl FnMut(u64) -> Option<BlockIndexItem>,
+    mut item_at: impl FnMut(u64) -> Result<Option<BlockIndexItem>, ApiError>,
 ) -> Result<BlocksPage, ApiError> {
     let Some((latest_height, _)) = latest else {
         return Ok(BlocksPage {
@@ -134,7 +152,7 @@ fn build_page(
                 err: "cursor does not match the query".to_owned(),
             });
         }
-        let current = item_at(cursor.last_height).ok_or_else(|| ApiError::CursorExpired {
+        let current = item_at(cursor.last_height)?.ok_or_else(|| ApiError::CursorExpired {
             err: "cursor block is no longer indexed".to_owned(),
         })?;
         if current.block_hash != cursor.last_hash {
@@ -176,7 +194,7 @@ fn build_page(
     })?;
     let mut items = Vec::with_capacity(capacity);
     while items.len() < capacity {
-        let Some(item) = item_at(height) else {
+        let Some(item) = item_at(height)? else {
             break;
         };
         items.push(BlockIndexEntry::from_domain(height, item));
@@ -196,7 +214,10 @@ fn build_page(
         BlockOrder::Desc => last.height.checked_sub(1),
         BlockOrder::Asc => None,
     });
-    let has_more = next_height.is_some_and(|height| item_at(height).is_some());
+    let has_more = match next_height {
+        Some(height) => item_at(height)?.is_some(),
+        None => false,
+    };
     let next_cursor = if has_more {
         let last = items.last().ok_or_else(|| ApiError::Internal {
             err: "non-empty block page lost its last item".to_owned(),
@@ -236,12 +257,16 @@ pub(crate) async fn legacy_block_index_route(
     query: Query<BlockIndexQuery>,
 ) -> Result<Json<Vec<BlockIndexItem>>, ApiError> {
     let limit = resolve_legacy_limit(query.limit)?;
-    Ok(Json(
-        state
-            .block_index
-            .read()
-            .get_range(query.height as u64, limit),
-    ))
+    let block_index = state.block_index.inner();
+    let items = state
+        .blocking_pools
+        .database
+        .run(move || block_index.try_get_range(query.height as u64, limit))
+        .await?
+        .map_err(|error| ApiError::Internal {
+            err: format!("failed to read legacy block index page: {error:#}"),
+        })?;
+    Ok(Json(items))
 }
 
 #[cfg(test)]
@@ -265,11 +290,24 @@ mod tests {
             (height, item)
         });
         build_page(query, limit, latest, |height| {
-            usize::try_from(height)
+            Ok(usize::try_from(height)
                 .ok()
                 .and_then(|height| indexed.get(height))
-                .cloned()
+                .cloned())
         })
+    }
+
+    #[test]
+    fn a_block_index_read_error_fails_the_page() {
+        let indexed: Vec<_> = (0..3).map(item).collect();
+        let latest = Some((2, indexed[2].clone()));
+        let error = build_page(&BlocksQuery::default(), 10, latest, |_| {
+            Err(ApiError::Internal {
+                err: "block index read failed".to_owned(),
+            })
+        })
+        .expect_err("a read error must fail the page");
+        assert!(matches!(error, ApiError::Internal { .. }));
     }
 
     #[test]

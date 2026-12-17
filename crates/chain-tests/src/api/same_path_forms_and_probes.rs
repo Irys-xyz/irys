@@ -79,3 +79,57 @@ async fn same_path_forms_and_root_probes_follow_the_public_contract() -> eyre::R
     node.stop().await;
     Ok(())
 }
+
+/// Only the hash of a migrated block names bytes that cannot change.
+#[test_log::test(tokio::test)]
+async fn only_a_migrated_block_by_hash_is_cacheable() -> eyre::Result<()> {
+    let config = irys_types::NodeConfig::testing().with_consensus(|consensus| {
+        consensus.block_tree_depth = 5;
+        consensus.block_migration_depth = 2;
+    });
+    let node = IrysNodeTest::new_genesis(config).start().await;
+    node.mine_blocks(12).await?;
+    let base = format!(
+        "http://127.0.0.1:{}/v1/blocks",
+        node.node_ctx.config.node_config.http.bind_port
+    );
+    let client = reqwest::Client::new();
+
+    let by_height = client.get(format!("{base}/1")).send().await?;
+    assert_eq!(by_height.status(), StatusCode::OK);
+    assert_eq!(by_height.headers()["cache-control"], "no-store");
+    assert!(by_height.headers().get("etag").is_none());
+    let hash = by_height.json::<serde_json::Value>().await?["blockHash"]
+        .as_str()
+        .expect("block hash")
+        .to_owned();
+
+    let by_hash = client.get(format!("{base}/{hash}")).send().await?;
+    assert_eq!(by_hash.status(), StatusCode::OK);
+    assert_eq!(
+        by_hash.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    let etag = by_hash.headers()["etag"].clone();
+
+    let repeated = client
+        .get(format!("{base}/{hash}"))
+        .header("if-none-match", etag.clone())
+        .send()
+        .await?;
+    assert_eq!(repeated.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(repeated.headers()["etag"], etag);
+    assert!(repeated.bytes().await?.is_empty());
+
+    let latest = client.get(format!("{base}/latest")).send().await?;
+    let tip_hash = latest.json::<serde_json::Value>().await?["blockHash"]
+        .as_str()
+        .expect("block hash")
+        .to_owned();
+    let recent = client.get(format!("{base}/{tip_hash}")).send().await?;
+    assert_eq!(recent.headers()["cache-control"], "no-store");
+    assert!(recent.headers().get("etag").is_none());
+
+    node.stop().await;
+    Ok(())
+}

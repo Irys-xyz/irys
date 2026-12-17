@@ -1,8 +1,6 @@
-use actix_web::{HttpResponse, Responder, ResponseError as _, web};
+use actix_web::web;
 use eyre::{Result, eyre};
-use irys_database::{block_header_by_hash, db::IrysDatabaseExt as _};
 use irys_reward_curve::HalvingCurve;
-use irys_types::IrysBlockHeader;
 use irys_types::{U256, serialization::string_u64};
 use serde::{Deserialize, Serialize};
 
@@ -34,44 +32,31 @@ pub struct SupplyResponse {
 
 /// GET /supply - Returns total token supply.
 /// Uses actual cumulative emissions when available, falls back to estimated if not ready.
-pub async fn supply(state: web::Data<ApiState>) -> impl Responder {
-    match calculate_supply(&state) {
-        Ok(response) => HttpResponse::Ok().json(response),
-        Err(e) => ApiError::Internal {
+pub async fn supply(
+    state: web::Data<ApiState>,
+) -> std::result::Result<crate::extract::Json<SupplyResponse>, ApiError> {
+    let block_height = state
+        .block_tree
+        .read()
+        .canonical_tip()
+        .ok_or(ApiError::EmptyCanonicalChain)?
+        .height();
+    calculate_supply(&state, block_height)
+        .map(crate::extract::Json)
+        .map_err(|e| ApiError::Internal {
             err: format!("error calculating supply: {e}"),
-        }
-        .error_response(),
-    }
+        })
 }
 
-fn get_latest_block(state: &ApiState) -> Result<IrysBlockHeader> {
-    let tree = state.block_tree.read();
-    let (canonical, _) = tree.get_canonical_chain();
-
-    let last_entry = canonical
-        .last()
-        .ok_or_else(|| eyre!("No blocks in canonical chain"))?;
-
-    if let Some(block) = tree.get_block(&last_entry.block_hash()) {
-        return Ok(block.clone());
-    }
-
-    state
-        .db
-        .view_eyre(|tx| block_header_by_hash(tx, &last_entry.block_hash(), false))?
-        .ok_or_else(|| eyre!("Block header not found for tip in tree or database"))
-}
-
-fn calculate_supply(state: &ApiState) -> Result<SupplyResponse> {
-    let block_height = get_latest_block(state)?.height;
-
+fn calculate_supply(state: &ApiState, block_height: u64) -> Result<SupplyResponse> {
     let config = &state.config.consensus;
 
-    let genesis_supply: U256 = config.reth.alloc().map_or(U256::zero(), |alloc| {
-        alloc.values().fold(U256::zero(), |acc, account| {
-            acc + U256::from_le_bytes(account.balance.to_le_bytes())
-        })
-    });
+    let genesis_supply = state
+        .cache
+        .genesis_supply
+        .as_ref()
+        .copied()
+        .map_err(|error| eyre!(error.to_string()))?;
 
     // Use actual supply if available, otherwise fall back to estimated
     let (emitted_amount, calculation_method) = if let Some(supply_state) = &state.supply_state {

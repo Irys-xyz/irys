@@ -1266,9 +1266,44 @@ pub struct HttpConfig {
     /// proxy / bind address).
     #[serde(default)]
     pub expose_internal_api: bool,
+    /// Blocking reads the HTTP API may run at once on this node, per group.
+    /// A request that gets no permit in one second is answered with 503.
+    #[serde(default)]
+    pub blocking_pools: HttpBlockingPoolConfig,
+    /// Concurrent execution RPC responses the node holds open.
+    #[serde(default = "default_execution_rpc_permits")]
+    pub execution_rpc_permits: usize,
 }
 
 impl_network_config_with_defaults!(HttpConfig);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpBlockingPoolConfig {
+    /// Reads of storage modules and chunks.
+    pub chunk: usize,
+    /// Reads of the node database and work on the epoch snapshot.
+    pub database: usize,
+    /// Reads of execution state and execution blocks.
+    pub state: usize,
+    /// Checks of chunk proofs.
+    pub proof: usize,
+}
+
+impl Default for HttpBlockingPoolConfig {
+    fn default() -> Self {
+        Self {
+            chunk: 16,
+            database: 32,
+            state: 8,
+            proof: 8,
+        }
+    }
+}
+
+fn default_execution_rpc_permits() -> usize {
+    64
+}
 
 /// P2P handshake configuration with sensible defaults
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1952,6 +1987,8 @@ impl NodeConfig {
                 actix_workers: default_actix_workers(),
                 // Test nodes bind locally and are trusted, so expose the internal block-follower API.
                 expose_internal_api: true,
+                blocking_pools: HttpBlockingPoolConfig::default(),
+                execution_rpc_permits: default_execution_rpc_permits(),
             },
             mempool: MempoolNodeConfig {
                 max_pending_pledge_items: 100,
@@ -2173,6 +2210,8 @@ impl NodeConfig {
                 // Unauthenticated internal endpoints stay off by default; a gateway deployment opts
                 // in via `expose_internal_api` once its HTTP bind is network-restricted.
                 expose_internal_api: false,
+                blocking_pools: HttpBlockingPoolConfig::default(),
+                execution_rpc_permits: default_execution_rpc_permits(),
             },
 
             mempool: MempoolNodeConfig {

@@ -1,10 +1,10 @@
 use crate::{
     ApiState,
-    error::ApiError,
+    error::{ADMISSION_SATURATED_RETRY_AFTER, ApiError},
     extract::{Json, Query},
     routes::saturating_u32,
 };
-use actix_web::{Result, web};
+use actix_web::web;
 use irys_actors::mempool_service::{
     MEMPOOL_TXS_DEFAULT_LIMIT, MEMPOOL_TXS_MAX_LIMIT, MempoolPendingCommitmentTx,
     MempoolPendingDataTx, MempoolPendingTxs, MempoolStatus, MempoolTxsCursor,
@@ -77,12 +77,18 @@ impl From<MempoolStatus> for MempoolStatusResponse {
 /// GET /v1/mempool/status
 ///
 /// Aggregate counters only; `/v1/mempool/txs` has the pending list.
-pub async fn get_mempool_status(state: web::Data<ApiState>) -> Result<Json<MempoolStatusResponse>> {
+pub async fn get_mempool_status(
+    state: web::Data<ApiState>,
+) -> Result<Json<MempoolStatusResponse>, ApiError> {
     let status = state
         .mempool_guard
         .atomic_state()
-        .get_status(&state.config.node_config, &state.chunk_ingress_state)
-        .await;
+        .try_get_status(&state.config.node_config, &state.chunk_ingress_state)
+        .await
+        .ok_or_else(|| ApiError::Unavailable {
+            err: "mempool status read lock is contended".to_owned(),
+            retry_after: ADMISSION_SATURATED_RETRY_AFTER,
+        })?;
     Ok(Json(status.into()))
 }
 
@@ -204,13 +210,17 @@ pub async fn get_mempool_txs(
     let pending = state
         .mempool_guard
         .atomic_state()
-        .get_pending_txs(
+        .try_get_pending_txs(
             state.config.consensus.chunk_size,
             &state.chunk_ingress_state,
             limit.saturating_add(1),
             cursor,
         )
-        .await;
+        .await
+        .ok_or_else(|| ApiError::Unavailable {
+            err: "mempool transaction read lock is contended".to_owned(),
+            retry_after: ADMISSION_SATURATED_RETRY_AFTER,
+        })?;
     Ok(Json(mempool_page(pending, cursor, limit)))
 }
 

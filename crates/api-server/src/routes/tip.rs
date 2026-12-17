@@ -1,6 +1,5 @@
 use crate::{ApiState, error::ApiError, routes::rfc3339_millis};
 use actix_web::{HttpResponse, ResponseError as _, http::header::ContentType, web};
-use irys_domain::get_canonical_chain;
 use irys_types::{H256, U256, serialization::string_u64};
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -18,14 +17,8 @@ pub struct TipResponse {
 }
 
 pub async fn tip_route(state: web::Data<ApiState>) -> HttpResponse {
-    let (chain, _pending) = match get_canonical_chain(state.block_tree.clone()).await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!(error = %e, "Failed to read canonical chain");
-            return ApiError::canonical_chain_error(e).error_response();
-        }
-    };
-    let Some(tip) = chain.last() else {
+    let tip = state.block_tree.read().canonical_tip();
+    let Some(tip) = tip else {
         return ApiError::EmptyCanonicalChain.error_response();
     };
     let header = tip.header();

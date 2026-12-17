@@ -17,14 +17,13 @@ use crate::error::ApiError;
 use crate::extract::{Json, Path, Query};
 use crate::registration::register;
 use actix_web::{HttpResponse, dev::HttpServiceFactory, middleware::from_fn, web};
-use irys_actors::block_tree_service::get_block_header;
 use irys_api_routes::{InternalRoute, Method};
 use irys_database::db::IrysDatabaseExt as _;
 use irys_domain::BlockTreeEntry;
 use irys_types::block_stream::{BlockEvent, EventsPage, StreamFrame};
-use irys_types::{DataLedger, H256, LedgerChunkOffset};
+use irys_types::{DataLedger, LedgerChunkOffset};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub fn internal_routes() -> impl HttpServiceFactory {
@@ -67,6 +66,11 @@ struct StreamQuery {
     from_seq: u64,
 }
 
+fn replay_failed(error: &impl std::fmt::Display) -> actix_web::Error {
+    tracing::error!(%error, "block stream replay failed");
+    actix_web::error::ErrorInternalServerError("block stream replay failed")
+}
+
 /// `GET /internal/blocks/stream?from_seq=` — the SSE stream. Replays the durable suffix `[start, end)`
 /// captured atomically by `subscribe` (looping the same poll primitive via `replay_page`), then tails the
 /// live frames, each framed as `data: {json}\n\n`.
@@ -74,30 +78,41 @@ async fn blocks_stream(
     state: web::Data<ApiState>,
     query: Query<StreamQuery>,
 ) -> Result<HttpResponse, ApiError> {
-    let (start, end, mut live) = state
-        .block_stream
-        .subscribe(query.from_seq)
-        .map_err(|e| ApiError::Internal { err: e.to_string() })?;
+    // Subscribe before the body starts, so a full pool is still a Problem response.
     let handle = Arc::clone(&state.block_stream);
+    let from_seq = query.from_seq;
+    let (start, end, mut live) = state
+        .blocking_pools
+        .database
+        .run(move || handle.subscribe(from_seq))
+        .await?
+        .map_err(|error| ApiError::Internal {
+            err: format!("block stream subscribe failed: {error:#}"),
+        })?;
+    let handle = Arc::clone(&state.block_stream);
+    let pools = state.blocking_pools.clone();
     let body = async_stream::try_stream! {
         // Replay the immutable [start, end) snapshot one bounded page at a time. replay_page caps each
         // page by `end` (not events_page's has_more, which tracks a moving tip), so the live tail begins
-        // exactly at seq=end.
+        // exactly at seq=end. Each page takes its own database permit and releases it before the next.
         let mut cursor = start;
-        while let Some((next, frames)) = handle
-            .replay_page(cursor, end)
-            .map_err(actix_web::error::ErrorInternalServerError)?
-        {
+        while cursor < end {
+            let page_handle = Arc::clone(&handle);
+            let page = pools
+                .database
+                .run(move || page_handle.replay_page(cursor, end))
+                .await
+                .map_err(|error| replay_failed(&error))?
+                .map_err(|error| replay_failed(&error))?;
+            let Some((next, frames)) = page else {
+                // replay_page returned None before reaching `end`: a prune advanced the floor past the
+                // cursor mid-replay. End the SSE as a clean EOF so the follower reconnects and resyncs.
+                return;
+            };
             for frame in &frames {
                 yield sse_bytes(frame)?;
             }
             cursor = next;
-        }
-        if cursor < end {
-            // replay_page returned None before reaching `end`: a prune advanced the floor past the cursor
-            // mid-replay. End the SSE as a clean EOF so the follower reconnects and resyncs — do not fall
-            // through to the live tail (that would push a seq gap onto the wire).
-            return;
         }
         // Live tail [end, ..). `recv` yields `None` when the producer halts and drops the sender,
         // ending the SSE cleanly after replay. The handle skips live delivery of frames with
@@ -136,10 +151,17 @@ async fn blocks_events(
     state: web::Data<ApiState>,
     query: Query<EventsQuery>,
 ) -> Result<Json<EventsPage>, ApiError> {
+    let handle = Arc::clone(&state.block_stream);
+    let from_seq = query.from_seq;
+    let limit = query.limit.unwrap_or(DEFAULT_EVENTS_PAGE);
     let page = state
-        .block_stream
-        .events_page(query.from_seq, query.limit.unwrap_or(DEFAULT_EVENTS_PAGE))
-        .map_err(|e| ApiError::Internal { err: e.to_string() })?;
+        .blocking_pools
+        .database
+        .run(move || handle.events_page(from_seq, limit))
+        .await?
+        .map_err(|error| ApiError::Internal {
+            err: format!("block stream events page failed: {error:#}"),
+        })?;
     Ok(Json(page))
 }
 
@@ -151,11 +173,10 @@ async fn block_by_height(
     let height = path.into_inner();
     // Resolve through the same stabilised snapshot the range path uses (a single-height span), so a
     // reorg landing mid-read cannot return a block that has just been orphaned.
-    snapshot_canonical_range(&state, height, height)?
+    snapshot_canonical_events(&state, height, height)
+        .await?
         .into_iter()
         .next()
-        .map(|source| resolve_snapshot_block(&state, source))
-        .transpose()?
         .map(Json)
         .ok_or(ApiError::ErrNoId {
             id: height.to_string(),
@@ -204,11 +225,7 @@ async fn blocks_range(
             ),
         });
     }
-    let snapshot = snapshot_canonical_range(&state, query.from_height, query.to_height)?;
-    let events = snapshot
-        .into_iter()
-        .map(|source| resolve_snapshot_block(&state, source))
-        .collect::<Result<Vec<_>, _>>()?;
+    let events = snapshot_canonical_events(&state, query.from_height, query.to_height).await?;
     if !events.windows(2).all(|pair| {
         pair[0].header.height.checked_add(1) == Some(pair[1].header.height)
             && pair[1].header.previous_block_hash == pair[0].header.block_hash
@@ -232,11 +249,6 @@ struct ChunksQuery {
 /// 16 MiB (64 chunks) — because a conforming consumer must never see a capped response: it would
 /// misread the shortfall as the node lacking the data.
 const MAX_CHUNK_SPAN: u64 = 64;
-
-/// Concurrent `/internal/chunks` unpack jobs across all requests. Each job recomputes packing
-/// entropy for up to [`MAX_CHUNK_SPAN`] chunks on the blocking pool, so without admission control
-/// a burst of requests could saturate that pool and starve its other users (DB reads, file I/O).
-static UNPACK_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// One chunk of `GET /internal/chunks`, unpacked. `bytes` and `proof` serialise as JSON integer
 /// arrays (plain `Vec<u8>`), NOT the node's usual `Base64` strings — the gateway decodes them as
@@ -290,24 +302,22 @@ async fn chunks_range(
         });
     }
     // Unpacking recomputes packing entropy per chunk (CPU-bound, millions of hash rounds at
-    // mainnet packing strength), so the read loop runs on the blocking pool, gated by
-    // [`UNPACK_GATE`]. The semaphore is never closed, so acquire cannot fail.
-    let _permit = UNPACK_GATE
-        .acquire()
-        .await
-        .map_err(|e| ApiError::Internal { err: e.to_string() })?;
+    // mainnet packing strength), so the read loop has its own small group
+    // and cannot take the permits of plain reads.
     let provider = Arc::clone(&state.chunk_provider);
     let ledger_id = query.ledger;
-    let chunks = web::block(move || {
-        provider.get_unpacked_chunks_by_ledger_span(
-            ledger,
-            LedgerChunkOffset::from(from),
-            LedgerChunkOffset::from(to),
-        )
-    })
-    .await
-    .map_err(|e| ApiError::Internal { err: e.to_string() })?
-    .map_err(|e| ApiError::Internal { err: e.to_string() })?;
+    let chunks = state
+        .blocking_pools
+        .unpack
+        .run(move || {
+            provider.get_unpacked_chunks_by_ledger_span(
+                ledger,
+                LedgerChunkOffset::from(from),
+                LedgerChunkOffset::from(to),
+            )
+        })
+        .await?
+        .map_err(|e| ApiError::Internal { err: e.to_string() })?;
     let out = chunks
         .into_iter()
         .map(|(offset, unpacked)| ChunkRead {
@@ -320,126 +330,91 @@ async fn chunks_range(
     Ok(Json(out))
 }
 
-enum CanonicalBlockSource {
-    InTree(BlockTreeEntry),
-    Migrated { height: u64, block_hash: H256 },
-}
-
-fn snapshot_canonical_range(
+/// One stable canonical window. The tree guard is dropped before the database read.
+/// In-tree blocks and migrated blocks are merged by height, so a missing index row
+/// does not shift the later events.
+async fn snapshot_canonical_events(
     state: &ApiState,
     from_height: u64,
     to_height: u64,
-) -> Result<Vec<CanonicalBlockSource>, ApiError> {
+) -> Result<Vec<BlockEvent>, ApiError> {
+    let chunk_size = state.config.consensus.chunk_size;
     for _ in 0..CANONICAL_SNAPSHOT_ATTEMPTS {
-        let entries = state.block_tree.read().get_canonical_chain().0;
-        let signature: Vec<(u64, H256)> = entries
-            .iter()
-            .map(|entry| (entry.height(), entry.block_hash()))
-            .collect();
-        let mut in_tree: BTreeMap<u64, BlockTreeEntry> = entries
-            .into_iter()
-            .filter(|entry| (from_height..=to_height).contains(&entry.height()))
-            .map(|entry| (entry.height(), entry))
-            .collect();
-        let snapshot = snapshot_with_index(state, from_height, to_height, &mut in_tree)?;
-        let unchanged = state
-            .block_tree
-            .read()
-            .get_canonical_chain()
-            .0
-            .iter()
-            .map(|entry| (entry.height(), entry.block_hash()))
-            .eq(signature);
-        if unchanged {
-            return Ok(snapshot);
+        let (ids, entries) = {
+            let tree = state.block_tree.read();
+            (
+                tree.canonical_ids(),
+                tree.canonical_range(from_height, to_height),
+            )
+        };
+        let in_tree_heights: BTreeSet<u64> = entries.iter().map(BlockTreeEntry::height).collect();
+        let database = state.db.clone();
+        let migrated = state
+            .blocking_pools
+            .database
+            .run(move || {
+                database.view_eyre(|tx| {
+                    let mut migrated = BTreeMap::new();
+                    for height in from_height..=to_height {
+                        if in_tree_heights.contains(&height) {
+                            continue;
+                        }
+                        let Some(block_hash) =
+                            irys_database::block_index_hash_by_height(tx, height)?
+                        else {
+                            continue;
+                        };
+                        let Some(header) =
+                            irys_database::block_header_by_hash(tx, &block_hash, false)?
+                        else {
+                            return Err(eyre::eyre!(
+                                "canonical range snapshot block {block_hash} at height {height} is unavailable"
+                            ));
+                        };
+                        // One read resolves every ledger. A missing header fails the read: a dropped
+                        // transaction would shift tx_start_offset for every later transaction.
+                        let mut resolve_err: Option<eyre::Report> = None;
+                        let event = BlockEvent::from_header_and_txs(
+                            &header,
+                            |ledger| {
+                                match irys_database::block_ledger_tx_headers(tx, &header, ledger) {
+                                    Ok(txs) => txs,
+                                    Err(error) => {
+                                        resolve_err.get_or_insert(error);
+                                        Vec::new()
+                                    }
+                                }
+                            },
+                            chunk_size,
+                        );
+                        if let Some(error) = resolve_err {
+                            return Err(error);
+                        }
+                        migrated.insert(height, event);
+                    }
+                    Ok(migrated)
+                })
+            })
+            .await?
+            .map_err(|error| ApiError::Internal {
+                err: format!("canonical range snapshot failed: {error:#}"),
+            })?;
+        if state.block_tree.read().canonical_ids() != ids {
+            continue;
         }
+        let mut events = BTreeMap::new();
+        for entry in entries {
+            events.insert(
+                entry.height(),
+                BlockEvent::from_sealed(entry.sealed_block(), chunk_size),
+            );
+        }
+        events.extend(migrated);
+        return Ok(events.into_values().collect());
     }
     Err(ApiError::Internal {
         err: "canonical chain changed repeatedly while snapshotting block range".to_string(),
     })
-}
-
-fn snapshot_with_index(
-    state: &ApiState,
-    from_height: u64,
-    to_height: u64,
-    in_tree: &mut BTreeMap<u64, BlockTreeEntry>,
-) -> Result<Vec<CanonicalBlockSource>, ApiError> {
-    state
-        .db
-        .view_eyre(|tx| {
-            let mut snapshot = Vec::new();
-            for height in from_height..=to_height {
-                if let Some(entry) = in_tree.remove(&height) {
-                    snapshot.push(CanonicalBlockSource::InTree(entry));
-                } else if let Some(block_hash) =
-                    irys_database::block_index_hash_by_height(tx, height)?
-                {
-                    snapshot.push(CanonicalBlockSource::Migrated { height, block_hash });
-                }
-            }
-            Ok(snapshot)
-        })
-        .map_err(|e| ApiError::Internal { err: e.to_string() })
-}
-
-fn resolve_snapshot_block(
-    state: &ApiState,
-    source: CanonicalBlockSource,
-) -> Result<BlockEvent, ApiError> {
-    match source {
-        CanonicalBlockSource::InTree(entry) => Ok(BlockEvent::from_sealed(
-            entry.sealed_block(),
-            state.config.consensus.chunk_size,
-        )),
-        CanonicalBlockSource::Migrated { height, block_hash } => {
-            resolve_block_hash(state, block_hash)?.ok_or_else(|| ApiError::Internal {
-                err: format!(
-                    "canonical range snapshot block {block_hash} at height {height} is unavailable"
-                ),
-            })
-        }
-    }
-}
-
-fn resolve_block_hash(state: &ApiState, block_hash: H256) -> Result<Option<BlockEvent>, ApiError> {
-    let chunk_size = state.config.consensus.chunk_size;
-    if let Some(sealed) = state.block_tree.read().get_sealed_block(&block_hash) {
-        return Ok(Some(BlockEvent::from_sealed(&sealed, chunk_size)));
-    }
-
-    let header = get_block_header(&state.block_tree, &state.db, block_hash, false)
-        .map_err(|e| ApiError::Internal { err: e.to_string() })?;
-    let Some(header) = header else {
-        return Ok(None);
-    };
-
-    // One read transaction resolves every ledger's tx headers — a migrated block can carry
-    // hundreds of ids, and a range request resolves up to MAX_BLOCK_RANGE blocks. Fail the read if
-    // any header cannot be fully resolved, rather than returning a silently truncated block: a
-    // dropped tx would shift the computed `tx_start_offset` of every surviving tx in its ledger.
-    let event = state
-        .db
-        .view_eyre(|tx| {
-            let mut resolve_err: Option<eyre::Report> = None;
-            let event = BlockEvent::from_header_and_txs(
-                &header,
-                |ledger| match irys_database::block_ledger_tx_headers(tx, &header, ledger) {
-                    Ok(txs) => txs,
-                    Err(e) => {
-                        resolve_err.get_or_insert(e);
-                        Vec::new()
-                    }
-                },
-                chunk_size,
-            );
-            match resolve_err {
-                Some(e) => Err(e),
-                None => Ok(event),
-            }
-        })
-        .map_err(|e| ApiError::Internal { err: e.to_string() })?;
-    Ok(Some(event))
 }
 
 #[cfg(test)]

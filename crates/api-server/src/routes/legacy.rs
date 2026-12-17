@@ -79,7 +79,14 @@ pub fn routes() -> impl actix_web::dev::HttpServiceFactory {
                 .on(Method::Get, block_index::legacy_block_index_route)
                 .finish(),
         )
-        .service(register(LegacyRoute::Tx).on(Method::Post, post_tx).finish())
+        .service(
+            register(LegacyRoute::Tx)
+                .on(Method::Post, post_tx)
+                .app_data(
+                    crate::extract::JsonBodyConfig::default().limit(crate::TRANSACTION_BODY_LIMIT),
+                )
+                .finish(),
+        )
         .service(
             register(LegacyRoute::TxById)
                 .on(Method::Get, tx::get_transaction_api)
@@ -103,6 +110,7 @@ pub fn routes() -> impl actix_web::dev::HttpServiceFactory {
         .service(
             register(LegacyRoute::Chunk)
                 .on(Method::Post, post_chunk)
+                .app_data(crate::extract::JsonBodyConfig::default().limit(crate::CHUNK_BODY_LIMIT))
                 .finish(),
         )
         .service(

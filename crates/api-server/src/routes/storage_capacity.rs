@@ -179,9 +179,11 @@ pub async fn get_capacity(
     let modules = state.chunk_provider.storage_modules_guard.read().clone();
     // Interval aggregation may be substantial on a fragmented disk. No chain or
     // registry lock is held while sampling it on the blocking pool.
-    let report = tokio::task::spawn_blocking(move || capacity_report(&epoch, &tip, &modules))
-        .await
-        .map_err(|e| ApiError::Internal { err: e.to_string() })?
+    let report = state
+        .blocking_pools
+        .chunk
+        .run(move || capacity_report(&epoch, &tip, &modules))
+        .await?
         .map_err(|e| ApiError::Internal { err: e.to_string() })?;
     Ok(Json(report))
 }

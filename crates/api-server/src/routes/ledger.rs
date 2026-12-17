@@ -195,19 +195,20 @@ fn filter_assignments_by_ledger_type(
     Ok(filtered)
 }
 
-#[expect(clippy::unused_async)]
 async fn get_ledger_summary(
     miner_address: IrysAddress,
     app_state: Data<ApiState>,
     ledger_type: DataLedger,
 ) -> Result<Json<LedgerSummary>, ApiError> {
-    let partition_assignments = {
-        let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
-        epoch_snapshot.get_partition_assignments(miner_address)
-    };
-
-    let assignment_count =
-        count_assignments_by_ledger_type(miner_address, &partition_assignments, ledger_type)?;
+    let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
+    let assignment_count = app_state
+        .blocking_pools
+        .database
+        .run(move || {
+            let partition_assignments = epoch_snapshot.get_partition_assignments(miner_address);
+            count_assignments_by_ledger_type(miner_address, &partition_assignments, ledger_type)
+        })
+        .await??;
 
     Ok(Json(LedgerSummary {
         miner_address: miner_address.to_string(),
@@ -237,16 +238,24 @@ pub async fn get_ledger_assignments(
 ) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
     let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
-    let assignments = filter_assignments_by_ledger_type(
-        path.miner_address,
-        epoch_snapshot.get_partition_assignments(path.miner_address),
-        ledger,
-    )?;
-    Ok(Json(partition_assignments_response(
-        path.miner_address,
-        epoch_snapshot.epoch_height,
-        assignments,
-    )))
+    let miner_address = path.miner_address;
+    let response = app_state
+        .blocking_pools
+        .database
+        .run(move || -> Result<_, ApiError> {
+            let assignments = filter_assignments_by_ledger_type(
+                miner_address,
+                epoch_snapshot.get_partition_assignments(miner_address),
+                ledger,
+            )?;
+            Ok(partition_assignments_response(
+                miner_address,
+                epoch_snapshot.epoch_height,
+                assignments,
+            ))
+        })
+        .await??;
+    Ok(Json(response))
 }
 
 pub async fn get_all_assignments(
@@ -254,11 +263,19 @@ pub async fn get_all_assignments(
     path: Path<MinerPath>,
 ) -> Result<Json<PartitionAssignmentsResponse>, ApiError> {
     let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
-    Ok(Json(partition_assignments_response(
-        path.miner_address,
-        epoch_snapshot.epoch_height,
-        epoch_snapshot.get_partition_assignments(path.miner_address),
-    )))
+    let miner_address = path.miner_address;
+    let response = app_state
+        .blocking_pools
+        .database
+        .run(move || {
+            partition_assignments_response(
+                miner_address,
+                epoch_snapshot.epoch_height,
+                epoch_snapshot.get_partition_assignments(miner_address),
+            )
+        })
+        .await?;
+    Ok(Json(response))
 }
 
 #[derive(Deserialize)]
@@ -449,7 +466,13 @@ pub async fn get_current_partition_assignments(
     query: Query<EpochAssignmentsQuery>,
 ) -> Result<Json<EpochPartitionAssignmentsPage>, ApiError> {
     let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
-    build_epoch_partition_assignments_page(&epoch_snapshot, &query).map(Json)
+    let query = query.into_inner();
+    let page = app_state
+        .blocking_pools
+        .database
+        .run(move || build_epoch_partition_assignments_page(&epoch_snapshot, &query))
+        .await??;
+    Ok(Json(page))
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -675,12 +698,19 @@ pub async fn get_ledger_slot(
 ) -> Result<Json<LedgerSlotDetailResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
     let epoch_snapshot = get_canonical_epoch_snapshot(&app_state);
-    let response = build_ledger_slot_response(
-        &epoch_snapshot.ledgers,
-        &epoch_snapshot.partition_assignments,
-        ledger,
-        path.slot_index,
-    )?;
+    let slot_index = path.slot_index;
+    let response = app_state
+        .blocking_pools
+        .database
+        .run(move || {
+            build_ledger_slot_response(
+                &epoch_snapshot.ledgers,
+                &epoch_snapshot.partition_assignments,
+                ledger,
+                slot_index,
+            )
+        })
+        .await??;
     Ok(Json(response))
 }
 
@@ -833,9 +863,14 @@ pub async fn get_tx_by_ledger_offset(
 ) -> Result<Json<HttpLedgerOffsetTxResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
     let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    Ok(Json(
-        resolve_tx_by_ledger_offset(&state, geometry, ledger, path.offset)?.into(),
-    ))
+    let offset = path.offset;
+    let read_state = state.clone();
+    let response = state
+        .blocking_pools
+        .database
+        .run(move || resolve_tx_by_ledger_offset(&read_state, geometry, ledger, offset))
+        .await??;
+    Ok(Json(response.into()))
 }
 
 pub async fn get_legacy_tx_by_ledger_offset(
@@ -844,7 +879,14 @@ pub async fn get_legacy_tx_by_ledger_offset(
 ) -> Result<Json<LedgerOffsetTxResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
     let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    resolve_tx_by_ledger_offset(&state, geometry, ledger, path.offset).map(Json)
+    let offset = path.offset;
+    let read_state = state.clone();
+    state
+        .blocking_pools
+        .database
+        .run(move || resolve_tx_by_ledger_offset(&read_state, geometry, ledger, offset))
+        .await?
+        .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -867,7 +909,12 @@ pub async fn get_tx_by_slot_offset(
         geometry.partition_chunks,
     )
     .map_err(|err| ApiError::RangeInvalid { err })?;
-    resolve_tx_by_ledger_offset(&state, geometry, ledger, ledger_offset)
+    let read_state = state.clone();
+    state
+        .blocking_pools
+        .database
+        .run(move || resolve_tx_by_ledger_offset(&read_state, geometry, ledger, ledger_offset))
+        .await?
         .map_err(|err| match err {
             // Restate not-found errors in the client's slot coordinates — the
             // absolute offset in the inner message never appeared in the
@@ -913,15 +960,23 @@ pub async fn get_txs_by_ledger_offset_range(
 ) -> Result<Json<LedgerOffsetTxsResponse>, ApiError> {
     let ledger = parse_ledger_id(path.ledger_id)?;
     let geometry = get_canonical_epoch_snapshot(&state).geometry();
-    build_ledger_txs_page(
-        &state,
-        geometry,
-        ledger,
-        None,
-        OffsetRoute::LedgerTransactions,
-        &query,
-    )
-    .map(Json)
+    let query = query.into_inner();
+    let read_state = state.clone();
+    state
+        .blocking_pools
+        .database
+        .run(move || {
+            build_ledger_txs_page(
+                &read_state,
+                geometry,
+                ledger,
+                None,
+                OffsetRoute::LedgerTransactions,
+                &query,
+            )
+        })
+        .await?
+        .map(Json)
 }
 
 pub async fn get_txs_by_slot_offset_range(
@@ -944,25 +999,33 @@ pub async fn get_txs_by_slot_offset_range(
         limit: query.limit,
         cursor: query.cursor.clone(),
     };
-    build_ledger_txs_page(
-        &state,
-        geometry,
-        ledger,
-        Some(path.slot_index),
-        OffsetRoute::LedgerSlotTransactions,
-        &resolved_query,
-    )
-    .map_err(|err| match err {
-        ApiError::ErrNoId { id, err } => ApiError::ErrNoId {
-            id,
-            err: format!(
-                "{err} (requested slot {}, slot offsets [{}, {}))",
-                path.slot_index, query.from, query.to
-            ),
-        },
-        other => other,
-    })
-    .map(Json)
+    let slot_index = path.slot_index;
+    let read_state = state.clone();
+    state
+        .blocking_pools
+        .database
+        .run(move || {
+            build_ledger_txs_page(
+                &read_state,
+                geometry,
+                ledger,
+                Some(slot_index),
+                OffsetRoute::LedgerSlotTransactions,
+                &resolved_query,
+            )
+        })
+        .await?
+        .map_err(|err| match err {
+            ApiError::ErrNoId { id, err } => ApiError::ErrNoId {
+                id,
+                err: format!(
+                    "{err} (requested slot {}, slot offsets [{}, {}))",
+                    path.slot_index, query.from, query.to
+                ),
+            },
+            other => other,
+        })
+        .map(Json)
 }
 
 fn build_ledger_txs_page(

@@ -847,11 +847,37 @@ impl AtomicMempoolState {
         write.recent_invalid_payload_fingerprints.clear();
     }
 
+    /// Status for metrics: all zero when the read lock timed out.
     pub async fn get_status(
         &self,
         config: &NodeConfig,
         chunk_ingress: &ChunkIngressState,
     ) -> MempoolStatus {
+        if let Some(status) = self.try_get_status(config, chunk_ingress).await {
+            return status;
+        }
+        let pending_chunks_count = chunk_ingress.pending_chunks_count().await;
+        let mempool_config = config.consensus_config().mempool;
+        MempoolStatus {
+            data_tx_count: 0,
+            commitment_tx_count: 0,
+            pending_chunks_count,
+            pending_pledges_count: 0,
+            recent_valid_tx_count: 0,
+            recent_invalid_tx_count: 0,
+            data_tx_total_size: 0,
+            config: mempool_config,
+            data_tx_capacity_pct: 0.0,
+            commitment_address_capacity_pct: 0.0,
+        }
+    }
+
+    /// Exact status for HTTP. `None` means the read lock timed out.
+    pub async fn try_get_status(
+        &self,
+        config: &NodeConfig,
+        chunk_ingress: &ChunkIngressState,
+    ) -> Option<MempoolStatus> {
         // Read chunk ingress count first to avoid holding the mempool lock across the await.
         let pending_chunks_count = chunk_ingress.pending_chunks_count().await;
 
@@ -860,21 +886,9 @@ impl AtomicMempoolState {
             Err(e) => {
                 warn!(
                     ?e,
-                    "Mempool read lock contention; get_status returning best-effort empty status"
+                    "Mempool read lock contention; no mempool status was read"
                 );
-                let mempool_config = config.consensus_config().mempool;
-                return MempoolStatus {
-                    data_tx_count: 0,
-                    commitment_tx_count: 0,
-                    pending_chunks_count,
-                    pending_pledges_count: 0,
-                    recent_valid_tx_count: 0,
-                    recent_invalid_tx_count: 0,
-                    data_tx_total_size: 0,
-                    config: mempool_config,
-                    data_tx_capacity_pct: 0.0,
-                    commitment_address_capacity_pct: 0.0,
-                };
+                return None;
             }
         };
 
@@ -925,7 +939,7 @@ impl AtomicMempoolState {
             "Mempool capacity utilization"
         );
 
-        MempoolStatus {
+        Some(MempoolStatus {
             data_tx_count: state.valid_submit_ledger_tx.len(),
             commitment_tx_count: state.valid_commitment_tx.values().map(Vec::len).sum(),
             pending_chunks_count,
@@ -936,7 +950,7 @@ impl AtomicMempoolState {
             config: mempool_config.clone(),
             data_tx_capacity_pct,
             commitment_address_capacity_pct,
-        }
+        })
     }
 
     /// Unconfirmed pending txs for `GET /v1/mempool/txs`.
@@ -944,14 +958,15 @@ impl AtomicMempoolState {
     /// Omits confirmed metadata (`included_height` / `promoted_height`). Each
     /// list is sorted ascending by raw `H256` id and paged independently via
     /// [`MempoolTxsCursor`]. `chunk_size` derives `chunks` (clamped to ≥1).
-    /// Best-effort empty on lock contention (same as `get_status`).
-    pub async fn get_pending_txs(
+    /// `None` means the read lock timed out: an empty page would look like an
+    /// empty mempool.
+    pub async fn try_get_pending_txs(
         &self,
         chunk_size: u64,
         chunk_ingress: &ChunkIngressState,
         limit: usize,
         cursor: MempoolTxsCursor,
-    ) -> MempoolPendingTxs {
+    ) -> Option<MempoolPendingTxs> {
         /// Sort/dedup by id, apply list-local `after`, truncate to `limit`.
         /// Returns `(page, full_unconfirmed_total, has_more)`.
         fn paginate_by_id<T>(
@@ -979,9 +994,9 @@ impl AtomicMempoolState {
             Err(e) => {
                 warn!(
                     ?e,
-                    "Mempool read lock contention; get_pending_txs returning empty"
+                    "Mempool read lock contention; no pending transaction page was read"
                 );
-                return MempoolPendingTxs::empty(pending_chunks_count);
+                return None;
             }
         };
 
@@ -1027,7 +1042,7 @@ impl AtomicMempoolState {
         let truncated = data_more || commitment_more;
         let next_cursor = truncated.then(|| cursor.advance(&data_txs, &commitment_txs).encode());
 
-        MempoolPendingTxs {
+        Some(MempoolPendingTxs {
             data_tx_count: data_txs.len(),
             commitment_tx_count: commitment_txs.len(),
             data_txs,
@@ -1037,7 +1052,7 @@ impl AtomicMempoolState {
             next_cursor,
             total_data_tx_count: truncated.then_some(total_data_tx_count),
             total_commitment_tx_count: truncated.then_some(total_commitment_tx_count),
-        }
+        })
     }
 
     pub async fn mark_fingerprint_as_invalid(&self, fingerprint: H256) {

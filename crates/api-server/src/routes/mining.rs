@@ -58,16 +58,13 @@ pub struct MiningInfo {
 }
 
 pub async fn get_mining_info(app_state: Data<ApiState>) -> Result<Json<MiningInfo>, ApiError> {
-    let block_tree = app_state.block_tree.read();
-    let (canonical_chain, _) = block_tree.get_canonical_chain();
-    let latest_block_entry = canonical_chain
-        .last()
-        .ok_or(ApiError::EmptyCanonicalChain)?;
-    let header = block_tree
-        .get_block(&latest_block_entry.block_hash())
-        .ok_or_else(|| ApiError::BlockNotFound {
-            block_hash: latest_block_entry.block_hash().to_string(),
-        })?;
+    let header = app_state
+        .block_tree
+        .read()
+        .canonical_tip()
+        .ok_or(ApiError::EmptyCanonicalChain)?
+        .header()
+        .clone();
 
     Ok(Json(MiningInfo {
         block_height: header.height,

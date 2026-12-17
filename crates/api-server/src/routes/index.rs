@@ -5,8 +5,9 @@ use actix_web::{
     web::{self},
 };
 use irys_database::db::IrysDatabaseExt as _;
-use irys_domain::get_node_info;
-use irys_types::{H256, IrysAddress, NodeInfo, U256, serialization::string_u64};
+use irys_types::{
+    DatabaseVersion, H256, IrysAddress, NodeInfo, ProtocolVersion, U256, serialization::string_u64,
+};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -62,27 +63,58 @@ impl NodeInfoResponse {
 }
 
 pub async fn info_route(state: web::Data<ApiState>) -> HttpResponse {
-    let consensus_config_hash = state.config.consensus.keccak256_hash();
-    match get_node_info(
-        &state.block_index,
-        &state.block_tree,
-        &state.peer_list,
-        &state.sync_state,
-        state.started_at,
-        state.mining_address,
-        state.config.consensus.chain_id,
-        consensus_config_hash,
-    )
-    .await
-    {
-        Ok(node_info) => HttpResponse::Ok().content_type(ContentType::json()).json(
-            NodeInfoResponse::from_domain(node_info, consensus_config_hash),
-        ),
-        Err(e) => {
-            tracing::error!(error = %e, "Failed to retrieve node info");
-            ApiError::Internal { err: e.to_string() }.error_response()
+    let block_index = state.block_index.inner();
+    let indexed = state
+        .blocking_pools
+        .database
+        .run(move || block_index.try_latest_item())
+        .await;
+    let indexed = match indexed {
+        Ok(Ok(indexed)) => indexed,
+        Ok(Err(error)) => {
+            return ApiError::Internal {
+                err: format!("failed to read block index: {error:#}"),
+            }
+            .error_response();
         }
-    }
+        Err(error) => return error.error_response(),
+    };
+    let (tip, pending_blocks) = {
+        let tree = state.block_tree.read();
+        (tree.canonical_tip(), tree.canonical_pending_count())
+    };
+    let Some(tip) = tip else {
+        return ApiError::EmptyCanonicalChain.error_response();
+    };
+    let (block_index_height, block_index_hash) = indexed
+        .map(|(height, item)| (height, item.block_hash))
+        .unwrap_or((0, H256::zero()));
+    let info = NodeInfo {
+        version: irys_types::get_version().to_string(),
+        peer_count: u64::try_from(state.peer_list.peer_count()).unwrap_or(u64::MAX),
+        chain_id: state.config.consensus.chain_id,
+        height: tip.height(),
+        block_hash: tip.block_hash(),
+        block_index_height,
+        block_index_hash,
+        pending_blocks: u64::try_from(pending_blocks).unwrap_or(u64::MAX),
+        is_syncing: state.sync_state.is_syncing(),
+        current_sync_height: u64::try_from(state.sync_state.sync_target_height())
+            .unwrap_or(u64::MAX),
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        cumulative_difficulty: tip.header().cumulative_diff,
+        mining_address: state.mining_address,
+        protocol_version: ProtocolVersion::current() as u32,
+        supported_protocol_versions: ProtocolVersion::supported_versions_u32().to_vec(),
+        db_schema_version: u32::from(DatabaseVersion::CURRENT),
+        consensus_config_hash: Some(state.cache.consensus_config_hash),
+    };
+    HttpResponse::Ok()
+        .content_type(ContentType::json())
+        .json(NodeInfoResponse::from_domain(
+            info,
+            state.cache.consensus_config_hash,
+        ))
 }
 
 pub async fn legacy_ready_route() -> HttpResponse {
@@ -135,15 +167,24 @@ fn readiness_response(database_readable: bool, syncing: bool) -> HttpResponse {
     }))
 }
 
+/// A permit timeout is not proof that the store cannot be read. Only a failed read is.
+fn store_was_unreadable<E>(outcome: Result<Result<(), E>, ApiError>) -> bool {
+    matches!(outcome, Ok(Err(_)))
+}
+
 pub async fn readyz_route(state: web::Data<ApiState>) -> HttpResponse {
-    let database_readable = match state.db.view_eyre(|_| Ok(())) {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::error!(%error, "Readiness database check failed");
-            false
-        }
-    };
-    readiness_response(database_readable, state.sync_state.is_syncing())
+    let database = state.db.clone();
+    let check = state
+        .blocking_pools
+        .database
+        .run(move || database.view_eyre(|_| Ok(())))
+        .await;
+    if let Ok(Err(error)) = &check {
+        tracing::error!(%error, "Readiness database check failed");
+    } else if let Err(error) = &check {
+        tracing::warn!(%error, "Readiness database check was shed");
+    }
+    readiness_response(!store_was_unreadable(check), state.sync_state.is_syncing())
 }
 
 #[derive(Debug, Serialize)]
@@ -154,26 +195,31 @@ struct GenesisResponse {
     height: u64,
 }
 
-pub async fn genesis_route(state: web::Data<ApiState>) -> HttpResponse {
-    let genesis_hash = state
-        .block_index
-        .read()
-        .get_item(0)
-        .map(|item| item.block_hash);
-
-    if let Some(hash) = genesis_hash {
-        HttpResponse::Ok()
-            .content_type(ContentType::json())
-            .json(GenesisResponse {
-                genesis_block_hash: hash,
-                height: 0,
-            })
-    } else {
-        ApiError::Internal {
-            err: "genesis block not found in block index".to_owned(),
-        }
-        .error_response()
+fn genesis_read_error(error: &dyn std::fmt::Display) -> ApiError {
+    ApiError::Internal {
+        err: format!("failed to read genesis block index item: {error:#}"),
     }
+}
+
+pub async fn genesis_route(state: web::Data<ApiState>) -> HttpResponse {
+    let block_index = state.block_index.inner();
+    let item = match state
+        .blocking_pools
+        .database
+        .run(move || block_index.try_get_item(0))
+        .await
+    {
+        Ok(Ok(item)) => item,
+        Ok(Err(error)) => return genesis_read_error(&error).error_response(),
+        Err(error) => return error.error_response(),
+    };
+
+    HttpResponse::Ok()
+        .content_type(ContentType::json())
+        .json(GenesisResponse {
+            genesis_block_hash: item.block_hash,
+            height: 0,
+        })
 }
 
 #[cfg(test)]
@@ -248,5 +294,25 @@ mod tests {
     fn syncing_is_a_ready_reason() {
         let response = readiness_response(true, true);
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn a_shed_readiness_check_does_not_mark_the_store_unreadable() {
+        let shed = Err(ApiError::Unavailable {
+            err: "database blocking reads are saturated".to_owned(),
+            retry_after: crate::error::ADMISSION_SATURATED_RETRY_AFTER,
+        });
+        assert!(!store_was_unreadable::<&str>(shed));
+        assert!(store_was_unreadable(Ok(Err("mdbx page corrupt"))));
+        assert!(!store_was_unreadable::<&str>(Ok(Ok(()))));
+    }
+
+    #[test]
+    fn a_genesis_read_error_is_not_reported_as_missing() {
+        let ApiError::Internal { err } = genesis_read_error(&"mdbx page corrupt") else {
+            panic!("a genesis read error is an internal error");
+        };
+        assert!(err.contains("mdbx page corrupt"));
+        assert!(!err.contains("not found"));
     }
 }

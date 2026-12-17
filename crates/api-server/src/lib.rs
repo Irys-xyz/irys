@@ -1,3 +1,4 @@
+pub mod blocking;
 pub mod conventions;
 pub mod error;
 pub mod extract;
@@ -44,13 +45,52 @@ use tokio::sync::{Semaphore, mpsc::UnboundedSender};
 use tracing::info;
 use tracing_actix_web::TracingLogger;
 
+use crate::blocking::BlockingPools;
 use crate::registration::register;
 use crate::routes::anchor;
+
+#[derive(Clone)]
+pub struct ApiCache {
+    pub genesis_supply: Result<irys_types::U256, Arc<str>>,
+    pub consensus_config_hash: irys_types::H256,
+    pub network_config_body: Result<web::Bytes, Arc<str>>,
+}
+
+impl ApiCache {
+    pub fn new(config: &Config) -> Self {
+        let genesis_supply =
+            config
+                .consensus
+                .reth
+                .alloc()
+                .map_or(Ok(irys_types::U256::zero()), |alloc| {
+                    alloc
+                        .values()
+                        .try_fold(irys_types::U256::zero(), |sum, account| {
+                            sum.checked_add(irys_types::U256::from_le_bytes(
+                                account.balance.to_le_bytes(),
+                            ))
+                            .ok_or_else(|| Arc::<str>::from("genesis supply overflow"))
+                        })
+                });
+        let network_config_body =
+            serde_json::to_vec(&irys_types::canonical::Canonical(config.consensus.clone()))
+                .map(web::Bytes::from)
+                .map_err(|error| Arc::<str>::from(error.to_string()));
+        Self {
+            genesis_supply,
+            consensus_config_hash: config.consensus.keccak256_hash(),
+            network_config_body,
+        }
+    }
+}
 
 /// API version prefix for all routes
 pub const API_VERSION: &str = "v1";
 /// Timeout for the embedded actix server's own graceful shutdown before workers are dropped.
 const API_SERVER_SHUTDOWN_TIMEOUT_SECS: u64 = 2;
+pub(crate) const TRANSACTION_BODY_LIMIT: usize = 4 * 1024;
+pub(crate) const CHUNK_BODY_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -60,6 +100,9 @@ pub struct ApiState {
     pub http_chunk_waiters: Arc<Semaphore>,
     pub tx_ingress_admission: Arc<Semaphore>,
     pub persisted_query_admission: Arc<Semaphore>,
+    pub blocking_pools: BlockingPools,
+    pub execution_rpc_admission: Arc<Semaphore>,
+    pub cache: Arc<ApiCache>,
     pub mempool_guard: MempoolReadGuard,
     pub chunk_provider: Arc<ChunkProvider>,
     pub peer_list: PeerList,
@@ -102,7 +145,7 @@ fn root_redirect() -> impl HttpServiceFactory {
 }
 
 fn public_cors() -> Cors {
-    Cors::permissive().expose_headers(["Deprecation", "Retry-After", "traceparent"])
+    Cors::permissive().expose_headers(["Deprecation", "ETag", "Retry-After", "traceparent"])
 }
 
 pub fn routes() -> impl HttpServiceFactory {
@@ -152,11 +195,13 @@ pub fn routes() -> impl HttpServiceFactory {
         .service(
             register(PublicRoute::CommitmentTx)
                 .on(Method::Post, commitment::post_commitment_tx)
+                .app_data(crate::extract::JsonBodyConfig::default().limit(TRANSACTION_BODY_LIMIT))
                 .finish(),
         )
         .service(
             register(PublicRoute::Chunk)
                 .on(Method::Post, post_chunk::post_chunk)
+                .app_data(crate::extract::JsonBodyConfig::default().limit(CHUNK_BODY_LIMIT))
                 .finish(),
         )
         .service(
@@ -228,6 +273,7 @@ pub fn routes() -> impl HttpServiceFactory {
         .service(
             register(PublicRoute::Tx)
                 .on(Method::Post, tx::post_tx)
+                .app_data(crate::extract::JsonBodyConfig::default().limit(TRANSACTION_BODY_LIMIT))
                 .finish(),
         )
         .service(
@@ -390,6 +436,8 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
     // The `/internal/*` routes are unauthenticated; mount them only when the deployment opts in
     // (having network-restricted the HTTP bind to a trusted gateway), never by default.
     let expose_internal_api = app_state.config.node_config.http.expose_internal_api;
+    let blocking_threads =
+        blocking::threads_for_all_permits(app_state.config.node_config.http.blocking_pools);
     let state = web::Data::new(app_state);
     let mut server = HttpServer::new(move || {
         let span = tracing::info_span!(target: "irys-api-http", "api_server");
@@ -414,7 +462,9 @@ pub fn run_server(app_state: ApiState, listener: TcpListener) -> Server {
     .disable_signals()
     .shutdown_timeout(API_SERVER_SHUTDOWN_TIMEOUT_SECS);
 
-    server = server.workers(actix_workers);
+    server = server
+        .workers(actix_workers)
+        .worker_max_blocking_threads(blocking_threads);
 
     server.listen(listener).unwrap().run()
 }
@@ -1028,6 +1078,109 @@ mod problem_contract_tests {
             assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
             assert_problem_headers(&unsupported);
         }
+    }
+
+    #[actix_web::test]
+    async fn transaction_body_limit_accepts_the_largest_wire_transaction() {
+        async fn accept_data(
+            _: crate::extract::Json<crate::routes::tx::DataTransactionRequest>,
+        ) -> HttpResponse {
+            HttpResponse::NoContent().finish()
+        }
+        async fn accept_commitment(
+            _: crate::extract::Json<crate::routes::commitment::CommitmentTransactionRequest>,
+        ) -> HttpResponse {
+            HttpResponse::NoContent().finish()
+        }
+
+        let mut transaction = irys_types::DataTransactionHeader::default();
+        transaction.id = irys_types::H256::repeat_byte(0xff);
+        transaction.anchor = irys_types::H256::repeat_byte(0xff);
+        transaction.signer = irys_types::IrysAddress::repeat_byte(0xff);
+        transaction.data_root = irys_types::DataRoot(irys_types::H256::repeat_byte(0xff));
+        transaction.data_size = u64::MAX;
+        transaction.prefix_size = u64::MAX;
+        transaction.prefix_hash = irys_types::H256::repeat_byte(0xff);
+        transaction.term_fee = irys_types::BoundedFee::from_u64(u64::MAX);
+        transaction.ledger_id = u32::MAX;
+        transaction.chain_id = u64::MAX;
+        transaction.metadata_format = u8::MAX;
+        transaction.perm_fee = Some(irys_types::BoundedFee::from_u64(u64::MAX));
+        let data_body = serde_json::to_vec(&crate::routes::tx::DataTransactionRequest::from(
+            transaction,
+        ))
+        .expect("serialize largest data transaction");
+        let commitment =
+            irys_types::CommitmentTransaction::V2(irys_types::CommitmentV2WithMetadata {
+                tx: irys_types::CommitmentTransactionV2 {
+                    id: irys_types::H256::repeat_byte(0xff),
+                    anchor: irys_types::H256::repeat_byte(0xff),
+                    signer: irys_types::IrysAddress::repeat_byte(0xff),
+                    commitment_type: irys_types::CommitmentTypeV2::Unpledge {
+                        pledge_count_before_executing: u64::MAX,
+                        partition_hash: irys_types::H256::repeat_byte(0xff),
+                    },
+                    chain_id: u64::MAX,
+                    fee: u64::MAX,
+                    value: irys_types::U256::MAX,
+                    signature: irys_types::IrysSignature::default(),
+                },
+                metadata: irys_types::CommitmentTransactionMetadata::new(),
+            });
+        let commitment_body = serde_json::to_vec(
+            &crate::routes::commitment::CommitmentTransactionRequest::from(commitment),
+        )
+        .expect("serialize largest commitment");
+        assert!(
+            data_body.len() < TRANSACTION_BODY_LIMIT,
+            "data transaction is {} bytes",
+            data_body.len()
+        );
+        assert!(
+            commitment_body.len() < TRANSACTION_BODY_LIMIT,
+            "commitment is {} bytes",
+            commitment_body.len()
+        );
+        const {
+            assert!(TRANSACTION_BODY_LIMIT < CHUNK_BODY_LIMIT);
+        };
+        let (path, body) = if commitment_body.len() > data_body.len() {
+            (PublicRoute::CommitmentTx, commitment_body)
+        } else {
+            (PublicRoute::Tx, data_body)
+        };
+
+        let app = test::init_service(
+            App::new()
+                .service(
+                    register(PublicRoute::Tx)
+                        .on(Method::Post, accept_data)
+                        .app_data(
+                            crate::extract::JsonBodyConfig::default().limit(TRANSACTION_BODY_LIMIT),
+                        )
+                        .finish(),
+                )
+                .service(
+                    register(PublicRoute::CommitmentTx)
+                        .on(Method::Post, accept_commitment)
+                        .app_data(
+                            crate::extract::JsonBodyConfig::default().limit(TRANSACTION_BODY_LIMIT),
+                        )
+                        .finish(),
+                )
+                .wrap(from_fn(conventions::problem_layer)),
+        )
+        .await;
+        let response = test::call_service(
+            &app,
+            test::TestRequest::post()
+                .uri(path.template())
+                .insert_header((header::CONTENT_TYPE, "application/json"))
+                .set_payload(body)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 
     #[actix_web::test]

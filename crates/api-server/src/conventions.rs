@@ -56,7 +56,11 @@ impl PendingProblem {
 }
 
 /// Marks a response that [`problem_layer`] does not rewrite.
-struct Exempt;
+#[derive(Clone, Copy)]
+enum Exempt {
+    Passthrough,
+    Probe,
+}
 
 pub struct ProblemResponse {
     pending: PendingProblem,
@@ -130,13 +134,13 @@ impl ProblemResponse {
 
 /// Mark a response forwarded from the execution RPC so the layer leaves it unchanged.
 pub fn passthrough_response(mut response: HttpResponse) -> HttpResponse {
-    response.extensions_mut().insert(Exempt);
+    response.extensions_mut().insert(Exempt::Passthrough);
     response
 }
 
 /// Marks an operational probe response so a failing readiness probe keeps its probe body.
 pub fn probe_response(mut response: HttpResponse) -> HttpResponse {
-    response.extensions_mut().insert(Exempt);
+    response.extensions_mut().insert(Exempt::Probe);
     response
 }
 
@@ -268,8 +272,21 @@ fn finish(
     response
         .headers_mut()
         .insert(TRACEPARENT, trace.traceparent());
-    if response.response().extensions().contains::<Exempt>() {
+    // Copy the mark out before touching the response again. The extension
+    // borrow must not stay live across a header write or a return.
+    let exempt = response.response().extensions().get::<Exempt>().copied();
+    if let Some(exempt) = exempt {
+        if matches!(exempt, Exempt::Probe) && !response.headers().contains_key(CACHE_CONTROL) {
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
         return response;
+    }
+    if !response.headers().contains_key(CACHE_CONTROL) {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     let pending = response
         .response_mut()
@@ -360,7 +377,7 @@ impl RenderedProblem {
         let mut response =
             HttpResponse::with_body(self.status, self.body.clone()).map_into_boxed_body();
         *response.headers_mut() = self.headers.clone();
-        response.extensions_mut().insert(Exempt);
+        response.extensions_mut().insert(Exempt::Passthrough);
         response
     }
 }

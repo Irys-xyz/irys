@@ -21,11 +21,15 @@ pub async fn get_chunk_by_ledger_offset(
     path: Path<LedgerChunkApiPath>,
 ) -> Result<HttpResponse, ApiError> {
     let ledger = crate::routes::parse_ledger_id(path.ledger_id)?;
+    let provider = state.chunk_provider.clone();
+    let offset = path.ledger_offset;
+    let lookup = state
+        .blocking_pools
+        .chunk
+        .run(move || provider.get_chunk_by_ledger_offset(ledger, offset.into()))
+        .await?;
 
-    match state
-        .chunk_provider
-        .get_chunk_by_ledger_offset(ledger, path.ledger_offset.into())
-    {
+    match lookup {
         Ok(Some(chunk)) => Ok(HttpResponse::Ok()
             .content_type(ContentType::json())
             .json(ChunkFormat::Packed(chunk))),
@@ -73,11 +77,14 @@ pub async fn get_chunk_by_data_commitment_offset(
     let ledger = crate::routes::parse_ledger_id(path.ledger_id)?;
     let data_commitment = parse_data_commitment(&path.data_commitment)?;
 
-    data_commitment_chunk_response(state.chunk_provider.get_chunk_by_commitment(
-        ledger,
-        data_commitment,
-        path.offset.into(),
-    ))
+    let provider = state.chunk_provider.clone();
+    let offset = path.offset;
+    let lookup = state
+        .blocking_pools
+        .chunk
+        .run(move || provider.get_chunk_by_commitment(ledger, data_commitment, offset.into()))
+        .await?;
+    data_commitment_chunk_response(lookup)
 }
 
 /// HTTP response for a data commitment chunk lookup.

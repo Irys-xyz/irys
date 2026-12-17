@@ -53,8 +53,12 @@ pub struct NetworkPeersResponse {
 }
 
 pub async fn network_peers_route(state: web::Data<ApiState>) -> HttpResponse {
-    let response =
-        build_network_peers_response(&state.peer_list, &state.config, state.mining_address);
+    let response = build_network_peers_response(
+        &state.peer_list,
+        &state.config,
+        state.mining_address,
+        state.cache.consensus_config_hash,
+    );
     HttpResponse::Ok().json(response)
 }
 
@@ -62,6 +66,7 @@ pub fn build_network_peers_response(
     peer_list: &PeerList,
     config: &Config,
     mining_address: IrysAddress,
+    consensus_config_hash: H256,
 ) -> NetworkPeersResponse {
     let self_id = config.peer_id();
     let public_address = config.node_config.peer_address();
@@ -78,7 +83,7 @@ pub fn build_network_peers_response(
         is_self: true,
         last_seen_at: crate::routes::rfc3339_millis(now_ms),
         address: socket_pair(&public_address),
-        consensus_config_hash: Some(config.consensus.keccak256_hash()),
+        consensus_config_hash: Some(consensus_config_hash),
     };
 
     let listed: Vec<PeerListItem> = {
@@ -215,8 +220,12 @@ mod tests {
 
         let other = peer_item(2, true, Some("4.0.5+irys-rs"), None, 9001);
         let list = peer_list_from(&config, vec![(self_as_peer, true), (other.clone(), true)]);
-        let response =
-            build_network_peers_response(&list, &config, config.node_config.miner_address());
+        let response = build_network_peers_response(
+            &list,
+            &config,
+            config.node_config.miner_address(),
+            config.consensus.keccak256_hash(),
+        );
 
         assert!(response.self_peer.is_self);
         let wrapper = serde_json::to_value(&response).unwrap();
@@ -252,8 +261,12 @@ mod tests {
             &config,
             vec![(with_version.clone(), true), (without_version, false)],
         );
-        let response =
-            build_network_peers_response(&list, &config, config.node_config.miner_address());
+        let response = build_network_peers_response(
+            &list,
+            &config,
+            config.node_config.miner_address(),
+            config.consensus.keccak256_hash(),
+        );
 
         let known = response
             .peers
@@ -282,8 +295,12 @@ mod tests {
             &config,
             vec![(offline.clone(), true), (online_b, true), (online_a, true)],
         );
-        let response =
-            build_network_peers_response(&list, &config, config.node_config.miner_address());
+        let response = build_network_peers_response(
+            &list,
+            &config,
+            config.node_config.miner_address(),
+            config.consensus.keccak256_hash(),
+        );
         assert_eq!(response.peers.len(), 3);
         assert!(response.peers[0].is_online);
         assert!(response.peers[1].is_online);
@@ -329,8 +346,12 @@ mod tests {
         assert_eq!(updated.software_version_string(), "4.0.6+irys-rs.6cbc03b");
         assert_eq!(updated.consensus_config_hash, Some(H256::from([7; 32])));
 
-        let response =
-            build_network_peers_response(&list, &config, config.node_config.miner_address());
+        let response = build_network_peers_response(
+            &list,
+            &config,
+            config.node_config.miner_address(),
+            config.consensus.keccak256_hash(),
+        );
         assert_eq!(response.peers[0].version, "4.0.6+irys-rs.6cbc03b");
     }
 
@@ -345,8 +366,12 @@ mod tests {
             Some(H256::from([3; 32])),
         );
         list.add_or_update_peer(peer, true);
-        let response =
-            build_network_peers_response(&list, &config, config.node_config.miner_address());
+        let response = build_network_peers_response(
+            &list,
+            &config,
+            config.node_config.miner_address(),
+            config.consensus.keccak256_hash(),
+        );
         assert_eq!(response.peers[0].version, "4.0.6+irys-rs.6cbc03b");
         assert_eq!(
             response.peers[0].consensus_config_hash,

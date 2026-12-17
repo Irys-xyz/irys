@@ -4,10 +4,12 @@ use irys_types::BlockHash;
 use serde::{Deserialize, Serialize};
 
 pub async fn anchor_route(state: web::Data<ApiState>) -> Result<HttpResponse, ApiError> {
+    let block_index = state.block_index.inner();
     let tip = state
-        .block_index
-        .read()
-        .try_latest_item()
+        .blocking_pools
+        .database
+        .run(move || block_index.try_latest_item())
+        .await?
         .map_err(|error| ApiError::Internal {
             err: format!("failed to read anchor: {error:#}"),
         })?
