@@ -202,8 +202,9 @@ pub(crate) fn assemble_segment_range_proof(
 /// Build a chunk-range part from stored chunk paths, with no chunk bytes (spec §5).
 ///
 /// `chunk_paths` holds exactly one path per covered chunk, in order from
-/// `first_chunk`. The result is verified once against `commitment`, so a wrong
-/// root or sibling in a stored path fails here. The bytes equal
+/// `first_chunk`. The result is verified against `commitment`, so a wrong
+/// chunk root, or a wrong sibling that the range uses, fails here. Siblings
+/// that the range does not use are not checked. The bytes equal
 /// [`crate::DataTree::chunk_root_range_proof`].
 pub fn chunk_root_range_proof<P: AsRef<[u8]>>(
     geometry: &Geometry,
