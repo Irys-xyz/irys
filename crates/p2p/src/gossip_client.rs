@@ -286,7 +286,8 @@ pub struct GossipClient {
     pub peer_id: IrysPeerId,
     /// Chain id for block signatures, and chunk size for a pulled PoA chunk.
     /// One config value keeps those two `u64`s from being swapped.
-    consensus: ConsensusConfig,
+    /// Shared by clones. A detached send must not copy the genesis allocation.
+    consensus: Arc<ConsensusConfig>,
     client: Client,
     max_peer_response_bytes: u64,
     circuit_breaker: CircuitBreakerManager<IrysPeerId>,
@@ -433,7 +434,7 @@ impl GossipClient {
         Self {
             mining_address,
             peer_id,
-            consensus: consensus.clone(),
+            consensus: Arc::new(consensus.clone()),
             client: Client::builder()
                 .timeout(timeout)
                 .build()
@@ -7002,6 +7003,13 @@ mod tests {
                 tokio::runtime::Handle::current(),
                 irys_types::DEFAULT_MAX_PEER_RESPONSE_BYTES,
             )
+        }
+
+        #[tokio::test]
+        async fn client_clones_share_the_consensus_config() {
+            let client = test_client();
+            let cloned = client.clone();
+            assert!(Arc::ptr_eq(&client.consensus, &cloned.consensus));
         }
 
         #[tokio::test]
