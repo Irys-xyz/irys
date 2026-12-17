@@ -752,16 +752,8 @@ impl IrysNode {
         .await
         .expect("expected genesis block from http api");
 
-        // Fetch associated commitment transactions
-        let commitments = fetch_genesis_commitments(
-            trusted_peer,
-            &genesis_block,
-            self.config.node_config.max_peer_response_bytes,
-        )
-        .await
-        .expect("Must be able to read genesis commitment tx from trusted peer");
-
-        // Validate the fetched genesis block. Genesis stays version 1.
+        // Check the header before its transactions. A wrong version, signature
+        // or pinned hash must not start those requests.
         ensure_genesis_header_version(&genesis_block).expect("genesis header must be version 1");
         if !genesis_block.is_signature_and_poa_chunk_valid(&self.config.consensus) {
             panic!(
@@ -775,6 +767,14 @@ impl IrysNode {
                 expected_genesis_hash, genesis_block.block_hash
             );
         }
+
+        let commitments = fetch_genesis_commitments(
+            trusted_peer,
+            &genesis_block,
+            self.config.node_config.max_peer_response_bytes,
+        )
+        .await
+        .expect("Must be able to read genesis commitment tx from trusted peer");
 
         (genesis_block, commitments)
     }
