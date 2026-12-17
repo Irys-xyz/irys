@@ -988,7 +988,7 @@ fn select_publish_coverage_groups(
                     .input
                     .candidates
                     .iter()
-                    .find(|(candidate, _)| candidate.id(geometry) == proof.id(geometry))
+                    .find(|(candidate, _)| candidate == proof)
                     .map(|(_, signer)| *signer)
                     .ok_or_else(|| eyre!("selected ingress proof lost its recovered signer"))
             })

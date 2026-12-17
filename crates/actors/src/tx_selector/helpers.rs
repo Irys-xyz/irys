@@ -412,7 +412,7 @@ pub(crate) fn select_coverage(
     }
 
     let mut candidate_order = (0..candidates.len()).collect::<Vec<_>>();
-    candidate_order.sort_unstable_by_key(|&index| {
+    candidate_order.sort_by_cached_key(|&index| {
         let (proof, signer) = &candidates[index];
         (
             *signer,
@@ -422,6 +422,8 @@ pub(crate) fn select_coverage(
             proof.id(geometry),
         )
     });
+    // One proof per signer and range stays. The selections below need no
+    // tie-break after the signer and the range.
     candidate_order.dedup_by_key(|&mut index| {
         let (proof, signer) = &candidates[index];
         (*signer, proof.chunk_start, proof.chunk_end)
@@ -491,7 +493,6 @@ pub(crate) fn select_coverage(
                         *signer,
                         proof.chunk_start,
                         proof.chunk_end,
-                        proof.id(geometry),
                     )
                 })?;
             selected[candidate_index] = true;
@@ -531,7 +532,6 @@ pub(crate) fn select_coverage(
                         ingress_proof_credit_order_key(*signer, tx.tx_id),
                         *signer,
                         proof.chunk_start,
-                        proof.id(geometry),
                     )
                 })?;
             selected[candidate_index] = true;
