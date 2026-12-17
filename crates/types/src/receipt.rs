@@ -389,7 +389,7 @@ mod tests {
     use super::*;
     use crate::{
         ConsensusConfig, DataLedger, DataTransactionHeader, DataTransactionLedger, H256List,
-        irys::IrysSigner,
+        VersionDiscriminant as _, irys::IrysSigner,
     };
     use irys_data_tree::{Geometry, TxRootTree};
 
@@ -909,20 +909,212 @@ mod tests {
         .unwrap();
         assert_eq!(from_opening, from_header);
 
+        let chain_id = ConsensusConfig::testing().chain_id;
         let mut unsigned = fixture.header.clone();
         unsigned.signature = Default::default();
         assert!(
-            !unsigned.is_signature_valid(ConsensusConfig::testing().chain_id),
+            !unsigned.is_signature_valid(chain_id),
             "the header signature is no longer valid"
         );
+        // The version 2 block hash ignores the signature, so an opening built
+        // from the unsigned header still names the same block.
+        assert_eq!(
+            unsigned.compute_block_hash(chain_id),
+            fixture.receipt.block_hash
+        );
+        let unsigned_opening = opening_from(&unsigned, 0);
         let still = verify_tx_receipt_with_header_opening(
             &fixture.receipt,
-            &opening,
+            &unsigned_opening,
             fixture.receipt.block_hash,
             &GEOMETRY,
         )
         .unwrap();
         assert_eq!(still, from_header);
+    }
+
+    struct MultiLedger {
+        header: IrysBlockHeader,
+        receipts: Vec<TxReceipt>,
+    }
+
+    /// One version 2 header with a transaction in every data ledger. The ledger
+    /// position is the `Vec` index, which is not the ledger id.
+    fn multi_ledger_header() -> MultiLedger {
+        let ledgers = [
+            DataLedger::Publish,
+            DataLedger::Submit,
+            DataLedger::OneYear,
+            DataLedger::ThirtyDay,
+        ];
+        let mut data_ledgers = Vec::with_capacity(ledgers.len());
+        let mut built = Vec::with_capacity(ledgers.len());
+        for (index, ledger) in ledgers.into_iter().enumerate() {
+            let mut tx = DataTransactionHeader::default();
+            tx.id = H256::repeat_byte(u8::try_from(index + 1).unwrap());
+            tx.data_root = DataRoot(H256::repeat_byte(u8::try_from(0x30 + index).unwrap()));
+            tx.data_size = GEOMETRY.chunk_size();
+            tx.prefix_size = 32;
+            tx.metadata_format = 1;
+            let ledger_id = u32::from(ledger);
+            let (tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+                ledger_id,
+                std::slice::from_ref(&tx),
+                GEOMETRY.chunk_size(),
+            )
+            .unwrap();
+            data_ledgers.push(DataTransactionLedger {
+                ledger_id,
+                tx_root,
+                tx_ids: H256List(vec![tx.id]),
+                total_chunks: TRUSTED_PREVIOUS_TOTAL_CHUNKS + 1,
+                ..Default::default()
+            });
+            built.push((tx, proofs[0].proof.clone(), ledger_id));
+        }
+
+        let inner = match IrysBlockHeader::new_mock_header() {
+            IrysBlockHeader::V1(inner) => inner,
+            IrysBlockHeader::V2(_) => unreachable!("new_mock_header is version 1"),
+        };
+        let mut header = IrysBlockHeader::V2(inner);
+        header.data_ledgers = data_ledgers;
+        IrysSigner::random_signer(&ConsensusConfig::testing())
+            .sign_block_header(&mut header)
+            .unwrap();
+        let block_hash = header.block_hash();
+        let receipts = built
+            .into_iter()
+            .map(|(tx, path, ledger_id)| TxReceipt {
+                block_hash,
+                ledger_id,
+                tx_id: tx.id,
+                leaf_index: 0,
+                leaf_count: 1,
+                data_root: tx.data_root,
+                data_size: tx.data_size,
+                prefix_size: tx.prefix_size,
+                metadata_format: tx.metadata_format,
+                tx_path: Base64(path),
+            })
+            .collect();
+        MultiLedger { header, receipts }
+    }
+
+    #[test]
+    fn header_opening_verifies_every_ledger_position() {
+        let multi = multi_ledger_header();
+        assert!(
+            multi.receipts.len() > 1,
+            "the opening splice needs more than one data ledger"
+        );
+        for (position, receipt) in multi.receipts.iter().enumerate() {
+            let opening = opening_from(&multi.header, u32::try_from(position).unwrap());
+            let from_opening = verify_tx_receipt_with_header_opening(
+                receipt,
+                &opening,
+                receipt.block_hash,
+                &GEOMETRY,
+            )
+            .unwrap();
+            let from_header = verify_tx_receipt(receipt, &multi.header).unwrap();
+            assert_eq!(from_opening, from_header);
+            assert_eq!(from_opening.ledger_id, receipt.ledger_id);
+            assert_eq!(from_opening.tx_id, receipt.tx_id);
+        }
+    }
+
+    #[test]
+    fn header_opening_rejects_a_forged_multi_ledger_opening() {
+        let multi = multi_ledger_header();
+        let trusted = multi.receipts[0].block_hash;
+        let receipt = &multi.receipts[0];
+        let opening = opening_from(&multi.header, 0);
+        let verify = |receipt: &TxReceipt, opening: &ReceiptHeaderOpening, trusted| {
+            verify_tx_receipt_with_header_opening(receipt, opening, trusted, &GEOMETRY)
+        };
+
+        let mut wrong_position = opening.clone();
+        wrong_position.ledger_position = 1;
+        assert_eq!(
+            verify(receipt, &wrong_position, trusted),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+
+        let mut swapped = opening.clone();
+        swapped.other_data_ledger_hashes.swap(0, 1);
+        assert_eq!(
+            verify(receipt, &swapped, trusted),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+
+        assert_eq!(
+            verify(&multi.receipts[1], &opening, trusted),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+
+        let mut other_block = receipt.clone();
+        other_block.block_hash = H256::repeat_byte(9);
+        assert_eq!(
+            verify(&other_block, &opening, trusted),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+
+        let mut max_position = opening.clone();
+        max_position.ledger_position = u32::MAX;
+        assert_eq!(
+            verify(receipt, &max_position, trusted),
+            Err(TxReceiptError::LedgerPositionOutOfRange {
+                position: u32::MAX,
+                ledger_count: opening.other_data_ledger_hashes.len() + 1,
+            })
+        );
+
+        let version_1 = fixture(32);
+        assert_eq!(version_1.header.version(), 1);
+        let mut version_1_receipt = receipt.clone();
+        version_1_receipt.block_hash = version_1.header.block_hash();
+        assert_eq!(
+            verify(&version_1_receipt, &opening, version_1.header.block_hash()),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+
+        let mut changed = opening.clone();
+        changed.total_chunks = changed.total_chunks.wrapping_add(1);
+        assert_eq!(
+            verify(receipt, &changed, trusted),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+        changed = opening.clone();
+        changed.tx_root = H256::repeat_byte(9);
+        assert_eq!(
+            verify(receipt, &changed, trusted),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+        changed = opening.clone();
+        changed.ledger_detail_hash = H256::repeat_byte(9);
+        assert_eq!(
+            verify(receipt, &changed, trusted),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+        changed = opening.clone();
+        changed.chain = H256::repeat_byte(9);
+        assert_eq!(
+            verify(receipt, &changed, trusted),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+        changed = opening.clone();
+        changed.detail = H256::repeat_byte(9);
+        assert_eq!(
+            verify(receipt, &changed, trusted),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+        changed = opening;
+        changed.system_ledgers = H256::repeat_byte(9);
+        assert_eq!(
+            verify(receipt, &changed, trusted),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
     }
 
     #[test]

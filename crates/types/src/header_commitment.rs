@@ -860,7 +860,7 @@ mod tests {
         let cases: Vec<Case> =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read vectors"))
                 .expect("parse vectors");
-        assert_eq!(cases.len(), 4);
+        assert_eq!(cases.len(), 5);
 
         for case in cases {
             let built = vector_header(&case.header);

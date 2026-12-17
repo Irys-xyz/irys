@@ -16,7 +16,8 @@ use irys_types::{
     Base64, BoundedFee, CommitmentStatus, CommitmentTransaction, Compact as _, Config,
     ConsensusOptions, DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List,
     IngressProofsList, IngressRoot, IrysBlockHeader, IrysTransactionCommon as _, NodeConfig,
-    SealedBlock, SystemLedger, U256, UnixTimestampMs, VersionDiscriminant as _,
+    SealedBlock, SystemLedger, SystemTransactionLedger, U256, UnixTimestampMs,
+    VersionDiscriminant as _,
     ingress::{IngressProof, generate_ingress_proof_from_root},
 };
 use std::sync::Arc;
@@ -169,6 +170,29 @@ async fn canonical_header_rules_reject_through_prevalidation() -> Result<()> {
     assert_eq!(
         ctx.prevalidate(&block).await,
         Err(PreValidationError::PoALedgerIdMissing)
+    );
+
+    let mut header = (**ctx.block.header()).clone();
+    header.poa.ledger_id = Some(u32::from(DataLedger::Submit));
+    header.poa.tx_path = None;
+    header.poa.data_path = None;
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::PoACapacityLedgerId)
+    );
+
+    let mut header = (**ctx.block.header()).clone();
+    header.system_ledgers.push(SystemTransactionLedger {
+        ledger_id: SystemLedger::Commitment.into(),
+        tx_ids: H256List::new(),
+    });
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::SystemLedgerEmpty {
+            ledger_id: SystemLedger::Commitment.into(),
+        })
     );
 
     ctx.stop().await;

@@ -3106,6 +3106,18 @@ mod prevalidation_error_classification_tests {
             assert_ne!(recomputed, 100);
             assert_eq!(recomputed, 6);
         }
+
+        #[test]
+        fn overflow_returns_total_chunks_overflow() {
+            let parent = parent_with_submit_total(u64::MAX);
+            let txs = vec![tx_with_data_size(32)];
+            assert_eq!(
+                expected_ledger_total_chunks(&parent, DataLedger::Submit, &txs, 32),
+                Err(PreValidationError::TotalChunksOverflow {
+                    ledger_id: u32::from(DataLedger::Submit),
+                })
+            );
+        }
     }
 
     /// Every `ValidationCancelReason` is a local-side outcome and routes

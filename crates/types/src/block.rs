@@ -2180,6 +2180,27 @@ mod tests {
         assert!(!too_long.is_signature_and_poa_chunk_valid(&config.consensus));
     }
 
+    /// The high-s form `(r, n - s, !v)` of a valid version 2 block signature
+    /// must be rejected. The block hash does not cover the signature.
+    #[test]
+    fn version_2_high_s_signature_is_rejected() {
+        const SECP256K1N: alloy_primitives::U256 = alloy_primitives::uint!(
+            0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141_U256
+        );
+
+        let mut header = IrysBlockHeader::V2(mock_header());
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        config.irys_signer().sign_block_header(&mut header).unwrap();
+        assert!(header.is_signature_valid(CHAIN_ID));
+
+        let low_s = header.signature.reth_signature();
+        let high_s = Signature::new(low_s.r(), SECP256K1N - low_s.s(), !low_s.v());
+        header.signature = IrysSignature::new(high_s);
+
+        assert_eq!(header.compute_block_hash(CHAIN_ID), header.block_hash);
+        assert!(!header.is_signature_valid(CHAIN_ID));
+    }
+
     #[test]
     fn block_signature_covers_ingress_proof_signatures() {
         let mut header = IrysBlockHeader::V1(mock_header());

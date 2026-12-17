@@ -287,5 +287,129 @@
       "block_hash": "431f25b2a5d245e547139ac3acad555686dffda5e413febf5f3728ea4d3b0881",
       "signature_digest": "116592a83660ab302722ea25672776bbf4b10a5b7dae7a9bfcd68e572181cda7"
     }
+  },
+  {
+    "name": "proof_groups",
+    "chain_id": 7,
+    "header": {
+      "height": 42,
+      "diff_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "cumulative_diff_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+      "previous_cumulative_diff_hex": "0303030303030303030303030303030303030303030303030303030303030303",
+      "last_diff_timestamp_ms": 1700000000000,
+      "timestamp_ms": 1700000000123,
+      "solution_hash_hex": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+      "previous_solution_hash_hex": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+      "last_epoch_hash_hex": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+      "chunk_hash_hex": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+      "previous_block_hash_hex": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+      "evm_block_hash_hex": "1010101010101010101010101010101010101010101010101010101010101010",
+      "miner_address_hex": "1111111111111111111111111111111111111111",
+      "reward_address_hex": "1212121212121212121212121212121212121212",
+      "reward_amount_hex": "1313131313131313131313131313131313131313131313131313131313131313",
+      "oracle_irys_price_hex": "1414141414141414141414141414141414141414141414141414141414141414",
+      "ema_irys_price_hex": "1515151515151515151515151515151515151515151515151515151515151515",
+      "treasury_hex": "1616161616161616161616161616161616161616161616161616161616161616",
+      "poa": {
+        "partition_chunk_offset": 64,
+        "partition_hash_hex": "1717171717171717171717171717171717171717171717171717171717171717",
+        "ledger_id": 0,
+        "tx_path_hex": "aabb",
+        "data_path_hex": "cc"
+      },
+      "vdf": {
+        "output_hex": "1818181818181818181818181818181818181818181818181818181818181818",
+        "global_step_number": 100,
+        "seed_hex": "1919191919191919191919191919191919191919191919191919191919191919",
+        "next_seed_hex": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+        "prev_output_hex": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b",
+        "last_step_checkpoints_hex": [
+          "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c",
+          "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d"
+        ],
+        "steps_hex": [
+          "1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e"
+        ],
+        "vdf_difficulty": null,
+        "next_vdf_difficulty": null
+      },
+      "system_ledgers": [
+        {
+          "ledger_id": 1,
+          "tx_ids_hex": [
+            "1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"
+          ]
+        }
+      ],
+      "data_ledgers": [
+        {
+          "ledger_id": 0,
+          "tx_root_hex": "0606060606060606060606060606060606060606060606060606060606060606",
+          "total_chunks": 11,
+          "expires": null,
+          "required_proof_count": 1,
+          "tx_ids_hex": [
+            "0707070707070707070707070707070707070707070707070707070707070707",
+            "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e"
+          ],
+          "proofs": [
+            [
+              {
+                "version": 2,
+                "signature_hex": "010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202021b",
+                "chunk_start": 1,
+                "chunk_end": 2,
+                "ingress_root_hex": "2828282828282828282828282828282828282828282828282828282828282828",
+                "anchor_hex": "2929292929292929292929292929292929292929292929292929292929292929"
+              },
+              {
+                "version": 2,
+                "signature_hex": "010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202021c",
+                "chunk_start": 2,
+                "chunk_end": 4,
+                "ingress_root_hex": "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+                "anchor_hex": "2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b"
+              }
+            ],
+            [
+              {
+                "version": 2,
+                "signature_hex": "010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202021c",
+                "chunk_start": 4,
+                "chunk_end": 8,
+                "ingress_root_hex": "2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c",
+                "anchor_hex": "2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d"
+              }
+            ]
+          ]
+        },
+        {
+          "ledger_id": 1,
+          "tx_root_hex": "0808080808080808080808080808080808080808080808080808080808080808",
+          "total_chunks": 2,
+          "expires": 5,
+          "required_proof_count": null,
+          "tx_ids_hex": [
+            "0909090909090909090909090909090909090909090909090909090909090909",
+            "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+          ],
+          "proofs": null
+        }
+      ]
+    },
+    "expected": {
+      "chain": "1bac7bb4c7f7f265ccc7442956eafe21228ab2c21ac0f96e4e010c011e3f1a87",
+      "state": "97fa785529cb562ae27c7ab736340bf21c57597a6bda36908618d57fc4e684af",
+      "mining": "8406c482b526253239557392d1b044574ec84a9f219d4921ed12988d3aa500e4",
+      "detail": "63117b94e41f7a903352e277e031d3523052e3d74d78988a7ff6e1725346cee8",
+      "system_ledgers": "8c1f1bacf83125a9fac80c7fb786666acee5e9d2657a7c4bbf477b28de1b33b1",
+      "data_ledger_hashes": [
+        "5320b32cf1b7e714bf433d11b4ab0a6a93cd4761455a1cf650ebb1abee079f66",
+        "cf76a4ffd7338131eeb887c97046a63075ee540d7142289868efcf4895d238ef"
+      ],
+      "data_ledgers": "42d643d5f801bb0a16395d6703308ac0ef768ec656933b2c04348075db23db66",
+      "block_hash": "35b99b404de7c3a27d54f5a12af77165cb0d994cccb1e39a3f49e439058197a7",
+      "signature_digest": "71d865780395df817ff9eb0d500ab957a48a831a33634c36ff2482a1afc8f588"
+    }
   }
 ]

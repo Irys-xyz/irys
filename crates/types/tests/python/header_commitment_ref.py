@@ -11,8 +11,6 @@ import json
 from pathlib import Path
 from typing import Optional
 
-ZERO = bytes(32)
-
 
 def tagged(name: str, message: bytes) -> bytes:
     tag_hash = hashlib.sha256(name.encode("utf-8")).digest()
@@ -355,12 +353,41 @@ def populated_header() -> dict:
     return header
 
 
+def ingress_proof(
+    recovery_byte: str, chunk_start: int, chunk_end: int, root: int, anchor: int
+) -> dict:
+    return {
+        "version": 2,
+        "signature_hex": ("01" * 32) + ("02" * 32) + recovery_byte,
+        "chunk_start": chunk_start,
+        "chunk_end": chunk_end,
+        "ingress_root_hex": h(root),
+        "anchor_hex": h(anchor),
+    }
+
+
+def proof_groups_header() -> dict:
+    """Recovery byte 28, two proofs in one group, and two groups."""
+    header = populated_header()
+    publish = header["data_ledgers"][0]
+    publish["tx_ids_hex"] = [h(7), h(46)]
+    publish["proofs"] = [
+        [
+            ingress_proof("1b", 1, 2, 40, 41),
+            ingress_proof("1c", 2, 4, 42, 43),
+        ],
+        [ingress_proof("1c", 4, 8, 44, 45)],
+    ]
+    return header
+
+
 def main() -> None:
     cases = [
         {"name": "empty", "chain_id": 1, "header": empty_header()},
         {"name": "chain_id", "chain_id": 2, "header": empty_header()},
         {"name": "some_zero_and_empty", "chain_id": 1, "header": some_zero_header()},
         {"name": "populated", "chain_id": 7, "header": populated_header()},
+        {"name": "proof_groups", "chain_id": 7, "header": proof_groups_header()},
     ]
     for case in cases:
         case["expected"] = commitment(case)
@@ -370,6 +397,8 @@ def main() -> None:
         raise SystemExit("chain id did not change the block hash")
     if cases[0]["expected"]["block_hash"] == cases[2]["expected"]["block_hash"]:
         raise SystemExit("Some(0) and Some(empty) did not change the block hash")
+    if cases[3]["expected"]["block_hash"] == cases[4]["expected"]["block_hash"]:
+        raise SystemExit("proof groups did not change the block hash")
     out = Path(__file__).resolve().parents[2] / "vectors" / "header-commitment.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(cases, indent=2) + "\n", encoding="utf-8")
