@@ -1,8 +1,8 @@
 use crate::mempool_service::AtomicMempoolState;
 use irys_domain::BlockTreeReadGuard;
-use irys_types::CommitmentTypeV2;
-use irys_types::{H256, IrysAddress, transaction::PledgeDataProvider};
-use std::collections::HashSet;
+use irys_types::{
+    CommitmentTransaction, CommitmentTypeV2, IrysAddress, transaction::PledgeDataProvider,
+};
 
 /// A pledge data provider that combines both canonical chain state and mempool pending transactions
 /// to provide an accurate count of pledges for fee calculation.
@@ -23,36 +23,48 @@ impl MempoolPledgeProvider {
         }
     }
 
-    /// Counts commitment transactions of a specific type in the mempool
-    /// Optionally tracks seen transaction IDs to avoid duplicates
-    async fn count_mempool_commitments(
-        &self,
-        user_address: &IrysAddress,
-        commitment_type_filter: impl Fn(CommitmentTypeV2) -> bool,
-        seen_ids: &mut HashSet<H256>,
-    ) -> u64 {
-        self.mempool_state
-            .count_mempool_commitments(user_address, commitment_type_filter, seen_ids)
-            .await
-    }
+    /// True when an unstake or an unpledge from `user_address` waits for the next epoch, in the
+    /// canonical commitment snapshot or in the mempool.
+    pub async fn has_pending_unstake_or_unpledge(&self, user_address: &IrysAddress) -> bool {
+        // Read the mempool first, see `pledge_count`.
+        let pending_ids = self
+            .mempool_state
+            .pending_commitment_ids(user_address, |ct| {
+                matches!(
+                    ct,
+                    CommitmentTypeV2::Unstake | CommitmentTypeV2::Unpledge { .. }
+                )
+            })
+            .await;
 
-    /// True when the mempool holds a commitment from `user_address` that the filter accepts.
-    pub async fn has_mempool_commitment(
-        &self,
-        user_address: &IrysAddress,
-        commitment_type_filter: impl Fn(CommitmentTypeV2) -> bool,
-    ) -> bool {
-        let mut seen_ids = HashSet::new();
-        self.count_mempool_commitments(user_address, commitment_type_filter, &mut seen_ids)
-            .await
-            > 0
+        !pending_ids.is_empty()
+            || self
+                .block_tree_read_guard
+                .read()
+                .canonical_commitment_snapshot()
+                .commitments
+                .get(user_address)
+                .is_some_and(|miner| miner.unstake.is_some() || !miner.unpledges.is_empty())
     }
 }
 
 #[async_trait::async_trait]
 impl PledgeDataProvider for MempoolPledgeProvider {
     async fn pledge_count(&self, user_address: IrysAddress) -> u64 {
-        let mut seen_ids = HashSet::<H256>::new();
+        // Read the mempool before the block tree. A tx that is confirmed between the two reads is
+        // then seen in both, and the id sets count it once. In the other order it is missed.
+        let mut pledge_ids = self
+            .mempool_state
+            .pending_commitment_ids(&user_address, |ct| {
+                matches!(ct, CommitmentTypeV2::Pledge { .. })
+            })
+            .await;
+        let mut unpledge_ids = self
+            .mempool_state
+            .pending_commitment_ids(&user_address, |ct| {
+                matches!(ct, CommitmentTypeV2::Unpledge { .. })
+            })
+            .await;
 
         let (epoch, commitments) = {
             let block_tree = self.block_tree_read_guard.read();
@@ -61,65 +73,18 @@ impl PledgeDataProvider for MempoolPledgeProvider {
             (epoch, commitment)
         };
 
-        // Collect pledges from both snapshots
-        let (epoch_pledges, commitment_pledges) = {
-            let epoch_pledges = epoch
-                .commitment_state
-                .pledge_commitments
-                .get(&user_address)
-                .cloned()
-                .unwrap_or_default();
-
-            let commitment_pledges = commitments
-                .commitments
-                .get(&user_address)
-                .map(|commitments| commitments.pledges.clone())
-                .unwrap_or_default();
-
-            (epoch_pledges, commitment_pledges)
-        };
-
-        // Count unique pledges from chain state
-        // Deduplication is necessary as pledges may appear in both snapshots
-        let chain_pledge_count = epoch_pledges
-            .into_iter()
-            .map(|p| p.id)
-            .chain(commitment_pledges.into_iter().map(|p| p.id()))
-            .filter(|id| seen_ids.insert(*id))
-            .count() as u64;
-
-        // Count unique pending pledges from mempool
-        let mempool_pledge_count = self
-            .count_mempool_commitments(
-                &user_address,
-                |ct| matches!(ct, CommitmentTypeV2::Pledge { .. }),
-                &mut seen_ids,
-            )
-            .await;
-
         // Epoch pledges are already net of executed unpledges. Unpledges in the
-        // canonical commitment snapshot are not. A tx that is also in the mempool
-        // must be subtracted once.
-        let snapshot_unpledges = commitments
-            .commitments
-            .get(&user_address)
-            .map(|miner| miner.unpledges.clone())
-            .unwrap_or_default();
-        let snapshot_unpledge_count = snapshot_unpledges
-            .into_iter()
-            .filter(|tx| seen_ids.insert(tx.id()))
-            .count() as u64;
+        // canonical commitment snapshot are not.
+        if let Some(epoch_pledges) = epoch.commitment_state.pledge_commitments.get(&user_address) {
+            pledge_ids.extend(epoch_pledges.iter().map(|pledge| pledge.id));
+        }
+        // Deduplication is necessary as pledges may appear in both snapshots
+        if let Some(miner) = commitments.commitments.get(&user_address) {
+            pledge_ids.extend(miner.pledges.iter().map(CommitmentTransaction::id));
+            unpledge_ids.extend(miner.unpledges.iter().map(CommitmentTransaction::id));
+        }
 
-        let mempool_unpledge_count = self
-            .count_mempool_commitments(
-                &user_address,
-                |ct| matches!(ct, CommitmentTypeV2::Unpledge { .. }),
-                &mut seen_ids,
-            )
-            .await;
-
-        (chain_pledge_count + mempool_pledge_count)
-            .saturating_sub(snapshot_unpledge_count + mempool_unpledge_count)
+        pledge_ids.len().saturating_sub(unpledge_ids.len()) as u64
     }
 }
 
@@ -133,8 +98,8 @@ mod tests {
     };
     use irys_testing_utils::IrysBlockHeaderTestExt as _;
     use irys_types::{
-        BlockBody, CommitmentStatus, CommitmentTransaction, ConsensusConfig, IrysBlockHeader,
-        MempoolConfig, SealedBlock, U256,
+        BlockBody, CommitmentStatus, ConsensusConfig, H256, IrysBlockHeader, MempoolConfig,
+        SealedBlock, U256,
     };
     use std::sync::{Arc, RwLock};
 
@@ -143,15 +108,15 @@ mod tests {
         tx.set_id(id);
         tx.set_commitment_type(CommitmentTypeV2::Unpledge {
             pledge_count_before_executing: 2,
-            partition_hash: H256::repeat_byte(0x01),
+            partition_hash: H256::repeat_byte(0x11),
         });
         tx
     }
 
-    /// Two active epoch pledges and one unpledge on the canonical commitment snapshot.
-    fn tree_with_confirmed_unpledge(
+    /// Two active epoch pledges, and `unpledges` on the canonical commitment snapshot.
+    fn tree_with_two_pledges(
         address: IrysAddress,
-        unpledge_tx: CommitmentTransaction,
+        unpledges: Vec<CommitmentTransaction>,
     ) -> BlockTreeReadGuard {
         let mut genesis = IrysBlockHeader::new_mock_header();
         genesis.height = 0;
@@ -185,7 +150,7 @@ mod tests {
         commitments.commitments.insert(
             address,
             MinerCommitments {
-                unpledges: vec![unpledge_tx],
+                unpledges,
                 ..MinerCommitments::default()
             },
         );
@@ -240,7 +205,7 @@ mod tests {
     async fn pledge_count_subtracts_a_confirmed_unpledge_once() {
         let address = IrysAddress::repeat_byte(0x11);
         let unpledge_tx = unpledge(H256::repeat_byte(0xB1));
-        let guard = tree_with_confirmed_unpledge(address, unpledge_tx.clone());
+        let guard = tree_with_two_pledges(address, vec![unpledge_tx.clone()]);
 
         let snapshot_only = provider(guard.clone(), address, Vec::new());
         assert_eq!(snapshot_only.pledge_count(address).await, 1);
@@ -250,6 +215,37 @@ mod tests {
             in_both.pledge_count(address).await,
             1,
             "an unpledge in both the snapshot and the mempool is subtracted once"
+        );
+    }
+
+    /// Confirmed txs stay in the mempool after the epoch executed them. The epoch snapshot
+    /// already has their effect, so they do not change the count and are not pending.
+    #[tokio::test]
+    async fn executed_commitments_in_the_mempool_are_ignored() {
+        let address = IrysAddress::repeat_byte(0x11);
+        let guard = tree_with_two_pledges(address, Vec::new());
+
+        let unconfirmed = unpledge(H256::repeat_byte(0xB1));
+        let mut executed_unpledge = unconfirmed.clone();
+        executed_unpledge.metadata_mut().included_height = Some(1);
+        let mut executed_pledge = executed_unpledge.clone();
+        executed_pledge.set_id(H256::repeat_byte(0xB2));
+        executed_pledge.set_commitment_type(CommitmentTypeV2::Pledge {
+            pledge_count_before_executing: 2,
+        });
+
+        for executed in [executed_unpledge, executed_pledge] {
+            let after_epoch = provider(guard.clone(), address, vec![executed]);
+            assert_eq!(after_epoch.pledge_count(address).await, 2);
+            assert!(!after_epoch.has_pending_unstake_or_unpledge(&address).await);
+        }
+
+        let before_inclusion = provider(guard, address, vec![unconfirmed]);
+        assert_eq!(before_inclusion.pledge_count(address).await, 1);
+        assert!(
+            before_inclusion
+                .has_pending_unstake_or_unpledge(&address)
+                .await
         );
     }
 }

@@ -1137,33 +1137,34 @@ impl AtomicMempoolState {
         mempool_guard.recent_valid_tx.put(header.id, ());
     }
 
-    pub async fn count_mempool_commitments(
+    /// Ids of the commitments from `user_address` that the filter accepts and that are not in a
+    /// canonical block. Confirmed commitments stay in the mempool until their anchor expires,
+    /// also after an epoch executed them, so the chain state must be used for those.
+    pub async fn pending_commitment_ids(
         &self,
         user_address: &IrysAddress,
         commitment_type_filter: impl Fn(CommitmentTypeV2) -> bool,
-        seen_ids: &mut HashSet<H256>,
-    ) -> u64 {
+    ) -> HashSet<H256> {
         let mempool = match self.read().await {
             Ok(g) => g,
             Err(e) => {
                 warn!(
                     ?e,
-                    "Mempool read lock contention; count_mempool_commitments returning 0"
+                    "Mempool read lock contention; pending_commitment_ids returning none"
                 );
-                return 0;
+                return HashSet::new();
             }
         };
 
         mempool
             .valid_commitment_tx
             .get(user_address)
-            .map(|txs| {
-                txs.iter()
-                    .filter(|tx| commitment_type_filter(tx.commitment_type()))
-                    .filter(|tx| seen_ids.insert(tx.id()))
-                    .count() as u64
-            })
-            .unwrap_or(0)
+            .into_iter()
+            .flatten()
+            .filter(|tx| tx.metadata().included_height.is_none())
+            .filter(|tx| commitment_type_filter(tx.commitment_type()))
+            .map(CommitmentTransaction::id)
+            .collect()
     }
 
     /// Inserts tx into the mempool and marks it as recently valid.

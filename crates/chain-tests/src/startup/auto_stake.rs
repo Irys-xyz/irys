@@ -324,7 +324,7 @@ async fn start_funded_peer(
 
 /// Two calls with no block between them post one stake and one pledge per drive.
 /// After those are mined, another call before the epoch, and one after the next
-/// epoch, post nothing.
+/// epoch, post nothing. A call while an unpledge is pending also posts nothing.
 #[tokio::test]
 async fn heavy_test_auto_stake_posts_one_stake_and_one_pledge_per_drive() -> eyre::Result<()> {
     initialize_tracing();
@@ -381,6 +381,37 @@ async fn heavy_test_auto_stake_posts_one_stake_and_one_pledge_per_drive() -> eyr
     assert!(
         after_epoch.is_subset(&posted_ids),
         "posted new commitments after the epoch: {after_epoch:?}"
+    );
+
+    // A pledge that the operator is removing is not paid for again.
+    let partition_hash = peer
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .canonical_epoch_snapshot()
+        .commitment_state
+        .pledge_commitments[&address]
+        .iter()
+        .find_map(|pledge| pledge.partition_hash)
+        .expect("the epoch assigns a partition to a pledge");
+    let mut unpledge = CommitmentTransaction::new_unpledge(
+        &peer.node_ctx.config.consensus,
+        peer.get_anchor().await?,
+        peer.node_ctx.mempool_pledge_provider.as_ref(),
+        address,
+        partition_hash,
+    )
+    .await;
+    peer.cfg.signer().sign_commitment(&mut unpledge)?;
+    peer.post_commitment_tx(&unpledge).await?;
+    let with_unpledge = commitment_ids(&miner_mempool_commitments(&peer).await);
+    assert!(with_unpledge.contains(&unpledge.id()));
+
+    post_auto_stake(&peer).await?;
+    assert_eq!(
+        commitment_ids(&miner_mempool_commitments(&peer).await),
+        with_unpledge,
+        "posted new commitments while an unpledge is pending"
     );
 
     peer.stop().await;

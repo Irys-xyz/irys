@@ -1169,9 +1169,9 @@ impl IrysNode {
             runtime_handle.spawn(async move {
                 // wait for sync to complete so gossiped blocks are pre-validated
                 let _ = sync_state.wait_for_sync().await;
-                // Pledges are counted from the canonical chain. If blocks are still
-                // missing, pledges that this node made before are not counted, and
-                // it pays for more partitions than it has drives for.
+                // The anchor and the pledge count come from the canonical chain. If
+                // blocks are still missing, the anchor can be too old and the count
+                // too low, and the network rejects the commitments.
                 // Operators can share one list of trusted peers, so it can contain this
                 // node. Its own tip proves nothing.
                 let own_api_address = config.node_config.peer_address().api;
@@ -3099,14 +3099,13 @@ pub fn get_or_create_peer_id(node_config: &NodeConfig) -> eyre::Result<irys_type
     Ok(peer_id)
 }
 
-/// Posts one stake for this address, when none is active or pending, and one pledge per local
+/// Posts one stake for this address, when the canonical chain has none, and one pledge per local
 /// storage module that is not already counted.
 ///
 /// The pledge count is the count stored on the transaction just built. A pledge whose count is
 /// at or above the number of storage modules is not posted.
 ///
-/// Nothing is posted when an unstake for this address is in the canonical commitment snapshot
-/// or in the mempool. A stake already in the mempool is not posted again.
+/// Nothing is posted while an unstake or an unpledge for this address is pending.
 ///
 /// `latest_block_hash` must be an anchor from a caught-up chain. An old anchor is rejected.
 #[instrument(skip_all)]
@@ -3158,6 +3157,18 @@ pub async fn stake_and_pledge(
         Ok(())
     };
 
+    // The operator is removing the stake or a pledge: do not pay for it again.
+    if mempool_pledge_provider
+        .has_pending_unstake_or_unpledge(&address)
+        .await
+    {
+        warn!(
+            ?address,
+            "Unstake or unpledge is pending, not posting a stake or pledges"
+        );
+        return Ok(());
+    }
+
     // now check the canonical state
 
     let (is_historically_staked, commitment_snapshot) = {
@@ -3171,31 +3182,15 @@ pub async fn stake_and_pledge(
 
     // check the commitment snapshot (pending commitment txs for the next epoch rollup)
     // to see if we have pending stakes/commitments already
-    let pending_commitments = commitment_snapshot.commitments.get(&address);
-    let unstake_is_in_snapshot =
-        pending_commitments.is_some_and(|commitments| commitments.unstake.is_some());
-    if unstake_is_in_snapshot
-        || mempool_pledge_provider
-            .has_mempool_commitment(&address, |kind| matches!(kind, CommitmentTypeV2::Unstake))
-            .await
-    {
-        warn!(
-            ?address,
-            "Unstake is pending, not posting a stake or pledges"
-        );
-        return Ok(());
-    }
-
-    let has_pending_stake =
-        pending_commitments.is_some_and(|commitments| commitments.stake.is_some());
-    let has_mempool_stake = mempool_pledge_provider
-        .has_mempool_commitment(&address, |kind| matches!(kind, CommitmentTypeV2::Stake))
-        .await;
+    let has_pending_stake = commitment_snapshot
+        .commitments
+        .get(&address)
+        .is_some_and(|commitments| commitments.stake.is_some());
 
     let mut total_cost = U256::zero();
 
     // if we have a historic or pending stake, don't send another
-    let is_staked = is_historically_staked || has_pending_stake || has_mempool_stake;
+    let is_staked = is_historically_staked || has_pending_stake;
     if !is_staked {
         debug!(
             "Local mining address {:?} is not staked, staking...",
@@ -3222,8 +3217,8 @@ pub async fn stake_and_pledge(
     }
 
     // Consensus accepts a pledge only if the count it carries is the miner's real pledge
-    // count. So a node that never posts a count at or above its number of storage modules
-    // cannot pay for too many pledges, even if it counted on an old chain. Read the count
+    // count. So a pledge posted here cannot raise the real count above the current number of
+    // storage modules, even if this node counted on an old chain. Read the count
     // from the built transaction: a second query can give a different one.
     let drive_count = total_module_count as u64;
     for _ in 0..total_module_count {
