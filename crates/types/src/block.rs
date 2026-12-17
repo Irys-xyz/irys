@@ -2180,6 +2180,27 @@ mod tests {
         assert!(!too_long.is_signature_and_poa_chunk_valid(&config.consensus));
     }
 
+    /// The chain id and the chunk size are both `u64`. This header is valid
+    /// only when the signature uses the chain id and the chunk limit uses the
+    /// chunk size.
+    #[test]
+    fn chain_id_and_chunk_size_are_not_interchangeable() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = &config.consensus;
+        assert_ne!(consensus.chain_id, consensus.chunk_size);
+
+        let chunk_len = usize::try_from(consensus.chunk_size).unwrap();
+        let chunk = vec![0xA5; chunk_len];
+        let mut header = IrysBlockHeader::V2(mock_header());
+        header.chunk_hash = H256::from(crate::hash_sha256(&chunk));
+        header.poa.chunk = Some(Base64(chunk));
+        config.irys_signer().sign_block_header(&mut header).unwrap();
+
+        assert!(header.is_signature_valid(consensus.chain_id));
+        assert!(!header.is_signature_valid(consensus.chunk_size));
+        assert!(header.is_signature_and_poa_chunk_valid(consensus));
+    }
+
     /// The high-s form `(r, n - s, !v)` of a valid version 2 block signature
     /// must be rejected. The block hash does not cover the signature.
     #[test]
