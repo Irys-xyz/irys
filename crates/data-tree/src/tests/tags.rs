@@ -1,6 +1,6 @@
 use crate::hash::TreeDomainTag;
 
-const TAGS: [TreeDomainTag; 13] = [
+const TAGS: [TreeDomainTag; 14] = [
     TreeDomainTag::DataSegmentLeaf,
     TreeDomainTag::DataNode,
     TreeDomainTag::DataChunkLeaf,
@@ -10,6 +10,7 @@ const TAGS: [TreeDomainTag; 13] = [
     TreeDomainTag::IngressChunkLeaf,
     TreeDomainTag::IngressNode,
     TreeDomainTag::IngressRoot,
+    TreeDomainTag::IngressProofSignature,
     TreeDomainTag::TxEntry,
     TreeDomainTag::TxRootLeaf,
     TreeDomainTag::TxRootNode,

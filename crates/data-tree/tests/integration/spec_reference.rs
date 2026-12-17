@@ -24,9 +24,10 @@ const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
 
 /// Vector files in `vectors/` (spec §10).
-const VECTOR_FILE_NAMES: [&str; 13] = [
+const VECTOR_FILE_NAMES: [&str; 14] = [
     "chunk_proofs.json",
     "ingress-independent.json",
+    "ingress-proof-signature.json",
     "ingress.json",
     "multi_segment.json",
     "negative.json",
