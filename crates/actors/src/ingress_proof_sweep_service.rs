@@ -2032,22 +2032,27 @@ fn fill_module_leaf_batch(
                         {
                             continue;
                         }
-                        if let Err(error) =
-                            crate::chunk_ingress_service::chunks::verify_anchored_chunk(
-                                &request.config.data_tree_geometry(),
-                                request.data_commitment,
-                                request.data_size,
-                                &body,
-                            )
-                        {
-                            warn!(
-                                ?error,
-                                ?request.data_commitment,
-                                tx_offset,
-                                partition_offset,
-                                "Skipping invalid durable body during ingress-proof sweep"
-                            );
-                            continue;
+                        match crate::chunk_ingress_service::chunks::verify_anchored_chunk(
+                            &request.config.data_tree_geometry(),
+                            request.data_commitment,
+                            request.data_size,
+                            &body,
+                        ) {
+                            Err(error) => {
+                                warn!(
+                                    ?error,
+                                    ?request.data_commitment,
+                                    tx_offset,
+                                    partition_offset,
+                                    "Skipping invalid durable body during ingress-proof sweep"
+                                );
+                                continue;
+                            }
+                            Ok((_chunk_len, validation)) => {
+                                crate::chunk_ingress_service::metrics::record_validation_duration(
+                                    validation.as_secs_f64() * 1000.0,
+                                );
+                            }
                         }
                         roots.insert(
                             tx_offset,

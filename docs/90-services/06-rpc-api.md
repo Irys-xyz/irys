@@ -152,11 +152,14 @@ The request body is an `UnpackedChunk` JSON object. It uses `dataRoot`,
 `dataSize`, `dataPath`, `bytes`, and `txOffset`. `dataSize` is a JSON string.
 `dataPath` is a data tree v2 chunk proof.
 
-The node returns `202` after it admits the body to chunk ingress. This status
-does not confirm proof validation, cache storage, or durable placement. The
-node can return `503` when admission or the cache watermark blocks new bodies.
-The temporary compatibility path `POST /v1/chunk` keeps its old `200` success
-status and carries `Deprecation: true`.
+The node checks the chunk before it replies. `204` means the proof is valid
+and a header or a storage placement is known, or the chunk is already stored.
+`202` means the proof is valid and no header for this commitment is known yet.
+`400` carries a code when the chunk is rejected. Storing the chunk stays
+asynchronous. The node can return `503` when admission, the cache watermark,
+or the proof-check group blocks the body. The temporary compatibility path
+`POST /v1/chunk` runs the same check, keeps `200` for every accepted chunk,
+parked included, and carries `Deprecation: true`.
 
 An HTTP upload sends the full chunk body to peers. Gossip and data-sync
 ingress rebroadcast chunk announcements. An announcement identifies the

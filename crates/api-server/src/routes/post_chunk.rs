@@ -5,12 +5,15 @@ use crate::{
     metrics::{record_chunk_error, record_chunk_processing_duration, record_chunk_received},
 };
 use actix_web::{HttpResponse, http::header::ContentType, web};
-use irys_actors::{HttpChunkEnqueueError, enqueue_http_chunk};
+use irys_actors::{
+    AdvisoryChunkIngressError, ChunkIngressError, CriticalChunkIngressError, HttpChunkEnqueueError,
+    Precheck, admit_http_chunk, send_admitted_http_chunk,
+};
 use irys_types::{Base64, DataRoot, TxChunkOffset, UnpackedChunk, string_u64};
 use irys_utils::ElapsedMs as _;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
-use tracing::{info, instrument};
+use tracing::{error, info, instrument};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -47,18 +50,69 @@ impl From<ChunkRequest> for UnpackedChunk {
     }
 }
 
+/// Which POST path received the chunk. Both run the same check.
 #[derive(Clone, Copy)]
-pub(crate) enum PostChunkResponse {
-    Accepted,
+pub(crate) enum ChunkPostPath {
+    /// `POST /v1/chunks`. 204 when checked or already stored, 202 when parked.
+    Current,
+    /// `POST /v1/chunk`. 200 for every accepted chunk, parked included.
     Legacy,
 }
 
-fn post_chunk_response(response: PostChunkResponse) -> HttpResponse {
-    match response {
-        PostChunkResponse::Accepted => HttpResponse::Accepted().finish(),
-        PostChunkResponse::Legacy => HttpResponse::Ok()
+fn chunk_accepted_response(path: ChunkPostPath, precheck: &Precheck) -> HttpResponse {
+    match path {
+        ChunkPostPath::Legacy => HttpResponse::Ok()
             .content_type(ContentType::json())
             .finish(),
+        ChunkPostPath::Current => match precheck {
+            Precheck::Parked { .. } => HttpResponse::Accepted().finish(),
+            Precheck::Checked { .. } | Precheck::Duplicate => HttpResponse::NoContent().finish(),
+        },
+    }
+}
+
+/// A rejected chunk is 400. A node-side failure is 500 or 503, never 400.
+fn chunk_check_error(error: &ChunkIngressError) -> ApiError {
+    match error {
+        ChunkIngressError::Critical(CriticalChunkIngressError::InvalidProof) => {
+            ApiError::InvalidProof
+        }
+        ChunkIngressError::Critical(CriticalChunkIngressError::InvalidChunkSize) => {
+            ApiError::InvalidChunkSize
+        }
+        ChunkIngressError::Critical(CriticalChunkIngressError::InvalidDataSize) => {
+            ApiError::InvalidDataSize
+        }
+        ChunkIngressError::Critical(CriticalChunkIngressError::InvalidOffset(_)) => {
+            ApiError::InvalidOffset
+        }
+        ChunkIngressError::Critical(
+            CriticalChunkIngressError::DatabaseError
+            | CriticalChunkIngressError::ServiceUninitialized
+            | CriticalChunkIngressError::Other(_),
+        ) => ApiError::Internal {
+            err: error.to_string(),
+        },
+        ChunkIngressError::Advisory(AdvisoryChunkIngressError::PreHeaderOversizedBytes) => {
+            ApiError::OversizedBytes
+        }
+        ChunkIngressError::Advisory(AdvisoryChunkIngressError::PreHeaderOversizedDataPath) => {
+            ApiError::OversizedDataPath
+        }
+        ChunkIngressError::Advisory(AdvisoryChunkIngressError::PreHeaderInvalidOffset(_)) => {
+            ApiError::OffsetExceedsSize
+        }
+        ChunkIngressError::Advisory(
+            AdvisoryChunkIngressError::Overloaded
+            | AdvisoryChunkIngressError::PartialWrite
+            | AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap,
+        ) => ApiError::Unavailable {
+            err: error.error_type().to_owned(),
+            retry_after: ADMISSION_SATURATED_RETRY_AFTER,
+        },
+        ChunkIngressError::Advisory(AdvisoryChunkIngressError::Other(_)) => ApiError::Internal {
+            err: error.error_type().to_owned(),
+        },
     }
 }
 
@@ -89,23 +143,23 @@ fn enqueue_error_type(err: &HttpChunkEnqueueError) -> &'static str {
     }
 }
 
-/// Handles the HTTP POST request for adding a chunk to the chunk ingress service.
-/// Returns 202 once the body is admitted onto the ingress channel, not after
-/// merkle validation, MDBX commit, or packing. Returns 503 while admission is
-/// saturated or the chunk cache is at its size watermark.
+/// Handles `POST /v1/chunks`. Checks the chunk after admission and before
+/// enqueue. 204 when the proof is valid and a header or a placement is known,
+/// or the chunk is already stored. 202 when the proof is valid and no header
+/// for this commitment is known yet. 400 when the chunk is rejected.
 #[instrument(level = "info", skip_all)]
 pub async fn post_chunk(
     state: web::Data<ApiState>,
     body: Json<ChunkRequest>,
 ) -> Result<HttpResponse, ApiError> {
-    post_chunk_inner(state, body.into_inner().into(), PostChunkResponse::Accepted).await
+    post_chunk_inner(state, body.into_inner().into(), ChunkPostPath::Current).await
 }
 
 #[instrument(level = "info", skip_all)]
 pub(crate) async fn post_chunk_inner(
     state: web::Data<ApiState>,
     chunk: UnpackedChunk,
-    response: PostChunkResponse,
+    path: ChunkPostPath,
 ) -> Result<HttpResponse, ApiError> {
     let start = Instant::now();
 
@@ -124,9 +178,7 @@ pub(crate) async fn post_chunk_inner(
         .chunk
         .run(move || ingress_state.cache_watermark_reached())
         .await?;
-    match enqueue_http_chunk(
-        chunk,
-        &state.chunk_ingress,
+    let guard = match admit_http_chunk(
         &state.http_chunk_admission,
         &state.http_chunk_waiters,
         timeout,
@@ -135,17 +187,67 @@ pub(crate) async fn post_chunk_inner(
     )
     .await
     {
-        Ok(()) => {
-            record_chunk_processing_duration(start.elapsed_ms());
-            Ok(post_chunk_response(response))
+        Ok(guard) => guard,
+        Err(err) => return Err(record_enqueue_error(&err)),
+    };
+
+    let runtime = tokio::runtime::Handle::current();
+    let ingress = state.chunk_ingress_state.clone();
+    let checked = state
+        .blocking_pools
+        .proof
+        .run(move || {
+            let result = runtime.block_on(ingress.precheck_http_chunk(&chunk));
+            (chunk, result)
+        })
+        .await;
+    let (chunk, precheck) = match checked {
+        Ok((chunk, Ok(precheck))) => (chunk, precheck),
+        Ok((_, Err(error))) => {
+            drop(guard);
+            return Err(record_check_error(&error));
         }
-        Err(err) => {
-            let error_type = enqueue_error_type(&err);
-            let advisory = !matches!(err, HttpChunkEnqueueError::ChannelClosed);
-            record_chunk_error(error_type, advisory);
-            Err(enqueue_error(&err))
+        Err(error) => {
+            // The proof group did not run the check. Release admission now.
+            drop(guard);
+            let saturated = matches!(error, ApiError::Unavailable { .. });
+            record_chunk_error(
+                if saturated {
+                    "proof_saturated"
+                } else {
+                    "proof_check_failed"
+                },
+                saturated,
+            );
+            return Err(error);
         }
+    };
+
+    if let Err(err) = send_admitted_http_chunk(
+        chunk,
+        &state.chunk_ingress,
+        guard,
+        &state.chunk_ingress_state.http_ingress_open,
+    ) {
+        return Err(record_enqueue_error(&err));
     }
+    record_chunk_processing_duration(start.elapsed_ms());
+    Ok(chunk_accepted_response(path, &precheck))
+}
+
+fn record_enqueue_error(err: &HttpChunkEnqueueError) -> ApiError {
+    let advisory = !matches!(err, HttpChunkEnqueueError::ChannelClosed);
+    record_chunk_error(enqueue_error_type(err), advisory);
+    enqueue_error(err)
+}
+
+fn record_check_error(error: &ChunkIngressError) -> ApiError {
+    record_chunk_error(error.error_type(), error.is_advisory());
+    let api_error = chunk_check_error(error);
+    if matches!(api_error, ApiError::Internal { .. }) {
+        error!(%error, "chunk check failed");
+    }
+    api_error
 }
 
 #[cfg(test)]
@@ -184,13 +286,96 @@ mod enqueue_status_tests {
 
     #[test]
     fn chunk_post_success_forms_preserve_legacy_behavior() {
+        use irys_types::{DataCommitment, H256};
+
+        let parked = Precheck::Parked {
+            data_commitment: DataCommitment(H256::zero()),
+            validation: Duration::ZERO,
+        };
         assert_eq!(
-            post_chunk_response(PostChunkResponse::Accepted).status(),
+            chunk_accepted_response(ChunkPostPath::Current, &parked).status(),
             StatusCode::ACCEPTED
         );
         assert_eq!(
-            post_chunk_response(PostChunkResponse::Legacy).status(),
+            chunk_accepted_response(ChunkPostPath::Current, &Precheck::Duplicate).status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            chunk_accepted_response(ChunkPostPath::Legacy, &parked).status(),
             StatusCode::OK
+        );
+        assert_eq!(
+            chunk_accepted_response(ChunkPostPath::Legacy, &Precheck::Duplicate).status(),
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn a_reject_is_400_and_a_node_failure_is_not() {
+        use irys_actors::ChunkIngressError;
+
+        assert_eq!(
+            chunk_check_error(&ChunkIngressError::Critical(
+                CriticalChunkIngressError::InvalidProof
+            ))
+            .status_code(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            chunk_check_error(&ChunkIngressError::Critical(
+                CriticalChunkIngressError::InvalidDataSize
+            ))
+            .code(),
+            irys_api_routes::problem::NodeCode::InvalidDataSize
+        );
+        assert_eq!(
+            chunk_check_error(&ChunkIngressError::Critical(
+                CriticalChunkIngressError::InvalidOffset("hidden".to_owned())
+            ))
+            .code(),
+            irys_api_routes::problem::NodeCode::InvalidOffset
+        );
+        assert_eq!(
+            chunk_check_error(&ChunkIngressError::Critical(
+                CriticalChunkIngressError::InvalidChunkSize
+            ))
+            .code(),
+            irys_api_routes::problem::NodeCode::InvalidChunkSize
+        );
+        assert_eq!(
+            chunk_check_error(&ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::PreHeaderOversizedBytes
+            ))
+            .code(),
+            irys_api_routes::problem::NodeCode::OversizedBytes
+        );
+        assert_eq!(
+            chunk_check_error(&ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::PreHeaderOversizedDataPath
+            ))
+            .code(),
+            irys_api_routes::problem::NodeCode::OversizedDataPath
+        );
+        assert_eq!(
+            chunk_check_error(&ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::PreHeaderInvalidOffset("hidden".to_owned())
+            ))
+            .code(),
+            irys_api_routes::problem::NodeCode::OffsetExceedsSize
+        );
+        assert_eq!(
+            chunk_check_error(&ChunkIngressError::Critical(
+                CriticalChunkIngressError::DatabaseError
+            ))
+            .status_code(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            chunk_check_error(&ChunkIngressError::Advisory(
+                AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap
+            ))
+            .status_code(),
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 }

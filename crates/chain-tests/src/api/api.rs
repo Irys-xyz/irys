@@ -87,7 +87,10 @@ async fn spiky_heavy_api_end_to_end_test_256kb() -> eyre::Result<()> {
         let status = resp.status();
         let body = test::read_body(resp).await;
         debug!("Response body: {:#?}", body);
-        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(
+            status == StatusCode::NO_CONTENT || status == StatusCode::ACCEPTED,
+            "chunk post status {status}, body {body:?}"
+        );
     }
     let id: String = tx.header.id.to_string();
     let mut attempts = 1;

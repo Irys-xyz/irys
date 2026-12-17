@@ -2,7 +2,7 @@ use eyre::Result;
 use irys_api_routes::PublicRoute;
 use irys_types::{
     BlockIndexItem, BlockIndexQuery, CombinedBlockHeader, CommitmentTransaction,
-    DataTransactionHeader, H256, IrysTransactionResponse, NodeInfo,
+    DataTransactionHeader, H256, IrysTransactionResponse, NodeInfo, UnpackedChunk,
 };
 pub use reqwest::{Client, StatusCode, Url};
 use serde::{Serialize, de::DeserializeOwned};
@@ -71,6 +71,17 @@ fn route_url(base: &Url, path: &str) -> Result<Url> {
 pub enum Method {
     GET,
     POST,
+}
+
+/// Result of posting one chunk.
+///
+/// Only 204 confirms the chunk. 202 means that the node knows no header for
+/// its commitment yet. 200 is the old path, which gives the same answer for a
+/// parked chunk, and on an older node for a chunk that nothing has checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostedChunk {
+    Checked,
+    AcceptedNotChecked,
 }
 
 #[derive(serde::Deserialize)]
@@ -261,6 +272,60 @@ impl IrysApiClient {
             extend_url(&base, &segments)?
         };
         self.make_request_url(url.as_str(), method, body).await
+    }
+
+    /// Post one chunk. A missing new route falls
+    /// back to `POST /v1/chunk` only when that 404 is not a Problem, or its code
+    /// is `ROUTE_NOT_FOUND`.
+    pub async fn post_chunk(&self, peer: SocketAddr, chunk: &UnpackedChunk) -> Result<PostedChunk> {
+        let base = peer_base_url(peer)?;
+        let new_url = route_url(&base, irys_api_routes::PublicRoute::Chunk.template())?;
+        let legacy_url = route_url(&base, "/v1/chunk")?;
+        let response = self
+            .send_request(new_url.as_str(), Method::POST, Some(chunk))
+            .await?;
+        if response.status() != StatusCode::NOT_FOUND {
+            return self.posted_chunk(new_url.as_str(), response).await;
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = self
+            .read_capped_bytes(response)
+            .await
+            .map_err(|error| eyre::eyre!(error))?;
+        if !should_fallback_to_legacy(StatusCode::NOT_FOUND, content_type.as_deref(), &bytes) {
+            return Err(eyre::eyre!(
+                "API request {} failed with status: 404 - {}",
+                new_url,
+                String::from_utf8_lossy(&bytes)
+            ));
+        }
+        let legacy = self
+            .send_request(legacy_url.as_str(), Method::POST, Some(chunk))
+            .await?;
+        self.posted_chunk(legacy_url.as_str(), legacy).await
+    }
+
+    async fn posted_chunk(&self, url: &str, response: reqwest::Response) -> Result<PostedChunk> {
+        let status = response.status();
+        let bytes = self
+            .read_capped_bytes(response)
+            .await
+            .map_err(|error| eyre::eyre!(error))?;
+        match status {
+            StatusCode::NO_CONTENT => Ok(PostedChunk::Checked),
+            status if status.is_success() => Ok(PostedChunk::AcceptedNotChecked),
+            _ => Err(eyre::eyre!(
+                "API request {} failed with status: {} - {}",
+                url,
+                status,
+                String::from_utf8_lossy(&bytes)
+            )),
+        }
     }
 
     pub async fn make_request_url<RESBODY: DeserializeOwned, REQBODY: Serialize>(
@@ -1205,5 +1270,59 @@ mod cap_tests {
             .await
             .expect_err("500 under cap");
         assert!(err.to_string().contains("nope"), "{}", err);
+    }
+
+    fn one_chunk() -> irys_types::UnpackedChunk {
+        irys_types::UnpackedChunk {
+            data_root: irys_types::DataRoot(irys_types::H256::from([1_u8; 32])),
+            data_size: 1,
+            tx_offset: irys_types::TxChunkOffset::from(0),
+            data_path: Default::default(),
+            bytes: Default::default(),
+        }
+    }
+
+    fn peer(port: u16) -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[tokio::test]
+    async fn post_chunk_reports_202_as_accepted_but_not_checked() {
+        let port = spawn_raw(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n", b"");
+        let posted = IrysApiClient::new(64)
+            .post_chunk(peer(port), &one_chunk())
+            .await
+            .expect("202 is success");
+        assert_eq!(posted, PostedChunk::AcceptedNotChecked);
+    }
+
+    #[tokio::test]
+    async fn only_204_reports_a_checked_chunk() {
+        let no_content = spawn_raw(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", b"");
+        let checked = IrysApiClient::new(64)
+            .post_chunk(peer(no_content), &one_chunk())
+            .await
+            .expect("204 is success");
+        assert_eq!(checked, PostedChunk::Checked);
+
+        let ok = spawn_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", b"");
+        let legacy = IrysApiClient::new(64)
+            .post_chunk(peer(ok), &one_chunk())
+            .await
+            .expect("200 is success");
+        assert_eq!(legacy, PostedChunk::AcceptedNotChecked);
+    }
+
+    #[tokio::test]
+    async fn post_chunk_rejects_a_400() {
+        let port = spawn_raw(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        let err = IrysApiClient::new(64)
+            .post_chunk(peer(port), &one_chunk())
+            .await
+            .expect_err("400 is not success");
+        assert!(err.to_string().contains("400"), "{err}");
     }
 }

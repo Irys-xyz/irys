@@ -459,7 +459,7 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
                 .to_request(),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         genesis_node.wait_for_http_chunk_idle(10).await?;
         genesis_node.wait_for_chunk_cache_count(0, 3).await?;
@@ -500,7 +500,7 @@ async fn test_api_and_mempool_ingress_validation() -> eyre::Result<()> {
                 .to_request(),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         genesis_node.wait_for_http_chunk_idle(10).await?;
         genesis_node.wait_for_chunk_cache_count(0, 3).await?;

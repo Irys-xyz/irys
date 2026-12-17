@@ -92,6 +92,20 @@ pub enum ApiError {
     Unavailable { err: String, retry_after: Duration },
     #[error("Upstream failed: {err}")]
     UpstreamFailed { err: String },
+    #[error("invalid proof")]
+    InvalidProof,
+    #[error("invalid chunk size")]
+    InvalidChunkSize,
+    #[error("invalid data size")]
+    InvalidDataSize,
+    #[error("invalid offset")]
+    InvalidOffset,
+    #[error("chunk bytes are too large")]
+    OversizedBytes,
+    #[error("data path is too large")]
+    OversizedDataPath,
+    #[error("offset exceeds data size")]
+    OffsetExceedsSize,
 }
 
 impl ApiError {
@@ -135,6 +149,13 @@ impl ApiError {
             Self::CursorExpired { .. } => NodeCode::CursorExpired,
             Self::TxNotPromotable { .. } => NodeCode::TxNotPromotable,
             Self::UpstreamFailed { .. } => NodeCode::UpstreamFailed,
+            Self::InvalidProof => NodeCode::InvalidProof,
+            Self::InvalidChunkSize => NodeCode::InvalidChunkSize,
+            Self::InvalidDataSize => NodeCode::InvalidDataSize,
+            Self::InvalidOffset => NodeCode::InvalidOffset,
+            Self::OversizedBytes => NodeCode::OversizedBytes,
+            Self::OversizedDataPath => NodeCode::OversizedDataPath,
+            Self::OffsetExceedsSize => NodeCode::OffsetExceedsSize,
         }
     }
 

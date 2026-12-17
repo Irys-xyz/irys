@@ -1945,12 +1945,12 @@ mod unknown_anchor_tests {
             max_control_plane_tasks: 1,
             service_senders,
             storage_modules_guard: StorageModulesReadGuard::new(Arc::new(StdRwLock::new(vec![]))),
-            recent_valid_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
+            recent_valid_chunks: Arc::new(tokio::sync::RwLock::new(lru::LruCache::new(
                 NonZeroUsize::new(8).unwrap(),
-            )),
-            recent_placed_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
+            ))),
+            recent_placed_chunks: Arc::new(tokio::sync::RwLock::new(lru::LruCache::new(
                 NonZeroUsize::new(8).unwrap(),
-            )),
+            ))),
             pending_chunks: Arc::new(tokio::sync::RwLock::new(
                 super::super::PriorityPendingChunks::new(8, 8),
             )),
@@ -2169,8 +2169,12 @@ mod ingest_tests {
             storage_modules_guard: StorageModulesReadGuard::new(Arc::new(StdRwLock::new(
                 Vec::new(),
             ))),
-            recent_valid_chunks: RwLock::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
-            recent_placed_chunks: RwLock::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
+            recent_valid_chunks: Arc::new(RwLock::new(LruCache::new(
+                NonZeroUsize::new(8).unwrap(),
+            ))),
+            recent_placed_chunks: Arc::new(RwLock::new(LruCache::new(
+                NonZeroUsize::new(8).unwrap(),
+            ))),
             pending_chunks: Arc::new(RwLock::new(super::super::PriorityPendingChunks::new(8, 8))),
             pending_ingress_proofs: std::sync::Mutex::new(
                 super::super::pending_ingress_proofs::PendingIngressProofs::new(

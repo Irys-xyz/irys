@@ -659,42 +659,11 @@ impl ChunkIngressServiceInner {
         chunk: &UnpackedChunk,
         chunk_size: u64,
     ) -> Result<(), AdvisoryChunkIngressError> {
-        let chunk_len_u64 = u64::try_from(chunk.bytes.len())
-            .map_err(|_| AdvisoryChunkIngressError::PreHeaderOversizedBytes)?;
-        if chunk_len_u64 > chunk_size {
-            warn!(
-                "Dropping pre-header chunk for {} at offset {}: bytes.len() {} exceeds chunk_size {}",
-                &chunk.data_root,
-                &chunk.tx_offset,
-                chunk.bytes.len(),
-                chunk_size
-            );
-            return Err(AdvisoryChunkIngressError::PreHeaderOversizedBytes);
-        }
-        let preheader_data_path_max_bytes = self.config.mempool.max_preheader_data_path_bytes;
-        if chunk.data_path.0.len() > preheader_data_path_max_bytes {
-            warn!(
-                "Dropping pre-header chunk for {} at offset {}: data_path too large ({} > {})",
-                &chunk.data_root,
-                &chunk.tx_offset,
-                chunk.data_path.0.len(),
-                preheader_data_path_max_bytes
-            );
-            return Err(AdvisoryChunkIngressError::PreHeaderOversizedDataPath);
-        }
-
-        if !chunk.is_valid_offset(chunk_size) {
-            let max_offset = chunk.max_valid_offset(chunk_size);
-            warn!(
-                "Dropping pre-header chunk for {} at offset {}: tx_offset {} exceeds max valid offset {:?} for data_size {}",
-                &chunk.data_root, &chunk.tx_offset, *chunk.tx_offset, max_offset, chunk.data_size
-            );
-            return Err(AdvisoryChunkIngressError::PreHeaderInvalidOffset(format!(
-                "tx_offset {} exceeds max valid offset {:?} for data_size {}",
-                *chunk.tx_offset, max_offset, chunk.data_size
-            )));
-        }
-        Ok(())
+        unconfirmed_chunk_bounds(
+            chunk,
+            chunk_size,
+            self.config.mempool.max_preheader_data_path_bytes,
+        )
     }
 
     /// Park `chunk` under one write lock.
@@ -922,6 +891,31 @@ impl ChunkIngressServiceInner {
         .map_err(|failure| failure.error)
     }
 
+    async fn precheck_chunk(
+        &self,
+        chunk: &UnpackedChunk,
+        source: ChunkIngressSource,
+        role: PendingDrainRole,
+        keys: RecentKeyPolicy,
+    ) -> Result<Precheck, ChunkIngressError> {
+        // The storage-module guard is read here, not captured at construction.
+        // Tests replace `storage_modules_guard` on the inner after it is built.
+        precheck_chunk_read(
+            &self.config,
+            &self.irys_db,
+            self.ingress_address,
+            &self.recent_valid_chunks,
+            &self.recent_placed_chunks,
+            &self.pending_chunks,
+            &self.storage_modules_guard,
+            chunk,
+            source,
+            role,
+            keys,
+        )
+        .await
+    }
+
     /// `source`: see [`ChunkIngressSource`].
     async fn ingest_chunk(
         &self,
@@ -949,173 +943,57 @@ impl ChunkIngressServiceInner {
 
         let chunk_key = chunk.chunk_key(&geometry);
 
-        // A row prune does not remove the key from `recent_valid_chunks`, so
-        // a key can be left over from an earlier upload of the same data.
-        // This node's ingress leaf for the chunk is deleted with the row, so
-        // a present leaf proves that the chunk was processed under the
-        // current row. Read the leaf only on a key hit. The LRU guard is
-        // released before the database read.
-        let recent_key_hit = self.recent_valid_chunks.read().await.contains(&chunk_key);
-        let leaf_address = recent_key_hit.then_some(self.ingress_address);
-
-        // Check whether this chunk has a cache row. The leaf
-        // is read in the same transaction, so it belongs to this row.
-        let _fetch_size_span = info_span!("chunk.fetch_data_size").entered();
-        let (cached_data_root, processed_under_current_row) = self
-            .irys_db
-            .view_cache_eyre(|read_tx| {
-                let cached_data_root =
-                    irys_database::cached_data_root_by_commitment(read_tx, data_commitment)?;
-                let has_ingress_leaf = match (leaf_address, &cached_data_root) {
-                    (Some(address), Some(_)) => irys_database::cached_ingress_chunk_root(
-                        read_tx.inner(),
-                        data_commitment,
-                        address,
-                        chunk.tx_offset,
-                    )?
-                    .is_some(),
-                    _ => false,
-                };
-                Ok((cached_data_root, has_ingress_leaf))
-            })
-            .map_err(|e| {
-                error!(
-                    "Database error fetching cached data_root for chunk data_root {:?} tx_offset {}: {:?}",
-                    chunk.data_root, chunk.tx_offset, e
-                );
-                CriticalChunkIngressError::DatabaseError
-            })?;
-
-        drop(_fetch_size_span);
-
-        // A stale key must stop being visible before verification and the
-        // cache write. Otherwise a concurrent copy can pair the stale key
-        // with the leaf written below and return before the module write.
-        if recent_key_hit && !processed_under_current_row {
-            self.recent_valid_chunks.write().await.pop(&chunk_key);
+        let precheck = self
+            .precheck_chunk(chunk.as_ref(), source, role, RecentKeyPolicy::PopStale)
+            .await?;
+        match &precheck {
+            Precheck::Duplicate => record_chunk_duplicate(),
+            Precheck::Parked { validation, .. } | Precheck::Checked { validation, .. } => {
+                record_validation_duration(validation.as_secs_f64() * 1000.0);
+            }
         }
-
-        // Recheck the key because another task may have sampled it just
-        // before the stale-key removal above, then observed the new leaf.
-        // The early return is valid only while the key still records a
-        // completed full path under this row.
-        if processed_under_current_row && self.recent_valid_chunks.read().await.contains(&chunk_key)
-        {
-            debug!(
-                "Chunk {} already processed recently, skipping re-gossip",
-                &chunk_key
-            );
-            record_chunk_duplicate();
-            return Ok(());
-        }
-
-        let Some(cached_data_root) = cached_data_root else {
-            // The cheap limits come before any index read.
-            self.check_unconfirmed_chunk_bounds(chunk.as_ref(), chunk_size)?;
-
-            // A sent chunk that every placement already holds or accepted.
-            // A replay skips the placement scan and module write, but still
-            // parks when the pending copy is gone: a later upload of the same
-            // data needs the body and leaf under its new cache row. The key
-            // names the chunk, not its bytes, so a body that is not the parked
-            // copy is verified before it parks, or junk under a known key could
-            // replace an honest parked chunk.
-            if source == ChunkIngressSource::Sent
-                && self.recent_placed_chunks.read().await.contains(&chunk_key)
-            {
-                let already_parked = self
-                    .pending_chunks
-                    .read()
-                    .await
-                    .get(&data_commitment)
-                    .and_then(|parked| parked.peek(&chunk.tx_offset))
-                    .is_some_and(|parked_chunk| parked_chunk == chunk.as_ref());
-                if already_parked {
-                    debug!(
-                        "Chunk {} already stored from its placement recently, skipping",
-                        &chunk_key
-                    );
-                    record_chunk_duplicate();
-                    return Ok(());
-                }
-                verify_anchored_chunk(&geometry, data_commitment, chunk.data_size, chunk.as_ref())?;
+        let chunk_len = match precheck {
+            Precheck::Duplicate => return Ok(()),
+            // The transaction header can arrive after its chunk.
+            // Park this sent chunk until that header creates the cache row.
+            Precheck::Parked {
+                data_commitment, ..
+            } => return self.park_until_header(data_commitment, chunk, role).await,
+            Precheck::Checked {
+                route: CheckedRoute::AlreadyPlaced { data_commitment },
+                ..
+            } => {
                 self.park_placed_chunk_best_effort(data_commitment, chunk, role)
                     .await;
                 return Ok(());
             }
-
-            // Reject forged pre-header chunks before a placement lookup can
-            // make untrusted input scan every storage-module index. This
-            // commitment comes only from the chunk's own root and size, so
-            // the check needs no database state.
-            let chunk_len =
-                verify_anchored_chunk(&geometry, data_commitment, chunk.data_size, chunk.as_ref())?;
-
-            // No cache row: the row was pruned, or this node never cached the
-            // header. A storage placement exists only for a tx that a block
-            // included, so its commitment is anchored and its `data_size` is
-            // the header's. Store the chunk in the modules that hold it.
-            // A failed placement read parks a sent chunk, as before this lookup.
-            // An external fetch belongs to an existing placement and must not
-            // wait for a header that will never arrive on this node.
-            match self
-                .placement_data_size_by_commitment(data_commitment)
-                .await
-            {
-                Ok(Some(_data_size)) => {
-                    return self
-                        .ingest_placed_chunk(
-                            chunk,
-                            data_commitment,
-                            chunk_len,
-                            chunk_key,
-                            role,
-                            source,
-                            writes,
-                        )
-                        .await;
-                }
-                Ok(None)
-                    if source == ChunkIngressSource::Fetched
-                        && role == PendingDrainRole::External =>
-                {
-                    return Err(AdvisoryChunkIngressError::Other(
-                        "fetched chunk has no local storage placement".to_string(),
+            Precheck::Checked {
+                chunk_len,
+                route:
+                    CheckedRoute::Placement {
+                        data_commitment,
+                        chunk_key,
+                    },
+                ..
+            } => {
+                return self
+                    .ingest_placed_chunk(
+                        chunk,
+                        data_commitment,
+                        chunk_len,
+                        chunk_key,
+                        role,
+                        source,
+                        writes,
                     )
-                    .into());
-                }
-                Ok(None) => {}
-                Err(error)
-                    if source == ChunkIngressSource::Fetched
-                        && role == PendingDrainRole::External =>
-                {
-                    warn!(
-                        ?error,
-                        chunk.data_commitment = %data_commitment,
-                        "Failed to read storage placements for a fetched chunk"
-                    );
-                    return Err(CriticalChunkIngressError::DatabaseError.into());
-                }
-                Err(error) => warn!(
-                    ?error,
-                    chunk.data_commitment = %data_commitment,
-                    "Failed to read storage placements; parking the chunk"
-                ),
+                    .await;
             }
-
-            // The transaction header can arrive after its chunk.
-            // Park this sent chunk until that header creates the cache row.
-            return self.park_until_header(data_commitment, chunk, role).await;
+            Precheck::Checked {
+                chunk_len,
+                route: CheckedRoute::Cache,
+                ..
+            } => chunk_len,
         };
-
-        // The commitment binds the size, so the cached size is the size this
-        // chunk claims.
-        let chunk_len = verify_anchored_chunk(
-            &geometry,
-            data_commitment,
-            cached_data_root.data_size,
-            chunk.as_ref(),
-        )?;
 
         // The background writer batches concurrent MDBX writes, but returns
         // only after the exact batch containing this chunk commits.
@@ -1329,68 +1207,7 @@ impl ChunkIngressServiceInner {
         &self,
         data_commitment: DataCommitment,
     ) -> eyre::Result<Option<u64>> {
-        let modules: Vec<_> = {
-            let guard = self.storage_modules_guard.read();
-            guard
-                .iter()
-                .filter(|storage_module| {
-                    storage_module
-                        .partition_assignment()
-                        .is_some_and(|assignment| {
-                            assignment.ledger_id.is_some() && assignment.slot_index.is_some()
-                        })
-                })
-                .cloned()
-                .collect()
-        };
-
-        #[cfg(test)]
-        let faulty_modules =
-            tests::PLACEMENT_READ_FAULT_MODULES.with(|faulty| faulty.borrow().clone());
-        #[cfg(test)]
-        let read_observer =
-            tests::PLACEMENT_READ_OBSERVER.with(|observer| observer.borrow().clone());
-
-        tokio::task::spawn_blocking(move || {
-            let mut any_answered = false;
-            let mut last_error = None;
-            for storage_module in modules {
-                #[cfg(test)]
-                if let Some(observer) = &read_observer {
-                    observer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                let read = storage_module.collect_data_root_infos(data_commitment);
-                #[cfg(test)]
-                let read = if faulty_modules.contains(&storage_module.id) {
-                    Err(eyre::eyre!("injected placement read error"))
-                } else {
-                    read
-                };
-                match read {
-                    Ok(placements) => {
-                        any_answered = true;
-                        if let Some(placement) = placements.0.first() {
-                            return Ok(Some(placement.data_size));
-                        }
-                    }
-                    Err(error) => {
-                        warn!(
-                            ?error,
-                            storage_module = storage_module.id,
-                            chunk.data_commitment = %data_commitment,
-                            "Failed to read storage placements from a module; trying the next module"
-                        );
-                        last_error = Some(error);
-                    }
-                }
-            }
-            match last_error {
-                Some(error) if !any_answered => Err(error),
-                _ => Ok(None),
-            }
-        })
-        .await
-        .map_err(|error| eyre::eyre!("placement lookup task failed: {error}"))?
+        read_placement_data_size(&self.storage_modules_guard, data_commitment).await
     }
 
     /// Ingest a chunk that has a storage placement and no cache row.
@@ -1905,6 +1722,384 @@ impl From<AdvisoryChunkIngressError> for IngressFailure {
     }
 }
 
+/// Cheap limits on a chunk before its header arrives: `bytes` at most
+/// `chunk_size`, `data_path` at most the configured max, and `tx_offset`
+/// valid for the claimed size.
+fn unconfirmed_chunk_bounds(
+    chunk: &UnpackedChunk,
+    chunk_size: u64,
+    max_preheader_data_path_bytes: usize,
+) -> Result<(), AdvisoryChunkIngressError> {
+    let chunk_len_u64 = u64::try_from(chunk.bytes.len())
+        .map_err(|_| AdvisoryChunkIngressError::PreHeaderOversizedBytes)?;
+    if chunk_len_u64 > chunk_size {
+        warn!(
+            "Dropping pre-header chunk for {} at offset {}: bytes.len() {} exceeds chunk_size {}",
+            &chunk.data_root,
+            &chunk.tx_offset,
+            chunk.bytes.len(),
+            chunk_size
+        );
+        return Err(AdvisoryChunkIngressError::PreHeaderOversizedBytes);
+    }
+    if chunk.data_path.0.len() > max_preheader_data_path_bytes {
+        warn!(
+            "Dropping pre-header chunk for {} at offset {}: data_path too large ({} > {})",
+            &chunk.data_root,
+            &chunk.tx_offset,
+            chunk.data_path.0.len(),
+            max_preheader_data_path_bytes
+        );
+        return Err(AdvisoryChunkIngressError::PreHeaderOversizedDataPath);
+    }
+
+    if !chunk.is_valid_offset(chunk_size) {
+        let max_offset = chunk.max_valid_offset(chunk_size);
+        warn!(
+            "Dropping pre-header chunk for {} at offset {}: tx_offset {} exceeds max valid offset {:?} for data_size {}",
+            &chunk.data_root, &chunk.tx_offset, *chunk.tx_offset, max_offset, chunk.data_size
+        );
+        return Err(AdvisoryChunkIngressError::PreHeaderInvalidOffset(format!(
+            "tx_offset {} exceeds max valid offset {:?} for data_size {}",
+            *chunk.tx_offset, max_offset, chunk.data_size
+        )));
+    }
+    Ok(())
+}
+
+/// The `data_size` of the first storage placement keyed by `data_commitment`.
+/// `None` when no module holds one.
+///
+/// The fault-injection thread locals are read on this task, before
+/// `spawn_blocking`, so a test that sets them on the caller is visible.
+async fn read_placement_data_size(
+    storage_modules_guard: &StorageModulesReadGuard,
+    data_commitment: DataCommitment,
+) -> eyre::Result<Option<u64>> {
+    let modules: Vec<_> = {
+        let guard = storage_modules_guard.read();
+        guard
+            .iter()
+            .filter(|storage_module| {
+                storage_module
+                    .partition_assignment()
+                    .is_some_and(|assignment| {
+                        assignment.ledger_id.is_some() && assignment.slot_index.is_some()
+                    })
+            })
+            .cloned()
+            .collect()
+    };
+
+    #[cfg(test)]
+    let faulty_modules = tests::PLACEMENT_READ_FAULT_MODULES.with(|faulty| faulty.borrow().clone());
+    #[cfg(test)]
+    let read_observer = tests::PLACEMENT_READ_OBSERVER.with(|observer| observer.borrow().clone());
+
+    tokio::task::spawn_blocking(move || {
+        let mut any_answered = false;
+        let mut last_error = None;
+        for storage_module in modules {
+            #[cfg(test)]
+            if let Some(observer) = &read_observer {
+                observer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let read = storage_module.collect_data_root_infos(data_commitment);
+            #[cfg(test)]
+            let read = if faulty_modules.contains(&storage_module.id) {
+                Err(eyre::eyre!("injected placement read error"))
+            } else {
+                read
+            };
+            match read {
+                Ok(placements) => {
+                    any_answered = true;
+                    if let Some(placement) = placements.0.first() {
+                        return Ok(Some(placement.data_size));
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        ?error,
+                        storage_module = storage_module.id,
+                        chunk.data_commitment = %data_commitment,
+                        "Failed to read storage placements from a module; trying the next module"
+                    );
+                    last_error = Some(error);
+                }
+            }
+        }
+        match last_error {
+            Some(error) if !any_answered => Err(error),
+            _ => Ok(None),
+        }
+    })
+    .await
+    .map_err(|error| eyre::eyre!("placement lookup task failed: {error}"))?
+}
+
+/// Checks that run before the first write. `PopStale` removes a stale
+/// recent-chunk key between the cache read and verification. `Leave` only
+/// reads, so the HTTP check changes no key set.
+async fn precheck_chunk_read(
+    config: &irys_types::Config,
+    db: &DatabaseProvider,
+    ingress_address: irys_types::IrysAddress,
+    recent_valid_chunks: &RwLock<LruCache<ChunkKey, ()>>,
+    recent_placed_chunks: &RwLock<LruCache<ChunkKey, ()>>,
+    pending_chunks: &RwLock<super::PriorityPendingChunks>,
+    storage_modules_guard: &StorageModulesReadGuard,
+    chunk: &UnpackedChunk,
+    source: ChunkIngressSource,
+    role: PendingDrainRole,
+    keys: RecentKeyPolicy,
+) -> Result<Precheck, ChunkIngressError> {
+    let chunk_size = config.consensus.chunk_size;
+    let geometry = config.data_tree_geometry();
+    let data_commitment = chunk.data_commitment(&geometry);
+    let chunk_key = chunk.chunk_key(&geometry);
+
+    // A row prune does not remove the key from `recent_valid_chunks`, so
+    // a key can be left over from an earlier upload of the same data.
+    // This node's ingress leaf for the chunk is deleted with the row, so
+    // a present leaf proves that the chunk was processed under the
+    // current row. Read the leaf only on a key hit. The LRU guard is
+    // released before the database read.
+    let recent_key_hit = recent_valid_chunks.read().await.contains(&chunk_key);
+    let leaf_address = recent_key_hit.then_some(ingress_address);
+
+    // Check whether this chunk has a cache row. The leaf
+    // is read in the same transaction, so it belongs to this row.
+    let _fetch_size_span = info_span!("chunk.fetch_data_size").entered();
+    let (cached_data_root, processed_under_current_row) = db
+        .view_cache_eyre(|read_tx| {
+            let cached_data_root =
+                irys_database::cached_data_root_by_commitment(read_tx, data_commitment)?;
+            let has_ingress_leaf = match (leaf_address, &cached_data_root) {
+                (Some(address), Some(_)) => irys_database::cached_ingress_chunk_root(
+                    read_tx.inner(),
+                    data_commitment,
+                    address,
+                    chunk.tx_offset,
+                )?
+                .is_some(),
+                _ => false,
+            };
+            Ok((cached_data_root, has_ingress_leaf))
+        })
+        .map_err(|e| {
+            error!(
+                "Database error fetching cached data_root for chunk data_root {:?} tx_offset {}: {:?}",
+                chunk.data_root, chunk.tx_offset, e
+            );
+            CriticalChunkIngressError::DatabaseError
+        })?;
+    drop(_fetch_size_span);
+
+    // A stale key must stop being visible before verification and the
+    // cache write. Otherwise a concurrent copy can pair the stale key
+    // with the leaf written below and return before the module write.
+    // The HTTP check leaves the key.
+    if recent_key_hit && !processed_under_current_row && keys == RecentKeyPolicy::PopStale {
+        recent_valid_chunks.write().await.pop(&chunk_key);
+    }
+
+    // Recheck the key because another task may have sampled it just
+    // before the stale-key removal above, then observed the new leaf.
+    // The early return is valid only while the key still records a
+    // completed full path under this row.
+    if processed_under_current_row && recent_valid_chunks.read().await.contains(&chunk_key) {
+        debug!(
+            "Chunk {} already processed recently, skipping re-gossip",
+            &chunk_key
+        );
+        return Ok(Precheck::Duplicate);
+    }
+
+    let Some(cached_data_root) = cached_data_root else {
+        // The cheap limits come before any index read.
+        unconfirmed_chunk_bounds(
+            chunk,
+            chunk_size,
+            config.mempool.max_preheader_data_path_bytes,
+        )?;
+
+        // A sent chunk that every placement already holds or accepted.
+        // A replay skips the placement scan and module write, but still
+        // parks when the pending copy is gone: a later upload of the same
+        // data needs the body and leaf under its new cache row. The key
+        // names the chunk, not its bytes, so a body that is not the parked
+        // copy is verified before it parks, or junk under a known key could
+        // replace an honest parked chunk.
+        if source == ChunkIngressSource::Sent
+            && recent_placed_chunks.read().await.contains(&chunk_key)
+        {
+            let already_parked = pending_chunks
+                .read()
+                .await
+                .get(&data_commitment)
+                .and_then(|parked| parked.peek(&chunk.tx_offset))
+                .is_some_and(|parked_chunk| parked_chunk == chunk);
+            if already_parked {
+                debug!(
+                    "Chunk {} already stored from its placement recently, skipping",
+                    &chunk_key
+                );
+                return Ok(Precheck::Duplicate);
+            }
+            let (chunk_len, validation) =
+                verify_anchored_chunk(&geometry, data_commitment, chunk.data_size, chunk)?;
+            return Ok(Precheck::Checked {
+                chunk_len,
+                validation,
+                route: CheckedRoute::AlreadyPlaced { data_commitment },
+            });
+        }
+
+        // Reject forged pre-header chunks before a placement lookup can
+        // make untrusted input scan every storage-module index. This
+        // commitment comes only from the chunk's own root and size, so
+        // the check needs no database state.
+        let (chunk_len, validation) =
+            verify_anchored_chunk(&geometry, data_commitment, chunk.data_size, chunk)?;
+
+        // No cache row: the row was pruned, or this node never cached the
+        // header. A storage placement exists only for a tx that a block
+        // included, so its commitment is anchored and its `data_size` is
+        // the header's. Store the chunk in the modules that hold it.
+        // A failed placement read parks a sent chunk, as before this lookup.
+        // An external fetch belongs to an existing placement and must not
+        // wait for a header that will never arrive on this node.
+        match read_placement_data_size(storage_modules_guard, data_commitment).await {
+            Ok(Some(_data_size)) => {
+                return Ok(Precheck::Checked {
+                    chunk_len,
+                    validation,
+                    route: CheckedRoute::Placement {
+                        data_commitment,
+                        chunk_key,
+                    },
+                });
+            }
+            Ok(None)
+                if source == ChunkIngressSource::Fetched && role == PendingDrainRole::External =>
+            {
+                return Err(AdvisoryChunkIngressError::Other(
+                    "fetched chunk has no local storage placement".to_string(),
+                )
+                .into());
+            }
+            Ok(None) => {}
+            Err(error)
+                if source == ChunkIngressSource::Fetched && role == PendingDrainRole::External =>
+            {
+                warn!(
+                    ?error,
+                    chunk.data_commitment = %data_commitment,
+                    "Failed to read storage placements for a fetched chunk"
+                );
+                return Err(CriticalChunkIngressError::DatabaseError.into());
+            }
+            Err(error) => {
+                warn!(
+                    ?error,
+                    chunk.data_commitment = %data_commitment,
+                    "Failed to read storage placements; parking the chunk"
+                );
+            }
+        }
+
+        // The proof is valid. No header for this commitment is known yet.
+        return Ok(Precheck::Parked {
+            data_commitment,
+            validation,
+        });
+    };
+
+    // The commitment binds the size, so the cached size is the size this
+    // chunk claims.
+    let (chunk_len, validation) = verify_anchored_chunk(
+        &geometry,
+        data_commitment,
+        cached_data_root.data_size,
+        chunk,
+    )?;
+    Ok(Precheck::Checked {
+        chunk_len,
+        validation,
+        route: CheckedRoute::Cache,
+    })
+}
+
+impl super::ChunkIngressState {
+    /// Read-only check for `POST /v1/chunks` and `POST /v1/chunk`.
+    /// Same checks the worker runs before its first write. No key removal,
+    /// park, write, or worker metric.
+    pub async fn precheck_http_chunk(
+        &self,
+        chunk: &UnpackedChunk,
+    ) -> Result<Precheck, ChunkIngressError> {
+        precheck_chunk_read(
+            &self.config,
+            &self.cache_watermark.db,
+            self.ingress_address,
+            &self.recent_valid_chunks,
+            &self.recent_placed_chunks,
+            &self.pending_chunks,
+            &self.storage_modules_guard,
+            chunk,
+            ChunkIngressSource::Sent,
+            PendingDrainRole::External,
+            RecentKeyPolicy::Leave,
+        )
+        .await
+    }
+}
+
+/// What the checks before the first write found.
+/// The worker still performs the write. The HTTP check stops here.
+#[derive(Debug)]
+pub enum Precheck {
+    /// The proof is valid and a header or a storage placement is known,
+    /// or this body is already stored.
+    Checked {
+        chunk_len: u64,
+        /// Proof-check time only. The worker records it. HTTP does not.
+        validation: std::time::Duration,
+        route: CheckedRoute,
+    },
+    /// The proof is valid. No header for this commitment is known yet.
+    Parked {
+        data_commitment: DataCommitment,
+        validation: std::time::Duration,
+    },
+    /// Already processed under the current cache row, or the same body
+    /// is already parked for a placement this node holds.
+    Duplicate,
+}
+
+/// Where a checked chunk goes once the worker may write.
+#[derive(Debug)]
+pub enum CheckedRoute {
+    /// A cache row exists. The worker queues the cache write.
+    Cache,
+    /// A storage placement holds this commitment.
+    Placement {
+        data_commitment: DataCommitment,
+        chunk_key: ChunkKey,
+    },
+    /// Every placement already accepted this chunk.
+    AlreadyPlaced { data_commitment: DataCommitment },
+}
+
+/// The worker removes a stale recent-chunk key between the cache read
+/// and verification. The HTTP check must not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecentKeyPolicy {
+    Leave,
+    PopStale,
+}
+
 /// Reasons why Chunk Ingress might fail
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ChunkIngressError {
@@ -1981,13 +2176,15 @@ impl CriticalChunkIngressError {
 }
 
 /// Check `chunk` against an anchored `data_commitment` and the `data_size`
-/// it binds. Returns the chunk length. Every error is the sender's fault.
+/// it binds. Returns the chunk length and the proof-check time. The caller
+/// records that time. This function does not, so a read-only check can use it.
+/// Every error is the sender's fault.
 pub(crate) fn verify_anchored_chunk(
     geometry: &irys_types::data_tree::Geometry,
     data_commitment: DataCommitment,
     data_size: u64,
     chunk: &UnpackedChunk,
-) -> Result<u64, CriticalChunkIngressError> {
+) -> Result<(u64, std::time::Duration), CriticalChunkIngressError> {
     // Validate the data_path/proof for the chunk, linking
     // data_root->chunk_hash
     let _proof_span = info_span!("chunk.validate_proof").entered();
@@ -2021,8 +2218,7 @@ pub(crate) fn verify_anchored_chunk(
         return Err(ingest_error_for_verify_failure(error));
     }
 
-    record_validation_duration(validation_start.elapsed_ms());
-    Ok(chunk_len)
+    Ok((chunk_len, validation_start.elapsed()))
 }
 
 /// Ingest error for a chunk that fails [`verify_data_chunk`]. Each result is
@@ -9369,10 +9565,12 @@ mod tests {
             storage_modules_guard: StorageModulesReadGuard::new(std::sync::Arc::new(
                 std::sync::RwLock::new(Vec::new()),
             )),
-            recent_valid_chunks: RwLock::new(LruCache::new(NonZeroUsize::new(8).expect("nonzero"))),
-            recent_placed_chunks: RwLock::new(LruCache::new(
+            recent_valid_chunks: Arc::new(RwLock::new(LruCache::new(
                 NonZeroUsize::new(8).expect("nonzero"),
-            )),
+            ))),
+            recent_placed_chunks: Arc::new(RwLock::new(LruCache::new(
+                NonZeroUsize::new(8).expect("nonzero"),
+            ))),
             pending_chunks: std::sync::Arc::new(RwLock::new(
                 super::super::PriorityPendingChunks::new(PENDING_ENTRY_CAP, preheader_cap),
             )),
@@ -9977,5 +10175,150 @@ mod tests {
                 Ok(())
             })
             .expect("read cache");
+    }
+
+    async fn recent_key_len(cache: &RwLock<LruCache<ChunkKey, ()>>) -> usize {
+        cache.read().await.len()
+    }
+
+    #[tokio::test]
+    async fn http_precheck_rejects_a_bad_proof_and_changes_no_pending_or_recent_key() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("precheck-bad-proof")
+            .build();
+        let (inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let geometry = inner.config.data_tree_geometry();
+        let seeded = valid_single_chunk(vec![3_u8; 32]);
+        let seeded_key = seeded.chunk_key(&geometry);
+        inner.recent_valid_chunks.write().await.put(seeded_key, ());
+        inner.recent_placed_chunks.write().await.put(seeded_key, ());
+        inner.pending_chunks.write().await.park(seeded);
+
+        let valid_len = recent_key_len(&inner.recent_valid_chunks).await;
+        let placed_len = recent_key_len(&inner.recent_placed_chunks).await;
+        let pending_len = inner.pending_chunks.read().await.len();
+
+        let mut bad = valid_single_chunk(vec![9_u8; 32]);
+        bad.bytes.0[0] ^= 0x5a;
+        let bad_key = bad.chunk_key(&geometry);
+
+        let result = inner
+            .precheck_chunk(
+                &bad,
+                ChunkIngressSource::Sent,
+                PendingDrainRole::External,
+                RecentKeyPolicy::Leave,
+            )
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(ChunkIngressError::Critical(
+                    CriticalChunkIngressError::InvalidProof
+                ))
+            ),
+            "a proof that does not match its chunk is rejected, got {result:?}"
+        );
+        assert_eq!(recent_key_len(&inner.recent_valid_chunks).await, valid_len);
+        assert!(inner.recent_valid_chunks.read().await.contains(&seeded_key));
+        assert!(!inner.recent_valid_chunks.read().await.contains(&bad_key));
+        assert_eq!(
+            recent_key_len(&inner.recent_placed_chunks).await,
+            placed_len
+        );
+        assert!(
+            inner
+                .recent_placed_chunks
+                .read()
+                .await
+                .contains(&seeded_key)
+        );
+        assert_eq!(inner.pending_chunks.read().await.len(), pending_len);
+        assert!(
+            !inner
+                .pending_chunks
+                .read()
+                .await
+                .get(&bad.data_commitment(&geometry))
+                .is_some_and(|parked| parked.peek(&bad.tx_offset).is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn http_precheck_reports_parked_when_no_header_is_known_and_writes_nothing() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("precheck-parked")
+            .build();
+        let (inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let chunk = valid_single_chunk(vec![4_u8; 32]);
+        let geometry = inner.config.data_tree_geometry();
+        let key = chunk.chunk_key(&geometry);
+        let pending_before = inner.pending_chunks.read().await.len();
+
+        let result = inner
+            .precheck_chunk(
+                &chunk,
+                ChunkIngressSource::Sent,
+                PendingDrainRole::External,
+                RecentKeyPolicy::Leave,
+            )
+            .await;
+
+        assert!(
+            matches!(result, Ok(Precheck::Parked { .. })),
+            "a valid chunk with no header is parked, got {result:?}"
+        );
+        assert!(
+            !inner.recent_valid_chunks.read().await.contains(&key),
+            "the check must not record a recent key"
+        );
+        assert_eq!(inner.pending_chunks.read().await.len(), pending_before);
+    }
+
+    #[tokio::test]
+    async fn http_precheck_keeps_a_stale_recent_key_that_the_worker_policy_removes() {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("precheck-stale-key")
+            .build();
+        let (inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let chunk = valid_single_chunk(vec![8_u8; 32]);
+        let geometry = inner.config.data_tree_geometry();
+        let key = chunk.chunk_key(&geometry);
+        inner.recent_valid_chunks.write().await.put(key, ());
+
+        let left = inner
+            .precheck_chunk(
+                &chunk,
+                ChunkIngressSource::Sent,
+                PendingDrainRole::External,
+                RecentKeyPolicy::Leave,
+            )
+            .await;
+        assert!(
+            matches!(left, Ok(Precheck::Parked { .. })),
+            "no header and a valid proof is parked, got {left:?}"
+        );
+        assert!(
+            inner.recent_valid_chunks.read().await.contains(&key),
+            "the HTTP check must not pop a stale recent key"
+        );
+
+        let popped = inner
+            .precheck_chunk(
+                &chunk,
+                ChunkIngressSource::Sent,
+                PendingDrainRole::External,
+                RecentKeyPolicy::PopStale,
+            )
+            .await;
+        assert!(
+            matches!(popped, Ok(Precheck::Parked { .. })),
+            "the worker policy still accepts the proof, got {popped:?}"
+        );
+        assert!(
+            !inner.recent_valid_chunks.read().await.contains(&key),
+            "the worker pops a stale recent key before it would verify"
+        );
     }
 }

@@ -122,7 +122,7 @@ async fn heavy_epoch_pruning_keeps_bodies_on_a_live_publish_slot() -> eyre::Resu
             .await
             .unwrap();
 
-        assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+        assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
     }
 
     let expected_cached =

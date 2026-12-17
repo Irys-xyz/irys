@@ -23,7 +23,7 @@ pub(super) fn record_chunk_duplicate() {
     DUPLICATES.add(1, &[]);
 }
 
-pub(super) fn record_validation_duration(ms: f64) {
+pub(crate) fn record_validation_duration(ms: f64) {
     VALIDATION_MS.record(ms, &[]);
 }
 

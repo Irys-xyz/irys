@@ -37,10 +37,10 @@ pub mod validation_service;
 
 pub use block_producer::*;
 pub use chunk_ingress_service::{
-    AdvisoryChunkIngressError, ChunkIngressError, ChunkIngressMessage, ChunkIngressService,
-    ChunkIngressSource, ChunkIngressState, CriticalChunkIngressError, HttpAdmissionGuard,
-    HttpChunkEnqueueError, IngressProofError, IngressProofGenerationError, PriorityPendingChunks,
-    enqueue_http_chunk,
+    AdvisoryChunkIngressError, CheckedRoute, ChunkIngressError, ChunkIngressMessage,
+    ChunkIngressService, ChunkIngressSource, ChunkIngressState, CriticalChunkIngressError,
+    HttpAdmissionGuard, HttpChunkEnqueueError, IngressProofError, IngressProofGenerationError,
+    Precheck, PriorityPendingChunks, admit_http_chunk, send_admitted_http_chunk,
 };
 pub use data_sync_service::*;
 pub use mempool_guard::*;

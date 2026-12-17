@@ -7,8 +7,10 @@ pub(crate) mod metrics;
 pub mod pending_chunks;
 pub(crate) mod pending_ingress_proofs;
 
-pub use chunks::{AdvisoryChunkIngressError, ChunkIngressError, CriticalChunkIngressError};
-pub use http_admission::{HttpChunkEnqueueError, enqueue_http_chunk};
+pub use chunks::{
+    AdvisoryChunkIngressError, CheckedRoute, ChunkIngressError, CriticalChunkIngressError, Precheck,
+};
+pub use http_admission::{HttpChunkEnqueueError, admit_http_chunk, send_admitted_http_chunk};
 pub use ingress_proofs::{
     IngressProofError, IngressProofGenerationError, IngressProofGenerationState,
 };
@@ -159,6 +161,12 @@ pub struct ChunkIngressState {
     /// chunk after `POST /v1/chunk` has already returned 200.
     pub http_ingress_open: Arc<Mutex<bool>>,
     cache_watermark: CacheWatermark,
+    /// Same maps the worker uses. The HTTP check only reads them.
+    recent_valid_chunks: Arc<RwLock<LruCache<ChunkKey, ()>>>,
+    recent_placed_chunks: Arc<RwLock<LruCache<ChunkKey, ()>>>,
+    storage_modules_guard: StorageModulesReadGuard,
+    config: Config,
+    ingress_address: IrysAddress,
     /// Lets a test hold a generation lease, so no background service replaces
     /// the proof that the test stored.
     #[cfg(any(test, feature = "test-utils"))]
@@ -230,7 +238,7 @@ pub(crate) struct ChunkIngressServiceInner {
     /// Therefore, a key can remain from an earlier upload of the same data.
     /// A hit skips the chunk only when its cache row and ingress leaf remain.
     /// The prune deletes the leaves with the row.
-    pub(crate) recent_valid_chunks: tokio::sync::RwLock<LruCache<ChunkKey, ()>>,
+    pub(crate) recent_valid_chunks: Arc<RwLock<LruCache<ChunkKey, ()>>>,
     /// Sent chunks that every storage placement holds or has accepted.
     /// These chunks have no cache row.
     /// A replay skips the placement scan, proof check, and module write.
@@ -241,7 +249,7 @@ pub(crate) struct ChunkIngressServiceInner {
     /// placement write succeeds.
     /// This cache is separate from `recent_valid_chunks`.
     /// Therefore, a later cache row still sends the chunk through the cached path.
-    pub(crate) recent_placed_chunks: tokio::sync::RwLock<LruCache<ChunkKey, ()>>,
+    pub(crate) recent_placed_chunks: Arc<RwLock<LruCache<ChunkKey, ()>>>,
     pub(crate) pending_chunks: Arc<RwLock<PriorityPendingChunks>>,
     pub(crate) pending_ingress_proofs: Mutex<PendingIngressProofs>,
     pub(crate) chunk_data_writer: chunk_data_writer::ChunkDataWriter,
@@ -448,6 +456,15 @@ impl ChunkIngressService {
             max_preheader_chunks_per_item,
         )));
         let http_ingress_open = Arc::new(Mutex::new(true));
+        // Built once, before the worker starts, so the HTTP check and the
+        // worker read the same key sets. The address derivation is an EC
+        // public-key computation, too costly to repeat for each chunk.
+        let recent_valid_chunks = Arc::new(RwLock::new(LruCache::new(
+            NonZeroUsize::new(max_valid_chunks).unwrap(),
+        )));
+        let recent_placed_chunks =
+            Arc::new(RwLock::new(LruCache::new(RECENT_PLACED_CHUNKS_CAPACITY)));
+        let ingress_address = config.irys_signer().address();
         let chunk_ingress_state = ChunkIngressState {
             pending_chunks: pending_chunks.clone(),
             http_ingress_open: Arc::clone(&http_ingress_open),
@@ -456,6 +473,11 @@ impl ChunkIngressService {
                 chunk_size: config.consensus.chunk_size,
                 max_cache_size_bytes: config.node_config.cache.max_cache_size_bytes,
             },
+            recent_valid_chunks: Arc::clone(&recent_valid_chunks),
+            recent_placed_chunks: Arc::clone(&recent_placed_chunks),
+            storage_modules_guard: storage_modules_guard.clone(),
+            config: config.clone(),
+            ingress_address,
             #[cfg(any(test, feature = "test-utils"))]
             ingress_proof_generation_state: ingress_proof_generation_state.clone(),
         };
@@ -463,10 +485,6 @@ impl ChunkIngressService {
         let handle_for_inner = runtime_handle.clone();
         let handle = runtime_handle.spawn(
             async move {
-                let recent_valid_chunks = tokio::sync::RwLock::new(LruCache::new(
-                    NonZeroUsize::new(max_valid_chunks).unwrap(),
-                ));
-                let ingress_address = config.irys_signer().address();
                 let ingress_geometry = config.data_tree_geometry();
                 let backfill_db = irys_db.clone();
                 let retry_roots = match handle_for_inner
@@ -513,9 +531,7 @@ impl ChunkIngressService {
                     service_senders,
                     storage_modules_guard,
                     recent_valid_chunks,
-                    recent_placed_chunks: tokio::sync::RwLock::new(LruCache::new(
-                        RECENT_PLACED_CHUNKS_CAPACITY,
-                    )),
+                    recent_placed_chunks,
                     pending_chunks,
                     pending_ingress_proofs: Mutex::new(PendingIngressProofs::new(
                         max_pending_ingress_proofs,
@@ -1090,6 +1106,8 @@ mod overload_helpers_tests {
         use irys_database::DatabaseProviderTestExt as _;
         let db = DatabaseProvider::for_testing(tmp.as_ref(), &tmp.as_ref().join("cache"))
             .expect("open test databases");
+        let config = irys_types::Config::new_with_random_peer_id(irys_types::NodeConfig::testing());
+        let ingress_address = config.irys_signer().address();
         ChunkIngressState {
             pending_chunks,
             http_ingress_open: Arc::new(Mutex::new(true)),
@@ -1098,6 +1116,17 @@ mod overload_helpers_tests {
                 chunk_size,
                 max_cache_size_bytes,
             },
+            recent_valid_chunks: Arc::new(RwLock::new(LruCache::new(
+                NonZeroUsize::new(8).unwrap(),
+            ))),
+            recent_placed_chunks: Arc::new(RwLock::new(LruCache::new(
+                NonZeroUsize::new(8).unwrap(),
+            ))),
+            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(
+                Vec::new(),
+            ))),
+            config,
+            ingress_address,
             ingress_proof_generation_state: IngressProofGenerationState::default(),
         }
     }

@@ -20,15 +20,17 @@ pub enum HttpChunkEnqueueError {
 
 /// `cache_watermark_reached` is `ChunkIngressState::cache_watermark_reached`,
 /// read by the caller before admission.
-pub async fn enqueue_http_chunk(
-    chunk: UnpackedChunk,
-    sender: &UnboundedSender<Traced<ChunkIngressMessage>>,
+///
+/// Takes an admission permit and returns it. The caller sends the chunk with
+/// [`send_admitted_http_chunk`] after its own checks. Dropping the guard
+/// releases the permit.
+pub async fn admit_http_chunk(
     admission: &Arc<Semaphore>,
     waiters: &Arc<Semaphore>,
     timeout: Duration,
     accepting: &Arc<Mutex<bool>>,
     cache_watermark_reached: bool,
-) -> Result<(), HttpChunkEnqueueError> {
+) -> Result<HttpAdmissionGuard, HttpChunkEnqueueError> {
     {
         let open = accepting
             .lock()
@@ -63,7 +65,6 @@ pub async fn enqueue_http_chunk(
             acquired
         }
     };
-    let guard = HttpAdmissionGuard::new(permit);
     {
         let open = accepting
             .lock()
@@ -71,21 +72,59 @@ pub async fn enqueue_http_chunk(
         if !*open {
             return Err(HttpChunkEnqueueError::ChannelClosed);
         }
-        sender
-            .send_traced(ChunkIngressMessage::IngestChunk(
-                chunk,
-                None,
-                Some(guard),
-                ChunkIngressSource::Sent,
-            ))
-            .map_err(|_| HttpChunkEnqueueError::ChannelClosed)?;
     }
+    Ok(HttpAdmissionGuard::new(permit))
+}
+
+/// Send a chunk that already holds an admission permit.
+/// A closed ingress drops the guard and does not enqueue.
+pub fn send_admitted_http_chunk(
+    chunk: UnpackedChunk,
+    sender: &UnboundedSender<Traced<ChunkIngressMessage>>,
+    guard: HttpAdmissionGuard,
+    accepting: &Arc<Mutex<bool>>,
+) -> Result<(), HttpChunkEnqueueError> {
+    let open = accepting
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !*open {
+        return Err(HttpChunkEnqueueError::ChannelClosed);
+    }
+    sender
+        .send_traced(ChunkIngressMessage::IngestChunk(
+            chunk,
+            None,
+            Some(guard),
+            ChunkIngressSource::Sent,
+        ))
+        .map_err(|_| HttpChunkEnqueueError::ChannelClosed)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two steps of the HTTP handler without its check between them.
+    async fn enqueue_http_chunk(
+        chunk: UnpackedChunk,
+        sender: &UnboundedSender<Traced<ChunkIngressMessage>>,
+        admission: &Arc<Semaphore>,
+        waiters: &Arc<Semaphore>,
+        timeout: Duration,
+        accepting: &Arc<Mutex<bool>>,
+        cache_watermark_reached: bool,
+    ) -> Result<(), HttpChunkEnqueueError> {
+        let guard = admit_http_chunk(
+            admission,
+            waiters,
+            timeout,
+            accepting,
+            cache_watermark_reached,
+        )
+        .await?;
+        send_admitted_http_chunk(chunk, sender, guard, accepting)
+    }
     use irys_types::{DataRoot, H256};
 
     fn dummy_chunk() -> UnpackedChunk {

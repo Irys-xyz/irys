@@ -38,12 +38,7 @@ async fn post_chunk(
     state: web::Data<ApiState>,
     body: Json<UnpackedChunk>,
 ) -> Result<HttpResponse, ApiError> {
-    post_chunk::post_chunk_inner(
-        state,
-        body.into_inner(),
-        post_chunk::PostChunkResponse::Legacy,
-    )
-    .await
+    post_chunk::post_chunk_inner(state, body.into_inner(), post_chunk::ChunkPostPath::Legacy).await
 }
 
 async fn get_tx_promotion_status(

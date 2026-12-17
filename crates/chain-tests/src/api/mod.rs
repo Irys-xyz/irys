@@ -1,5 +1,6 @@
 use irys_types::DataLedger;
 mod api;
+mod chunk_check;
 mod client;
 mod commitment_anchor_window;
 mod epoch_partition_assignments_endpoint;

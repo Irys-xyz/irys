@@ -1,6 +1,6 @@
 # ADR 0001: HTTP chunk POST acknowledges on enqueue
 
-**Status:** Accepted
+**Status:** Accepted. The reply contract is replaced by [ADR 0003](0003-http-chunk-check-before-reply.md). Admission and the queue design in this record stay.
 
 ## Context
 

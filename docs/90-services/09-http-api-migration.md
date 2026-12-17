@@ -24,7 +24,7 @@ OpenAPI document.
 | `GET /v1/tx/{id}/promotion-status` | `GET /v1/txs/{txId}/promotion-status` | The new response is the promotion height as a decimal string. | Temporary; keeps old wrapper |
 | `GET /v1/tx/{id}/local/data-start-offset` | `GET /v1/txs/{txId}/local/data-start-offset` | Chunk offsets are decimal strings. | Temporary |
 | `GET /v1/tx/{id}/ingress-status` | `GET /v1/txs/{txId}/ingress-status` | Members are camelCase; chunk totals are decimal strings. | No |
-| `POST /v1/chunk` | `POST /v1/chunks` | During admission-only handling, an admitted chunk returns `202`. | Temporary; keeps old `200` status |
+| `POST /v1/chunk` | `POST /v1/chunks` | A checked or already stored chunk returns `204`. A valid chunk with no known header returns `202`. A rejected chunk returns `400` with a code. | Temporary; keeps `200` for every accepted chunk, parked included |
 | `GET /v1/chunk/ledger/{ledger}/{offset}` | `GET /v1/chunks/ledger/{ledgerId}/{ledgerOffset}` | Numeric ledger id; offsets are decimal path values. | No |
 | `GET /v1/chunk/data-commitment/{ledger}/{commitment}/{offset}` | `GET /v1/chunks/data-commitment/{ledgerId}/{dataCommitment}/{offset}` | Uses the data commitment, not the data root. | No |
 

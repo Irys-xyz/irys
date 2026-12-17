@@ -90,15 +90,12 @@ impl ApiClientExt for IrysApiClient {
 
     async fn upload_chunks(&self, peer: SocketAddr, tx: &DataTransaction) -> eyre::Result<()> {
         for chunk in tx.data_chunks()? {
-            let _response = self
-                .make_request_with_fallback::<(), _>(
-                    peer,
-                    Method::POST,
-                    PublicRoute::Chunk.template(),
-                    "/v1/chunk",
-                    Some(&chunk),
-                )
-                .await?;
+            if self.post_chunk(peer, &chunk).await? == crate::PostedChunk::AcceptedNotChecked {
+                debug!(
+                    tx_offset = %chunk.tx_offset,
+                    "chunk accepted, but the node did not confirm it"
+                );
+            }
         }
 
         Ok(())
@@ -121,15 +118,14 @@ impl ApiClientExt for IrysApiClient {
                 tx_offset,
             };
             let now = Instant::now();
-            let _response = self
-                .make_request_with_fallback::<(), _>(
-                    peer,
-                    Method::POST,
-                    PublicRoute::Chunk.template(),
-                    "/v1/chunk",
-                    Some(&unpacked_chunk),
-                )
-                .await?;
+            if self.post_chunk(peer, &unpacked_chunk).await?
+                == crate::PostedChunk::AcceptedNotChecked
+            {
+                debug!(
+                    tx_offset = %unpacked_chunk.tx_offset,
+                    "chunk accepted, but the node did not confirm it"
+                );
+            }
             debug!("Uploading chunk {} took {:.3?}", idx, now.elapsed());
         }
 

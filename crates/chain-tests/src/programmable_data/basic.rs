@@ -201,7 +201,7 @@ async fn heavy_test_programmable_data_basic() -> eyre::Result<()> {
             .await
             .unwrap();
 
-        assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
+        assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
     }
 
     // wait for the chunks to migrate

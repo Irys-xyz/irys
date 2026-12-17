@@ -3370,11 +3370,14 @@ impl IrysNodeTest<IrysNodeCtx> {
             .await;
 
         debug!("chunk_index: {:?}", chunk_index);
-        assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+        assert!(
+            status == reqwest::StatusCode::NO_CONTENT || status == reqwest::StatusCode::ACCEPTED,
+            "chunk post status {status}"
+        );
         let offset = TxChunkOffset::from(u32::try_from(chunk_index).expect("chunk index fits u32"));
         self.wait_until_chunk_accepted(tx.header.data_root, tx.header.data_size, offset, 10)
             .await
-            .expect("chunk admitted after POST /v1/chunks 202");
+            .expect("chunk admitted after POST /v1/chunks");
     }
 
     pub async fn wait_until_chunk_accepted(
@@ -4796,7 +4799,11 @@ pub async fn post_chunk<T, B>(
     )
     .await;
 
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let status = resp.status();
+    assert!(
+        status == StatusCode::NO_CONTENT || status == StatusCode::ACCEPTED,
+        "chunk post status {status}"
+    );
 }
 
 /// Posts a storage transaction to the node via HTTP POST request using the actix-web test framework.

@@ -80,7 +80,11 @@ async fn upload_all_chunks(node: &IrysNodeTest<IrysNodeCtx>, tx: &DataTransactio
             tx.header.data_size,
         )
         .await;
-        assert_eq!(status, reqwest::StatusCode::ACCEPTED, "chunk {chunk_index}");
+        assert_eq!(
+            status,
+            reqwest::StatusCode::NO_CONTENT,
+            "chunk {chunk_index}"
+        );
     }
 }
 
