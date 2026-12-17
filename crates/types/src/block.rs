@@ -324,6 +324,12 @@ impl IrysBlockHeader {
     /// The chain id and the chunk size both come from `consensus`. One value
     /// keeps those two `u64`s from being swapped.
     pub fn is_signature_and_poa_chunk_valid(&self, consensus: &crate::ConsensusConfig) -> bool {
+        // A version 2 proof list can disagree with its transaction ids. The
+        // block hash reads every group, and a later check rejects that shape.
+        // Refuse it before that hash.
+        if matches!(self, Self::V2(_)) && !self.v2_proof_groups_match_transaction_ids() {
+            return false;
+        }
         if !self.is_signature_valid(consensus.chain_id) {
             return false;
         }
@@ -338,6 +344,19 @@ impl IrysBlockHeader {
         };
         chunk.len() <= chunk_limit
             && H256::from(crate::hash_sha256(chunk.as_ref())) == self.chunk_hash
+    }
+
+    /// One non-empty proof group for each transaction id, when `proofs` is present.
+    ///
+    /// Absent proofs are a separate case. A Publish ledger with no transactions
+    /// uses that case. The check does not decide which ledgers may carry proofs.
+    fn v2_proof_groups_match_transaction_ids(&self) -> bool {
+        self.data_ledgers.iter().all(|ledger| {
+            let Some(proofs) = &ledger.proofs else {
+                return true;
+            };
+            proofs.len() == ledger.tx_ids.len() && proofs.iter().all(|group| !group.is_empty())
+        })
     }
 
     /// Get the chunk hash (convenience method)
@@ -2178,6 +2197,65 @@ mod tests {
             too_long.chunk_hash
         );
         assert!(!too_long.is_signature_and_poa_chunk_valid(&config.consensus));
+    }
+
+    /// A peer can send proof groups that do not match the transaction ids.
+    /// The block hash still covers that list, so a correct hash and signature
+    /// are not enough. Full-header admission rejects the shape before it hashes.
+    #[test]
+    fn version_2_full_header_rejects_unmatched_proof_groups() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = &config.consensus;
+        let proof = IngressProof::default().to_block_proof();
+
+        let signed = |tx_count: usize, groups: Option<Vec<Vec<_>>>| {
+            let mut inner = mock_header();
+            inner.data_ledgers[0].tx_ids = H256List(
+                (1..=tx_count)
+                    .map(|byte| H256::from([u8::try_from(byte).unwrap(); 32]))
+                    .collect(),
+            );
+            inner.data_ledgers[0].proofs = groups.map(IngressProofsList);
+            let mut header = IrysBlockHeader::V2(inner);
+            config.irys_signer().sign_block_header(&mut header).unwrap();
+            assert!(
+                header.is_signature_valid(consensus.chain_id),
+                "the block hash and signature are correct"
+            );
+            header
+        };
+
+        let absent = signed(0, None);
+        assert!(absent.is_signature_and_poa_chunk_valid(consensus));
+
+        let matched = signed(2, Some(vec![vec![proof.clone()], vec![proof.clone()]]));
+        assert!(matched.is_signature_and_poa_chunk_valid(consensus));
+
+        let extra_empty = signed(1, Some(vec![vec![proof.clone()], vec![]]));
+        assert!(!extra_empty.is_signature_and_poa_chunk_valid(consensus));
+
+        let missing = signed(2, Some(vec![vec![proof.clone()]]));
+        assert!(!missing.is_signature_and_poa_chunk_valid(consensus));
+
+        let empty_middle = signed(3, Some(vec![vec![proof.clone()], vec![], vec![proof]]));
+        assert!(!empty_middle.is_signature_and_poa_chunk_valid(consensus));
+    }
+
+    /// Version 1 admission does not use the version 2 proof-group shape.
+    #[test]
+    fn version_1_full_header_keeps_a_mismatched_proof_list() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let mut inner = mock_header();
+        inner.data_ledgers[0].tx_ids = H256List(vec![H256::from([1_u8; 32])]);
+        inner.data_ledgers[0].proofs = Some(IngressProofsList(vec![
+            vec![IngressProof::default().to_block_proof()],
+            vec![],
+        ]));
+        let mut header = IrysBlockHeader::V1(inner);
+        config.irys_signer().sign_block_header(&mut header).unwrap();
+
+        assert!(header.is_signature_valid(config.consensus.chain_id));
+        assert!(header.is_signature_and_poa_chunk_valid(&config.consensus));
     }
 
     /// The chain id and the chunk size are both `u64`. This header is valid
