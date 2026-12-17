@@ -151,10 +151,209 @@ fn build_document() -> Value {
     stamp_passthrough(&mut document);
     drop_module_tags(&mut document);
     annotate_responses(&mut document);
+    // Option fields are omitted on the wire. Protocol components keep canonical null.
+    strip_omitted_nulls(&mut document);
+    inline_nullable_protocol_fee(&mut document);
     mark_protocol_objects(&mut document);
+    close_commitment_request_variants(&mut document);
+    close_execution_rpc_request(&mut document);
     // Rust `Default` is not a protocol default. A zero or null default would describe the wrong JSON.
     strip_schema_defaults(&mut document);
     document
+}
+
+/// HTTP `Option` fields are omitted. A schema outside a protocol component must not admit null.
+fn strip_omitted_nulls(document: &mut Value) {
+    let Some(root) = document.as_object_mut() else {
+        return;
+    };
+    if let Some(schemas) = root
+        .get_mut("components")
+        .and_then(Value::as_object_mut)
+        .and_then(|components| components.get_mut("schemas"))
+        .and_then(Value::as_object_mut)
+    {
+        for (name, schema) in schemas.iter_mut() {
+            if PROTOCOL_SCHEMA_NAMES
+                .iter()
+                .any(|protocol| protocol == name)
+            {
+                continue;
+            }
+            strip_null_schema(schema);
+        }
+    }
+    if let Some(paths) = root.get_mut("paths") {
+        strip_null_schema(paths);
+    }
+}
+
+fn strip_null_schema(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                strip_null_schema(item);
+            }
+        }
+        Value::Object(map) => {
+            if schema_object(map) {
+                remove_null_admission(map);
+            }
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                if key == "example" || key == "examples" {
+                    continue;
+                }
+                if let Some(child) = map.get_mut(&key) {
+                    strip_null_schema(child);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn schema_object(map: &Map<String, Value>) -> bool {
+    map.contains_key("type")
+        || map.contains_key("nullable")
+        || map.contains_key("oneOf")
+        || map.contains_key("anyOf")
+        || map.contains_key("allOf")
+        || map.contains_key("properties")
+        || map.contains_key("$ref")
+}
+
+fn remove_null_admission(map: &mut Map<String, Value>) {
+    if map.get("nullable") == Some(&Value::Bool(true)) {
+        map.remove("nullable");
+    }
+    if let Some(Value::Array(kinds)) = map.get_mut("type") {
+        kinds.retain(|kind| kind.as_str() != Some("null"));
+    }
+    if let Some(Value::Array(kinds)) = map.get("type").cloned()
+        && kinds.len() == 1
+    {
+        map.insert("type".to_owned(), kinds[0].clone());
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(Value::Array(items)) = map.get_mut(key) {
+            items.retain(|item| !is_null_only_schema(item));
+        }
+        let single = map
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.len() == 1);
+        if !single {
+            continue;
+        }
+        let Some(Value::Array(mut items)) = map.remove(key) else {
+            continue;
+        };
+        let Some(Value::Object(inner)) = items.pop() else {
+            continue;
+        };
+        for (name, child) in inner {
+            map.entry(name).or_insert(child);
+        }
+    }
+}
+
+fn is_null_only_schema(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.get("type").and_then(Value::as_str) == Some("null") && !object.contains_key("$ref")
+}
+
+/// `permFee` is canonical JSON and may be null. A oneOf of null and a `$ref` cannot stay:
+/// the request rule checks each branch, and a `$ref` sibling does not add null.
+fn inline_nullable_protocol_fee(document: &mut Value) {
+    let Some(fee) =
+        document.pointer_mut("/components/schemas/DataTransactionRequest/properties/permFee")
+    else {
+        return;
+    };
+    if fee.get("oneOf").is_none() {
+        return;
+    }
+    *fee = json!({
+        "description": "A fee as a decimal string.",
+        "pattern": "^[0-9]+$",
+        "type": ["string", "null"]
+    });
+}
+
+fn close_commitment_request_variants(document: &mut Value) {
+    let Some(items) = document
+        .pointer_mut("/components/schemas/CommitmentTypeRequest/oneOf")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for item in items {
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        if object.get("$ref").is_some() {
+            continue;
+        }
+        let is_object = object.get("type").and_then(Value::as_str) == Some("object")
+            || object.contains_key("properties");
+        if is_object && !object.contains_key("additionalProperties") {
+            object.insert("additionalProperties".to_owned(), Value::Bool(false));
+        }
+    }
+}
+
+/// The body the execution client understands. The node does not check it: the client answers a
+/// wrong call with its own JSON-RPC error.
+fn close_execution_rpc_request(document: &mut Value) {
+    let Some(schema) = document
+        .get_mut("paths")
+        .and_then(Value::as_object_mut)
+        .and_then(|paths| paths.get_mut("/v1/execution-rpc"))
+        .and_then(Value::as_object_mut)
+        .and_then(|item| item.get_mut("post"))
+        .and_then(Value::as_object_mut)
+        .and_then(|operation| operation.get_mut("requestBody"))
+        .and_then(Value::as_object_mut)
+        .and_then(|body| body.get_mut("content"))
+        .and_then(Value::as_object_mut)
+        .and_then(|content| content.get_mut("application/json"))
+        .and_then(Value::as_object_mut)
+        .and_then(|media| media.get_mut("schema"))
+    else {
+        return;
+    };
+    *schema = execution_rpc_request_schema();
+}
+
+fn execution_rpc_call_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["jsonrpc", "method"],
+        "properties": {
+            "jsonrpc": {"type": "string"},
+            "method": {"type": "string"},
+            "params": {},
+            "id": {}
+        }
+    })
+}
+
+fn execution_rpc_request_schema() -> Value {
+    json!({
+        "oneOf": [
+            execution_rpc_call_schema(),
+            {
+                "type": "array",
+                "additionalProperties": false,
+                "minItems": 1,
+                "items": execution_rpc_call_schema()
+            }
+        ]
+    })
 }
 
 fn strip_schema_defaults(value: &mut Value) {
@@ -249,6 +448,7 @@ fn strip_schema_defaults(value: &mut Value) {
         irys_types::openapi::LedgerId,
         irys_types::openapi::MetadataFormat,
         irys_types::H256,
+        crate::routes::block_index::BlockOrder,
         IngressProofSigner,
         PersistedQueryItem,
     ))
@@ -567,10 +767,9 @@ fn problem_schema_name(reference: &str) -> Option<&str> {
     Some(name)
 }
 
-/// Mark each protocol object and every inline object nested inside it.
+/// Mark each protocol schema and every inline schema nested inside it, scalars included.
 ///
-/// A `$ref` is not followed. The lint exempts only the object that carries the marker, so a
-/// nested inline schema needs its own marker.
+/// A `$ref` is not followed. The lint exempts only the schema object that carries the marker.
 fn mark_protocol_objects(document: &mut Value) {
     let Some(schemas) = document
         .pointer_mut("/components/schemas")
@@ -598,9 +797,7 @@ fn mark_inline_tree(schema: &mut Value) {
     if !schema.is_object() || schema.get("$ref").is_some() {
         return;
     }
-    if inline_object_schema(schema)
-        && let Some(object) = schema.as_object_mut()
-    {
+    if let Some(object) = schema.as_object_mut() {
         object.insert("x-irys-protocol-object".to_owned(), Value::Bool(true));
     }
     let Some(object) = schema.as_object_mut() else {
@@ -635,22 +832,6 @@ fn mark_inline_tree(schema: &mut Value) {
     if let Some(not_schema) = object.get_mut("not") {
         mark_inline_tree(not_schema);
     }
-}
-
-fn inline_object_schema(schema: &Value) -> bool {
-    let Some(object) = schema.as_object() else {
-        return false;
-    };
-    let type_is_object = match object.get("type") {
-        Some(Value::String(kind)) => kind == "object",
-        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind.as_str() == Some("object")),
-        _ => false,
-    };
-    type_is_object
-        || object.contains_key("properties")
-        || object.contains_key("allOf")
-        || object.contains_key("oneOf")
-        || object.contains_key("anyOf")
 }
 
 const PROTOCOL_SCHEMA_NAMES: &[&str] = &[
@@ -935,11 +1116,271 @@ mod tests {
             json!(true),
             "the lint exempts only the object that carries the marker"
         );
+        assert_eq!(
+            block["properties"]["poa"]["properties"]["partitionHash"]["x-irys-protocol-object"],
+            json!(true),
+            "a nested scalar schema needs its own marker"
+        );
         assert!(
             document["components"]["schemas"]["DecimalString"]
                 .get("x-irys-protocol-object")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn optional_http_fields_omit_null_in_the_document() {
+        let document = document();
+        let next_cursor =
+            &document["components"]["schemas"]["BlocksPage"]["properties"]["nextCursor"];
+        assert!(
+            !next_cursor.to_string().contains("null"),
+            "an omitted cursor is not null: {next_cursor}"
+        );
+        let detail = &document["components"]["schemas"]["Problem_NodeCode"]["properties"]["detail"];
+        assert!(
+            !detail.to_string().contains("null"),
+            "an omitted problem detail is not null: {detail}"
+        );
+        let difficulty = &document["components"]["schemas"]["MiningVdfLimiterInfo"]["properties"]["vdfDifficulty"];
+        assert!(
+            difficulty.get("oneOf").is_none() && !difficulty.to_string().contains("null"),
+            "an omitted difficulty collapses off oneOf: {difficulty}"
+        );
+    }
+
+    #[test]
+    fn protocol_nulls_and_wide_integers_stay_and_carry_the_marker() {
+        let document = document();
+        let chunk = &document["components"]["schemas"]["CombinedBlockHeader"]["properties"]["poa"]
+            ["properties"]["chunk"];
+        assert_eq!(chunk["x-irys-protocol-object"], json!(true));
+        assert!(
+            chunk["type"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "null")),
+            "a canonical proof chunk stays nullable: {chunk}"
+        );
+        let data_size =
+            &document["components"]["schemas"]["ChunkFormat"]["oneOf"][1]["properties"]["dataSize"];
+        assert_eq!(data_size["format"], json!("int64"));
+        assert_eq!(data_size["x-irys-protocol-object"], json!(true));
+        let unpacked =
+            &document["components"]["schemas"]["ChunkFormat"]["oneOf"][0]["properties"]["type"];
+        assert_eq!(unpacked["enum"], json!(["unpacked"]));
+        assert_eq!(unpacked["x-irys-protocol-object"], json!(true));
+    }
+
+    #[test]
+    fn a_protocol_fee_keeps_null_without_a_one_of() {
+        let document = document();
+        let perm_fee =
+            &document["components"]["schemas"]["DataTransactionRequest"]["properties"]["permFee"];
+        assert!(
+            perm_fee.get("oneOf").is_none(),
+            "a request oneOf is not a closed body: {perm_fee}"
+        );
+        assert!(
+            perm_fee["type"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "null")),
+            "canonical JSON sends permFee null: {perm_fee}"
+        );
+        assert_eq!(perm_fee["pattern"], json!("^[0-9]+$"));
+        assert_eq!(perm_fee["x-irys-protocol-object"], json!(true));
+    }
+
+    #[test]
+    fn commitment_request_variants_reject_unknown_members() {
+        let document = document();
+        let variants = document["components"]["schemas"]["CommitmentTypeRequest"]["oneOf"]
+            .as_array()
+            .expect("commitment oneOf");
+        assert!(!variants.is_empty());
+        for variant in variants {
+            assert_eq!(
+                variant["additionalProperties"],
+                json!(false),
+                "unknown commitment members are rejected: {variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn execution_rpc_request_is_a_closed_call_or_batch() {
+        let document = document();
+        let schema = &document["paths"]["/v1/execution-rpc"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"];
+        let variants = schema["oneOf"].as_array().expect("oneOf");
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0]["type"], json!("object"));
+        assert_eq!(variants[0]["additionalProperties"], json!(false));
+        assert_eq!(variants[1]["type"], json!("array"));
+        assert_eq!(variants[1]["minItems"], json!(1));
+        assert_eq!(variants[1]["additionalProperties"], json!(false));
+        assert_eq!(variants[1]["items"]["additionalProperties"], json!(false));
+    }
+
+    #[test]
+    fn every_path_placeholder_is_a_declared_parameter() {
+        let document = document();
+        let paths = document["paths"].as_object().expect("paths");
+        let mut seen = 0_u32;
+        for (path, item) in paths {
+            let Some(item) = item.as_object() else {
+                continue;
+            };
+            let mut placeholders = Vec::new();
+            let mut rest = path.as_str();
+            while let Some(start) = rest.find('{') {
+                rest = &rest[start + 1..];
+                let end = rest.find('}').expect("placeholder is closed");
+                placeholders.push(&rest[..end]);
+                rest = &rest[end + 1..];
+            }
+            if placeholders.is_empty() {
+                continue;
+            }
+            seen += 1;
+            for (method, operation) in item {
+                if method.starts_with('x') || method == "parameters" || method == "summary" {
+                    continue;
+                }
+                let declared: BTreeSet<&str> = operation
+                    .get("parameters")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|parameter| parameter.get("in").and_then(Value::as_str) == Some("path"))
+                    .filter_map(|parameter| parameter.get("name").and_then(Value::as_str))
+                    .collect();
+                for name in &placeholders {
+                    assert!(
+                        declared.contains(name),
+                        "{method} {path} does not declare path parameter {name}"
+                    );
+                }
+            }
+        }
+        assert!(seen > 0, "the document has no path parameters");
+        let parameters = document["paths"]["/v1/balances/{address}"]["get"]["parameters"]
+            .as_array()
+            .expect("balance parameters");
+        assert!(
+            parameters
+                .iter()
+                .any(|parameter| { parameter["name"] == "block" && parameter["in"] == "query" }),
+            "the balance query is part of the document"
+        );
+    }
+
+    #[test]
+    fn every_public_integer_is_int32() {
+        let document = document();
+        let mut offenders = Vec::new();
+        collect_wide_integers(&document, "", &mut offenders);
+        assert!(
+            offenders.is_empty(),
+            "integers outside a protocol object are int32: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn every_public_string_enum_is_screaming_snake() {
+        let document = document();
+        let mut offenders = Vec::new();
+        collect_enum_spellings(&document, "", &mut offenders);
+        assert!(
+            offenders.is_empty(),
+            "string enum values outside a protocol object are SCREAMING_SNAKE_CASE: {offenders:?}"
+        );
+    }
+
+    fn collect_enum_spellings(value: &Value, path: &str, offenders: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                let marked = map.get("x-irys-protocol-object") == Some(&json!(true))
+                    || map.get("x-irys-external-identifier") == Some(&json!(true));
+                if !marked
+                    && map.get("type").and_then(Value::as_str) == Some("string")
+                    && let Some(entries) = map.get("enum").and_then(Value::as_array)
+                {
+                    for entry in entries {
+                        let Some(text) = entry.as_str() else {
+                            continue;
+                        };
+                        if !screaming_snake(text) {
+                            offenders.push(format!("{path}={text}"));
+                        }
+                    }
+                }
+                if marked {
+                    return;
+                }
+                for (key, child) in map {
+                    collect_enum_spellings(child, &format!("{path}/{key}"), offenders);
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    collect_enum_spellings(child, &format!("{path}/{index}"), offenders);
+                }
+            }
+            Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {}
+        }
+    }
+
+    fn screaming_snake(text: &str) -> bool {
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !first.is_ascii_uppercase() {
+            return false;
+        }
+        let mut underscore = false;
+        for char in chars {
+            if char == '_' {
+                if underscore {
+                    return false;
+                }
+                underscore = true;
+                continue;
+            }
+            if !char.is_ascii_uppercase() && !char.is_ascii_digit() {
+                return false;
+            }
+            underscore = false;
+        }
+        !underscore
+    }
+
+    /// A schema that carries the protocol marker keeps its own integer width.
+    /// The marker does not cover a child, so each integer is checked on its own.
+    fn collect_wide_integers(value: &Value, path: &str, offenders: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                let marked = map.get("x-irys-protocol-object") == Some(&json!(true));
+                if !marked
+                    && map.get("type").and_then(Value::as_str) == Some("integer")
+                    && map.get("format").and_then(Value::as_str) != Some("int32")
+                {
+                    offenders.push(path.to_owned());
+                }
+                if marked {
+                    return;
+                }
+                for (key, child) in map {
+                    collect_wide_integers(child, &format!("{path}/{key}"), offenders);
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    collect_wide_integers(child, &format!("{path}/{index}"), offenders);
+                }
+            }
+            Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {}
+        }
     }
 
     #[test]

@@ -2,6 +2,12 @@ name: Multiversion Tests
 
 on:
   workflow_dispatch:
+    inputs:
+      old_ref:
+        description: Git ref of the old node. Empty keeps the ref this event already uses.
+        required: false
+        type: string
+        default: ''
   push:
     branches: [master]
   pull_request_review:
@@ -35,14 +41,22 @@ jobs:
 
       - name: Determine old ref
         id: refs
+        env:
+          INPUT_OLD_REF: ${{ inputs.old_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            echo "old_ref=${{ github.event.before }}" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "pull_request_review" ]; then
-            echo "old_ref=origin/${{ github.event.pull_request.base.ref }}" >> "$GITHUB_OUTPUT"
+          if [ -n "${INPUT_OLD_REF}" ]; then
+            printf 'old_ref=%s\n' "${INPUT_OLD_REF}" >> "$GITHUB_OUTPUT"
+          elif [ "${EVENT_NAME}" = "push" ]; then
+            printf 'old_ref=%s\n' "${EVENT_BEFORE}" >> "$GITHUB_OUTPUT"
+          elif [ "${EVENT_NAME}" = "pull_request_review" ]; then
+            printf 'old_ref=origin/%s\n' "${BASE_REF}" >> "$GITHUB_OUTPUT"
           else
-            # workflow_dispatch: default to the repo's default branch
-            echo "old_ref=origin/${{ github.event.repository.default_branch || 'master' }}" >> "$GITHUB_OUTPUT"
+            branch="${DEFAULT_BRANCH:-master}"
+            printf 'old_ref=origin/%s\n' "${branch}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Setup repo

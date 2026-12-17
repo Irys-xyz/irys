@@ -223,6 +223,7 @@ fn mempool_page(
 #[utoipa::path(
     get,
     path = "/v1/mempool/txs",
+    params(MempoolTxsQuery),
     operation_id = "getMempoolTxs",
     summary = "Mempool transactions",
     description = "One page of pending mempool transactions.",

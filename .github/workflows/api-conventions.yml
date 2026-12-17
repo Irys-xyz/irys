@@ -1,0 +1,81 @@
+name: API conventions
+
+# Restrictive default; each job sets the scopes it actually needs.
+permissions: {}
+
+on:
+  pull_request:
+  merge_group:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: api-conventions-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  XTASK_NO_PRUNE: "1"
+
+jobs:
+  lint:
+    name: OpenAPI lint
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, misc-runner]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Lint the ruleset and the committed snapshot
+        run: |
+          if ! command -v npm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
+            echo "node and npm are required to install Spectral 6.16.3" >&2
+            exit 1
+          fi
+          npm install --prefix "${RUNNER_TEMP}/spectral" @stoplight/spectral-cli@6.16.3
+          SPECTRAL="${RUNNER_TEMP}/spectral/node_modules/.bin/spectral" node --test scripts/http-conventions/openapi-lint.test.mjs
+
+  snapshot:
+    name: Snapshot and route tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, misc-runner]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Setup repo
+        uses: ./.github/actions/setup-repo
+
+      - name: Snapshot and served routes
+        env:
+          IRYS_CUSTOM_TMP_DIR: ${{ runner.temp }}
+        run: cargo nextest run -p irys-api-server -E 'test(/the_snapshot_matches_the_served_document|document_lists_only_public_routes_that_have_an_operation_id|served_paths_equal_the_catalog/)'
+
+  fuzz:
+    name: Schemathesis
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, misc-runner]
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Setup repo
+        uses: ./.github/actions/setup-repo
+
+      - name: Read-only and malformed-input checks
+        env:
+          SCHEMATHESIS_VENV: ${{ runner.temp }}/schemathesis-venv
+        run: scripts/testing/http-conformance.sh

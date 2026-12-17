@@ -240,6 +240,7 @@ pub struct LedgerMinerPath {
 #[utoipa::path(
     get,
     path = "/v1/ledgers/{ledgerId}/miners/{minerAddress}/summary",
+    params(LedgerMinerPath),
     operation_id = "getLedgerMinerSummary",
     summary = "Miner ledger summary",
     description = "How many partitions a miner has on one ledger.",
@@ -263,6 +264,7 @@ pub async fn get_miner_summary(
 #[utoipa::path(
     get,
     path = "/v1/ledgers/{ledgerId}/miners/{minerAddress}/assignments",
+    params(LedgerMinerPath),
     operation_id = "getLedgerMinerAssignments",
     summary = "Miner ledger assignments",
     description = "Partition assignments for a miner on one ledger.",
@@ -304,6 +306,7 @@ pub async fn get_ledger_assignments(
 #[utoipa::path(
     get,
     path = "/v1/miners/{minerAddress}/assignments",
+    params(MinerPath),
     operation_id = "getMinerAssignments",
     summary = "Miner assignments",
     description = "Partition assignments for a miner on every ledger.",
@@ -409,6 +412,8 @@ pub enum EpochPartitionAssignmentItem {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[derive(utoipa::IntoParams)]
 pub struct EpochAssignmentsQuery {
+    // A page size stays under 2^31, so the document uses int32.
+    #[param(value_type = Option<u32>)]
     limit: Option<u64>,
     cursor: Option<String>,
 }
@@ -542,6 +547,7 @@ fn build_epoch_partition_assignments_page(
 #[utoipa::path(
     get,
     path = "/v1/epochs/current/partition-assignments",
+    params(EpochAssignmentsQuery),
     operation_id = "getCurrentEpochPartitionAssignments",
     summary = "Current partition assignments",
     description = "One page of partition assignments in the current epoch.",
@@ -735,6 +741,7 @@ fn build_epoch_ledger_summary_response(
 #[utoipa::path(
     get,
     path = "/v1/epochs/latest/ledgers/{ledgerId}",
+    params(LedgerIdPath),
     operation_id = "getEpochLedgerSummary",
     summary = "Epoch ledger summary",
     description = "One ledger inside the latest epoch.",
@@ -831,6 +838,7 @@ fn build_ledger_slot_response(
 #[utoipa::path(
     get,
     path = "/v1/epochs/latest/ledgers/{ledgerId}/slots/{slotIndex}",
+    params(LedgerSlotPath),
     operation_id = "getLedgerSlot",
     summary = "Ledger slot",
     description = "One slot of a ledger in the latest epoch.",
@@ -1038,6 +1046,7 @@ pub struct LedgerOffsetPath {
 #[utoipa::path(
     get,
     path = "/v1/ledgers/{ledgerId}/offsets/{offset}/tx",
+    params(LedgerOffsetPath),
     operation_id = "getTxByLedgerOffset",
     summary = "Transaction at a ledger offset",
     description = "The transaction that owns one ledger chunk offset.",
@@ -1096,6 +1105,7 @@ pub struct SlotOffsetPath {
 #[utoipa::path(
     get,
     path = "/v1/ledgers/{ledgerId}/slots/{slotIndex}/offsets/{offset}/tx",
+    params(SlotOffsetPath),
     operation_id = "getTxBySlotOffset",
     summary = "Transaction at a slot offset",
     description = "The transaction that owns one slot chunk offset.",
@@ -1167,6 +1177,8 @@ pub struct LedgerTxRangeQuery {
     from: u64,
     #[param(value_type = irys_types::openapi::DecimalString)]
     to: u64,
+    // A page size stays under 2^31, so the document uses int32.
+    #[param(value_type = Option<u32>)]
     limit: Option<u64>,
     cursor: Option<String>,
 }
@@ -1174,6 +1186,7 @@ pub struct LedgerTxRangeQuery {
 #[utoipa::path(
     get,
     path = "/v1/ledgers/{ledgerId}/txs",
+    params(LedgerIdPath, LedgerTxRangeQuery),
     operation_id = "getTxsByLedgerOffsetRange",
     summary = "Transactions in a ledger range",
     description = "One page of transactions whose chunks overlap a ledger offset range.",
@@ -1215,6 +1228,7 @@ pub async fn get_txs_by_ledger_offset_range(
 #[utoipa::path(
     get,
     path = "/v1/ledgers/{ledgerId}/slots/{slotIndex}/txs",
+    params(LedgerSlotIndexPath, LedgerTxRangeQuery),
     operation_id = "getTxsBySlotOffsetRange",
     summary = "Transactions in a slot range",
     description = "One page of transactions whose chunks overlap a slot offset range.",

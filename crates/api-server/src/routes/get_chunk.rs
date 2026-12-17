@@ -22,6 +22,7 @@ pub struct LedgerChunkApiPath {
 #[utoipa::path(
     get,
     path = "/v1/chunks/ledger/{ledgerId}/{ledgerOffset}",
+    params(LedgerChunkApiPath),
     operation_id = "getChunkByLedgerOffset",
     summary = "Chunk by ledger offset",
     description = "One packed chunk at a ledger offset.",
@@ -95,6 +96,7 @@ fn parse_data_commitment(text: &str) -> Result<DataCommitment, ApiError> {
 #[utoipa::path(
     get,
     path = "/v1/chunks/data-commitment/{ledgerId}/{dataCommitment}/{offset}",
+    params(DataCommitmentChunkApiPath),
     operation_id = "getChunkByDataCommitmentOffset",
     summary = "Chunk by data commitment",
     description = "One packed chunk addressed by its data commitment and offset.",

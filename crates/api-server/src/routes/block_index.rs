@@ -105,6 +105,7 @@ pub struct BlocksPage {
 #[utoipa::path(
     get,
     path = "/v1/blocks",
+    params(BlocksQuery),
     operation_id = "getBlocks",
     summary = "Block index page",
     description = "One page of the block index.",

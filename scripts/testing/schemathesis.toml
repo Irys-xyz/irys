@@ -1,0 +1,39 @@
+# Read-only and malformed-input checks against one local node.
+# The command names the checks. Checks that are not named stay off.
+
+seed = 1
+# Stop after a batch of failures. The job still fails if any check fails.
+max-failures = 20
+workers = 1
+request-timeout = 10.0
+
+# Replay from the seed. Do not write a cache into the checkout.
+[cache]
+enabled = false
+
+# A schema-valid id is often still unknown. 404 is a pass for status_code_conformance.
+# This check would fail that 404, so it stays off.
+[checks.positive_data_acceptance]
+enabled = false
+
+# 501, 503 and 504 are answers this node declares. Any other 5xx fails the run.
+[checks.not_a_server_error]
+expected-statuses = ["2xx", "3xx", "4xx", "501", "503", "504"]
+
+# A malformed body is a client error. 503 is the permit wait. 500 is not a rejection.
+[checks.negative_data_rejection]
+expected-statuses = ["400", "401", "403", "404", "405", "406", "409", "413", "415", "422", "428", "429", "503"]
+
+# No operation links. A stateful phase would invent a workflow.
+[phases.stateful]
+enabled = false
+
+# Coverage ignores max-examples, so a run would not be bounded. Fuzzing is the bounded phase.
+[phases.coverage]
+enabled = false
+
+[generation]
+max-examples = 20
+
+[warnings]
+fail-on = ["unmatched_filter"]

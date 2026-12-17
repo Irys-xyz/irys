@@ -46,6 +46,12 @@ Outlines the steps involved to add a hardfork to the Irys codebase.
 ### [Build Cache](./08-build-cache.md)
 Rules that keep builds reusable across worktrees through the kache build cache, how its keys work, and how to find what made a new worktree recompile.
 
+### [HTTP conventions](./http-conventions.md)
+Portable rules for every public HTTP route: errors, names, status codes, pages and headers.
+
+### [HTTP deviations](./http-deviations.md)
+Where this node keeps a different form from those rules, and why.
+
 ### [Defect Catalogue](./defect-catalogue/README.md)
 Defect classes that we found and fixed before, with a log of each instance. Reviewers check new work against it.
 

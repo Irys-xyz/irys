@@ -1,0 +1,128 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "violations", "version": "1" },
+  "paths": {
+    "/widgets/{widget_id}": {
+      "parameters": [
+        { "name": "dry_run", "in": "query", "schema": { "type": "boolean" } }
+      ],
+      "head": {
+        "operationId": "headWidget",
+        "responses": {
+          "200": { "description": "ok" }
+        }
+      },
+      "post": {
+        "parameters": [
+          { "name": "widget_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "dry_run", "in": "query", "schema": { "type": "boolean" } }
+        ],
+        "requestBody": { "content": { "application/json": { "schema": {
+          "type": "object", "properties": { "size_bytes": { "type": "integer", "format": "int64" } }
+        } } } },
+        "responses": {
+          "200": { "description": "ok", "content": { "application/json": { "schema": {
+            "type": "object", "properties": {
+              "state": { "type": "string", "enum": ["paid_pending_unlock"] },
+              "note": { "type": ["string", "null"] },
+              "legacy_note": { "type": "string", "nullable": true }
+            } } } } },
+          "404": { "description": "missing", "content": { "application/json": { "schema": { "type": "object" } } } },
+          "429": { "description": "limited",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/BadProblem" } } } },
+          "504": { "description": "timed out, no Retry-After",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/BadProblem" } } } }
+        }
+      }
+    },
+    "/v1/open-kind": {
+      "post": {
+        "operationId": "createOpenKind",
+        "requestBody": { "content": { "application/json": { "schema": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": { "kind": { "type": "string", "enum": ["OPEN"] } }
+            }
+          ]
+        } } } },
+        "responses": {
+          "200": { "description": "ok" },
+          "500": { "description": "internal",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/BadProblem" } } } }
+        }
+      }
+    },
+    "/v1/nested-open": {
+      "post": {
+        "operationId": "createNestedOpen",
+        "requestBody": { "content": { "application/json": { "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "inner": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": { "kind": { "type": "string", "enum": ["NESTED"] } }
+                }
+              ]
+            }
+          }
+        } } } },
+        "responses": {
+          "200": { "description": "ok" }
+        }
+      }
+    },
+    "/v1/mirror": {
+      "post": {
+        "operationId": "postMirror",
+        "responses": {
+          "400": { "description": "two bodies, no passthrough marker",
+            "content": {
+              "*/*": { "schema": { "type": "string", "format": "binary" } },
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/BadProblem" } }
+            } },
+          "500": { "description": "internal",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/BadProblem" } } } }
+        }
+      }
+    }
+  },
+  "components": { "schemas": {
+    "BadProblem": {
+      "type": "object",
+      "required": ["type", "title", "status", "code"],
+      "properties": {
+        "type": { "type": "string" }, "title": { "type": "string" },
+        "status": { "type": "integer", "format": "int32" }, "code": { "type": "string" }
+      }
+    },
+    "PaymentCurrency": {
+      "type": "string",
+      "enum": ["irys", "eth"]
+    },
+    "OwnerId": {
+      "type": "object",
+      "properties": {
+        "sig_type": { "type": "integer", "format": "int32" },
+        "value": { "type": "string" }
+      }
+    },
+    "HasMorePage": {
+      "type": "object",
+      "properties": {
+        "frames": { "type": "array", "items": { "type": "string" } },
+        "hasMore": { "type": "boolean" },
+        "lastSeq": { "type": "string" }
+      }
+    },
+    "CursorPage": {
+      "type": "object",
+      "properties": {
+        "nextCursor": { "type": "string" }
+      }
+    }
+  } }
+}

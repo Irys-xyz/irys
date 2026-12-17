@@ -1,0 +1,131 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "conforming", "version": "1" },
+  "paths": {
+    "/v1/widgets/{widgetId}": {
+      "post": {
+        "operationId": "updateWidget",
+        "parameters": [
+          { "name": "widgetId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "dryRun", "in": "query", "required": false, "schema": { "type": "boolean" } }
+        ],
+        "requestBody": { "content": { "application/json": { "schema": {
+          "type": "object", "additionalProperties": false,
+          "properties": { "sizeBytes": { "type": "string" }, "count": { "type": "integer", "format": "int32" } }
+        } } } },
+        "responses": {
+          "200": { "description": "ok", "content": { "application/json": { "schema": {
+            "type": "object", "properties": { "state": { "type": "string", "enum": ["PAID_PENDING_UNLOCK", "DONE"] } }
+          } } } },
+          "429": { "description": "limited",
+            "headers": { "Retry-After": { "schema": { "type": "integer", "format": "int32" } } },
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } },
+          "500": { "description": "internal",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/v1/kinds": {
+      "post": {
+        "operationId": "createKind",
+        "requestBody": { "content": { "application/json": { "schema": {
+          "oneOf": [
+            { "$ref": "#/components/schemas/KindAlpha" },
+            {
+              "type": "object", "additionalProperties": false,
+              "required": ["kind", "label"],
+              "properties": {
+                "kind": { "type": "string", "enum": ["BETA"] },
+                "label": { "type": "string" }
+              }
+            }
+          ]
+        } } } },
+        "responses": {
+          "200": { "description": "ok", "content": { "application/json": { "schema": {
+            "type": "object"
+          } } } },
+          "500": { "description": "internal",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/internal/v1/chain/chunk": {
+      "post": {
+        "operationId": "postChainChunk",
+        "x-irys-passthrough": true,
+        "responses": {
+          "200": { "description": "ok", "content": { "*/*": { "schema": {
+            "type": "string", "format": "binary"
+          } } } },
+          "400": { "description": "The node's own answer, forwarded unchanged, or the Relay's Problem",
+            "content": {
+              "*/*": { "schema": { "type": "string", "format": "binary" } },
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+            } },
+          "500": { "description": "internal",
+            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+        }
+      }
+    },
+    "/health": { "get": { "operationId": "health", "responses": { "200": { "description": "up",
+      "content": { "application/json": { "schema": { "type": "object",
+        "properties": { "status": { "type": "string", "enum": ["OK"] } } } } } } } } }
+  },
+  "components": { "schemas": {
+    "Problem": {
+      "type": "object",
+      "required": ["type", "title", "status", "code", "traceId"],
+      "properties": {
+        "type": { "type": "string" }, "title": { "type": "string" },
+        "status": { "type": "integer", "format": "int32" },
+        "code": { "type": "string", "enum": ["RATE_LIMITED", "INTERNAL"] },
+        "detail": { "type": "string" }, "traceId": { "type": "string" },
+        "retryAfterSecs": { "type": "integer", "format": "int32" }
+      }
+    },
+    "PaymentCurrency": {
+      "type": "string",
+      "enum": ["irys", "eth"],
+      "x-irys-external-identifier": true
+    },
+    "OwnerId": {
+      "type": "object",
+      "x-irys-external-identifier": true,
+      "properties": {
+        "sig_type": { "type": "integer", "format": "int32" },
+        "value": { "type": "string" }
+      }
+    },
+    "CursorPage": {
+      "type": "object",
+      "properties": {
+        "items": { "type": "array", "items": { "type": "string" } },
+        "nextCursor": { "type": "string" }
+      }
+    },
+    "SequencePage": {
+      "type": "object",
+      "properties": {
+        "items": { "type": "array", "items": { "type": "string" } },
+        "lastSeq": { "type": "string" },
+        "hasMore": { "type": "boolean" }
+      }
+    },
+    "KindAlpha": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "name"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["ALPHA"] },
+        "name": { "type": "string" }
+      }
+    },
+    "Population": {
+      "type": "object",
+      "properties": {
+        "frames": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  } }
+}

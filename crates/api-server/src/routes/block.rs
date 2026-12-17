@@ -22,6 +22,7 @@ pub struct BlockPath {
 #[utoipa::path(
     get,
     path = "/v1/blocks/{block}/full",
+    params(BlockPath),
     operation_id = "getBlockFull",
     summary = "Block header with proof",
     description = "A block header with the proof-of-access chunk.",
@@ -47,6 +48,7 @@ pub async fn get_block_with_poa(
 #[utoipa::path(
     get,
     path = "/v1/blocks/{block}",
+    params(BlockPath),
     operation_id = "getBlock",
     summary = "Block header",
     description = "A block header. `poa.chunk` is null.",

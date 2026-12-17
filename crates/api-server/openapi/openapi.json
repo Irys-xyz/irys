@@ -4,11 +4,7 @@
       "AnchorResponse": {
         "properties": {
           "blockHash": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/H256"
-              }
-            ]
+            "$ref": "#/components/schemas/H256"
           }
         },
         "required": [
@@ -102,14 +98,7 @@
             "type": "boolean"
           },
           "minedAt": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DateTimeString"
-              }
-            ]
+            "$ref": "#/components/schemas/DateTimeString"
           },
           "solutionHash": {
             "$ref": "#/components/schemas/H256"
@@ -151,6 +140,13 @@
         ],
         "type": "object"
       },
+      "BlockOrder": {
+        "enum": [
+          "ASC",
+          "DESC"
+        ],
+        "type": "string"
+      },
       "BlockTreeForksResponse": {
         "properties": {
           "currentTipHash": {
@@ -188,10 +184,7 @@
             "type": "array"
           },
           "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -242,31 +235,37 @@
             "properties": {
               "bytes": {
                 "description": "Bytes as base64url.",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "dataPath": {
                 "description": "Bytes as base64url.",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "dataRoot": {
                 "description": "A data root, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "dataSize": {
                 "description": "Data size in bytes.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "txOffset": {
                 "format": "int32",
-                "type": "integer"
+                "type": "integer",
+                "x-irys-protocol-object": true
               },
               "type": {
                 "enum": [
                   "unpacked"
                 ],
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -284,54 +283,65 @@
             "properties": {
               "bytes": {
                 "description": "Bytes as base64url.",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "dataPath": {
                 "description": "Bytes as base64url.",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "dataRoot": {
                 "description": "A data root, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "dataSize": {
                 "format": "int64",
-                "type": "integer"
+                "type": "integer",
+                "x-irys-protocol-object": true
               },
               "packingAddress": {
                 "description": "An address, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "packingFormat": {
                 "enum": [
                   "sha256Matrix"
                 ],
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "packingIterations": {
                 "format": "int32",
-                "type": "integer"
+                "type": "integer",
+                "x-irys-protocol-object": true
               },
               "partitionHash": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "partitionOffset": {
                 "format": "int32",
-                "type": "integer"
+                "type": "integer",
+                "x-irys-protocol-object": true
               },
               "txOffset": {
                 "format": "int32",
-                "type": "integer"
+                "type": "integer",
+                "x-irys-protocol-object": true
               },
               "type": {
                 "enum": [
                   "packed"
                 ],
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -406,17 +416,20 @@
           "blockHash": {
             "description": "32 bytes, base58.",
             "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "chunkHash": {
             "description": "32 bytes, base58.",
             "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "cumulativeDiff": {
             "description": "Cumulative difficulty.",
             "pattern": "^[0-9]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "dataLedgers": {
             "items": {
@@ -424,7 +437,8 @@
                 "expires": {
                   "description": "Epochs until the data expires.",
                   "pattern": "^[0-9]+$",
-                  "type": "string"
+                  "type": "string",
+                  "x-irys-protocol-object": true
                 },
                 "ledgerId": {
                   "description": "Publish is 0, Submit is 1, one year is 10, thirty days is 20.",
@@ -435,7 +449,8 @@
                     20
                   ],
                   "format": "int32",
-                  "type": "integer"
+                  "type": "integer",
+                  "x-irys-protocol-object": true
                 },
                 "proofs": {
                   "items": {
@@ -443,47 +458,57 @@
                       "anchor": {
                         "description": "32 bytes, base58.",
                         "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       },
                       "chainId": {
                         "format": "int64",
-                        "type": "integer"
+                        "type": "integer",
+                        "x-irys-protocol-object": true
                       },
                       "chunkEnd": {
                         "format": "int32",
-                        "type": "integer"
+                        "type": "integer",
+                        "x-irys-protocol-object": true
                       },
                       "chunkStart": {
                         "format": "int32",
-                        "type": "integer"
+                        "type": "integer",
+                        "x-irys-protocol-object": true
                       },
                       "dataRoot": {
                         "description": "A data root, base58.",
                         "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       },
                       "dataSize": {
                         "format": "int64",
-                        "type": "integer"
+                        "type": "integer",
+                        "x-irys-protocol-object": true
                       },
                       "ingressRoot": {
                         "description": "32 bytes, base58.",
                         "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       },
                       "signature": {
                         "description": "A signature, base58.",
                         "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       },
                       "txId": {
                         "description": "32 bytes, base58.",
                         "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       },
                       "version": {
                         "format": "int32",
-                        "type": "integer"
+                        "type": "integer",
+                        "x-irys-protocol-object": true
                       }
                     },
                     "required": [
@@ -501,29 +526,35 @@
                     "type": "object",
                     "x-irys-protocol-object": true
                   },
-                  "type": "array"
+                  "type": "array",
+                  "x-irys-protocol-object": true
                 },
                 "requiredProofCount": {
                   "format": "int32",
-                  "type": "integer"
+                  "type": "integer",
+                  "x-irys-protocol-object": true
                 },
                 "totalChunks": {
                   "description": "Chunks in the ledger after this block.",
                   "pattern": "^[0-9]+$",
-                  "type": "string"
+                  "type": "string",
+                  "x-irys-protocol-object": true
                 },
                 "txIds": {
                   "items": {
                     "description": "32 bytes, base58.",
                     "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                    "type": "string"
+                    "type": "string",
+                    "x-irys-protocol-object": true
                   },
-                  "type": "array"
+                  "type": "array",
+                  "x-irys-protocol-object": true
                 },
                 "txRoot": {
                   "description": "32 bytes, base58.",
                   "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                  "type": "string"
+                  "type": "string",
+                  "x-irys-protocol-object": true
                 }
               },
               "required": [
@@ -535,19 +566,22 @@
               "type": "object",
               "x-irys-protocol-object": true
             },
-            "type": "array"
+            "type": "array",
+            "x-irys-protocol-object": true
           },
           "diff": {
             "description": "Block difficulty.",
             "pattern": "^[0-9]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "emaIrysPrice": {
             "properties": {
               "amount": {
                 "description": "EMA price.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -559,7 +593,8 @@
           "evmBlockHash": {
             "description": "Execution block hash, hex.",
             "pattern": "^0x[0-9a-fA-F]{64}$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "execution": {
             "additionalProperties": true,
@@ -569,9 +604,11 @@
                 "items": {
                   "description": "Execution transaction hash, hex.",
                   "pattern": "^0x[0-9a-fA-F]{64}$",
-                  "type": "string"
+                  "type": "string",
+                  "x-irys-protocol-object": true
                 },
-                "type": "array"
+                "type": "array",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -583,29 +620,34 @@
           "height": {
             "description": "Block height.",
             "pattern": "^[0-9]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "lastDiffTimestamp": {
             "description": "Last difficulty adjustment, unix milliseconds.",
             "pattern": "^[0-9]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "lastEpochHash": {
             "description": "32 bytes, base58.",
             "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "minerAddress": {
             "description": "An address, base58.",
             "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "oracleIrysPrice": {
             "properties": {
               "amount": {
                 "description": "Oracle price.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -621,37 +663,43 @@
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "x-irys-protocol-object": true
               },
               "dataPath": {
                 "description": "Bytes as base64url.",
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "x-irys-protocol-object": true
               },
               "ledgerId": {
                 "format": "int32",
                 "type": [
                   "integer",
                   "null"
-                ]
+                ],
+                "x-irys-protocol-object": true
               },
               "partitionChunkOffset": {
                 "format": "int32",
-                "type": "integer"
+                "type": "integer",
+                "x-irys-protocol-object": true
               },
               "partitionHash": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "txPath": {
                 "description": "Bytes as base64url.",
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -668,52 +716,62 @@
           "previousBlockHash": {
             "description": "32 bytes, base58.",
             "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "previousCumulativeDiff": {
             "description": "Previous cumulative difficulty.",
             "pattern": "^[0-9]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "previousSolutionHash": {
             "description": "32 bytes, base58.",
             "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "rewardAddress": {
             "description": "An address, base58.",
             "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "rewardAmount": {
             "description": "Block reward.",
             "pattern": "^[0-9]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "signature": {
             "description": "A signature, base58.",
             "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "solutionHash": {
             "description": "32 bytes, base58.",
             "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "systemLedgers": {
             "items": {
               "properties": {
                 "ledgerId": {
                   "format": "int32",
-                  "type": "integer"
+                  "type": "integer",
+                  "x-irys-protocol-object": true
                 },
                 "txIds": {
                   "items": {
                     "description": "32 bytes, base58.",
                     "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                    "type": "string"
+                    "type": "string",
+                    "x-irys-protocol-object": true
                   },
-                  "type": "array"
+                  "type": "array",
+                  "x-irys-protocol-object": true
                 }
               },
               "required": [
@@ -723,37 +781,44 @@
               "type": "object",
               "x-irys-protocol-object": true
             },
-            "type": "array"
+            "type": "array",
+            "x-irys-protocol-object": true
           },
           "timestamp": {
             "description": "Block time, unix milliseconds.",
             "pattern": "^[0-9]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "treasury": {
             "description": "Treasury balance.",
             "pattern": "^[0-9]+$",
-            "type": "string"
+            "type": "string",
+            "x-irys-protocol-object": true
           },
           "vdfLimiterInfo": {
             "properties": {
               "globalStepNumber": {
                 "description": "VDF step.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "lastStepCheckpoints": {
                 "items": {
                   "description": "32 bytes, base58.",
                   "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                  "type": "string"
+                  "type": "string",
+                  "x-irys-protocol-object": true
                 },
-                "type": "array"
+                "type": "array",
+                "x-irys-protocol-object": true
               },
               "nextSeed": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "nextVdfDifficulty": {
                 "description": "Next VDF difficulty.",
@@ -761,30 +826,36 @@
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "x-irys-protocol-object": true
               },
               "output": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "prevOutput": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "seed": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "steps": {
                 "items": {
                   "description": "32 bytes, base58.",
                   "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                  "type": "string"
+                  "type": "string",
+                  "x-irys-protocol-object": true
                 },
-                "type": "array"
+                "type": "array",
+                "x-irys-protocol-object": true
               },
               "vdfDifficulty": {
                 "description": "Current VDF difficulty.",
@@ -792,7 +863,8 @@
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -811,7 +883,8 @@
           },
           "version": {
             "format": "int32",
-            "type": "integer"
+            "type": "integer",
+            "x-irys-protocol-object": true
           }
         },
         "required": [
@@ -851,24 +924,10 @@
             "$ref": "#/components/schemas/U256"
           },
           "pledgeCount": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString"
           },
           "userAddress": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IrysAddress"
-              }
-            ]
+            "$ref": "#/components/schemas/IrysAddress"
           },
           "value": {
             "$ref": "#/components/schemas/U256"
@@ -910,7 +969,8 @@
           "version": {
             "format": "int32",
             "minimum": 0,
-            "type": "integer"
+            "type": "integer",
+            "x-irys-protocol-object": true
           }
         },
         "required": [
@@ -930,12 +990,14 @@
       "CommitmentTypeRequest": {
         "oneOf": [
           {
+            "additionalProperties": false,
             "properties": {
               "type": {
                 "enum": [
                   "stake"
                 ],
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -945,6 +1007,7 @@
             "x-irys-protocol-object": true
           },
           {
+            "additionalProperties": false,
             "properties": {
               "pledgeCountBeforeExecuting": {
                 "$ref": "#/components/schemas/DecimalString"
@@ -953,7 +1016,8 @@
                 "enum": [
                   "pledge"
                 ],
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -964,6 +1028,7 @@
             "x-irys-protocol-object": true
           },
           {
+            "additionalProperties": false,
             "properties": {
               "partitionHash": {
                 "$ref": "#/components/schemas/H256"
@@ -975,7 +1040,8 @@
                 "enum": [
                   "unpledge"
                 ],
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -987,12 +1053,14 @@
             "x-irys-protocol-object": true
           },
           {
+            "additionalProperties": false,
             "properties": {
               "type": {
                 "enum": [
                   "unstake"
                 ],
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -1002,6 +1070,7 @@
             "x-irys-protocol-object": true
           },
           {
+            "additionalProperties": false,
             "properties": {
               "newRewardAddress": {
                 "$ref": "#/components/schemas/IrysAddress"
@@ -1010,7 +1079,8 @@
                 "enum": [
                   "updateRewardAddress"
                 ],
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -1060,13 +1130,11 @@
             "$ref": "#/components/schemas/MetadataFormat"
           },
           "permFee": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/BoundedFee"
-              }
+            "description": "A fee as a decimal string.",
+            "pattern": "^[0-9]+$",
+            "type": [
+              "string",
+              "null"
             ],
             "x-irys-protocol-object": true
           },
@@ -1088,7 +1156,8 @@
           "version": {
             "format": "int32",
             "minimum": 0,
-            "type": "integer"
+            "type": "integer",
+            "x-irys-protocol-object": true
           }
         },
         "required": [
@@ -1188,14 +1257,7 @@
       "EpochLedgerEntry": {
         "properties": {
           "epochLength": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString"
           },
           "ledgerId": {
             "$ref": "#/components/schemas/LedgerId"
@@ -1223,23 +1285,13 @@
           "capacityHead": {
             "format": "int32",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "chainHeight": {
             "$ref": "#/components/schemas/DecimalString"
           },
           "epochLength": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString"
           },
           "expiryFrontier": {
             "format": "int32",
@@ -1362,10 +1414,7 @@
             "type": "array"
           },
           "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -1554,14 +1603,7 @@
       "HttpPartitionAssignment": {
         "properties": {
           "ledgerId": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/LedgerId"
-              }
-            ]
+            "$ref": "#/components/schemas/LedgerId"
           },
           "minerAddress": {
             "$ref": "#/components/schemas/IrysAddress"
@@ -1575,10 +1617,7 @@
           "slotIndex": {
             "format": "int32",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           }
         },
         "required": [
@@ -1589,28 +1628,24 @@
         "type": "object"
       },
       "HttpPartitionPacking": {
-        "oneOf": [
-          {
-            "properties": {
-              "format": {
-                "enum": [
-                  "SHA256_MATRIX"
-                ],
-                "type": "string"
-              },
-              "iterations": {
-                "format": "int32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "iterations",
-              "format"
+        "properties": {
+          "format": {
+            "enum": [
+              "SHA256_MATRIX"
             ],
-            "type": "object"
+            "type": "string"
+          },
+          "iterations": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           }
-        ]
+        },
+        "required": [
+          "iterations",
+          "format"
+        ],
+        "type": "object"
       },
       "IngressCoverage": {
         "properties": {
@@ -1746,69 +1781,31 @@
             "$ref": "#/components/schemas/DecimalString"
           },
           "coverage": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IngressCoverage",
-                "description": "Absent once promoted."
-              }
-            ]
+            "$ref": "#/components/schemas/IngressCoverage",
+            "description": "Absent once promoted."
           },
           "dataRoot": {
             "$ref": "#/components/schemas/DataRoot"
           },
           "promotionHeight": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString",
-                "description": "Block that promoted the transaction, or absent when it has not."
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString",
+            "description": "Block that promoted the transaction, or absent when it has not."
           },
           "proofRequirementsMet": {
             "description": "Absent once promoted. Otherwise true when a valid promotion proof set exists.",
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": "boolean"
           },
           "proofs": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IngressProofCounts",
-                "description": "Absent once promoted. Present, with zero counts, for a confirmed empty cache."
-              }
-            ]
+            "$ref": "#/components/schemas/IngressProofCounts",
+            "description": "Absent once promoted. Present, with zero counts, for a confirmed empty cache."
           },
           "remaining": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IngressProofPair",
-                "description": "Absent once promoted. `total` is the deficit at the least-covered chunk.\n`assigned` is the largest assignee deficit across touched slots. If placement\nis unknown, `assigned` is the configured assignee requirement."
-              }
-            ]
+            "$ref": "#/components/schemas/IngressProofPair",
+            "description": "Absent once promoted. `total` is the deficit at the least-covered chunk.\n`assigned` is the largest assignee deficit across touched slots. If placement\nis unknown, `assigned` is the configured assignee requirement."
           },
           "requirements": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/IngressProofPair",
-                "description": "Absent once promoted."
-              }
-            ]
+            "$ref": "#/components/schemas/IngressProofPair",
+            "description": "Absent once promoted."
           },
           "txId": {
             "$ref": "#/components/schemas/H256"
@@ -1876,20 +1873,10 @@
             "$ref": "#/components/schemas/InputLocation"
           },
           "name": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "received": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/Echo"
-              }
-            ]
+            "$ref": "#/components/schemas/Echo"
           }
         },
         "required": [
@@ -1925,27 +1912,32 @@
               "anchor": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "chainId": {
                 "description": "EVM chain id.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "dataRoot": {
                 "description": "A data root, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "dataSize": {
                 "description": "Data size in bytes.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "id": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "ledgerId": {
                 "description": "Publish is 0, Submit is 1, one year is 10, thirty days is 20.",
@@ -1956,7 +1948,8 @@
                   20
                 ],
                 "format": "int32",
-                "type": "integer"
+                "type": "integer",
+                "x-irys-protocol-object": true
               },
               "metadataFormat": {
                 "description": "How the transaction metadata is encoded.",
@@ -1967,7 +1960,8 @@
                   3
                 ],
                 "format": "int32",
-                "type": "integer"
+                "type": "integer",
+                "x-irys-protocol-object": true
               },
               "permFee": {
                 "description": "A fee as a decimal string.",
@@ -1975,42 +1969,50 @@
                 "type": [
                   "string",
                   "null"
-                ]
+                ],
+                "x-irys-protocol-object": true
               },
               "prefixHash": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "prefixSize": {
                 "description": "Prefix size in bytes.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "signature": {
                 "description": "A signature, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "signer": {
                 "description": "An address, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "termFee": {
                 "description": "A fee as a decimal string.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "type": {
                 "enum": [
                   "storage"
                 ],
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "version": {
                 "format": "int32",
-                "type": "integer"
+                "type": "integer",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -2038,12 +2040,14 @@
               "anchor": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "chainId": {
                 "description": "EVM chain id.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "commitmentType": {
                 "oneOf": [
@@ -2053,7 +2057,8 @@
                         "enum": [
                           "stake"
                         ],
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       }
                     },
                     "required": [
@@ -2067,13 +2072,15 @@
                       "pledgeCountBeforeExecuting": {
                         "description": "Pledges before this one.",
                         "pattern": "^[0-9]+$",
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       },
                       "type": {
                         "enum": [
                           "pledge"
                         ],
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       }
                     },
                     "required": [
@@ -2088,18 +2095,21 @@
                       "partitionHash": {
                         "description": "32 bytes, base58.",
                         "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       },
                       "pledgeCountBeforeExecuting": {
                         "description": "Pledges before this one.",
                         "pattern": "^[0-9]+$",
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       },
                       "type": {
                         "enum": [
                           "unpledge"
                         ],
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       }
                     },
                     "required": [
@@ -2116,7 +2126,8 @@
                         "enum": [
                           "unstake"
                         ],
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       }
                     },
                     "required": [
@@ -2130,13 +2141,15 @@
                       "newRewardAddress": {
                         "description": "An address, base58.",
                         "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       },
                       "type": {
                         "enum": [
                           "updateRewardAddress"
                         ],
-                        "type": "string"
+                        "type": "string",
+                        "x-irys-protocol-object": true
                       }
                     },
                     "required": [
@@ -2152,37 +2165,44 @@
               "fee": {
                 "description": "The commitment fee.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "id": {
                 "description": "32 bytes, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "signature": {
                 "description": "A signature, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "signer": {
                 "description": "An address, base58.",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "type": {
                 "enum": [
                   "commitment"
                 ],
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "value": {
                 "description": "A non-negative integer as a decimal string.",
                 "pattern": "^[0-9]+$",
-                "type": "string"
+                "type": "string",
+                "x-irys-protocol-object": true
               },
               "version": {
                 "format": "int32",
-                "type": "integer"
+                "type": "integer",
+                "x-irys-protocol-object": true
               }
             },
             "required": [
@@ -2293,10 +2313,7 @@
             "type": "array"
           },
           "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "to": {
             "$ref": "#/components/schemas/DecimalString"
@@ -2622,10 +2639,7 @@
             "type": "array"
           },
           "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         },
         "required": [
@@ -2653,14 +2667,7 @@
             "$ref": "#/components/schemas/DecimalString"
           },
           "blockMinedAt": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DateTimeString"
-              }
-            ]
+            "$ref": "#/components/schemas/DateTimeString"
           },
           "cumulativeDifficulty": {
             "$ref": "#/components/schemas/DecimalString"
@@ -2669,14 +2676,7 @@
             "$ref": "#/components/schemas/DecimalString"
           },
           "lastDifficultyAdjustmentAt": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DateTimeString"
-              }
-            ]
+            "$ref": "#/components/schemas/DateTimeString"
           },
           "minerAddress": {
             "$ref": "#/components/schemas/IrysAddress"
@@ -2715,14 +2715,7 @@
             "$ref": "#/components/schemas/H256"
           },
           "nextVdfDifficulty": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString"
           },
           "output": {
             "$ref": "#/components/schemas/H256"
@@ -2737,14 +2730,7 @@
             "$ref": "#/components/schemas/H256List"
           },
           "vdfDifficulty": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString"
           }
         },
         "required": [
@@ -2764,14 +2750,7 @@
             "$ref": "#/components/schemas/NetworkPeerAddress"
           },
           "consensusConfigHash": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/H256"
-              }
-            ]
+            "$ref": "#/components/schemas/H256"
           },
           "isOnline": {
             "type": "boolean"
@@ -2780,14 +2759,7 @@
             "type": "boolean"
           },
           "lastSeenAt": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DateTimeString"
-              }
-            ]
+            "$ref": "#/components/schemas/DateTimeString"
           },
           "miningAddress": {
             "$ref": "#/components/schemas/IrysAddress"
@@ -3047,10 +3019,7 @@
             "type": "array"
           },
           "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "partitionHash": {
             "$ref": "#/components/schemas/H256"
@@ -3224,10 +3193,7 @@
             "type": "string"
           },
           "detail": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "errors": {
             "items": {
@@ -3238,10 +3204,7 @@
           "retryAfterSecs": {
             "format": "int32",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "status": {
             "format": "int32",
@@ -3270,14 +3233,7 @@
       "PromotionStatus": {
         "properties": {
           "promotionHeight": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString"
           }
         },
         "type": "object"
@@ -3295,14 +3251,7 @@
             "type": "boolean"
           },
           "reason": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/ReadinessReason"
-              }
-            ]
+            "$ref": "#/components/schemas/ReadinessReason"
           }
         },
         "required": [
@@ -3337,24 +3286,10 @@
             "$ref": "#/components/schemas/LocalCapacity"
           },
           "reserveChunksPerEpoch": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString"
           },
           "targetIngressBytesPerSecond": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString"
           },
           "totalPartitionIds": {
             "format": "int32",
@@ -3393,10 +3328,7 @@
             "$ref": "#/components/schemas/LedgerId"
           },
           "nextCursor": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "scannedEnd": {
             "description": "Last offset this page is complete through. A page can be short or\nempty and still have more to scan after it.",
@@ -3467,24 +3399,10 @@
             "$ref": "#/components/schemas/DecimalString"
           },
           "lastBlockAt": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DateTimeString"
-              }
-            ]
+            "$ref": "#/components/schemas/DateTimeString"
           },
           "lastReorgAt": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DateTimeString"
-              }
-            ]
+            "$ref": "#/components/schemas/DateTimeString"
           },
           "parentHash": {
             "$ref": "#/components/schemas/H256"
@@ -3515,26 +3433,12 @@
         "description": "API response for transaction status queries",
         "properties": {
           "blockHeight": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString",
-                "description": "Only present if status is CONFIRMED or FINALIZED"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString",
+            "description": "Only present if status is CONFIRMED or FINALIZED"
           },
           "confirmations": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/DecimalString",
-                "description": "Only present if status is CONFIRMED or FINALIZED\nCalculated as: current_head_height - block_height"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString",
+            "description": "Only present if status is CONFIRMED or FINALIZED\nCalculated as: current_head_height - block_height"
           },
           "status": {
             "$ref": "#/components/schemas/TransactionStatus"
@@ -3552,11 +3456,7 @@
       "TxOffset": {
         "properties": {
           "dataStartOffset": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/DecimalString"
-              }
-            ]
+            "$ref": "#/components/schemas/DecimalString"
           }
         },
         "required": [
@@ -4064,6 +3964,24 @@
       "get": {
         "description": "Account balance at a block.",
         "operationId": "getBalance",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "address",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IrysAddress"
+            }
+          },
+          {
+            "in": "query",
+            "name": "block",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -4574,6 +4492,42 @@
       "get": {
         "description": "One page of the block index.",
         "operationId": "getBlocks",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "fromHeight",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/DecimalString"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/BlockOrder"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -4866,6 +4820,16 @@
       "get": {
         "description": "A block header. `poa.chunk` is null.",
         "operationId": "getBlock",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "block",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -5232,6 +5196,16 @@
       "get": {
         "description": "A block header with the proof-of-access chunk.",
         "operationId": "getBlockFull",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "block",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -6002,6 +5976,32 @@
       "get": {
         "description": "One packed chunk addressed by its data commitment and offset.",
         "operationId": "getChunkByDataCommitmentOffset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "dataCommitment",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/H256"
+            }
+          },
+          {
+            "in": "path",
+            "name": "offset",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecimalString"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -6314,6 +6314,24 @@
       "get": {
         "description": "One packed chunk at a ledger offset.",
         "operationId": "getChunkByLedgerOffset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "ledgerOffset",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecimalString"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -7207,6 +7225,26 @@
       "get": {
         "description": "One page of partition assignments in the current epoch.",
         "operationId": "getCurrentEpochPartitionAssignments",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -7622,6 +7660,16 @@
       "get": {
         "description": "One ledger inside the latest epoch.",
         "operationId": "getEpochLedgerSummary",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -7862,6 +7910,26 @@
       "get": {
         "description": "One slot of a ledger in the latest epoch.",
         "operationId": "getLedgerSlot",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slotIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -8166,7 +8234,51 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {},
+                      "jsonrpc": {
+                        "type": "string"
+                      },
+                      "method": {
+                        "type": "string"
+                      },
+                      "params": {}
+                    },
+                    "required": [
+                      "jsonrpc",
+                      "method"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "id": {},
+                        "jsonrpc": {
+                          "type": "string"
+                        },
+                        "method": {
+                          "type": "string"
+                        },
+                        "params": {}
+                      },
+                      "required": [
+                        "jsonrpc",
+                        "method"
+                      ],
+                      "type": "object"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                ]
+              }
             }
           },
           "description": "A JSON-RPC request.",
@@ -8976,6 +9088,24 @@
       "get": {
         "description": "Partition assignments for a miner on one ledger.",
         "operationId": "getLedgerMinerAssignments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "minerAddress",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IrysAddress"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -9277,6 +9407,24 @@
       "get": {
         "description": "How many partitions a miner has on one ledger.",
         "operationId": "getLedgerMinerSummary",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "minerAddress",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IrysAddress"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -9578,6 +9726,24 @@
       "get": {
         "description": "The transaction that owns one ledger chunk offset.",
         "operationId": "getTxByLedgerOffset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "offset",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecimalString"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -9879,6 +10045,34 @@
       "get": {
         "description": "The transaction that owns one slot chunk offset.",
         "operationId": "getTxBySlotOffset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slotIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "offset",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecimalString"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -10191,6 +10385,60 @@
       "get": {
         "description": "One page of transactions whose chunks overlap a slot offset range.",
         "operationId": "getTxsBySlotOffsetRange",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slotIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecimalString"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecimalString"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -10536,6 +10784,50 @@
       "get": {
         "description": "One page of transactions whose chunks overlap a ledger offset range.",
         "operationId": "getTxsByLedgerOffsetRange",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecimalString"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecimalString"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -11076,6 +11368,26 @@
       "get": {
         "description": "One page of pending mempool transactions.",
         "operationId": "getMempoolTxs",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -11346,6 +11658,16 @@
       "get": {
         "description": "Partition assignments for a miner on every ledger.",
         "operationId": "getMinerAssignments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "minerAddress",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IrysAddress"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -12057,6 +12379,16 @@
       "get": {
         "description": "Price for the next pledge of an address.",
         "operationId": "getPledgePrice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "userAddress",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IrysAddress"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -12500,6 +12832,16 @@
       "get": {
         "description": "Price to unpledge an address.",
         "operationId": "getUnpledgePrice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "userAddress",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/IrysAddress"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -12943,6 +13285,24 @@
       "get": {
         "description": "Price to store a payload of the given size on a ledger.",
         "operationId": "getPrice",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "size",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecimalString"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -13472,6 +13832,26 @@
       "get": {
         "description": "How many data and packed chunks this node has in a slot.",
         "operationId": "getStorageCounts",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slotIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -13773,6 +14153,72 @@
       "get": {
         "description": "One page of chunk intervals this node has stored for a slot.",
         "operationId": "getStorageIntervals",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slotIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "chunkType",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HttpChunkType"
+            }
+          },
+          {
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -14118,6 +14564,26 @@
       "post": {
         "description": "Which of the requested chunks this node holds as durable placements.",
         "operationId": "submitPersistedOffsets",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ledgerId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/LedgerId"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slotIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -14515,6 +14981,62 @@
       "get": {
         "description": "One page of chunk intervals this node has stored for a partition.",
         "operationId": "getPartitionIntervals",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "partitionHash",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/H256"
+            }
+          },
+          {
+            "in": "path",
+            "name": "chunkType",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HttpChunkType"
+            }
+          },
+          {
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -15741,6 +16263,16 @@
       "get": {
         "description": "One stored or pending transaction header.",
         "operationId": "getTx",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "txId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/H256"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -16042,6 +16574,16 @@
       "get": {
         "description": "Ingress proofs this node has stored for a data transaction.",
         "operationId": "getTxIngressStatus",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "txId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/H256"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -16354,6 +16896,16 @@
       "get": {
         "description": "Ledger offset where this node stored the transaction data.",
         "operationId": "getTxLocalDataStartOffset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "txId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/H256"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -16655,6 +17207,16 @@
       "get": {
         "description": "Height at which a data transaction was promoted, when it has been.",
         "operationId": "getTxPromotionStatus",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "txId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/H256"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -16956,6 +17518,16 @@
       "get": {
         "description": "Pending, confirmed, or finalized.",
         "operationId": "getTxStatus",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "txId",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/H256"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {

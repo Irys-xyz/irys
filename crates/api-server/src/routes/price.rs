@@ -65,6 +65,7 @@ pub struct CommitmentPriceInfo {
 #[utoipa::path(
     get,
     path = "/v1/prices/{ledgerId}/{size}",
+    params(PricePath),
     operation_id = "getPrice",
     summary = "Storage price",
     description = "Price to store a payload of the given size on a ledger.",
@@ -349,6 +350,7 @@ pub async fn get_unstake_price(state: web::Data<ApiState>) -> ActixResult<HttpRe
 #[utoipa::path(
     get,
     path = "/v1/prices/commitment/pledge/{userAddress}",
+    params(UserAddressPath),
     operation_id = "getPledgePrice",
     summary = "Pledge price",
     description = "Price for the next pledge of an address.",
@@ -391,6 +393,7 @@ pub async fn get_pledge_price(
 #[utoipa::path(
     get,
     path = "/v1/prices/commitment/unpledge/{userAddress}",
+    params(UserAddressPath),
     operation_id = "getUnpledgePrice",
     summary = "Unpledge price",
     description = "Price to unpledge an address.",

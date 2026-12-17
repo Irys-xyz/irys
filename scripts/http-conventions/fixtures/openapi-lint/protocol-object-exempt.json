@@ -1,0 +1,45 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "protocol object exemption",
+    "version": "1"
+  },
+  "paths": {},
+  "components": {
+    "schemas": {
+      "ProtocolHeader": {
+        "type": "object",
+        "x-irys-protocol-object": true,
+        "properties": {
+          "legacy_count": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "x-irys-protocol-object": true
+          },
+          "legacy_mode": {
+            "type": "string",
+            "enum": [
+              "legacy_mode"
+            ],
+            "x-irys-protocol-object": true
+          },
+          "nested_inline": {
+            "type": "object",
+            "properties": {
+              "old_value": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "x-irys-protocol-object": true
+              }
+            },
+            "x-irys-protocol-object": true
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,87 @@
+# Testing node for the HTTP conformance run. Every listener is loopback.
+# Data stays under .tmp/http-conformance/data. The script starts this file
+# with the repository as the working directory.
+
+node_mode = "Genesis"
+sync_mode = "Full"
+run_mode = "Test"
+base_directory = ".tmp/http-conformance/data"
+consensus = "Testing"
+mining_key = "db793353b633df950842415065f769699541160845d73db902eadee6bc5042d0"
+reward_address = "0x64f1a2829e0e698c18e7792d6e74f67d89aa0a32"
+peer_filter_mode = "trusted_and_handshake"
+genesis_peer_discovery_timeout_millis = 10000
+stake_pledge_drives = false
+trusted_peers = []
+initial_whitelist = ["127.0.0.1:8080"]
+initial_stake_and_pledge_whitelist = [
+    "0x64f1a2829e0e698c18e7792d6e74f67d89aa0a32",
+    "0xa93225cbf141438629f1bd906a31a1c5401ce924"
+]
+
+[network_defaults]
+public_ip = "127.0.0.1"
+bind_ip = "127.0.0.1"
+
+[[oracles]]
+type = "mock"
+initial_price = 1.0
+incremental_change = 0.00000000000001
+smoothing_interval = 15
+
+[storage]
+num_writes_before_sync = 1
+
+[data_sync]
+max_pending_chunk_requests = 1000
+max_storage_throughput_bps = 209715200
+bandwidth_adjustment_interval = "5s"
+chunk_request_timeout = "10s"
+
+[gossip]
+bind_ip = "127.0.0.1"
+bind_port = 0
+public_ip = "127.0.0.1"
+public_port = 0
+
+[packing.local]
+cpu_packing_concurrency = 4
+gpu_packing_batch_size = 1024
+
+[cache]
+cache_clean_lag = 2
+
+[http]
+bind_ip = "127.0.0.1"
+bind_port = 0
+public_ip = "127.0.0.1"
+public_port = 0
+expose_internal_api = false
+
+[reth.network]
+use_random_ports = true
+bind_ip = "127.0.0.1"
+bind_port = 0
+public_ip = "127.0.0.1"
+public_port = 0
+
+[metrics]
+bind_ip = "127.0.0.1"
+
+[vdf]
+parallel_verification_thread_limit = 8
+throttle = true
+
+[mempool]
+max_pending_pledge_items = 100
+max_pledges_per_item = 100
+max_pending_chunk_items = 30
+max_chunks_per_item = 500
+max_preheader_chunks_per_item= 64
+max_preheader_data_path_bytes= 65536
+max_invalid_items = 10_000
+max_valid_items = 10_000
+max_valid_chunks = 10000
+max_valid_submit_txs = 3000
+max_valid_commitment_addresses = 300
+max_commitments_per_address = 20

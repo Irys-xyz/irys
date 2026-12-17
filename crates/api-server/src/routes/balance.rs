@@ -49,6 +49,7 @@ pub struct BalancePath {
 #[utoipa::path(
     get,
     path = "/v1/balances/{address}",
+    params(BalancePath, BalanceQuery),
     operation_id = "getBalance",
     summary = "Balance",
     description = "Account balance at a block.",

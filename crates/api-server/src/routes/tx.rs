@@ -278,6 +278,7 @@ pub(crate) async fn post_tx_inner(
 #[utoipa::path(
     get,
     path = "/v1/txs/{txId}",
+    params(TxPath),
     operation_id = "getTx",
     summary = "Transaction",
     description = "One stored or pending transaction header.",
@@ -381,6 +382,7 @@ pub struct TxOffset {
 #[utoipa::path(
     get,
     path = "/v1/txs/{txId}/local/data-start-offset",
+    params(TxPath),
     operation_id = "getTxLocalDataStartOffset",
     summary = "Local data start offset",
     description = "Ledger offset where this node stored the transaction data.",
@@ -453,6 +455,7 @@ pub struct PromotionStatus {
 #[utoipa::path(
     get,
     path = "/v1/txs/{txId}/promotion-status",
+    params(TxPath),
     operation_id = "getTxPromotionStatus",
     summary = "Promotion status",
     description = "Height at which a data transaction was promoted, when it has been.",
@@ -679,6 +682,7 @@ struct CanonicalTip {
 #[utoipa::path(
     get,
     path = "/v1/txs/{txId}/ingress-status",
+    params(TxPath),
     operation_id = "getTxIngressStatus",
     summary = "Ingress status",
     description = "Ingress proofs this node has stored for a data transaction.",
@@ -889,6 +893,7 @@ fn unpromoted_ingress_status(
 #[utoipa::path(
     get,
     path = "/v1/txs/{txId}/status",
+    params(TxPath),
     operation_id = "getTxStatus",
     summary = "Transaction status",
     description = "Pending, confirmed, or finalized.",

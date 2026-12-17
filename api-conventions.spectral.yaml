@@ -1,0 +1,181 @@
+# Portable HTTP conventions lint.
+# Keep this file independent of any repository's implementation.
+#
+# x-irys-protocol-object: true exempts the one schema object that carries it. Set it on every
+# nested inline schema too: each finding then keeps its exact location, and nothing is exempt
+# by accident.
+formats: ["oas3"]
+rules:
+  properties-camel-case:
+    description: >-
+      JSON member names are camelCase. A schema carrying x-irys-external-identifier: true or
+      x-irys-protocol-object: true is exempt.
+    severity: error
+    given: "$..[?(@.properties && @['x-irys-external-identifier'] != true && @['x-irys-protocol-object'] != true)].properties"
+    then:
+      field: "@key"
+      function: casing
+      functionOptions: { type: camel }
+  parameters-camel-case:
+    description: Query and path parameter names are camelCase.
+    severity: error
+    given:
+      - "$.paths.*.parameters[?(@.in == 'query' || @.in == 'path')]"
+      - "$.paths.*.*.parameters[?(@.in == 'query' || @.in == 'path')]"
+    then:
+      field: name
+      function: casing
+      functionOptions: { type: camel }
+  paths-versioned-kebab:
+    description: Paths are /v<N>/… or /internal/v<N>/…, kebab-case segments, camelCase parameters; probes are exempt.
+    severity: error
+    given: "$.paths"
+    then:
+      field: "@key"
+      function: pattern
+      functionOptions:
+        match: "^(/health|/readyz|/(internal/)?v[0-9]+(/([a-z0-9]+(-[a-z0-9]+)*|\\{[a-z][a-zA-Z0-9]*\\}))*)$"
+  error-responses-are-problems:
+    description: Every 4xx and 5xx response is application/problem+json only. HEAD carries the same content type and no body. The probes are exempt. An operation marked x-irys-passthrough forwards another system's body and is exempt.
+    severity: error
+    given: "$.paths[?(@property != '/health' && @property != '/readyz')][?((@property == 'get' || @property == 'put' || @property == 'post' || @property == 'delete' || @property == 'patch' || @property == 'options' || @property == 'head') && @['x-irys-passthrough'] != true)].responses[?(@property.match(/^[45]/))]"
+    then:
+      field: content
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          required: ["application/problem+json"]
+          maxProperties: 1
+  problem-schema-members:
+    description: A Problem schema requires type, title, status, code and traceId.
+    severity: error
+    given: "$.paths.*.*.responses.*.content['application/problem+json'].schema"
+    then:
+      field: required
+      function: schema
+      functionOptions:
+        schema:
+          type: array
+          allOf:
+            - contains: { const: type }
+            - contains: { const: title }
+            - contains: { const: status }
+            - contains: { const: code }
+            - contains: { const: traceId }
+  integers-are-int32:
+    description: >-
+      Every integer is format int32; wider values are decimal strings. A schema carrying
+      x-irys-protocol-object: true is exempt.
+    severity: error
+    given: "$..[?(@ && @.type == 'integer' && @['x-irys-protocol-object'] != true)]"
+    then:
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          required: [format]
+          properties: { format: { const: int32 } }
+  no-null:
+    description: >-
+      Absent values are omitted; no schema admits null. A schema carrying
+      x-irys-protocol-object: true is exempt.
+    severity: error
+    given:
+      - "$..[?(@ && @.type && @['x-irys-protocol-object'] != true)].type"
+      - "$..[?(@ && @.nullable && @['x-irys-protocol-object'] != true)].nullable"
+    then:
+      function: schema
+      functionOptions:
+        schema:
+          not:
+            anyOf:
+              - const: "null"
+              - type: array
+                contains: { const: "null" }
+              - const: true
+  enum-values-screaming-snake:
+    description: >-
+      String enum values and error codes are SCREAMING_SNAKE. An integer enum is a closed
+      numeric code and is not matched. A schema carrying x-irys-external-identifier: true is
+      an external or configured identifier and is exempt. A schema carrying
+      x-irys-protocol-object: true is exempt.
+    severity: error
+    given: "$..[?(@.enum && @.type == 'string' && @['x-irys-external-identifier'] != true && @['x-irys-protocol-object'] != true)].enum[*]"
+    then:
+      function: pattern
+      functionOptions: { match: "^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*$" }
+  request-bodies-closed:
+    description: A JSON request body schema sets additionalProperties false. A oneOf request closes every variant.
+    severity: error
+    given:
+      - "$.paths.*.*.requestBody.content['application/json'].schema"
+      - "$.paths.*.*.requestBody.content['application/json'].schema.oneOf[*]"
+      - "$.paths.*.*.requestBody.content['application/json'].schema..oneOf[*]"
+    then:
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          anyOf:
+            - required: [additionalProperties]
+              properties: { additionalProperties: { const: false } }
+            - required: [oneOf]
+  retry-after-declared:
+    description: Every 429 and 503 declares Retry-After. The probes are exempt.
+    severity: error
+    given: "$.paths[?(@property != '/health' && @property != '/readyz')].*.responses[?(@property == '429' || @property == '503')]"
+    then:
+      field: headers
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          required: [Retry-After]
+  retry-after-declared-on-timeout:
+    description: Every 504 declares Retry-After. A passthrough operation is exempt; it forwards another system's headers.
+    severity: error
+    given: "$.paths.*[?(@ && @.responses && @['x-irys-passthrough'] != true)].responses['504']"
+    then:
+      field: headers
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          required: [Retry-After]
+  pages-are-items-and-next-cursor:
+    description: A cursor page is {items, nextCursor}.
+    severity: error
+    given: "$..[?(@.properties && @.properties.nextCursor)]"
+    then:
+      field: properties
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          required: [items, nextCursor]
+  sequence-pages-are-items-last-seq-has-more:
+    description: A sequence page (an append-only log read by sequence) is {items, lastSeq, hasMore}. A list named frames is not exempt.
+    severity: error
+    given: "$..[?(@.properties && @.properties.hasMore)]"
+    then:
+      field: properties
+      function: schema
+      functionOptions:
+        schema:
+          type: object
+          required: [items, lastSeq, hasMore]
+  operation-id-present:
+    description: Every operation has an operationId.
+    severity: error
+    given: "$.paths.*[get,put,post,delete,patch,options,head]"
+    then:
+      field: operationId
+      function: truthy
+  server-error-declared:
+    description: Every operation that is not a probe or a preflight declares a 500 response.
+    severity: error
+    given: "$.paths[?(@property != '/health' && @property != '/readyz')][get,put,post,delete,patch,head]"
+    then:
+      field: responses.500
+      function: truthy

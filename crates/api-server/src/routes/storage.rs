@@ -66,6 +66,8 @@ pub struct StorageIntervalsQuery {
     start: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     end: Option<u32>,
+    // A page size stays under 2^31, so the document uses int32.
+    #[param(value_type = Option<u32>)]
     #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -301,6 +303,7 @@ fn read_intervals_page(
 #[utoipa::path(
     get,
     path = "/v1/storage/ledgers/{ledgerId}/slots/{slotIndex}/intervals/{chunkType}",
+    params(StorageIntervalsParams, StorageIntervalsQuery),
     operation_id = "getStorageIntervals",
     summary = "Stored intervals",
     description = "One page of chunk intervals this node has stored for a slot.",
@@ -478,6 +481,7 @@ fn slot_module(
 #[utoipa::path(
     post,
     path = "/v1/storage/ledgers/{ledgerId}/slots/{slotIndex}/persisted",
+    params(PersistedParams),
     operation_id = "submitPersistedOffsets",
     summary = "Persisted placements",
     description = "Which of the requested chunks this node holds as durable placements.",
@@ -606,6 +610,7 @@ fn find_module_by_partition_hash(
 #[utoipa::path(
     get,
     path = "/v1/storage/partitions/{partitionHash}/intervals/{chunkType}",
+    params(PartitionIntervalsParams, StorageIntervalsQuery),
     operation_id = "getPartitionIntervals",
     summary = "Partition intervals",
     description = "One page of chunk intervals this node has stored for a partition.",
@@ -663,6 +668,7 @@ pub async fn get_partition_intervals(
 #[utoipa::path(
     get,
     path = "/v1/storage/ledgers/{ledgerId}/slots/{slotIndex}/counts",
+    params(ChunkCountsParams),
     operation_id = "getStorageCounts",
     summary = "Stored chunk counts",
     description = "How many data and packed chunks this node has in a slot.",
