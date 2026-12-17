@@ -6,8 +6,10 @@ use alloy_consensus::proofs::{calculate_transaction_root, calculate_withdrawals_
 use alloy_consensus::transaction::SignerRecoverable as _;
 use alloy_consensus::{EthereumTxEnvelope, SignableTransaction as _, TxEip1559, TxEip4844};
 use alloy_eips::eip4895::{Withdrawal, Withdrawals};
+use alloy_network::TxSignerSync as _;
 use alloy_primitives::Signature as AlloySignature;
 use alloy_primitives::{B256, Bytes, U256};
+use alloy_signer_local::PrivateKeySigner;
 use irys_actors::BlockProdStrategy as _;
 use irys_actors::ProductionStrategy;
 use irys_actors::block_validation::ValidationError;
@@ -129,10 +131,31 @@ fn unrecoverable_transaction(
     env
 }
 
+// Changes the unsigned fields of the block's first shadow transaction and signs it again with the
+// miner's key, so that only the changed field is wrong.
+fn change_shadow_transaction(
+    signer: &irys_types::irys::IrysSigner,
+    block: &mut Block,
+    mutate: fn(&mut TxEip1559),
+) {
+    let shadow_tx = &mut block.body.transactions[0];
+    let mut tx = shadow_tx
+        .as_eip1559()
+        .expect("a shadow transaction is EIP-1559")
+        .tx()
+        .clone();
+    mutate(&mut tx);
+    let signature = PrivateKeySigner::from(signer.signer.clone())
+        .sign_transaction_sync(&mut tx)
+        .expect("the miner can sign");
+    *shadow_tx = EthereumTxEnvelope::Eip1559(tx.into_signed(signature));
+}
+
 /// Validates that malformed EVM payloads (`blob_gas_used`, `excess_blob_gas`,
 /// `withdrawals`, EIP-4844 `versioned_hashes`, non-empty EIP-7685 `requests_hash`,
 /// unrecoverable transaction signature, EVM gas limit above the maximum, more transactions than
-/// the gas limit allows) and spoofed `reward_address` vs EVM coinbase are all rejected by full validation.
+/// the gas limit allows, non-canonical shadow transaction envelope) and spoofed `reward_address`
+/// vs EVM coinbase are all rejected by full validation.
 #[test_log::test(tokio::test)]
 async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
     let num_blocks_in_epoch = 4;
@@ -326,7 +349,30 @@ async fn evm_payload_and_coinbase_rejected() -> eyre::Result<()> {
         .await?;
     }
 
-    // 9. Spoof header `reward_address` while keeping original EVM coinbase
+    // 9. Mutate: a shadow transaction with the correct packet, fee and signer, but another field
+    // that is not canonical
+    let mutations: [fn(&mut TxEip1559); 3] = [
+        |tx| tx.nonce = 1,
+        |tx| tx.gas_limit += 1,
+        |tx| tx.access_list.0.push(Default::default()),
+    ];
+    for mutate in mutations {
+        assert_mutated_payload_rejected(
+            &genesis_node,
+            &signer,
+            &irys_block,
+            &eth_payload,
+            |_node, blk| change_shadow_transaction(&signer, blk, mutate),
+            |e| {
+                matches!(e, ValidationError::ShadowTransactionInvalid(msg)
+                    if msg.contains("Shadow transaction envelope mismatch"))
+            },
+            "block with a non-canonical shadow transaction should be rejected",
+        )
+        .await?;
+    }
+
+    // 10. Spoof header `reward_address` while keeping original EVM coinbase
     // (absorbed from reward_address_coinbase.rs).
     let coinbase = eth_payload.block().header().beneficiary;
     assert_eq!(
