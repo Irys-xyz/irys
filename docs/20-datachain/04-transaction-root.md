@@ -268,7 +268,7 @@ block index. It does these steps:
    result is the absolute ledger chunk offset.
 
 The header-opening verifier takes the receipt, a `ReceiptHeaderOpening`, the
-trusted block hash, and the protocol geometry. The opening carries:
+trusted block hash, and the configured geometry of the chain. The opening carries:
 
 - `ledger_position`: the index of this ledger in the header list, not the
   ledger id.
