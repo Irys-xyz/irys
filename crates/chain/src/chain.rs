@@ -64,10 +64,10 @@ use irys_types::BlockHash;
 use irys_types::ToBase58 as _;
 use irys_types::chainspec::irys_chain_spec;
 use irys_types::{
-    BlockBody, CommitmentTransaction, Config, ConsensusOptions, CorePinning, H256, IrysBlockHeader,
-    IrysPeerId, NodeConfig, NodeMode, OracleConfig, PeerNetworkSender, PeerNetworkServiceMessage,
-    RethPeerInfo, SealedBlock, SendTraced as _, ServiceSet, SystemLedger, TokioServiceHandle,
-    Traced, U256, VdfFreeRun,
+    BlockBody, CommitmentTransaction, CommitmentTypeV2, Config, ConsensusOptions, CorePinning,
+    H256, IrysBlockHeader, IrysPeerId, NodeConfig, NodeMode, OracleConfig, PeerNetworkSender,
+    PeerNetworkServiceMessage, RethPeerInfo, SealedBlock, SendTraced as _, ServiceSet,
+    SystemLedger, TokioServiceHandle, Traced, U256, VdfFreeRun,
 };
 use irys_types::{NetworkConfigWithDefaults as _, ShutdownReason};
 use irys_utils::circuit_breaker::{CircuitBreakerConfig, CircuitBreakerManager};
@@ -3099,14 +3099,18 @@ pub fn get_or_create_peer_id(node_config: &NodeConfig) -> eyre::Result<irys_type
     Ok(peer_id)
 }
 
-/// This function is used by the node to automatically stake & pledge on startup, if the `node_config.stake_pledge_drives` option is `true`
-/// method:
-/// 1) check if we have an existing stake - historic (already in an epoch) or pending (ready to be rolled up at the end of the current epoch)
-/// 2) if we have no existing stake, submit a stake to the local mempool
-/// 3) check all local storage modules for partition assignments against all known partition pledges - historic or pending
-/// 4) post enough pledges so that there are enough pledges for all local storage modules
+/// Posts one stake for this address, when none is active or pending, and one pledge per local
+/// storage module that is not already counted.
+///
+/// The pledge count is the count stored on the transaction just built. A pledge whose count is
+/// at or above the number of storage modules is not posted.
+///
+/// Nothing is posted when an unstake for this address is in the canonical commitment snapshot
+/// or in the mempool. A stake already in the mempool is not posted again.
+///
+/// `latest_block_hash` must be an anchor from a caught-up chain. An old anchor is rejected.
 #[instrument(skip_all)]
-async fn stake_and_pledge(
+pub async fn stake_and_pledge(
     config: &Config,
     block_tree_guard: BlockTreeReadGuard,
     storage_modules_guard: StorageModulesReadGuard,
@@ -3156,25 +3160,42 @@ async fn stake_and_pledge(
 
     // now check the canonical state
 
-    let (is_historically_staked, epoch_snapshot, commitment_snapshot) = {
+    let (is_historically_staked, commitment_snapshot) = {
         let block_tree_guard = block_tree_guard.read();
-        let epoch_snapshot = block_tree_guard.canonical_epoch_snapshot();
-        let is_historically_staked = epoch_snapshot.is_staked(address);
+        let is_historically_staked = block_tree_guard
+            .canonical_epoch_snapshot()
+            .is_staked(address);
         let commitment_snapshot = (*block_tree_guard.canonical_commitment_snapshot()).clone();
-        (is_historically_staked, epoch_snapshot, commitment_snapshot)
+        (is_historically_staked, commitment_snapshot)
     };
 
     // check the commitment snapshot (pending commitment txs for the next epoch rollup)
     // to see if we have pending stakes/commitments already
-    // if we do, don't submit any more than we need to (i.e if we have added some extra drives etc)
     let pending_commitments = commitment_snapshot.commitments.get(&address);
+    let unstake_is_in_snapshot =
+        pending_commitments.is_some_and(|commitments| commitments.unstake.is_some());
+    if unstake_is_in_snapshot
+        || mempool_pledge_provider
+            .has_mempool_commitment(&address, |kind| matches!(kind, CommitmentTypeV2::Unstake))
+            .await
+    {
+        warn!(
+            ?address,
+            "Unstake is pending, not posting a stake or pledges"
+        );
+        return Ok(());
+    }
+
     let has_pending_stake =
         pending_commitments.is_some_and(|commitments| commitments.stake.is_some());
+    let has_mempool_stake = mempool_pledge_provider
+        .has_mempool_commitment(&address, |kind| matches!(kind, CommitmentTypeV2::Stake))
+        .await;
 
     let mut total_cost = U256::zero();
 
     // if we have a historic or pending stake, don't send another
-    let is_staked = is_historically_staked || has_pending_stake;
+    let is_staked = is_historically_staked || has_pending_stake || has_mempool_stake;
     if !is_staked {
         debug!(
             "Local mining address {:?} is not staked, staking...",
@@ -3196,31 +3217,16 @@ async fn stake_and_pledge(
             &stake_tx.value(),
             &stake_tx.fee()
         );
-        stake_tx.id()
     } else {
         debug!("Local mining address {:?} is staked", &address);
-        // latest_block.previous_block_hash
-        latest_block_hash
-    };
+    }
 
-    // Determine how many NEW pledges are needed by comparing total storage
-    // module capacity against pledges that already exist (historic + pending).
-    // NOTE: we intentionally use the epoch snapshot and pending commitments as
-    // the source of truth rather than the in-memory StorageModule partition
-    // assignments, because the async StorageModuleService may not have processed
-    // the latest PartitionAssignmentsUpdated message yet.
-    let pending_pledge_count = pending_commitments.map(|pc| pc.pledges.len()).unwrap_or(0);
-    let historic_pledge_count = epoch_snapshot.get_partition_assignments(address).len();
-    let already_pledged = historic_pledge_count + pending_pledge_count;
-    let to_pledge_count = total_module_count.saturating_sub(already_pledged);
-
-    debug!(
-        "Pledge status: {} total SMs, {} historic pledges, {} pending pledges, {} new pledges needed",
-        total_module_count, historic_pledge_count, pending_pledge_count, to_pledge_count
-    );
-
-    for idx in 0..to_pledge_count {
-        // post a pledge tx
+    // Consensus accepts a pledge only if the count it carries is the miner's real pledge
+    // count. So a node that never posts a count at or above its number of storage modules
+    // cannot pay for too many pledges, even if it counted on an old chain. Read the count
+    // from the built transaction: a second query can give a different one.
+    let drive_count = total_module_count as u64;
+    for _ in 0..total_module_count {
         let mut pledge_tx = CommitmentTransaction::new_pledge(
             &config.consensus,
             latest_block_hash,
@@ -3229,21 +3235,34 @@ async fn stake_and_pledge(
         )
         .await;
 
+        let CommitmentTypeV2::Pledge {
+            pledge_count_before_executing,
+        } = pledge_tx.commitment_type()
+        else {
+            unreachable!("new_pledge builds a pledge");
+        };
+        if pledge_count_before_executing >= drive_count {
+            debug!(
+                pledge_count = pledge_count_before_executing,
+                total_module_count, "Pledge count covers the local storage modules"
+            );
+            break;
+        }
+
         signer.sign_commitment(&mut pledge_tx)?;
 
-        post_commitment_tx(&pledge_tx)
-            .await
-            .with_context(|| format!("posting pledge tx {}/{}", idx + 1, to_pledge_count))?;
+        post_commitment_tx(&pledge_tx).await.with_context(|| {
+            format!("posting pledge tx with count {pledge_count_before_executing}")
+        })?;
         total_cost += pledge_tx.total_cost();
         metrics::record_pledge_tx_posted();
 
         debug!(
-            "Posted pledge tx {}/{} {:?} (value: {}, fee {})",
-            idx + 1,
-            to_pledge_count,
-            &pledge_tx.id(),
-            &pledge_tx.value(),
-            &pledge_tx.fee()
+            pledge_count = pledge_count_before_executing,
+            tx.id = ?pledge_tx.id(),
+            value = %pledge_tx.value(),
+            fee = %pledge_tx.fee(),
+            "Posted pledge tx"
         );
     }
     debug!(
