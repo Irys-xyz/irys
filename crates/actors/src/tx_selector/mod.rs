@@ -88,11 +88,13 @@ impl From<TxSelectorError> for crate::block_producer::BlockProductionError {
             // A snapshot invariant violation proves local corruption; the
             // validator treats the same error as a node fault.
             TxSelectorError::CommitmentRefund(_) => Self::Irrecoverable { source: e.into() },
-            // A local bug that every attempt hits again; the validator treats
-            // every ledger-expiry failure as a node fault.
-            TxSelectorError::LedgerExpiry(LedgerExpiryError::AttributedTxHeadersMismatch {
-                ..
-            }) => Self::Irrecoverable { source: e.into() },
+            // A local bug, or a parent total that cannot hold the selected
+            // chunks. Both repeat on every attempt. The later total_chunks
+            // checks in block production use this same class.
+            TxSelectorError::LedgerExpiry(
+                LedgerExpiryError::AttributedTxHeadersMismatch { .. }
+                | LedgerExpiryError::TotalChunksOverflow { .. },
+            ) => Self::Irrecoverable { source: e.into() },
             // Local reads (block index, block tree, DB) fail here, not mempool data.
             // TODO: Some of these errors are actually stale-parent races — the parent
             // passes the initial canonical-chain check but a concurrent reorg removes

@@ -2553,6 +2553,20 @@ pub trait BlockProdStrategy {
         // chunks added by this block's selected txs. This is the exact value that
         // lands in the block header (see produce_block_*), so the validator — which
         // reads it from that header — settles the identical expiring set.
+        // Checked here, before the fee walk: the same parent total overflows again
+        // on a retry, and the closure itself has no fallible add.
+        let expiry_total = |ledger, txs: &[DataTransactionHeader]| {
+            checked_expiry_ledger_total(
+                prev_block_header.ledger_total_chunks(ledger),
+                calculate_chunks_added(txs, chunk_size),
+                ledger,
+            )
+        };
+        let submit_total = expiry_total(DataLedger::Submit, &mempool_txs.submit_tx)?;
+        let one_year_total = expiry_total(DataLedger::OneYear, &mempool_txs.one_year_tx)?;
+        let thirty_day_total = expiry_total(DataLedger::ThirtyDay, &mempool_txs.thirty_day_tx)?;
+        // The fee walk does not settle Publish. The arm keeps the match exhaustive.
+        let publish_total = expiry_total(DataLedger::Publish, &[])?;
         ledger_expiry::calculate_all_expired_ledger_fees(
             parent_epoch_snapshot,
             prev_block_header,
@@ -2564,17 +2578,11 @@ pub trait BlockProdStrategy {
             &self.inner().db,
             cascade_for_block,
             cascade_for_epoch,
-            |ledger| {
-                let txs: &[DataTransactionHeader] = match ledger {
-                    DataLedger::Submit => &mempool_txs.submit_tx,
-                    DataLedger::OneYear => &mempool_txs.one_year_tx,
-                    DataLedger::ThirtyDay => &mempool_txs.thirty_day_tx,
-                    DataLedger::Publish => &[],
-                };
-                prev_block_header
-                    .ledger_total_chunks(ledger)
-                    .checked_add(calculate_chunks_added(txs, chunk_size))
-                    .expect("ledger total_chunks fits in u64")
+            |ledger| match ledger {
+                DataLedger::Submit => submit_total,
+                DataLedger::OneYear => one_year_total,
+                DataLedger::ThirtyDay => thirty_day_total,
+                DataLedger::Publish => publish_total,
             },
         )
         .in_current_span()
@@ -2695,6 +2703,20 @@ pub async fn current_timestamp(
         info!("Waiting {:.2?} to prevent EVM timestamp overlap", &wait);
         tokio::time::sleep(wait).await;
     }
+}
+
+/// Parent ledger total plus the chunks this block adds.
+///
+/// Overflow is an error. A retry sees the same parent total, so it overflows
+/// again. The same check in block assembly is irrecoverable.
+fn checked_expiry_ledger_total(
+    parent_total: u64,
+    chunks_added: u64,
+    ledger: DataLedger,
+) -> Result<u64, ledger_expiry::LedgerExpiryError> {
+    parent_total
+        .checked_add(chunks_added)
+        .ok_or(ledger_expiry::LedgerExpiryError::TotalChunksOverflow { ledger })
 }
 
 /// Calculates the total number of full chunks needed to store a list of transactions,
@@ -3719,6 +3741,29 @@ mod error_classification_tests {
                 "{classified:?}"
             );
         }
+    }
+
+    #[test]
+    fn expiry_total_chunks_overflow_is_irrecoverable() {
+        use super::checked_expiry_ledger_total;
+
+        let overflow = checked_expiry_ledger_total(u64::MAX, 1, DataLedger::Submit).unwrap_err();
+        assert!(matches!(
+            overflow,
+            LedgerExpiryError::TotalChunksOverflow {
+                ledger: DataLedger::Submit
+            }
+        ));
+        assert_eq!(
+            checked_expiry_ledger_total(u64::MAX, 0, DataLedger::Submit).unwrap(),
+            u64::MAX
+        );
+
+        let err: BlockProductionError = TxSelectorError::LedgerExpiry(overflow).into();
+        assert!(
+            matches!(err, BlockProductionError::Irrecoverable { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]
