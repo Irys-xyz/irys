@@ -8,7 +8,7 @@ openapi = ["dep:utoipa"]
 
 [dependencies]
 data-encoding = "2"
-serde.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 utoipa = { workspace = true, optional = true }
 
