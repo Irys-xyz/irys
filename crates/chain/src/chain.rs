@@ -1181,6 +1181,7 @@ impl IrysNode {
                     &trusted_peers,
                     &peer_list,
                     &gossip_client,
+                    config.consensus.chain_id,
                     || {
                         block_tree_guard
                             .read()

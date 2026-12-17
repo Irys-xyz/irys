@@ -51,6 +51,9 @@ const PEER_TIP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Such a peer can report a false tip, so the wait must end.
 const UNTRUSTED_PEER_TIP_WAIT_LIMIT: Duration = Duration::from_secs(60);
 
+/// How often to report that the local tip is still behind the tip peers report.
+const TIP_WAIT_PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Fewer retries for the best-effort block index fetch inside queue-slot recovery.
 const QUEUE_SLOT_RETRY_BLOCK_INDEX_RETRIES: usize = 3;
 
@@ -2378,8 +2381,13 @@ async fn is_local_index_is_behind_trusted_peers(
     })
 }
 
-/// Waits until the local canonical chain is as heavy as the chain that other nodes report.
-/// Height is not sufficient: a lighter fork can have the same height.
+/// Waits until the local canonical chain is as heavy as the chain that other nodes on
+/// `chain_id` report. A report from another chain is ignored. Height is not sufficient:
+/// a lighter fork can have the same height.
+///
+/// After the local chain reaches a reported tip, the tip is read again. The wait ends
+/// when that read is missing or is not heavier than the local chain. A heavier read
+/// becomes the new target.
 ///
 /// The end of a chain sync does not show this: the last blocks are pulled, but they can
 /// still wait for processing and validation. No pending validation does not show it
@@ -2388,16 +2396,23 @@ async fn is_local_index_is_behind_trusted_peers(
 /// Only the trusted peers are asked when there are any. There is no time limit then: the
 /// caller must not act on a chain that can be old. The caller cancels it at shutdown.
 ///
-/// With no trusted peers, the active peers are asked, and the wait ends after
+/// With no trusted peers, the active peers are asked, and the whole wait ends after
 /// [`UNTRUSTED_PEER_TIP_WAIT_LIMIT`]. A node that knows no peers does not wait.
 pub async fn wait_for_peer_tip(
     trusted_peers: &[PeerAddress],
     peer_list: &PeerList,
     gossip_client: &GossipClient,
+    chain_id: u64,
     local_difficulty: impl Fn() -> U256,
 ) {
     if !trusted_peers.is_empty() {
-        wait_for_reported_tip(|| trusted_peers.to_vec(), gossip_client, local_difficulty).await;
+        wait_for_reported_tip(
+            || trusted_peers.to_vec(),
+            gossip_client,
+            chain_id,
+            local_difficulty,
+        )
+        .await;
         return;
     }
 
@@ -2411,7 +2426,7 @@ pub async fn wait_for_peer_tip(
             .map(|(_, peer)| peer.address)
             .collect()
     };
-    let caught_up = wait_for_reported_tip(active_peers, gossip_client, &local_difficulty);
+    let caught_up = wait_for_reported_tip(active_peers, gossip_client, chain_id, &local_difficulty);
     if tokio::time::timeout(UNTRUSTED_PEER_TIP_WAIT_LIMIT, caught_up)
         .await
         .is_err()
@@ -2424,16 +2439,22 @@ pub async fn wait_for_peer_tip(
     }
 }
 
-/// Reads the heaviest tip from `peers`, then waits until the local chain is as heavy.
-/// Asks again while no peer gives an answer. The target is read one time: a block that the
-/// network adds later is not waited for.
+/// Reads the heaviest tip that peers on `chain_id` report, then waits until the local
+/// chain is at least that heavy. Asks again while no peer gives an answer for the first
+/// target. After the local chain reaches the target, the tip is read again. No answer on
+/// that read ends the wait: the target that was just reached is enough. A heavier read
+/// becomes the new target.
+///
+/// While the local chain is behind a target, a warning is logged every
+/// [`TIP_WAIT_PROGRESS_INTERVAL`] with both difficulties.
 async fn wait_for_reported_tip(
     peers: impl Fn() -> Vec<PeerAddress>,
     gossip_client: &GossipClient,
+    chain_id: u64,
     local_difficulty: impl Fn() -> U256,
 ) {
-    let target_difficulty = loop {
-        if let Some(difficulty) = heaviest_reported_tip(&peers(), gossip_client).await {
+    let mut target_difficulty = loop {
+        if let Some(difficulty) = heaviest_reported_tip(&peers(), gossip_client, chain_id).await {
             break difficulty;
         }
         warn!(
@@ -2443,21 +2464,42 @@ async fn wait_for_reported_tip(
         tokio::time::sleep(PEER_TIP_RETRY_INTERVAL).await;
     };
 
-    info!(
-        %target_difficulty,
-        local_difficulty = %local_difficulty(),
-        "Waiting for the local tip to reach the tip that peers report"
-    );
-    while local_difficulty() < target_difficulty {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    loop {
+        info!(
+            %target_difficulty,
+            local_difficulty = %local_difficulty(),
+            "Waiting for the local tip to reach the tip that peers report"
+        );
+        let mut next_warn = tokio::time::Instant::now() + TIP_WAIT_PROGRESS_INTERVAL;
+        while local_difficulty() < target_difficulty {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if tokio::time::Instant::now() >= next_warn {
+                warn!(
+                    %target_difficulty,
+                    local_difficulty = %local_difficulty(),
+                    "The local tip is still behind the tip that peers report"
+                );
+                next_warn = tokio::time::Instant::now() + TIP_WAIT_PROGRESS_INTERVAL;
+            }
+        }
+
+        let Some(fresh) = heaviest_reported_tip(&peers(), gossip_client, chain_id).await else {
+            return;
+        };
+        if fresh <= local_difficulty() {
+            return;
+        }
+        target_difficulty = fresh;
     }
 }
 
-/// The highest cumulative difficulty of a canonical tip that one of `peers` reports. A peer that is syncing
-/// does not count: its tip can be old.
+/// The highest cumulative difficulty of a canonical tip that one of `peers` reports for
+/// `chain_id`. A peer that is syncing does not count: its tip can be old. A peer on
+/// another chain does not count.
 async fn heaviest_reported_tip(
     peers: &[PeerAddress],
     gossip_client: &GossipClient,
+    chain_id: u64,
 ) -> Option<U256> {
     let answers = futures::future::join_all(
         peers
@@ -2469,6 +2511,15 @@ async fn heaviest_reported_tip(
     answers
         .into_iter()
         .filter_map(|(address, answer)| match answer {
+            Ok(info) if info.chain_id != chain_id => {
+                warn!(
+                    peer = %address.gossip,
+                    reported_chain_id = info.chain_id,
+                    local_chain_id = chain_id,
+                    "Ignoring a tip from a different chain"
+                );
+                None
+            }
             Ok(info) => (!info.is_syncing).then_some(info.cumulative_difficulty),
             Err(err) => {
                 warn!("Peer {} did not answer: {}", address.gossip, err);
@@ -4528,12 +4579,16 @@ mod tests {
             }
         }
 
+        /// Not the default chain id of `NodeInfo`. A report must name this chain.
+        const TEST_CHAIN_ID: u64 = 1270;
+
         fn info_at_tip(difficulty: u64, is_syncing: bool) -> GossipResponse<NodeInfo> {
             GossipResponse::Accepted(NodeInfo {
                 // The same at every tip: height does not show the heavier fork.
                 height: 1,
                 cumulative_difficulty: U256::from(difficulty),
                 is_syncing,
+                chain_id: TEST_CHAIN_ID,
                 ..NodeInfo::default()
             })
         }
@@ -4551,9 +4606,13 @@ mod tests {
             let client = gossip_client();
             let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
             let local = AtomicUsize::new(6);
-            let mut wait = std::pin::pin!(wait_for_peer_tip(&trusted, &peer_list, &client, || {
-                U256::from(local.load(Ordering::SeqCst))
-            }));
+            let mut wait = std::pin::pin!(wait_for_peer_tip(
+                &trusted,
+                &peer_list,
+                &client,
+                TEST_CHAIN_ID,
+                || U256::from(local.load(Ordering::SeqCst)),
+            ));
             for difficulty in 6..9 {
                 local.store(difficulty, Ordering::SeqCst);
                 assert!(
@@ -4585,11 +4644,20 @@ mod tests {
 
             tokio::time::timeout(
                 Duration::from_secs(20),
-                wait_for_peer_tip(&trusted, &peer_list, &gossip_client(), || U256::from(3)),
+                wait_for_peer_tip(
+                    &trusted,
+                    &peer_list,
+                    &gossip_client(),
+                    TEST_CHAIN_ID,
+                    || U256::from(3),
+                ),
             )
             .await
             .expect("the wait ends after the peer is in sync");
-            assert_eq!(requests.load(Ordering::SeqCst), 2);
+            // The first answer is a syncing peer and is not a target. The second is in
+            // sync at the local difficulty, so that target is already reached. The third
+            // reads the tip again and it is not heavier, so the wait ends.
+            assert_eq!(requests.load(Ordering::SeqCst), 3);
         }
 
         /// A new network starts with one node.
@@ -4598,7 +4666,7 @@ mod tests {
             let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
             tokio::time::timeout(
                 Duration::from_secs(1),
-                wait_for_peer_tip(&[], &peer_list, &gossip_client(), U256::zero),
+                wait_for_peer_tip(&[], &peer_list, &gossip_client(), TEST_CHAIN_ID, U256::zero),
             )
             .await
             .expect("there is no tip to wait for");
@@ -4614,9 +4682,13 @@ mod tests {
 
             let client = gossip_client();
             let local = AtomicUsize::new(8);
-            let mut wait = std::pin::pin!(wait_for_peer_tip(&[], &peer_list, &client, || {
-                U256::from(local.load(Ordering::SeqCst))
-            }));
+            let mut wait = std::pin::pin!(wait_for_peer_tip(
+                &[],
+                &peer_list,
+                &client,
+                TEST_CHAIN_ID,
+                || U256::from(local.load(Ordering::SeqCst)),
+            ));
             assert!(
                 tokio::time::timeout(Duration::from_millis(600), &mut wait)
                     .await
@@ -4639,10 +4711,13 @@ mod tests {
             let (_config, peer_list) = peer_list_with_trusted(vec![peer], vec![]);
 
             let client = gossip_client();
-            let mut wait =
-                std::pin::pin!(wait_for_peer_tip(&[], &peer_list, &client, || U256::from(
-                    3
-                )));
+            let mut wait = std::pin::pin!(wait_for_peer_tip(
+                &[],
+                &peer_list,
+                &client,
+                TEST_CHAIN_ID,
+                || U256::from(3),
+            ));
             // The request needs real time. Skip only the wait that follows it.
             assert!(
                 tokio::time::timeout(Duration::from_millis(600), &mut wait)
@@ -4654,6 +4729,92 @@ mod tests {
             tokio::time::timeout(UNTRUSTED_PEER_TIP_WAIT_LIMIT, wait)
                 .await
                 .expect("the wait ends at its limit");
+        }
+
+        /// A heavier tip on another chain is not a target. The wait ends at the tip
+        /// reported for this chain.
+        #[tokio::test]
+        async fn tip_wait_ignores_a_tip_from_another_chain() {
+            let foreign = FakeGossipServer::new();
+            foreign.set_on_info_request(|| {
+                GossipResponse::Accepted(NodeInfo {
+                    height: 1,
+                    cumulative_difficulty: U256::from(20),
+                    is_syncing: false,
+                    chain_id: TEST_CHAIN_ID + 1,
+                    ..NodeInfo::default()
+                })
+            });
+            let same_chain = FakeGossipServer::new();
+            same_chain.set_on_info_request(|| info_at_tip(4, false));
+            let trusted = [trusted_address(foreign), trusted_address(same_chain)];
+
+            let client = gossip_client();
+            let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
+            let local = AtomicUsize::new(3);
+            let mut wait = std::pin::pin!(wait_for_peer_tip(
+                &trusted,
+                &peer_list,
+                &client,
+                TEST_CHAIN_ID,
+                || U256::from(local.load(Ordering::SeqCst)),
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(600), &mut wait)
+                    .await
+                    .is_err(),
+                "the wait ended below the tip on this chain"
+            );
+            local.store(4, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .expect("the wait ends at the tip on this chain");
+        }
+
+        /// Peers can extend the chain while this node is still catching the previous tip.
+        /// The wait follows that new tip, and ends when a later read is not heavier.
+        #[tokio::test]
+        async fn tip_wait_follows_a_tip_that_moves_while_the_node_catches_up() {
+            let reported = Arc::new(AtomicUsize::new(5));
+            let server = FakeGossipServer::new();
+            let reported_for_handler = Arc::clone(&reported);
+            server.set_on_info_request(move || {
+                info_at_tip(reported_for_handler.load(Ordering::SeqCst) as u64, false)
+            });
+            let trusted = [trusted_address(server)];
+
+            let client = gossip_client();
+            let (_config, peer_list) = peer_list_with_trusted(vec![], vec![]);
+            let local = AtomicUsize::new(4);
+            let mut wait = std::pin::pin!(wait_for_peer_tip(
+                &trusted,
+                &peer_list,
+                &client,
+                TEST_CHAIN_ID,
+                || U256::from(local.load(Ordering::SeqCst)),
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(600), &mut wait)
+                    .await
+                    .is_err(),
+                "the wait ended below the reported tip"
+            );
+
+            // Raise the reported tip before the local chain reaches the old target, so
+            // the confirmation read cannot observe the old tip.
+            reported.store(8, Ordering::SeqCst);
+            local.store(5, Ordering::SeqCst);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(600), &mut wait)
+                    .await
+                    .is_err(),
+                "the wait ended at a tip the peers have already left"
+            );
+
+            local.store(8, Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .expect("the wait ends when a new read is not heavier");
         }
 
         fn decides_to_start(status: &TrustedPeerIndexStatus, peer_list: &PeerList) -> bool {
