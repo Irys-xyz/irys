@@ -20,24 +20,6 @@ where
     }
 }
 
-/// Deserialize a u128 from either a string or a number
-fn deserialize_u128_from_string<'de, D>(deserializer: D) -> Result<u128, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum StringOrNum {
-        String(String),
-        Number(u128),
-    }
-
-    match StringOrNum::deserialize(deserializer)? {
-        StringOrNum::String(s) => s.parse().map_err(serde::de::Error::custom),
-        StringOrNum::Number(n) => Ok(n),
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub version: String,
@@ -62,19 +44,32 @@ pub struct NodeInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecutionInfo {
-    pub peering_tcp_addr: String,
-    pub peer_id: String,
+#[serde(rename_all = "camelCase")]
+pub struct PeerAddress {
+    pub gossip: String,
+    pub api: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PeerInfo {
-    pub gossip: String,
-    pub api: String,
-    pub execution: ExecutionInfo,
+    pub peer_id: String,
+    pub mining_address: String,
+    pub version: String,
+    pub protocol_version: u32,
+    pub is_online: bool,
+    pub is_self: bool,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub address: PeerAddress,
+    pub consensus_config_hash: Option<String>,
 }
 
-pub type PeerListResponse = Vec<PeerInfo>;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerListResponse {
+    #[serde(rename = "self")]
+    pub self_peer: PeerInfo,
+    pub peers: Vec<PeerInfo>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChainHeight {
@@ -127,13 +122,15 @@ pub struct TotalChunkOffsets {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MempoolStatus {
-    pub data_tx_count: usize,
-    pub commitment_tx_count: usize,
-    pub pending_chunks_count: usize,
-    pub pending_pledges_count: usize,
-    pub recent_valid_tx_count: usize,
-    pub recent_invalid_tx_count: usize,
+    pub data_tx_count: u32,
+    pub commitment_tx_count: u32,
+    pub pending_chunks_count: u32,
+    pub pending_pledges_count: u32,
+    pub recent_valid_tx_count: u32,
+    pub recent_invalid_tx_count: u32,
+    #[serde(deserialize_with = "deserialize_number_from_string")]
     pub data_tx_total_size: u64,
     pub config: Value, // Using Value since we don't need to parse the config
 }
@@ -145,14 +142,12 @@ pub struct MiningInfo {
     #[serde(deserialize_with = "deserialize_number_from_string")]
     pub block_height: u64,
     pub block_hash: String,
-    #[serde(deserialize_with = "deserialize_u128_from_string")]
-    pub block_timestamp: u128,
+    pub block_mined_at: Option<DateTime<Utc>>,
 
     // Difficulty info
     pub current_difficulty: String,
     pub cumulative_difficulty: String,
-    #[serde(deserialize_with = "deserialize_u128_from_string")]
-    pub last_diff_adjustment_timestamp: u128,
+    pub last_difficulty_adjustment_at: Option<DateTime<Utc>>,
 
     // Mining rewards
     pub miner_address: String,
@@ -222,8 +217,7 @@ impl NodeMetrics {
 pub struct BlockAtHeight {
     pub block_hash: String,
     pub cumulative_diff: String,
-    #[serde(deserialize_with = "deserialize_u128_from_string")]
-    pub timestamp: u128,
+    pub mined_at: Option<DateTime<Utc>>,
     pub solution_hash: String,
     pub is_tip: bool,
 }
@@ -249,3 +243,62 @@ pub struct BlockTreeForksResponse {
 
 // Re-export ConsensusConfig from irys_types as NodeConfig for compatibility
 pub use irys_types::config::ConsensusConfig as NodeConfig;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_corrected_peer_mempool_and_mining_forms() {
+        let peers: PeerListResponse = serde_json::from_value(serde_json::json!({
+            "self": {
+                "peerId": "self",
+                "miningAddress": "miner",
+                "version": "1.0.0",
+                "protocolVersion": 2,
+                "isOnline": true,
+                "isSelf": true,
+                "lastSeenAt": "2023-11-14T22:13:20.000Z",
+                "address": {"gossip": "127.0.0.1:1", "api": "127.0.0.1:2"},
+                "consensusConfigHash": "hash"
+            },
+            "peers": []
+        }))
+        .unwrap();
+        assert_eq!(peers.self_peer.peer_id, "self");
+
+        let status: MempoolStatus = serde_json::from_value(serde_json::json!({
+            "dataTxCount": 1,
+            "commitmentTxCount": 2,
+            "pendingChunksCount": 3,
+            "pendingPledgesCount": 4,
+            "recentValidTxCount": 5,
+            "recentInvalidTxCount": 6,
+            "dataTxTotalSize": "7",
+            "config": {},
+            "dataTxCapacityPct": 1.0,
+            "commitmentAddressCapacityPct": 2.0
+        }))
+        .unwrap();
+        assert_eq!(status.data_tx_total_size, 7);
+
+        let mining: MiningInfo = serde_json::from_value(serde_json::json!({
+            "blockHeight": "8",
+            "blockHash": "block",
+            "blockMinedAt": "2023-11-14T22:13:20.000Z",
+            "currentDifficulty": "9",
+            "cumulativeDifficulty": "10",
+            "lastDifficultyAdjustmentAt": "2023-11-14T22:13:19.000Z",
+            "minerAddress": "miner",
+            "rewardAddress": "reward",
+            "rewardAmount": "11",
+            "vdfLimiterInfo": {}
+        }))
+        .unwrap();
+        assert_eq!(mining.block_height, 8);
+        assert_eq!(
+            mining.block_mined_at.unwrap().timestamp_millis(),
+            1_700_000_000_000
+        );
+    }
+}

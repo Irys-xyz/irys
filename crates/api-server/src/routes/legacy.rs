@@ -8,7 +8,7 @@ use crate::{
     error::ApiError,
     extract::Json,
     registration::register,
-    routes::{block, block_index, ledger, post_chunk, price, tx},
+    routes::{block, block_index, index, ledger, peer_list, post_chunk, price, tx},
 };
 
 async fn add_deprecation_header(
@@ -109,6 +109,16 @@ pub fn routes() -> impl actix_web::dev::HttpServiceFactory {
         .service(
             register(LegacyRoute::LedgerOffsetTx)
                 .on(Method::Get, ledger::get_legacy_tx_by_ledger_offset)
+                .finish(),
+        )
+        .service(
+            register(LegacyRoute::PeerList)
+                .on(Method::Get, peer_list::peer_list_route)
+                .finish(),
+        )
+        .service(
+            register(LegacyRoute::Ready)
+                .on(Method::Get, index::legacy_ready_route)
                 .finish(),
         )
         .wrap(actix_web::middleware::from_fn(add_deprecation_header))

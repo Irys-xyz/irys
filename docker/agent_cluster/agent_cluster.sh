@@ -663,7 +663,7 @@ wait_for_node() {
     local deadline=$(( SECONDS + timeout ))
     printf "  Waiting for %s (port %s)... " "$node" "$port"
     while true; do
-        if curl -sf "http://localhost:${port}/v1/info" > /dev/null 2>&1; then
+        if curl -sf "http://localhost:${port}/readyz" > /dev/null 2>&1; then
             printf "${GREEN}up${RESET}\n"
             return 0
         fi

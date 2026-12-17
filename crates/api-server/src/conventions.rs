@@ -134,6 +134,12 @@ pub fn passthrough_response(mut response: HttpResponse) -> HttpResponse {
     response
 }
 
+/// Marks an operational probe response so a failing readiness probe keeps its probe body.
+pub fn probe_response(mut response: HttpResponse) -> HttpResponse {
+    response.extensions_mut().insert(Exempt);
+    response
+}
+
 async fn route_not_found() -> HttpResponse {
     ProblemResponse::new(CommonCode::RouteNotFound).finish()
 }

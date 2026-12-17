@@ -311,10 +311,18 @@ impl Database {
         .bind(node_url)
         .bind(info.block_height as i64)
         .bind(&info.block_hash)
-        .bind(info.block_timestamp as i64)
+        .bind(
+            info.block_mined_at
+                .as_ref()
+                .map(chrono::DateTime::timestamp_millis),
+        )
         .bind(&info.current_difficulty)
         .bind(&info.cumulative_difficulty)
-        .bind(info.last_diff_adjustment_timestamp as i64)
+        .bind(
+            info.last_difficulty_adjustment_at
+                .as_ref()
+                .map(chrono::DateTime::timestamp_millis),
+        )
         .bind(0.0_f64) // hashrate_1h - not available in current API
         .bind(0.0_f64) // hashrate_24h - not available in current API
         .bind(0.0_f64) // hashrate_7d - not available in current API

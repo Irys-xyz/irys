@@ -1,7 +1,7 @@
 //! Integration tests for `GET /v1/mempool/txs`.
 
 use crate::utils::IrysNodeTest;
-use irys_actors::mempool_service::MempoolPendingTxs;
+use irys_api_server::routes::mempool::{MempoolTxItem, MempoolTxsPage};
 use irys_types::{H256, IrysTransactionResponse, NodeConfig, irys::IrysSigner};
 use reqwest::StatusCode;
 use std::collections::BTreeSet;
@@ -13,7 +13,7 @@ async fn fetch_mempool_txs(
     base: &str,
     limit: Option<usize>,
     cursor: Option<&str>,
-) -> eyre::Result<(StatusCode, MempoolPendingTxs)> {
+) -> eyre::Result<(StatusCode, MempoolTxsPage)> {
     let mut params = Vec::new();
     if let Some(n) = limit {
         params.push(format!("limit={n}"));
@@ -29,7 +29,7 @@ async fn fetch_mempool_txs(
     };
     let response = client.get(&url).send().await?;
     let status = response.status();
-    let body = response.json::<MempoolPendingTxs>().await?;
+    let body = response.json::<MempoolTxsPage>().await?;
     Ok((status, body))
 }
 
@@ -45,19 +45,18 @@ async fn collect_all_pages(
     for _ in 0..64 {
         let (st, page) = fetch_mempool_txs(client, base, Some(limit), cursor.as_deref()).await?;
         assert_eq!(st, StatusCode::OK);
-        assert!(page.data_txs.len() <= limit);
-        assert!(page.commitment_txs.len() <= limit);
+        assert!(page.items.len() <= limit);
+        for item in &page.items {
+            match item {
+                MempoolTxItem::Data { id, .. } => data_ids.push(*id),
+                MempoolTxItem::Commitment { id, .. } => commit_ids.push(*id),
+            }
+        }
 
-        data_ids.extend(page.data_txs.iter().map(|t| t.id));
-        commit_ids.extend(page.commitment_txs.iter().map(|t| t.id));
-
-        if !page.truncated {
-            assert!(page.next_cursor.is_none());
+        if page.next_cursor.is_none() {
             break;
         }
-        let next = page
-            .next_cursor
-            .expect("truncated pages must return next_cursor");
+        let next = page.next_cursor.expect("next page cursor");
         cursor = Some(next);
     }
 
@@ -105,16 +104,11 @@ async fn test_mempool_txs_lifecycle_and_mixed_paging() -> eyre::Result<()> {
     );
     let client = reqwest::Client::new();
 
-    // 1. Empty mempool → 200 + empty arrays + zero counts (not 404).
+    // 1. Empty mempool → 200 + an empty page (not 404).
     let (status, empty) = fetch_mempool_txs(&client, &base, None, None).await?;
     assert_eq!(status, StatusCode::OK);
-    assert!(empty.data_txs.is_empty());
-    assert!(empty.commitment_txs.is_empty());
-    assert_eq!(empty.data_tx_count, 0);
-    assert_eq!(empty.commitment_tx_count, 0);
-    assert!(!empty.truncated);
+    assert!(empty.items.is_empty());
     assert!(empty.next_cursor.is_none());
-    assert!(empty.total_data_tx_count.is_none());
 
     // Status endpoint still works and is independent of the list.
     let status_resp = client
@@ -133,20 +127,31 @@ async fn test_mempool_txs_lifecycle_and_mixed_paging() -> eyre::Result<()> {
 
     let (status, pending) = fetch_mempool_txs(&client, &base, None, None).await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(pending.data_tx_count, pending.data_txs.len());
-    assert_eq!(pending.commitment_tx_count, pending.commitment_txs.len());
     assert!(
-        pending.data_txs.iter().any(|t| t.id == tx_id),
+        pending
+            .items
+            .iter()
+            .any(|item| matches!(item, MempoolTxItem::Data { id, .. } if *id == tx_id)),
         "posted data tx should appear in mempool list: {pending:?}"
     );
     let entry = pending
-        .data_txs
+        .items
         .iter()
-        .find(|t| t.id == tx_id)
+        .find(|item| matches!(item, MempoolTxItem::Data { id, .. } if *id == tx_id))
         .expect("entry");
-    assert_eq!(entry.byte_size, data_size);
-    assert!(entry.chunks >= 1);
-    assert_eq!(entry.data_root, tx.header.data_root.0);
+    match entry {
+        MempoolTxItem::Data {
+            byte_size,
+            chunks,
+            data_root,
+            ..
+        } => {
+            assert_eq!(*byte_size, data_size);
+            assert!(*chunks >= 1);
+            assert_eq!(*data_root, tx.header.data_root.0);
+        }
+        MempoolTxItem::Commitment { .. } => unreachable!(),
+    }
 
     // 3. Interleave data & stake txs + extra data txs; verify full set & limit=1 dual-cursor paging.
     let mut expected_data = BTreeSet::from([tx_id]);
@@ -177,8 +182,22 @@ async fn test_mempool_txs_lifecycle_and_mixed_paging() -> eyre::Result<()> {
     }
 
     let (_, full) = fetch_mempool_txs(&client, &base, Some(500), None).await?;
-    let full_data: BTreeSet<_> = full.data_txs.iter().map(|t| t.id).collect();
-    let full_commit: BTreeSet<_> = full.commitment_txs.iter().map(|t| t.id).collect();
+    let full_data: BTreeSet<_> = full
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MempoolTxItem::Data { id, .. } => Some(*id),
+            MempoolTxItem::Commitment { .. } => None,
+        })
+        .collect();
+    let full_commit: BTreeSet<_> = full
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MempoolTxItem::Commitment { id, .. } => Some(*id),
+            MempoolTxItem::Data { .. } => None,
+        })
+        .collect();
     assert_eq!(full_data, expected_data);
     assert_eq!(full_commit, expected_commit);
     assert!(full_data.len() >= 7);
@@ -223,7 +242,11 @@ async fn test_mempool_txs_lifecycle_and_mixed_paging() -> eyre::Result<()> {
     let mut left = false;
     for _ in 0..50 {
         let (_, after) = fetch_mempool_txs(&client, &base, None, None).await?;
-        if !after.data_txs.iter().any(|t| t.id == tx_id) {
+        if !after
+            .items
+            .iter()
+            .any(|item| matches!(item, MempoolTxItem::Data { id, .. } if *id == tx_id))
+        {
             left = true;
             break;
         }
@@ -245,9 +268,9 @@ async fn test_mempool_txs_lifecycle_and_mixed_paging() -> eyre::Result<()> {
         .await?
         .json()
         .await?;
-    assert!(status_json.get("data_tx_count").is_some());
-    assert!(status_json.get("commitment_tx_count").is_some());
-    assert!(status_json.get("pending_chunks_count").is_some());
+    assert!(status_json.get("dataTxCount").is_some());
+    assert!(status_json.get("commitmentTxCount").is_some());
+    assert!(status_json.get("pendingChunksCount").is_some());
 
     node.stop().await;
     Ok(())

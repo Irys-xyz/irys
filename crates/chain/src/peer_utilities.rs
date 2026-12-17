@@ -47,7 +47,12 @@ pub async fn network_config_endpoint_request(address: &str) -> reqwest::Response
 }
 
 pub async fn peer_list_endpoint_request(address: &str) -> reqwest::Response {
-    client_request(&format!("{}{}", address, "/v1/peer-list")).await
+    client_request(&format!(
+        "{}{}",
+        address,
+        PublicRoute::NetworkPeers.template()
+    ))
+    .await
 }
 
 pub async fn fetch_genesis_block(

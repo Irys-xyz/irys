@@ -33,7 +33,7 @@ use irys_actors::{
     services::ServiceSenders,
     validation_service::ValidationService,
 };
-use irys_api_server::{API_VERSION, ApiState, create_listener, run_server};
+use irys_api_server::{ApiState, create_listener, run_server};
 use irys_config::submodules::StorageSubmodulesConfig;
 use irys_database::DatabaseProvider;
 use irys_database::database;
@@ -1377,7 +1377,7 @@ impl IrysNode {
             .connect_timeout(Duration::from_millis(250))
             .timeout(Duration::from_millis(250))
             .build()?;
-        let url = format!("http://{addr}/{API_VERSION}/ready");
+        let url = format!("http://{addr}/readyz");
         let started_at = tokio::time::Instant::now();
         let deadline = started_at + timeout;
 

@@ -13,7 +13,7 @@ const PERCENT_SCALE: u128 = 10000;
 const PERCENT_DIVISOR: u128 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum CalculationMethod {
     Actual,
     Estimated,
@@ -160,6 +160,18 @@ mod tests {
         // Exercises the early-return guard that prevents division by zero.
         let result = calculate_inflation_progress(U256::from(1_000_u64), U256::zero());
         assert_eq!(result, "0.00");
+    }
+
+    #[test]
+    fn calculation_method_uses_the_public_enum_spelling() {
+        assert_eq!(
+            serde_json::to_value(CalculationMethod::Actual).unwrap(),
+            serde_json::json!("ACTUAL")
+        );
+        assert_eq!(
+            serde_json::to_value(CalculationMethod::Estimated).unwrap(),
+            serde_json::json!("ESTIMATED")
+        );
     }
 
     #[test]

@@ -101,12 +101,11 @@ impl HttpProbe {
         let url = crate::api_endpoint(api_url, "v1/genesis");
         let resp = self.client.get(url).send().await?.error_for_status()?;
         let body: serde_json::Value = resp.json().await?;
-        body["genesis_block_hash"]
-            .as_str()
-            .map(std::borrow::ToOwned::to_owned)
-            .ok_or_else(|| {
-                ProbeError::Unexpected("missing genesis_block_hash in /v1/genesis".to_owned())
-            })
+        parse_genesis_hash(&body).ok_or_else(|| {
+            ProbeError::Unexpected(
+                "missing genesisBlockHash or genesis_block_hash in /v1/genesis".to_owned(),
+            )
+        })
     }
 
     pub async fn wait_for_ready(
@@ -160,6 +159,13 @@ impl HttpProbe {
             .collect::<Result<Vec<_>, _>>()
             .ok()
     }
+}
+
+fn parse_genesis_hash(body: &serde_json::Value) -> Option<String> {
+    body.get("genesisBlockHash")
+        .or_else(|| body.get("genesis_block_hash"))?
+        .as_str()
+        .map(std::borrow::ToOwned::to_owned)
 }
 
 async fn poll_until<T, F, Fut>(
@@ -407,6 +413,18 @@ mod tests {
         assert_eq!(parsed.peer_count, Some(2));
         assert_eq!(parsed.is_syncing, Some(true));
         assert_eq!(parsed.block_hash, Some(served.block_hash.to_string()));
+    }
+
+    #[test]
+    fn parses_both_genesis_response_versions() {
+        assert_eq!(
+            parse_genesis_hash(&serde_json::json!({"genesisBlockHash": "new"})).as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            parse_genesis_hash(&serde_json::json!({"genesis_block_hash": "old"})).as_deref(),
+            Some("old")
+        );
     }
 
     #[tokio::test]

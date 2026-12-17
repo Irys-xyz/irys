@@ -65,9 +65,9 @@ get_genesis_hash() {
 
   resp="$(curl_json "$GENESIS_URL$GENESIS_PATH")"
   if have_jq; then
-    hash="$(printf '%s' "$resp" | jq -r '.genesis_block_hash // empty' 2>/dev/null || true)"
+    hash="$(printf '%s' "$resp" | jq -r '.genesisBlockHash // .genesis_block_hash // empty' 2>/dev/null || true)"
   else
-    hash="$(printf '%s' "$resp" | grep -o '"genesis_block_hash"[[:space:]]*:[[:space:]]*"[^"]*"' | cut -d'"' -f4 || true)"
+    hash="$(printf '%s' "$resp" | grep -Eo '"(genesisBlockHash|genesis_block_hash)"[[:space:]]*:[[:space:]]*"[^"]*"' | cut -d'"' -f4 || true)"
   fi
 
   if [[ -z "${hash:-}" || "$hash" == "null" ]]; then

@@ -11,6 +11,7 @@ mod mempool_txs;
 mod partition_intervals_endpoint;
 mod pricing_endpoint;
 mod reth_rpc;
+mod same_path_forms_and_probes;
 mod supply_endpoint;
 mod tx_commitments;
 mod tx_duplicates;
@@ -58,5 +59,5 @@ pub(crate) async fn network_config_endpoint_request(address: &str) -> reqwest::R
 }
 
 pub(crate) async fn peer_list_endpoint_request(address: &str) -> reqwest::Response {
-    client_request(&format!("{}{}", address, "/v1/peer-list")).await
+    client_request(&format!("{}{}", address, "/v1/network/peers")).await
 }

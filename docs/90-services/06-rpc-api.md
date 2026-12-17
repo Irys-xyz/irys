@@ -1,5 +1,15 @@
 # Node-internal block-follower API (`/internal/*`)
 
+The public API uses `/v1`. Operational probes are unversioned:
+
+- `GET /health` returns `200 {"status":"OK"}` while the process serves HTTP.
+- `GET /readyz` returns `200 {"ready":true}` when the node database can be read. While the
+  node is syncing it stays `200` and adds `"reason":"SYNCING"`. An unreadable node database
+  returns `503 {"ready":false,"reason":"STORE_UNREADABLE"}`.
+
+Probe failures use these bodies, not Problem bodies. `/v1/ready` remains temporarily available
+for older deployment scripts and carries `Deprecation: true`.
+
 The `/internal/*` HTTP surface serves the gateway block follower and its verification pipeline. It
 exposes the node's durable block-event log two ways — a push stream and an equivalent paged poll — plus
 canonical block reads and an unpacked chunk-range read. Both transports carry the **same** `StreamFrame`s
@@ -136,15 +146,17 @@ The response is still `200`: the gateway reads a shortfall as "this node lacks t
 to another node, so absence must stay distinguishable from a malformed request. Consumers must therefore
 size requests within `MAX_CHUNK_SPAN`, or a conforming node would answer with a permanently short page.
 
-## Public chunk upload: `POST /v1/chunk`
+## Public chunk upload: `POST /v1/chunks`
 
 The request body is an `UnpackedChunk` JSON object. It uses `dataRoot`,
 `dataSize`, `dataPath`, `bytes`, and `txOffset`. `dataSize` is a JSON string.
 `dataPath` is a data tree v2 chunk proof.
 
-The node returns `200` after it admits the body to chunk ingress. This status
+The node returns `202` after it admits the body to chunk ingress. This status
 does not confirm proof validation, cache storage, or durable placement. The
 node can return `503` when admission or the cache watermark blocks new bodies.
+The temporary compatibility path `POST /v1/chunk` keeps its old `200` success
+status and carries `Deprecation: true`.
 
 An HTTP upload sends the full chunk body to peers. Gossip and data-sync
 ingress rebroadcast chunk announcements. An announcement identifies the
@@ -152,14 +164,14 @@ commitment and chunk index. It also includes `chunkPathHash` to bind the fetch
 to the announced proof. The receiver fetches through the dedicated chunk route.
 Generic gossip pulls do not serve chunk bodies.
 
-## Public chunk read: `GET /v1/chunk/data-commitment/{ledger_id}/{data_commitment}/{offset}`
+## Public chunk read: `GET /v1/chunks/data-commitment/{ledgerId}/{dataCommitment}/{offset}`
 
 This route is public (not under `/internal`). It returns one chunk of one tx's data as a `ChunkFormat`
 JSON object (packed or unpacked), or `404` when the node does not hold it.
 
-- `ledger_id` — the data ledger id: Publish is `0`, Submit is `1`, OneYear is
+- `ledgerId` — the data ledger id: Publish is `0`, Submit is `1`, OneYear is
   `10`, and ThirtyDay is `20`.
-- `data_commitment` — base58, 32 bytes. A malformed value is `400`.
+- `dataCommitment` — base58, 32 bytes. A malformed value is `400`.
 - `offset` — the chunk index in the tx's data, from `0`.
 
 The node keys data by the data commitment, not by the data tree root: two txs with the same `dataRoot`

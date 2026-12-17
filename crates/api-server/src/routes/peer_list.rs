@@ -1,13 +1,9 @@
 use crate::{ApiState, error::ApiError};
 use actix_web::{HttpResponse, ResponseError as _, http::header::ContentType, web};
 use irys_domain::PeerList;
-use irys_types::{
-    Config, H256, IrysAddress, PeerAddress, PeerListItem, ProtocolVersion,
-    serialization::string_u64,
-};
+use irys_types::{Config, H256, IrysAddress, PeerAddress, PeerListItem, ProtocolVersion};
 use serde::{Deserialize, Serialize};
 use serde_json::to_string;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub async fn peer_list_route(state: web::Data<ApiState>) -> HttpResponse {
     // Fetch the list of known peers
@@ -41,9 +37,10 @@ pub struct NetworkPeer {
     pub protocol_version: u32,
     pub is_online: bool,
     pub is_self: bool,
-    #[serde(with = "string_u64")]
-    pub last_seen: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
     pub address: NetworkPeerAddress,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub consensus_config_hash: Option<H256>,
 }
 
@@ -68,7 +65,9 @@ pub fn build_network_peers_response(
 ) -> NetworkPeersResponse {
     let self_id = config.peer_id();
     let public_address = config.node_config.peer_address();
-    let now_ms = unix_now_ms();
+    let now_ms = irys_types::UnixTimestampMs::now()
+        .map(irys_types::UnixTimestampMs::as_millis)
+        .unwrap_or(0);
 
     let self_peer = NetworkPeer {
         peer_id: self_id.to_string(),
@@ -77,7 +76,7 @@ pub fn build_network_peers_response(
         protocol_version: ProtocolVersion::current() as u32,
         is_online: true,
         is_self: true,
-        last_seen: now_ms,
+        last_seen_at: crate::routes::rfc3339_millis(now_ms),
         address: socket_pair(&public_address),
         consensus_config_hash: Some(config.consensus.keccak256_hash()),
     };
@@ -109,7 +108,7 @@ fn network_peer_from_item(peer: &PeerListItem) -> NetworkPeer {
         protocol_version: peer.protocol_version as u32,
         is_online: peer.is_online,
         is_self: false,
-        last_seen: peer.last_seen,
+        last_seen_at: crate::routes::rfc3339_millis(u128::from(peer.last_seen)),
         address: socket_pair(&peer.address),
         consensus_config_hash: peer.consensus_config_hash,
     }
@@ -120,13 +119,6 @@ fn socket_pair(address: &PeerAddress) -> NetworkPeerAddress {
         gossip: address.gossip.to_string(),
         api: address.api.to_string(),
     }
-}
-
-fn unix_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[cfg(test)]
@@ -193,7 +185,7 @@ mod tests {
             protocol_version: 2,
             is_online: true,
             is_self: false,
-            last_seen: 1_700_000_000_000,
+            last_seen_at: Some("2023-11-14T22:13:20.000Z".to_owned()),
             address: NetworkPeerAddress {
                 gossip: "1.2.3.4:80".into(),
                 api: "1.2.3.4:81".into(),
@@ -208,9 +200,9 @@ mod tests {
         assert_eq!(json["isOnline"], true);
         assert!(json.get("isTrusted").is_none());
         assert_eq!(json["isSelf"], false);
-        assert_eq!(json["lastSeen"], "1700000000000");
+        assert_eq!(json["lastSeenAt"], "2023-11-14T22:13:20.000Z");
         assert_eq!(json["address"]["gossip"], "1.2.3.4:80");
-        assert_eq!(json["consensusConfigHash"], serde_json::Value::Null);
+        assert!(json.get("consensusConfigHash").is_none());
     }
 
     #[test]

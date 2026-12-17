@@ -176,7 +176,7 @@ impl ApiClient {
         node_url: &str,
         cancel_token: &CancellationToken,
     ) -> Result<PeerListResponse> {
-        self.get_with_cancellation(node_url, "/peer-list", Some(cancel_token))
+        self.get_with_cancellation(node_url, "/network/peers", Some(cancel_token))
             .await
     }
 

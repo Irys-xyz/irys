@@ -1,8 +1,5 @@
 use actix_web::{HttpResponse, ResponseError as _, web};
-use irys_types::{
-    IrysBlockHeader,
-    serialization::{string_u64, string_u128},
-};
+use irys_types::{IrysBlockHeader, serialization::string_u64};
 use serde::{Deserialize, Serialize};
 
 use crate::{ApiState, error::ApiError};
@@ -12,8 +9,8 @@ use crate::{ApiState, error::ApiError};
 pub struct BlockAtHeight {
     pub block_hash: String,
     pub cumulative_diff: String,
-    #[serde(with = "string_u128")]
-    pub timestamp: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mined_at: Option<String>,
     pub solution_hash: String,
     pub is_tip: bool,
 }
@@ -23,7 +20,7 @@ pub struct BlockAtHeight {
 pub struct ForkInfo {
     #[serde(with = "string_u64")]
     pub height: u64,
-    pub block_count: usize,
+    pub block_count: u32,
     pub blocks: Vec<BlockAtHeight>,
 }
 
@@ -34,7 +31,7 @@ pub struct BlockTreeForksResponse {
     pub current_tip_height: u64,
     pub current_tip_hash: String,
     pub forks: Vec<ForkInfo>,
-    pub total_fork_count: usize,
+    pub total_fork_count: u32,
 }
 
 /// Sorts by the number, not by its decimal text: "9" is above "10" as text.
@@ -76,7 +73,7 @@ pub async fn get_block_tree_forks(state: web::Data<ApiState>) -> HttpResponse {
                 .map(|block| BlockAtHeight {
                     block_hash: block.block_hash.to_string(),
                     cumulative_diff: block.cumulative_diff.to_string(),
-                    timestamp: block.timestamp.as_millis(),
+                    mined_at: crate::routes::rfc3339_millis(block.timestamp.as_millis()),
                     solution_hash: block.solution_hash.to_string(),
                     is_tip: block.block_hash == tip_hash,
                 })
@@ -84,7 +81,7 @@ pub async fn get_block_tree_forks(state: web::Data<ApiState>) -> HttpResponse {
 
             forks.push(ForkInfo {
                 height,
-                block_count: blocks_at_height.len(),
+                block_count: crate::routes::saturating_u32(blocks_at_height.len()),
                 blocks: blocks_info,
             });
         }
@@ -92,7 +89,7 @@ pub async fn get_block_tree_forks(state: web::Data<ApiState>) -> HttpResponse {
 
     forks.sort_by(|a, b| b.height.cmp(&a.height));
 
-    let total_fork_count = forks.len();
+    let total_fork_count = crate::routes::saturating_u32(forks.len());
 
     HttpResponse::Ok().json(BlockTreeForksResponse {
         current_tip_height: tip_height,
@@ -123,5 +120,29 @@ mod tests {
 
         let order: Vec<U256> = blocks.iter().map(|b| b.cumulative_diff).collect();
         assert_eq!(order, [100_u64, 10, 9].map(U256::from));
+    }
+
+    #[test]
+    fn fork_block_time_is_an_rfc3339_millisecond_timestamp() {
+        let block = BlockAtHeight {
+            block_hash: "block".to_owned(),
+            cumulative_diff: "10".to_owned(),
+            mined_at: Some("2023-11-14T22:13:20.000Z".to_owned()),
+            solution_hash: "solution".to_owned(),
+            is_tip: false,
+        };
+        let value = serde_json::to_value(block).unwrap();
+        assert_eq!(value["minedAt"], "2023-11-14T22:13:20.000Z");
+        assert!(value.get("timestamp").is_none());
+
+        let without_time = serde_json::to_value(BlockAtHeight {
+            block_hash: "block".to_owned(),
+            cumulative_diff: "10".to_owned(),
+            mined_at: None,
+            solution_hash: "solution".to_owned(),
+            is_tip: false,
+        })
+        .unwrap();
+        assert!(without_time.get("minedAt").is_none());
     }
 }

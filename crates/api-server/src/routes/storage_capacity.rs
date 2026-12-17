@@ -9,7 +9,7 @@ use std::sync::Arc;
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LocalCapacity {
-    partitions: usize,
+    partitions: u32,
     /// Observed entropy + data chunks, including pending writes, clipped to geometry.
     #[serde(with = "irys_types::serialization::string_u64")]
     packed_chunks: u64,
@@ -25,14 +25,12 @@ struct LedgerCapacity {
     ledger_id: u32,
     #[serde(with = "irys_types::serialization::string_u64")]
     reserved_chunks: u64,
-    allocated_slots: usize,
+    allocated_slots: u32,
     #[serde(with = "irys_types::serialization::string_u64")]
     allocated_headroom_chunks: u64,
-    #[serde(with = "irys_types::serialization::string_u64")]
-    required_replicas: u64,
-    #[serde(with = "irys_types::serialization::string_u64")]
-    assigned_replicas: u64,
-    fully_assigned_slots: usize,
+    required_replicas: u32,
+    assigned_replicas: u32,
+    fully_assigned_slots: u32,
     local: LocalCapacity,
 }
 
@@ -47,11 +45,17 @@ pub struct StorageCapacityResponse {
     geometry: PartitionGeometry,
     #[serde(with = "irys_types::serialization::string_u64")]
     chunk_bytes: u64,
-    #[serde(with = "irys_types::serialization::optional_string_u64")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "irys_types::serialization::optional_string_u64"
+    )]
     target_ingress_bytes_per_second: Option<u64>,
-    #[serde(with = "irys_types::serialization::optional_string_u64")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "irys_types::serialization::optional_string_u64"
+    )]
     reserve_chunks_per_epoch: Option<u64>,
-    total_partition_ids: usize,
+    total_partition_ids: u32,
     ledgers: Vec<LedgerCapacity>,
     local: LocalCapacity,
 }
@@ -70,25 +74,35 @@ fn capacity_report(
             .expect("active ledger");
         let slots = epoch.ledgers.get_slots(ledger);
         let active: Vec<_> = slots.iter().filter(|s| !s.is_expired).collect();
-        let assigned_replicas = active.iter().map(|s| s.partitions.len() as u64).sum();
-        let required_replicas = (active.len() as u64)
+        let assigned_replicas = active
+            .iter()
+            .map(|slot| crate::routes::saturating_u32(slot.partitions.len()))
+            .fold(0_u32, u32::saturating_add);
+        let active_count = u64::try_from(active.len()).unwrap_or(u64::MAX);
+        let required_replicas = active_count
             .checked_mul(meta.num_partitions_per_slot)
             .ok_or_else(|| eyre::eyre!("replica count overflow"))?;
         let reserved_chunks = tip.ledger_total_chunks(ledger);
-        let allocated_chunks = (slots.len() as u64)
+        let allocated_chunks = u64::try_from(slots.len())
+            .unwrap_or(u64::MAX)
             .checked_mul(geometry.partition_chunks)
             .ok_or_else(|| eyre::eyre!("allocated capacity overflow"))?;
         ledgers.push(LedgerCapacity {
-            ledger_id: ledger as u32,
+            ledger_id: u32::from(ledger),
             reserved_chunks,
-            allocated_slots: slots.len(),
+            allocated_slots: crate::routes::saturating_u32(slots.len()),
             allocated_headroom_chunks: allocated_chunks.saturating_sub(reserved_chunks),
             assigned_replicas,
-            required_replicas,
-            fully_assigned_slots: active
-                .iter()
-                .filter(|s| s.partitions.len() as u64 >= meta.num_partitions_per_slot)
-                .count(),
+            required_replicas: crate::routes::saturating_u32(required_replicas),
+            fully_assigned_slots: crate::routes::saturating_u32(
+                active
+                    .iter()
+                    .filter(|slot| {
+                        u64::try_from(slot.partitions.len()).unwrap_or(u64::MAX)
+                            >= meta.num_partitions_per_slot
+                    })
+                    .count(),
+            ),
             local: LocalCapacity::default(),
         });
     }
@@ -120,16 +134,17 @@ fn capacity_report(
         } else {
             0
         };
-        local.partitions += 1;
-        local.packed_chunks += packed;
-        local.packed_writable_chunks += writable;
+        local.partitions = local.partitions.saturating_add(1);
+        local.packed_chunks = local.packed_chunks.saturating_add(packed);
+        local.packed_writable_chunks = local.packed_writable_chunks.saturating_add(writable);
         if let Some(ledger) = ledgers
             .iter_mut()
             .find(|l| Some(l.ledger_id) == assignment.ledger_id)
         {
-            ledger.local.partitions += 1;
-            ledger.local.packed_chunks += packed;
-            ledger.local.packed_writable_chunks += writable;
+            ledger.local.partitions = ledger.local.partitions.saturating_add(1);
+            ledger.local.packed_chunks = ledger.local.packed_chunks.saturating_add(packed);
+            ledger.local.packed_writable_chunks =
+                ledger.local.packed_writable_chunks.saturating_add(writable);
         }
     }
     Ok(StorageCapacityResponse {
@@ -145,7 +160,7 @@ fn capacity_report(
             .partition_resize
             .map(|r| r.params.reserve_chunks(&epoch.config.consensus))
             .transpose()?,
-        total_partition_ids: epoch.all_active_partitions.len(),
+        total_partition_ids: crate::routes::saturating_u32(epoch.all_active_partitions.len()),
         ledgers,
         local,
     })

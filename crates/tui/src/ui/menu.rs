@@ -529,22 +529,22 @@ impl MainMenu {
             if let Some(peer) = node.peers.first() {
                 lines.push(Line::from(vec![
                     Span::styled("Gossip: ", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::raw(&peer.gossip),
+                    Span::raw(&peer.address.gossip),
                 ]));
                 lines.push(Line::from(vec![
                     Span::styled("API: ", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::raw(&peer.api),
+                    Span::raw(&peer.address.api),
                 ]));
                 lines.push(Line::from(vec![
                     Span::styled(
-                        "Peering TCP: ",
+                        "Mining address: ",
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(&peer.execution.peering_tcp_addr),
+                    Span::raw(truncate_hash(&peer.mining_address, 20)),
                 ]));
                 lines.push(Line::from(vec![
                     Span::styled("Peer ID: ", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::raw(truncate_hash(&peer.execution.peer_id, 20)),
+                    Span::raw(truncate_hash(&peer.peer_id, 20)),
                 ]));
             }
         } else {
@@ -1152,19 +1152,17 @@ impl MainMenu {
                             }
 
                             // Block timestamp
-                            let timestamp_secs = mining_info.block_timestamp / 1000;
-                            let datetime =
-                                chrono::DateTime::from_timestamp(timestamp_secs as i64, 0)
-                                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                                    .unwrap_or_else(|| "Invalid timestamp".to_string());
-
-                            custom_lines.push(Line::from(vec![
-                                Span::styled(
-                                    "Block Time: ",
-                                    Style::default().add_modifier(Modifier::BOLD),
-                                ),
-                                Span::raw(datetime),
-                            ]));
+                            if let Some(block_mined_at) = &mining_info.block_mined_at {
+                                custom_lines.push(Line::from(vec![
+                                    Span::styled(
+                                        "Block Time: ",
+                                        Style::default().add_modifier(Modifier::BOLD),
+                                    ),
+                                    Span::raw(
+                                        block_mined_at.format("%Y-%m-%d %H:%M:%S").to_string(),
+                                    ),
+                                ]));
+                            }
                         } else {
                             custom_lines.push(Line::from(vec![Span::styled(
                                 "Mining info not available",

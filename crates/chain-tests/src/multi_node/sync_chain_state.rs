@@ -7,14 +7,20 @@ use irys_chain::{
 };
 use irys_database::block_header_by_hash;
 use irys_types::{
-    BlockIndexItem, DataTransaction, IrysTransactionId, NodeConfig, NodeInfo, NodeMode, SyncMode,
-    irys::IrysSigner,
+    DataTransaction, IrysTransactionId, NodeConfig, NodeInfo, NodeMode, SyncMode, irys::IrysSigner,
 };
 use reth::rpc::types::BlockNumberOrTag;
 use reth_db::Database as _;
 use std::collections::HashMap;
 use tokio::time::{Duration, sleep};
 use tracing::{debug, error};
+
+/// The items of one `/v1/blocks` page. `nextCursor` is left out, because a node
+/// that is further ahead has one for the same items.
+#[derive(serde::Deserialize)]
+struct BlocksPage {
+    items: Vec<serde_json::Value>,
+}
 
 /// Verify full-node `IrysNode`/`RethService` devp2p block gossip between genesis and a peer:
 /// advancing an EVM block on genesis via `advance_block_testing()` and updating forkchoice on
@@ -247,19 +253,22 @@ async fn spiky_heavy4_sync_chain_state_then_gossip_blocks() -> eyre::Result<()> 
         // compare blocks in indexes from each of the three nodes
         // they should be identical if the startup sync was a success
         let block_index_genesis = result_genesis
-            .json::<Vec<BlockIndexItem>>()
+            .json::<BlocksPage>()
             .await
-            .expect("expected a valid json deserialize");
+            .expect("expected a valid json deserialize")
+            .items;
         let block_index_peer1 = result_peer1
             .expect("expected a client response from peer1")
-            .json::<Vec<BlockIndexItem>>()
+            .json::<BlocksPage>()
             .await
-            .expect("expected a valid json deserialize");
+            .expect("expected a valid json deserialize")
+            .items;
         let block_index_peer2 = result_peer2
             .expect("expected a client response from peer2")
-            .json::<Vec<BlockIndexItem>>()
+            .json::<BlocksPage>()
             .await
-            .expect("expected a valid json deserialize");
+            .expect("expected a valid json deserialize")
+            .items;
 
         assert_eq!(
             block_index_genesis, block_index_peer1,
@@ -317,14 +326,16 @@ async fn spiky_heavy4_sync_chain_state_then_gossip_blocks() -> eyre::Result<()> 
 
         let block_index_genesis = result_genesis
             .expect("expected a client response from genesis")
-            .json::<Vec<BlockIndexItem>>()
+            .json::<BlocksPage>()
             .await
-            .expect("expected a valid json deserialize");
+            .expect("expected a valid json deserialize")
+            .items;
         let block_index_peer2 = result_peer2
             .expect("expected a client response from peer2")
-            .json::<Vec<BlockIndexItem>>()
+            .json::<BlocksPage>()
             .await
-            .expect("expected a valid json deserialize");
+            .expect("expected a valid json deserialize")
+            .items;
 
         tracing::debug!("block_index_genesis: {:?}", block_index_genesis);
         tracing::debug!("block_index_peer2: {:?}", block_index_peer2);
@@ -379,21 +390,24 @@ async fn spiky_heavy4_sync_chain_state_then_gossip_blocks() -> eyre::Result<()> 
         tracing::debug!("PEER2 should have got the block");
 
         let block_index_genesis = result_genesis
-            .json::<Vec<BlockIndexItem>>()
+            .json::<BlocksPage>()
             .await
-            .expect("expected a valid json deserialize");
+            .expect("expected a valid json deserialize")
+            .items;
 
         let block_index_peer1 = result_peer1
             .expect("expected a client response from peer1")
-            .json::<Vec<BlockIndexItem>>()
+            .json::<BlocksPage>()
             .await
-            .expect("expected a valid json deserialize");
+            .expect("expected a valid json deserialize")
+            .items;
 
         let block_index_peer2 = result_peer2
             .expect("expected a client response from peer2")
-            .json::<Vec<BlockIndexItem>>()
+            .json::<BlocksPage>()
             .await
-            .expect("expected a valid json deserialize");
+            .expect("expected a valid json deserialize")
+            .items;
 
         assert_eq!(
             block_index_genesis, block_index_peer1,

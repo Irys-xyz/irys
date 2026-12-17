@@ -120,8 +120,13 @@ pub fn routes() -> impl HttpServiceFactory {
                 .finish(),
         )
         .service(
-            register(PublicRoute::Ready)
-                .on(Method::Get, index::ready_route)
+            register(PublicRoute::Health)
+                .on(Method::Get, index::health_route)
+                .finish(),
+        )
+        .service(
+            register(PublicRoute::Readyz)
+                .on(Method::Get, index::readyz_route)
                 .finish(),
         )
         .service(
@@ -188,11 +193,6 @@ pub fn routes() -> impl HttpServiceFactory {
         .service(
             register(PublicRoute::NetworkConfig)
                 .on(Method::Get, config::get_config)
-                .finish(),
-        )
-        .service(
-            register(PublicRoute::PeerList)
-                .on(Method::Get, peer_list::peer_list_route)
                 .finish(),
         )
         .service(

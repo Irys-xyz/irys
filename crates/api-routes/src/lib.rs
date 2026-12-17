@@ -162,7 +162,8 @@ routes! {
         Index => "/" { Get };
         InfoRoot => "/v1/" { Get };
         Info => "/v1/info" { Get = "getNodeInfo" };
-        Ready => "/v1/ready" { Get = "getReady" };
+        Health => "/health" { Get = "getHealth" };
+        Readyz => "/readyz" { Get = "getReadiness" };
         Block => "/v1/blocks/{block}" { Get = "getBlock" }, fn block(block: &str);
         BlockFull => "/v1/blocks/{block}/full" { Get = "getBlockFull" }, fn block_full(block: &str);
         Blocks => "/v1/blocks" { Get = "getBlocks" };
@@ -179,7 +180,6 @@ routes! {
             passthrough = "the reth JSON-RPC response is forwarded unchanged";
         Genesis => "/v1/genesis" { Get = "getGenesis" };
         NetworkConfig => "/v1/network/config" { Get = "getNetworkConfig" };
-        PeerList => "/v1/peer-list" { Get = "getPeerList" };
         NetworkPeers => "/v1/network/peers" { Get = "getNetworkPeers" };
         Tip => "/v1/tip" { Get = "getTip" };
         PriceStake => "/v1/prices/commitment/stake" { Get = "getStakePrice" };
@@ -256,6 +256,8 @@ routes! {
         Chunk => "/v1/chunk" { Post };
         Price => "/v1/price/{ledgerId}/{size}" { Get };
         LedgerOffsetTx => "/v1/ledger/{ledgerId}/offset/{offset}/tx" { Get };
+        PeerList => "/v1/peer-list" { Get };
+        Ready => "/v1/ready" { Get };
     }
 }
 
@@ -373,5 +375,18 @@ mod tests {
     fn execution_rpc_is_post_only_passthrough() {
         assert_eq!(PublicRoute::ExecutionRpc.methods(), &[Method::Post]);
         assert!(PublicRoute::ExecutionRpc.passthrough().is_some());
+    }
+
+    #[test]
+    fn probes_are_unversioned_and_removed_routes_are_legacy_only() {
+        assert_eq!(PublicRoute::Health.template(), "/health");
+        assert_eq!(PublicRoute::Readyz.template(), "/readyz");
+        assert_eq!(LegacyRoute::Ready.template(), "/v1/ready");
+        assert_eq!(LegacyRoute::PeerList.template(), "/v1/peer-list");
+        assert!(
+            !PublicRoute::ALL
+                .iter()
+                .any(|route| matches!(route.template(), "/v1/ready" | "/v1/peer-list"))
+        );
     }
 }

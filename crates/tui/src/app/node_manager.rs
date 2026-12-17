@@ -61,7 +61,7 @@ impl NodeManager {
                 }
 
                 if let Ok(peer_response) = api_client.get_peer_list_url(&url, &cancel_token).await {
-                    node_state.peers = peer_response;
+                    node_state.peers = peer_response.peers;
                     node_state.metrics.peer_count = node_state.peers.len();
                 }
             }

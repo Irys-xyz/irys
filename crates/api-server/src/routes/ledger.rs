@@ -4,7 +4,7 @@ use crate::extract::{Json, Path, Query};
 use crate::pagination::{
     OffsetRoute, PAGE_CURSOR_VERSION, PageCursor, decode_cursor, encode_cursor,
 };
-use crate::routes::parse_ledger_id;
+use crate::routes::{parse_ledger_id, saturating_u32};
 use actix_web::web::Data;
 use irys_database::{block_header_by_hash, database, db::IrysDatabaseExt as _};
 use irys_domain::{BlockBounds, BlockBoundsError, BlockIndex};
@@ -63,21 +63,10 @@ impl From<PartitionAssignment> for HttpPartitionAssignment {
             partition_hash: assignment.partition_hash,
             miner_address: assignment.miner_address,
             ledger_id: assignment.ledger_id,
-            slot_index: assignment.slot_index.map(count),
+            slot_index: assignment.slot_index.map(saturating_u32),
             packing: assignment.packing.into(),
         }
     }
-}
-
-/// Slot, partition and replica counts stay far below the limit, so they are
-/// JSON integers. Slot indexes are bounded by the slot count.
-fn count(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-
-/// As [`count`], for values held as `u64`.
-fn saturating_u32(value: u64) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -122,9 +111,9 @@ fn analyze_partition_hashes(assignments: &[PartitionAssignment]) -> HashAnalysis
     }
 
     HashAnalysis {
-        total_hashes: count(assignments.len()),
-        unique_hashes: count(hash_counts.len()),
-        zero_hashes: count(hash_counts.get(&H256::zero()).copied().unwrap_or(0)),
+        total_hashes: saturating_u32(assignments.len()),
+        unique_hashes: saturating_u32(hash_counts.len()),
+        zero_hashes: saturating_u32(hash_counts.get(&H256::zero()).copied().unwrap_or(0)),
         duplicate_hashes: hash_counts
             .into_iter()
             .filter(|(_, seen)| *seen > 1)
@@ -183,7 +172,7 @@ fn count_assignments_by_ledger_type(
         });
     }
 
-    Ok(count(assignment_count))
+    Ok(saturating_u32(assignment_count))
 }
 
 fn filter_assignments_by_ledger_type(
@@ -297,8 +286,8 @@ pub async fn get_current_epoch(
     Ok(Json(EpochInfoResponse {
         current_epoch: epoch_snapshot.epoch_height,
         epoch_block_height: epoch_snapshot.epoch_block.height,
-        total_active_partitions: count(epoch_snapshot.all_active_partitions.len()),
-        unassigned_partitions: count(epoch_snapshot.unassigned_partitions.len()),
+        total_active_partitions: saturating_u32(epoch_snapshot.all_active_partitions.len()),
+        unassigned_partitions: saturating_u32(epoch_snapshot.unassigned_partitions.len()),
     }))
 }
 
@@ -493,15 +482,15 @@ fn build_epoch_latest_response(
         current_epoch,
         epoch_block_height,
         num_blocks_in_epoch: ledgers.num_blocks_in_epoch(),
-        total_active_partitions: count(total_active_partitions),
-        unassigned_partitions: count(unassigned_partitions),
+        total_active_partitions: saturating_u32(total_active_partitions),
+        unassigned_partitions: saturating_u32(unassigned_partitions),
         ledgers: ledgers
             .ledger_meta()
             .into_iter()
             .map(|meta| EpochLedgerEntry {
                 ledger_id: meta.ledger_id,
                 epoch_length: meta.epoch_length,
-                num_slots: count(meta.num_slots),
+                num_slots: saturating_u32(meta.num_slots),
                 num_partitions_per_slot: saturating_u32(meta.num_partitions_per_slot),
             })
             .collect(),
@@ -586,12 +575,12 @@ fn build_epoch_ledger_summary_response(
         epoch_length: meta.epoch_length,
         num_blocks_in_epoch: ledgers.num_blocks_in_epoch(),
         num_partitions_per_slot: saturating_u32(meta.num_partitions_per_slot),
-        num_slots: count(meta.num_slots),
-        capacity_head: meta.num_slots.checked_sub(1).map(count),
+        num_slots: saturating_u32(meta.num_slots),
+        capacity_head: meta.num_slots.checked_sub(1).map(saturating_u32),
         chain_height,
         total_chunks: tip_total_chunks,
         write_head: saturating_u32(tip_total_chunks / num_chunks_in_partition),
-        expiry_frontier: count(ledgers.expiry_frontier_for(ledger)),
+        expiry_frontier: saturating_u32(ledgers.expiry_frontier_for(ledger)),
     })
 }
 

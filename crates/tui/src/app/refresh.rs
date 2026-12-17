@@ -332,8 +332,8 @@ impl RefreshManager {
                 node_state.metrics.chain_height = Some(height);
             }
             if let Some(peers) = data.peers {
-                node_state.peers = peers.clone();
-                node_state.metrics.peer_count = peers.len();
+                node_state.metrics.peer_count = peers.peers.len();
+                node_state.peers = peers.peers;
             }
             if let Some(mempool) = data.mempool_status {
                 node_state.mempool_status = Some(mempool);

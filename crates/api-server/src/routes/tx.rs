@@ -3,6 +3,7 @@ use crate::error::{
     ApiError, ApiStatusResponse, MEMPOOL_FULL_RETRY_AFTER, NO_CANONICAL_CHAIN_RETRY_AFTER,
 };
 use crate::extract::{Json, Path};
+use crate::routes::saturating_u32;
 use crate::routes::tx_ingress::{MEMPOOL_REPLY_TIMEOUT, ingest_via_mempool};
 use actix_web::{HttpResponse, Result, web};
 use awc::http::StatusCode;
@@ -508,22 +509,17 @@ pub struct AssignedSlotIngressProofs {
     pub proofs: Vec<IrysAddress>,
 }
 
-/// Proof, miner and slot counts stay far below the limit, so they are JSON integers.
-fn count(value: u64) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-
 impl From<ingress_status::IngressCoverage> for IngressCoverage {
     fn from(coverage: ingress_status::IngressCoverage) -> Self {
         Self {
-            lowest_chunk_coverage: count(coverage.lowest_chunk_coverage),
-            required: count(coverage.required),
-            assignees_required: count(coverage.assignees_required),
+            lowest_chunk_coverage: saturating_u32(coverage.lowest_chunk_coverage),
+            required: saturating_u32(coverage.required),
+            assignees_required: saturating_u32(coverage.assignees_required),
             assigned_slots: coverage
                 .assigned_slots
                 .into_iter()
                 .map(|slot| AssignedSlotIngressProofs {
-                    slot_index: count(slot.slot_index),
+                    slot_index: saturating_u32(slot.slot_index),
                     chunk_start: slot.chunk_start,
                     chunk_end: slot.chunk_end,
                     assignees: slot.assignees,
@@ -729,21 +725,21 @@ fn unpromoted_ingress_status(
         as_of_block_hash: tip.hash,
         promotion_height: None,
         proofs: Some(IngressProofCounts {
-            observed: count(assessment.observed()),
-            assigned: count(assessment.assigned()),
-            unassigned: count(assessment.unassigned()),
-            eligible: count(assessment.eligible()),
-            eligible_assigned: count(assessment.eligible_assigned()),
-            eligible_unassigned: count(assessment.eligible_unassigned()),
+            observed: saturating_u32(assessment.observed()),
+            assigned: saturating_u32(assessment.assigned()),
+            unassigned: saturating_u32(assessment.unassigned()),
+            eligible: saturating_u32(assessment.eligible()),
+            eligible_assigned: saturating_u32(assessment.eligible_assigned()),
+            eligible_unassigned: saturating_u32(assessment.eligible_unassigned()),
             miners: assessment.signers.clone(),
         }),
         requirements: Some(IngressProofPair {
-            total: count(assessment.required_total),
-            assigned: count(assessment.required_assigned),
+            total: saturating_u32(assessment.required_total),
+            assigned: saturating_u32(assessment.required_assigned),
         }),
         remaining: Some(IngressProofPair {
-            total: count(assessment.remaining_total()),
-            assigned: count(assessment.remaining_assigned()),
+            total: saturating_u32(assessment.remaining_total()),
+            assigned: saturating_u32(assessment.remaining_assigned()),
         }),
         proof_requirements_met: Some(assessment.proof_requirements_met()),
         coverage: assessment.coverage.clone().map(Into::into),

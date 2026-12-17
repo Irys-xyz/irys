@@ -1,16 +1,20 @@
-use crate::{ApiState, error::ApiError};
+use crate::{ApiState, error::ApiError, routes::rfc3339_millis};
 use actix_web::{HttpResponse, ResponseError as _, http::header::ContentType, web};
 use irys_domain::get_canonical_chain;
-use irys_types::{H256, U256};
+use irys_types::{H256, U256, serialization::string_u64};
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct TipResponse {
     pub hash: H256,
+    #[serde(with = "string_u64")]
     pub height: u64,
     pub cumulative_diff: U256,
     pub parent_hash: H256,
-    pub last_reorg_at: i64,
-    pub last_block_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reorg_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_block_at: Option<String>,
 }
 
 pub async fn tip_route(state: web::Data<ApiState>) -> HttpResponse {
@@ -25,13 +29,14 @@ pub async fn tip_route(state: web::Data<ApiState>) -> HttpResponse {
         return ApiError::EmptyCanonicalChain.error_response();
     };
     let header = tip.header();
+    let time = |ms: i64| rfc3339_millis(u128::try_from(ms).unwrap_or(0));
     let body = TipResponse {
         hash: tip.block_hash(),
         height: tip.height(),
         cumulative_diff: header.cumulative_diff,
         parent_hash: header.previous_block_hash,
-        last_reorg_at: state.block_tree_lifecycle.last_reorg_at_ms(),
-        last_block_at: state.block_tree_lifecycle.last_block_at_ms(),
+        last_reorg_at: time(state.block_tree_lifecycle.last_reorg_at_ms()),
+        last_block_at: time(state.block_tree_lifecycle.last_block_at_ms()),
     };
     HttpResponse::Ok()
         .content_type(ContentType::json())
@@ -49,8 +54,8 @@ mod tests {
             height: 42,
             cumulative_diff: U256::from(1_000_u64),
             parent_hash: H256([2; 32]),
-            last_reorg_at: 1_700_000_000_000,
-            last_block_at: 1_700_000_001_000,
+            last_reorg_at: Some("2023-11-14T22:13:20.000Z".to_owned()),
+            last_block_at: Some("2023-11-14T22:13:21.000Z".to_owned()),
         };
         let value: serde_json::Value = serde_json::to_value(&body).expect("serialise");
         let object = value.as_object().expect("top-level JSON object");
@@ -59,18 +64,18 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "cumulative_diff",
+                "cumulativeDiff",
                 "hash",
                 "height",
-                "last_block_at",
-                "last_reorg_at",
-                "parent_hash",
+                "lastBlockAt",
+                "lastReorgAt",
+                "parentHash",
             ],
             "documented /v1/tip JSON field set drifted"
         );
-        assert_eq!(object["height"], 42);
-        assert_eq!(object["last_block_at"], 1_700_000_001_000_i64);
-        assert_eq!(object["last_reorg_at"], 1_700_000_000_000_i64);
+        assert_eq!(object["height"], "42");
+        assert_eq!(object["lastBlockAt"], "2023-11-14T22:13:21.000Z");
+        assert_eq!(object["lastReorgAt"], "2023-11-14T22:13:20.000Z");
     }
 
     #[test]
@@ -80,10 +85,12 @@ mod tests {
             height: 7,
             cumulative_diff: U256::from(99_u64),
             parent_hash: H256([4; 32]),
-            last_reorg_at: 0,
-            last_block_at: 0,
+            last_reorg_at: None,
+            last_block_at: None,
         };
         let json = serde_json::to_string(&body).expect("serialise");
+        assert!(!json.contains("lastBlockAt"));
+        assert!(!json.contains("lastReorgAt"));
         let parsed: TipResponse = serde_json::from_str(&json).expect("deserialise");
         assert_eq!(parsed, body);
     }
