@@ -63,6 +63,7 @@ async fn heavy_test_multi_node_epoch_replay() -> eyre::Result<()> {
             consensus.hardforks.cascade = None;
             consensus.num_chunks_in_partition = 20;
             consensus.num_chunks_in_recall_range = 5;
+            consensus.match_fission_geometry();
         })
         .with_genesis_peer_discovery_timeout(1000);
 
@@ -141,18 +142,31 @@ async fn heavy_test_multi_node_epoch_replay() -> eyre::Result<()> {
             Some(_)
         );
 
-        // Store partition assignments before peer shutdown
-        peer_sm_infos_before = irys_domain::drive_verdict::startup_storage_module_infos(
-            &peer1_node
-                .node_ctx
-                .block_tree_guard
-                .read()
-                .canonical_epoch_snapshot(),
-            &peer1_node.submodule_paths(),
-            peer1_node.node_ctx.genesis_hash,
-        );
+        // Store partition assignments before peer shutdown. The storage module
+        // service records the assignment on the drive after the epoch block
+        // becomes canonical.
+        let assignment_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(coverage_adjusted_timeout(30_u64));
+        peer_sm_infos_before = loop {
+            let sm_infos = irys_domain::drive_verdict::startup_storage_module_infos(
+                &peer1_node
+                    .node_ctx
+                    .block_tree_guard
+                    .read()
+                    .canonical_epoch_snapshot(),
+                &peer1_node.submodule_paths(),
+                peer1_node.node_ctx.genesis_hash,
+            );
+            if sm_infos[0].partition_assignment.is_some() {
+                break sm_infos;
+            }
+            assert!(
+                tokio::time::Instant::now() < assignment_deadline,
+                "timed out waiting for the peer capacity assignment; found: {sm_infos:#?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
 
-        assert!(peer_sm_infos_before[0].partition_assignment.is_some());
         assert_eq!(
             peer_sm_infos_before[0]
                 .partition_assignment

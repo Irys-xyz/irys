@@ -50,6 +50,8 @@ async fn multi_replica_slot_expiry_splits_reward_and_refunds_once() -> eyre::Res
         let c = config.consensus.get_mut();
         // Pre-Cascade expiry.
         c.hardforks.cascade = None;
+        // Legacy multi-replica expiry layout: Fission replaces it.
+        c.hardforks.fission = None;
         c.block_migration_depth = 1;
         c.chunk_size = CHUNK_SIZE;
         c.num_chunks_in_partition = NUM_CHUNKS_IN_PARTITION;

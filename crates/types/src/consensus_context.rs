@@ -251,7 +251,9 @@ mod tests {
         // A later epoch block past the timestamp is not a second E.
         assert!(!ctx.activates_at(12, UnixTimestamp::from_secs(100)));
 
-        let unconfigured = ConsensusConfig::testing();
+        let mut unconfigured = ConsensusConfig::testing();
+        // Unconfigured control case: the testing preset now configures Fission.
+        unconfigured.hardforks.fission = None;
         let ctx = EpochConsensusContext::new(&unconfigured, None);
         assert!(!ctx.resize_configured());
         assert!(!ctx.pending_activation());

@@ -63,6 +63,8 @@ async fn heavy_cascade_term_ledger_expiry_lifecycle() -> eyre::Result<()> {
             thirty_day_epoch_length,
             annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
         });
+        // Legacy Cascade expiry layout: Fission reserve allocation replaces it.
+        c.hardforks.fission = None;
     });
 
     let signer = config.new_random_signer();
@@ -871,6 +873,8 @@ async fn heavy_pre_cascade_submit_expiry_fee_model_matches_actual_recycle() -> e
         // Cascade intentionally NOT configured: this exercises pre-activation
         // behavior, where the last_height touch is gated off.
         c.hardforks.cascade = None;
+        // Legacy pre-Cascade layout: Fission reserve allocation replaces it.
+        c.hardforks.fission = None;
     });
 
     let signer = config.new_random_signer();
@@ -1055,6 +1059,8 @@ async fn heavy_cascade_publish_last_write_expiry() -> eyre::Result<()> {
             thirty_day_epoch_length,
             annual_cost_per_gb: Cascade::default_annual_cost_per_gb(),
         });
+        // Legacy Publish expiry layout: Fission reserve allocation replaces it.
+        c.hardforks.fission = None;
     });
 
     let signer = config.new_random_signer();
@@ -1196,6 +1202,8 @@ async fn slow_heavy_cascade_midchain_submit_expiry_refunds_across_activation() -
         c.num_chunks_in_partition = num_chunks_in_partition;
         // Cascade intentionally NOT configured yet — activated mid-chain below.
         c.hardforks.cascade = None;
+        // Cascade transition fixture: Fission would replace its slot layout.
+        c.hardforks.fission = None;
     });
 
     let user = config.new_random_signer();

@@ -1696,6 +1696,14 @@ mod tests {
         [hardforks.echo]
         activation_height = 0
 
+        [hardforks.fission]
+        activation_timestamp = "1970-01-01T00:00:00+00:00"
+        partition_chunks = 10
+        recall_chunks = 2
+        target_ingress_bytes_per_second = 3
+        minimum_partition_ids = 0
+        entropy_packing_iterations = 1000
+
         "#;
 
         // Create the expected config
@@ -2955,6 +2963,8 @@ mod validate_tests {
     )]
     #[case::zero_adjustment_interval(
         |c: &mut ConsensusConfig| {
+            // Base validation isolation: Fission has a combined interval check.
+            c.hardforks.fission = None;
             c.difficulty_adjustment.difficulty_adjustment_interval = 0;
         },
         "difficulty_adjustment_interval"
@@ -3170,6 +3180,8 @@ mod validate_tests {
     #[test]
     fn validate_rejects_insufficient_vdf_fork_steps() {
         let cfg = config_with_consensus(|c| {
+            // Base validation isolation: Fission also checks VDF capacity.
+            c.hardforks.fission = None;
             c.vdf.max_allowed_vdf_fork_steps = 0;
         });
         let err = cfg.validate().unwrap_err();

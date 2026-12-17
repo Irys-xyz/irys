@@ -30,6 +30,9 @@ async fn genesis_test() {
     let tmp_dir = TempDirBuilder::new().with_tracing().build();
     let base_path = tmp_dir.path().to_path_buf();
     config.base_directory = base_path;
+    // This test checks the legacy genesis pool size. A Fission genesis sizes
+    // the pool by its own rule.
+    config.consensus.get_mut().hardforks.fission = None;
     let config: Config = Config::new_with_random_peer_id(config);
 
     // genesis block
@@ -174,7 +177,7 @@ async fn add_slots_test() {
         .build();
     let base_path = tmp_dir.path().to_path_buf();
     let mut genesis_block = IrysBlockHeader::new_mock_header();
-    let consensus_config = ConsensusConfig {
+    let mut consensus_config = ConsensusConfig {
         chunk_size: 32,
         num_chunks_in_partition: 10,
         num_chunks_in_recall_range: 2,
@@ -190,6 +193,8 @@ async fn add_slots_test() {
         },
         ..ConsensusConfig::testing()
     };
+    // Legacy slot growth: Fission replaces it.
+    consensus_config.hardforks.fission = None;
     let mut testing_config = NodeConfig::testing();
     testing_config.base_directory = base_path;
     testing_config.consensus = ConsensusOptions::Custom(consensus_config);
@@ -384,7 +389,7 @@ async fn new_ledger_activation_slots_test(
         .prefix("new_ledger_activation_slots_test")
         .with_tracing()
         .build();
-    let consensus_config = ConsensusConfig {
+    let mut consensus_config = ConsensusConfig {
         chunk_size: 32,
         num_chunks_in_partition: 10,
         num_chunks_in_recall_range: 2,
@@ -420,6 +425,8 @@ async fn new_ledger_activation_slots_test(
         },
         ..ConsensusConfig::testing()
     };
+    // Fission allocates slots on its own path, which skips the Delta seed.
+    consensus_config.hardforks.fission = None;
     let mut testing_config = NodeConfig::testing();
     testing_config.base_directory = tmp_dir.path().to_path_buf();
     testing_config.consensus = ConsensusOptions::Custom(consensus_config);
@@ -587,6 +594,8 @@ async fn partition_expiration_and_repacking_test() {
     };
     // Pre-Cascade expiry: these synthetic blocks never fill a Submit slot.
     consensus_config.hardforks.cascade = None;
+    // Legacy expiry layout: Fission reserve allocation replaces it.
+    consensus_config.hardforks.fission = None;
     let mut config = NodeConfig::testing();
     config.base_directory = base_path.clone();
     config.consensus = ConsensusOptions::Custom(consensus_config);
@@ -864,10 +873,12 @@ async fn epoch_blocks_reinitialization_test() {
         .build();
     let base_path = tmp_dir.path().to_path_buf();
     let chunk_size = 32;
-    let consensus_config = ConsensusConfig {
+    let mut consensus_config = ConsensusConfig {
         chunk_size,
         ..ConsensusConfig::testing()
     };
+    // Legacy slot growth: Fission replaces it.
+    consensus_config.hardforks.fission = None;
     let mut config = NodeConfig::testing();
     config.base_directory = base_path.clone();
     config.consensus = ConsensusOptions::Custom(consensus_config);
@@ -1093,6 +1104,8 @@ async fn partitions_assignment_determinism_test() {
     };
     // The pinned partition hashes assume the pre-Cascade ledger set.
     consensus_config.hardforks.cascade = None;
+    // Legacy assignment snapshot: Fission changes the partition pool.
+    consensus_config.hardforks.fission = None;
     let mut config = NodeConfig::testing();
     config.storage.num_writes_before_sync = 1;
     config.base_directory = base_path;
