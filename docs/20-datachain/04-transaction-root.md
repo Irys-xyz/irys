@@ -175,40 +175,44 @@ does not import the implementation.
 ## Transaction receipt
 
 A `TxReceipt` proves that one data transaction is in one data ledger of one
-block. It has two verification paths:
+block. It has three verification paths:
 
 - The header path uses the receipt, a signed block header, and the previous
   ledger total from a trusted chain index. The caller must trust that the block
   is on its chain. A valid signature alone does not prove chain membership.
-- The anchor path uses the receipt and the current and previous ledger values
-  from a block index that the caller trusts, such as its own synced node. The
-  receipt must not supply any anchor value.
+- The anchor path uses the receipt and the ledger values from a block index
+  that the caller trusts, such as its own synced node. The receipt must not
+  supply any anchor value.
+- The header-opening path uses the receipt, a `ReceiptHeaderOpening`, and a
+  block hash that the caller trusts. This path is for a version 2 block. It
+  uses no signature, no full header, and no previous total.
 
-Neither path needs a transaction header or checks a transaction signature.
+Each path proves the transaction id and the ledger id that the receipt names.
+The caller must compare `tx_id` and `ledger_id` of the returned verified
+receipt with the transaction and the ledger it expects.
 
-The block signature covers the RLP signing preimage of the header. The header
-version selects this preimage. A version 1 preimage contains `PoaData.chunk`
-and `chunk_hash`. A version 2 preimage does not contain `PoaData.chunk`. It
-contains `chunk_hash`, which is `SHA-256(poa.chunk)`, and `solution_hash`, which
-also commits to the full chunk. Block validation must check that the chunk has
-the signed `chunk_hash` before it uses the chunk.
+No path needs a transaction header or checks a transaction signature.
 
-Fission activates this change on each branch. The activation block E uses
+A version 1 block signature covers the RLP signing preimage of the header.
+That preimage contains `PoaData.chunk` and `chunk_hash`. The version 1 block
+hash is `keccak(signature)`. A receipt for a version 1 header needs the signed
+PoA chunk.
+
+[Version 2 block header commitment](05-header-commitment.md) defines the
+version 2 block hash and the version 2 signature. A receipt for a version 2
+header can use a header with `poa.chunk = None`. `chunk_hash` is
+`SHA-256(poa.chunk)`, and `solution_hash` also commits to the full chunk. A
+node must check the chunk against `chunk_hash` before it uses the chunk.
+
+Fission activates version 2 on each branch. The activation block E uses
 version 1. Each child of E and each later block uses version 2. Validation gets
 this state from the parent block's epoch snapshot. Block production uses the
 same state.
 
-Version 2 removes 256 KiB from the signing preimage. The block hash is
-`keccak(signature)`. A receipt for a version 2 header does not need the PoA
-chunk. It can use a header with `poa.chunk = None`. A receipt for a version 1
-header needs the signed PoA chunk.
-
-Version 2 is also a step toward pruning historical PoA chunks. With version 1,
-a node that deletes the PoA chunk of a block cannot check that block's
-signature or rebuild its hash, so it cannot verify or serve that header. With
-version 2, the header stays verifiable without the chunk, and a chunk that is
-fetched again later is checked against the signed `chunk_hash`. Version 1
-blocks still need their chunks.
+With version 1, a node that deletes the PoA chunk of a block cannot check that
+block's signature or rebuild its hash. With version 2, the header stays
+verifiable without the chunk. A chunk that is fetched again later is checked
+against `chunk_hash`. Version 1 blocks still need their chunks.
 
 The receipt has these fields:
 
@@ -225,7 +229,9 @@ The receipt has these fields:
 - `metadataFormat`: The metadata format as a JSON number.
 - `txPath`: The base64url, unpadded (no `=`) path bytes described above.
 
-The header verifier does these steps in this order:
+The header verifier proves the transaction and the ledger that the receipt
+names. The caller must compare the returned `tx_id` and `ledger_id` with the
+ones it expects. The header verifier does these steps in this order:
 
 1. Check the block-header signature. Check that `blockHash` equals the header
    block hash. The caller must also check that the header is on a chain that
@@ -245,34 +251,77 @@ The header verifier does these steps in this order:
    absolute ledger chunk offset.
 
 The anchor verifier takes a `TxRootAnchor` with `block_hash`, `ledger_id`,
-`tx_root`, `total_chunks`, and `previous_total_chunks`. Every field must come
-from the caller's trusted block index. It checks that the block hash and ledger
-ID match the receipt. It then runs steps 3 to 5 with
-the anchor root and totals and with the receipt's `leafIndex` and `leafCount`.
-It requires `leafIndex < leafCount`; both values are in the `u32` range.
+`tx_root`, and `total_chunks`. Every field must come from the caller's trusted
+block index. It does these steps:
 
-The receipt position and count are safe hints. The count root binds
-`leafCount`, so another count cannot verify against the trusted `tx_root`.
-`leafIndex` selects the opened leaf. Another index either makes the path fail
-or opens another transaction entry. That entry cannot equal this receipt's
-entry because the entry binds `txId`. The anchor path stays sound without a
-uniqueness rule: a second leaf for the same transaction would contain the same
-true entry. Consensus block admission also ensures that one transaction ID
-appears at most once in one ledger. `SealedBlock::order_transactions` in
-`crates/types/src/block.rs` inserts every transaction ID into `seen_in_ledger`
-and rejects a repeated ID. This rule gives each transaction a unique position
-and makes both verification paths return the same result.
+1. Require the receipt block hash to equal `block_hash`.
+2. Require the receipt ledger id to equal `ledger_id`.
+3. Require `leafIndex < leafCount`. Both values come from the receipt. Both
+   are in the `u32` range.
+4. Open `txPath` against `tx_root` at that index and count, with the entry
+   rebuilt from the receipt fields. The path returns the block chunk range and
+   the block total.
+5. Subtract the block total from `total_chunks` with checked subtraction. The
+   result is the previous ledger total. The verifier rejects the receipt when
+   `total_chunks` is below the block total.
+6. Add the previous ledger total to the range start with checked addition. The
+   result is the absolute ledger chunk offset.
+
+The header-opening verifier takes the receipt, a `ReceiptHeaderOpening`, the
+trusted block hash, and the protocol geometry. The opening carries:
+
+- `ledger_position`: the index of this ledger in the header list, not the
+  ledger id.
+- `total_chunks`, `tx_root`, and `ledger_detail_hash` of that ledger.
+- `other_data_ledger_hashes`: the hashes of the other data ledgers, in list
+  order, with this ledger removed.
+- `chain`, `detail`, and `system_ledgers`.
+
+The ledger count is the number of other hashes plus one. That count cannot
+exceed the number of data ledgers the protocol defines. `ledger_position` must
+be inside that count. The byte layout of each hash is in
+[Version 2 block header commitment](05-header-commitment.md). The verifier does
+these steps:
+
+0. Require `receipt.blockHash` to equal the trusted block hash. The result
+   names the receipt's transaction id and ledger id. The caller must compare
+   those values with the transaction and the ledger it expects.
+1. Rebuild the data-ledger leaf from the receipt's `ledgerId` and the opening's
+   `tx_root`, `total_chunks`, and `ledger_detail_hash`. Insert the leaf at
+   `ledger_position`. Hash that data-ledger list with `chain`, `detail`, and
+   `system_ledgers` to rebuild the block hash. Require it to equal the trusted
+   block hash.
+2. Open `txPath` against `tx_root`. The path returns the block chunk range and
+   the block total. The range start is `start`.
+3. Set `previous_total = total_chunks - block_total` with checked subtraction.
+   The absolute ledger chunk offset is `previous_total + start`, with checked
+   addition.
+
+The opening verifier checks no signature. It uses no keccak, no full header,
+and no trusted previous total. A version 1 block hash is the hash of a
+signature, so a version 1 header has no opening.
+
+On the anchor path and the opening path, the receipt position and count are
+safe hints. The count root binds `leafCount`, so another count cannot verify
+against the trusted `tx_root`. `leafIndex` selects the opened leaf. Another
+index either makes the path fail or opens another transaction entry. That
+entry cannot equal this receipt's entry because the entry binds `txId`. The
+anchor path stays sound without a uniqueness rule: a second leaf for the same
+transaction would contain the same true entry. Consensus block admission also
+ensures that one transaction ID appears at most once in one ledger.
+`SealedBlock::order_transactions` in `crates/types/src/block.rs` inserts every
+transaction ID into `seen_in_ledger` and rejects a repeated ID. This rule gives
+each transaction a unique position and makes every verification path return
+the same result.
 
 The result contains all bound transaction-entry fields, the proved block chunk
-range, and the absolute ledger chunk offset.
+range, and the absolute ledger chunk offset `S` of the first chunk. The
+transaction owns an absolute ledger offset `X` when `S <= X < S + W`. `W` is the
+width of the block chunk range.
 
 The node builds `txPath` again from the transaction headers in the selected
 block ledger and encodes only the requested leaf's path. It checks the new root
 against the signed block header. It does not read or unpack data chunks.
-
-To prove that a transaction owns an absolute ledger offset `X`, verify the
-receipt and subtract the trusted previous total from `X`. Then require the
-result to be in the returned half-open range.
 
 A receipt proves inclusion only. To prove data content, fetch the chunks in a
 separate read and check each chunk against `dataRoot` with its data path.

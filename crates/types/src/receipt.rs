@@ -1,10 +1,10 @@
 //! Transaction inclusion receipts.
 //!
 //! A receipt binds one data transaction to one block data ledger. Verification
-//! uses either a signed block header or values from a block index that the
-//! caller trusts. The verifier does not need the PoA chunk data after it
-//! authenticates a header. A version 1 header must contain its signed PoA
-//! chunk. A version 2 header can have `poa.chunk = None`.
+//! uses a signed block header, values from a block index that the caller
+//! trusts, or a version 2 header opening. The verifier does not need the PoA
+//! chunk data after it authenticates a header. A version 1 header must contain
+//! its signed PoA chunk. A version 2 header can have `poa.chunk = None`.
 
 use crate::header_commitment::{block_hash_from_parts, data_ledger_hash};
 use crate::{
@@ -134,6 +134,10 @@ pub enum TxReceiptError {
 
 /// Verify a transaction receipt against a signed block header.
 ///
+/// This function proves the transaction id and the ledger id that the receipt
+/// names. The caller must compare `tx_id` and `ledger_id` of the returned
+/// [`VerifiedTxReceipt`] with the transaction and the ledger it expects.
+///
 /// This function does no I/O. The caller must make sure that `block_header` is
 /// on a chain that the caller trusts. Signature verification does not prove
 /// chain membership. A version 1 header must contain its signed PoA chunk. A
@@ -230,6 +234,10 @@ pub fn verify_tx_receipt_against_anchor(
 }
 
 /// Verify a receipt from a version 2 header opening.
+///
+/// This function proves the transaction id and the ledger id that the receipt
+/// names. The caller must compare `tx_id` and `ledger_id` of the returned
+/// [`VerifiedTxReceipt`] with the transaction and the ledger it expects.
 ///
 /// `trusted_block_hash` and `geometry` come from the caller. The function
 /// checks that the receipt names that block hash, rebuilds the block hash from

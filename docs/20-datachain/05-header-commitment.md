@@ -118,8 +118,10 @@ proofs_hash = tagged("irys/l1/header/v2/ingress-proofs",
   group_hash_0 || group_hash_1 || ...)
 ```
 
-A signature is `be256(r) || be256(s) || u8(v)`, where `v` is 27 or 28. A block
-proof omits the transaction ID, the data root, the data size and the chain ID.
+A signature is `be256(r) || be256(s) || u8(v)`, where `v` is 27 or 28. A JSON
+signature recovery byte is normalized to 27 or 28 before hashing; an external
+verifier must do the same. A block proof omits the transaction ID, the data
+root, the data size and the chain ID.
 `tx_ids`, `tx_root` and `chain` commit to these values.
 
 ### Fields that the hash does not cover
