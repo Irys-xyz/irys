@@ -16,6 +16,10 @@ async fn add_deprecation_header(
     next: Next<impl MessageBody>,
 ) -> Result<ServiceResponse<impl MessageBody>, actix_web::Error> {
     let mut response = next.call(request).await?;
+    // This scope also answers each path that no route matches.
+    if response.request().match_pattern().is_none() {
+        return Ok(response);
+    }
     response.headers_mut().insert(
         actix_web::http::header::HeaderName::from_static("deprecation"),
         actix_web::http::header::HeaderValue::from_static("true"),

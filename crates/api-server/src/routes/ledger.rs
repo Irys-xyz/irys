@@ -384,12 +384,16 @@ fn build_epoch_partition_assignments_page(
         Some(cursor) => match decode_cursor::<PageCursor>(cursor)?.require_current_version()? {
             PageCursor::EpochAssignments {
                 epoch_height,
+                epoch_block_hash,
                 next_index,
                 ..
             } => {
-                if epoch_height != epoch_snapshot.epoch_height {
+                // A reorg can replace the epoch block and keep its height.
+                if epoch_height != epoch_snapshot.epoch_height
+                    || epoch_block_hash != epoch_snapshot.epoch_block.block_hash
+                {
                     return Err(ApiError::CursorExpired {
-                        err: "cursor names an earlier epoch".to_owned(),
+                        err: "cursor names another epoch block".to_owned(),
                     });
                 }
                 usize::try_from(next_index).map_err(|error| ApiError::CursorInvalid {
@@ -424,6 +428,7 @@ fn build_epoch_partition_assignments_page(
         Some(encode_cursor(&PageCursor::EpochAssignments {
             version: PAGE_CURSOR_VERSION,
             epoch_height: epoch_snapshot.epoch_height,
+            epoch_block_hash: epoch_snapshot.epoch_block.block_hash,
             next_index: u64::try_from(end).map_err(|error| ApiError::Internal {
                 err: format!("epoch assignment cursor index does not fit u64: {error}"),
             })?,
@@ -1870,23 +1875,35 @@ mod tests {
     }
 
     #[test]
-    fn epoch_assignment_cursor_expires_when_the_epoch_changes() {
+    fn epoch_assignment_cursor_expires_when_the_epoch_block_changes() {
         let snapshot = snapshot_with_assignments(&[ledger_assignment(1, 0, 0)], &[]);
-        let cursor = encode_cursor(&PageCursor::EpochAssignments {
-            version: PAGE_CURSOR_VERSION,
-            epoch_height: snapshot.epoch_height - 1,
-            next_index: 0,
-        })
-        .unwrap();
-        let error = build_epoch_partition_assignments_page(
-            &snapshot,
-            &EpochAssignmentsQuery {
-                limit: None,
-                cursor: Some(cursor),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, ApiError::CursorExpired { .. }));
+        let height = snapshot.epoch_height;
+        let hash = snapshot.epoch_block.block_hash;
+        let page = |epoch_height, epoch_block_hash| {
+            let cursor = encode_cursor(&PageCursor::EpochAssignments {
+                version: PAGE_CURSOR_VERSION,
+                epoch_height,
+                epoch_block_hash,
+                next_index: 0,
+            })
+            .unwrap();
+            build_epoch_partition_assignments_page(
+                &snapshot,
+                &EpochAssignmentsQuery {
+                    limit: None,
+                    cursor: Some(cursor),
+                },
+            )
+        };
+        assert!(page(height, hash).is_ok());
+        assert!(matches!(
+            page(height - 1, hash),
+            Err(ApiError::CursorExpired { .. })
+        ));
+        assert!(matches!(
+            page(height, H256::repeat_byte(9)),
+            Err(ApiError::CursorExpired { .. })
+        ));
     }
 
     // === Ledger slot detail ===

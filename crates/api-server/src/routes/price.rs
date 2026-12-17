@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use irys_domain::HardforkConfigExt as _;
 
+use crate::routes::parse_ledger_id;
 use crate::{
     ApiState,
     error::{ApiError, NO_CANONICAL_CHAIN_RETRY_AFTER},
@@ -56,7 +57,8 @@ pub async fn get_price(
     path: Path<PricePath>,
     state: web::Data<ApiState>,
 ) -> Result<HttpResponse, ApiError> {
-    let quote = calculate_price(path.ledger_id, path.size, &state)?;
+    let ledger = parse_ledger_id(path.ledger_id)?;
+    let quote = calculate_price(ledger, path.size, &state)?;
     Ok(HttpResponse::Ok().json(quote))
 }
 
@@ -74,7 +76,11 @@ pub(crate) async fn get_legacy_price(
         bytes: u64,
     }
 
-    let quote = calculate_price(path.ledger_id, path.size, &state)?;
+    // Convert ledger to enum, or bail out with an HTTP 400
+    let ledger = DataLedger::try_from(path.ledger_id).map_err(|_| ApiError::InvalidLedger {
+        err: format!("ledger type {} is not supported", path.ledger_id),
+    })?;
+    let quote = calculate_price(ledger, path.size, &state)?;
     Ok(HttpResponse::Ok().json(LegacyPriceInfo {
         perm_fee: quote.perm_fee,
         term_fee: quote.term_fee,
@@ -84,16 +90,11 @@ pub(crate) async fn get_legacy_price(
 }
 
 fn calculate_price(
-    ledger: u32,
+    data_ledger: DataLedger,
     bytes_to_store: u64,
     state: &ApiState,
 ) -> Result<PriceInfo, ApiError> {
     let chunk_size = state.config.consensus.chunk_size;
-
-    // Convert ledger to enum, or bail out with an HTTP 400
-    let data_ledger = DataLedger::try_from(ledger).map_err(|_| ApiError::InvalidLedger {
-        err: format!("ledger type {ledger} is not supported"),
-    })?;
 
     // enforce that the requested size is at least equal to a single chunk,
     // rounded up to the next multiple of chunk_size
@@ -189,7 +190,7 @@ fn calculate_price(
             Ok(PriceInfo {
                 perm_fee: total_perm_cost.amount,
                 term_fee,
-                ledger,
+                ledger: data_ledger as u32,
                 bytes: bytes_to_store,
             })
         }
@@ -256,7 +257,7 @@ fn calculate_price(
             Ok(PriceInfo {
                 perm_fee: U256::from(0),
                 term_fee,
-                ledger,
+                ledger: data_ledger as u32,
                 bytes: bytes_to_store,
             })
         }

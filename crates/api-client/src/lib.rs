@@ -270,7 +270,7 @@ impl IrysApiClient {
         body: Option<&REQBODY>,
     ) -> Result<Option<RESBODY>> {
         let response = self.send_request(url, method, body).await?;
-        self.decode_response(url, response).await
+        self.decode_response(url, method, response).await
     }
 
     async fn send_request<REQBODY: Serialize>(
@@ -294,6 +294,7 @@ impl IrysApiClient {
     async fn decode_response<RESBODY: DeserializeOwned>(
         &self,
         url: &str,
+        method: Method,
         response: reqwest::Response,
     ) -> Result<Option<RESBODY>> {
         let status = response.status();
@@ -314,7 +315,8 @@ impl IrysApiClient {
                 })?;
                 Ok(Some(body))
             }
-            StatusCode::NOT_FOUND => Ok(None),
+            // An item that does not exist. After a POST it means that nothing was accepted.
+            StatusCode::NOT_FOUND if matches!(method, Method::GET) => Ok(None),
             _ => {
                 let error_text = match self.read_capped_bytes(response).await {
                     Ok(bytes) => String::from_utf8(bytes)
@@ -362,7 +364,9 @@ impl IrysApiClient {
     ) -> Result<Option<RESBODY>> {
         let response = self.send_request(new_url.as_str(), method, body).await?;
         if response.status() != StatusCode::NOT_FOUND {
-            return self.decode_response(new_url.as_str(), response).await;
+            return self
+                .decode_response(new_url.as_str(), method, response)
+                .await;
         }
 
         let content_type = response
@@ -375,6 +379,12 @@ impl IrysApiClient {
             .await
             .map_err(|error| eyre::eyre!(error))?;
         if !should_fallback_to_legacy(StatusCode::NOT_FOUND, content_type.as_deref(), &bytes) {
+            if matches!(method, Method::POST) {
+                return Err(eyre::eyre!(
+                    "API request {new_url} failed with status: 404 - {}",
+                    String::from_utf8_lossy(&bytes)
+                ));
+            }
             return Ok(None);
         }
 
@@ -1072,6 +1082,20 @@ mod cap_tests {
             let _ = stream.read(&mut sink);
         });
         port
+    }
+
+    #[tokio::test]
+    async fn a_post_that_answers_404_is_an_error() {
+        let port = spawn_raw(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", b"");
+        let error = IrysApiClient::new(64)
+            .make_request_url::<(), _>(
+                &format!("http://127.0.0.1:{port}/v1/commitment-txs"),
+                Method::POST,
+                Some(&serde_json::json!({})),
+            )
+            .await
+            .expect_err("nothing accepted the body");
+        assert!(error.to_string().contains("404"), "{error}");
     }
 
     #[tokio::test]

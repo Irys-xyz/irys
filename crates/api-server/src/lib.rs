@@ -864,6 +864,16 @@ mod route_contract_tests {
         )
         .await;
         assert!(!current.headers().contains_key("Deprecation"));
+
+        let unknown = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri("/v1/no-such-route")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(unknown.status(), actix_web::http::StatusCode::NOT_FOUND);
+        assert!(!unknown.headers().contains_key("Deprecation"));
     }
 
     #[actix_web::test]

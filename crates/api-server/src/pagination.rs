@@ -44,6 +44,7 @@ pub(crate) enum PageCursor {
         version: u8,
         #[serde(with = "string_u64")]
         epoch_height: u64,
+        epoch_block_hash: H256,
         #[serde(with = "string_u64")]
         next_index: u64,
     },
