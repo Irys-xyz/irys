@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797438341664,
+  "lastUpdate": 1797523858882,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27583,6 +27583,110 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Irys-xyz",
+            "username": "Irys-xyz"
+          },
+          "committer": {
+            "name": "Irys-xyz",
+            "username": "Irys-xyz"
+          },
+          "id": "23acadda3f1379abd451f44d7ca82a6a0c710e58",
+          "message": "feat: sign ingress proofs over a tagged digest",
+          "timestamp": "2026-12-09T20:33:15Z",
+          "url": "https://github.com/Irys-xyz/irys/pull/1949/commits/23acadda3f1379abd451f44d7ca82a6a0c710e58"
+        },
+        "date": 1797523857316,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010125,
+            "range": "± 0.000245",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.083435,
+            "range": "± 0.006183",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.956008,
+            "range": "± 0.099132",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.241769,
+            "range": "± 0.061719",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.065881,
+            "range": "± 0.000758",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 656.859986,
+            "range": "± 7.87166",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 848.858748,
+            "range": "± 3.98575",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.089782,
+            "range": "± 0.000151",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 896.711906,
+            "range": "± 2.213504",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1166.23307,
+            "range": "± 2.292894",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026822,
+            "range": "± 0.000307",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 136.403941,
+            "range": "± 1.112046",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 178.502114,
+            "range": "± 1.431799",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0",
             "unit": "ms/iter"
           }
         ]
