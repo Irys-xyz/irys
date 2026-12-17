@@ -8,16 +8,17 @@ use proptest::prelude::*;
 
 use super::strategies;
 use super::{
-    verify_chunk, verify_ingress_chunk, verify_ingress_segment, verify_segment,
+    chunk_root_item, verify_chunk, verify_chunk_root, verify_chunk_root_range,
+    verify_ingress_chunk, verify_ingress_chunk_root, verify_ingress_segment, verify_segment,
     verify_segment_range,
 };
 use crate::chunk_key;
 use crate::depth;
 use crate::error::VerifyError;
 use crate::geometry::Geometry;
-use crate::hash::{ingress_chunk_leaf, ingress_range_witness, ingress_segment_leaf};
+use crate::hash::{ingress_chunk_leaf, ingress_segment_leaf};
 use crate::noted::validate_noted_path;
-use crate::types::{HASH_SIZE, IngressRoot, NodeHash};
+use crate::types::{IngressRoot, NodeHash};
 use crate::verify::verify_size;
 use crate::{DataTree, IngressTreeBuilder};
 
@@ -85,21 +86,9 @@ proptest! {
                 &ingress_segment_leaf(&signer, &data[usize::try_from(index).unwrap()..][..1]),
             )
         };
-        let mut ingress_path = Vec::with_capacity(3 * HASH_SIZE);
+        let mut ingress_path = chunk_root_item(chunk_index, &ingress_segment_leaf(&signer, bytes));
         ingress_path.extend_from_slice(ingress_leaf(1).as_bytes());
         ingress_path.extend_from_slice(ingress_leaf(3).as_bytes());
-        ingress_path.extend_from_slice(
-            ingress_range_witness(
-                &geometry,
-                &commitment,
-                data.len() as u64,
-                &signer,
-                chunk_start,
-                chunk_end,
-            )
-                .expect("the valid range has a witness")
-                .as_bytes(),
-        );
 
         verify_ingress_segment(
             &geometry,
@@ -119,23 +108,27 @@ proptest! {
 
         let path_index = path_probe % ingress_path.len();
         ingress_path[path_index] ^= mutation;
-        assert_eq!(
-            verify_ingress_segment(
-                &geometry,
-                &commitment,
-                data.len() as u64,
-                &ingress_root,
-                &signer,
-                chunk_start,
-                chunk_end,
-                chunk_index,
-                0,
-                bytes,
-                &data_path,
-                &ingress_path,
-            ),
-            Err(VerifyError::CommitmentMismatch)
-        );
+        let error = verify_ingress_segment(
+            &geometry,
+            &commitment,
+            data.len() as u64,
+            &ingress_root,
+            &signer,
+            chunk_start,
+            chunk_end,
+            chunk_index,
+            0,
+            bytes,
+            &data_path,
+            &ingress_path,
+        )
+        .expect_err("a changed ingress path must not verify");
+        if path_index < size_of::<u32>() {
+            let is_index_mismatch = matches!(error, VerifyError::ChunkIndexMismatch { .. });
+            assert!(is_index_mismatch, "byte {path_index}: {error}");
+        } else {
+            assert_eq!(error, VerifyError::CommitmentMismatch);
+        }
     }
 }
 
@@ -221,13 +214,43 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
     let _ = chunk_key(&input.commitment, input.chunk_index);
     let signer = [0x31; 20];
     let ingress_root = IngressRoot::from([0x92; 32]);
-    let _ = ingress_range_witness(
-        &geometry,
-        &input.commitment,
-        input.data_size,
-        &signer,
-        input.chunk_index,
-        input.segment_index,
+    assert!(
+        verify_ingress_chunk_root(
+            &geometry,
+            &input.data_root,
+            input.data_size,
+            &ingress_root,
+            &signer,
+            input.chunk_index,
+            input.segment_index,
+            input.chunk_index,
+            &input.proof,
+        )
+        .is_err(),
+        "verify_ingress_chunk_root accepted an unrelated ingress root"
+    );
+    assert!(
+        verify_chunk_root(
+            &geometry,
+            &input.commitment,
+            input.data_size,
+            input.chunk_index,
+            &input.proof,
+        )
+        .is_err(),
+        "verify_chunk_root accepted a commitment that was not built from this path"
+    );
+    assert!(
+        verify_chunk_root_range(
+            &geometry,
+            &input.commitment,
+            input.data_size,
+            input.chunk_index,
+            input.segment_index,
+            &input.proof,
+        )
+        .is_err(),
+        "verify_chunk_root_range accepted a commitment that was not built from this part"
     );
     let _ = IngressTreeBuilder::new(
         geometry,

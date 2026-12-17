@@ -22,7 +22,6 @@ struct Case {
     signer_hex: String,
     chunk_start: u32,
     chunk_end: u32,
-    range_size: u64,
     data_root_hex: String,
     data_commitment_hex: String,
     ingress_root_hex: String,
@@ -80,12 +79,6 @@ fn independent_ingress_vectors_match_every_field_and_opening() {
             label,
             "commitment",
         ));
-        let expected_range_size = case
-            .data_size
-            .min(u64::from(case.chunk_end) * geometry.chunk_size())
-            - u64::from(case.chunk_start) * geometry.chunk_size();
-        assert_eq!(case.range_size, expected_range_size, "{label}: range size");
-
         let chunks = data.chunks(usize::try_from(geometry.chunk_size()).unwrap());
         let mut builder = IngressTreeBuilder::new(
             geometry,

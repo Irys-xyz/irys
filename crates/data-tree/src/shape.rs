@@ -62,6 +62,18 @@ pub fn depth(chunk_index: u32, chunk_count: u32) -> Option<u32> {
     u32::try_from(steps.count()).ok()
 }
 
+/// A chunk path is `be32(c) ‖ R_c` plus `depth` sibling hashes (spec §5).
+///
+/// The longest path is chunk 0 at `MAX_CHUNK_COUNT`.
+pub fn is_chunk_path_length(len: usize) -> bool {
+    let Some(max_depth) = depth(0, crate::geometry::MAX_CHUNK_COUNT) else {
+        return false;
+    };
+    let min_length = crate::types::CHUNK_ROOT_ITEM_SIZE;
+    let max_length = min_length + usize::try_from(max_depth).expect("depth fits usize") * HASH_SIZE;
+    (min_length..=max_length).contains(&len) && (len - min_length).is_multiple_of(HASH_SIZE)
+}
+
 /// RFC 9162 §2.1.3.2 inclusion walk. `node()` is the hash (spec §5).
 ///
 /// `node_index` is the RFC's `fn`. `last_index` is the RFC's `sn`.

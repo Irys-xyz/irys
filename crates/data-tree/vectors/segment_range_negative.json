@@ -1,5 +1,5 @@
 {
-  "description": "Rejected segment range proofs (spec §5, §10). Testing geometry and mod251 bytes. The corpus flips one bit in each boundary sibling, changes the proof by one hash, claims another first_segment, and supplies bytes one segment shorter or longer than the range for which the proof was generated. expected_error names the exact VerifyError.",
+  "description": "Rejected segment range proofs (spec §5, §10). Testing geometry and mod251 bytes. The corpus flips one bit in each boundary sibling, in the chunk index and in the chunk root of the first covered chunk, changes the proof by one hash, claims another first_segment, and supplies bytes one segment shorter or longer than the range for which the proof was generated. expected_error names the exact VerifyError.",
   "geometry": {
     "chunk_size": 32,
     "segments_per_chunk": 4
@@ -15,9 +15,9 @@
       "byte_segment_count": 3,
       "mutation": "flip_boundary_bit0",
       "sibling_index": 0,
-      "data_commitment": "779926ec614a2b92dd8fd9d39ba3c920fd685e0cb9a21a845ced3456668290c0",
-      "proof": "48b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf109f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934ea121d7a5df1be0eef7cb205cadf7b6c3fb6cd05d82b371fd68cea76ebb60a72",
-      "expected_error": "CommitmentMismatch"
+      "data_commitment": "61d7e6b952f9375d000897cddbeea4f9edfbc77eec9d766028ddb7918f8505fe",
+      "proof": "48b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf100000000321af5c54ece86886667b9253abd4e2ebbdedbf1b8138aee5ce1d8e2107953fbb0000000411baab21e9cbda8ee941d8507b7ebb64d97535b92e5a5edf0c41318b385f86809f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
+      "expected_error": "ChunkRootMismatch"
     },
     {
       "name": "range_flip_bit_0_of_boundary_sibling_1",
@@ -29,9 +29,9 @@
       "byte_segment_count": 3,
       "mutation": "flip_boundary_bit0",
       "sibling_index": 1,
-      "data_commitment": "779926ec614a2b92dd8fd9d39ba3c920fd685e0cb9a21a845ced3456668290c0",
-      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3b80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf109f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934ea121d7a5df1be0eef7cb205cadf7b6c3fb6cd05d82b371fd68cea76ebb60a72",
-      "expected_error": "CommitmentMismatch"
+      "data_commitment": "61d7e6b952f9375d000897cddbeea4f9edfbc77eec9d766028ddb7918f8505fe",
+      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3b80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf100000000321af5c54ece86886667b9253abd4e2ebbdedbf1b8138aee5ce1d8e2107953fbb0000000411baab21e9cbda8ee941d8507b7ebb64d97535b92e5a5edf0c41318b385f86809f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
+      "expected_error": "ChunkRootMismatch"
     },
     {
       "name": "range_flip_bit_0_of_boundary_sibling_2",
@@ -43,8 +43,8 @@
       "byte_segment_count": 3,
       "mutation": "flip_boundary_bit0",
       "sibling_index": 2,
-      "data_commitment": "779926ec614a2b92dd8fd9d39ba3c920fd685e0cb9a21a845ced3456668290c0",
-      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca742b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf109f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934ea121d7a5df1be0eef7cb205cadf7b6c3fb6cd05d82b371fd68cea76ebb60a72",
+      "data_commitment": "61d7e6b952f9375d000897cddbeea4f9edfbc77eec9d766028ddb7918f8505fe",
+      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca742b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf100000000321af5c54ece86886667b9253abd4e2ebbdedbf1b8138aee5ce1d8e2107953fbb0000000411baab21e9cbda8ee941d8507b7ebb64d97535b92e5a5edf0c41318b385f86809f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
       "expected_error": "CommitmentMismatch"
     },
     {
@@ -57,8 +57,8 @@
       "byte_segment_count": 3,
       "mutation": "flip_boundary_bit0",
       "sibling_index": 3,
-      "data_commitment": "779926ec614a2b92dd8fd9d39ba3c920fd685e0cb9a21a845ced3456668290c0",
-      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf109e8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934ea121d7a5df1be0eef7cb205cadf7b6c3fb6cd05d82b371fd68cea76ebb60a72",
+      "data_commitment": "61d7e6b952f9375d000897cddbeea4f9edfbc77eec9d766028ddb7918f8505fe",
+      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf100000000321af5c54ece86886667b9253abd4e2ebbdedbf1b8138aee5ce1d8e2107953fbb0000000411baab21e9cbda8ee941d8507b7ebb64d97535b92e5a5edf0c41318b385f86809e8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
       "expected_error": "CommitmentMismatch"
     },
     {
@@ -71,8 +71,34 @@
       "byte_segment_count": 3,
       "mutation": "flip_boundary_bit0",
       "sibling_index": 4,
-      "data_commitment": "779926ec614a2b92dd8fd9d39ba3c920fd685e0cb9a21a845ced3456668290c0",
-      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf109f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728545631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934ea121d7a5df1be0eef7cb205cadf7b6c3fb6cd05d82b371fd68cea76ebb60a72",
+      "data_commitment": "61d7e6b952f9375d000897cddbeea4f9edfbc77eec9d766028ddb7918f8505fe",
+      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf100000000321af5c54ece86886667b9253abd4e2ebbdedbf1b8138aee5ce1d8e2107953fbb0000000411baab21e9cbda8ee941d8507b7ebb64d97535b92e5a5edf0c41318b385f86809f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728545631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
+      "expected_error": "CommitmentMismatch"
+    },
+    {
+      "name": "range_other_first_chunk_index",
+      "pattern": "mod251",
+      "data_size": 141,
+      "first_segment": 15,
+      "proof_first_segment": 15,
+      "proof_segment_count": 3,
+      "byte_segment_count": 3,
+      "mutation": "flip_first_chunk_index_bit0",
+      "data_commitment": "61d7e6b952f9375d000897cddbeea4f9edfbc77eec9d766028ddb7918f8505fe",
+      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf100000000221af5c54ece86886667b9253abd4e2ebbdedbf1b8138aee5ce1d8e2107953fbb0000000411baab21e9cbda8ee941d8507b7ebb64d97535b92e5a5edf0c41318b385f86809f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
+      "expected_error": "ChunkIndexMismatch"
+    },
+    {
+      "name": "range_other_first_chunk_root",
+      "pattern": "mod251",
+      "data_size": 141,
+      "first_segment": 15,
+      "proof_first_segment": 15,
+      "proof_segment_count": 3,
+      "byte_segment_count": 3,
+      "mutation": "flip_first_chunk_root_bit0",
+      "data_commitment": "61d7e6b952f9375d000897cddbeea4f9edfbc77eec9d766028ddb7918f8505fe",
+      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf100000000320af5c54ece86886667b9253abd4e2ebbdedbf1b8138aee5ce1d8e2107953fbb0000000411baab21e9cbda8ee941d8507b7ebb64d97535b92e5a5edf0c41318b385f86809f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
       "expected_error": "CommitmentMismatch"
     },
     {
@@ -84,8 +110,8 @@
       "proof_segment_count": 3,
       "byte_segment_count": 3,
       "mutation": "append_one_zero_hash",
-      "data_commitment": "779926ec614a2b92dd8fd9d39ba3c920fd685e0cb9a21a845ced3456668290c0",
-      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf109f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f9340000000000000000000000000000000000000000000000000000000000000000ea121d7a5df1be0eef7cb205cadf7b6c3fb6cd05d82b371fd68cea76ebb60a72",
+      "data_commitment": "61d7e6b952f9375d000897cddbeea4f9edfbc77eec9d766028ddb7918f8505fe",
+      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf100000000321af5c54ece86886667b9253abd4e2ebbdedbf1b8138aee5ce1d8e2107953fbb0000000411baab21e9cbda8ee941d8507b7ebb64d97535b92e5a5edf0c41318b385f86809f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f9340000000000000000000000000000000000000000000000000000000000000000",
       "expected_error": "InvalidProofLength"
     },
     {
@@ -97,8 +123,8 @@
       "proof_segment_count": 3,
       "byte_segment_count": 3,
       "mutation": "drop_one_boundary_hash",
-      "data_commitment": "779926ec614a2b92dd8fd9d39ba3c920fd685e0cb9a21a845ced3456668290c0",
-      "proof": "3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf109f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934ea121d7a5df1be0eef7cb205cadf7b6c3fb6cd05d82b371fd68cea76ebb60a72",
+      "data_commitment": "61d7e6b952f9375d000897cddbeea4f9edfbc77eec9d766028ddb7918f8505fe",
+      "proof": "3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf100000000321af5c54ece86886667b9253abd4e2ebbdedbf1b8138aee5ce1d8e2107953fbb0000000411baab21e9cbda8ee941d8507b7ebb64d97535b92e5a5edf0c41318b385f86809f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
       "expected_error": "InvalidProofLength"
     },
     {
@@ -110,8 +136,8 @@
       "proof_segment_count": 3,
       "byte_segment_count": 3,
       "mutation": "wrong_first_segment",
-      "data_commitment": "779926ec614a2b92dd8fd9d39ba3c920fd685e0cb9a21a845ced3456668290c0",
-      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf109f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934ea121d7a5df1be0eef7cb205cadf7b6c3fb6cd05d82b371fd68cea76ebb60a72",
+      "data_commitment": "61d7e6b952f9375d000897cddbeea4f9edfbc77eec9d766028ddb7918f8505fe",
+      "proof": "49b93b70d8ce74df0897299cfee7c16ca41490f48fc6b99d101026b4ef16813e3a80ace0b6eed49ab81fee246ab255f779fe50b84a86690febbd54734e7f6c7ca642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf100000000321af5c54ece86886667b9253abd4e2ebbdedbf1b8138aee5ce1d8e2107953fbb0000000411baab21e9cbda8ee941d8507b7ebb64d97535b92e5a5edf0c41318b385f86809f8c81ac3e91b44a65b87932edbc26a21bc24deb532401f53e58e4aaa7cd39728445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
       "expected_error": "InvalidSegmentRangeLength"
     },
     {
@@ -123,8 +149,8 @@
       "proof_segment_count": 2,
       "byte_segment_count": 1,
       "mutation": "bytes_one_segment_shorter",
-      "data_commitment": "abbd6253ab43775330cc9b94a694ef66315b30fd44142cb92889de5ca77092e4",
-      "proof": "d2a525201b60bdd62d058391180472c58a11aa464734afa84e00ac98744821865278cb3489dc738401bf466198bc0fcc190a33779cc0209b8a9ae803e2ae505b8bec9d1728ee65dce1e1f5c5c0e5d849b9859f8450f28c18d6aa9a3d01452d1f3041e9d225fcf38e0429d00ce3fb0a59a13db3959a298b3e85e0233f982b8403f5d001e3ab9ed97b920ca42e88768150d5bfaac1d67ed0bb4e7f5d035a04830dda5a3b951a897eb68b37e433aace38faa53e1f7e7acc7b607b615cde674402a3",
+      "data_commitment": "700a434373064ed9046d0745525fe637741c4f1845cc4aef63a55973cf273f99",
+      "proof": "d2a525201b60bdd62d058391180472c58a11aa464734afa84e00ac98744821865278cb3489dc738401bf466198bc0fcc190a33779cc0209b8a9ae803e2ae505b8bec9d1728ee65dce1e1f5c5c0e5d849b9859f8450f28c18d6aa9a3d01452d1f3041e9d225fcf38e0429d00ce3fb0a59a13db3959a298b3e85e0233f982b8403000000009bc1d6b14cb04a4acda3312b111b693759b2105d04fd85f0c4a42a12b8157fe000000001ecdeaa653c2ebfbe69840880cd8698c6b7fd34990d80674d7eacd1adca35e3dcf5d001e3ab9ed97b920ca42e88768150d5bfaac1d67ed0bb4e7f5d035a04830d",
       "expected_error": "InvalidProofLength"
     },
     {
@@ -136,8 +162,8 @@
       "proof_segment_count": 2,
       "byte_segment_count": 3,
       "mutation": "bytes_one_segment_longer",
-      "data_commitment": "abbd6253ab43775330cc9b94a694ef66315b30fd44142cb92889de5ca77092e4",
-      "proof": "d2a525201b60bdd62d058391180472c58a11aa464734afa84e00ac98744821865278cb3489dc738401bf466198bc0fcc190a33779cc0209b8a9ae803e2ae505b8bec9d1728ee65dce1e1f5c5c0e5d849b9859f8450f28c18d6aa9a3d01452d1f3041e9d225fcf38e0429d00ce3fb0a59a13db3959a298b3e85e0233f982b8403f5d001e3ab9ed97b920ca42e88768150d5bfaac1d67ed0bb4e7f5d035a04830dda5a3b951a897eb68b37e433aace38faa53e1f7e7acc7b607b615cde674402a3",
+      "data_commitment": "700a434373064ed9046d0745525fe637741c4f1845cc4aef63a55973cf273f99",
+      "proof": "d2a525201b60bdd62d058391180472c58a11aa464734afa84e00ac98744821865278cb3489dc738401bf466198bc0fcc190a33779cc0209b8a9ae803e2ae505b8bec9d1728ee65dce1e1f5c5c0e5d849b9859f8450f28c18d6aa9a3d01452d1f3041e9d225fcf38e0429d00ce3fb0a59a13db3959a298b3e85e0233f982b8403000000009bc1d6b14cb04a4acda3312b111b693759b2105d04fd85f0c4a42a12b8157fe000000001ecdeaa653c2ebfbe69840880cd8698c6b7fd34990d80674d7eacd1adca35e3dcf5d001e3ab9ed97b920ca42e88768150d5bfaac1d67ed0bb4e7f5d035a04830d",
       "expected_error": "InvalidProofLength"
     }
   ]

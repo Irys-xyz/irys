@@ -8,11 +8,11 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "e31792297b65a685d3f3fe5a0634f706f42b52cb75c6289d17c7a999b58e78b1",
+      "data_commitment": "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8",
       "chunks": [
         {
           "chunk_index": 0,
-          "chunk_proof": "3e51e20fed003acf1afce18386bcb7f3d7d824761a7158bd3ff56940a366b348aa6518509c7cd4892846f4315241b12cc3369722c7dc777a4c86000327816fb07a3167415eb98f2d7bec09415e9d039aa7539ca6d8799420df366306e54bf90a",
+          "chunk_proof": "000000000d14ab0168612582dba6f9a49072254d4ae34d9c0a53c34f4c42247830e434e63e51e20fed003acf1afce18386bcb7f3d7d824761a7158bd3ff56940a366b348aa6518509c7cd4892846f4315241b12cc3369722c7dc777a4c86000327816fb0",
           "segments": [
             {
               "segment_index": 0,
@@ -25,11 +25,11 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "e31792297b65a685d3f3fe5a0634f706f42b52cb75c6289d17c7a999b58e78b1",
+      "data_commitment": "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8",
       "chunks": [
         {
           "chunk_index": 0,
-          "chunk_proof": "3e51e20fed003acf1afce18386bcb7f3d7d824761a7158bd3ff56940a366b348aa6518509c7cd4892846f4315241b12cc3369722c7dc777a4c86000327816fb07a3167415eb98f2d7bec09415e9d039aa7539ca6d8799420df366306e54bf90a",
+          "chunk_proof": "000000000d14ab0168612582dba6f9a49072254d4ae34d9c0a53c34f4c42247830e434e63e51e20fed003acf1afce18386bcb7f3d7d824761a7158bd3ff56940a366b348aa6518509c7cd4892846f4315241b12cc3369722c7dc777a4c86000327816fb0",
           "segments": [
             {
               "segment_index": 0,
@@ -46,11 +46,11 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "e31792297b65a685d3f3fe5a0634f706f42b52cb75c6289d17c7a999b58e78b1",
+      "data_commitment": "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8",
       "chunks": [
         {
           "chunk_index": 0,
-          "chunk_proof": "3e51e20fed003acf1afce18386bcb7f3d7d824761a7158bd3ff56940a366b348aa6518509c7cd4892846f4315241b12cc3369722c7dc777a4c86000327816fb07a3167415eb98f2d7bec09415e9d039aa7539ca6d8799420df366306e54bf90a",
+          "chunk_proof": "000000000d14ab0168612582dba6f9a49072254d4ae34d9c0a53c34f4c42247830e434e63e51e20fed003acf1afce18386bcb7f3d7d824761a7158bd3ff56940a366b348aa6518509c7cd4892846f4315241b12cc3369722c7dc777a4c86000327816fb0",
           "segments": [
             {
               "segment_index": 0,
@@ -75,11 +75,11 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "e31792297b65a685d3f3fe5a0634f706f42b52cb75c6289d17c7a999b58e78b1",
+      "data_commitment": "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8",
       "chunks": [
         {
           "chunk_index": 0,
-          "chunk_proof": "3e51e20fed003acf1afce18386bcb7f3d7d824761a7158bd3ff56940a366b348aa6518509c7cd4892846f4315241b12cc3369722c7dc777a4c86000327816fb07a3167415eb98f2d7bec09415e9d039aa7539ca6d8799420df366306e54bf90a",
+          "chunk_proof": "000000000d14ab0168612582dba6f9a49072254d4ae34d9c0a53c34f4c42247830e434e63e51e20fed003acf1afce18386bcb7f3d7d824761a7158bd3ff56940a366b348aa6518509c7cd4892846f4315241b12cc3369722c7dc777a4c86000327816fb0",
           "segments": [
             {
               "segment_index": 0,
@@ -344,11 +344,11 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "e31792297b65a685d3f3fe5a0634f706f42b52cb75c6289d17c7a999b58e78b1",
+      "data_commitment": "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8",
       "chunks": [
         {
           "chunk_index": 3,
-          "chunk_proof": "10d1605ae07439dc80e44b81cb9c482b47b1f4c28a0ce84f401e7f0a9ad803d423060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b97a3167415eb98f2d7bec09415e9d039aa7539ca6d8799420df366306e54bf90a",
+          "chunk_proof": "00000003dc7711f2d7d522f705e134ab339d48d21736122ae9fd54c087a706d2b101fef210d1605ae07439dc80e44b81cb9c482b47b1f4c28a0ce84f401e7f0a9ad803d423060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b9",
           "segments": [
             {
               "segment_index": 31,
@@ -365,11 +365,11 @@
     {
       "pattern": "mod251",
       "data_size": 917504,
-      "data_commitment": "e31792297b65a685d3f3fe5a0634f706f42b52cb75c6289d17c7a999b58e78b1",
+      "data_commitment": "e24227c2d2c2e9718a3ed22b5f1eb27e8ef25865b979cca3f0ffc03804a2caa8",
       "chunks": [
         {
           "chunk_index": 2,
-          "chunk_proof": "76912735e33ba75cbfea0ed9efbcf70cfd84ecd74a28b68ee99221035b1b278c23060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b97a3167415eb98f2d7bec09415e9d039aa7539ca6d8799420df366306e54bf90a",
+          "chunk_proof": "00000002d990ce49f4f76ce9bb15016b1047d7defd0498e34824e530c7bdc80a8ffb3ee376912735e33ba75cbfea0ed9efbcf70cfd84ecd74a28b68ee99221035b1b278c23060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b9",
           "segments": [
             {
               "segment_index": 0,
@@ -379,7 +379,7 @@
         },
         {
           "chunk_index": 3,
-          "chunk_proof": "10d1605ae07439dc80e44b81cb9c482b47b1f4c28a0ce84f401e7f0a9ad803d423060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b97a3167415eb98f2d7bec09415e9d039aa7539ca6d8799420df366306e54bf90a",
+          "chunk_proof": "00000003dc7711f2d7d522f705e134ab339d48d21736122ae9fd54c087a706d2b101fef210d1605ae07439dc80e44b81cb9c482b47b1f4c28a0ce84f401e7f0a9ad803d423060d2af49dc251838c1fee3b50d0eb4fb5aa304f17fe056d7837a95d1955b9",
           "segments": [
             {
               "segment_index": 0,

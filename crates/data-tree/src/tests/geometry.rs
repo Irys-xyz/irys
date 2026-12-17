@@ -2,8 +2,7 @@ use super::verify_segment;
 use crate::error::{GeometryError, SizeError, VerifyError};
 use crate::geometry::{Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK};
 use crate::shape::depth;
-use crate::size_witness;
-use crate::types::{DataCommitment, HASH_SIZE};
+use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, HASH_SIZE};
 use rstest::rstest;
 
 #[test]
@@ -201,14 +200,18 @@ fn verify_segment_does_not_panic_on_the_extreme_geometries() {
         .unwrap();
     let segment_bytes = usize::try_from(segment_length).unwrap();
     let bytes = vec![0_u8; segment_bytes];
-    let hash_count = geometry.height()
-        + depth(chunk_index, chunk_count).expect("segment_len requires chunk_index < chunk_count")
-        + 1;
-    let mut proof = vec![0_u8; usize::try_from(hash_count).unwrap() * HASH_SIZE];
-    // The last hash is the witness, so the climb runs and the dummy commitment fails.
-    let witness = size_witness(&geometry, data_size);
-    let witness_start = proof.len() - HASH_SIZE;
-    proof[witness_start..].copy_from_slice(witness.as_bytes());
+    let in_chunk_bytes = usize::try_from(geometry.height()).unwrap() * HASH_SIZE;
+    let chunk_depth =
+        depth(chunk_index, chunk_count).expect("segment_len requires chunk_index < chunk_count");
+    let mut proof = vec![
+        0_u8;
+        in_chunk_bytes
+            + CHUNK_ROOT_ITEM_SIZE
+            + usize::try_from(chunk_depth).unwrap() * HASH_SIZE
+    ];
+    // The path names the opened chunk, so the climb runs and the dummy commitment fails.
+    proof[in_chunk_bytes..in_chunk_bytes + size_of::<u32>()]
+        .copy_from_slice(&chunk_index.to_be_bytes());
     assert_eq!(
         verify_segment(
             &geometry,
