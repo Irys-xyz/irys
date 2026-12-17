@@ -123,7 +123,7 @@ Until the hardfork lands, these sites document the dual channel:
 - CL match: `validate_shadow_transactions_match` in `block_validation.rs`
 - EL charge: `process_shadow_tx` priority fee in `evm.rs`
 - Producer compose: `ShadowTransaction::compose` in `shadow_tx.rs`
-- Unit coverage: `shadow_tx_priority_fee_match_tests` in `block_validation.rs`
+- Unit coverage: `shadow_tx_envelope_tests` in `block_validation.rs`
   (skim regression, zero-expected, packet-mismatch order, legacy `None` tip)
 
 ## References
