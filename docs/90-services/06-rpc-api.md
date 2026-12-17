@@ -227,6 +227,32 @@ Example:
 }
 ```
 
+Add `chunk_start` and `chunk_end` to prove that a half-open chunk range belongs
+to the transaction. Set both, or set neither. `chunk_end` is exclusive. One
+chunk is a range of length 1. The maximum range is 256 chunks. The node reads
+stored chunk paths. It does not read `chunks.dat` and it does not unpack. A
+cache row may include a chunk body. That body is decoded with the row and is
+not used.
+
+When both bounds are set, the response adds `chunkRange`:
+
+- `chunkStart`: the first chunk index.
+- `chunkEnd`: the exclusive end chunk index.
+- `proof`: a Base64url, unpadded (no `=`), chunk-range proof.
+
+`proof` does not repeat `dataRoot`, `dataSize`, or the geometry. When the query
+has no chunk bounds, `chunkRange` is absent. It is not `null`.
+
+Verify the transaction receipt first, against a signed header or a trusted
+block-index anchor. `verify_tx_receipt` and `verify_tx_receipt_against_anchor`
+do not check `chunkRange`. After that check, open `proof` for the same
+`[chunk_start, chunk_end)` with `verify_chunk_range_proof`, under the verified
+data root, data size, and the caller's geometry. It returns the chunk roots in
+order. A proof for another range is rejected before the bytes are opened.
+
+This proves that those chunk roots belong to the transaction. It does not prove
+that the node stores those chunks now. A later read can miss.
+
 The header path checks the position and count against the signed transaction
 list and takes the previous ledger total from a trusted chain index. The anchor
 path takes the root and both ledger totals from a trusted block index. In both
@@ -237,15 +263,24 @@ proved block chunk range comes from the bound start and transaction width. It
 does not come from a receipt field. The full trust rules are in
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
-A receipt proves inclusion only. To prove data content, fetch the chunks in a
+A transaction receipt proves inclusion only. The chunk-range proof is a
+separate check, described above. To prove data content, fetch the chunks in a
 separate read and check them against `dataRoot` with their data paths.
 
 - `200`: The receipt was built and verified.
-- `400`: The ledger is invalid.
-- `404`: The transaction is unknown, is not in the requested ledger, its
-  canonical inclusion block is unavailable.
+- `400`: The ledger is invalid. Only one of `chunk_start` and `chunk_end` is
+  set (`chunk_start and chunk_end must both be set`). The range is empty or
+  inverted (`chunk range is empty`). The range is longer than 256 chunks
+  (`chunk range is longer than 256 chunks`). The node checks the range before
+  it builds the transaction part.
+- `404`: The transaction is unknown, is not in the requested ledger, or its
+  canonical inclusion block is unavailable. A chunk range past the end of the
+  transaction returns `chunk range is past the end of the transaction`. A range
+  whose stored paths are not all on this node returns
+  `this node does not store a chunk path for every chunk in the range`.
 - `500`: Receipt construction or self-verification fails, a required
-  transaction header is unavailable, or another internal error occurs.
+  transaction header is unavailable, a chunk-path read fails, or another
+  internal error occurs. A missing path is not a 500.
 - `503`: The canonical chain is empty.
 
 ## Error and probe conventions

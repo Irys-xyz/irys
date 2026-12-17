@@ -5129,6 +5129,7 @@ dependencies = [
  "irys-api-server",
  "irys-chain",
  "irys-config",
+ "irys-data-tree",
  "irys-database",
  "irys-domain",
  "irys-macros-diag-slow",

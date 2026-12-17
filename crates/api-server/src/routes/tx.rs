@@ -22,7 +22,7 @@ use irys_domain::EpochSnapshot;
 use irys_types::{
     Base64, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
     IrysBlockHeader, IrysTransactionResponse, TxReceipt, TxRootAnchor, UnixTimestamp,
-    option_u64_stringify, u64_stringify, verify_tx_receipt_against_anchor,
+    build_chunk_range_proof, option_u64_stringify, u64_stringify, verify_tx_receipt_against_anchor,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -47,9 +47,89 @@ impl From<ReceiptLedger> for DataLedger {
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct TxReceiptQuery {
     pub ledger: ReceiptLedger,
+    /// First chunk index. Set together with `chunk_end`, or omit both.
+    #[serde(default)]
+    pub chunk_start: Option<u32>,
+    /// Exclusive end chunk index. Set together with `chunk_start`, or omit both.
+    #[serde(default)]
+    pub chunk_end: Option<u32>,
+}
+
+/// Half-open chunk range requested on a receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChunkReceiptRange {
+    start: u32,
+    end: u32,
+}
+
+/// `None` when the caller did not ask for chunks.
+///
+/// Both bounds are required. An empty range, an inverted range, and a range
+/// longer than [`irys_domain::MAX_CHUNK_RECEIPT_CHUNKS`] are 400. This does
+/// not read the transaction.
+fn parse_chunk_receipt_range(
+    chunk_start: Option<u32>,
+    chunk_end: Option<u32>,
+) -> Result<Option<ChunkReceiptRange>, ApiError> {
+    let (start, end) = match (chunk_start, chunk_end) {
+        (None, None) => return Ok(None),
+        (Some(start), Some(end)) => (start, end),
+        _ => {
+            return Err(ApiError::Custom(
+                "chunk_start and chunk_end must both be set".to_owned(),
+            ));
+        }
+    };
+    if end <= start {
+        return Err(ApiError::Custom("chunk range is empty".to_owned()));
+    }
+    if end - start > irys_domain::MAX_CHUNK_RECEIPT_CHUNKS {
+        return Err(ApiError::Custom(format!(
+            "chunk range is longer than {} chunks",
+            irys_domain::MAX_CHUNK_RECEIPT_CHUNKS
+        )));
+    }
+    Ok(Some(ChunkReceiptRange { start, end }))
+}
+
+/// 404 when `[range.start, range.end)` does not fit in `data_size`.
+///
+/// A size that is not a transaction (`0`, or above the geometry maximum) is
+/// also past the end: it has no chunk the range can name.
+fn reject_chunk_range_past_end(
+    data_size: u64,
+    geometry: &irys_types::data_tree::Geometry,
+    range: ChunkReceiptRange,
+) -> Result<(), ApiError> {
+    let past_end = match geometry.chunk_count(data_size) {
+        Ok(chunk_count) => range.end > chunk_count,
+        Err(_) => true,
+    };
+    if past_end {
+        return Err(ApiError::CustomWithStatus(
+            "chunk range is past the end of the transaction".to_owned(),
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    Ok(())
+}
+
+/// Concurrent chunk-path lookups. Each lookup reads submodule indexes on the
+/// blocking pool. The semaphore is never closed, so acquire cannot fail.
+static CHUNK_PATH_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// 404 when the node has no valid stored path for every chunk in the range.
+fn missing_chunk_paths_error() -> ApiError {
+    ApiError::CustomWithStatus(
+        "this node does not store a chunk path for every chunk in the range".to_owned(),
+        StatusCode::NOT_FOUND,
+    )
 }
 
 /// GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}
+///
+/// Optional `chunk_start` and `chunk_end` add a chunk-range proof. Set both, or
+/// set neither. `chunk_end` is exclusive.
 pub async fn get_tx_receipt(
     state: web::Data<ApiState>,
     path: web::Path<H256>,
@@ -57,23 +137,76 @@ pub async fn get_tx_receipt(
 ) -> Result<Json<TxReceipt>, ApiError> {
     let tx_id = path.into_inner();
     let query = query.into_inner();
+    let chunk_range = parse_chunk_receipt_range(query.chunk_start, query.chunk_end)?;
     let ledger = DataLedger::from(query.ledger);
     let tx = lookup_data_tx_header(&state, tx_id).await?;
-    let receipt = build_tx_receipt(&state, ledger, &tx).await?;
+    if let Some(range) = chunk_range {
+        reject_chunk_range_past_end(tx.data_size, &state.config.data_tree_geometry(), range)?;
+    }
+    let inclusion =
+        canonical_receipt_block(&state, ledger, tx.id)?.ok_or_else(|| ApiError::ErrNoId {
+            id: tx.id.to_string(),
+            err: format!("transaction is not included in the {ledger:?} ledger"),
+        })?;
+    // The transaction part is the larger work. Load the paths first, so a node
+    // that does not have them does not build it.
+    let paths = match chunk_range {
+        Some(range) => Some((range, stored_chunk_paths(&state, &tx, range).await?)),
+        None => None,
+    };
+    let (mut receipt, verified) = build_tx_receipt(&state, ledger, &tx, inclusion).await?;
+    if let Some((range, paths)) = paths {
+        let geometry = state.config.data_tree_geometry();
+        receipt.chunk_range = Some(
+            build_chunk_range_proof(&verified, range.start, range.end, &paths, &geometry).map_err(
+                |error| ApiError::Internal {
+                    err: format!("chunk range proof failed: {error}"),
+                },
+            )?,
+        );
+    }
     Ok(Json(receipt))
+}
+
+async fn stored_chunk_paths(
+    state: &web::Data<ApiState>,
+    tx: &DataTransactionHeader,
+    range: ChunkReceiptRange,
+) -> Result<Vec<Vec<u8>>, ApiError> {
+    let geometry = state.config.data_tree_geometry();
+    let commitment = irys_types::data_tree::data_commitment(&geometry, tx.data_root, tx.data_size);
+    let permit = CHUNK_PATH_GATE
+        .acquire()
+        .await
+        .map_err(|error| ApiError::Internal {
+            err: error.to_string(),
+        })?;
+    let provider = Arc::clone(&state.chunk_provider);
+    let data_size = tx.data_size;
+    let start = range.start;
+    let end = range.end;
+    let paths = web::block(move || {
+        // A dropped request does not stop this read, so the read holds the permit.
+        let _permit = permit;
+        provider.get_stored_chunk_paths(commitment, data_size, start, end)
+    })
+    .await
+    .map_err(|error| ApiError::Internal {
+        err: format!("chunk path lookup failed: {error}"),
+    })?
+    .map_err(|error| ApiError::Internal {
+        err: format!("chunk path lookup failed: {error:#}"),
+    })?;
+    paths.ok_or_else(missing_chunk_paths_error)
 }
 
 async fn build_tx_receipt(
     state: &web::Data<ApiState>,
     ledger: DataLedger,
     tx: &DataTransactionHeader,
-) -> Result<TxReceipt, ApiError> {
+    inclusion: CanonicalReceiptBlock,
+) -> Result<(TxReceipt, irys_types::VerifiedTxReceipt), ApiError> {
     let geometry = state.config.data_tree_geometry();
-    let inclusion =
-        canonical_receipt_block(state, ledger, tx.id)?.ok_or_else(|| ApiError::ErrNoId {
-            id: tx.id.to_string(),
-            err: format!("transaction is not included in the {ledger:?} ledger"),
-        })?;
     let block = block_tree_service::get_block_header(
         &state.block_tree,
         &state.db,
@@ -148,8 +281,9 @@ async fn build_tx_receipt(
         prefix_size: tx.prefix_size,
         metadata_format: tx.metadata_format,
         tx_path: Base64(tx_proof.proof),
+        chunk_range: None,
     };
-    verify_tx_receipt_against_anchor(
+    let verified = verify_tx_receipt_against_anchor(
         &receipt,
         &TxRootAnchor {
             block_hash: block.block_hash(),
@@ -163,7 +297,7 @@ async fn build_tx_receipt(
     .map_err(|error| ApiError::Internal {
         err: format!("built receipt failed verification: {error}"),
     })?;
-    Ok(receipt)
+    Ok((receipt, verified))
 }
 
 fn receipt_previous_total_chunks(
@@ -1099,6 +1233,88 @@ mod tests {
         let promoted_parsed: IngressStatus =
             serde_json::from_value(promoted_json).expect("promoted round trip");
         assert_eq!(promoted_parsed, promoted);
+    }
+
+    fn assert_api_error(error: &ApiError, status: StatusCode, text: &str) {
+        use actix_web::ResponseError as _;
+        assert_eq!(error.status_code(), status);
+        assert_eq!(error.to_string(), text);
+    }
+
+    #[test]
+    fn chunk_receipt_query_accepts_neither_bound() {
+        let query: TxReceiptQuery =
+            serde_json::from_value(serde_json::json!({"ledger": "submit"})).unwrap();
+        assert!(query.chunk_start.is_none());
+        assert!(query.chunk_end.is_none());
+        assert!(
+            parse_chunk_receipt_range(query.chunk_start, query.chunk_end)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn chunk_receipt_query_requires_both_bounds() {
+        let only_start = parse_chunk_receipt_range(Some(0), None).unwrap_err();
+        let only_end = parse_chunk_receipt_range(None, Some(1)).unwrap_err();
+        let text = "chunk_start and chunk_end must both be set";
+        assert_api_error(&only_start, StatusCode::BAD_REQUEST, text);
+        assert_api_error(&only_end, StatusCode::BAD_REQUEST, text);
+    }
+
+    #[test]
+    fn chunk_receipt_query_rejects_an_empty_or_inverted_range() {
+        let empty = parse_chunk_receipt_range(Some(3), Some(3)).unwrap_err();
+        let inverted = parse_chunk_receipt_range(Some(4), Some(2)).unwrap_err();
+        let text = "chunk range is empty";
+        assert_api_error(&empty, StatusCode::BAD_REQUEST, text);
+        assert_api_error(&inverted, StatusCode::BAD_REQUEST, text);
+    }
+
+    #[test]
+    fn chunk_receipt_query_accepts_256_chunks_and_rejects_257() {
+        let accepted = parse_chunk_receipt_range(Some(0), Some(256))
+            .unwrap()
+            .unwrap();
+        assert_eq!((accepted.start, accepted.end), (0, 256));
+        let rejected = parse_chunk_receipt_range(Some(0), Some(257)).unwrap_err();
+        assert_api_error(
+            &rejected,
+            StatusCode::BAD_REQUEST,
+            "chunk range is longer than 256 chunks",
+        );
+    }
+
+    #[test]
+    fn chunk_receipt_range_past_the_transaction_is_not_a_missing_path() {
+        let geometry = irys_types::data_tree::Geometry::TESTING;
+        let chunk = geometry.chunk_size();
+        let inside = parse_chunk_receipt_range(Some(0), Some(2))
+            .unwrap()
+            .unwrap();
+        assert!(reject_chunk_range_past_end(chunk * 2, &geometry, inside).is_ok());
+        let past = parse_chunk_receipt_range(Some(1), Some(3))
+            .unwrap()
+            .unwrap();
+        let past_end = reject_chunk_range_past_end(chunk * 2, &geometry, past).unwrap_err();
+        let missing = missing_chunk_paths_error();
+        assert_api_error(
+            &past_end,
+            StatusCode::NOT_FOUND,
+            "chunk range is past the end of the transaction",
+        );
+        assert_api_error(
+            &missing,
+            StatusCode::NOT_FOUND,
+            "this node does not store a chunk path for every chunk in the range",
+        );
+        let no_chunks = reject_chunk_range_past_end(0, &geometry, inside).unwrap_err();
+        assert_api_error(
+            &no_chunks,
+            StatusCode::NOT_FOUND,
+            "chunk range is past the end of the transaction",
+        );
     }
 
     #[test]
