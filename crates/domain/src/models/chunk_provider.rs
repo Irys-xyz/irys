@@ -3634,6 +3634,40 @@ mod tests {
         Ok(())
     }
 
+    /// Offset 0 has a bad format byte. Offset 1 is valid. The cache holds path 0.
+    ///
+    /// One bad row must not hide the valid neighbour.
+    #[test]
+    fn stored_chunk_paths_return_the_valid_offset_when_its_neighbour_row_is_corrupt()
+    -> eyre::Result<()> {
+        use irys_database::submodule::{SubmoduleStore as _, encode_offset_meta};
+
+        let (tmp, config) = opened_span("stored-paths-bad-neighbour", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 2);
+        store_slot_paths(&sm, &tx, 0);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let meta = submodule
+            .db
+            .view(|tx| tx.get_offset_meta(PartitionChunkOffset::from(0)))?
+            .expect("offset 0 has a path row");
+        let mut bytes = encode_offset_meta(&meta)?;
+        *bytes.last_mut().expect("format byte") = 0;
+        submodule
+            .db
+            .write_raw_data_paths([(PartitionChunkOffset::from(0), bytes)])?;
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_paths_without_bodies(&db, &config, &tx, &[0]);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, vec![Arc::new(sm)], db);
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
+            .expect("path 0 from the cache and path 1 from the module");
+        assert_eq!(paths, paths_of(&tx, 0, 2));
+        Ok(())
+    }
+
     /// A cache row that still holds the chunk body yields the path. The body is not used.
     #[test]
     fn stored_chunk_path_comes_from_a_cache_row_that_has_a_body() -> eyre::Result<()> {

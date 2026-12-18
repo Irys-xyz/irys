@@ -10548,10 +10548,25 @@ impl StorageModule {
                     self.index_views.fetch_add(1, Ordering::SeqCst);
                     out.paths.extend(paths);
                 }
-                Err(error) => {
-                    let text = error.to_string();
+                // One bad row fails the whole range. Read each offset alone so
+                // the failure stays on that offset.
+                Err(_) => {
                     for offset in group {
-                        out.errors.push((*offset, text.clone()));
+                        let one = submodule.db.view(|tx| tx.get_offset_meta(*offset));
+                        match one {
+                            Ok(Some(meta)) => {
+                                #[cfg(any(test, feature = "test-utils"))]
+                                self.index_views.fetch_add(1, Ordering::SeqCst);
+                                if let Some(proof) = meta.proof {
+                                    out.paths.insert(*offset, proof);
+                                }
+                            }
+                            Ok(None) => {
+                                #[cfg(any(test, feature = "test-utils"))]
+                                self.index_views.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(error) => out.errors.push((*offset, error.to_string())),
+                        }
                     }
                 }
             }
