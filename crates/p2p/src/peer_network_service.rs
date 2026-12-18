@@ -268,22 +268,23 @@ impl PeerNetworkServiceInner {
     }
 
     async fn flush(&self) -> Result<(), PeerListServiceError> {
-        // `flush` is the sole peer-DB writer: it both persists the current peer
-        // set and applies removals staged by `evict_peer_on_network_mismatch`.
-        // Doing the delete here (rather than in a standalone transaction) keeps
-        // it from racing with the snapshot insert below and resurrecting a peer.
+        // `flush` is the only writer of the peer DB. It stores the current
+        // persistent peers and applies the staged deletes in one transaction.
         //
-        // Snapshot the peers and drain the staged removals under the *same* state
-        // lock so the two are mutually consistent. Gossip scoring does not take
-        // this lock, so the peer-list copy and its deletes share one peer-list
-        // write lock: a promotion cannot cancel a delete after the rows were
-        // copied. Evictions also serialize on this lock (see the handshake-rejection
-        // path), so flush never observes a half-applied eviction — a peer removed
-        // from the cache but whose delete is not yet staged, or vice versa. The
-        // lock is released before the
-        // lock-free DB write; an eviction landing during that write can still
-        // re-persist a peer for one flush cycle, which is benign: the in-memory
-        // eviction is already in effect and the next flush deletes it.
+        // Take the snapshot and the removals under one state lock. Gossip
+        // scoring does not take this lock, so the peer-list copy and its
+        // deletes share one peer-list write lock. Eviction removes the peer
+        // from the cache and then stages the delete, both under this lock.
+        // An evicted peer is therefore never in the snapshot.
+        //
+        // Drop every removal whose id is in the snapshot. A failed flush
+        // puts those ids back into the service set. A later promotion clears
+        // only the peer-list set, so the id can name a live peer. Deleting
+        // that id would drop the row while the peer stays in memory.
+        //
+        // Release the lock before the DB write. An eviction during that write
+        // can store the peer for one more flush. The cache eviction already
+        // applies, and the next flush deletes the row.
         let (db, persistable_peers, removals) = {
             let mut state = self.state.lock().await;
             let db = state.db.clone();
@@ -291,17 +292,14 @@ impl PeerNetworkServiceInner {
                 self.peer_list.snapshot_persistable_and_take_removals();
             let mut removals = std::mem::take(&mut state.pending_db_removals);
             removals.extend(peer_list_removals);
+            // `persistable_peers` is a `Vec`. Removals are few, so scan it.
+            removals.retain(|peer_id| !persistable_peers.iter().any(|(id, _)| id == peer_id));
             (db, persistable_peers, removals)
         };
 
         let result = db
             .update_scoped(|tx| {
                 for (peer_id, peer) in persistable_peers.iter() {
-                    // A peer staged for removal must not be re-persisted from a
-                    // snapshot that predated its eviction.
-                    if removals.contains(peer_id) {
-                        continue;
-                    }
                     insert_peer_list_item(tx, peer_id, peer).map_err(PeerListServiceError::from)?;
                 }
                 for peer_id in &removals {
@@ -1629,14 +1627,18 @@ mod tests {
             None,
         );
         let peer_id = peer.peer_id;
-        // The peer is still in the cache (so the flush snapshot includes it) and
-        // also staged for removal — exactly the race where an eviction lands
-        // after the snapshot is taken but before the write. Flush must delete it,
-        // not resurrect it from the snapshot.
+        let api = peer.address.api;
+        // Evict first, then stage the delete on the service set. The peer is
+        // not in the snapshot, so flush must delete the row.
         peer_list.add_or_update_peer(peer.clone(), true);
         db.update_scoped(|tx| insert_peer_list_item(tx, &peer_id, &peer))
             .expect("db tx")
             .expect("insert peer");
+        assert!(peer_list.remove_peer_by_api_address(&api).is_some());
+        assert!(
+            !peer_list.persistable_peers().contains_key(&peer_id),
+            "an evicted peer is not in the snapshot"
+        );
         harness
             .inner
             .state
@@ -1650,7 +1652,63 @@ mod tests {
         assert!(
             db.view_eyre(|tx| Ok(tx.get::<PeerListItems>(peer_id)?.is_none()))
                 .unwrap(),
-            "a peer staged for removal must be deleted by flush and not re-inserted from the snapshot"
+            "an evicted peer staged for removal must be deleted by flush"
+        );
+    }
+
+    /// A failed flush puts the id back into the service removal set. Promotion
+    /// clears only the peer-list set, so the peer can be live in the snapshot
+    /// while that id is still staged. Flush must keep the row.
+    #[test]
+    async fn restaged_removal_keeps_the_row_of_a_peer_still_in_the_snapshot() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let db = harness.inner.state.lock().await.db.clone();
+
+        let (_mining, peer) = create_test_peer(
+            "0x4444444444444444444444444444444444444444",
+            8080,
+            true,
+            None,
+        );
+        let peer_id = peer.peer_id;
+        let gossip = peer.address.gossip;
+        peer_list.add_or_update_peer(peer.clone(), true);
+        db.update_scoped(|tx| insert_peer_list_item(tx, &peer_id, &peer))
+            .expect("db tx")
+            .expect("insert peer");
+        assert!(
+            peer_list.persistable_peers().contains_key(&peer_id),
+            "the peer is in the persistable snapshot"
+        );
+        // Same set a failed flush writes. Insert it directly.
+        harness
+            .inner
+            .state
+            .lock()
+            .await
+            .pending_db_removals
+            .insert(peer_id);
+
+        harness.inner.flush().await.expect("flush");
+
+        let stored_gossip = db
+            .view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.address.gossip
+                }))
+            })
+            .expect("read peer row");
+        assert_eq!(
+            stored_gossip,
+            Some(gossip),
+            "flush must keep the row of a live peer whose delete was only re-staged"
         );
     }
 
