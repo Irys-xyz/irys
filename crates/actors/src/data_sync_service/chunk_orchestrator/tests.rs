@@ -3739,19 +3739,55 @@ async fn body_in_ingress_survives_peer_removal_and_slot_sweep() {
     start_slot(&orch, peer);
     assert_eq!(peer_active(&orch, peer), 2);
 
-    orch.release_in_flight_peer_slots();
+    orch.remove_peer(peer);
     assert_eq!(
         peer_active(&orch, peer),
         1,
         "only the fetch still on the network is released"
     );
-
-    orch.remove_peer(peer);
     assert!(orch.body_awaiting_ingress(delivered, peer, attempt));
     assert!(matches!(
         orch.chunk_requests[&in_flight].request_state,
         ChunkRequestState::Pending
     ));
+
+    orch.release_in_flight_peer_slots();
+    assert_eq!(
+        peer_active(&orch, peer),
+        1,
+        "a requeued fetch is not released a second time"
+    );
+}
+
+/// The miner can rejoin before its manager is dropped, so the manager stays.
+/// Removal must give back the slots of the fetches it requeues, and a late
+/// result from such a fetch must not take a slot back.
+#[test_log::test(tokio::test)]
+async fn peer_removal_releases_requeued_slots_on_a_kept_manager() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let sm = packed_sm(&config, 4);
+    let mut orch = make_orchestrator(sm, &config);
+    let peer = add_assigned_peer(&mut orch, &config, 65, 9165);
+    let offsets = [PartitionChunkOffset::from(0), PartitionChunkOffset::from(1)];
+    for offset in offsets {
+        insert_requested(&mut orch, offset, peer);
+        start_slot(&orch, peer);
+    }
+    assert_eq!(peer_active(&orch, peer), 2);
+
+    orch.remove_peer(peer);
+    orch.add_peer(peer);
+    assert_eq!(peer_active(&orch, peer), 0, "requeued fetches hold no slot");
+
+    for offset in offsets {
+        assert!(orch.on_chunk_fetched(offset, peer).is_err());
+    }
+    assert_eq!(
+        peer_active(&orch, peer),
+        0,
+        "a late result releases nothing"
+    );
 }
 
 // === Assignee interval hints ===

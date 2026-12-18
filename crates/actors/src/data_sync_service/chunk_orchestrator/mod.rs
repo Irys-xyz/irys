@@ -2854,6 +2854,19 @@ impl ChunkOrchestrator {
                 ready.push(*offset);
             }
         }
+        // A slot is held while its row is `Requested` and the body is not in
+        // ingress. These rows left that state, so their slots go back now. A
+        // late result no longer matches a row and releases nothing. The
+        // manager can stay if the miner rejoins first, so the release must
+        // not wait for the manager to be dropped.
+        if !ready.is_empty()
+            && let Ok(mut managers) = self.active_sync_peers.write()
+            && let Some(manager) = managers.get_mut(&peer_addr)
+        {
+            for _ in &ready {
+                manager.release_abandoned_request();
+            }
+        }
         self.sort_in_scan_order(&mut ready);
         self.ready_offsets.extend(ready);
     }
