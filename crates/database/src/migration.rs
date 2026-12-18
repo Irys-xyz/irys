@@ -34,6 +34,8 @@ pub enum DatabaseMigrationError {
     DataTransactionsBeforeDataTreeV2,
     /// A V5 database contains block headers with version 1 ingress proofs.
     BlockHeadersWithIngressProofV1,
+    /// A V5 database contains data transaction headers this binary does not rewrite.
+    DataTransactionsBeforeCurrentHeader,
 }
 
 impl std::fmt::Display for DatabaseMigrationError {
@@ -50,6 +52,12 @@ impl std::fmt::Display for DatabaseMigrationError {
                 "The chain database contains block headers with version 1 ingress proofs. This \
                  node cannot migrate them to version 2 ingress proofs; sync from genesis on a \
                  version 2 chain using an empty data directory."
+            ),
+            Self::DataTransactionsBeforeCurrentHeader => write!(
+                formatter,
+                "The chain database contains data transactions stored before the current \
+                 transaction header layout. This node does not rewrite those header bytes; \
+                 sync from genesis using an empty data directory."
             ),
         }
     }
@@ -821,9 +829,11 @@ pub(crate) fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> ey
 /// CURRENT is acceptable: the operator may have intentionally deleted the cache database.
 /// A pre-V5 database with any confirmed data transaction is rejected before either environment
 /// is changed because its version 1 data cannot be verified against version 2 commitments.
-/// A V5 database with a non-empty proof list on any data ledger is likewise rejected before either
-/// changes. Every ledger is scanned because validators never enforced the producer rule that only
-/// Publish ledgers carry proofs.
+/// A V5 database with any data transaction is rejected for the same reason the stamp must not
+/// move: migration does not rewrite those header bytes, and a V6 stamp would make a reader use
+/// the current decoder on them. A V5 database with a non-empty proof list on any data ledger is
+/// likewise rejected before either changes. Every ledger is scanned because validators never
+/// enforced the producer rule that only Publish ledgers carry proofs.
 pub fn ensure_db_version_compatible(
     consensus: &DatabaseEnv,
     cache: &DatabaseEnv,
@@ -866,6 +876,14 @@ pub fn ensure_db_version_compatible(
         && database_contains_data_transactions(consensus)?
     {
         return Err(DatabaseMigrationError::DataTransactionsBeforeDataTreeV2.into());
+    }
+
+    // V5 header bytes are not rewritten. A V6 stamp would make a reader use the
+    // current decoder on them. Refuse before stamping either database.
+    if stored_consensus_version == Some(DatabaseVersion::V5)
+        && database_contains_data_transactions(consensus)?
+    {
+        return Err(DatabaseMigrationError::DataTransactionsBeforeCurrentHeader.into());
     }
 
     // V5 proofs use the incompatible V1 Compact shape. Validators never enforced
@@ -2603,7 +2621,7 @@ mod tests {
     }
 
     #[test]
-    fn version_five_database_with_data_transactions_opens() -> eyre::Result<()> {
+    fn version_five_database_with_data_transactions_keeps_both_stamps() -> eyre::Result<()> {
         use irys_types::{ConsensusConfig, DataTransactionHeader};
 
         let consensus_path = TempDirBuilder::new().build();
@@ -2627,19 +2645,30 @@ mod tests {
             write_tx.commit()?;
         }
 
-        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
-
-        assert!(
-            crate::tx_header_by_txid(&consensus.tx()?, &header.id)?
-                .is_some_and(|stored| stored.eq(&header))
+        // No ingress proofs. The header row alone must stop the stamp change:
+        // V5 bytes are not rewritten, and a V6 stamp would make a reader use
+        // the current decoder on them.
+        let error = crate::migration::ensure_db_version_compatible(&consensus, &cache).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<super::DatabaseMigrationError>(),
+            Some(&super::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
         );
+        assert!(
+            error.to_string().contains("data transaction"),
+            "got: {error}"
+        );
+        assert!(error.to_string().contains("empty data directory"));
         assert_eq!(
             crate::database_schema_version(&mut consensus.tx()?)?,
-            Some(DatabaseVersion::V6 as u32)
+            Some(DatabaseVersion::V5 as u32)
         );
         assert_eq!(
             crate::cache_database_schema_version(&mut cache.tx()?)?,
-            Some(DatabaseVersion::V6 as u32)
+            Some(DatabaseVersion::V5 as u32)
+        );
+        assert!(
+            crate::tx_header_by_txid(&consensus.tx()?, &header.id)?
+                .is_some_and(|stored| stored.eq(&header))
         );
         Ok(())
     }
