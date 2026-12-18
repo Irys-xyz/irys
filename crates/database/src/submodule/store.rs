@@ -3152,6 +3152,8 @@ mod tests {
             store.update(|tx| {
                 install_placement(tx, 0, 9, root, H256::repeat_byte(4), 0, 10 * 32)?;
                 install_placement(tx, 5_000, 5_000, root, H256::repeat_byte(5), 5_000, 32)?;
+                // Same size as the local placement, so both share one commitment.
+                install_placement(tx, 6_000, 6_009, root, H256::repeat_byte(6), 6_000, 10 * 32)?;
                 for i in 0..200_u32 {
                     let at = 1_000 + i * 2;
                     let byte = far_root_byte(i);
@@ -3195,13 +3197,21 @@ mod tests {
                 32,
             )?;
             assert_interval_rows(owns, interval_rows_read());
+            let same_size = store
+                .view(|tx| tx.get_data_root_infos_for_commitment(test_commitment(root, 10 * 32)))?
+                .expect("the remote placement shares the local commitment");
             assert!(
-                store
-                    .view(|tx| {
-                        tx.get_data_root_infos_for_commitment(test_commitment(root, 10 * 32))
-                    })?
-                    .is_none(),
-                "the removed local commitment must have no info"
+                same_size
+                    .0
+                    .iter()
+                    .all(|info| info.start_offset != RelativeChunkOffset(0)),
+                "the local info is gone: {same_size:?}"
+            );
+            assert!(
+                same_size.0.iter().any(|info| {
+                    info.start_offset == RelativeChunkOffset(6_000) && info.data_size == 10 * 32
+                }),
+                "the remote info remains: {same_size:?}"
             );
             let infos = store
                 .view(|tx| tx.get_data_root_infos_for_commitment(test_commitment(root, 32)))?
