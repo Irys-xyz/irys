@@ -14,11 +14,11 @@
 //! proof is those siblings and then the size witness, never the height of the
 //! stack (spec §4, §5).
 
-use crate::chunk::{chunk_boundary_hash, chunk_root, segment_siblings};
+use crate::chunk::{chunk_root, segment_siblings};
 use crate::error::{BuildError, ChunkLengthError, ProofError, SizeError};
 use crate::geometry::Geometry;
 use crate::hash::{self, chunk_leaf, node};
-use crate::range::{range_proof_hash_count, validate_segment_range};
+use crate::range::{append_in_chunk_boundaries, range_proof_hash_count, validate_segment_range};
 use crate::shape::depth;
 use crate::types::{
     ChunkKey, DataCommitment, DataPath, DataRoot, HASH_SIZE, NodeHash, SizeWitness,
@@ -636,33 +636,6 @@ fn hash_chunk_pieces(
             chunk_root(geometry, &bytes[start..end]).map_err(BuildError::from)
         })
         .collect()
-}
-
-fn append_in_chunk_boundaries(
-    geometry: &Geometry,
-    chunk_bytes: &[u8],
-    mut start: u32,
-    mut end: u32,
-    proof: &mut Vec<u8>,
-) {
-    let mut width = geometry.segments_per_chunk();
-    let mut level = 0_u32;
-    while width > 1 {
-        if start & 1 == 1 {
-            proof.extend_from_slice(
-                chunk_boundary_hash(geometry, chunk_bytes, level, start - 1).as_bytes(),
-            );
-        }
-        if end & 1 == 1 && end < width {
-            proof.extend_from_slice(
-                chunk_boundary_hash(geometry, chunk_bytes, level, end).as_bytes(),
-            );
-        }
-        start >>= 1;
-        end = end.div_ceil(2);
-        width /= 2;
-        level += 1;
-    }
 }
 
 fn append_chunk_boundaries(

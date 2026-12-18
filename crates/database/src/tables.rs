@@ -2,6 +2,7 @@ use crate::db_cache::{GlobalChunkOffset, PartitionHashes};
 use crate::metadata::MetadataKey;
 use crate::submodule::tables::{
     DataRootInfo, DataRootInfoFlags, DataRootInfos, PendingBodyMigration, TxLeafBinding,
+    TxLeafBindingFlags,
 };
 use crate::{
     db_cache::{
@@ -333,8 +334,6 @@ impl_compact_row_check_for_min_len!(
     CompactDataTxMetadata => DataTransactionMetadata::bitflag_encoded_bytes(),
     // `end` (its own flag header) and `tx_path_hash`
     TxPathInterval => PartitionChunkOffset::bitflag_encoded_bytes() + size_of::<H256>(),
-    // Two hashes. The four integers are varints and can be empty.
-    TxLeafBinding => TxLeafBinding::bitflag_encoded_bytes() + 2 * size_of::<H256>(),
     // flag header, `data_commitment` and `tx_offset` (fixed 4 bytes, read unconditionally)
     CachedChunk => CachedChunk::bitflag_encoded_bytes() + size_of::<DataCommitment>() + size_of::<TxChunkOffset>(),
 );
@@ -355,6 +354,52 @@ impl CompactRowCheck for PartitionHashes {
 impl CompactRowCheck for DataRootInfos {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
         check_compact_vec_row(buf, DataRootInfo::check_compact_row)
+    }
+}
+
+/// Layout: flag header, `ledger_id`, two 32-byte hashes, `data_size`, `prefix_size`,
+/// `metadata_format`. Each integer length lives in the flag header. A length above the
+/// integer width makes `from_compact` subtract through zero.
+impl CompactRowCheck for TxLeafBinding {
+    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
+        const LEDGER_ID_MAX_LEN: usize = size_of::<u32>();
+        const DATA_SIZE_MAX_LEN: usize = size_of::<u64>();
+        const PREFIX_SIZE_MAX_LEN: usize = size_of::<u64>();
+        const METADATA_FORMAT_MAX_LEN: usize = size_of::<u8>();
+        require_min_compact_row_len(buf, Self::bitflag_encoded_bytes())?;
+        let (flags, rest) = TxLeafBindingFlags::from(buf);
+        let ledger_id_len = usize::from(flags.ledger_id_len());
+        if ledger_id_len > LEDGER_ID_MAX_LEN {
+            return Err(format!(
+                "ledger_id length {ledger_id_len} exceeds {LEDGER_ID_MAX_LEN}"
+            ));
+        }
+        let data_size_len = usize::from(flags.data_size_len());
+        if data_size_len > DATA_SIZE_MAX_LEN {
+            return Err(format!(
+                "data_size length {data_size_len} exceeds {DATA_SIZE_MAX_LEN}"
+            ));
+        }
+        let prefix_size_len = usize::from(flags.prefix_size_len());
+        if prefix_size_len > PREFIX_SIZE_MAX_LEN {
+            return Err(format!(
+                "prefix_size length {prefix_size_len} exceeds {PREFIX_SIZE_MAX_LEN}"
+            ));
+        }
+        let metadata_format_len = usize::from(flags.metadata_format_len());
+        if metadata_format_len > METADATA_FORMAT_MAX_LEN {
+            return Err(format!(
+                "metadata_format length {metadata_format_len} exceeds {METADATA_FORMAT_MAX_LEN}"
+            ));
+        }
+        require_min_compact_row_len(
+            rest,
+            ledger_id_len
+                + 2 * size_of::<H256>()
+                + data_size_len
+                + prefix_size_len
+                + metadata_format_len,
+        )
     }
 }
 
@@ -886,6 +931,50 @@ mod compact_row_check_tests {
         assert!(PartitionHashes::decompress(&[1, 5, 1, 1, 1, 1, 1]).is_err());
         // element cut inside the hash
         assert!(PartitionHashes::decompress(&one[..one.len() - 1]).is_err());
+    }
+
+    /// A flag length above the integer width panics inside `from_compact`.
+    /// The row check must turn that into a decode error.
+    #[test]
+    fn tx_leaf_binding_overwide_flag_is_a_decode_error() {
+        use crate::submodule::tables::TxLeafBindingFlags;
+
+        let mut overwide_ledger = TxLeafBindingFlags::default();
+        overwide_ledger.set_ledger_id_len(7);
+        let mut row = overwide_ledger.into_bytes().to_vec();
+        row.extend_from_slice(&[0_u8; 16]);
+        assert!(
+            TxLeafBinding::decompress(&row).is_err(),
+            "ledger_id length 7 is above u32"
+        );
+
+        let mut overwide_size = TxLeafBindingFlags::default();
+        overwide_size.set_data_size_len(9);
+        let mut row = overwide_size.into_bytes().to_vec();
+        row.extend_from_slice(&[0_u8; 80]);
+        assert!(
+            TxLeafBinding::decompress(&row).is_err(),
+            "data_size length 9 is above u64"
+        );
+
+        let mut overwide_prefix = TxLeafBindingFlags::default();
+        overwide_prefix.set_prefix_size_len(9);
+        let mut row = overwide_prefix.into_bytes().to_vec();
+        row.extend_from_slice(&[0_u8; 80]);
+        assert!(
+            TxLeafBinding::decompress(&row).is_err(),
+            "prefix_size length 9 is above u64"
+        );
+
+        // Length 4 fits a u32, but these bytes are taken from the hash region.
+        let mut wide_ledger = TxLeafBindingFlags::default();
+        wide_ledger.set_ledger_id_len(4);
+        let mut short = wide_ledger.into_bytes().to_vec();
+        short.extend_from_slice(&[0_u8; 64]);
+        assert!(
+            TxLeafBinding::decompress(&short).is_err(),
+            "a u32 length still needs its own bytes plus both hashes"
+        );
     }
 
     #[test]

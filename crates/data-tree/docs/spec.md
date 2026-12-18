@@ -866,7 +866,9 @@ The node ledger `tx_root` uses a plain RFC 9162 tree. It does not use the generi
 Let `N` be the transaction count. For entry `i`, let `width_i = ceil(data_size_i / chunk_size)`, `start_i` be the sum of earlier widths, and `end_i = start_i + width_i`. Geometry comes from trusted consensus configuration.
 
 ```
-entry_i = tagged_hash("irys/l1/tx-root/v2/tx-entry", current 85-byte message)
+entry_i = tagged_hash("irys/l1/tx-root/v2/tx-entry",
+    be32(ledger_id) ‖ tx_id ‖ data_root ‖ be64(data_size)
+      ‖ be64(prefix_size) ‖ u8(metadata_format))
 leaf_i = tagged_hash("irys/l1/tx-root/v2/leaf",
     entry_i ‖ be64(start_i) ‖ be64(end_i))
 tx_node(left, right) = tagged_hash("irys/l1/tx-root/v2/node", left ‖ right)
@@ -875,7 +877,7 @@ tx_root = tagged_hash("irys/l1/tx-root/v2/count",
         = 32 zero bytes                                 when N = 0
 ```
 
-The inner tree uses the RFC 9162 split rule from §13.1, with `tx_node` and no pivots. The count root binds both `N` and the sum of widths. The builder rejects `N > u32::MAX`, zero `chunk_size`, zero `data_size`, and arithmetic overflow.
+The inner tree uses the RFC 9162 split rule from §13.1, with `tx_node` and no pivots. The count root binds both `N` and the sum of widths. The builder rejects `N > u32::MAX`. On each entry it rejects zero `chunk_size`, zero `data_size`, and arithmetic overflow. An empty entry list has no geometry to check, so `chunk_size` 0 is accepted and the root is 32 zero bytes.
 
 A path is leaf to root:
 

@@ -213,7 +213,7 @@ pub fn add_full_tx_path<T: DbTxMut>(
     Ok(())
 }
 
-/// Get the data identity and noted-tree claims for a tx_path hash.
+/// Get the tx-entry inputs stored for a tx_path hash.
 pub fn get_tx_leaf_binding<T: DbTx>(
     tx: &T,
     path_hash: TxPathHash,
@@ -221,7 +221,7 @@ pub fn get_tx_leaf_binding<T: DbTx>(
     Ok(tx.get::<TxLeafBindingByTxPathHash>(path_hash)?)
 }
 
-/// Store the data identity and noted-tree claims for a tx_path hash.
+/// Store the tx-entry inputs for a tx_path hash.
 pub fn add_tx_leaf_binding<T: DbTxMut>(
     tx: &T,
     path_hash: TxPathHash,

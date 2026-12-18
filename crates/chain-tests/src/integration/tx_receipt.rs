@@ -194,22 +194,22 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         ),
         wrong_geometry
     );
-    assert_eq!(submit_verified.data_root, tx.header.data_root);
-    assert_eq!(publish_verified.data_root, tx.header.data_root);
-    assert_eq!(submit_verified.prefix_size, 32);
-    assert_eq!(publish_verified.prefix_size, 32);
+    assert_eq!(submit_verified.data_root(), tx.header.data_root);
+    assert_eq!(publish_verified.data_root(), tx.header.data_root);
+    assert_eq!(submit_verified.prefix_size(), 32);
+    assert_eq!(publish_verified.prefix_size(), 32);
     let expected_block_range = 0..tx.header.data_size.div_ceil(geometry.chunk_size());
-    assert_eq!(submit_verified.block_chunk_range, expected_block_range);
+    assert_eq!(submit_verified.block_chunk_range(), expected_block_range);
     assert_eq!(
-        publish_verified.block_chunk_range,
-        submit_verified.block_chunk_range
+        publish_verified.block_chunk_range(),
+        submit_verified.block_chunk_range()
     );
     assert_eq!(
-        submit_verified.ledger_chunk_offset,
+        submit_verified.ledger_chunk_offset(),
         submit_anchor.previous_total_chunks
     );
     assert_eq!(
-        publish_verified.ledger_chunk_offset,
+        publish_verified.ledger_chunk_offset(),
         publish_anchor.previous_total_chunks
     );
     assert_eq!(submit.tx_path.as_ref(), publish.tx_path.as_ref());
@@ -351,7 +351,7 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
         )?,
         verified
     );
-    assert_eq!(verified.data_root, tx.header.data_root);
+    assert_eq!(verified.data_root(), tx.header.data_root);
 
     node.stop().await;
     Ok(())

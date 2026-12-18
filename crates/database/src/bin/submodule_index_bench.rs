@@ -1160,13 +1160,17 @@ fn rmw_root_sample(store: &SubmoduleIndex, args: &Args, i: u32) -> eyre::Result<
         return Ok(RmwRoot::Skipped(ROCKS_RMW_ROOT_SKIP));
     }
     let at = sample_offset(i.wrapping_add(4), args.data_chunks);
-    let tx_start = at / args.tx_chunks * args.tx_chunks;
-    let root = hash_at(u64::from(tx_start) + 0x1000_0000);
-    // Distinct from the indexed row and from every other sample, so
-    // the read-before-write always appends and both engines commit.
+    let place = place_tx(args, at);
+    let root = hash_at(u64::from(place.start) + 0x1000_0000);
+    // Same root and full size as the indexed row, so this is the same
+    // data_commitment. A distinct start offset appends one list element.
     let info = DataRootInfo {
-        start_offset: RelativeChunkOffset(-1),
-        data_size: indexed_data_size(args, 1).saturating_add(u64::from(i) + 1),
+        start_offset: RelativeChunkOffset(
+            i32::try_from(i.saturating_add(1))
+                .unwrap_or(i32::MAX)
+                .saturating_neg(),
+        ),
+        data_size: place.leaves.saturating_mul(CHUNK_SIZE),
         data_root: DataRoot(root),
     };
     let data_commitment =
@@ -1926,17 +1930,6 @@ fn mid_spans(chunks: u32) -> Vec<(u32, u32)> {
         at += stored;
     }
     spans
-}
-
-fn indexed_data_size(args: &Args, count: u32) -> u64 {
-    // A short tail is still the start of a max transaction, so the row records
-    // the full transaction size. The filled mode records only the chunks written.
-    let chunks = if args.workload.is_worst() {
-        MAX_DATA_TX_CHUNKS
-    } else {
-        u64::from(count)
-    };
-    chunks * CHUNK_SIZE
 }
 
 fn rewritten_data_path(args: &Args, offset: u32) -> Vec<u8> {
@@ -3565,6 +3558,68 @@ VmHWM:\t   8600000 kB
         assert_eq!(after.data_size, before.data_size);
         assert_eq!(after.data_root.0, before.data_root.0);
         assert_eq!(after.tx_start_offset, before.tx_start_offset);
+        Ok(())
+    }
+
+    #[test]
+    fn rmw_root_on_mdbx_appends_one_info_for_the_indexed_root() -> eyre::Result<()> {
+        use irys_database::IrysDatabaseArgs as _;
+        use irys_database::submodule::SubmoduleStore as _;
+        use irys_types::DbSyncMode;
+        use reth_db::mdbx::DatabaseArguments;
+
+        let args = parse(&[
+            "--dir",
+            "index-bench",
+            "--chunks",
+            "4",
+            "--small-txs",
+            "2",
+            "--engine",
+            "mdbx",
+            "--reads",
+            "1",
+            "--batch",
+            "4",
+        ])?;
+        let dir = irys_testing_utils::TempDirBuilder::new()
+            .prefix("index_bench_rmw_root_mdbx")
+            .build();
+        let path = dir.path().join("mdbx");
+        std::fs::create_dir_all(&path)?;
+        let store = SubmoduleIndex::open_mdbx(
+            &path,
+            DatabaseArguments::irys_default(DbSyncMode::Durable)?
+                .with_geometry_max_size(Some(1 << 26)),
+        )?;
+        write_tx_index(&store, &args, 8)?;
+        let at = sample_offset(4, args.data_chunks);
+        let place = place_tx(&args, at);
+        let root = hash_at(u64::from(place.start) + 0x1000_0000);
+        let data_size = place.leaves.saturating_mul(super::CHUNK_SIZE);
+        let commitment = irys_types::data_tree::data_commitment(
+            &Geometry::MAINNET,
+            irys_types::DataRoot(root),
+            data_size,
+        );
+        let before = store
+            .view(|tx| tx.get_data_root_infos_for_commitment(commitment))?
+            .expect("indexed infos");
+        assert_eq!(before.0.len(), 1);
+        assert_eq!(before.0[0].data_root.0, root);
+        assert_eq!(before.0[0].data_size, data_size);
+        let outcome = super::rmw_root_sample(&store, &args, 0)?;
+        assert!(matches!(outcome, super::RmwRoot::Wrote));
+        let after = store
+            .view(|tx| tx.get_data_root_infos_for_commitment(commitment))?
+            .expect("infos after append");
+        assert_eq!(after.0.len(), before.0.len() + 1);
+        assert!(
+            after
+                .0
+                .iter()
+                .all(|info| info.data_root.0 == root && info.data_size == data_size)
+        );
         Ok(())
     }
 

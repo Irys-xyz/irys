@@ -9738,8 +9738,9 @@ impl StorageModule {
                 }
                 // Because each submodule index receives a copy of the path, we need to clone it
                 tx.add_full_tx_path(tx_path_hash, tx_path.clone())?;
-                // Keep the trusted leaf inputs with the stored path. A read
-                // rebuilds the leaf before it uses the data tree root.
+                // Keep the tx-entry inputs with the stored path. A read rebuilds
+                // the tx-entry hash and compares the storage key. It does not
+                // walk the path.
                 tx.add_tx_leaf_binding(tx_path_hash, &binding, &geometry)?;
                 if let Some(range) = interval.intersection(&partition_overlap) {
                     // Only the same commitment may replay live coverage. Data paths stay.

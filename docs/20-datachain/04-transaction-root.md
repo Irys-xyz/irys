@@ -142,7 +142,7 @@ path does not contain its leaf. A path store therefore uses this key:
 SHA-256(tx_entry_hash || wire_path)
 ```
 
-The V5 submodule record stores the inputs of one tx entry:
+The submodule tx-entry record stores the inputs of one tx entry:
 
 - `ledger_id`
 - `tx_id`
