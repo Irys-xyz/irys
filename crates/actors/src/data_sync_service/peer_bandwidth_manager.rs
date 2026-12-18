@@ -92,6 +92,23 @@ impl PeerBandwidthManager {
         self.peer_stats.reset_endpoint_health();
     }
 
+    /// One slow sample and ten mebibytes two seconds ago. The byte window
+    /// then reports throughput, and the latency sample lowers health.
+    #[cfg(test)]
+    pub fn seed_previous_endpoint_throughput(&mut self) {
+        use std::time::{Duration, Instant};
+
+        self.peer_stats
+            .completion_time_samples
+            .push(Duration::from_secs(2));
+        let then = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .expect("the monotonic clock has been running for two seconds");
+        self.peer_stats
+            .bandwidth_window
+            .add_bytes_at(10 * 1024 * 1024, then);
+    }
+
     /// Get max concurrency (upper bound)
     pub fn max_concurrency(&self) -> usize {
         self.peer_stats.max_concurrency as usize

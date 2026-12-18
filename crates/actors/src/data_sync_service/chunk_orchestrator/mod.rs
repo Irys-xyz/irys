@@ -26,7 +26,10 @@ use irys_types::{
 use nodit::interval::ii;
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tracing::{Instrument as _, debug, warn};
@@ -197,10 +200,17 @@ pub struct ChunkRequest {
     /// A response is checked against this snapshot, while the live placement
     /// is read only to decide whether a reorg moved it.
     pub(super) expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
-    /// API this `Requested` attempt was sent to. A result from another API
-    /// belongs to a retired endpoint.
+    /// API this attempt was sent to. A later result is matched by
+    /// [`Self::attempt_id`], because this API can be selected again.
     pub(super) fetch_api: Option<std::net::SocketAddr>,
+    /// Set when the attempt is dispatched. Cleared when it is retired.
+    /// `None` matches no result.
+    pub(super) attempt_id: Option<u64>,
 }
+
+/// Next identity for a chunk fetch. Zero is never issued, so a result that
+/// carries zero cannot match a live attempt.
+static NEXT_CHUNK_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 /// Result of one local-cache attempt for the offset `dispatch_next` popped.
 enum LocalCacheStep {
@@ -436,6 +446,21 @@ impl ChunkOrchestrator {
     #[cfg(test)]
     pub(crate) fn queue_pending_for_test(&mut self, offset: PartitionChunkOffset) {
         self.enqueue_pending(offset, Instant::now(), false);
+    }
+
+    /// Put a pending offset at the front of the ready queue so the next
+    /// dispatch selects it. An offset that is not pending is left alone.
+    #[cfg(test)]
+    pub(crate) fn promote_ready_for_test(&mut self, offset: PartitionChunkOffset) {
+        let pending = self
+            .chunk_requests
+            .get(&offset)
+            .is_some_and(|request| matches!(request.request_state, ChunkRequestState::Pending));
+        if !pending {
+            return;
+        }
+        self.ready_offsets.retain(|queued| *queued != offset);
+        self.ready_offsets.push_front(offset);
     }
 
     /// Allocation of the fetcher this orchestrator dispatches with.
@@ -1308,6 +1333,7 @@ impl ChunkOrchestrator {
             body_in_ingress: false,
             expected_placement: None,
             fetch_api: None,
+            attempt_id: None,
         });
         if at_front {
             self.ready_offsets.push_front(chunk_offset);
@@ -2282,6 +2308,8 @@ impl ChunkOrchestrator {
         request.body_in_ingress = false;
         request.expected_placement = expected_placement;
         request.fetch_api = Some(api_addr);
+        let attempt = NEXT_CHUNK_ATTEMPT.fetch_add(1, Ordering::Relaxed);
+        request.attempt_id = Some(attempt);
 
         let chunk_fetcher = self.chunk_fetcher.clone();
         let tx = self.service_senders.data_sync.clone();
@@ -2324,6 +2352,7 @@ impl ChunkOrchestrator {
                             chunk_offset,
                             peer_address: peer_addr,
                             api: api_addr,
+                            attempt,
                             chunk,
                         }
                     }
@@ -2343,6 +2372,7 @@ impl ChunkOrchestrator {
                             chunk_offset,
                             peer_addr,
                             api: api_addr,
+                            attempt,
                             failure_kind,
                         }
                     }
@@ -2843,43 +2873,52 @@ impl ChunkOrchestrator {
         }
     }
 
-    /// True when this offset's in-flight fetch was sent to a different API.
-    /// The result must not change slots, exclusions, or peer health.
-    pub(super) fn fetch_is_retired(
-        &self,
-        chunk_offset: PartitionChunkOffset,
-        api: std::net::SocketAddr,
-    ) -> bool {
+    /// True when `attempt` is the dispatch still in `Requested` at this offset.
+    /// A cleared id matches nothing, so a retired attempt cannot move slots.
+    pub(super) fn attempt_matches(&self, chunk_offset: PartitionChunkOffset, attempt: u64) -> bool {
         self.chunk_requests
             .get(&chunk_offset)
-            .is_some_and(|request| request.fetch_api.is_some_and(|fetched| fetched != api))
+            .is_some_and(|request| {
+                request.attempt_id == Some(attempt)
+                    && matches!(request.request_state, ChunkRequestState::Requested(..))
+            })
     }
 
-    /// The miner's API changed. Drop its exclusions, release fetches that were
-    /// still aimed at the previous API, and put those offsets back on the queue.
-    /// A fetch already sent to `new_api`, and a body already in ingress, stay.
-    pub(super) fn retire_fetch_endpoint(
+    /// The miner changed API, or its manager is about to disappear (`new_api`
+    /// is `None`). Drop its exclusions. Release fetches that are not already
+    /// aimed at `new_api`, and queue those offsets again. A body already in
+    /// ingress keeps its `Requested` row so the result can still find it, but
+    /// the attempt id is cleared: the result must not credit or blame whoever
+    /// serves the address next, and it must not free a later slot.
+    pub(super) fn retire_outstanding_attempts(
         &mut self,
         miner: IrysAddress,
-        new_api: std::net::SocketAddr,
+        new_api: Option<std::net::SocketAddr>,
     ) {
         let now = Instant::now();
         let mut release = 0_usize;
         let mut ready = Vec::new();
         for (offset, request) in &mut self.chunk_requests {
             request.excluded.remove(&miner);
-            let retired = matches!(
+            let aimed_here = matches!(
                 request.request_state,
                 ChunkRequestState::Requested(addr, _) if addr == miner
-            ) && !request.body_in_ingress
-                && request.fetch_api != Some(new_api);
-            if retired {
-                request.request_state = ChunkRequestState::Pending;
-                request.ready_since = now;
-                request.fetch_api = None;
-                release += 1;
-                ready.push(*offset);
+            );
+            if !aimed_here {
+                continue;
             }
+            if new_api.is_some_and(|api| request.fetch_api == Some(api)) {
+                continue;
+            }
+            request.attempt_id = None;
+            request.fetch_api = None;
+            if request.body_in_ingress {
+                continue;
+            }
+            request.request_state = ChunkRequestState::Pending;
+            request.ready_since = now;
+            release += 1;
+            ready.push(*offset);
         }
         if release > 0
             && let Ok(mut managers) = self.active_sync_peers.write()

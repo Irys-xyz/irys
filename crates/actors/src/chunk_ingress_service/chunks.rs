@@ -10091,8 +10091,8 @@ mod tests {
     /// error with replay enabled. The resend is a duplicate: it fills the
     /// recovered module and does not broadcast or schedule again.
     #[tokio::test]
-    async fn fresh_cache_commit_broadcasts_once_when_its_only_module_lookup_fails(
-    ) -> eyre::Result<()> {
+    async fn fresh_cache_commit_broadcasts_once_when_its_only_module_lookup_fails()
+    -> eyre::Result<()> {
         use irys_types::PartitionChunkOffset;
 
         let tmp = irys_testing_utils::utils::TempDirBuilder::new()

@@ -184,12 +184,13 @@ impl PeerStats {
         self.total_failures += 1;
     }
 
-    /// The miner moved to another API. Failure streak and latency samples
-    /// belong to the endpoint that left. In-flight slots stay as they are:
-    /// the caller releases only the fetches that were still aimed at the old API.
+    /// The miner moved to another API. Failure streak, latency, and the byte
+    /// window belong to the endpoint that left. In-flight slots stay as they
+    /// are: the caller releases only the fetches still aimed at the old API.
     pub fn reset_endpoint_health(&mut self) {
         self.consecutive_failures = 0;
         self.completion_time_samples = CircularBuffer::new(50);
+        self.bandwidth_window = BandwidthWindow::new(Duration::from_secs(300));
     }
 
     /// Validation or ingress rejected a body this peer delivered. Its slot was
