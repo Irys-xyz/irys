@@ -385,6 +385,7 @@ mod tests {
     };
     use alloy_primitives::{B256, Signature};
     use pretty_assertions::assert_eq;
+    use proptest::prelude::{BoxedStrategy, Strategy as _, any};
     use reth_codecs::Compact as _;
     use serde_json::Value;
     use static_assertions::assert_not_impl_any;
@@ -1265,11 +1266,281 @@ mod tests {
         IrysAddress::from(<[u8; 20]>::try_from(bytes.as_slice()).unwrap())
     }
 
+    // `Arbitrary` for `U256` and `H256` ignores its input and reads the thread
+    // RNG. A failed case then cannot shrink or replay.
+    fn arb_bytes32() -> BoxedStrategy<[u8; 32]> {
+        proptest::array::uniform32(any::<u8>()).boxed()
+    }
+
+    fn arb_h256() -> BoxedStrategy<H256> {
+        arb_bytes32().prop_map(H256).boxed()
+    }
+
+    fn arb_u256() -> BoxedStrategy<U256> {
+        arb_bytes32().prop_map(U256::from_be_bytes).boxed()
+    }
+
+    fn arb_address() -> BoxedStrategy<IrysAddress> {
+        proptest::array::uniform20(any::<u8>())
+            .prop_map(IrysAddress::from)
+            .boxed()
+    }
+
+    fn arb_timestamp() -> BoxedStrategy<UnixTimestampMs> {
+        any::<u128>().prop_map(UnixTimestampMs::from_millis).boxed()
+    }
+
+    fn arb_signature() -> BoxedStrategy<IrysSignature> {
+        (arb_bytes32(), arb_bytes32(), any::<bool>())
+            .prop_map(|(r, s, parity)| {
+                Signature::new(
+                    alloy_primitives::U256::from_be_bytes(r),
+                    alloy_primitives::U256::from_be_bytes(s),
+                    parity,
+                )
+                .into()
+            })
+            .boxed()
+    }
+
+    fn arb_base64() -> BoxedStrategy<Base64> {
+        proptest::collection::vec(any::<u8>(), 0..32)
+            .prop_map(Base64)
+            .boxed()
+    }
+
+    fn arb_h256_list() -> BoxedStrategy<H256List> {
+        // Empty and a few entries cover the length prefix.
+        proptest::collection::vec(arb_h256(), 0..4)
+            .prop_map(H256List)
+            .boxed()
+    }
+
+    fn arb_price() -> BoxedStrategy<IrysTokenPrice> {
+        arb_u256().prop_map(IrysTokenPrice::new).boxed()
+    }
+
+    fn arb_proof() -> BoxedStrategy<BlockIngressProof> {
+        (
+            arb_signature(),
+            any::<u32>(),
+            any::<u32>(),
+            arb_h256(),
+            arb_h256(),
+        )
+            .prop_map(
+                |(signature, chunk_start, chunk_end, ingress_root, anchor)| {
+                    BlockIngressProof::V2(BlockIngressProofV2 {
+                        signature,
+                        chunk_start,
+                        chunk_end,
+                        ingress_root: IngressRoot(ingress_root),
+                        anchor,
+                    })
+                },
+            )
+            .boxed()
+    }
+
+    fn arb_proof_groups() -> BoxedStrategy<IngressProofsList> {
+        proptest::collection::vec(proptest::collection::vec(arb_proof(), 0..3), 0..3)
+            .prop_map(IngressProofsList)
+            .boxed()
+    }
+
+    fn arb_poa() -> BoxedStrategy<PoaData> {
+        (
+            any::<u32>(),
+            arb_h256(),
+            proptest::option::of(arb_base64()),
+            any::<Option<u32>>(),
+            proptest::option::of(arb_base64()),
+            proptest::option::of(arb_base64()),
+        )
+            .prop_map(
+                |(partition_chunk_offset, partition_hash, chunk, ledger_id, tx_path, data_path)| {
+                    PoaData {
+                        partition_chunk_offset,
+                        partition_hash,
+                        chunk,
+                        ledger_id,
+                        tx_path,
+                        data_path,
+                    }
+                },
+            )
+            .boxed()
+    }
+
+    fn arb_vdf() -> BoxedStrategy<VDFLimiterInfo> {
+        (
+            arb_h256(),
+            any::<u64>(),
+            arb_h256(),
+            arb_h256(),
+            arb_h256(),
+            arb_h256_list(),
+            arb_h256_list(),
+            any::<Option<u64>>(),
+            any::<Option<u64>>(),
+        )
+            .prop_map(
+                |(
+                    output,
+                    global_step_number,
+                    seed,
+                    next_seed,
+                    prev_output,
+                    last_step_checkpoints,
+                    steps,
+                    vdf_difficulty,
+                    next_vdf_difficulty,
+                )| {
+                    VDFLimiterInfo {
+                        output,
+                        global_step_number,
+                        seed,
+                        next_seed,
+                        prev_output,
+                        last_step_checkpoints,
+                        steps,
+                        vdf_difficulty,
+                        next_vdf_difficulty,
+                    }
+                },
+            )
+            .boxed()
+    }
+
+    fn arb_system_ledger() -> BoxedStrategy<SystemTransactionLedger> {
+        (any::<u32>(), arb_h256_list())
+            .prop_map(|(ledger_id, tx_ids)| SystemTransactionLedger { ledger_id, tx_ids })
+            .boxed()
+    }
+
+    fn arb_data_ledger() -> BoxedStrategy<DataTransactionLedger> {
+        (
+            any::<u32>(),
+            arb_h256(),
+            arb_h256_list(),
+            any::<u64>(),
+            any::<Option<u64>>(),
+            proptest::option::of(arb_proof_groups()),
+            any::<Option<u8>>(),
+        )
+            .prop_map(
+                |(
+                    ledger_id,
+                    tx_root,
+                    tx_ids,
+                    total_chunks,
+                    expires,
+                    proofs,
+                    required_proof_count,
+                )| {
+                    DataTransactionLedger {
+                        ledger_id,
+                        tx_root,
+                        tx_ids,
+                        total_chunks,
+                        expires,
+                        proofs,
+                        required_proof_count,
+                    }
+                },
+            )
+            .boxed()
+    }
+
+    fn arb_header() -> BoxedStrategy<IrysBlockHeaderV1> {
+        let identity = (
+            arb_h256(),
+            arb_signature(),
+            any::<u64>(),
+            arb_u256(),
+            arb_u256(),
+            arb_h256(),
+            arb_timestamp(),
+            arb_h256(),
+            arb_h256(),
+            arb_h256(),
+        );
+        let links = (
+            arb_h256(),
+            arb_u256(),
+            arb_poa(),
+            arb_address(),
+            arb_u256(),
+            arb_address(),
+            arb_timestamp(),
+            proptest::collection::vec(arb_system_ledger(), 0..3),
+            proptest::collection::vec(arb_data_ledger(), 0..3),
+            arb_bytes32().prop_map(B256::from),
+        );
+        let state = (arb_vdf(), arb_price(), arb_price(), arb_u256());
+        (identity, links, state)
+            .prop_map(
+                |(
+                    (
+                        block_hash,
+                        signature,
+                        height,
+                        diff,
+                        cumulative_diff,
+                        solution_hash,
+                        last_diff_timestamp,
+                        previous_solution_hash,
+                        last_epoch_hash,
+                        chunk_hash,
+                    ),
+                    (
+                        previous_block_hash,
+                        previous_cumulative_diff,
+                        poa,
+                        reward_address,
+                        reward_amount,
+                        miner_address,
+                        timestamp,
+                        system_ledgers,
+                        data_ledgers,
+                        evm_block_hash,
+                    ),
+                    (vdf_limiter_info, oracle_irys_price, ema_irys_price, treasury),
+                )| {
+                    IrysBlockHeaderV1 {
+                        block_hash,
+                        signature,
+                        height,
+                        diff,
+                        cumulative_diff,
+                        solution_hash,
+                        last_diff_timestamp,
+                        previous_solution_hash,
+                        last_epoch_hash,
+                        chunk_hash,
+                        previous_block_hash,
+                        previous_cumulative_diff,
+                        poa,
+                        reward_address,
+                        reward_amount,
+                        miner_address,
+                        timestamp,
+                        system_ledgers,
+                        data_ledgers,
+                        evm_block_hash,
+                        vdf_limiter_info,
+                        oracle_irys_price,
+                        ema_irys_price,
+                        treasury,
+                    }
+                },
+            )
+            .boxed()
+    }
+
     proptest::proptest! {
         #[test]
-        fn codecs_keep_every_field(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..4096)) {
-            let mut input = arbitrary::Unstructured::new(&bytes);
-            let header: IrysBlockHeaderV1 = arbitrary::Arbitrary::arbitrary(&mut input).unwrap();
+        fn codecs_keep_every_field(header in arb_header()) {
             assert_codecs_keep_the_hash(&IrysBlockHeader::V2(header));
         }
     }
