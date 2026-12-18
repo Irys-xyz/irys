@@ -207,13 +207,11 @@ pub(crate) struct PublishCoverageInput {
 impl PublishCoverageInput {
     pub(crate) fn select(
         &self,
-        chunk_size: u64,
         geometry: &irys_types::data_tree::Geometry,
     ) -> Option<Vec<IngressProof>> {
         select_coverage(
             &self.candidates,
             &self.coverage_tx,
-            chunk_size,
             self.max_proofs_per_tx,
             self.max_proofs_per_signer,
             geometry,
@@ -399,7 +397,6 @@ fn group_for<'a>(proofs: &'a [IngressProof], tx_index: usize) -> IngressProofGro
 pub(crate) fn select_coverage(
     candidates: &[(IngressProof, IrysAddress)],
     tx: &CoverageTx,
-    chunk_size: u64,
     max_proofs_per_tx: usize,
     max_proofs_per_signer: usize,
     geometry: &irys_types::data_tree::Geometry,
@@ -407,7 +404,9 @@ pub(crate) fn select_coverage(
     if max_proofs_per_tx == 0 {
         return None;
     }
-    if chunk_size == 0 || max_proofs_per_signer == 0 || candidates.is_empty() {
+    // Geometry::new rejects a zero chunk size, so the value is at least 1.
+    let chunk_size = geometry.chunk_size();
+    if max_proofs_per_signer == 0 || candidates.is_empty() {
         return None;
     }
 
@@ -598,23 +597,26 @@ mod tests {
     const CHUNK_COUNT: u32 = 10;
     const CHUNK_SIZE: u64 = 1;
 
+    fn selection_geometry() -> irys_types::data_tree::Geometry {
+        irys_types::data_tree::Geometry::new(1, 1).expect("chunk size 1 and one segment is valid")
+    }
+
     fn select_coverage(
         candidates: &[(IngressProof, IrysAddress)],
         txs: &[CoverageTx],
-        chunk_size: u64,
         max_proofs: usize,
         max_proofs_per_signer: usize,
     ) -> Option<(Vec<IngressProof>, Vec<usize>)> {
+        let geometry = selection_geometry();
         let mut selected = Vec::new();
         let mut tx_indices = Vec::new();
         for (tx_index, tx) in txs.iter().enumerate() {
             let Some(proofs) = select_single_coverage(
                 candidates,
                 tx,
-                chunk_size,
                 max_proofs,
                 max_proofs_per_signer,
-                &irys_types::data_tree::Geometry::TESTING,
+                &geometry,
             ) else {
                 continue;
             };
@@ -762,11 +764,36 @@ mod tests {
             coverage_tx(2, 30, 1, vec![1], vec![assignees(&[3])]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, 80, 8).unwrap();
 
         assert_eq!(selected, vec![proof_for_tx(2, 0, 10, 1)]);
         assert_eq!(tx_indices, vec![1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
+    }
+
+    #[test]
+    fn same_range_keeps_the_smaller_proof_id() {
+        let geometry = selection_geometry();
+        let first = proof(0, 10, 1);
+        let second = proof(0, 10, 2);
+        let (smaller, larger) = if first.id(&geometry) < second.id(&geometry) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let tx = coverage_tx(1, 0, 1, vec![1], vec![assignees(&[1])]);
+        for order in [
+            vec![smaller.clone(), larger.clone()],
+            vec![larger, smaller.clone()],
+        ] {
+            let candidates = order
+                .into_iter()
+                .map(|proof| (proof, address(1)))
+                .collect::<Vec<_>>();
+            let (selected, _) = select_coverage(&candidates, std::slice::from_ref(&tx), 80, 8)
+                .expect("one proof covers the range");
+            assert_eq!(selected, vec![smaller.clone()]);
+        }
     }
 
     #[test]
@@ -779,7 +806,7 @@ mod tests {
         ];
         let txs = vec![coverage_tx(1, 0, 3, vec![0], vec![BTreeSet::new()])];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, 80, 8).unwrap();
 
         assert_eq!(selected.len(), 4);
         assert_eq!(tx_indices, vec![0]);
@@ -790,8 +817,7 @@ mod tests {
     fn per_signer_cap_keeps_the_widest_range_first() {
         let candidates = vec![candidate(1, 0, 1, 1), candidate(1, 0, 10, 2)];
         let txs = vec![coverage_tx(1, 0, 1, vec![0], vec![BTreeSet::new()])];
-        let (selected, tx_indices) =
-            select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 1).expect("coverage");
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, 80, 1).expect("coverage");
         assert_eq!(selected, vec![proof(0, 10, 2)]);
         assert_eq!(tx_indices, vec![0]);
     }
@@ -828,8 +854,7 @@ mod tests {
             candidate(2, 4, 10, 3),
         ];
         let txs = vec![two_segment_priority_tx(3)];
-        let (selected, _) =
-            select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).expect("coverage");
+        let (selected, _) = select_coverage(&candidates, &txs, 80, 8).expect("coverage");
         assert!(selected.contains(&proof(4, 10, 3)));
         assert!(!selected.contains(&proof(0, 7, 2)));
     }
@@ -845,8 +870,7 @@ mod tests {
             (proof(0, 10, 3), signers[1]),
         ];
         let (selected, _) =
-            select_coverage(&candidates, std::slice::from_ref(&tx), CHUNK_SIZE, 80, 8)
-                .expect("coverage");
+            select_coverage(&candidates, std::slice::from_ref(&tx), 80, 8).expect("coverage");
         assert!(selected.contains(&proof(0, 10, 3)));
         assert!(!selected.contains(&proof(4, 10, 2)));
     }
@@ -858,8 +882,7 @@ mod tests {
         signers.sort_by_key(|signer| ingress_proof_credit_order_key(*signer, tx.tx_id));
         let candidates = vec![(proof(0, 10, 1), signers[1]), (proof(0, 10, 2), signers[0])];
         let (selected, _) =
-            select_coverage(&candidates, std::slice::from_ref(&tx), CHUNK_SIZE, 80, 8)
-                .expect("coverage");
+            select_coverage(&candidates, std::slice::from_ref(&tx), 80, 8).expect("coverage");
         assert_eq!(selected_signers(&selected, &candidates), vec![signers[0]]);
     }
 
@@ -921,10 +944,9 @@ mod tests {
             (1..=110)
                 .map(|marker| n10_publish_group(marker, 2))
                 .collect(),
-            CHUNK_SIZE,
             usize::MAX,
             2_200,
-            &irys_types::data_tree::Geometry::TESTING,
+            &selection_geometry(),
         )
         .expect("two-slot publish selection");
         let proof_group_sizes =
@@ -936,14 +958,9 @@ mod tests {
             .map(|marker| n10_publish_group(marker, 3))
             .collect::<Vec<_>>();
         groups.push(n10_publish_group(100, 1));
-        let three_slot = select_publish_coverage_groups(
-            groups,
-            CHUNK_SIZE,
-            usize::MAX,
-            2_200,
-            &irys_types::data_tree::Geometry::TESTING,
-        )
-        .expect("three-slot publish selection");
+        let three_slot =
+            select_publish_coverage_groups(groups, usize::MAX, 2_200, &selection_geometry())
+                .expect("three-slot publish selection");
         assert_eq!(three_slot.txs.len(), 74);
         // The last tx has one slot, so its group has another size.
         let mut expected_sizes = vec![30; 73];
@@ -990,7 +1007,7 @@ mod tests {
             coverage_tx(2, 5, 1, vec![1, 1], vec![assignees(&[2]), assignees(&[3])]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, 80, 8).unwrap();
 
         assert_eq!(
             selected,
@@ -1012,7 +1029,7 @@ mod tests {
             coverage_tx(2, 0, 1, vec![0], vec![BTreeSet::new()]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, 80, 8).unwrap();
 
         assert_eq!(tx_indices, vec![1]);
         assert_valid_selection(&selected, &tx_indices, &candidates, &txs);
@@ -1026,7 +1043,7 @@ mod tests {
             coverage_tx(2, 30, 1, vec![1], vec![assignees(&[3])]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, 80, 8).unwrap();
 
         assert_eq!(selected, vec![proof_for_tx(2, 0, 10, 1)]);
         assert_eq!(tx_indices, vec![1]);
@@ -1054,7 +1071,7 @@ mod tests {
         );
         assert_eq!(tx.slot_ranges.len(), 2);
 
-        let selected = select_coverage(&candidates, std::slice::from_ref(&tx), CHUNK_SIZE, 80, 8);
+        let selected = select_coverage(&candidates, std::slice::from_ref(&tx), 80, 8);
         let Some((selected, tx_indices)) = selected else {
             assert!(!promotable);
             return;
@@ -1068,16 +1085,7 @@ mod tests {
             &candidates,
             std::slice::from_ref(&tx),
         );
-        assert!(
-            select_coverage(
-                &candidates[..1],
-                std::slice::from_ref(&tx),
-                CHUNK_SIZE,
-                80,
-                8,
-            )
-            .is_none()
-        );
+        assert!(select_coverage(&candidates[..1], std::slice::from_ref(&tx), 80, 8).is_none());
     }
 
     #[test]
@@ -1088,13 +1096,12 @@ mod tests {
             coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
         ];
 
-        let (all_proofs, all_tx_indices) =
-            select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8).unwrap();
+        let (all_proofs, all_tx_indices) = select_coverage(&candidates, &txs, 80, 8).unwrap();
         assert_eq!(all_tx_indices, vec![0, 1]);
         assert_eq!(all_proofs.len(), 2);
 
         let (limited_proofs, limited_tx_indices) =
-            select_coverage(&candidates, &txs[..1], CHUNK_SIZE, 80, 8).unwrap();
+            select_coverage(&candidates, &txs[..1], 80, 8).unwrap();
         assert_eq!(limited_tx_indices, vec![0]);
         assert_eq!(limited_proofs, vec![proof(0, 10, 1)]);
         assert_valid_selection(&limited_proofs, &limited_tx_indices, &candidates, &txs);
@@ -1113,7 +1120,7 @@ mod tests {
             coverage_tx(2, 0, 1, vec![0], vec![BTreeSet::new()]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 2, 8).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, 2, 8).unwrap();
 
         assert_eq!(selected, vec![proof_for_tx(2, 0, 10, 4)]);
         assert_eq!(tx_indices, vec![1]);
@@ -1128,7 +1135,7 @@ mod tests {
             coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 2, 8).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, 2, 8).unwrap();
 
         assert_eq!(selected, vec![proof(0, 10, 1), proof_for_tx(2, 0, 10, 2)]);
         assert_eq!(tx_indices, vec![0, 1]);
@@ -1143,7 +1150,7 @@ mod tests {
             coverage_tx(2, 0, 1, vec![1], vec![assignees(&[2])]),
         ];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 1, 8).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, 1, 8).unwrap();
 
         assert_eq!(selected, vec![proof(0, 10, 1)]);
         assert_eq!(tx_indices, vec![0]);
@@ -1162,7 +1169,7 @@ mod tests {
         ];
         let txs = vec![coverage_tx(1, 0, 1, vec![0], vec![BTreeSet::new()])];
 
-        let (selected, tx_indices) = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 3).unwrap();
+        let (selected, tx_indices) = select_coverage(&candidates, &txs, 80, 3).unwrap();
         let signers = selected_signers(&selected, &candidates);
 
         assert_eq!(
@@ -1216,7 +1223,7 @@ mod tests {
                 vec![BTreeSet::new()],
             )];
 
-            let selected = select_coverage(&candidates, &txs, CHUNK_SIZE, 80, 8);
+            let selected = select_coverage(&candidates, &txs, 80, 8);
             if candidate_count + 1 < required_count {
                 return Ok(());
             }

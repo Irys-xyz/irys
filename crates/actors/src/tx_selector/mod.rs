@@ -950,7 +950,6 @@ struct PublishCoverageSelection {
 
 fn select_publish_coverage_groups(
     coverage_groups: Vec<PublishCoverageGroup>,
-    chunk_size: u64,
     publish_cap: usize,
     max_proofs_per_block: usize,
     geometry: &irys_types::data_tree::Geometry,
@@ -971,7 +970,7 @@ fn select_publish_coverage_groups(
             );
             break;
         }
-        let Some(proofs) = group.input.select(chunk_size, geometry) else {
+        let Some(proofs) = group.input.select(geometry) else {
             continue;
         };
         if !try_reserve_ingress_proof_group(
@@ -1251,7 +1250,6 @@ async fn get_publish_txs_and_proofs(
 
         select_publish_coverage_groups(
             coverage_groups,
-            ctx.config.consensus.chunk_size,
             publish_cap,
             max_proofs_per_block,
             &ctx.config.data_tree_geometry(),
