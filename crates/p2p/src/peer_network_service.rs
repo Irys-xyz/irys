@@ -1706,6 +1706,90 @@ mod tests {
         );
     }
 
+    /// A demoted row stays out of the persistent cache until the new key is
+    /// staked. Score bumps and a same-key refresh do not put it back.
+    /// An ordinary unstaked peer still promotes; that path is
+    /// `test_staked_unstaked_peer_flush_behavior`.
+    #[test]
+    async fn score_does_not_restore_a_demoted_row() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let (_old_mining, mut peer) = create_test_peer(
+            "0x1111111111111111111111111111111111111111",
+            8080,
+            true,
+            None,
+        );
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer.clone(), true);
+        harness.inner.flush().await.expect("flush");
+
+        let new_mining = IrysAddress::from([9_u8; 20]);
+        peer.mining_address = new_mining;
+        peer_list.add_or_update_peer(peer.clone(), false);
+        harness
+            .inner
+            .flush()
+            .await
+            .expect("flush deletes the old persistent row");
+
+        peer_list.add_or_update_peer(peer.clone(), false);
+        for _ in 0..30 {
+            peer_list.increase_peer_score(&new_mining, ScoreIncreaseReason::Online);
+        }
+
+        assert!(
+            peer_list.temporary_peers().contains(&peer_id),
+            "score must not move a demoted row back to the persistent cache"
+        );
+        assert!(
+            !peer_list.persistable_peers().contains_key(&peer_id),
+            "a demoted row is stored again only when the new key is staked"
+        );
+
+        harness
+            .inner
+            .flush()
+            .await
+            .expect("flush after the score threshold");
+        let db = harness.inner.state.lock().await.db.clone();
+        let stored_mining = db
+            .view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.mining_address
+                }))
+            })
+            .expect("read peer row");
+        assert_eq!(
+            stored_mining, None,
+            "flush must not store the unstaked key after the score threshold"
+        );
+
+        let reloaded = build_peer_list(&harness.config, &db);
+        assert!(
+            reloaded.peer_by_id(&peer_id).is_none(),
+            "restart must not load the demoted row as a peer"
+        );
+
+        peer_list.add_or_update_peer(peer, true);
+        harness.inner.flush().await.expect("flush after the stake");
+        let stored_after_stake = db
+            .view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.mining_address
+                }))
+            })
+            .expect("read peer row after stake");
+        assert_eq!(stored_after_stake, Some(Some(new_mining)));
+    }
+
     #[test]
     async fn flush_deletes_v1_row_orphaned_when_loading_the_same_gossip_socket() {
         use irys_database::reth_db::transaction::DbTx as _;

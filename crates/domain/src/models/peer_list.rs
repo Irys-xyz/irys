@@ -58,6 +58,10 @@ pub struct PeerListDataInner {
     /// Old `peer_id` rows left behind by V1→V2 migration or a duplicate load.
     /// `PeerNetworkService::flush` is the sole DB writer and drains this set.
     pending_db_removals: HashSet<IrysPeerId>,
+    /// Persistent rows demoted by a mining-key change. Score promotion does
+    /// not restore them. Only a staked key does. Not stored: flush already
+    /// deletes the old row, and a restart does not reload it.
+    demoted_until_stake: HashSet<IrysPeerId>,
     /// Latest health probe answered `GossipDisabled`. Not stored on the peer
     /// row. A new list starts empty. A `Healthy` probe or an accepted pull
     /// removes the id. Pull selection ranks these peers after peers that gossip.
@@ -778,6 +782,7 @@ impl PeerListDataInner {
             gossip_addr_to_peer_id_map: HashMap::new(),
             api_addr_to_peer_id_map: HashMap::new(),
             pending_db_removals: HashSet::new(),
+            demoted_until_stake: HashSet::new(),
             not_gossiping: HashSet::new(),
             pending_handshake: LruCache::new(
                 std::num::NonZeroUsize::new(PENDING_HANDSHAKE_CAPACITY)
@@ -1024,7 +1029,8 @@ impl PeerListDataInner {
                 }
             }
 
-            if peer.reputation_score.is_persistable() {
+            if peer.reputation_score.is_persistable() && !self.demoted_until_stake.contains(peer_id)
+            {
                 debug!(
                     "Unstaked peer {:?} has reached persistence threshold, promoting to persistent cache",
                     peer_id
@@ -1440,6 +1446,7 @@ impl PeerListDataInner {
         self.release_mining_address_lookup(peer_id, peer.mining_address);
         self.peer_id_to_miner_addr_map.remove(&peer_id);
         self.not_gossiping.remove(&peer_id);
+        self.demoted_until_stake.remove(&peer_id);
     }
 
     fn find_peer_id_sharing_gossip(
@@ -1561,6 +1568,10 @@ impl PeerListDataInner {
             // collapse had marked it.
             self.pending_db_removals.insert(old_peer_id);
             self.pending_db_removals.remove(&peer_id);
+            // The demotion follows the row, not the id it left behind.
+            if self.demoted_until_stake.remove(&old_peer_id) {
+                self.demoted_until_stake.insert(peer_id);
+            }
         }
 
         self.evict_duplicate_identities(gossip_addr, peer_id);
@@ -1577,7 +1588,8 @@ impl PeerListDataInner {
         // The handshake does not prove the peer id, so a mining-key change
         // does not keep this row's persistent status. The row returns to the
         // persistent cache only when the new key is staked, on the same path
-        // as a new staked peer. A same-key update keeps the cache it is in.
+        // as a new staked peer. Score promotion does not restore it. A
+        // same-key update keeps the cache it is in.
         if mining_address_changed && was_persistent {
             if let Some(existing) = self.persistent_peers_cache.remove(&peer_id)
                 && let Some((evicted_id, evicted)) =
@@ -1590,6 +1602,9 @@ impl PeerListDataInner {
             in_purgatory = self.unstaked_peer_purgatory.contains(&peer_id);
         }
 
+        if is_staked {
+            self.demoted_until_stake.remove(&peer_id);
+        }
         if mining_address_changed {
             if is_staked {
                 // Staking the new key stores the row again. Cancel a delete
@@ -1597,6 +1612,7 @@ impl PeerListDataInner {
                 self.pending_db_removals.remove(&peer_id);
             } else if was_persistent {
                 self.pending_db_removals.insert(peer_id);
+                self.demoted_until_stake.insert(peer_id);
             }
         } else if is_staked || was_persistent {
             // A removal staged earlier must not delete the row of a peer that is back.
@@ -1787,6 +1803,7 @@ mod tests {
                 std::num::NonZeroUsize::new(UNSTAKED_PEER_PURGATORY_CAPACITY).unwrap(),
             ),
             pending_db_removals: HashSet::new(),
+            demoted_until_stake: HashSet::new(),
             not_gossiping: HashSet::new(),
             pending_handshake: LruCache::new(
                 std::num::NonZeroUsize::new(PENDING_HANDSHAKE_CAPACITY)
