@@ -228,10 +228,12 @@ impl PeerList {
 
         let mut became_active: Option<irys_types::PeerListItem> = None;
         let mut became_inactive: Option<irys_types::PeerListItem> = None;
+        let mut activity_changed = false;
         if let Some(peer) = inner.persistent_peers_cache.get_mut(&peer_id) {
             let was_active = peer.is_active();
             peer.is_online = is_online;
             let now_active = peer.is_active();
+            activity_changed = was_active != now_active;
             if !was_active && now_active {
                 became_active = Some(peer.clone());
             }
@@ -242,12 +244,16 @@ impl PeerList {
             let was_active = peer.is_active();
             peer.is_online = is_online;
             let now_active = peer.is_active();
+            activity_changed = was_active != now_active;
             if !was_active && now_active {
                 became_active = Some(peer.clone());
             }
             if was_active && !now_active {
                 became_inactive = Some(peer.clone());
             }
+        }
+        if activity_changed {
+            inner.reselect_mining_address_lookup(*mining_addr);
         }
         if let Some(peer) = became_active {
             inner.emit_peer_event(PeerEvent::BecameActive {
@@ -269,10 +275,14 @@ impl PeerList {
 
         let mut became_active: Option<irys_types::PeerListItem> = None;
         let mut became_inactive: Option<irys_types::PeerListItem> = None;
+        let mut changed_mining: Option<IrysAddress> = None;
         if let Some(peer) = inner.persistent_peers_cache.get_mut(peer_id) {
             let was_active = peer.is_active();
             peer.is_online = is_online;
             let now_active = peer.is_active();
+            if was_active != now_active {
+                changed_mining = Some(peer.mining_address);
+            }
             if !was_active && now_active {
                 became_active = Some(peer.clone());
             }
@@ -283,12 +293,18 @@ impl PeerList {
             let was_active = peer.is_active();
             peer.is_online = is_online;
             let now_active = peer.is_active();
+            if was_active != now_active {
+                changed_mining = Some(peer.mining_address);
+            }
             if !was_active && now_active {
                 became_active = Some(peer.clone());
             }
             if was_active && !now_active {
                 became_inactive = Some(peer.clone());
             }
+        }
+        if let Some(mining_addr) = changed_mining {
+            inner.reselect_mining_address_lookup(mining_addr);
         }
         if let Some(peer) = became_active {
             let mining_addr = peer.mining_address;
@@ -1409,25 +1425,42 @@ impl PeerListDataInner {
     /// already removed the peer or is changing its address.
     fn release_mining_address_lookup(&mut self, peer_id: IrysPeerId, mining_addr: IrysAddress) {
         if self.miner_addr_to_peer_id_map.get(&mining_addr) == Some(&peer_id) {
-            // A mining address is not unique to one peer. If another peer still
-            // uses the address, data sync and replica custody must find that peer.
-            let other_peer_id = self
-                .persistent_peers_cache
-                .iter()
-                .chain(self.unstaked_peer_purgatory.iter())
-                .filter(|(id, peer)| **id != peer_id && peer.mining_address == mining_addr)
-                .max_by_key(|(_, peer)| peer.last_seen)
-                .map(|(id, _)| *id);
-            match other_peer_id {
-                Some(other_peer_id) => {
-                    self.miner_addr_to_peer_id_map
-                        .insert(mining_addr, other_peer_id);
-                }
-                None => {
-                    self.miner_addr_to_peer_id_map.remove(&mining_addr);
-                }
+            // A mining address is not unique. Prefer a peer that can serve.
+            self.assign_mining_address_lookup(mining_addr, Some(peer_id));
+        }
+    }
+
+    /// The lookup follows reachability. An activity change can make a different
+    /// row the one data sync should use.
+    fn reselect_mining_address_lookup(&mut self, mining_addr: IrysAddress) {
+        if self.miner_addr_to_peer_id_map.contains_key(&mining_addr) {
+            self.assign_mining_address_lookup(mining_addr, None);
+        }
+    }
+
+    fn assign_mining_address_lookup(&mut self, mining_addr: IrysAddress, skip: Option<IrysPeerId>) {
+        match self.peer_for_mining_address(mining_addr, skip) {
+            Some(peer_id) => {
+                self.miner_addr_to_peer_id_map.insert(mining_addr, peer_id);
+            }
+            None => {
+                self.miner_addr_to_peer_id_map.remove(&mining_addr);
             }
         }
+    }
+
+    /// Active, then most recently seen, then peer id. The id makes the order total.
+    fn peer_for_mining_address(
+        &self,
+        mining_addr: IrysAddress,
+        skip: Option<IrysPeerId>,
+    ) -> Option<IrysPeerId> {
+        self.persistent_peers_cache
+            .iter()
+            .chain(self.unstaked_peer_purgatory.iter())
+            .filter(|(id, peer)| skip != Some(**id) && peer.mining_address == mining_addr)
+            .max_by_key(|(id, peer)| (peer.is_active(), peer.last_seen, *id))
+            .map(|(id, _)| *id)
     }
 
     fn unlink_peer_lookups(&mut self, peer_id: IrysPeerId, peer: &PeerListItem) {
@@ -3439,6 +3472,51 @@ mod tests {
                 .map(|peer| peer.peer_id),
             Some(expected_id),
             "the mining-address lookup must find the peer that still uses it"
+        );
+    }
+
+    /// A live replica must stay reachable when a newer row is offline. After
+    /// that live row disconnects, the lookup moves to the peer that remains.
+    #[test]
+    fn shared_mining_lookup_prefers_an_active_peer() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining_addr, active_id, mut active) = create_test_peer(1);
+        let (_, offline_id, mut offline) = create_test_peer(2);
+        let (_, owner_id, mut owner) = create_test_peer(3);
+        offline.mining_address = mining_addr;
+        owner.mining_address = mining_addr;
+        active.last_seen = 1_000;
+        offline.last_seen = 2_000;
+        offline.is_online = false;
+        owner.last_seen = 3_000;
+
+        peer_list.add_or_update_peer(active, false);
+        peer_list.add_or_update_peer(offline, false);
+        peer_list.add_or_update_peer(owner.clone(), false);
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(owner_id)
+        );
+
+        peer_list.remove_peer_by_api_address(&owner.address.api);
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(active_id),
+            "an active peer must win the lookup over a newer offline peer"
+        );
+
+        peer_list.set_is_online_by_peer_id(&active_id, false);
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(offline_id),
+            "a disconnect of the selected peer must move the lookup"
         );
     }
 
