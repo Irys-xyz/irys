@@ -1042,7 +1042,15 @@ pub fn ensure_db_version_compatible(
                 })?;
             }
             Some(DatabaseVersion::V5) => {
+                // Same rows as the V6 arm. A crash can leave the cache at V5
+                // after consensus is already current, and those keys are not
+                // valid under V7.
+                debug!(
+                    "Cache DB at V5, clearing data and ingress tables and stamping V{}",
+                    u32::from(DatabaseVersion::CURRENT)
+                );
                 cache.update_eyre(|tx| {
+                    v4_to_v5::clear_data_cache_tables(tx)?;
                     v5_to_v6::clear_ingress_cache_tables(tx)?;
                     crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
                     Ok(())
@@ -3250,6 +3258,44 @@ mod tests {
             Ok(())
         })?;
         let (data_commitment, chunk_key) = seed_v6_cache_chunk_and_data_root(&cache)?;
+
+        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
+
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            Some(DatabaseVersion::V7 as u32)
+        );
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(DatabaseVersion::V7 as u32)
+        );
+        assert_cache_chunk_and_data_root_empty(&cache, data_commitment, chunk_key)?;
+        Ok(())
+    }
+
+    /// A crash after the consensus V7 commit can leave the cache at V5 with
+    /// chunk rows. Restart must clear those rows in the same step that stamps V7.
+    #[test]
+    fn restart_after_v7_consensus_stamp_clears_v5_cache_rows() -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, _cache_dir) = open_test_cache_db();
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V7)?;
+            Ok(())
+        })?;
+        let (data_commitment, chunk_key) = seed_v6_cache_chunk_and_data_root(&cache)?;
+        cache.update_eyre(|tx| {
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V5)?;
+            Ok(())
+        })?;
+        assert_eq!(cache.tx()?.entries::<crate::tables::CachedChunks>()?, 1);
 
         crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
 
