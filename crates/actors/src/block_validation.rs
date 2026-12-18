@@ -10675,6 +10675,31 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn old_rlp_ingress_signature_recovers_an_unstaked_signer() {
+        let consensus = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&consensus);
+        let snapshot = snapshot_with_active_signers(&[&signer]);
+        let root = DataRoot(H256::repeat_byte(46));
+        let tx = publish_tx_header(H256::repeat_byte(47), root, 5);
+        let valid = signed_range_proof(&signer, tx.id, root, tx.data_size, 0, 1);
+        let validate = |proof| {
+            let mut ledger = publish_ledger_with_proofs(vec![tx.id], 1, Some(1));
+            ledger.proofs = Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
+                proof,
+            ]]));
+            decode_and_validate_test_signers(&ledger, std::slice::from_ref(&tx), &snapshot, 80, 8)
+        };
+
+        assert_eq!(validate(valid.clone()).unwrap().1, [[signer.address()]]);
+        let mut old = valid;
+        crate::test_helpers::replace_ingress_signature_with_old_rlp(&signer, &mut old);
+        assert!(matches!(
+            validate(old),
+            Err(PreValidationError::UnstakedIngressProofSigner { tx_id, .. }) if tx_id == tx.id
+        ));
+    }
+
     /// Two transactions with the same data: only the group order tells their
     /// proofs apart.
     #[test]
