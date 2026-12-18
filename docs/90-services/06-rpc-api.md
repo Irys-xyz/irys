@@ -263,7 +263,7 @@ separate read and check them against `dataRoot` with their data paths.
   canonical inclusion block is unavailable.
 - `500`: Receipt construction or self-verification fails, a required
   transaction header is unavailable, or another internal error occurs.
-- `503`: The canonical chain is empty.
+- `503`: The canonical chain is empty, or eight receipt queries are already in flight. The second case also occurs on a healthy chain. Retry later.
 
 ## Error and probe conventions
 
