@@ -2649,6 +2649,57 @@ mod tests {
         assert!(!header.is_signature_valid(CHAIN_ID));
     }
 
+    /// The stored id and the signer are checked on their own. The body id stays
+    /// equal to the header id, so a later transaction mismatch cannot hide a
+    /// skipped signature check.
+    #[test]
+    fn version_2_seal_rejects_a_changed_stored_id_or_a_different_signer() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let mut header = IrysBlockHeader::V2(mock_header());
+        config.irys_signer().sign_block_header(&mut header).unwrap();
+        let chain_id = config.consensus.chain_id;
+        let valid_body = BlockBody {
+            block_hash: header.block_hash,
+            ..BlockBody::default()
+        };
+        SealedBlock::new(header.clone(), valid_body, chain_id)
+            .expect("a signed version 2 header seals");
+
+        let mut changed_id = header.clone();
+        changed_id.block_hash = H256::repeat_byte(0x11);
+        assert_ne!(changed_id.block_hash, header.block_hash);
+        assert!(!changed_id.is_signature_valid(chain_id));
+        let changed_body = BlockBody {
+            block_hash: changed_id.block_hash,
+            ..BlockBody::default()
+        };
+        let changed_err = SealedBlock::new(changed_id, changed_body, chain_id).unwrap_err();
+        assert!(
+            changed_err.to_string().contains("Invalid block signature"),
+            "{changed_err}"
+        );
+
+        let other = crate::irys::IrysSigner::random_signer(&config.consensus);
+        let digest = header.signing_digest(chain_id);
+        let signature: Signature = other
+            .signer
+            .sign_prehash_recoverable(&digest)
+            .expect("a second key signs the same digest")
+            .into();
+        let mut wrong_signer = header;
+        wrong_signer.signature = IrysSignature::new(signature);
+        assert!(!wrong_signer.is_signature_valid(chain_id));
+        let wrong_body = BlockBody {
+            block_hash: wrong_signer.block_hash,
+            ..BlockBody::default()
+        };
+        let wrong_err = SealedBlock::new(wrong_signer, wrong_body, chain_id).unwrap_err();
+        assert!(
+            wrong_err.to_string().contains("Invalid block signature"),
+            "{wrong_err}"
+        );
+    }
+
     fn mock_header() -> IrysBlockHeaderV1 {
         IrysBlockHeaderV1::new_mock_header()
     }
