@@ -22,7 +22,7 @@ use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_
 use irys_types::{
     Base64, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
     IrysBlockHeader, IrysTransactionResponse, SealedBlock, TxReceipt, TxReceiptStatus,
-    TxRootAnchor, UnixTimestamp, option_u64_stringify, u64_stringify,
+    TxRootAnchor, UnixTimestamp, data_tree::Geometry, option_u64_stringify, u64_stringify,
     verify_tx_receipt_against_anchor,
 };
 use serde::{Deserialize, Serialize};
@@ -58,36 +58,55 @@ pub async fn get_tx_receipt(
 ) -> Result<Json<TxReceipt>, ApiError> {
     let tx_id = path.into_inner();
     let ledger = DataLedger::from(query.into_inner().ledger);
+    let block_tree = state.block_tree.clone();
+    let db = state.db.clone();
+    let geometry = state.config.data_tree_geometry();
+    // MDBX reads and the tx-root rebuild block the thread. The Actix worker stays free.
+    let receipt = tokio::task::spawn_blocking(move || {
+        assemble_tx_receipt(&block_tree, &db, geometry, ledger, tx_id)
+    })
+    .await
+    .map_err(|error| ApiError::Internal {
+        err: format!("receipt build task failed: {error}"),
+    })??;
+    Ok(Json(receipt))
+}
+
+fn assemble_tx_receipt(
+    block_tree: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    geometry: Geometry,
+    ledger: DataLedger,
+    tx_id: H256,
+) -> Result<TxReceipt, ApiError> {
     // Captured before the inclusion lookup, so a block that becomes final
     // during this request stays pending.
-    let finalized_height =
-        stored_finalized_height(&state.db).map_err(|error| ApiError::Internal {
-            err: format!("cannot read finalized height: {error:#}"),
-        })?;
-    let source = load_canonical_receipt_source(&state.block_tree, &state.db, ledger, tx_id)?
-        .ok_or_else(|| ApiError::ErrNoId {
-            id: tx_id.to_string(),
-            err: format!("transaction is not included in the {ledger:?} ledger"),
+    let finalized_height = stored_finalized_height(db).map_err(|error| ApiError::Internal {
+        err: format!("cannot read finalized height: {error:#}"),
+    })?;
+    let source =
+        load_canonical_receipt_source(block_tree, db, ledger, tx_id)?.ok_or_else(|| {
+            ApiError::ErrNoId {
+                id: tx_id.to_string(),
+                err: format!("transaction is not included in the {ledger:?} ledger"),
+            }
         })?;
     let status = if source.header.height <= finalized_height {
         TxReceiptStatus::Final
     } else {
         TxReceiptStatus::Pending
     };
-    Ok(Json(build_tx_receipt(
-        &state, ledger, tx_id, &source, status,
-    )?))
+    build_tx_receipt(geometry, ledger, tx_id, &source, status)
 }
 
 fn build_tx_receipt(
-    state: &ApiState,
+    geometry: Geometry,
     ledger: DataLedger,
     tx_id: H256,
     source: &CanonicalReceiptSource,
     status: TxReceiptStatus,
 ) -> Result<TxReceipt, ApiError> {
     // The node builds the path with its own consensus geometry.
-    let geometry = state.config.data_tree_geometry();
 
     let leaf_index = source
         .ledger_txs
@@ -1335,5 +1354,54 @@ mod tests {
         assert_eq!(found.previous_total_chunks, 17);
         assert_eq!(found.ledger_txs.len(), 1);
         assert_eq!(found.ledger_txs[0].id, tx_id);
+    }
+
+    #[test]
+    fn migrated_receipt_builds_from_the_blocking_path() {
+        let (db, _tmp) = open_db();
+        let tx_id = H256::repeat_byte(0x77);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_root: DataRoot(H256::repeat_byte(0x22)),
+                ledger_id: u32::from(DataLedger::Submit),
+                data_size: 32,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (tx_root, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut inclusion =
+            signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("submit ledger")
+            .tx_root = tx_root;
+        store_canonical(&db, &parent);
+        store_canonical(&db, &inclusion);
+        db.update_eyre(|tx| {
+            insert_tx_header(tx, &tx_header)?;
+            set_data_tx_included_height(tx, &tx_id, 1)?;
+            Ok(())
+        })
+        .expect("submit tx write");
+
+        let tree = tree_at_height(2);
+        let receipt =
+            super::assemble_tx_receipt(&tree, &db, Geometry::TESTING, DataLedger::Submit, tx_id)
+                .expect("receipt");
+        assert_eq!(receipt.status, TxReceiptStatus::Pending);
+        assert_eq!(receipt.data_size, 32);
+        assert_eq!(receipt.tx_id, tx_id);
+        assert!(!receipt.tx_path.0.is_empty());
     }
 }
