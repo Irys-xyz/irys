@@ -3512,7 +3512,7 @@ mod tests {
         use irys_testing_utils::{TempDirBuilder, mock_header_with_commitments};
         use irys_types::{
             Base64, BlockIndexItem, CombinedBlockHeader, ExecutionHeader, H256, IrysBlockHeader,
-            IrysSignature, NodeMode, PeerAddress, RethPeerInfo, hash_sha256,
+            NodeMode, PeerAddress, RethPeerInfo, hash_sha256,
         };
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
@@ -3568,13 +3568,21 @@ mod tests {
                 HeaderFault::BadV1Signature => {
                     header.test_sign();
                     let pin = header.block_hash;
-                    header.signature = IrysSignature::default();
-                    assert_eq!(header.block_hash, pin, "the pin still matches the hash");
+                    // `reward_address` is in the version 1 signing preimage.
+                    // The stored id is the hash of the signature, so it stays.
+                    header.reward_address = irys_types::IrysAddress::repeat_byte(0x42);
+                    let chain_id = irys_types::ConsensusConfig::testing().chain_id;
+                    assert_eq!(header.block_hash, pin, "the stored id is unchanged");
+                    assert_eq!(
+                        header.compute_block_hash(chain_id),
+                        pin,
+                        "a version 1 id is the hash of the signature"
+                    );
                     assert!(
                         !header.is_signature_and_poa_chunk_valid(
                             &irys_types::ConsensusConfig::testing()
                         ),
-                        "the signature no longer recovers"
+                        "a signed field no longer matches the signature"
                     );
                     (header, pin)
                 }
