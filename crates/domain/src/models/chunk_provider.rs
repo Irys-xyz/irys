@@ -1050,7 +1050,10 @@ impl ChunkProvider {
                     scan.stopped_early = true;
                     return;
                 }
+                // A key that does not decode has no start. `more` means a
+                // further key was left unread, so the search did not finish.
                 let Some(last_start) = last_start else {
+                    scan.stopped_early = true;
                     break;
                 };
                 after = Some(last_start);
@@ -3854,6 +3857,45 @@ mod tests {
         assert!(
             stopped && rows == u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT),
             "bad values must stop the search at the cap; rows={rows}, served={}",
+            result.is_ok()
+        );
+        Ok(())
+    }
+
+    /// A key that does not decode still costs a budget slot. Its value is not read.
+    /// Enough bad keys stop the search before a later good row.
+    #[test]
+    fn stored_chunk_paths_charge_a_malformed_placement_key_against_the_cap() -> eyre::Result<()> {
+        const BAD_KEYS: u32 = 80;
+        let (tmp, config) = opened_span("stored-paths-bad-key", u64::from(BAD_KEYS) + 1);
+        let sm = assigned(&config, 0, 0, "hdd0", BAD_KEYS + 1);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, u64::from(BAD_KEYS));
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        for index in 0..BAD_KEYS {
+            let mut key = commitment.0.0.to_vec();
+            key.extend_from_slice(&index.to_be_bytes());
+            key.push(0xff);
+            submodule.db.insert_raw_data_root_key(&key, &[0_u8; 4])?;
+        }
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        let stopped = result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some()
+        });
+        assert!(
+            stopped && rows == 0,
+            "a malformed key counts against the cap and its value is not read; rows={rows}, served={}",
             result.is_ok()
         );
         Ok(())

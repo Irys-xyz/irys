@@ -1634,6 +1634,15 @@ impl SubmoduleIndex {
         }
     }
 
+    /// One data-commitment key, including a key the decoder rejects.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_raw_data_root_key(&self, key: &[u8], value: &[u8]) -> eyre::Result<()> {
+        match self {
+            Self::Mdbx(_) => eyre::bail!("raw data-root keys are a rocks prefix"),
+            Self::Rocks(store) => store.insert_raw_data_root_key(key, value),
+        }
+    }
+
     /// Flush and compact the offset-row family.
     pub fn compact_data_paths(&self) -> eyre::Result<()> {
         match self {
