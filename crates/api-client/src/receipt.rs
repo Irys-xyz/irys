@@ -1,0 +1,510 @@
+//! Fetch a transaction receipt from one node and check it against another.
+//!
+//! The server is untrusted. The [`TrustedChain`] supplies the geometry, the
+//! canonical block, and the finalized height. A caller never receives a
+//! receipt that skipped those checks.
+
+use crate::{ApiClient as _, ApiClientExt as _, IrysApiClient, Method};
+use eyre::eyre;
+use irys_types::canonical::Canonical;
+use irys_types::data_tree::Geometry;
+use irys_types::{
+    BlockIndexItem, BlockIndexQuery, ConsensusConfig, DataLedger, H256, IrysBlockHeader,
+    LedgerIndexItem, TxReceiptError, TxReceiptStatus, TxRootAnchor, VerifiedTxReceipt,
+    verify_tx_receipt, verify_tx_receipt_against_anchor,
+};
+use std::fmt;
+use std::net::SocketAddr;
+
+/// Chain data the caller trusts.
+///
+/// The HTTP implementation reads one node. A later quorum can implement the
+/// same methods.
+#[async_trait::async_trait]
+pub trait TrustedChain: Send + Sync {
+    /// Data-tree geometry from the trusted consensus config.
+    async fn geometry(&self) -> Result<Geometry, ReceiptClientError>;
+
+    /// Canonical view of `block_hash` for `ledger`.
+    ///
+    /// `Ok(None)` means the hash is not on the trusted canonical chain.
+    async fn canonical_block(
+        &self,
+        block_hash: H256,
+        ledger: DataLedger,
+    ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError>;
+
+    /// Finalized height on the trusted node.
+    async fn finalized_height(&self) -> Result<u64, ReceiptClientError>;
+}
+
+/// One canonical block, either migrated or still in the live tree.
+#[derive(Clone, Debug)]
+pub enum TrustedCanonicalBlock {
+    /// The block is in the trusted block index.
+    Indexed { height: u64, anchor: TxRootAnchor },
+    /// The block is canonical and not yet in the block index.
+    ///
+    /// The header is boxed because a full block carries the PoA chunk.
+    Live {
+        height: u64,
+        header: Box<IrysBlockHeader>,
+        previous_total_chunks: u64,
+    },
+}
+
+/// Receipt values that passed the trusted check, plus finality from that chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedReceipt {
+    pub block_hash: H256,
+    pub ledger_id: u32,
+    pub tx_id: H256,
+    pub data_root: irys_types::DataRoot,
+    pub data_size: u64,
+    pub prefix_size: u64,
+    pub metadata_format: u8,
+    pub block_chunk_range: std::ops::Range<u64>,
+    pub ledger_chunk_offset: u64,
+    /// Final when the inclusion height is at or below the trusted finalized height.
+    ///
+    /// This is not the `status` field from the serving node.
+    pub status: TxReceiptStatus,
+}
+
+/// The receipt could not be fetched or could not be checked.
+#[derive(Debug)]
+pub enum ReceiptClientError {
+    /// The serving node could not be asked, or it rejected the request.
+    Fetch(eyre::Report),
+    /// The serving node has no receipt for this transaction and ledger.
+    NotFound,
+    /// The receipt does not bind to the trusted chain data.
+    Verify(TxReceiptError),
+    /// The receipt names a block that is not canonical on the trusted node.
+    BlockNotCanonical { block_hash: H256 },
+    /// The trusted node did not return a value the check needs.
+    MissingTrustedData(eyre::Report),
+}
+
+impl fmt::Display for ReceiptClientError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fetch(error) => {
+                write!(formatter, "cannot fetch the transaction receipt: {error}")
+            }
+            Self::NotFound => write!(formatter, "the transaction receipt was not found"),
+            Self::Verify(error) => write!(formatter, "{error}"),
+            Self::BlockNotCanonical { block_hash } => {
+                write!(
+                    formatter,
+                    "block {block_hash} is not on the trusted canonical chain"
+                )
+            }
+            Self::MissingTrustedData(error) => {
+                write!(formatter, "trusted chain data is missing: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReceiptClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Fetch(error) | Self::MissingTrustedData(error) => Some(error.as_ref()),
+            Self::Verify(error) => Some(error),
+            Self::NotFound | Self::BlockNotCanonical { .. } => None,
+        }
+    }
+}
+
+impl From<TxReceiptError> for ReceiptClientError {
+    fn from(error: TxReceiptError) -> Self {
+        Self::Verify(error)
+    }
+}
+
+impl IrysApiClient {
+    /// Fetch a receipt from `server` and check it against `trust`.
+    ///
+    /// Returns a verified receipt, or an error. It does not return an
+    /// unchecked receipt. `status` comes from `trust`, not from the server.
+    pub async fn fetch_verified_tx_receipt(
+        &self,
+        server: SocketAddr,
+        trust: &impl TrustedChain,
+        tx_id: H256,
+        ledger: DataLedger,
+    ) -> Result<VerifiedReceipt, ReceiptClientError> {
+        if !matches!(ledger, DataLedger::Submit | DataLedger::Publish) {
+            return Err(ReceiptClientError::Fetch(eyre!(
+                "transaction receipts support only Submit and Publish"
+            )));
+        }
+
+        let receipt = self
+            .get_tx_receipt(server, tx_id, ledger)
+            .await
+            .map_err(ReceiptClientError::Fetch)?
+            .ok_or(ReceiptClientError::NotFound)?;
+
+        let Some(canonical) = trust.canonical_block(receipt.block_hash, ledger).await? else {
+            return Err(ReceiptClientError::BlockNotCanonical {
+                block_hash: receipt.block_hash,
+            });
+        };
+        let geometry = trust.geometry().await?;
+        let (height, verified) = match canonical {
+            TrustedCanonicalBlock::Indexed { height, anchor } => (
+                height,
+                verify_tx_receipt_against_anchor(tx_id, &receipt, &anchor, &geometry)?,
+            ),
+            TrustedCanonicalBlock::Live {
+                height,
+                header,
+                previous_total_chunks,
+            } => (
+                height,
+                verify_tx_receipt(
+                    tx_id,
+                    ledger,
+                    &receipt,
+                    &header,
+                    previous_total_chunks,
+                    &geometry,
+                )?,
+            ),
+        };
+        let status = if height <= trust.finalized_height().await? {
+            TxReceiptStatus::Final
+        } else {
+            TxReceiptStatus::Pending
+        };
+        Ok(verified_receipt(verified, status))
+    }
+}
+
+fn verified_receipt(verified: VerifiedTxReceipt, status: TxReceiptStatus) -> VerifiedReceipt {
+    VerifiedReceipt {
+        block_hash: verified.block_hash,
+        ledger_id: verified.ledger_id,
+        tx_id: verified.tx_id,
+        data_root: verified.data_root,
+        data_size: verified.data_size,
+        prefix_size: verified.prefix_size,
+        metadata_format: verified.metadata_format,
+        block_chunk_range: verified.block_chunk_range,
+        ledger_chunk_offset: verified.ledger_chunk_offset,
+        status,
+    }
+}
+
+/// Trust source that reads one node's public HTTP API.
+#[derive(Clone, Debug)]
+pub struct HttpTrustedChain {
+    client: IrysApiClient,
+    peer: SocketAddr,
+}
+
+impl HttpTrustedChain {
+    /// `peer` is the API address of the trusted node.
+    pub fn new(client: IrysApiClient, peer: SocketAddr) -> Self {
+        Self { client, peer }
+    }
+
+    async fn consensus_config(&self) -> Result<ConsensusConfig, ReceiptClientError> {
+        self.client
+            .make_request::<Canonical<ConsensusConfig>, ()>(
+                self.peer,
+                Method::GET,
+                "/network/config",
+                None,
+            )
+            .await
+            .map_err(missing)?
+            .map(|config| config.0)
+            .ok_or_else(|| missing(eyre!("trusted node returned an empty consensus config")))
+    }
+
+    async fn header_by_hash(
+        &self,
+        block_hash: H256,
+        with_poa: bool,
+    ) -> Result<Option<IrysBlockHeader>, ReceiptClientError> {
+        Ok(self
+            .client
+            .get_block_by_hash(self.peer, block_hash, with_poa)
+            .await
+            .map_err(missing)?
+            .map(|block| block.irys))
+    }
+
+    async fn header_at_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<IrysBlockHeader>, ReceiptClientError> {
+        Ok(self
+            .client
+            .get_block_by_height(self.peer, height, false)
+            .await
+            .map_err(missing)?
+            .map(|block| block.irys))
+    }
+
+    async fn index_item(&self, height: u64) -> Result<Option<BlockIndexItem>, ReceiptClientError> {
+        let query_height = usize::try_from(height).map_err(|_| {
+            missing(eyre!(
+                "block height {height} does not fit in a block-index query"
+            ))
+        })?;
+        let items = self
+            .client
+            .get_block_index(
+                self.peer,
+                BlockIndexQuery {
+                    height: query_height,
+                    limit: 1,
+                },
+            )
+            .await
+            .map_err(missing)?;
+        Ok(items.into_iter().next())
+    }
+}
+
+#[async_trait::async_trait]
+impl TrustedChain for HttpTrustedChain {
+    async fn geometry(&self) -> Result<Geometry, ReceiptClientError> {
+        self.consensus_config()
+            .await?
+            .data_tree_geometry()
+            .map_err(|error| missing(eyre!("trusted consensus geometry is invalid: {error}")))
+    }
+
+    async fn canonical_block(
+        &self,
+        block_hash: H256,
+        ledger: DataLedger,
+    ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError> {
+        let Some(header) = self.header_by_hash(block_hash, false).await? else {
+            return Ok(None);
+        };
+        if header.block_hash() != block_hash {
+            return Err(missing(eyre!(
+                "trusted header hash does not match the requested block"
+            )));
+        }
+        let Some(canonical) = self.header_at_height(header.height).await? else {
+            return Ok(None);
+        };
+        if canonical.block_hash() != block_hash {
+            return Ok(None);
+        }
+
+        if let Some(item) = self.index_item(header.height).await?
+            && item.block_hash == block_hash
+        {
+            // Copy the anchor fields before the parent read. The index item
+            // borrow cannot cross that await.
+            let entry = index_ledger(&item, ledger)?;
+            let tx_root = entry.tx_root;
+            let total_chunks = entry.total_chunks;
+            let previous_total_chunks = if header.height == 0 {
+                0
+            } else {
+                let Some(parent) = self.index_item(header.height - 1).await? else {
+                    return Err(missing(eyre!(
+                        "trusted block index has no parent at height {}",
+                        header.height - 1
+                    )));
+                };
+                // A clamped index range can repeat the same item. That is not a parent.
+                if parent.block_hash == item.block_hash {
+                    return Err(missing(eyre!(
+                        "trusted block index returned the same block for height {} and its parent",
+                        header.height
+                    )));
+                }
+                index_ledger(&parent, ledger)?.total_chunks
+            };
+            return Ok(Some(TrustedCanonicalBlock::Indexed {
+                height: header.height,
+                anchor: TxRootAnchor {
+                    block_hash: item.block_hash,
+                    ledger_id: u32::from(ledger),
+                    tx_root,
+                    total_chunks,
+                    previous_total_chunks,
+                },
+            }));
+        }
+
+        // A version 1 header signs the PoA chunk. The anchor path does not need it.
+        let Some(full_header) = self.header_by_hash(block_hash, true).await? else {
+            return Err(missing(eyre!(
+                "trusted node no longer has live block {block_hash}"
+            )));
+        };
+        if full_header.block_hash() != block_hash {
+            return Err(missing(eyre!(
+                "trusted full header hash does not match the requested block"
+            )));
+        }
+        let previous_total_chunks = if header.height == 0 {
+            0
+        } else {
+            let Some(parent) = self.header_at_height(header.height - 1).await? else {
+                return Err(missing(eyre!(
+                    "trusted chain has no parent of live block {block_hash}"
+                )));
+            };
+            ledger_total(&parent, ledger)?
+        };
+        ledger_total(&full_header, ledger)?;
+        Ok(Some(TrustedCanonicalBlock::Live {
+            height: header.height,
+            header: Box::new(full_header),
+            previous_total_chunks,
+        }))
+    }
+
+    async fn finalized_height(&self) -> Result<u64, ReceiptClientError> {
+        let info = self.client.node_info(self.peer).await.map_err(missing)?;
+        let config = self.consensus_config().await?;
+        // The stored finalized height has no public route, and `/v1/block/finalized`
+        // is not implemented. This is the height derived from the index tip.
+        // It does not include the stored floor that keeps finality from moving down.
+        Ok(derived_finalized_height(
+            info.block_index_height,
+            config.block_tree_depth,
+            u64::from(config.block_migration_depth),
+        ))
+    }
+}
+
+/// `confirmed` is the block-index tip. The depth delta is `block_tree_depth - migration_depth`.
+fn derived_finalized_height(confirmed: u64, block_tree_depth: u64, migration_depth: u64) -> u64 {
+    confirmed.saturating_sub(block_tree_depth.saturating_sub(migration_depth))
+}
+
+fn index_ledger(
+    item: &BlockIndexItem,
+    ledger: DataLedger,
+) -> Result<&LedgerIndexItem, ReceiptClientError> {
+    item.ledgers
+        .iter()
+        .find(|entry| entry.ledger == ledger)
+        .ok_or_else(|| {
+            missing(eyre!(
+                "trusted block index item {} has no {ledger} ledger",
+                item.block_hash
+            ))
+        })
+}
+
+fn ledger_total(header: &IrysBlockHeader, ledger: DataLedger) -> Result<u64, ReceiptClientError> {
+    header
+        .data_ledgers
+        .iter()
+        .find(|entry| entry.ledger_id == u32::from(ledger))
+        .map(|entry| entry.total_chunks)
+        .ok_or_else(|| {
+            missing(eyre!(
+                "trusted block {} has no {ledger} ledger",
+                header.block_hash()
+            ))
+        })
+}
+
+fn missing(error: eyre::Report) -> ReceiptClientError {
+    ReceiptClientError::MissingTrustedData(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use irys_types::NodeInfo;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    #[test]
+    fn derived_finalized_height_uses_the_index_tip_and_depths() {
+        assert_eq!(derived_finalized_height(94, 18, 6), 82);
+        assert_eq!(derived_finalized_height(5, 18, 6), 0);
+        assert_eq!(derived_finalized_height(0, 3, 1), 0);
+    }
+
+    fn serve(config_body: &'static [u8], info_body: &'static [u8]) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("timeout");
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            buf.extend_from_slice(&tmp[..count]);
+                            if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                || error.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            break;
+                        }
+                        Err(error) => panic!("read request: {error}"),
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf);
+                let body: &[u8] = if request.contains("/network/config") {
+                    config_body
+                } else {
+                    info_body
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).expect("headers");
+                stream.write_all(body).expect("body");
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn http_trust_reads_geometry_and_derived_finalized_height() {
+        let config = ConsensusConfig::testing();
+        let config_body = serde_json::to_vec(&Canonical(config.clone())).expect("config json");
+        let info = NodeInfo {
+            block_index_height: 94,
+            ..NodeInfo::default()
+        };
+        let info_body = serde_json::to_vec(&info).expect("info json");
+        // Leak the bodies for the 'static server thread. The test process ends with them.
+        let config_body: &'static [u8] = Box::leak(config_body.into_boxed_slice());
+        let info_body: &'static [u8] = Box::leak(info_body.into_boxed_slice());
+        let port = serve(config_body, info_body);
+        let trust = HttpTrustedChain::new(
+            IrysApiClient::default(),
+            format!("127.0.0.1:{port}").parse().expect("addr"),
+        );
+
+        let geometry = trust.geometry().await.expect("geometry");
+        assert_eq!(geometry, config.data_tree_geometry().expect("geometry"));
+        let expected = derived_finalized_height(
+            94,
+            config.block_tree_depth,
+            u64::from(config.block_migration_depth),
+        );
+        assert_eq!(trust.finalized_height().await.expect("finalized"), expected);
+    }
+}
