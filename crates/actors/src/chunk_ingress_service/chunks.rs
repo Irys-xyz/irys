@@ -304,14 +304,22 @@ fn is_permanent_chunk_reject(err: &ChunkIngressError) -> bool {
 /// [`enqueue_chunk_to_assigned_modules`] did with a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModuleWriteOutcome {
-    /// Every placement holds the chunk or accepted this write.
+    /// At least one module accepted this write. No module was skipped, paused,
+    /// or in flight.
     Written,
     /// At least one placement did not take the chunk: its writes are paused,
     /// or (enqueue only) it is at its pending-memory ceiling.
     Paused,
-    /// No module had a writeable offset and the caller did not establish a
-    /// placement before this scan.
+    /// No module wrote, paused, skipped, or held an in-flight write.
+    /// Every placement is [`irys_domain::ChunkType::Data`], or no module has
+    /// a placement. A success reply means a copy exists in a module or in
+    /// the cache.
     NothingToWrite,
+    /// No module wrote. A placement exists and it is not
+    /// [`irys_domain::ChunkType::Data`]. The chunk is not stored there yet.
+    /// The cached path still has the body, so it treats this like
+    /// [`Self::NothingToWrite`]. The placed path asks the sender to retry.
+    NotStored,
     /// Another write still occupies at least one placement, and that write may
     /// yet fail. The other modules may have any other result.
     InFlight,
@@ -321,16 +329,52 @@ enum ModuleWriteOutcome {
     PartialWrite,
 }
 
+/// `true` when `module` has a placement for `chunk` that is not
+/// [`irys_domain::ChunkType::Data`].
+///
+/// `false` when the module has no placement. A read error is `true`: this
+/// scan cannot show that the placement is `Data`, so the sender retries.
+fn placement_is_not_data(module: &StorageModule, chunk: &UnpackedChunk) -> bool {
+    let commitment = chunk.data_commitment(&module.config.data_tree_geometry());
+    let offsets = match module.partition_offsets_for_commitment_chunk(commitment, chunk.tx_offset) {
+        Ok(Some(offsets)) => offsets,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    offsets
+        .iter()
+        .any(|offset| module.get_chunk_type(offset) != Some(irys_domain::ChunkType::Data))
+}
+
+fn classify_module_writes(
+    wrote_any: bool,
+    paused: bool,
+    skipped_any: bool,
+    not_stored: bool,
+) -> ModuleWriteOutcome {
+    if skipped_any {
+        ModuleWriteOutcome::PartialWrite
+    } else if paused {
+        ModuleWriteOutcome::Paused
+    } else if wrote_any {
+        ModuleWriteOutcome::Written
+    } else if not_stored {
+        ModuleWriteOutcome::NotStored
+    } else {
+        ModuleWriteOutcome::NothingToWrite
+    }
+}
+
 async fn write_chunk_to_assigned_modules(
     modules: &[Arc<StorageModule>],
     chunk: &UnpackedChunk,
-    placement_is_known: bool,
 ) -> Result<ModuleWriteOutcome, ChunkIngressError> {
     let mut wrote_any = false;
     let mut paused = false;
     let mut in_flight = false;
     let mut checked_any = false;
     let mut skipped_any = false;
+    let mut not_stored = false;
     for sm in modules {
         #[cfg(test)]
         tests::MODULE_WRITE_OBSERVER.with(|observer| {
@@ -362,6 +406,8 @@ async fn write_chunk_to_assigned_modules(
         if writeable_offsets.is_empty() {
             if sm.has_in_flight_index_for(chunk) {
                 in_flight = true;
+            } else if placement_is_not_data(sm, chunk) {
+                not_stored = true;
             }
             continue;
         }
@@ -415,15 +461,12 @@ async fn write_chunk_to_assigned_modules(
         );
         return Ok(ModuleWriteOutcome::InFlight);
     }
-    Ok(if skipped_any {
-        ModuleWriteOutcome::PartialWrite
-    } else if paused {
-        ModuleWriteOutcome::Paused
-    } else if wrote_any || placement_is_known {
-        ModuleWriteOutcome::Written
-    } else {
-        ModuleWriteOutcome::NothingToWrite
-    })
+    Ok(classify_module_writes(
+        wrote_any,
+        paused,
+        skipped_any,
+        not_stored,
+    ))
 }
 
 /// Publishes the body to each assigned module's disk lane and returns
@@ -433,13 +476,13 @@ async fn write_chunk_to_assigned_modules(
 fn enqueue_chunk_to_assigned_modules(
     modules: &[Arc<StorageModule>],
     chunk: &UnpackedChunk,
-    placement_is_known: bool,
 ) -> Result<ModuleWriteOutcome, ChunkIngressError> {
     let mut queued_any = false;
     let mut paused = false;
     let mut in_flight = false;
     let mut checked_any = false;
     let mut skipped_any = false;
+    let mut not_stored = false;
     for sm in modules {
         #[cfg(test)]
         tests::MODULE_WRITE_OBSERVER.with(|observer| {
@@ -467,6 +510,8 @@ fn enqueue_chunk_to_assigned_modules(
         if writeable_offsets.is_empty() {
             if sm.has_in_flight_index_for(chunk) {
                 in_flight = true;
+            } else if placement_is_not_data(sm, chunk) {
+                not_stored = true;
             }
             continue;
         }
@@ -523,15 +568,12 @@ fn enqueue_chunk_to_assigned_modules(
         );
         return Ok(ModuleWriteOutcome::InFlight);
     }
-    Ok(if skipped_any {
-        ModuleWriteOutcome::PartialWrite
-    } else if paused {
-        ModuleWriteOutcome::Paused
-    } else if queued_any || placement_is_known {
-        ModuleWriteOutcome::Written
-    } else {
-        ModuleWriteOutcome::NothingToWrite
-    })
+    Ok(classify_module_writes(
+        queued_any,
+        paused,
+        skipped_any,
+        not_stored,
+    ))
 }
 
 /// HTTP API ingest (the only path holding an admission guard) is the
@@ -570,6 +612,10 @@ pub(super) fn module_write_policy_for_admission(
 
 /// The module write did not finish on every placement. A replay key from an
 /// earlier success must not suppress the retry.
+///
+/// `NotStored` is not included. The cached path still has the body, so it
+/// remembers that outcome like `NothingToWrite`. The placed path drops its
+/// own replay key.
 fn module_write_is_incomplete(result: &Result<ModuleWriteOutcome, ChunkIngressError>) -> bool {
     matches!(
         result,
@@ -608,7 +654,13 @@ async fn remember_after_module_writes(
         ) => {
             recent_valid_chunks.write().await.pop(&recent_chunk);
         }
-        Ok(ModuleWriteOutcome::Written | ModuleWriteOutcome::NothingToWrite) => {
+        // `NotStored` matches `NothingToWrite` here. The body is in the
+        // cache, and data sync writes the module later.
+        Ok(
+            ModuleWriteOutcome::Written
+            | ModuleWriteOutcome::NothingToWrite
+            | ModuleWriteOutcome::NotStored,
+        ) => {
             recent_valid_chunks.write().await.put(recent_chunk, ());
         }
     }
@@ -1266,12 +1318,12 @@ impl ChunkIngressServiceInner {
         };
         let write_result = match writes {
             ModuleWritePolicy::Await => {
-                write_chunk_to_assigned_modules(&modules, chunk.as_ref(), false)
+                write_chunk_to_assigned_modules(&modules, chunk.as_ref())
                     .instrument(info_span!("chunk.write_storage_modules"))
                     .await
             }
             ModuleWritePolicy::Enqueue => info_span!("chunk.enqueue_storage_modules")
-                .in_scope(|| enqueue_chunk_to_assigned_modules(&modules, chunk.as_ref(), false)),
+                .in_scope(|| enqueue_chunk_to_assigned_modules(&modules, chunk.as_ref())),
         };
         // An earlier placement success must not hide this incomplete write.
         if module_write_is_incomplete(&write_result) {
@@ -1459,10 +1511,11 @@ impl ChunkIngressServiceInner {
     /// the parked chunk through the cached path, so the body is cached and the
     /// ingress leaf is written without a resend.
     ///
-    /// A full module outcome records the chunk key in `recent_placed_chunks`
-    /// before parking. The key means every module holds the chunk or accepted
-    /// its queued write, so a replay skips its placement scan, proof
-    /// verification and module write.
+    /// `Written` and `NothingToWrite` record the chunk key in
+    /// `recent_placed_chunks` before parking. The key means a copy exists:
+    /// a module accepted this write, or every placement is already `Data`.
+    /// A replay skips its placement scan, proof verification and module write.
+    /// `NotStored` does not record the key. The sender retries.
     /// If the pending copy was drained, replaced or evicted, the replay still
     /// attempts to park its body again for a later upload. Parking is best
     /// effort: the per-item cap or an active drain does not fail a chunk that
@@ -1486,12 +1539,12 @@ impl ChunkIngressServiceInner {
         };
         let outcome = match writes {
             ModuleWritePolicy::Await => {
-                write_chunk_to_assigned_modules(&modules, chunk.as_ref(), true)
+                write_chunk_to_assigned_modules(&modules, chunk.as_ref())
                     .instrument(info_span!("chunk.write_storage_modules"))
                     .await
             }
             ModuleWritePolicy::Enqueue => info_span!("chunk.enqueue_storage_modules")
-                .in_scope(|| enqueue_chunk_to_assigned_modules(&modules, chunk.as_ref(), true)),
+                .in_scope(|| enqueue_chunk_to_assigned_modules(&modules, chunk.as_ref())),
         };
         // An earlier placement success must not hide this incomplete write.
         if module_write_is_incomplete(&outcome) {
@@ -1520,12 +1573,32 @@ impl ChunkIngressServiceInner {
             ModuleWriteOutcome::PartialWrite => {
                 return Err(AdvisoryChunkIngressError::PartialWrite.into());
             }
+            // The placements already hold the chunk as Data. Do not count it
+            // again.
             ModuleWriteOutcome::NothingToWrite => {
+                self.recent_placed_chunks.write().await.put(chunk_key, ());
                 debug!(
                     chunk.data_commitment = %data_commitment,
                     chunk.tx_offset = %chunk.tx_offset,
                     "Chunk from a storage placement is already stored"
                 );
+            }
+            // A placement is not Data yet. No module holds the chunk, and
+            // this path has no cache row. The sender retries. Do not keep
+            // the replay key. Park a sent body: an HTTP upload gets its reply
+            // before ingest and does not retry.
+            ModuleWriteOutcome::NotStored => {
+                self.recent_placed_chunks.write().await.pop(&chunk_key);
+                debug!(
+                    chunk.data_commitment = %data_commitment,
+                    chunk.tx_offset = %chunk.tx_offset,
+                    "Chunk placement is not stored yet"
+                );
+                if source == ChunkIngressSource::Sent {
+                    self.park_placed_chunk_best_effort(data_commitment, chunk, role)
+                        .await;
+                }
+                return Err(AdvisoryChunkIngressError::Overloaded.into());
             }
         }
         if source == ChunkIngressSource::Fetched && role == PendingDrainRole::External {
@@ -3631,8 +3704,7 @@ mod tests {
         recent.write().await.put(chunk_key, ());
 
         storage_module.fail_next_index_commit();
-        let first =
-            write_chunk_to_assigned_modules(&[Arc::clone(&storage_module)], &chunk, true).await;
+        let first = write_chunk_to_assigned_modules(&[Arc::clone(&storage_module)], &chunk).await;
         remember_after_module_writes(&recent, chunk_key, first)
             .await
             .expect_err("SM Other must not remember the hash");
@@ -3644,7 +3716,7 @@ mod tests {
         remember_after_module_writes(
             &recent,
             chunk_key,
-            write_chunk_to_assigned_modules(&[storage_module], &chunk, true).await,
+            write_chunk_to_assigned_modules(&[storage_module], &chunk).await,
         )
         .await?;
         assert!(recent.read().await.contains(&chunk_key));
@@ -4121,6 +4193,55 @@ mod tests {
         )?);
         storage_module.pack_with_zeros();
         storage_module.force_sync_pending_chunks()?;
+        let data_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                data_root: DataRoot(data_root),
+                data_size: 64,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        storage_module.index_transaction_data(
+            &data_tx,
+            &vec![5, 6, 7, 8],
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
+            0,
+        )?;
+        Ok(storage_module)
+    }
+
+    /// Same placement as [`placed_module`], with the span left `Uninitialized`.
+    fn unpacked_placed_module(
+        config: &irys_types::Config,
+        module_id: usize,
+        slot_index: usize,
+        submodule_path: &str,
+        data_root: H256,
+    ) -> eyre::Result<Arc<StorageModule>> {
+        use irys_domain::StorageModuleInfo;
+        use irys_types::{
+            DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
+            DataTransactionMetadata, LedgerChunkOffset, LedgerChunkRange, PartitionChunkOffset,
+            ledger_chunk_offset_ii, partition::PartitionAssignment, partition_chunk_offset_ii,
+        };
+        use nodit::interval::ii;
+
+        let storage_module = Arc::new(StorageModule::new(
+            &StorageModuleInfo {
+                id: module_id,
+                partition_assignment: Some(PartitionAssignment {
+                    ledger_id: Some(irys_types::DataLedger::Submit.into()),
+                    slot_index: Some(slot_index),
+                    miner_address: irys_types::IrysAddress::from([0xAA; 20]),
+                    partition_hash: H256::random(),
+                    packing: irys_types::partition_packing::PartitionPacking::legacy(
+                        &config.consensus,
+                    ),
+                }),
+                submodules: vec![(partition_chunk_offset_ii!(0, 4), submodule_path.into())],
+            },
+            config,
+        )?);
         let data_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
             tx: DataTransactionHeaderV1 {
                 data_root: DataRoot(data_root),
@@ -5424,6 +5545,153 @@ mod tests {
         Ok(())
     }
 
+    /// The placement is indexed and still `Uninitialized`. No module can write
+    /// the chunk. The reply is overloaded, the replay key is not stored, and
+    /// the sent body is parked.
+    #[tokio::test]
+    async fn placed_chunk_on_an_uninitialized_placement_is_overloaded() -> eyre::Result<()> {
+        use irys_domain::StorageModulesReadGuard;
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-placement-uninitialized")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let data: Vec<u8> = (0..64_u8).collect();
+        let (data_root, proofs) = data_tree_with_proofs(&data)?;
+        let storage_module = unpacked_placed_module(&inner.config, 0, 0, "hdd0", data_root)?;
+        inner.storage_modules_guard = StorageModulesReadGuard::new(Arc::new(
+            std::sync::RwLock::new(vec![Arc::clone(&storage_module)]),
+        ));
+        let chunk = UnpackedChunk {
+            data_root: DataRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+        let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+        let offset = PartitionChunkOffset::from(1);
+        assert_eq!(
+            storage_module.get_chunk_type(&offset),
+            Some(irys_domain::ChunkType::Uninitialized),
+            "the placement is not packed"
+        );
+
+        let commitment = chunk.data_commitment(&inner.config.data_tree_geometry());
+        let error = inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect_err("an unpacked placement does not store the chunk");
+        assert_eq!(
+            inner
+                .pending_chunks
+                .read()
+                .await
+                .get(&commitment)
+                .and_then(|chunks| chunks.peek(&chunk.tx_offset)),
+            Some(&chunk),
+            "a sent body is parked: an HTTP upload does not retry"
+        );
+
+        assert!(
+            matches!(
+                error,
+                ChunkIngressError::Advisory(AdvisoryChunkIngressError::Overloaded)
+            ),
+            "{error:?}"
+        );
+        assert!(
+            !inner.recent_placed_chunks.read().await.contains(&chunk_key),
+            "an unpacked placement must not cache the replay key"
+        );
+        assert_eq!(
+            storage_module.get_chunk_type(&offset),
+            Some(irys_domain::ChunkType::Uninitialized),
+            "the chunk is not written"
+        );
+        Ok(())
+    }
+
+    /// The placement already holds the chunk as `Data`. The reply is success.
+    /// The ingest count does not move, and the replay key is stored.
+    #[tokio::test]
+    async fn placed_chunk_already_stored_succeeds_without_another_ingest_count() -> eyre::Result<()>
+    {
+        use irys_types::PartitionChunkOffset;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-placement-already-data")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
+        let chunk = UnpackedChunk {
+            data_root: DataRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+        let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+        let offset = PartitionChunkOffset::from(1);
+
+        inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await?;
+        storage_module.force_sync_pending_chunks()?;
+        assert_eq!(
+            storage_module.get_chunk_type(&offset),
+            Some(irys_domain::ChunkType::Data),
+            "the first send stores the chunk"
+        );
+        assert!(
+            storage_module.is_data_chunk_durable_at(offset),
+            "the stored chunk is durable before the replay"
+        );
+        assert!(
+            !storage_module.has_in_flight_index_for(&chunk),
+            "no write is in flight before the replay"
+        );
+        // The first send stored the key. Drop it so this send takes the
+        // placed path again, instead of the recent-key shortcut.
+        inner.recent_placed_chunks.write().await.pop(&chunk_key);
+
+        let ingested = Arc::new(AtomicU64::new(0));
+        super::super::metrics::CHUNK_INGESTED_OBSERVER
+            .scope(Arc::clone(&ingested), async {
+                inner
+                    .handle_chunk_ingress_message(
+                        chunk,
+                        ChunkIngressSource::Sent,
+                        ChunkBroadcastMode::Push,
+                        ModuleWritePolicy::Await,
+                    )
+                    .await
+            })
+            .await?;
+        assert_eq!(
+            ingested.load(Ordering::Relaxed),
+            0,
+            "an already stored chunk does not count another ingest"
+        );
+        assert!(
+            inner.recent_placed_chunks.read().await.contains(&chunk_key),
+            "an already stored chunk keeps the replay key"
+        );
+        Ok(())
+    }
+
     /// One node has two placements for the chunk. Accepting the first write
     /// must not hide the second module's pause or create a replay shortcut.
     /// Once writes resume, the retry fills the missing replica and is remembered.
@@ -5828,7 +6096,7 @@ mod tests {
         remember_after_module_writes(
             &recent,
             chunk_key,
-            write_chunk_to_assigned_modules(&[Arc::clone(&storage_module)], &chunk, true).await,
+            write_chunk_to_assigned_modules(&[Arc::clone(&storage_module)], &chunk).await,
         )
         .await
         .expect("an in-flight duplicate must not be rejected as Overloaded");
@@ -9608,7 +9876,7 @@ mod tests {
         let module = indexed_module(&config, &[&chunk]);
         let offset = PartitionChunkOffset::from(0);
 
-        let writes = enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &chunk, true)?;
+        let writes = enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &chunk)?;
 
         assert_eq!(writes, ModuleWriteOutcome::Written);
         assert!(
@@ -9640,14 +9908,14 @@ mod tests {
         let second = five_byte_chunk(2);
         let module = indexed_module(&config, &[&first, &second]);
 
-        enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &first, true)?;
+        enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &first)?;
         assert!(
             module.pending_write_bytes() >= module.pending_memory_ceiling_bytes(),
             "the first body fills the ceiling"
         );
 
         let skipped_before = super::super::metrics::test_module_writes_skipped();
-        let writes = enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &second, true)?;
+        let writes = enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &second)?;
 
         assert_eq!(
             writes,
@@ -9686,9 +9954,9 @@ mod tests {
             std::num::NonZeroUsize::new(8).expect("nonzero"),
         ));
 
-        let first = enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &chunk, true);
+        let first = enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &chunk);
         assert_eq!(first.as_ref().ok(), Some(&ModuleWriteOutcome::Written));
-        let duplicate = enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &chunk, true);
+        let duplicate = enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &chunk);
         assert_eq!(duplicate.as_ref().ok(), Some(&ModuleWriteOutcome::InFlight));
 
         remember_after_module_writes(&recent, chunk_key, duplicate).await?;
@@ -9930,8 +10198,7 @@ mod tests {
         });
 
         let outcome =
-            write_chunk_to_assigned_modules(&[Arc::clone(&busy), Arc::clone(&next)], &chunk, true)
-                .await;
+            write_chunk_to_assigned_modules(&[Arc::clone(&busy), Arc::clone(&next)], &chunk).await;
 
         assert!(
             matches!(outcome, Ok(ModuleWriteOutcome::InFlight)),
@@ -9977,18 +10244,15 @@ mod tests {
         let healthy = indexed_module(&five_byte_config(healthy_tmp.path(), None), &[&chunk]);
         failed.fail_data_root_index_reads(true);
 
-        let result = write_chunk_to_assigned_modules(
-            &[Arc::clone(&failed), Arc::clone(&healthy)],
-            &chunk,
-            true,
-        )
-        .await;
+        let result =
+            write_chunk_to_assigned_modules(&[Arc::clone(&failed), Arc::clone(&healthy)], &chunk)
+                .await;
 
         assert_eq!(result?, ModuleWriteOutcome::PartialWrite);
         healthy.force_sync_pending_chunks()?;
         assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
         assert!(matches!(
-            write_chunk_to_assigned_modules(&[failed], &chunk, true).await,
+            write_chunk_to_assigned_modules(&[failed], &chunk).await,
             Err(ChunkIngressError::Critical(
                 CriticalChunkIngressError::DatabaseError
             ))
@@ -10012,16 +10276,13 @@ mod tests {
         let healthy = indexed_module(&five_byte_config(healthy_tmp.path(), None), &[&chunk]);
         failed.fail_data_root_index_reads(true);
 
-        let result = enqueue_chunk_to_assigned_modules(
-            &[Arc::clone(&failed), Arc::clone(&healthy)],
-            &chunk,
-            true,
-        );
+        let result =
+            enqueue_chunk_to_assigned_modules(&[Arc::clone(&failed), Arc::clone(&healthy)], &chunk);
 
         assert_eq!(result?, ModuleWriteOutcome::PartialWrite);
         assert!(healthy.is_data_write_pending_at(PartitionChunkOffset::from(0)));
         assert!(matches!(
-            enqueue_chunk_to_assigned_modules(&[failed], &chunk, true),
+            enqueue_chunk_to_assigned_modules(&[failed], &chunk),
             Err(ChunkIngressError::Critical(
                 CriticalChunkIngressError::DatabaseError
             ))
