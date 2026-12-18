@@ -2917,8 +2917,10 @@ mod tests {
         assert!(header.is_signature_and_poa_chunk_valid(consensus));
     }
 
-    /// A failed version 2 sign must not leave the new miner on the old header.
-    /// A successful sign of one publish group hashes that group once.
+    /// A failed version 2 sign must put the header back to the one already
+    /// signed by A. Clearing the miner and the id would not match that header,
+    /// and A's signature must still verify. A later successful sign of one
+    /// publish group hashes that group once.
     #[test]
     fn failed_version_2_sign_restores_the_miner_address() {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
@@ -2926,13 +2928,21 @@ mod tests {
         inner.data_ledgers[0].tx_ids = ids(1);
         inner.data_ledgers[0].proofs = proof_groups(&[1]);
         let mut header = IrysBlockHeader::V2(inner);
-        let before = header.clone();
+        config
+            .irys_signer()
+            .sign_block_header(&mut header)
+            .expect("sign with A");
+        assert!(
+            header.is_signature_valid(config.consensus.chain_id),
+            "A's signature verifies before the failed sign"
+        );
+        let signed_by_a = header.clone();
 
         let other = crate::irys::IrysSigner::random_signer(&config.consensus);
         assert_ne!(
             other.address(),
-            before.miner_address,
-            "the injected signer must differ from the header miner"
+            signed_by_a.miner_address,
+            "the injected signer must differ from A's miner"
         );
         crate::irys::fail_next_block_signature();
         let err = other
@@ -2942,7 +2952,11 @@ mod tests {
             err.to_string().contains("injected block signature failure"),
             "{err}"
         );
-        assert_eq!(header, before);
+        assert_eq!(header, signed_by_a);
+        assert!(
+            header.is_signature_valid(config.consensus.chain_id),
+            "A's signature still verifies"
+        );
 
         crate::reset_ingress_proof_group_hash_count();
         config
