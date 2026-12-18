@@ -2030,7 +2030,10 @@ mod tests {
 
     struct HttpFetch {
         got: Result<VerifiedReceipt, ReceiptClientError>,
+        /// Trusted node.
         paths: Vec<String>,
+        /// Serving node. It is untrusted and must be asked for the same ledger.
+        serving_paths: Vec<String>,
         tx_id: H256,
     }
 
@@ -2052,7 +2055,7 @@ mod tests {
         ])
         .expect("index json");
         let receipt_body = serde_json::to_vec(&receipt).expect("receipt json");
-        let untrusted = receipt_body.clone();
+        let serving_body = receipt_body.clone();
         let hash_path = receipt.block_hash.to_string();
         let config_count = Arc::new(AtomicUsize::new(0));
         let info_count = Arc::new(AtomicUsize::new(0));
@@ -2089,16 +2092,21 @@ mod tests {
             (404, Vec::new())
         });
         let trust_addr = recorded.addr();
-        let server = serve_json(untrusted);
+        // The body is the Publish or Submit receipt either way. The requested
+        // URL is what shows which ledger the client asked for.
+        let serving = serve_recorded(move |_target| (200, serving_body.clone()));
         let trust = HttpTrustedChain::new(IrysApiClient::default(), trust_addr);
         let got = IrysApiClient::default()
-            .fetch_verified_tx_receipt(server, &trust, receipt.tx_id, ledger)
+            .fetch_verified_tx_receipt(serving.addr(), &trust, receipt.tx_id, ledger)
             .await;
+        let serving_paths = serving.paths();
+        serving.shutdown();
         let paths = recorded.paths();
         recorded.shutdown();
         HttpFetch {
             got,
             paths,
+            serving_paths,
             tx_id: receipt.tx_id,
         }
     }
@@ -2153,6 +2161,9 @@ mod tests {
             fetch_against_index_tip(DataLedger::Publish, false, TrustedReply::Missing).await;
         let got = fetch.got.expect("a missing trusted receipt stays pending");
         assert_eq!(got.status(), TxReceiptStatus::Pending);
+        // Break: the serving node is asked for Submit while the caller asked
+        // for Publish. The fixture returns the same body for either URL.
+        assert_trusted_receipt_url(&fetch.serving_paths, fetch.tx_id, "publish");
         assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "publish");
     }
 
@@ -2165,6 +2176,7 @@ mod tests {
             "trusted 500 is missing data: {:?}",
             fetch.got
         );
+        assert_trusted_receipt_url(&fetch.serving_paths, fetch.tx_id, "publish");
         assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "publish");
     }
 }
