@@ -212,12 +212,10 @@ hash_id!(
     /// The bytes that pass are always honest bytes of that tree, at their honest
     /// chunk index. They are never bytes from outside it. Spec §6 lists the exact
     /// sizes and indexes under which an honest proof also passes against a
-    /// re-derived commitment. A path with no bytes fixes the chunk count, and
-    /// not the size, only when the verifier takes `c = C' − 1` from the claimed
-    /// size (spec §5, §6). The bytes of the rightmost chunk, or of the rightmost
-    /// data segment, pass for no other size only when the verifier takes
-    /// `c = C' − 1` and, for a segment, `j = s' − 1` from that size
-    /// (spec §6, §9).
+    /// re-derived commitment. For a fixed honest root and geometry, checking the
+    /// claimed last chunk guarantees the chunk count. Another path may leave the
+    /// count ambiguous. Checking the claimed last data segment is sufficient to
+    /// prove the size (spec §6, §9).
     ///
     /// Across geometries the commitment differs: the message binds `chunk_size`
     /// and `segments_per_chunk`.

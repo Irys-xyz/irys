@@ -28,10 +28,12 @@ use crate::types::{
 /// Open the chunk root of one chunk with no chunk bytes (spec §5).
 ///
 /// Returns the `R_c` committed at `chunk_index` under an anchored commitment
-/// (spec §6). It does not prove that anyone holds the bytes. Under a commitment
-/// derived from a claimed size, the rightmost path (`c = C' − 1`, with `C'`
-/// taken from that size) fixes the chunk count and not the exact size. A path
-/// that is not the rightmost does not fix the count (spec §6).
+/// (spec §6). It does not prove that anyone holds the bytes. For a fixed honest
+/// root and geometry, checking the claimed last chunk guarantees the chunk
+/// count. Another path may leave the count ambiguous: chunk 0 with one right
+/// sibling fixes the count at two, and the same chunk with two right siblings
+/// fits both three and four. This check does not prove the exact size. Checking
+/// the claimed last data segment is sufficient to prove the size (spec §6).
 ///
 /// `c` is `chunk_index`: the index the caller asks for, never one read from the
 /// path.
