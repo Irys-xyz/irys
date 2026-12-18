@@ -381,7 +381,6 @@ mod tests {
     };
     use irys_data_tree::{Geometry, TxRootTree};
 
-    const GEOMETRY: Geometry = Geometry::MAINNET;
     const TRUSTED_PREVIOUS_TOTAL_CHUNKS: u64 = 17;
 
     struct Fixture {

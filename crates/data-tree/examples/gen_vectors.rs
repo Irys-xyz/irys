@@ -1429,7 +1429,10 @@ fn ingress_cases() -> Vec<IngressCase> {
                 builder
                     .push_chunk(chunk)
                     .expect("vector chunk has the exact length");
-                signer_chunk_roots.push(signer_chunk_root(&geometry, &INGRESS_SIGNER, chunk));
+                signer_chunk_roots.push(
+                    signer_chunk_root(&geometry, &INGRESS_SIGNER, chunk)
+                        .expect("vector chunk fits one chunk"),
+                );
             }
             let range_root = ingress_node(
                 &ingress_chunk_leaf(0, &signer_chunk_roots[0]),

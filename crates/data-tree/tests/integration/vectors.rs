@@ -1261,7 +1261,7 @@ fn check_ingress(file: &VectorFile<IngressCase>) {
         let chunk_roots: Vec<NodeHash> = (case.chunk_start..case.chunk_end)
             .map(|chunk_index| {
                 let chunk = chunk_slice(&geometry, &data, case.data_size, chunk_index);
-                signer_chunk_root(&geometry, &signer, chunk)
+                signer_chunk_root(&geometry, &signer, chunk).expect("vector chunk fits one chunk")
             })
             .collect();
         assert_eq!(

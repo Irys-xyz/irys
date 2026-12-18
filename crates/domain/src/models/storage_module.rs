@@ -12196,6 +12196,12 @@ mod tests {
             Ok((offset == PartitionChunkOffset::from(0)).then(|| vec![1]))
         }
 
+        fn first_placement_identity(
+            &self,
+        ) -> eyre::Result<Option<(DataRoot, u64, DataCommitment)>> {
+            Ok(None)
+        }
+
         fn get_tx_path_by_offset(
             &self,
             _offset: PartitionChunkOffset,
