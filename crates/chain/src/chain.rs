@@ -3647,10 +3647,13 @@ mod tests {
 
         /// Serves the block index and the header. A transaction route returns
         /// 404 and counts the request. The listener stops when the guard drops.
+        /// `split_body` writes the headers, pauses, then writes the body, so a
+        /// single read can miss the body. The genesis tests leave it off.
         fn serve(
             index_json: String,
             block_json: String,
             tx_requests: Arc<AtomicUsize>,
+            split_body: bool,
         ) -> (std::net::SocketAddr, ServeGuard, Arc<AtomicUsize>) {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind the mock peer");
             listener.set_nonblocking(true).expect("nonblocking accept");
@@ -3679,11 +3682,21 @@ mod tests {
                             } else {
                                 ("404 Not Found", String::new())
                             };
-                            let response = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            let headers = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
                             );
-                            let _ = stream.write_all(response.as_bytes());
+                            if split_body {
+                                let _ = stream.set_nodelay(true);
+                                let _ = stream.write_all(headers.as_bytes());
+                                let _ = stream.flush();
+                                std::thread::sleep(Duration::from_millis(200));
+                                let _ = stream.write_all(body.as_bytes());
+                                let _ = stream.flush();
+                            } else {
+                                let _ = stream.write_all(headers.as_bytes());
+                                let _ = stream.write_all(body.as_bytes());
+                            }
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10));
@@ -3714,7 +3727,7 @@ mod tests {
             .expect("block json");
             let tx_requests = Arc::new(AtomicUsize::new(0));
             let (peer, _guard, _partial_reads) =
-                serve(index_json, block_json, Arc::clone(&tx_requests));
+                serve(index_json, block_json, Arc::clone(&tx_requests), false);
 
             let dir = TempDirBuilder::new().build();
             let mut node_config = NodeConfig::testing();
@@ -3749,7 +3762,8 @@ mod tests {
         }
 
         /// A read that ends inside `/v1/block/` must wait for the rest of the
-        /// request line. Routing the first fragment returns 404.
+        /// request line. Routing the first fragment returns 404. The response
+        /// is read through EOF, because one read can end after the headers.
         #[test]
         fn split_request_line_reaches_the_block_route() {
             let body = r#"{"block":true}"#;
@@ -3757,6 +3771,7 @@ mod tests {
                 String::new(),
                 body.to_string(),
                 Arc::new(AtomicUsize::new(0)),
+                true,
             );
             let mut stream = std::net::TcpStream::connect(addr).expect("connect");
             stream.set_nodelay(true).expect("nodelay");
@@ -3775,9 +3790,26 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .expect("read timeout");
-            let mut buf = [0_u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let response = String::from_utf8_lossy(&buf[..n]);
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 512];
+            while buf.len() < REQUEST_LINE_LIMIT {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = REQUEST_LINE_LIMIT - buf.len();
+                        buf.extend_from_slice(&tmp[..n.min(room)]);
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err)
+                        if err.kind() == ErrorKind::WouldBlock
+                            || err.kind() == ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let response = String::from_utf8_lossy(&buf);
             assert!(
                 response.starts_with("HTTP/1.1 200"),
                 "a split request line still selects the block route, got {response}"
