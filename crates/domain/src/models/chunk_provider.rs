@@ -3157,6 +3157,30 @@ mod tests {
         .unwrap();
     }
 
+    /// Flip the last byte of one cached path. The index key stays the same.
+    fn damage_cached_path(
+        db: &DatabaseProvider,
+        config: &Config,
+        tx: &DataTransaction,
+        offset: u32,
+    ) {
+        use irys_database::tables::CachedChunks;
+        use irys_types::data_tree::chunk_key;
+
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        let tx_offset = TxChunkOffset::from(offset);
+        let key = chunk_key(commitment, tx_offset);
+        db.update_cache_eyre(|wtx| {
+            let mut row = wtx.get::<CachedChunks>(key)?.expect("cached path row");
+            let last = row.data_path.0.len() - 1;
+            row.data_path.0[last] ^= 0xff;
+            wtx.put::<CachedChunks>(key, row)?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
     fn assert_body_absent(
         provider: &ChunkProvider,
         ledger: DataLedger,
@@ -3367,6 +3391,62 @@ mod tests {
             .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
             .expect("the second module has the path");
         assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// A cache row with the right key and a damaged path is a miss. No module is attached.
+    #[test]
+    fn stored_chunk_paths_ignore_a_damaged_cache_path() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-damaged-cache", 4);
+        let tx = tx_of_chunks(&config, 1);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_paths_without_bodies(&db, &config, &tx, &[0]);
+        damage_cached_path(&db, &config, &tx, 0);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, Vec::new(), db);
+
+        assert!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+                .is_none(),
+            "a damaged cache path is a miss"
+        );
+        Ok(())
+    }
+
+    /// One module path is damaged. Its sibling on the same module still opens.
+    #[test]
+    fn stored_chunk_paths_keep_a_good_sibling_when_one_module_path_is_damaged() -> eyre::Result<()>
+    {
+        let (tmp, config) = opened_span("stored-paths-damaged-sibling", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 2);
+        index_tx_on(&sm, &tx, 0);
+        let mut bad = tx.chunk_proof(TxChunkOffset::from(0)).unwrap().0;
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        remember_data_path(&sm, PartitionChunkOffset::from(0), &bad);
+        let good = tx.chunk_proof(TxChunkOffset::from(1)).unwrap();
+        remember_data_path(&sm, PartitionChunkOffset::from(1), &good.0);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        assert!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
+                .is_none(),
+            "the damaged chunk makes the range a miss"
+        );
+        assert_eq!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 1, 2)?
+                .expect("the sibling path opens"),
+            paths_of(&tx, 1, 2)
+        );
         Ok(())
     }
 
