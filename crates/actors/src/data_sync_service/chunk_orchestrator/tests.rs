@@ -3268,29 +3268,34 @@ async fn placement_read_failure_delays_offset_and_continues_round() {
 /// record moves into `delay_request`: the placement path would count too.
 #[test_log::test(tokio::test)]
 async fn peers_exhausted_count_skips_a_placement_delay() {
-    let before_placement = metrics::test_peers_exhausted_count();
-    assert_placement_read_failure_yields_to_next_offset(true);
-    assert_eq!(
-        metrics::test_peers_exhausted_count(),
-        before_placement,
-        "a placement-read delay is not peer exhaustion"
-    );
+    let count = Arc::new(AtomicU64::new(0));
+    metrics::PEERS_EXHAUSTED_OBSERVER
+        .scope(Arc::clone(&count), async {
+            let before_placement = count.load(Ordering::Relaxed);
+            assert_placement_read_failure_yields_to_next_offset(true);
+            assert_eq!(
+                count.load(Ordering::Relaxed),
+                before_placement,
+                "a placement-read delay is not peer exhaustion"
+            );
 
-    let before_excluded = metrics::test_peers_exhausted_count();
-    dispatch_with_every_peer_excluded();
-    assert_eq!(
-        metrics::test_peers_exhausted_count(),
-        before_excluded + 1,
-        "every current peer excluded counts once"
-    );
+            let before_excluded = count.load(Ordering::Relaxed);
+            dispatch_with_every_peer_excluded();
+            assert_eq!(
+                count.load(Ordering::Relaxed),
+                before_excluded + 1,
+                "every current peer excluded counts once"
+            );
 
-    let before_absent = metrics::test_peers_exhausted_count();
-    dispatch_with_every_peer_absent();
-    assert_eq!(
-        metrics::test_peers_exhausted_count(),
-        before_absent + 1,
-        "every current peer absent counts once"
-    );
+            let before_absent = count.load(Ordering::Relaxed);
+            dispatch_with_every_peer_absent();
+            assert_eq!(
+                count.load(Ordering::Relaxed),
+                before_absent + 1,
+                "every current peer absent counts once"
+            );
+        })
+        .await;
 }
 
 fn dispatch_with_every_peer_excluded() {
