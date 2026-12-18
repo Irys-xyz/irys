@@ -2128,6 +2128,36 @@ impl DataSyncServiceInner {
         }
     }
 
+    fn on_peer_event(&mut self, event: irys_domain::PeerEvent) {
+        match event {
+            irys_domain::PeerEvent::BecameActive { .. } => {
+                self.synchronize_peers_and_orchestrators();
+            }
+            irys_domain::PeerEvent::BecameInactive { mining_addr, .. } => {
+                debug!("Peer became inactive: {}", mining_addr);
+                self.synchronize_peers_and_orchestrators();
+            }
+            irys_domain::PeerEvent::PeerUpdated { mining_addr, .. } => {
+                // A key change can name a miner that has no manager yet.
+                // Build that manager from the epoch assignments before the
+                // orchestrators choose peers. An existing miner only refreshes.
+                let missing = !self
+                    .active_peer_bandwidth_managers
+                    .read()
+                    .unwrap()
+                    .contains_key(&mining_addr);
+                if missing {
+                    self.sync_peer_partition_assignments();
+                }
+                self.update_orchestrator_peers();
+            }
+            irys_domain::PeerEvent::PeerRemoved { mining_addr, .. } => {
+                debug!("Peer removed: {}", mining_addr);
+                self.handle_peer_disconnection(mining_addr);
+            }
+        }
+    }
+
     fn update_orchestrator_peers(&mut self) {
         // PeerUpdated and resync do not rebuild an existing manager. The
         // lookup may now name a different API for the same mining address.
@@ -2480,24 +2510,7 @@ impl DataSyncService {
 
                 evt = peer_events_rx.recv() => {
                     match evt {
-                        Ok(irys_domain::PeerEvent::BecameActive { .. }) => {
-                            // New active peer available; resync orchestrators/managers
-                            self.inner.synchronize_peers_and_orchestrators();
-                        }
-                        Ok(irys_domain::PeerEvent::BecameInactive { mining_addr, .. }) => {
-                            // Peer no longer active; resync
-                            debug!("Peer became inactive: {}", mining_addr);
-                            self.inner.synchronize_peers_and_orchestrators();
-                        }
-                        Ok(irys_domain::PeerEvent::PeerUpdated { .. }) => {
-                            // Metadata changed; just refresh orchestrator peer sets
-                            self.inner.update_orchestrator_peers();
-                        }
-                        Ok(irys_domain::PeerEvent::PeerRemoved { mining_addr, .. }) => {
-                            // Treat same as disconnect
-                            debug!("Peer removed: {}", mining_addr);
-                            self.inner.handle_peer_disconnection(mining_addr);
-                        }
+                        Ok(event) => self.inner.on_peer_event(event),
                         Err(error) => match peer_event_channel_fault(error) {
                             PeerEventChannelFault::Lagged => {
                                 // Missed events; do a conservative resync
@@ -5338,6 +5351,77 @@ mod bandwidth_manager_reconcile_tests {
             shared.fetch(1).await,
             Some(shared.api_a),
             "the next fetch must use the peer that now serves the mining address"
+        );
+    }
+
+    /// Breaks if a mining-key change only refreshes managers that already
+    /// exist. The new key is already assigned to this slot. The peer stays
+    /// active, so only `PeerUpdated` fires. The old key has no copy of the
+    /// offset. The fetch must use the peer that now serves the new key.
+    #[tokio::test]
+    async fn peer_update_fetches_from_a_newly_assigned_key() {
+        let mut shared = SharedMining::open();
+        let new_mining = IrysAddress::from([0x22; 20]);
+        {
+            let tip = shared.inner.block_tree.read().tip;
+            let mut tree = shared.inner.block_tree.write();
+            let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
+            let mut snapshot = (*entry.epoch_snapshot).clone();
+            let pa = PartitionAssignment {
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(0),
+                miner_address: new_mining,
+                partition_hash: H256::from([0x45; 32]),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(
+                    &shared.inner.config.consensus,
+                ),
+            };
+            snapshot
+                .partition_assignments
+                .data_partitions
+                .insert(pa.partition_hash, pa);
+            entry.epoch_snapshot = Arc::new(snapshot);
+        }
+        assert!(
+            shared
+                .inner
+                .active_peer_bandwidth_managers
+                .read()
+                .unwrap()
+                .get(&new_mining)
+                .is_none(),
+            "the new key has no manager until the update"
+        );
+
+        let mut moved = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
+        moved.mining_address = new_mining;
+        shared.peer_list.add_or_update_peer(moved, true);
+        let updated = shared
+            .peer_list
+            .peer_by_id(&shared.peer_b)
+            .expect("peer b after the key change");
+        assert_eq!(updated.mining_address, new_mining);
+        assert!(
+            shared.peer_list.peer_by_id(&shared.peer_a).expect("peer a").is_active(),
+            "the peer that keeps the old key stays active, so no activation resync runs"
+        );
+        assert!(
+            updated.is_active(),
+            "the peer stays active, so the update is the only event"
+        );
+
+        shared
+            .inner
+            .on_peer_event(irys_domain::PeerEvent::PeerUpdated {
+                mining_addr: new_mining,
+                peer: updated,
+            });
+        shared.block_with_empty_answer();
+
+        assert_eq!(
+            shared.fetch(1).await,
+            Some(shared.api_b),
+            "the update must fetch from the peer that serves the new assigned key"
         );
     }
 
