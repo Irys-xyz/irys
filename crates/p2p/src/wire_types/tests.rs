@@ -167,6 +167,35 @@ fn test_block_body_roundtrip() {
 // None/empty edge case tests
 // =============================================================================
 
+/// Gossip `termFee` and `permFee` reject an empty string. `"0"` still parses.
+#[test]
+fn empty_fee_strings_are_rejected() {
+    let wire_type: wire::DataTransactionHeader = canonical_data_tx_header().into();
+    let json = serde_json::to_value(&wire_type).unwrap();
+
+    for key in ["termFee", "permFee"] {
+        let mut zero = json.clone();
+        zero[key] = serde_json::json!("0");
+        let parsed: wire::DataTransactionHeader =
+            serde_json::from_value(zero).expect("explicit zero fee parses");
+        let roundtrip: DataTransactionHeader = parsed.into();
+        if key == "termFee" {
+            assert_eq!(roundtrip.term_fee, irys_types::BoundedFee::zero());
+        } else {
+            assert_eq!(roundtrip.perm_fee, Some(irys_types::BoundedFee::zero()));
+        }
+
+        let mut blank = json.clone();
+        blank[key] = serde_json::json!("");
+        let err = serde_json::from_value::<wire::DataTransactionHeader>(blank)
+            .expect_err("empty fee string must not become zero");
+        assert!(
+            err.to_string().contains("empty"),
+            "error should say the fee string is empty, got {err}"
+        );
+    }
+}
+
 /// Repeated keys are rejected on the raw gossip JSON. A later value must not
 /// hide an earlier one. `version` and a signed field (`termFee`) both count.
 #[test]

@@ -1121,6 +1121,35 @@ mod tests {
         assert!(rest.is_empty(), "the whole buffer should be consumed");
     }
 
+    /// `termFee` and `permFee` reject an empty string. `"0"` still parses.
+    #[test]
+    fn empty_fee_strings_are_rejected() {
+        let config = ConsensusConfig::testing();
+        let header = mock_header(&config);
+        let json = serde_json::to_value(&header).unwrap();
+
+        for key in ["termFee", "permFee"] {
+            let mut zero = json.clone();
+            zero[key] = serde_json::json!("0");
+            let parsed: DataTransactionHeader =
+                serde_json::from_value(zero).expect("explicit zero fee parses");
+            if key == "termFee" {
+                assert_eq!(parsed.term_fee, BoundedFee::zero());
+            } else {
+                assert_eq!(parsed.perm_fee, Some(BoundedFee::zero()));
+            }
+
+            let mut blank = json.clone();
+            blank[key] = serde_json::json!("");
+            let err = serde_json::from_value::<DataTransactionHeader>(blank)
+                .expect_err("empty fee string must not become zero");
+            assert!(
+                err.to_string().contains("empty"),
+                "error should say the fee string is empty, got {err}"
+            );
+        }
+    }
+
     /// Repeated keys are rejected on the raw JSON text. A later value must not
     /// hide an earlier one. `version` and a signed field (`termFee`) both count.
     #[test]
