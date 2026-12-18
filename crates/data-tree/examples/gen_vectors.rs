@@ -297,7 +297,7 @@ const TX_ROOT_DESCRIPTION: &str = concat!(
     "The empty root is 32 zero bytes and has no path. ",
     "Each non-empty tree has paths for its first, middle, and last entries. ",
     "Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. ",
-    "The chunk size is 4 for every entry. ",
+    "Use the chunk size recorded on each entry. ",
     "One more tree uses Publish, distinct hash bytes, data sizes with a nonzero high byte, ",
     "and prefixes within the data size. ",
     "One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. ",
