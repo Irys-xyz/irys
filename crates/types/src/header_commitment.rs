@@ -221,6 +221,10 @@ fn mining_hash(
     poa: &PoaData,
     vdf: &VDFLimiterInfo,
 ) -> H256 {
+    // Admission tests read this count. A path or checkpoint list past the
+    // validation maximum must stay at zero.
+    #[cfg(feature = "test-utils")]
+    note_mining_hash();
     let PoaData {
         partition_chunk_offset,
         partition_hash,
@@ -306,6 +310,26 @@ pub fn reset_ingress_proof_group_hash_count() {
 #[cfg(feature = "test-utils")]
 pub fn ingress_proof_group_hash_count() -> u64 {
     INGRESS_PROOF_GROUP_HASHES.with(Cell::get)
+}
+
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static MINING_HASHES: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-utils")]
+fn note_mining_hash() {
+    MINING_HASHES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[cfg(feature = "test-utils")]
+pub fn reset_mining_hash_count() {
+    MINING_HASHES.with(|count| count.set(0));
+}
+
+#[cfg(feature = "test-utils")]
+pub fn mining_hash_count() -> u64 {
+    MINING_HASHES.with(Cell::get)
 }
 
 /// The version byte comes first because it fixes the width of the rest.

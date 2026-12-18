@@ -270,6 +270,23 @@ fn count_exceeds(len: usize, max: u64) -> bool {
     }
 }
 
+/// A transaction path is 16 bytes plus at most 32 siblings of 32 bytes.
+/// Validation rejects a longer buffer before it reads the path.
+fn tx_path_exceeds_validation_max(path: &Base64) -> bool {
+    path.len() > 16 + 32 * 32
+}
+
+/// The longest data path is the chunk path of chunk 0 at `MAX_CHUNK_COUNT`.
+/// Validation rejects a longer buffer before it reads the path.
+fn data_path_exceeds_validation_max(path: &Base64) -> bool {
+    let Some(max_depth) = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT) else {
+        return true;
+    };
+    let max_len = irys_data_tree::CHUNK_ROOT_ITEM_SIZE
+        + usize::try_from(max_depth).expect("depth fits usize") * irys_data_tree::HASH_SIZE;
+    path.len() > max_len
+}
+
 impl IrysBlockHeader {
     /// The digest that the miner signs.
     ///
@@ -363,7 +380,7 @@ impl IrysBlockHeader {
     }
 
     /// Structural limits full validation already enforces, applied before the
-    /// version 2 block hash reads every proof group.
+    /// version 2 block hash reads every proof group, path, and checkpoint.
     ///
     /// The parent epoch is not available here. Admission therefore allows both
     /// data-ledger shapes validation can accept, and it does not check the
@@ -371,6 +388,26 @@ impl IrysBlockHeader {
     /// stays uncapped, matching validation. Proof caps use the same hardfork
     /// accessors as validation, at this header's timestamp.
     fn v2_admission_bounds_hold(&self, consensus: &crate::ConsensusConfig) -> bool {
+        // The mining hash reads every path byte. Validation rejects a
+        // transaction path above 16 bytes plus 32 siblings, and a data path
+        // above the longest chunk path, before it uses the bytes.
+        if let Some(path) = &self.poa.tx_path
+            && tx_path_exceeds_validation_max(path)
+        {
+            return false;
+        }
+        if let Some(path) = &self.poa.data_path
+            && data_path_exceeds_validation_max(path)
+        {
+            return false;
+        }
+        // Validation compares only the last step with this count. A longer
+        // list cannot pass. The earlier steps have no such count.
+        if self.vdf_limiter_info.last_step_checkpoints.len()
+            > consensus.vdf.num_checkpoints_in_vdf_step
+        {
+            return false;
+        }
         if self.system_ledgers.len() > SystemLedger::ALL.len() {
             return false;
         }
@@ -2379,6 +2416,120 @@ mod tests {
         crate::reset_ingress_proof_group_hash_count();
         let admitted = header.is_signature_and_poa_chunk_valid(consensus);
         (admitted, crate::ingress_proof_group_hash_count())
+    }
+
+    /// The mining hash reads path bytes and checkpoint lists. Signing does too,
+    /// so the count starts after the signature assert.
+    fn mining_hashes_by_admission(
+        header: &IrysBlockHeader,
+        consensus: &crate::ConsensusConfig,
+    ) -> (bool, u64) {
+        crate::reset_mining_hash_count();
+        let admitted = header.is_signature_and_poa_chunk_valid(consensus);
+        (admitted, crate::mining_hash_count())
+    }
+
+    /// A transaction path is 16 bytes plus at most 32 siblings of 32 bytes.
+    /// A data path stops at the chunk path of chunk 0 of the largest upload.
+    /// The last-step checkpoint list stops at the configured count. One byte
+    /// or one checkpoint past that maximum is rejected before the mining hash.
+    /// The earlier VDF steps are not capped by that count. Version 1 is unchanged.
+    #[test]
+    fn version_2_admission_bounds_paths_and_last_step_checkpoints() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = &config.consensus;
+        let max_tx_path = 16 + 32 * 32;
+        assert_eq!(max_tx_path, 1_040);
+        let max_depth =
+            irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).expect("chunk count");
+        let max_data_path = irys_data_tree::CHUNK_ROOT_ITEM_SIZE
+            + usize::try_from(max_depth).expect("depth fits") * irys_data_tree::HASH_SIZE;
+        let checkpoints = consensus.vdf.num_checkpoints_in_vdf_step;
+
+        let tx_exact = signed_v2(&config, |inner| {
+            inner.poa.tx_path = Some(Base64(vec![0_u8; max_tx_path]));
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&tx_exact, consensus);
+        assert!(
+            admitted,
+            "a transaction path at 1040 bytes must be admitted"
+        );
+        assert_eq!(hashed, 1, "admission hashes the mining fields once");
+
+        let tx_over = signed_v2(&config, |inner| {
+            inner.poa.tx_path = Some(Base64(vec![0_u8; max_tx_path + 1]));
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&tx_over, consensus);
+        assert!(
+            !admitted,
+            "one byte over the transaction path maximum must be rejected"
+        );
+        assert_eq!(
+            hashed, 0,
+            "an oversized transaction path must not be hashed"
+        );
+
+        let data_exact = signed_v2(&config, |inner| {
+            inner.poa.data_path = Some(Base64(vec![0_u8; max_data_path]));
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&data_exact, consensus);
+        assert!(
+            admitted,
+            "the longest data path validation allows must be admitted"
+        );
+        assert_eq!(hashed, 1);
+
+        let data_over = signed_v2(&config, |inner| {
+            inner.poa.data_path = Some(Base64(vec![
+                0_u8;
+                max_data_path + irys_data_tree::HASH_SIZE
+            ]));
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&data_over, consensus);
+        assert!(
+            !admitted,
+            "one hash over the data path maximum must be rejected"
+        );
+        assert_eq!(hashed, 0, "an oversized data path must not be hashed");
+
+        let checkpoints_exact = signed_v2(&config, |inner| {
+            inner.vdf_limiter_info.last_step_checkpoints =
+                H256List(vec![H256::zero(); checkpoints]);
+            inner.vdf_limiter_info.steps = H256List(vec![H256::zero(); checkpoints + 8]);
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&checkpoints_exact, consensus);
+        assert!(
+            admitted,
+            "the configured checkpoint count must be admitted, and a longer step list stays admitted"
+        );
+        assert_eq!(hashed, 1);
+
+        let checkpoints_over = signed_v2(&config, |inner| {
+            inner.vdf_limiter_info.last_step_checkpoints =
+                H256List(vec![H256::zero(); checkpoints + 1]);
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&checkpoints_over, consensus);
+        assert!(
+            !admitted,
+            "one checkpoint over the configured count must be rejected"
+        );
+        assert_eq!(hashed, 0, "an oversized checkpoint list must not be hashed");
+
+        let mut version_1 = mock_header();
+        version_1.poa.tx_path = Some(Base64(vec![0_u8; max_tx_path + 1]));
+        version_1.vdf_limiter_info.last_step_checkpoints =
+            H256List(vec![H256::zero(); checkpoints + 1]);
+        let mut version_1 = IrysBlockHeader::V1(version_1);
+        config
+            .irys_signer()
+            .sign_block_header(&mut version_1)
+            .unwrap();
+        let (admitted, hashed) = mining_hashes_by_admission(&version_1, consensus);
+        assert!(
+            admitted,
+            "version 1 admission does not use the version 2 bounds"
+        );
+        assert_eq!(hashed, 0, "a version 1 id is the hash of the signature");
     }
 
     fn consensus_with_caps(
