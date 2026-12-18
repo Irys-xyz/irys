@@ -1295,13 +1295,15 @@ impl DataSyncServiceInner {
         }
     }
 
-    /// The bandwidth manager for `peer` still advertises `api`.
+    /// The live mining lookup for `peer` still names `api`.
+    ///
+    /// The bandwidth manager changes only when the peer event is applied. An
+    /// unmatched reply can arrive while that event is still queued, so the
+    /// peer list is the source for this check.
     fn sender_endpoint_is_current(&self, peer: IrysAddress, api: std::net::SocketAddr) -> bool {
-        self.active_peer_bandwidth_managers
-            .read()
-            .unwrap()
-            .get(&peer)
-            .is_some_and(|manager| manager.peer_address.api == api)
+        self.peer_list
+            .peer_by_mining_address(&peer)
+            .is_some_and(|item| item.address.api == api)
     }
 
     /// A peer delivered a body. Release its slot now and carry the body
@@ -6421,6 +6423,156 @@ mod bandwidth_manager_reconcile_tests {
             shared.inner.delivery.ingress_permits.available_permits(),
             permits - 1,
             "the current sender's body holds one delivery permit"
+        );
+    }
+
+    /// The module is capacity, so the reply is unmatched. The manager is left
+    /// as it was: `SyncPartitions` already ran.
+    async fn move_to_capacity(shared: &mut SharedMining) {
+        {
+            let modules = shared.inner.storage_modules.read().unwrap();
+            let sm = modules
+                .iter()
+                .find(|module| module.id == shared.sm_id)
+                .expect("module");
+            let mut assignment = sm.partition_assignment().expect("assignment");
+            assignment.ledger_id = None;
+            assignment.slot_index = None;
+            sm.assign_partition(assignment, 0).expect("capacity");
+        }
+        shared
+            .inner
+            .handle_message(super::DataSyncServiceMessage::SyncPartitions)
+            .await
+            .expect("capacity sync");
+        assert!(
+            !shared.inner.chunk_orchestrators.contains_key(&shared.sm_id),
+            "capacity drops the orchestrator"
+        );
+    }
+
+    /// Change who owns the mining lookup. Do not tell the service. A handshake
+    /// past the cooldown queues `PeerUpdated`; the manager stays on the old API
+    /// until that event is applied.
+    fn retarget_lookup_without_the_peer_event(shared: &mut SharedMining, owner_is_b: bool) {
+        let mut peer_b = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
+        if owner_is_b {
+            peer_b.mining_address = shared.mining;
+        } else {
+            peer_b.mining_address = IrysAddress::from([0x22; 20]);
+        }
+        // Past the handshake cooldown, so the peer list queues `PeerUpdated`.
+        peer_b.last_seen = 6_000;
+        shared.peer_list.add_or_update_peer(peer_b, true);
+    }
+
+    /// Breaks if an unmatched reply trusts the bandwidth manager while the
+    /// mining-lookup event is still queued. One direction keeps the sender
+    /// that the lookup just restored. The other drops the endpoint that left.
+    #[tokio::test]
+    async fn an_unmatched_reply_uses_the_live_mining_lookup_while_the_peer_event_is_queued() {
+        let mut returned = SharedMining::open();
+        give_lookup_to_a(&mut returned);
+        move_to_capacity(&mut returned).await;
+        let mut queued = returned.peer_list.subscribe_to_peer_events();
+        retarget_lookup_without_the_peer_event(&mut returned, true);
+        assert!(
+            queued.try_recv().is_ok(),
+            "the lookup change is still queued"
+        );
+        assert_eq!(
+            manager(&returned)
+                .get(&returned.mining)
+                .expect("manager")
+                .peer_address
+                .api,
+            returned.api_a,
+            "the manager still names the previous endpoint"
+        );
+        assert_eq!(
+            returned
+                .peer_list
+                .peer_by_mining_address(&returned.mining)
+                .expect("lookup")
+                .address
+                .api,
+            returned.api_b,
+            "the live lookup is B again"
+        );
+        let permits = returned.inner.delivery.ingress_permits.available_permits();
+        let restored = one_valid_chunk(&returned.inner.config);
+        returned
+            .inner
+            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
+                storage_module_id: returned.sm_id,
+                chunk_offset: PartitionChunkOffset::from(0),
+                peer_address: returned.mining,
+                api: returned.api_b,
+                attempt: 1,
+                chunk: irys_types::ChunkFormat::Unpacked(restored.clone()),
+            })
+            .await
+            .expect("restored completion");
+        let received = returned
+            .ingress_body()
+            .await
+            .expect("the restored lookup still reaches ingress");
+        assert_eq!(received, restored);
+        assert_eq!(
+            returned.inner.delivery.ingress_permits.available_permits(),
+            permits - 1,
+            "the restored sender holds one delivery permit"
+        );
+
+        let mut departed = SharedMining::open();
+        move_to_capacity(&mut departed).await;
+        let mut queued = departed.peer_list.subscribe_to_peer_events();
+        retarget_lookup_without_the_peer_event(&mut departed, false);
+        assert!(
+            queued.try_recv().is_ok(),
+            "the lookup change is still queued"
+        );
+        assert_eq!(
+            manager(&departed)
+                .get(&departed.mining)
+                .expect("manager")
+                .peer_address
+                .api,
+            departed.api_b,
+            "the manager still names the endpoint that left"
+        );
+        assert_eq!(
+            departed
+                .peer_list
+                .peer_by_mining_address(&departed.mining)
+                .expect("lookup")
+                .address
+                .api,
+            departed.api_a,
+            "the live lookup is A"
+        );
+        let permits = departed.inner.delivery.ingress_permits.available_permits();
+        let left = one_valid_chunk(&departed.inner.config);
+        departed
+            .inner
+            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
+                storage_module_id: departed.sm_id,
+                chunk_offset: PartitionChunkOffset::from(0),
+                peer_address: departed.mining,
+                api: departed.api_b,
+                attempt: 1,
+                chunk: irys_types::ChunkFormat::Unpacked(left),
+            })
+            .await
+            .expect("departed completion");
+        assert!(
+            departed.ingress_body().await.is_none(),
+            "an endpoint the lookup has left must not reach ingress"
+        );
+        assert_eq!(
+            departed.inner.delivery.ingress_permits.available_permits(),
+            permits,
+            "an endpoint the lookup has left must not take a delivery permit"
         );
     }
 
