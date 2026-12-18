@@ -301,6 +301,27 @@ fn plain_proof_catches_edges_but_not_hidden_middle_boundaries() {
     );
 }
 
+#[test]
+fn verifier_rejects_a_zero_size_and_an_index_past_the_count() {
+    let root = NodeHash::from([0; HASH_SIZE]);
+    let proof = vec![0_u8; size_of::<u64>() * 2];
+    assert_eq!(
+        verify_tx_root_path(&root, 0, 1, &proof, &entry(0, 0, 1)),
+        Err(TxRootError::DataSizeZero)
+    );
+    assert_eq!(
+        verify_tx_root_path(&root, 0, 1, &proof, &entry(0, 1, 0)),
+        Err(TxRootError::ChunkSizeZero)
+    );
+    assert_eq!(
+        verify_tx_root_path(&root, 1, 1, &proof, &entry(0, 1, 1)),
+        Err(TxRootError::LeafIndexOutOfRange {
+            leaf_index: 1,
+            leaf_count: 1,
+        })
+    );
+}
+
 proptest! {
     #[test]
     fn random_sizes_round_trip(sizes in prop::collection::vec(1_u64..=1_000_000, 1..=100), chunk_size in 1_u64..=10_000) {
@@ -312,7 +333,113 @@ proptest! {
     }
 
     #[test]
-    fn arbitrary_proof_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..=2048), index in any::<usize>(), count in any::<usize>()) {
-        let _ = verify_tx_root_path(&NodeHash::from([0; HASH_SIZE]), index, count, &bytes, &entry(0, 1, 1));
+    fn exact_path_length_passes_and_one_byte_off_does_not(
+        (index, count, proof) in proof_of_exact_length()
+    ) {
+        let root = NodeHash::from([0; HASH_SIZE]);
+        let entry = entry(0, 1, 1);
+        let index = index as usize;
+        let count = count as usize;
+        let exact = verify_tx_root_path(&root, index, count, &proof, &entry);
+        prop_assert!(
+            !matches!(exact, Err(TxRootError::InvalidProofLength { .. })),
+            "an exact path length must pass the length check: {exact:?}"
+        );
+        let at_offset = verify_tx_root_path_at_offset(&root, index, count, &proof, &entry, 0);
+        prop_assert!(
+            !matches!(at_offset, Err(TxRootError::InvalidProofLength { .. })),
+            "the offset check uses the same length: {at_offset:?}"
+        );
+
+        let mut short = proof.clone();
+        short.pop();
+        let mut long = proof;
+        long.push(0);
+        for bytes in [short, long] {
+            let path = verify_tx_root_path(&root, index, count, &bytes, &entry);
+            let offset = verify_tx_root_path_at_offset(&root, index, count, &bytes, &entry, 0);
+            prop_assert!(
+                matches!(path, Err(TxRootError::InvalidProofLength { .. })),
+                "one byte off the exact length: {path:?}"
+            );
+            prop_assert!(
+                matches!(offset, Err(TxRootError::InvalidProofLength { .. })),
+                "one byte off the exact length: {offset:?}"
+            );
+        }
     }
+
+    #[test]
+    fn counts_outside_u32_stop_before_the_path(
+        count in counts_that_stop_before_the_path(),
+        bytes in prop::collection::vec(any::<u8>(), 0..=64)
+    ) {
+        let root = NodeHash::from([0; HASH_SIZE]);
+        let entry = entry(0, 1, 1);
+        let path = verify_tx_root_path(&root, 0, count, &bytes, &entry);
+        let offset = verify_tx_root_path_at_offset(&root, 0, count, &bytes, &entry, 0);
+        prop_assert!(
+            matches!(path, Err(TxRootError::LeafCountOutOfRange { leaf_count }) if leaf_count == count),
+            "{path:?}"
+        );
+        prop_assert!(
+            matches!(offset, Err(TxRootError::LeafCountOutOfRange { leaf_count }) if leaf_count == count),
+            "{offset:?}"
+        );
+    }
+
+    #[test]
+    fn indexes_outside_the_count_stop_before_the_path(
+        (index, count) in (1_u32..=64).prop_flat_map(|count| (count..count.saturating_add(4), Just(count))),
+        bytes in prop::collection::vec(any::<u8>(), 0..=64)
+    ) {
+        let root = NodeHash::from([0; HASH_SIZE]);
+        let entry = entry(0, 1, 1);
+        let index = index as usize;
+        let count = count as usize;
+        let path = verify_tx_root_path(&root, index, count, &bytes, &entry);
+        let offset = verify_tx_root_path_at_offset(&root, index, count, &bytes, &entry, 0);
+        prop_assert!(
+            matches!(
+                path,
+                Err(TxRootError::LeafIndexOutOfRange { leaf_index, leaf_count })
+                    if leaf_index == index && leaf_count == count
+            ),
+            "{path:?}"
+        );
+        prop_assert!(
+            matches!(offset, Err(TxRootError::LeafIndexOutOfRange { .. })),
+            "{offset:?}"
+        );
+    }
+}
+
+/// Zero is out of range on every width. A count above `u32::MAX` fits only in
+/// a 64-bit `usize`; the old cast truncated it to a valid count on 32-bit.
+fn counts_that_stop_before_the_path() -> impl Strategy<Value = usize> {
+    let zero = Just(0_usize);
+    #[cfg(target_pointer_width = "64")]
+    {
+        prop_oneof![
+            zero,
+            (1_u64..=64).prop_map(|extra| {
+                usize::try_from(u64::from(u32::MAX) + extra)
+                    .expect("count above u32::MAX fits usize")
+            })
+        ]
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        zero
+    }
+}
+
+fn proof_of_exact_length() -> impl Strategy<Value = (u32, u32, Vec<u8>)> {
+    (1_u32..=64).prop_flat_map(|count| {
+        (0..count).prop_flat_map(move |index| {
+            let len = size_of::<u64>() * 2
+                + HASH_SIZE * depth(index, count).expect("index is below the count") as usize;
+            prop::collection::vec(any::<u8>(), len).prop_map(move |proof| (index, count, proof))
+        })
+    })
 }

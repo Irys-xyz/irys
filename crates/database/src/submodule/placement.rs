@@ -2,7 +2,9 @@
 //!
 //! A placement is the tx-path interval, the data root and data commitment
 //! recovered from the stored path and its leaf binding, and the
-//! [`DataRootInfo`] that covers the probe offset. v2 does not store a ledger, a block height, or a tx index.
+//! [`DataRootInfo`] that covers the probe offset. The returned placement omits
+//! the ledger, the block height, and the tx index. The leaf binding still
+//! stores the ledger.
 
 use eyre::eyre;
 use irys_types::{
@@ -11,7 +13,7 @@ use irys_types::{
 
 use super::interval::IntervalRow;
 use super::store::SubmoduleRead;
-use super::tables::{DataRootInfo, Placement};
+use super::tables::{DataRootInfo, Placement, TxLeafBinding};
 
 pub(super) fn read_placement_at<R: SubmoduleRead + ?Sized>(
     reader: &R,
@@ -156,11 +158,11 @@ fn placements_for_interval<R: SubmoduleRead + ?Sized>(
     query_end: PartitionChunkOffset,
     geometry: &Geometry,
 ) -> eyre::Result<Vec<Placement>> {
-    let Some((data_root, data_commitment)) =
-        data_root_for_stored_path(reader, interval.tx_path_hash, geometry)?
-    else {
+    let Some(binding) = stored_tx_binding(reader, interval.tx_path_hash)? else {
         return Ok(Vec::new());
     };
+    let data_root = DataRoot(binding.data_root);
+    let data_commitment = binding.data_commitment(geometry);
     let Some(infos) = reader.get_data_root_infos_for_commitment(data_commitment)? else {
         return Ok(Vec::new());
     };
@@ -187,6 +189,11 @@ fn placements_for_interval<R: SubmoduleRead + ?Sized>(
         let Some(info) = covering_info(&infos.0, *cut)? else {
             continue;
         };
+        // The commitment came from the binding. The info row is a second
+        // copy of the root and the size. A stale copy must not be returned.
+        if info.data_root != data_root || info.data_size != binding.data_size {
+            return Err(eyre!("data root info does not match the tx binding"));
+        }
         out.push(Placement {
             data_root,
             data_commitment,
@@ -229,17 +236,16 @@ fn covering_info(
     Ok((info.start_offset <= probe_rel).then(|| info.clone()))
 }
 
-/// Data root and data commitment for a stored tx path.
+/// Binding for a stored tx path.
 ///
 /// The stored-path check rebuilds the tx-entry hash and compares the storage
 /// key. It does not walk siblings or check a ledger root. `Ok(None)` means
 /// that the path bytes are absent. A missing binding or a key mismatch is
 /// corruption.
-fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
+fn stored_tx_binding<R: SubmoduleRead + ?Sized>(
     reader: &R,
     tx_path_hash: H256,
-    geometry: &Geometry,
-) -> eyre::Result<Option<(DataRoot, DataCommitment)>> {
+) -> eyre::Result<Option<TxLeafBinding>> {
     let Some(tx_path) = reader.get_full_tx_path(tx_path_hash)? else {
         return Ok(None);
     };
@@ -247,10 +253,7 @@ fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
         .get_tx_leaf_binding(tx_path_hash)?
         .ok_or_else(|| eyre!("missing tx_path binding for stored tx_path"))?;
     binding.check_stored_path(tx_path_hash, &tx_path)?;
-    Ok(Some((
-        DataRoot(binding.data_root),
-        binding.data_commitment(geometry),
-    )))
+    Ok(Some(binding))
 }
 
 #[cfg(test)]

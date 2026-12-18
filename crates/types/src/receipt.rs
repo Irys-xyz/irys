@@ -61,6 +61,9 @@ pub struct TxRootAnchor {
     pub ledger_id: u32,
     pub tx_root: H256,
     pub total_chunks: u64,
+    /// Cumulative chunk total of the previous block's entry for this ledger.
+    /// The predecessor comes from a trusted chain index. A missing predecessor
+    /// ledger entry has cumulative total 0.
     pub previous_total_chunks: u64,
 }
 
@@ -156,6 +159,8 @@ pub enum TxReceiptError {
     },
     #[error("receipt leaf index {leaf_index} is outside leaf count {leaf_count}")]
     InvalidLeafHints { leaf_index: u32, leaf_count: u32 },
+    /// Defensive: `previous_total + range` must not wrap. Current checks keep
+    /// that sum at or below the trusted ledger total.
     #[error("absolute ledger chunk offset overflows u64")]
     LedgerChunkOffsetOverflow,
     #[error("transaction path verification failed: {0}")]
@@ -183,7 +188,8 @@ pub enum TxReceiptError {
 /// membership. A version 1 header must contain its signed PoA chunk. A version
 /// 2 header can have `poa.chunk = None` because its signing preimage does not
 /// contain the chunk. `trusted_previous_total_chunks` must come from the
-/// previous block's ledger entry in a trusted chain index.
+/// previous block's ledger entry in a trusted chain index. A missing
+/// predecessor ledger entry has cumulative total 0.
 pub fn verify_tx_receipt(
     expected_tx_id: H256,
     expected_ledger: DataLedger,
@@ -345,6 +351,7 @@ fn verify_tx_receipt_with_trusted_values(
             actual: proved_block_total,
         });
     }
+    // A range past the proved block total must not wrap the absolute offset.
     let ledger_chunk_offset = trusted_previous_total_chunks
         .checked_add(block_chunk_range.start)
         .ok_or(TxReceiptError::LedgerChunkOffsetOverflow)?;
@@ -1092,5 +1099,72 @@ mod tests {
             ),
             wrong
         );
+    }
+
+    #[test]
+    fn receipt_rejects_zero_size_a_short_path_and_an_empty_ledger() {
+        let fixture = fixture(32);
+        let mut zero = fixture.receipt.clone();
+        zero.data_size = 0;
+        assert_eq!(
+            verify_tx_receipt(&zero, &fixture.header),
+            Err(TxReceiptError::TransactionPath(TxRootError::DataSizeZero))
+        );
+
+        let mut empty_path = fixture.receipt.clone();
+        empty_path.tx_path = Base64(Vec::new());
+        assert!(matches!(
+            verify_tx_receipt(&empty_path, &fixture.header),
+            Err(TxReceiptError::TransactionPath(
+                TxRootError::InvalidProofLength { .. }
+            ))
+        ));
+
+        let mut short = fixture.receipt.clone();
+        short.tx_path.0.pop();
+        assert!(matches!(
+            verify_tx_receipt(&short, &fixture.header),
+            Err(TxReceiptError::TransactionPath(
+                TxRootError::InvalidProofLength { .. }
+            ))
+        ));
+
+        let mut corrupt = fixture.receipt.clone();
+        let last = corrupt.tx_path.0.len() - 1;
+        corrupt.tx_path.0[last] ^= 1;
+        assert!(verify_tx_receipt(&corrupt, &fixture.header).is_err());
+
+        let mut header = fixture.header.clone();
+        header.data_ledgers[0].tx_ids.0.clear();
+        resign(&fixture, &mut header);
+        let mut missing = fixture.receipt.clone();
+        missing.block_hash = header.block_hash();
+        missing.leaf_count = 0;
+        assert!(matches!(
+            verify_tx_receipt(&missing, &header),
+            Err(TxReceiptError::TransactionNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn receipt_accepts_a_ledger_total_of_u64_max() {
+        let geometry = Geometry::new(1, 1).expect("one-byte chunks");
+        let fixture = fixture_on_ledger_with_geometry(0, &[1], DataLedger::Submit, &geometry);
+        let mut header = fixture.header.clone();
+        header.data_ledgers[0].total_chunks = u64::MAX;
+        resign(&fixture, &mut header);
+        let mut receipt = fixture.receipt.clone();
+        receipt.block_hash = header.block_hash();
+        let verified = super::verify_tx_receipt(
+            receipt.tx_id,
+            DataLedger::Submit,
+            &receipt,
+            &header,
+            u64::MAX - 1,
+            &geometry,
+        )
+        .expect("one chunk at the last u64 offset fits");
+        assert_eq!(verified.ledger_chunk_offset, u64::MAX - 1);
+        assert_eq!(verified.block_chunk_range, 0..1);
     }
 }

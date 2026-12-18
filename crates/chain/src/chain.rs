@@ -158,6 +158,7 @@ pub struct IrysNodeCtx {
     pub http_chunk_waiters: Arc<Semaphore>,
     pub tx_ingress_admission: Arc<Semaphore>,
     pub persisted_query_admission: Arc<Semaphore>,
+    pub receipt_query_admission: Arc<Semaphore>,
     /// Atomic timestamps tracking the last canonical advance / last reorg
     /// observed by [`BlockTreeService`]; same `Arc` is shared with the
     /// service worker and with [`ApiState`] so `/v1/tip` does not have to
@@ -188,6 +189,7 @@ impl IrysNodeCtx {
             http_chunk_waiters: Arc::clone(&self.http_chunk_waiters),
             tx_ingress_admission: Arc::clone(&self.tx_ingress_admission),
             persisted_query_admission: Arc::clone(&self.persisted_query_admission),
+            receipt_query_admission: Arc::clone(&self.receipt_query_admission),
             started_at: self.started_at,
             mining_address: self.config.node_config.miner_address(),
             block_tree_lifecycle: self.block_tree_lifecycle.clone(),
@@ -2415,6 +2417,9 @@ impl IrysNode {
             persisted_query_admission: Arc::new(Semaphore::new(
                 irys_api_server::routes::storage::MAX_IN_FLIGHT_PERSISTED_QUERIES,
             )),
+            receipt_query_admission: Arc::new(Semaphore::new(
+                irys_api_server::routes::tx::MAX_IN_FLIGHT_RECEIPT_QUERIES,
+            )),
             block_tree_lifecycle: block_tree_lifecycle.clone(),
             backfill_complete,
         };
@@ -2503,6 +2508,7 @@ impl IrysNode {
                 http_chunk_waiters: Arc::clone(&irys_node_ctx.http_chunk_waiters),
                 tx_ingress_admission: Arc::clone(&irys_node_ctx.tx_ingress_admission),
                 persisted_query_admission: Arc::clone(&irys_node_ctx.persisted_query_admission),
+                receipt_query_admission: Arc::clone(&irys_node_ctx.receipt_query_admission),
                 started_at: irys_node_ctx.started_at,
                 mining_address: irys_node_ctx.config.node_config.miner_address(),
                 block_tree_lifecycle: irys_node_ctx.block_tree_lifecycle.clone(),

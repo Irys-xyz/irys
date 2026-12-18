@@ -164,9 +164,10 @@ pub fn ensure_offline_consensus_headers(db: &DatabaseEnv) -> eyre::Result<()> {
                 "schema V{found} contains data transactions. This binary does not read those header bytes. A read-only tool does not migrate."
             );
         }
-        if found == 5 && crate::migration::database_contains_v5_ingress_proofs(db)? {
+        // V3 and V4 use this same header layout. A proof list is the shape this binary rejects.
+        if crate::migration::database_contains_v5_ingress_proofs(db)? {
             eyre::bail!(
-                "schema V5 contains ingress proofs this binary rejects. A read-only tool does not migrate."
+                "schema V{found} contains ingress proofs this binary rejects. A read-only tool does not migrate."
             );
         }
         return Ok(());
@@ -558,6 +559,9 @@ pub fn derive_tx_path_synthetic_with(
         )?;
         cpu_nanos = fit_nanos(cpu_at.elapsed())?;
         let chosen = &headers[leaf_index];
+        // The synthetic block's ledger starts at zero, so a later leaf's ledger
+        // offset is its chunk start. `cross_check_derived` requires that sum.
+        let tx_chunk_start = tx_chunk_start(&headers, leaf_index, chunk_size)?;
         BuiltPath {
             height: block.height,
             block_hash: *block_hash,
@@ -568,8 +572,8 @@ pub fn derive_tx_path_synthetic_with(
             data_root: chosen.data_root.0,
             tx_root,
             ledger_start: 0,
-            tx_ledger_start: 0,
-            tx_chunk_start: tx_chunk_start(&headers, leaf_index, chunk_size)?,
+            tx_ledger_start: tx_chunk_start,
+            tx_chunk_start,
             data_size: chosen.data_size,
             prefix_size: chosen.prefix_size,
             metadata_format: chosen.metadata_format,
@@ -2152,6 +2156,14 @@ mod tests {
         let ids = [headers[0].id, headers[1].id, headers[2].id];
         let derived = derive_tx_path_synthetic(&db, &ids, &block.block_hash, 1, TEST_CHUNK_SIZE)
             .expect("synthetic");
+        let expected_tx_ledger_start = derived
+            .ledger_start
+            .checked_add(derived.tx_chunk_start)
+            .expect("synthetic tx ledger start");
+        assert_eq!(
+            derived.tx_ledger_start, expected_tx_ledger_start,
+            "later leaf ledger start must be the block start plus the tx chunk start"
+        );
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
             DataLedger::Publish.get_id(),
             &headers,

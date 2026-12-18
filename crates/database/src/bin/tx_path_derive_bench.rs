@@ -191,6 +191,18 @@ fn entry() -> eyre::Result<i32> {
     run(&args)
 }
 
+/// Text printed for a schema stamp once the offline header guard has decided.
+///
+/// An accepted V3, V4, or V5 store has no header bytes this binary rejects.
+/// The classifier still calls that stamp unreadable, so that text is not printed.
+fn schema_notice(version: Option<u32>, accepted: bool) -> Option<String> {
+    let schema = tx_header_schema(version);
+    if accepted && !schema.readable {
+        return None;
+    }
+    Some(schema.message)
+}
+
 fn run(args: &Args) -> eyre::Result<i32> {
     let db_path = args.db.as_ref().ok_or_else(|| eyre!("--db is required"))?;
     if args.migrate_copy {
@@ -203,9 +215,11 @@ fn run(args: &Args) -> eyre::Result<i32> {
         "consensus schema stamp: {}",
         version.map_or_else(|| "absent".to_owned(), |value| value.to_string())
     );
-    let schema = tx_header_schema(version);
-    println!("{}", schema.message);
-    if let Err(err) = ensure_offline_consensus_headers(&db) {
+    let accepted = ensure_offline_consensus_headers(&db);
+    if let Some(message) = schema_notice(version, accepted.is_ok()) {
+        println!("{message}");
+    }
+    if let Err(err) = accepted {
         eprintln!("{err}");
         return Ok(2);
     }
@@ -1984,7 +1998,22 @@ fn validate(args: &Args) -> eyre::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Engine, Mode, parse_args, percentile};
+    use super::{Engine, Mode, parse_args, percentile, schema_notice};
+
+    #[test]
+    fn accepted_v3_to_v5_does_not_print_a_refusal() {
+        for version in [3, 4, 5] {
+            let notice = schema_notice(Some(version), true);
+            assert!(
+                notice.is_none(),
+                "an accepted V{version} store must not print a refusal: {notice:?}"
+            );
+        }
+        let refused = schema_notice(Some(3), false).expect("a refusal still names the stamp");
+        assert!(refused.contains("not the current"), "{refused}");
+        let current = schema_notice(Some(6), true).expect("V6 still describes the stamp");
+        assert!(current.contains("current stamp"), "{current}");
+    }
 
     fn temp() -> irys_testing_utils::tempfile::TempDir {
         irys_testing_utils::TempDirBuilder::new()

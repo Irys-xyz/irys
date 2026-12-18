@@ -226,7 +226,7 @@ impl BlockIndex {
                 checked_ledger_total_chunks(parent_total, ledger_txs, chunk_size).map_err(
                     |error| {
                         eyre::eyre!(
-                            "ledger {:?} chunk total overflow at height {}: {error}",
+                            "ledger {:?} invalid chunk total at height {}: {error}",
                             ledger,
                             block.height
                         )
@@ -1187,5 +1187,176 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    fn submit_index(dir: &std::path::Path) -> BlockIndex {
+        let db = create_test_db(&dir.join("db"), &dir.join("cache"));
+        BlockIndex::new_for_testing(db)
+    }
+
+    fn submit_tx(data_size: u64) -> irys_types::DataTransactionHeader {
+        let mut tx = irys_types::DataTransactionHeader::default();
+        tx.data_size = data_size;
+        tx
+    }
+
+    fn submit_block(
+        height: u64,
+        previous: H256,
+        hash: H256,
+        txs: Vec<irys_types::DataTransactionHeader>,
+    ) -> SealedBlock {
+        let mut header = irys_types::IrysBlockHeader::default();
+        header.height = height;
+        header.previous_block_hash = previous;
+        header.block_hash = hash;
+        header.data_ledgers = vec![irys_types::DataTransactionLedger {
+            ledger_id: DataLedger::Submit.get_id(),
+            tx_root: H256::repeat_byte(0x44),
+            // The header field is not the stored total. The index recomputes it.
+            total_chunks: 0,
+            ..Default::default()
+        }];
+        let mut transactions = irys_types::BlockTransactions::default();
+        transactions.data_txs.insert(DataLedger::Submit, txs);
+        SealedBlock::new_unchecked(std::sync::Arc::new(header), transactions)
+    }
+
+    fn stored_submit_total(index: &BlockIndex, height: u64) -> u64 {
+        index
+            .get_item(height)
+            .expect("the block is indexed")
+            .ledgers
+            .into_iter()
+            .find(|item| item.ledger == DataLedger::Submit)
+            .expect("Submit ledger")
+            .total_chunks
+    }
+
+    fn push_submit(index: &BlockIndex, block: &SealedBlock, chunk_size: u64) -> eyre::Result<()> {
+        use irys_database::db::IrysDatabaseExt as _;
+        index
+            .db
+            .update_eyre(|tx| BlockIndex::push_block(tx, block, chunk_size))
+    }
+
+    /// The index stores the checked chunk sum, including an empty ledger and an exact `u64::MAX`.
+    #[test]
+    fn push_block_stores_the_checked_chunk_total() {
+        const CHUNK_SIZE: u64 = 32;
+        let parent_hash = H256::repeat_byte(0x11);
+        let child_hash = H256::repeat_byte(0x22);
+
+        let empty_dir = TempDirBuilder::new().prefix("index_empty").build();
+        let empty = submit_index(empty_dir.path());
+        push_submit(
+            &empty,
+            &submit_block(0, H256::zero(), parent_hash, Vec::new()),
+            CHUNK_SIZE,
+        )
+        .expect("an empty Submit ledger indexes");
+        assert_eq!(stored_submit_total(&empty, 0), 0);
+
+        let one_dir = TempDirBuilder::new().prefix("index_one_chunk").build();
+        let one = submit_index(one_dir.path());
+        push_submit(
+            &one,
+            &submit_block(0, H256::zero(), parent_hash, vec![submit_tx(CHUNK_SIZE)]),
+            CHUNK_SIZE,
+        )
+        .expect("one chunk indexes");
+        assert_eq!(stored_submit_total(&one, 0), 1);
+
+        let two_dir = TempDirBuilder::new().prefix("index_two_chunks").build();
+        let two = submit_index(two_dir.path());
+        push_submit(
+            &two,
+            &submit_block(
+                0,
+                H256::zero(),
+                parent_hash,
+                vec![submit_tx(CHUNK_SIZE + 1)],
+            ),
+            CHUNK_SIZE,
+        )
+        .expect("a partial extra chunk indexes");
+        assert_eq!(stored_submit_total(&two, 0), 2);
+
+        let keep_dir = TempDirBuilder::new().prefix("index_keep_parent").build();
+        let keep = submit_index(keep_dir.path());
+        keep.push_item(
+            &BlockIndexItem {
+                block_hash: parent_hash,
+                num_ledgers: 1,
+                ledgers: vec![LedgerIndexItem {
+                    total_chunks: 17,
+                    tx_root: H256::zero(),
+                    ledger: DataLedger::Submit,
+                }],
+            },
+            0,
+        )
+        .expect("parent row");
+        push_submit(
+            &keep,
+            &submit_block(1, parent_hash, child_hash, Vec::new()),
+            CHUNK_SIZE,
+        )
+        .expect("an empty child keeps the parent total");
+        assert_eq!(stored_submit_total(&keep, 1), 17);
+
+        let fit_dir = TempDirBuilder::new().prefix("index_exact_fit").build();
+        let fit = submit_index(fit_dir.path());
+        fit.push_item(
+            &BlockIndexItem {
+                block_hash: parent_hash,
+                num_ledgers: 1,
+                ledgers: vec![LedgerIndexItem {
+                    total_chunks: u64::MAX - 1,
+                    tx_root: H256::zero(),
+                    ledger: DataLedger::Submit,
+                }],
+            },
+            0,
+        )
+        .expect("parent near the top of u64");
+        push_submit(
+            &fit,
+            &submit_block(1, parent_hash, child_hash, vec![submit_tx(CHUNK_SIZE)]),
+            CHUNK_SIZE,
+        )
+        .expect("an exact fit at u64::MAX indexes");
+        assert_eq!(stored_submit_total(&fit, 1), u64::MAX);
+
+        let overflow_dir = TempDirBuilder::new().prefix("index_overflow").build();
+        let overflow = submit_index(overflow_dir.path());
+        overflow
+            .push_item(
+                &BlockIndexItem {
+                    block_hash: parent_hash,
+                    num_ledgers: 1,
+                    ledgers: vec![LedgerIndexItem {
+                        total_chunks: u64::MAX,
+                        tx_root: H256::zero(),
+                        ledger: DataLedger::Submit,
+                    }],
+                },
+                0,
+            )
+            .expect("parent at u64::MAX");
+        let error = push_submit(
+            &overflow,
+            &submit_block(1, parent_hash, child_hash, vec![submit_tx(CHUNK_SIZE)]),
+            CHUNK_SIZE,
+        )
+        .expect_err("one more chunk does not fit");
+        assert!(
+            overflow.get_item(1).is_none(),
+            "a rejected sum is not stored"
+        );
+        assert!(
+            error.to_string().contains("Submit"),
+            "the error names the ledger: {error}"
+        );
     }
 }

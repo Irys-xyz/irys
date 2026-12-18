@@ -194,7 +194,8 @@ pub trait SubmoduleRead {
     ///
     /// `Ok(None)` when no interval covers the offset, the tx-path bytes are
     /// absent, or no `DataRootInfo` covers the offset. A missing leaf binding,
-    /// or a leaf that does not match the stored tx-entry hash, is corruption.
+    /// a leaf that does not match the stored tx-entry hash, or a data-root
+    /// info whose root or size disagrees with that binding, is corruption.
     ///
     /// The default reads schema v2 rows. An engine whose index stores the
     /// placement on the interval overrides this.
@@ -1977,6 +1978,77 @@ mod tests {
         Ok(())
     }
 
+    /// A decodable info row is not a placement when its root or size disagrees
+    /// with the binding that produced the commitment.
+    #[test]
+    fn placement_refuses_an_info_that_disagrees_with_the_binding() -> eyre::Result<()> {
+        let dir = TempDirBuilder::new()
+            .prefix("placement_info_binding")
+            .build();
+        let store =
+            SubmoduleIndex::open_mdbx(dir.path().join("db"), DatabaseArguments::irys_testing()?)?;
+        let root = H256::repeat_byte(1);
+        let prefix = H256::repeat_byte(2);
+        let size = 32_u64;
+        store.update(|tx| install_placement(tx, 0, 0, root, prefix, 0, size))?;
+        let commitment = test_commitment(root, size);
+        let at = PartitionChunkOffset::from(0);
+
+        store.update(|tx| {
+            tx.set_data_root_infos_for_commitment(
+                commitment,
+                DataRootInfos(vec![DataRootInfo {
+                    start_offset: RelativeChunkOffset(0),
+                    data_size: 33,
+                    data_root: DataRoot(root),
+                }]),
+            )
+        })?;
+        let err = store
+            .view(|tx| tx.placement_at(at, &Geometry::TESTING))
+            .expect_err("a 33-byte info must not pair with the 32-byte binding");
+        assert!(
+            err.to_string().contains("does not match the tx binding"),
+            "{err}"
+        );
+
+        store.update(|tx| {
+            tx.set_data_root_infos_for_commitment(
+                commitment,
+                DataRootInfos(vec![DataRootInfo {
+                    start_offset: RelativeChunkOffset(0),
+                    data_size: size,
+                    data_root: DataRoot(H256::repeat_byte(9)),
+                }]),
+            )
+        })?;
+        let err = store
+            .view(|tx| tx.placement_at(at, &Geometry::TESTING))
+            .expect_err("an info root must match the binding");
+        assert!(
+            err.to_string().contains("does not match the tx binding"),
+            "{err}"
+        );
+
+        store.update(|tx| {
+            tx.set_data_root_infos_for_commitment(
+                commitment,
+                DataRootInfos(vec![DataRootInfo {
+                    start_offset: RelativeChunkOffset(0),
+                    data_size: size,
+                    data_root: DataRoot(root),
+                }]),
+            )
+        })?;
+        let matched = store
+            .view(|tx| tx.placement_at(at, &Geometry::TESTING))?
+            .expect("matching info");
+        assert_eq!(matched.data_size, size);
+        assert_eq!(matched.data_commitment, commitment);
+        assert_eq!(matched.data_root, DataRoot(root));
+        Ok(())
+    }
+
     /// MDBX merges adjacent copies of one tx path. Each tx start still
     /// resolves inside that one interval.
     #[test]
@@ -3080,6 +3152,8 @@ mod tests {
             store.update(|tx| {
                 install_placement(tx, 0, 9, root, H256::repeat_byte(4), 0, 10 * 32)?;
                 install_placement(tx, 5_000, 5_000, root, H256::repeat_byte(5), 5_000, 32)?;
+                // Same size as the local placement, so both share one commitment.
+                install_placement(tx, 6_000, 6_009, root, H256::repeat_byte(6), 6_000, 10 * 32)?;
                 for i in 0..200_u32 {
                     let at = 1_000 + i * 2;
                     let byte = far_root_byte(i);
@@ -3123,13 +3197,21 @@ mod tests {
                 32,
             )?;
             assert_interval_rows(owns, interval_rows_read());
+            let same_size = store
+                .view(|tx| tx.get_data_root_infos_for_commitment(test_commitment(root, 10 * 32)))?
+                .expect("the remote placement shares the local commitment");
             assert!(
-                store
-                    .view(|tx| {
-                        tx.get_data_root_infos_for_commitment(test_commitment(root, 10 * 32))
-                    })?
-                    .is_none(),
-                "the removed local commitment must have no info"
+                same_size
+                    .0
+                    .iter()
+                    .all(|info| info.start_offset != RelativeChunkOffset(0)),
+                "the local info is gone: {same_size:?}"
+            );
+            assert!(
+                same_size.0.iter().any(|info| {
+                    info.start_offset == RelativeChunkOffset(6_000) && info.data_size == 10 * 32
+                }),
+                "the remote info remains: {same_size:?}"
             );
             let infos = store
                 .view(|tx| tx.get_data_root_infos_for_commitment(test_commitment(root, 32)))?

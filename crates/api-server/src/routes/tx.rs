@@ -22,12 +22,21 @@ use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_
 use irys_types::{
     Base64, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
     IrysBlockHeader, IrysTransactionResponse, SealedBlock, TxReceipt, TxReceiptStatus,
-    TxRootAnchor, UnixTimestamp, data_tree::Geometry, option_u64_stringify, u64_stringify,
-    verify_tx_receipt_against_anchor,
+    UnixTimestamp, data_tree::Geometry, option_u64_stringify, u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
+
+/// Receipt builds running at once. Each one walks the resident canonical
+/// chain and rebuilds a transaction tree on the blocking pool.
+pub const MAX_IN_FLIGHT_RECEIPT_QUERIES: usize = 8;
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -50,19 +59,123 @@ pub struct TxReceiptQuery {
     pub ledger: ReceiptLedger,
 }
 
+/// Pieces of [`ApiState`] the receipt route reads. Tests mount this directly.
+/// Production builds it from the API state. The blocking build owns the permit
+/// until it returns, including when the waiter is dropped.
+#[derive(Clone)]
+struct ReceiptRouteState {
+    admission: Arc<Semaphore>,
+    block_tree: BlockTreeReadGuard,
+    db: DatabaseProvider,
+    geometry: Geometry,
+    #[cfg(test)]
+    hold: Option<Arc<ReceiptBuildHold>>,
+    /// Set after the permit drops, so a test can see that the gate is free.
+    #[cfg(test)]
+    finished: Option<Arc<AtomicBool>>,
+}
+
+impl From<&ApiState> for ReceiptRouteState {
+    fn from(state: &ApiState) -> Self {
+        Self {
+            admission: Arc::clone(&state.receipt_query_admission),
+            block_tree: state.block_tree.clone(),
+            db: state.db.clone(),
+            geometry: state.config.data_tree_geometry(),
+            #[cfg(test)]
+            hold: None,
+            #[cfg(test)]
+            finished: None,
+        }
+    }
+}
+
+fn receipt_route_state(request: &actix_web::HttpRequest) -> Result<ReceiptRouteState, ApiError> {
+    #[cfg(test)]
+    if let Some(route) = request.app_data::<web::Data<ReceiptRouteState>>() {
+        return Ok(ReceiptRouteState::clone(route.get_ref()));
+    }
+    let Some(state) = request.app_data::<web::Data<ApiState>>() else {
+        return Err(ApiError::Internal {
+            err: "receipt route has no API state".to_owned(),
+        });
+    };
+    Ok(ReceiptRouteState::from(state.get_ref()))
+}
+
+/// Test barrier inside the blocking receipt build, while that build owns the permit.
+#[cfg(test)]
+struct ReceiptBuildHold {
+    entered: AtomicBool,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    unwind: bool,
+}
+
+#[cfg(test)]
+impl ReceiptBuildHold {
+    fn wait(&self) {
+        // One build waits. A later request on this route must not block again.
+        if self.entered.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.release.lock().expect("receipt build hold").recv();
+        if self.unwind {
+            panic!("receipt build unwind");
+        }
+    }
+}
+
+/// Drops the permit, then signals. The signal is after the drop so a waiter
+/// can tell that the gate is free.
+#[cfg(test)]
+struct ReceiptPermitHold {
+    permit: Option<OwnedSemaphorePermit>,
+    finished: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(test)]
+impl Drop for ReceiptPermitHold {
+    fn drop(&mut self) {
+        self.permit.take();
+        if let Some(finished) = self.finished.take() {
+            finished.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}
 pub async fn get_tx_receipt(
-    state: web::Data<ApiState>,
+    request: actix_web::HttpRequest,
     path: web::Path<H256>,
     query: web::Query<TxReceiptQuery>,
 ) -> Result<Json<TxReceipt>, ApiError> {
+    let route = receipt_route_state(&request)?;
     let tx_id = path.into_inner();
     let ledger = DataLedger::from(query.into_inner().ledger);
-    let block_tree = state.block_tree.clone();
-    let db = state.db.clone();
-    let geometry = state.config.data_tree_geometry();
+    // Acquire before spawn. A full gate must not put another tree rebuild on
+    // the shared blocking pool. The closure keeps the permit if the waiter
+    // disconnects: the rebuild is still on the pool.
+    let permit = admit_receipt_query(&route.admission)?;
+    let block_tree = route.block_tree.clone();
+    let db = route.db.clone();
+    let geometry = route.geometry;
+    #[cfg(test)]
+    let hold = route.hold.clone();
+    #[cfg(test)]
+    let finished = route.finished.clone();
     // MDBX reads and the tx-root rebuild block the thread. The Actix worker stays free.
     let receipt = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _permit = ReceiptPermitHold {
+            permit: Some(permit),
+            finished,
+        };
+        #[cfg(not(test))]
+        let _permit = permit;
+        #[cfg(test)]
+        if let Some(hold) = hold {
+            hold.wait();
+        }
         assemble_tx_receipt(&block_tree, &db, geometry, ledger, tx_id)
     })
     .await
@@ -145,6 +258,25 @@ fn build_tx_receipt(
             err: String::from("rebuilt transaction root does not match the block header"),
         });
     }
+    // `build_tx_root_proof` already checked this path. Bind its block total to
+    // the header's chunk growth without walking the path again.
+    let proved_block_total = proved_block_total(&tx_proof.proof)?;
+    let trusted_block_total = ledger_entry
+        .total_chunks
+        .checked_sub(source.previous_total_chunks)
+        .ok_or_else(|| ApiError::Internal {
+            err: format!(
+                "previous total {} exceeds ledger total {}",
+                source.previous_total_chunks, ledger_entry.total_chunks
+            ),
+        })?;
+    if proved_block_total != trusted_block_total {
+        return Err(ApiError::Internal {
+            err: format!(
+                "transaction path total {proved_block_total} does not match the block's chunk growth {trusted_block_total}"
+            ),
+        });
+    }
 
     let receipt = TxReceipt {
         block_hash: source.header.block_hash(),
@@ -159,22 +291,18 @@ fn build_tx_receipt(
         tx_path: Base64(tx_proof.proof),
         status,
     };
-    verify_tx_receipt_against_anchor(
-        tx_id,
-        &receipt,
-        &TxRootAnchor {
-            block_hash: source.header.block_hash(),
-            ledger_id: ledger_entry.ledger_id,
-            tx_root: ledger_entry.tx_root,
-            total_chunks: ledger_entry.total_chunks,
-            previous_total_chunks: source.previous_total_chunks,
-        },
-        &geometry,
-    )
-    .map_err(|error| ApiError::Internal {
-        err: format!("built receipt failed verification: {error}"),
-    })?;
     Ok(receipt)
+}
+
+/// The path header is `be64(start) || be64(block_total)`. The caller has
+/// already authenticated the path, so this only reads the total.
+fn proved_block_total(proof: &[u8]) -> Result<u64, ApiError> {
+    let bytes = proof.get(8..16).ok_or_else(|| ApiError::Internal {
+        err: String::from("transaction path is shorter than its block total"),
+    })?;
+    let mut total = [0_u8; 8];
+    total.copy_from_slice(bytes);
+    Ok(u64::from_be_bytes(total))
 }
 
 struct CanonicalReceiptSource {
@@ -197,28 +325,53 @@ fn required_ledger_total(header: &IrysBlockHeader, ledger: DataLedger) -> eyre::
         .ok_or_else(|| eyre::eyre!("block {} has no {ledger:?} ledger", header.block_hash()))
 }
 
+fn admit_receipt_query(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    Arc::clone(admission).try_acquire_owned().map_err(|_| {
+        ApiError::from((
+            "Too many receipt lookups in flight. Please try again later.",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ))
+    })
+}
+
 fn receipt_internal(error: eyre::Report) -> ApiError {
     ApiError::Internal {
         err: format!("{error:#}"),
     }
 }
 
-/// The live tree is the canonical chain. A database row counts only below that
-/// tree (`root_height - 1`). A tree rooted at genesis does not read the
-/// database. The parent total is the ledger total of `previous_block_hash`.
+/// The live tree is the canonical chain. The depth cache drops older blocks
+/// while migration lags, so this walk follows parent hashes through every
+/// block the tree still holds. A database row counts only below that oldest
+/// resident block. A walk that still holds genesis does not read the
+/// database. The parent total is the ledger total of `previous_block_hash`,
+/// taken from the tree when the parent is still resident.
 fn load_canonical_receipt_source(
     block_tree: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     ledger: DataLedger,
     tx_id: H256,
 ) -> Result<Option<CanonicalReceiptSource>, ApiError> {
-    let (root_height, live) = {
+    let (oldest_height, live) = {
         let tree = block_tree.read();
-        let (chain, _) = tree.get_canonical_chain();
-        let root = chain.first().ok_or(ApiError::EmptyCanonicalChain)?;
-        let root_height = root.height();
-        let live = chain.iter().rev().find_map(|entry| {
-            let header = entry.header();
+        let mut cursor = tree.tip;
+        // Tip first. The parent of a hit is the next block in this walk when
+        // the tree still holds it.
+        let mut resident = Vec::new();
+        while let Some(sealed) = tree.get_sealed_block(&cursor) {
+            let header = sealed.header();
+            let next = header.previous_block_hash;
+            let height = header.height;
+            resident.push(sealed);
+            if height == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        let oldest = resident.last().ok_or(ApiError::EmptyCanonicalChain)?;
+        let oldest_height = oldest.header().height;
+        let live = resident.iter().find_map(|sealed| {
+            let header = sealed.header();
             let listed = header
                 .get_data_ledger_tx_ids_ordered(ledger)
                 .is_some_and(|tx_ids| tx_ids.contains(&tx_id));
@@ -227,26 +380,26 @@ fn load_canonical_receipt_source(
             }
             let previous = if header.height == 0 {
                 Ok(PreviousTotal::Known(0))
-            } else if let Some(parent) = chain
+            } else if let Some(parent) = resident
                 .iter()
-                .find(|candidate| candidate.block_hash() == header.previous_block_hash)
+                .find(|candidate| candidate.header().block_hash() == header.previous_block_hash)
             {
                 required_ledger_total(parent.header(), ledger).map(PreviousTotal::Known)
             } else {
                 Ok(PreviousTotal::Load(header.previous_block_hash))
             };
-            Some((Arc::clone(entry.sealed_block()), previous))
+            Some((Arc::clone(sealed), previous))
         });
-        (root_height, live)
+        (oldest_height, live)
     };
 
     if let Some((sealed, previous)) = live {
         return live_receipt_source(db, ledger, tx_id, &sealed, previous);
     }
-    if root_height == 0 {
+    if oldest_height == 0 {
         return Ok(None);
     }
-    migrated_receipt_source(db, ledger, tx_id, root_height - 1)
+    migrated_receipt_source(db, ledger, tx_id, oldest_height - 1)
 }
 
 fn live_receipt_source(
@@ -1403,5 +1556,552 @@ mod tests {
         assert_eq!(receipt.data_size, 32);
         assert_eq!(receipt.tx_id, tx_id);
         assert!(!receipt.tx_path.0.is_empty());
+    }
+
+    #[test]
+    fn receipt_rejects_a_header_total_that_disagrees_with_the_path() {
+        let (db, _tmp) = open_db();
+        let tx_id = H256::repeat_byte(0x78);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_root: DataRoot(H256::repeat_byte(0x22)),
+                ledger_id: u32::from(DataLedger::Submit),
+                data_size: 32,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (tx_root, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut inclusion =
+            signed_block(1, parent.block_hash(), DataLedger::Submit, 4, vec![tx_id]);
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("submit ledger")
+            .tx_root = tx_root;
+        store_canonical(&db, &parent);
+        store_canonical(&db, &inclusion);
+        db.update_eyre(|tx| {
+            insert_tx_header(tx, &tx_header)?;
+            set_data_tx_included_height(tx, &tx_id, 1)?;
+            Ok(())
+        })
+        .expect("submit tx write");
+
+        let tree = tree_at_height(2);
+        let error =
+            super::assemble_tx_receipt(&tree, &db, Geometry::TESTING, DataLedger::Submit, tx_id)
+                .expect_err("a header total of 4 is not the one-chunk path");
+        assert!(error.to_string().contains("chunk growth"), "got: {error}");
+    }
+
+    use irys_domain::{CommitmentSnapshot, EmaSnapshot};
+    use irys_types::{BlockTransactions, SealedBlock};
+
+    /// Chain 0..=5 with `block_tree_depth = 2`. The depth cache holds 3..=5.
+    /// Prune drops 0 and 1, so the tree still holds unmigrated block 2 while
+    /// the database holds only its parent. That is migration paused between
+    /// the index tip and the canonical tip.
+    struct LaggingReceiptChain {
+        tree: BlockTreeReadGuard,
+        db: irys_database::DatabaseProvider,
+        _tmp: irys_testing_utils::tempfile::TempDir,
+        below_cache: H256,
+        cache_root: H256,
+        parent_total: u64,
+        below_cache_total: u64,
+    }
+
+    fn lagging_receipt_chain() -> LaggingReceiptChain {
+        let (db, tmp) = open_db();
+        let below_cache = H256::repeat_byte(0xB2);
+        let cache_root_tx = H256::repeat_byte(0xB3);
+        const PARENT_TOTAL: u64 = 17;
+        const BELOW_CACHE_TOTAL: u64 = 21;
+
+        let mut config = ConsensusConfig::testing();
+        config.block_tree_depth = 2;
+        let genesis = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut tree = BlockTree::new(&genesis, config);
+
+        let parent = chain_header(&genesis, 1, PARENT_TOTAL, Vec::new());
+        let below = chain_header(&parent, 2, BELOW_CACHE_TOTAL, vec![below_cache]);
+        let at_cache_root = chain_header(&below, 3, 25, vec![cache_root_tx]);
+        let height_4 = chain_header(&at_cache_root, 4, 25, Vec::new());
+        let tip = chain_header(&height_4, 5, 25, Vec::new());
+
+        for (header, tx_id) in [
+            (&parent, None),
+            (&below, Some(below_cache)),
+            (&at_cache_root, Some(cache_root_tx)),
+            (&height_4, None),
+            (&tip, None),
+        ] {
+            push_sealed(&mut tree, header, tx_id);
+        }
+        assert!(
+            tree.mark_tip(&tip.block_hash()).expect("mark tip"),
+            "the tip moves to height 5"
+        );
+        let cached_heights: Vec<u64> = tree
+            .get_canonical_chain()
+            .0
+            .iter()
+            .map(irys_domain::BlockTreeEntry::height)
+            .collect();
+        assert_eq!(
+            cached_heights,
+            vec![3, 4, 5],
+            "the depth cache drops block 2 while the tree still holds it"
+        );
+        assert!(tree.get_sealed_block(&below.block_hash()).is_some());
+
+        store_header(&db, &parent);
+        // Keep every block above the migrated parent. `prune` keeps
+        // `tip_height - depth`, so depth 3 leaves height 2 resident.
+        tree.prune(3);
+        assert!(
+            tree.get_sealed_block(&parent.block_hash()).is_none(),
+            "the migrated parent is no longer in the tree"
+        );
+        assert!(tree.get_sealed_block(&below.block_hash()).is_some());
+        let cached_after_prune: Vec<u64> = tree
+            .get_canonical_chain()
+            .0
+            .iter()
+            .map(irys_domain::BlockTreeEntry::height)
+            .collect();
+        assert_eq!(cached_after_prune, vec![3, 4, 5]);
+        let parent_in_db = db
+            .view_eyre(|tx| block_header_by_hash(tx, &below.block_hash(), false))
+            .expect("parent read");
+        assert!(
+            parent_in_db.is_none(),
+            "the unmigrated block is not in the database"
+        );
+
+        LaggingReceiptChain {
+            tree: BlockTreeReadGuard::new(Arc::new(RwLock::new(tree))),
+            db,
+            _tmp: tmp,
+            below_cache,
+            cache_root: cache_root_tx,
+            parent_total: PARENT_TOTAL,
+            below_cache_total: BELOW_CACHE_TOTAL,
+        }
+    }
+
+    fn chain_header(
+        previous: &IrysBlockHeader,
+        height: u64,
+        total_chunks: u64,
+        tx_ids: Vec<H256>,
+    ) -> IrysBlockHeader {
+        let mut header = signed_block(
+            height,
+            previous.block_hash(),
+            DataLedger::Submit,
+            total_chunks,
+            tx_ids,
+        );
+        header.solution_hash = H256::from_low_u64_be(height.saturating_add(1));
+        header.previous_cumulative_diff = previous.cumulative_diff;
+        header.test_sign();
+        header
+    }
+
+    fn push_sealed(tree: &mut BlockTree, block: &IrysBlockHeader, tx_id: Option<H256>) {
+        let mut data_txs = std::collections::HashMap::new();
+        if let Some(tx_id) = tx_id {
+            data_txs.insert(
+                DataLedger::Submit,
+                vec![header(tx_id, H256::repeat_byte(0x22))],
+            );
+        }
+        let sealed = Arc::new(SealedBlock::new_unchecked(
+            Arc::new(block.clone()),
+            BlockTransactions {
+                data_txs,
+                ..Default::default()
+            },
+        ));
+        tree.add_block(
+            &sealed,
+            Arc::new(CommitmentSnapshot::default()),
+            Arc::new(EpochSnapshot::default()),
+            EmaSnapshot::genesis(block),
+        )
+        .expect("add block");
+        tree.mark_block_as_validation_scheduled(&block.block_hash)
+            .expect("schedule validation");
+        tree.mark_block_as_valid(&block.block_hash)
+            .expect("mark valid");
+    }
+
+    fn receipt_uri(tx_id: H256, ledger: &str) -> String {
+        let tx_id = serde_json::to_value(tx_id)
+            .expect("tx id")
+            .as_str()
+            .expect("base58 tx id")
+            .to_owned();
+        format!("/v1/tx/{tx_id}/receipt?ledger={ledger}")
+    }
+
+    fn receipt_route(
+        admission: Arc<Semaphore>,
+        block_tree: BlockTreeReadGuard,
+        db: irys_database::DatabaseProvider,
+        hold: Option<Arc<super::ReceiptBuildHold>>,
+        finished: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> super::ReceiptRouteState {
+        super::ReceiptRouteState {
+            admission,
+            block_tree,
+            db,
+            geometry: Geometry::TESTING,
+            hold,
+            finished,
+        }
+    }
+
+    /// The service type from `init_service` is not nameable here. The macro keeps it inferred.
+    macro_rules! mount_receipt {
+        ($route:expr) => {
+            actix_web::test::init_service(
+                actix_web::App::new()
+                    .app_data(web::Data::new($route))
+                    .service(
+                        web::scope(crate::API_VERSION)
+                            .route("/tx/{tx_id}/receipt", web::get().to(super::get_tx_receipt)),
+                    ),
+            )
+            .await
+        };
+    }
+
+    macro_rules! receipt_status {
+        ($app:expr, $uri:expr) => {
+            async {
+                let response = actix_web::test::call_service(
+                    $app,
+                    actix_web::test::TestRequest::get().uri($uri).to_request(),
+                )
+                .await;
+                response.status()
+            }
+        };
+    }
+
+    fn one_receipt_permit() -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(1))
+    }
+
+    fn hold_pair(unwind: bool) -> (Arc<super::ReceiptBuildHold>, std::sync::mpsc::Sender<()>) {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hold = Arc::new(super::ReceiptBuildHold {
+            entered: std::sync::atomic::AtomicBool::new(false),
+            release: Mutex::new(release_rx),
+            unwind,
+        });
+        (hold, release_tx)
+    }
+
+    async fn poll_until_build_holds<F>(
+        call: &mut std::pin::Pin<Box<F>>,
+        hold: &super::ReceiptBuildHold,
+    ) where
+        F: std::future::Future<Output = Result<actix_web::dev::ServiceResponse, actix_web::Error>>,
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if hold.entered.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("receipt build did not take the permit");
+            }
+            // The runtime waker has to drive the route. A noop waker leaves the
+            // request pending, so the build never starts.
+            tokio::select! {
+                result = call.as_mut() => {
+                    let response = result.expect("held receipt request");
+                    panic!(
+                        "receipt request finished before the build held the permit: {}",
+                        response.status()
+                    );
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+    }
+
+    async fn poll_until_ready<F>(
+        call: &mut std::pin::Pin<Box<F>>,
+    ) -> Result<actix_web::dev::ServiceResponse, actix_web::Error>
+    where
+        F: std::future::Future<Output = Result<actix_web::dev::ServiceResponse, actix_web::Error>>,
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(5), call.as_mut())
+            .await
+            .expect("receipt request did not finish")
+    }
+
+    async fn wait_until_worker_exits(finished: &std::sync::atomic::AtomicBool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if finished.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("receipt build did not release the permit");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn included_submit_route(
+        tx_id: H256,
+    ) -> (
+        super::ReceiptRouteState,
+        irys_testing_utils::tempfile::TempDir,
+    ) {
+        let (db, tmp) = open_db();
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_root: DataRoot(H256::repeat_byte(0x22)),
+                ledger_id: u32::from(DataLedger::Submit),
+                data_size: 32,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (tx_root, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut inclusion =
+            signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("submit ledger")
+            .tx_root = tx_root;
+        store_canonical(&db, &parent);
+        store_canonical(&db, &inclusion);
+        db.update_eyre(|tx| {
+            insert_tx_header(tx, &tx_header)?;
+            set_data_tx_included_height(tx, &tx_id, 1)?;
+            Ok(())
+        })
+        .expect("submit tx write");
+        let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
+        (route, tmp)
+    }
+
+    #[test]
+    fn unmigrated_block_below_the_cache_is_a_receipt_source() {
+        let chain = lagging_receipt_chain();
+        let found = super::load_canonical_receipt_source(
+            &chain.tree,
+            &chain.db,
+            DataLedger::Submit,
+            chain.below_cache,
+        )
+        .expect("receipt source")
+        .expect("the block below the cache is still canonical");
+        assert_eq!(found.previous_total_chunks, chain.parent_total);
+        assert_eq!(found.ledger_txs[0].id, chain.below_cache);
+    }
+
+    #[test]
+    fn cache_root_parent_still_in_the_tree_supplies_the_previous_total() {
+        let chain = lagging_receipt_chain();
+        let found = super::load_canonical_receipt_source(
+            &chain.tree,
+            &chain.db,
+            DataLedger::Submit,
+            chain.cache_root,
+        )
+        .expect("the parent is in the tree, so a missing database row is not an error")
+        .expect("the cache-root block is canonical");
+        assert_eq!(found.previous_total_chunks, chain.below_cache_total);
+        assert_eq!(found.ledger_txs[0].id, chain.cache_root);
+    }
+
+    #[test]
+    fn database_row_at_the_oldest_resident_height_is_above_the_receipt_cap() {
+        let chain = lagging_receipt_chain();
+        let stale_tx = H256::repeat_byte(0xB4);
+        let stale_parent = signed_block(1, H256::zero(), DataLedger::Submit, 4, Vec::new());
+        let stale = signed_block(
+            2,
+            stale_parent.block_hash(),
+            DataLedger::Submit,
+            9,
+            vec![stale_tx],
+        );
+        store_header(&chain.db, &stale_parent);
+        store_canonical(&chain.db, &stale);
+        store_submit_tx(&chain.db, stale_tx, 2);
+        let visible = chain
+            .db
+            .view_eyre(|tx| canonical_submit_height(tx, &stale_tx, 2))
+            .expect("height read");
+        assert_eq!(
+            visible,
+            Some(2),
+            "the row is canonical at the cap used today"
+        );
+
+        let found = super::load_canonical_receipt_source(
+            &chain.tree,
+            &chain.db,
+            DataLedger::Submit,
+            stale_tx,
+        )
+        .expect("receipt source");
+        assert!(
+            found.is_none(),
+            "a database row at the oldest resident height is still in the tree"
+        );
+    }
+
+    fn finished_flag() -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    #[actix_web::test]
+    async fn cancelled_receipt_waiter_stays_unavailable_until_the_build_exits() {
+        use actix_web::dev::Service as _;
+
+        let (db, _tmp) = open_db();
+        let (hold, release_tx) = hold_pair(false);
+        let finished = finished_flag();
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(0),
+            db,
+            Some(Arc::clone(&hold)),
+            Some(Arc::clone(&finished)),
+        ));
+        let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
+        let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
+        let mut call = Box::pin(app.call(request));
+        poll_until_build_holds(&mut call, &hold).await;
+        drop(call);
+
+        // A request that enters the build blocks on the barrier. The gate must
+        // reject it while the cancelled build still owns the permit.
+        let shed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            receipt_status!(&app, &uri),
+        )
+        .await
+        .expect("second receipt request blocked instead of returning 503");
+        assert_eq!(shed, StatusCode::SERVICE_UNAVAILABLE);
+
+        release_tx.send(()).expect("release the build");
+        wait_until_worker_exits(&finished).await;
+        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn receipt_route_serves_again_after_a_successful_build() {
+        let tx_id = H256::repeat_byte(0x77);
+        let (route, _tmp) = included_submit_route(tx_id);
+        let app = mount_receipt!(route);
+        let uri = receipt_uri(tx_id, "submit");
+
+        let first = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get().uri(&uri).to_request(),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let body = actix_web::test::read_body(first).await;
+        let receipt: serde_json::Value = serde_json::from_slice(&body).expect("receipt json");
+        assert_eq!(receipt["dataSize"], "32");
+        assert_eq!(receipt["status"], "pending");
+        assert_eq!(receipt["leafCount"], 1);
+        assert_eq!(
+            receipt["txId"],
+            serde_json::to_value(tx_id).expect("tx id json")
+        );
+
+        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::OK);
+    }
+
+    #[actix_web::test]
+    async fn receipt_route_rejects_an_unknown_ledger() {
+        let (db, _tmp) = open_db();
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(0),
+            db,
+            None,
+            None,
+        ));
+        let tx_id = H256::repeat_byte(0x99);
+        assert_eq!(
+            receipt_status!(&app, &receipt_uri(tx_id, "nope")).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[actix_web::test]
+    async fn receipt_route_serves_again_after_a_missing_tx() {
+        let (db, _tmp) = open_db();
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(0),
+            db,
+            None,
+            None,
+        ));
+        let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
+        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
+        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn receipt_route_serves_again_after_the_build_unwinds() {
+        use actix_web::dev::Service as _;
+
+        let (db, _tmp) = open_db();
+        let (hold, release_tx) = hold_pair(true);
+        let finished = finished_flag();
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(0),
+            db,
+            Some(Arc::clone(&hold)),
+            Some(Arc::clone(&finished)),
+        ));
+        let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
+        let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
+        let mut call = Box::pin(app.call(request));
+        poll_until_build_holds(&mut call, &hold).await;
+        release_tx.send(()).expect("release the build");
+        let response = poll_until_ready(&mut call).await.expect("unwind response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        drop(response);
+        drop(call);
+        wait_until_worker_exits(&finished).await;
+        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
     }
 }

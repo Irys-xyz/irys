@@ -187,34 +187,124 @@ pub(crate) fn tx_root_proof(entries: &[TxRootEntry], entry_index: usize) -> Vec<
     proof
 }
 
-/// Root of index 0 when every sibling sits on the right.
+/// Check a plain transaction path (spec §13.5).
 ///
-/// The siblings are the proof bytes after the 16-byte header. This does not
-/// build the other leaves. The count wrapper uses the supplied `leaf_count`.
-pub(crate) fn tx_root_from_right_siblings(
+/// The header is `be64(start) ‖ be64(block_total)`. The end is that start plus
+/// the entry width. Directions come only from `(leaf_index, leaf_count)`.
+pub(crate) fn verify_tx_root_path(
+    root: &Hash,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: &[u8],
     entry: &TxRootEntry,
-    start: u64,
-    end: u64,
-    block_total: u64,
-    leaf_count: u32,
-    siblings: &[u8],
-) -> Hash {
-    assert!(siblings.len().is_multiple_of(HASH_SIZE));
+) -> Result<(u64, u64, u64), &'static str> {
+    if leaf_count == 0 || u32::try_from(leaf_count).is_err() {
+        return Err("leaf_count_out_of_range");
+    }
+    if leaf_index >= leaf_count {
+        return Err("leaf_index_out_of_range");
+    }
+    let mut directions = Vec::new();
+    tx_root_directions(leaf_index, leaf_count, &mut directions);
+    let expected = 16 + HASH_SIZE * directions.len();
+    if proof.len() != expected {
+        return Err("invalid_proof_length");
+    }
+    let start = u64::from_be_bytes(
+        proof[..8]
+            .try_into()
+            .expect("the length check covers the header"),
+    );
+    let block_total = u64::from_be_bytes(
+        proof[8..16]
+            .try_into()
+            .expect("the length check covers the header"),
+    );
+    let width = tx_chunk_width(entry)?;
+    let end = start.checked_add(width).ok_or("chunk_range_overflow")?;
+    if end > block_total {
+        return Err("end_past_block_total");
+    }
+    if leaf_index == 0 && start != 0 {
+        return Err("first_leaf_start_mismatch");
+    }
+    if leaf_index + 1 == leaf_count && end != block_total {
+        return Err("last_leaf_end_mismatch");
+    }
+    let mut running = tx_root_leaf(entry, start, end);
+    for (sibling, direction) in proof[16..].chunks_exact(HASH_SIZE).zip(directions) {
+        let sibling = Hash::try_from(sibling).expect("a sibling is one hash");
+        running = match direction {
+            TxRootDirection::SiblingOnRight => tx_root_node(&running, &sibling),
+            TxRootDirection::SiblingOnLeft => tx_root_node(&sibling, &running),
+        };
+    }
+    let count = u32::try_from(leaf_count).expect("the count check already passed");
+    let mut message = Vec::with_capacity(44);
+    message.extend_from_slice(&running);
+    message.extend_from_slice(&count.to_be_bytes());
+    message.extend_from_slice(&block_total.to_be_bytes());
+    if tagged_hash(TX_ROOT_COUNT_TAG, &message) != *root {
+        return Err("root_mismatch");
+    }
+    Ok((start, end, block_total))
+}
+
+/// Same check, and the authenticated start must equal a trusted offset (spec §13.5).
+pub(crate) fn verify_tx_root_path_at_offset(
+    root: &Hash,
+    leaf_index: usize,
+    leaf_count: usize,
+    proof: &[u8],
+    entry: &TxRootEntry,
+    trusted_start: u64,
+) -> Result<(u64, u64, u64), &'static str> {
+    let (start, end, block_total) =
+        verify_tx_root_path(root, leaf_index, leaf_count, proof, entry)?;
+    if start != trusted_start {
+        return Err("trusted_offset_mismatch");
+    }
+    Ok((start, end, block_total))
+}
+
+#[derive(Clone, Copy)]
+enum TxRootDirection {
+    SiblingOnLeft,
+    SiblingOnRight,
+}
+
+fn tx_root_directions(leaf_index: usize, leaf_count: usize, out: &mut Vec<TxRootDirection>) {
+    if leaf_count == 1 {
+        return;
+    }
+    let split = largest_power_of_two_less_than(leaf_count);
+    if leaf_index < split {
+        tx_root_directions(leaf_index, split, out);
+        out.push(TxRootDirection::SiblingOnRight);
+    } else {
+        tx_root_directions(leaf_index - split, leaf_count - split, out);
+        out.push(TxRootDirection::SiblingOnLeft);
+    }
+}
+
+fn tx_chunk_width(entry: &TxRootEntry) -> Result<u64, &'static str> {
+    if entry.chunk_size == 0 {
+        return Err("chunk_size_zero");
+    }
+    if entry.data_size == 0 {
+        return Err("data_size_zero");
+    }
+    Ok(entry.data_size / entry.chunk_size
+        + u64::from(!entry.data_size.is_multiple_of(entry.chunk_size)))
+}
+
+fn tx_root_leaf(entry: &TxRootEntry, start: u64, end: u64) -> Hash {
     let entry_hash = tx_entry_hash(entry);
     let mut message = Vec::with_capacity(48);
     message.extend_from_slice(&entry_hash);
     message.extend_from_slice(&start.to_be_bytes());
     message.extend_from_slice(&end.to_be_bytes());
-    let mut running = tagged_hash(TX_ROOT_LEAF_TAG, &message);
-    for sibling in siblings.chunks_exact(HASH_SIZE) {
-        let sibling: Hash = sibling.try_into().expect("a sibling is one hash");
-        running = tx_root_node(&running, &sibling);
-    }
-    let mut count_message = Vec::with_capacity(44);
-    count_message.extend_from_slice(&running);
-    count_message.extend_from_slice(&leaf_count.to_be_bytes());
-    count_message.extend_from_slice(&block_total.to_be_bytes());
-    tagged_hash(TX_ROOT_COUNT_TAG, &count_message)
+    tagged_hash(TX_ROOT_LEAF_TAG, &message)
 }
 
 /// Block-relative range of one reference entry.
@@ -240,17 +330,10 @@ fn tx_root_leaves(entries: &[TxRootEntry]) -> Vec<TxRootLeaf> {
     entries
         .iter()
         .map(|entry| {
-            assert!(entry.data_size > 0 && entry.chunk_size > 0);
-            let width = entry.data_size / entry.chunk_size
-                + u64::from(!entry.data_size.is_multiple_of(entry.chunk_size));
+            let width = tx_chunk_width(entry).expect("vector entries have a chunk width");
             let end = start.checked_add(width).expect("vector total fits u64");
-            let entry_hash = tx_entry_hash(entry);
-            let mut message = Vec::with_capacity(48);
-            message.extend_from_slice(&entry_hash);
-            message.extend_from_slice(&start.to_be_bytes());
-            message.extend_from_slice(&end.to_be_bytes());
             let leaf = TxRootLeaf {
-                hash: tagged_hash(TX_ROOT_LEAF_TAG, &message),
+                hash: tx_root_leaf(entry, start, end),
                 start,
                 end,
             };
