@@ -47,10 +47,11 @@ pub(crate) fn import_genesis_to_db(genesis_dir: &Path, config: &Config) -> eyre:
 
     let genesis_block = load_genesis_block_from_disk(genesis_dir)
         .wrap_err_with(|| format!("loading genesis block from {:?}", genesis_dir))?;
+    irys_chain::genesis_utilities::ensure_genesis_header_version(&genesis_block)?;
     let commitments = load_genesis_commitments_from_disk(genesis_dir)
         .wrap_err_with(|| format!("loading genesis commitments from {:?}", genesis_dir))?;
 
-    if !genesis_block.is_signature_valid() {
+    if !genesis_block.is_signature_valid(config.consensus.chain_id) {
         bail!(
             "Genesis block signature is invalid for hash {}",
             genesis_block.block_hash
@@ -127,7 +128,11 @@ Use an empty/reset database before importing.",
         data_transactions: vec![],
         commitment_transactions: commitments.clone(),
     };
-    let genesis_sealed = SealedBlock::new((*genesis_block).clone(), genesis_body)?;
+    let genesis_sealed = SealedBlock::new(
+        (*genesis_block).clone(),
+        genesis_body,
+        config.consensus.chain_id,
+    )?;
 
     let write_tx = begin_scoped_rw::<Consensus>(db.consensus().as_ref())?;
     database::insert_block_header(&write_tx, &genesis_block)?;

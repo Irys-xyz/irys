@@ -1,8 +1,8 @@
 use crate::utils::IrysNodeTest;
 use irys_chain::IrysNode;
-use irys_domain::get_canonical_chain;
+use irys_domain::{BlockTree, EpochReplayData, get_canonical_chain};
 use irys_testing_utils::utils::TempDirBuilder;
-use irys_types::{NodeConfig, irys::IrysSigner};
+use irys_types::{Config, NodeConfig, VersionDiscriminant as _, irys::IrysSigner};
 use reth::rpc::{eth::EthApiServer as _, types::BlockNumberOrTag};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -141,6 +141,27 @@ async fn slow_heavy_test_cold_restart_resumes_chain_and_reth_from_block_index() 
         1,
         "canonical chain after cold restart restores finalized+1..=safe (8..=8)"
     );
+
+    // The restore checks the block signature, and that signature commits to the
+    // chain id: the same database does not restore for another chain.
+    assert_eq!(
+        ctx.get_block_by_height(safe_height).await?.version(),
+        2,
+        "the restored block uses the version 2 hash"
+    );
+    let restore = async |config: &Config| {
+        let db = &ctx.node_ctx.db;
+        let index = &ctx.node_ctx.block_index_guard;
+        let replay = EpochReplayData::query_replay_data(db, index, config).await?;
+        BlockTree::restore_from_db(index.clone(), replay, db.clone(), config.clone())
+    };
+    assert!(restore(&ctx.node_ctx.config).await.is_ok());
+    let mut other_chain = ctx.node_ctx.config.node_config.clone();
+    other_chain.consensus.get_mut().chain_id += 1;
+    let error = restore(&Config::new_with_random_peer_id(other_chain))
+        .await
+        .expect_err("another chain id must not restore");
+    assert!(error.to_string().contains("signature"), "{error:#}");
 
     // Reth Latest resets to safe_block on restart, while Safe and Finalized stay intact
     ctx.wait_for_reth_marker(

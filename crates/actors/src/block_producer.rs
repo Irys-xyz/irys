@@ -150,11 +150,28 @@ fn ensure_payload_starts_with_shadow_txs(
     })
 }
 
+/// The header version the parent epoch's Fission state selects.
+///
+/// Activation block E stays version 1. Its children use version 2.
+fn produced_header_version(
+    fission: irys_types::hardfork_config::Activation<irys_types::partition_resize::Fission>,
+) -> u8 {
+    match fission {
+        irys_types::hardfork_config::Activation::Active(_) => 2,
+        irys_types::hardfork_config::Activation::Inactive => 1,
+    }
+}
+
 /// Build PoA fields from a solution. `Ok(None)` means the tx path is not safe
 /// to publish.
+///
+/// A version 2 capacity solution from a data partition still carries that
+/// partition's `ledger_id`. Validation does not read the id when both paths
+/// are absent, so the producer clears it. Version 1 keeps the id.
 fn assemble_poa(
     solution: &SolutionContext,
     ledger_id: Option<u32>,
+    header_version: u8,
 ) -> eyre::Result<Option<(PoaData, H256)>> {
     // `wait` can return timeout in the same instant the worker stores the
     // path. One non-blocking read keeps that path.
@@ -179,6 +196,12 @@ fn assemble_poa(
     };
     let poa_chunk = Base64(solution.chunk.clone());
     let poa_chunk_hash = H256(irys_types::hash_sha256(&poa_chunk.0));
+    let capacity = tx_path.is_none() && solution.data_path.is_none();
+    let ledger_id = if header_version >= 2 && capacity {
+        None
+    } else {
+        ledger_id
+    };
     let poa = PoaData {
         tx_path: tx_path.map(Base64),
         data_path: solution.data_path.clone().map(Base64),
@@ -322,6 +345,8 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::PoAChunkMissing
         | PreValidationError::PoALedgerIdMissing
         | PreValidationError::PoAPathsNotCanonical
+        | PreValidationError::PoACapacityLedgerId
+        | PreValidationError::SystemLedgerEmpty { .. }
         | PreValidationError::PoALedgerMismatch { .. }
         | PreValidationError::PoAPartitionNotOwned { .. }
         | PreValidationError::PreviousCumulativeDifficultyMismatch { .. }
@@ -332,6 +357,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::TermLedgerExpiryMismatch { .. }
         | PreValidationError::TimestampOlderThanParent { .. }
         | PreValidationError::TotalChunksMismatch { .. }
+        | PreValidationError::TotalChunksOverflow { .. }
         | PreValidationError::LedgerChunkTotalOverflow { .. }
         | PreValidationError::TransactionIdMismatch { .. }
         | PreValidationError::TxRootMismatch { .. }
@@ -849,12 +875,13 @@ pub trait BlockProdStrategy {
         &self,
         solution: &SolutionContext,
         ledger_id: Option<u32>,
+        header_version: u8,
     ) -> eyre::Result<Option<(PoaData, H256)>> {
         let built = if solution.tx_path.try_get().is_some() {
-            assemble_poa(solution, ledger_id)?
+            assemble_poa(solution, ledger_id, header_version)?
         } else {
             let solution = solution.clone();
-            tokio::task::spawn_blocking(move || assemble_poa(&solution, ledger_id))
+            tokio::task::spawn_blocking(move || assemble_poa(&solution, ledger_id, header_version))
                 .await
                 .map_err(|error| eyre!("tx path assemble task failed: {error}"))??
         };
@@ -1128,8 +1155,10 @@ pub trait BlockProdStrategy {
 
         // A failed or late derive must not build a Reth payload. The call
         // inside `produce_block_without_broadcasting` then reads the finished job.
+        let header_version =
+            produced_header_version(parent_epoch_snapshot.consensus_context().fission());
         let Some((poa, _)) = self
-            .create_poa_data(solution, ledger_id)
+            .create_poa_data(solution, ledger_id, header_version)
             .await
             .map_err(BlockProductionError::recoverable("poa_data"))?
         else {
@@ -1723,8 +1752,9 @@ pub trait BlockProdStrategy {
 
         // Create PoA data using the trait method. A failed derive drops the
         // solution instead of sealing a PoA with an unverified tx path.
+        let header_version = produced_header_version(consensus_context.fission());
         let Some((poa, poa_chunk_hash)) = self
-            .create_poa_data(solution, ledger_id)
+            .create_poa_data(solution, ledger_id, header_version)
             .await
             .map_err(BlockProductionError::recoverable("poa_data"))?
         else {
@@ -1952,9 +1982,9 @@ pub trait BlockProdStrategy {
             ema_irys_price: ema_calculation.ema,
             treasury: final_treasury,
         };
-        let mut irys_block = match consensus_context.fission() {
-            irys_types::hardfork_config::Activation::Active(_) => IrysBlockHeader::V2(header),
-            irys_types::hardfork_config::Activation::Inactive => IrysBlockHeader::V1(header),
+        let mut irys_block = match produced_header_version(consensus_context.fission()) {
+            2 => IrysBlockHeader::V2(header),
+            _ => IrysBlockHeader::V1(header),
         };
 
         // Validators reject a header whose signed bytes fit more than one value;
@@ -1990,8 +2020,12 @@ pub trait BlockProdStrategy {
             data_transactions: all_data_txs,
         };
 
-        let sealed_block = IrysSealedBlock::new(irys_block, block_body)
-            .map_err(BlockProductionError::irrecoverable)?;
+        let sealed_block = IrysSealedBlock::new(
+            irys_block,
+            block_body,
+            self.inner().config.consensus.chain_id,
+        )
+        .map_err(BlockProductionError::irrecoverable)?;
 
         Ok(Some((Arc::new(sealed_block), stats)))
     }
@@ -2505,23 +2539,28 @@ pub trait BlockProdStrategy {
         // chunks added by this block's selected txs. This is the exact value that
         // lands in the block header (see produce_block_*), so the validator — which
         // reads it from that header — settles the identical expiring set.
-        // Overflow fails the attempt. A saturated total would settle the wrong slots.
-        let chunk_total = |ledger: DataLedger, txs: &[DataTransactionHeader]| {
-            checked_ledger_total_chunks(
-                prev_block_header.ledger_total_chunks(ledger),
-                txs,
-                chunk_size,
-            )
-            .map_err(|error| {
-                ledger_expiry::LedgerExpiryError::Other(eyre!(
-                    "{ledger:?} chunk total does not fit in u64: {error}"
-                ))
-            })
-        };
-        let submit_total = chunk_total(DataLedger::Submit, &mempool_txs.submit_tx)?;
-        // Term ledgers are settled only while Cascade is active for the epoch.
+        // Overflow drops this solution. A later selection can add fewer
+        // chunks. A saturated total would settle the wrong slots. The
+        // validator still rejects the overflow. Term
+        // ledgers are settled only while Cascade is active for the epoch.
         // Their txs are not in the block otherwise, so a bad term tx must not
         // drop the attempt here.
+        let chunk_total = |ledger: DataLedger, txs: &[DataTransactionHeader]| {
+            let added = calculate_chunks_added(txs, chunk_size).map_err(|error| match error {
+                TxRootError::ChunkRangeOverflow { .. } => {
+                    ledger_expiry::LedgerExpiryError::TotalChunksOverflow { ledger }
+                }
+                other => ledger_expiry::LedgerExpiryError::Other(eyre!(
+                    "{ledger:?} chunk total does not fit in u64: {other}"
+                )),
+            })?;
+            checked_expiry_ledger_total(
+                prev_block_header.ledger_total_chunks(ledger),
+                added,
+                ledger,
+            )
+        };
+        let submit_total = chunk_total(DataLedger::Submit, &mempool_txs.submit_tx)?;
         let (one_year_total, thirty_day_total) = if cascade_for_epoch.is_active() {
             (
                 chunk_total(DataLedger::OneYear, &mempool_txs.one_year_tx)?,
@@ -2533,6 +2572,7 @@ pub trait BlockProdStrategy {
                 prev_block_header.ledger_total_chunks(DataLedger::ThirtyDay),
             )
         };
+        // The fee walk does not settle Publish.
         let publish_total = prev_block_header.ledger_total_chunks(DataLedger::Publish);
         ledger_expiry::calculate_all_expired_ledger_fees(
             parent_epoch_snapshot,
@@ -2673,6 +2713,20 @@ pub async fn current_timestamp(
 }
 
 pub use irys_types::calculate_chunks_added;
+
+/// Parent ledger total plus the chunks this block adds.
+///
+/// Overflow is an error. A later selection can add fewer chunks, so the
+/// producer drops this solution. Block assembly drops the same overflow.
+fn checked_expiry_ledger_total(
+    parent_total: u64,
+    chunks_added: u64,
+    ledger: DataLedger,
+) -> Result<u64, ledger_expiry::LedgerExpiryError> {
+    parent_total
+        .checked_add(chunks_added)
+        .ok_or(ledger_expiry::LedgerExpiryError::TotalChunksOverflow { ledger })
+}
 
 /// Parent total plus the chunks in `txs`, or a recoverable production failure.
 ///
@@ -3324,7 +3378,7 @@ mod tx_path_poa_tests {
             solution_hash: H256::repeat_byte(0x11),
             ..SolutionContext::default()
         };
-        let built = assemble_poa(&solution, Some(1)).expect("a drop is Ok");
+        let built = assemble_poa(&solution, Some(1), 1).expect("a drop is Ok");
         assert!(built.is_none());
     }
 
@@ -3336,8 +3390,8 @@ mod tx_path_poa_tests {
             chunk: vec![9],
             ..SolutionContext::default()
         };
-        let (first, _) = assemble_poa(&solution, None).expect("ok").expect("path");
-        let (second, _) = assemble_poa(&solution, None).expect("ok").expect("path");
+        let (first, _) = assemble_poa(&solution, None, 1).expect("ok").expect("path");
+        let (second, _) = assemble_poa(&solution, None, 1).expect("ok").expect("path");
         assert_eq!(first.tx_path.expect("first").0, vec![1, 2, 3, 4]);
         assert_eq!(second.tx_path.expect("second").0, vec![1, 2, 3, 4]);
     }
@@ -3352,7 +3406,7 @@ mod tx_path_poa_tests {
             chunk: vec![2],
             ..SolutionContext::default()
         };
-        let (poa, _) = assemble_poa(&solution, None).expect("ok").expect("poa");
+        let (poa, _) = assemble_poa(&solution, None, 1).expect("ok").expect("poa");
         assert_eq!(poa.tx_path.expect("tx path").0, bytes);
     }
 
@@ -3367,7 +3421,7 @@ mod tx_path_poa_tests {
             chunk: vec![3],
             ..SolutionContext::default()
         };
-        let (poa, _) = assemble_poa(&solution, ledger_id)
+        let (poa, _) = assemble_poa(&solution, ledger_id, 1)
             .expect("ok")
             .expect("poa");
         poa_fields_are_canonical(&poa)
@@ -3427,10 +3481,44 @@ mod tx_path_poa_tests {
             ..SolutionContext::default()
         };
         let built = PoaOnly
-            .create_poa_data(&solution, ledger_id)
+            .create_poa_data(&solution, ledger_id, 1)
             .await
             .expect("ok");
         assert_eq!(built.is_some(), kept);
+    }
+
+    /// A version 2 capacity solution mined on a data partition keeps the PoA
+    /// and clears `ledger_id`. Version 1 keeps the id. Validation accepts the
+    /// cleared form and rejects the id on version 2.
+    #[test]
+    fn v2_capacity_solution_from_a_data_partition_clears_ledger_id() {
+        let solution = SolutionContext {
+            tx_path: TxPathSource::Stored(None),
+            data_path: None,
+            chunk: vec![3],
+            ..SolutionContext::default()
+        };
+        let (v2_poa, _) = assemble_poa(&solution, Some(1), 2)
+            .expect("ok")
+            .expect("kept");
+        assert_eq!(v2_poa.ledger_id, None);
+        assert!(poa_fields_are_canonical(&v2_poa).is_ok());
+
+        let (v1_poa, _) = assemble_poa(&solution, Some(1), 1)
+            .expect("ok")
+            .expect("kept");
+        assert_eq!(v1_poa.ledger_id, Some(1));
+
+        let mut header =
+            irys_types::IrysBlockHeader::V2(irys_types::IrysBlockHeaderV1::new_mock_header());
+        header.poa = v2_poa;
+        assert!(crate::block_validation::block_header_fields_are_canonical(&header).is_ok());
+
+        header.poa.ledger_id = Some(1);
+        assert_eq!(
+            crate::block_validation::block_header_fields_are_canonical(&header),
+            Err(PreValidationError::PoACapacityLedgerId)
+        );
     }
 
     /// A solution with one path, or an empty path, gives a PoA that block
@@ -3664,6 +3752,38 @@ mod error_classification_tests {
     }
 
     #[test]
+    fn expiry_total_chunks_overflow_drops_the_attempt() {
+        use super::checked_expiry_ledger_total;
+
+        let overflow = checked_expiry_ledger_total(u64::MAX, 1, DataLedger::Submit).unwrap_err();
+        assert!(matches!(
+            overflow,
+            LedgerExpiryError::TotalChunksOverflow {
+                ledger: DataLedger::Submit
+            }
+        ));
+        assert_eq!(
+            checked_expiry_ledger_total(u64::MAX, 0, DataLedger::Submit).unwrap(),
+            u64::MAX
+        );
+
+        // The selected-sum overflow and this parent-add overflow share the
+        // variant. A later selection can add fewer chunks, so the producer
+        // drops the solution.
+        let err: BlockProductionError = TxSelectorError::LedgerExpiry(overflow).into();
+        assert!(
+            matches!(
+                err,
+                BlockProductionError::Recoverable {
+                    reason: "ledger_chunk_total_overflow",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn expired_tx_attribution_mismatch_is_irrecoverable() {
         let err: BlockProductionError =
             TxSelectorError::LedgerExpiry(LedgerExpiryError::AttributedTxHeadersMismatch {
@@ -3833,6 +3953,7 @@ mod retry_tests {
                     block_hash: parent.block_hash,
                     ..Default::default()
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .unwrap(),
         );

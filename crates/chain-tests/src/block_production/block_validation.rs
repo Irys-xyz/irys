@@ -13,11 +13,13 @@ use irys_chain::IrysNodeCtx;
 use irys_domain::{EmaSnapshot, EpochSnapshot, StakeEntry};
 use irys_types::DataRoot;
 use irys_types::{
-    Base64, BoundedFee, CommitmentStatus, CommitmentTransaction, Compact as _, Config,
+    Base64, BlockBody, BoundedFee, CommitmentStatus, CommitmentTransaction, Compact as _, Config,
     ConsensusOptions, DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List,
     IngressProofsList, IngressRoot, IrysBlockHeader, IrysTransactionCommon as _, NodeConfig,
-    SealedBlock, SystemLedger, U256, UnixTimestampMs,
+    SealedBlock, SystemLedger, SystemTransactionLedger, U256, UnixTimestampMs,
+    VersionDiscriminant as _,
     ingress::{IngressProof, generate_ingress_proof_from_root},
+    irys::IrysSigner,
 };
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -111,7 +113,11 @@ impl PrevalidationTestContext {
         self.config.signer().sign_block_header(&mut header)?;
         let mut body = self.block.to_block_body();
         body.block_hash = header.block_hash;
-        Ok(Arc::new(SealedBlock::new(header, body)?))
+        Ok(Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?))
     }
 
     async fn stop(self) {
@@ -133,14 +139,16 @@ async fn canonical_header_rules_reject_through_prevalidation() -> Result<()> {
         })
     );
 
+    // Testing consensus activates fission at timestamp 0, so this header is version 2.
     let mut header = (**ctx.block.header()).clone();
+    assert_eq!(header.version(), 2);
     header.vdf_limiter_info.vdf_difficulty = Some(0);
     header.vdf_limiter_info.next_vdf_difficulty = Some(7);
     let block = ctx.reseal_header(header)?;
     assert_eq!(
         ctx.prevalidate(&block).await,
         Err(PreValidationError::VDFCheckpointsInvalid(
-            "vdf_difficulty cannot be zero when next_vdf_difficulty is set".to_owned(),
+            "v2 header must leave vdf_difficulty and next_vdf_difficulty unset".to_owned(),
         ))
     );
 
@@ -165,8 +173,163 @@ async fn canonical_header_rules_reject_through_prevalidation() -> Result<()> {
         Err(PreValidationError::PoALedgerIdMissing)
     );
 
+    let mut header = (**ctx.block.header()).clone();
+    header.poa.ledger_id = Some(u32::from(DataLedger::Submit));
+    header.poa.tx_path = None;
+    header.poa.data_path = None;
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::PoACapacityLedgerId)
+    );
+
+    let mut header = (**ctx.block.header()).clone();
+    header.system_ledgers.push(SystemTransactionLedger {
+        ledger_id: SystemLedger::Commitment.into(),
+        tx_ids: H256List::new(),
+    });
+    let block = ctx.reseal_header(header)?;
+    assert_eq!(
+        ctx.prevalidate(&block).await,
+        Err(PreValidationError::SystemLedgerEmpty {
+            ledger_id: SystemLedger::Commitment.into(),
+        })
+    );
+
     ctx.stop().await;
     Ok(())
+}
+
+/// Activation block E stays version 1. Its child is version 2. A reseal that
+/// swaps those versions still seals, and prevalidation reports the version.
+#[test_log::test(tokio::test)]
+async fn prevalidation_rejects_a_resealed_wrong_header_version() -> Result<()> {
+    let mut config = NodeConfig::testing_with_epochs(4);
+    {
+        let consensus = config.consensus.get_mut();
+        consensus.entropy_packing_iterations = 1;
+        let activation = super::partition_resize::activation_after_genesis(consensus);
+        let fission = consensus
+            .hardforks
+            .fission
+            .as_mut()
+            .expect("testing schedules fission");
+        // Keep the testing geometry. Only the activation time moves, so E is
+        // the first epoch block after genesis.
+        fission.activation_timestamp = activation;
+        fission.entropy_packing_iterations = 1;
+    }
+
+    let node = IrysNodeTest::new_genesis(config.clone())
+        .start_and_wait_for_packing("VERSION", 60)
+        .await;
+    node.mine_blocks(5).await?;
+
+    let epoch_block = node.get_block_by_height(4).await?;
+    let child = node.get_block_by_height(5).await?;
+    assert_eq!(epoch_block.version(), 1);
+    assert_eq!(child.version(), 2);
+    assert!(header_has_no_txs(&epoch_block));
+    assert!(header_has_no_txs(&child));
+
+    let chain_id = node.node_ctx.config.consensus.chain_id;
+    let signer = config.signer();
+    let epoch_as_v2 = reseal_as_version(&signer, epoch_block, 2, chain_id)?;
+    let child_as_v1 = reseal_as_version(&signer, child, 1, chain_id)?;
+
+    let epoch_parent = node.get_block_by_height(3).await?;
+    let child_parent = node.get_block_by_height(4).await?;
+    assert_eq!(
+        prevalidate_against(&node, &epoch_as_v2, &epoch_parent).await,
+        Err(PreValidationError::BlockHeaderVersionMismatch {
+            expected: 1,
+            got: 2,
+        })
+    );
+    assert_eq!(
+        prevalidate_against(&node, &child_as_v1, &child_parent).await,
+        Err(PreValidationError::BlockHeaderVersionMismatch {
+            expected: 2,
+            got: 1,
+        })
+    );
+
+    node.stop().await;
+    Ok(())
+}
+
+fn header_has_no_txs(header: &IrysBlockHeader) -> bool {
+    header
+        .data_ledgers
+        .iter()
+        .all(|ledger| ledger.tx_ids.is_empty())
+        && header
+            .system_ledgers
+            .iter()
+            .all(|ledger| ledger.tx_ids.is_empty())
+}
+
+/// Re-sign `header` as `version`. Version 2 canonical field rules run before
+/// the version check, so a version 1 capacity id or a set VDF difficulty would
+/// hide the mismatch. Clear only those fields.
+fn reseal_as_version(
+    signer: &IrysSigner,
+    header: IrysBlockHeader,
+    version: u8,
+    chain_id: u64,
+) -> Result<SealedBlock> {
+    let mut inner = match header {
+        IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => inner,
+    };
+    if version == 2 {
+        if inner.poa.ledger_id.is_some() && !inner.poa.is_data_poa() {
+            inner.poa.ledger_id = None;
+        }
+        inner.vdf_limiter_info.vdf_difficulty = None;
+        inner.vdf_limiter_info.next_vdf_difficulty = None;
+        inner
+            .system_ledgers
+            .retain(|ledger| !ledger.tx_ids.is_empty());
+    }
+    let mut header = if version == 2 {
+        IrysBlockHeader::V2(inner)
+    } else {
+        IrysBlockHeader::V1(inner)
+    };
+    signer.sign_block_header(&mut header)?;
+    let body = BlockBody {
+        block_hash: header.block_hash,
+        ..BlockBody::default()
+    };
+    SealedBlock::new(header, body, chain_id)
+}
+
+async fn prevalidate_against(
+    node: &IrysNodeTest<IrysNodeCtx>,
+    block: &SealedBlock,
+    parent: &IrysBlockHeader,
+) -> Result<(), PreValidationError> {
+    let (epoch, ema) = {
+        let read = node.node_ctx.block_tree_guard.read();
+        (
+            read.get_epoch_snapshot(&parent.block_hash)
+                .expect("parent epoch snapshot"),
+            read.get_ema_snapshot(&parent.block_hash)
+                .expect("parent ema snapshot"),
+        )
+    };
+    let pool = Arc::new(irys_vdf::build_verification_pool(&node.node_ctx.config.vdf));
+    prevalidate_block(
+        block,
+        parent,
+        epoch,
+        node.node_ctx.config.clone(),
+        pool,
+        node.node_ctx.reward_curve.clone(),
+        &ema,
+    )
+    .await
+    .map(|_| ())
 }
 
 #[test_log::test(tokio::test)]
@@ -229,7 +392,11 @@ async fn publish_ledger_proof_fields_have_one_canonical_form() -> Result<()> {
     let mut body = ctx.block.to_block_body();
     body.data_transactions = vec![tx];
     body.block_hash = header.block_hash;
-    let block = Arc::new(SealedBlock::new(header, body)?);
+    let block = Arc::new(SealedBlock::new(
+        header,
+        body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?);
     assert_eq!(
         ctx.prevalidate(&block).await,
         Err(PreValidationError::IngressProofsMissing)
@@ -398,7 +565,11 @@ fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<Sealed
     let mut body = ctx.block.to_block_body();
     body.data_transactions = txs;
     body.block_hash = header.block_hash;
-    Ok(Arc::new(SealedBlock::new(header, body)?))
+    Ok(Arc::new(SealedBlock::new(
+        header,
+        body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?))
 }
 
 #[test_log::test(tokio::test)]
@@ -437,7 +608,11 @@ async fn ingress_proof_cap_plus_one_precedes_other_prevalidation_work() -> Resul
     ctx.config.signer().sign_block_header(&mut header)?;
     let mut body = block.to_block_body();
     body.block_hash = header.block_hash;
-    let over_cap = Arc::new(SealedBlock::new(header, body)?);
+    let over_cap = Arc::new(SealedBlock::new(
+        header,
+        body,
+        irys_types::ConsensusConfig::testing().chain_id,
+    )?);
     let over_cap_hash = over_cap.header().block_hash;
     assert!(matches!(
         ctx.prevalidate(&over_cap).await,
@@ -519,7 +694,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
 
         let mut tampered_body = ctx.block.to_block_body();
         tampered_body.block_hash = tampered_header.block_hash;
-        let tampered_block = Arc::new(SealedBlock::new(tampered_header, tampered_body)?);
+        let tampered_block = Arc::new(SealedBlock::new(
+            tampered_header,
+            tampered_body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         let err_msg = ctx
             .prevalidate(&tampered_block)
@@ -552,7 +731,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ctx.config.signer().sign_block_header(&mut header)?;
         body.block_hash = header.block_hash;
 
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
+        let bad_block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
         match ctx.prevalidate(&bad_block).await {
             Err(PreValidationError::TooManyDataTxs { max: m, got }) => {
                 assert_eq!(m, max as u64);
@@ -586,7 +769,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ctx.config.signer().sign_block_header(&mut header)?;
         body.block_hash = header.block_hash;
 
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
+        let bad_block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
         match ctx.prevalidate(&bad_block).await {
             Err(PreValidationError::TooManyPublishTxs { max: m, got }) => {
                 assert_eq!(m, max as u64);
@@ -623,7 +810,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         body.block_hash = header.block_hash;
 
         // The mock txs fail a later check. Only the cap result matters here.
-        let block = Arc::new(SealedBlock::new(header, body)?);
+        let block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
         let result = ctx.prevalidate(&block).await;
         assert!(
             !matches!(result, Err(PreValidationError::TooManyPublishTxs { .. })),
@@ -650,7 +841,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ctx.config.signer().sign_block_header(&mut header)?;
         let mut body = ctx.block.to_block_body();
         body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
+        let bad_block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         match ctx.prevalidate(&bad_block).await {
             Err(PreValidationError::TxRootMismatch { ledger_id, .. }) => {
@@ -702,7 +897,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let mut body = ctx.block.to_block_body();
         body.data_transactions = vec![tx.clone()];
         body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
+        let bad_block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         match ctx.prevalidate(&bad_block).await {
             Err(PreValidationError::IngressProofCountMismatch { expected, actual }) => {
@@ -741,7 +940,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let mut body = ctx.block.to_block_body();
         body.data_transactions = vec![ztx.clone()];
         body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
+        let bad_block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         match ctx.prevalidate(&bad_block).await {
             Err(PreValidationError::ZeroSizeDataTx { ledger_id, txid }) => {
@@ -779,7 +982,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let mut body = ctx.block.to_block_body();
         body.data_transactions = vec![ptx.clone()];
         body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
+        let bad_block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         match ctx.prevalidate(&bad_block).await {
             Err(PreValidationError::PrefixSizeExceedsDataSize {
@@ -826,7 +1033,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let mut body = ctx.block.to_block_body();
         body.data_transactions = vec![otx.clone()];
         body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
+        let bad_block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         match ctx.prevalidate(&bad_block).await {
             Err(PreValidationError::DataSizeExceedsMax {
@@ -871,7 +1082,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let mut body = ctx.block.to_block_body();
         body.data_transactions = vec![ftx.clone()];
         body.block_hash = header.block_hash;
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
+        let bad_block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
 
         match ctx.prevalidate(&bad_block).await {
             Err(PreValidationError::DataTxChainIdMismatch {
@@ -933,7 +1148,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ctx.config.signer().sign_block_header(&mut header)?;
         body.block_hash = header.block_hash;
 
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
+        let bad_block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
         match ctx.prevalidate(&bad_block).await {
             Err(PreValidationError::TooManyCommitmentTxs { max: m, got }) => {
                 assert_eq!(m, max as u64);
@@ -965,7 +1184,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ctx.config.signer().sign_block_header(&mut long_header)?;
         let mut long_body = ctx.block.to_block_body();
         long_body.block_hash = long_header.block_hash;
-        let long_block = SealedBlock::new(long_header, long_body)?;
+        let long_block = SealedBlock::new(
+            long_header,
+            long_body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?;
         let long_result = ctx.prevalidate(&long_block).await;
         assert!(
             matches!(
@@ -983,7 +1206,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ctx.config.signer().sign_block_header(&mut short_header)?;
         let mut short_body = ctx.block.to_block_body();
         short_body.block_hash = short_header.block_hash;
-        let short_block = SealedBlock::new(short_header, short_body)?;
+        let short_block = SealedBlock::new(
+            short_header,
+            short_body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?;
         let short_result = ctx.prevalidate(&short_block).await;
         assert!(
             matches!(
@@ -1149,7 +1376,11 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         ctx.config.signer().sign_block_header(&mut header)?;
         body.block_hash = header.block_hash;
 
-        let bad_block = Arc::new(SealedBlock::new(header, body)?);
+        let bad_block = Arc::new(SealedBlock::new(
+            header,
+            body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
         {
             let mut tree = ctx.node.node_ctx.block_tree_guard.write();
             let parent_hash = bad_block.header().previous_block_hash;
@@ -1330,7 +1561,11 @@ async fn prevalidation_data_txs_canonical_db_fallback() -> Result<()> {
                 data_transactions: vec![tx],
                 commitment_transactions: Vec::new(),
             };
-            let bad_block = Arc::new(SealedBlock::new(header, body)?);
+            let bad_block = Arc::new(SealedBlock::new(
+                header,
+                body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )?);
 
             {
                 let mut tree = ctx_ref.node.node_ctx.block_tree_guard.write();

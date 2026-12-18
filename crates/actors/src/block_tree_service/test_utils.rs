@@ -83,6 +83,7 @@ pub fn genesis_tree(blocks: &mut [(IrysBlockHeader, ChainState)]) -> BlockTreeRe
                     block_hash: block.block_hash,
                     ..Default::default()
                 },
+                irys_types::ConsensusConfig::testing().chain_id,
             )
             .expect("sealing block with empty body"),
         );
@@ -255,6 +256,7 @@ pub fn create_and_apply_fork(
                         block_hash: header.block_hash,
                         ..Default::default()
                     },
+                    irys_types::ConsensusConfig::testing().chain_id,
                 )
                 .expect("sealing block with empty body"),
             );

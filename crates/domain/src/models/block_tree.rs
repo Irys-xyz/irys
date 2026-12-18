@@ -230,8 +230,12 @@ impl BlockTree {
             ..Default::default()
         };
         let sealed_genesis = Arc::new(
-            SealedBlock::new(genesis_block_header.clone(), genesis_body)
-                .expect("genesis block must seal successfully"),
+            SealedBlock::new(
+                genesis_block_header.clone(),
+                genesis_body,
+                consensus_config.chain_id,
+            )
+            .expect("genesis block must seal successfully"),
         );
 
         // Initialize longest chain cache to contain the genesis block
@@ -365,7 +369,11 @@ impl BlockTree {
             data_transactions: start_block_data_txs.into_values().flatten().collect(),
             commitment_transactions: start_block_commitment_txs,
         };
-        let sealed_start_block = Arc::new(SealedBlock::new(start_block.clone(), start_block_body)?);
+        let sealed_start_block = Arc::new(SealedBlock::new(
+            start_block.clone(),
+            start_block_body,
+            consensus_config.chain_id,
+        )?);
 
         // Initialize cache with start block
         let entry = make_block_tree_entry(Arc::clone(&sealed_start_block));
@@ -481,7 +489,11 @@ impl BlockTree {
                 data_transactions: data_txs.into_values().flatten().collect(),
                 commitment_transactions: commitment_txs.clone(),
             };
-            let sealed_block = Arc::new(SealedBlock::new(block.clone(), block_body)?);
+            let sealed_block = Arc::new(SealedBlock::new(
+                block.clone(),
+                block_body,
+                consensus_config.chain_id,
+            )?);
 
             prev_commitment_snapshot = arc_commitment_snapshot.clone();
             prev_ema_snapshot = arc_ema_snapshot.clone();
@@ -1899,7 +1911,14 @@ mod tests {
             block_hash: header.block_hash,
             ..Default::default()
         };
-        Arc::new(SealedBlock::new(header.clone(), body).expect("sealing block with empty body"))
+        Arc::new(
+            SealedBlock::new(
+                header.clone(),
+                body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )
+            .expect("sealing block with empty body"),
+        )
     }
 
     /// Creates a properly signed data transaction for testing.
@@ -1926,7 +1945,14 @@ mod tests {
             data_transactions: data_txs,
             commitment_transactions: vec![],
         };
-        Arc::new(SealedBlock::new(header.clone(), body).expect("sealing block with txs"))
+        Arc::new(
+            SealedBlock::new(
+                header.clone(),
+                body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )
+            .expect("sealing block with txs"),
+        )
     }
 
     fn dummy_ema_snapshot() -> Arc<EmaSnapshot> {

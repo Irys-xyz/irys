@@ -6,8 +6,9 @@ use irys_chain::IrysNodeCtx;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, NodeConfig, TxReceiptError, TxRootAnchor, TxRootError, data_tree::Geometry,
-    irys::IrysSigner, verify_tx_receipt, verify_tx_receipt_against_anchor,
+    DataLedger, NodeConfig, ReceiptHeaderOpening, TxReceiptError, TxRootAnchor, TxRootError,
+    data_tree::Geometry, irys::IrysSigner, verify_tx_receipt, verify_tx_receipt_against_anchor,
+    verify_tx_receipt_with_header_opening,
 };
 use std::time::Duration;
 
@@ -56,7 +57,22 @@ fn anchor_from_block_index(
         .iter()
         .find(|entry| entry.ledger == ledger)
         .ok_or_else(|| eyre::eyre!("block index receipt block has no {ledger:?} ledger"))?;
-    let previous_total_chunks = header
+    Ok(TxRootAnchor {
+        block_hash: item.block_hash,
+        ledger_id: u32::from(ledger),
+        tx_root: ledger_item.tx_root,
+        total_chunks: ledger_item.total_chunks,
+        previous_total_chunks: previous_total_chunks(node, header, ledger),
+    })
+}
+
+fn previous_total_chunks(
+    node: &IrysNodeTest<IrysNodeCtx>,
+    header: &irys_types::IrysBlockHeader,
+    ledger: DataLedger,
+) -> u64 {
+    let index = node.node_ctx.block_index_guard.read();
+    header
         .height
         .checked_sub(1)
         .and_then(|height| index.get_item(height))
@@ -65,15 +81,7 @@ fn anchor_from_block_index(
                 .into_iter()
                 .find(|entry| entry.ledger == ledger)
         })
-        .map_or(0, |entry| entry.total_chunks);
-
-    Ok(TxRootAnchor {
-        block_hash: item.block_hash,
-        ledger_id: u32::from(ledger),
-        tx_root: ledger_item.tx_root,
-        total_chunks: ledger_item.total_chunks,
-        previous_total_chunks,
-    })
+        .map_or(0, |entry| entry.total_chunks)
 }
 
 #[test_log::test(tokio::test)]
@@ -142,12 +150,16 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
 
     let submit_anchor = anchor_from_block_index(&peer, &submit_header, DataLedger::Submit)?;
     let publish_anchor = anchor_from_block_index(&peer, &publish_header, DataLedger::Publish)?;
+    let chain_id = peer.node_ctx.config.consensus.chain_id;
+    let submit_previous = previous_total_chunks(&peer, &submit_header, DataLedger::Submit);
+    let publish_previous = previous_total_chunks(&peer, &publish_header, DataLedger::Publish);
     let submit_verified = verify_tx_receipt(
         tx.header.id,
         DataLedger::Submit,
         &submit,
         &submit_header,
-        submit_anchor.previous_total_chunks,
+        submit_previous,
+        chain_id,
         &geometry,
     )?;
     let publish_verified = verify_tx_receipt(
@@ -155,7 +167,8 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         DataLedger::Publish,
         &publish,
         &publish_header,
-        publish_anchor.previous_total_chunks,
+        publish_previous,
+        chain_id,
         &geometry,
     )?;
     assert_eq!(
@@ -165,6 +178,30 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     assert_eq!(
         verify_tx_receipt_against_anchor(tx.header.id, &publish, &publish_anchor, &geometry)?,
         publish_verified
+    );
+    // Testing fission is active at timestamp 0, so a mined block is version 2.
+    assert!(matches!(publish_header, irys_types::IrysBlockHeader::V2(_)));
+    let publish_opening =
+        ReceiptHeaderOpening::from_header(&publish_header, DataLedger::Publish, chain_id)?;
+    assert_eq!(
+        verify_tx_receipt_with_header_opening(
+            &publish,
+            &publish_opening,
+            publish.block_hash,
+            &geometry,
+        )?,
+        publish_verified
+    );
+    let submit_opening =
+        ReceiptHeaderOpening::from_header(&submit_header, DataLedger::Submit, chain_id)?;
+    assert_eq!(
+        verify_tx_receipt_with_header_opening(
+            &submit,
+            &submit_opening,
+            submit.block_hash,
+            &geometry,
+        )?,
+        submit_verified
     );
     // Mainnet's chunk is larger, so this receipt's width shrinks and the last
     // leaf no longer ends at the block total.
@@ -181,6 +218,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
             &submit,
             &submit_header,
             submit_anchor.previous_total_chunks,
+            chain_id,
             &Geometry::MAINNET,
         ),
         wrong_geometry
@@ -204,6 +242,8 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         publish_verified.block_chunk_range(),
         submit_verified.block_chunk_range()
     );
+    assert_eq!(submit_verified.ledger_chunk_offset(), submit_previous);
+    assert_eq!(publish_verified.ledger_chunk_offset(), publish_previous);
     assert_eq!(
         submit_verified.ledger_chunk_offset(),
         submit_anchor.previous_total_chunks
@@ -323,12 +363,14 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
     };
     let geometry = node.node_ctx.config.data_tree_geometry();
     assert_eq!(geometry, Geometry::TESTING);
+    let chain_id = node.node_ctx.config.consensus.chain_id;
     let verified = verify_tx_receipt(
         tx.header.id,
         DataLedger::Submit,
         &receipt,
         &submit_block,
         previous_total,
+        chain_id,
         &geometry,
     )?;
     let ledger_entry = submit_block
@@ -419,12 +461,14 @@ async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
 
     let geometry = node.node_ctx.config.data_tree_geometry();
     assert_eq!(geometry, Geometry::TESTING);
+    let chain_id = node.node_ctx.config.consensus.chain_id;
     verify_tx_receipt(
         tx.header.id,
         DataLedger::Submit,
         &final_receipt,
         &submit_block,
         previous_total,
+        chain_id,
         &geometry,
     )?;
 
@@ -473,12 +517,14 @@ async fn slow_heavy_later_block_receipt_adds_the_previous_ledger_total() -> eyre
         .ok_or_else(|| eyre::eyre!("Submit receipt is missing for the later inclusion"))?;
     let geometry = node.node_ctx.config.data_tree_geometry();
     assert_eq!(geometry, Geometry::TESTING);
+    let chain_id = node.node_ctx.config.consensus.chain_id;
     let verified = verify_tx_receipt(
         later_tx.header.id,
         DataLedger::Submit,
         &receipt,
         &later_block,
         previous_total,
+        chain_id,
         &geometry,
     )?;
     let path = receipt.tx_path.as_ref();

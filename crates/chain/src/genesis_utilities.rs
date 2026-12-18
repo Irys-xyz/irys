@@ -1,10 +1,20 @@
-use irys_types::{CommitmentTransaction, IrysBlockHeader};
+use irys_types::{CommitmentTransaction, IrysBlockHeader, VersionDiscriminant as _};
 use std::{
     fs::{File, create_dir_all},
     io::Write as _,
     path::Path,
     sync::Arc,
 };
+
+/// A genesis header is version 1, also when a later block is version 2.
+pub fn ensure_genesis_header_version(header: &IrysBlockHeader) -> eyre::Result<()> {
+    let version = header.version();
+    eyre::ensure!(
+        version == 1,
+        "genesis header must be version 1, found version {version}"
+    );
+    Ok(())
+}
 
 const GENESIS_BLOCK_FILENAME: &str = ".irys_genesis.json";
 const GENESIS_COMMITMENTS_FILENAME: &str = ".irys_genesis_commitments.json";
@@ -66,4 +76,20 @@ pub fn load_genesis_commitments_from_disk(
     let commitments: Vec<CommitmentTransaction> = serde_json::from_reader(reader)
         .map_err(|e| eyre::eyre!("failed to parse {}: {e}", GENESIS_COMMITMENTS_FILENAME))?;
     Ok(commitments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_genesis_header_version;
+    use irys_types::{IrysBlockHeader, IrysBlockHeaderV1};
+
+    #[test]
+    fn genesis_header_must_be_version_1() {
+        let version_1 = IrysBlockHeader::new_mock_header();
+        assert!(ensure_genesis_header_version(&version_1).is_ok());
+
+        let version_2 = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        let error = ensure_genesis_header_version(&version_2).unwrap_err();
+        assert!(error.to_string().contains("version 1"), "{error}");
+    }
 }

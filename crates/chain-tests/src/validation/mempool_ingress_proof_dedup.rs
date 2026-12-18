@@ -494,7 +494,11 @@ async fn mempool_dedup_ingress_proof_signers() -> eyre::Result<()> {
             .sign_block_header(&mut overlapping_header)?;
         let mut overlapping_body = block.to_block_body();
         overlapping_body.block_hash = overlapping_header.block_hash;
-        let overlapping_block = Arc::new(SealedBlock::new(overlapping_header, overlapping_body)?);
+        let overlapping_block = Arc::new(SealedBlock::new(
+            overlapping_header,
+            overlapping_body,
+            irys_types::ConsensusConfig::testing().chain_id,
+        )?);
         let result = block_discovery.handle_block(overlapping_block, false).await;
         assert!(
             matches!(

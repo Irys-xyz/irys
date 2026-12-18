@@ -331,9 +331,9 @@ async fn should_reject_block_with_missing_transactions() -> eyre::Result<()> {
         Duration::from_secs(5),
         fixture1.config.node_config.miner_address(),
         fixture1.config.peer_id(),
+        &fixture1.config.consensus,
         tokio::runtime::Handle::current(),
         fixture1.config.node_config.max_peer_response_bytes,
-        fixture1.config.consensus.chunk_size,
     );
     let fixture2_peer_entry = fixture2.create_default_peer_entry();
 

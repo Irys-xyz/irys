@@ -1,4 +1,4 @@
-use crate::genesis_utilities::save_genesis_block_to_disk;
+use crate::genesis_utilities::{ensure_genesis_header_version, save_genesis_block_to_disk};
 use crate::metrics;
 use crate::peer_utilities::{fetch_genesis_block, fetch_genesis_commitments};
 use crate::vdf_seed_source::DbVdfSeedSource;
@@ -678,6 +678,7 @@ impl IrysNode {
         let genesis_block = database::block_header_by_hash(&tx, &block_item.block_hash, false)
             .unwrap()
             .expect("Expect to find genesis block header in irys_db");
+        ensure_genesis_header_version(&genesis_block).expect("genesis header must be version 1");
 
         // Find commitment ledger in system ledgers
         let commitment_ledger = genesis_block
@@ -753,17 +754,10 @@ impl IrysNode {
         .await
         .expect("expected genesis block from http api");
 
-        // Fetch associated commitment transactions
-        let commitments = fetch_genesis_commitments(
-            trusted_peer,
-            &genesis_block,
-            self.config.node_config.max_peer_response_bytes,
-        )
-        .await
-        .expect("Must be able to read genesis commitment tx from trusted peer");
-
-        // Validate the fetched genesis block
-        if !genesis_block.is_signature_and_poa_chunk_valid(self.config.consensus.chunk_size) {
+        // Check the header before its transactions. A wrong version, signature
+        // or pinned hash must not start those requests.
+        ensure_genesis_header_version(&genesis_block).expect("genesis header must be version 1");
+        if !genesis_block.is_signature_and_poa_chunk_valid(&self.config.consensus) {
             panic!(
                 "FATAL: Invalid genesis block signature or PoA chunk from trusted peer. Block hash: {} miner: {}",
                 genesis_block.block_hash, genesis_block.miner_address
@@ -775,6 +769,14 @@ impl IrysNode {
                 expected_genesis_hash, genesis_block.block_hash
             );
         }
+
+        let commitments = fetch_genesis_commitments(
+            trusted_peer,
+            &genesis_block,
+            self.config.node_config.max_peer_response_bytes,
+        )
+        .await
+        .expect("Must be able to read genesis commitment tx from trusted peer");
 
         (genesis_block, commitments)
     }
@@ -822,7 +824,11 @@ impl IrysNode {
                 data_transactions: vec![],
                 commitment_transactions: genesis_commitments.to_vec(),
             };
-            let genesis_sealed = SealedBlock::new(genesis_block.clone(), genesis_body)?;
+            let genesis_sealed = SealedBlock::new(
+                genesis_block.clone(),
+                genesis_body,
+                self.config.consensus.chain_id,
+            )?;
             BlockIndex::push_block(write_tx, &genesis_sealed, self.config.consensus.chunk_size)?;
             Ok(())
         })?;
@@ -1804,10 +1810,10 @@ impl IrysNode {
         let p2p_service = P2PService::with_circuit_breaker(
             config.node_config.miner_address(),
             config.peer_id(),
+            &config.consensus,
             receivers.gossip_broadcast,
             runtime_handle.clone(),
             config.node_config.max_peer_response_bytes,
-            config.consensus.chunk_size,
             gossip_circuit_breaker.clone(),
         );
         let sync_state = p2p_service.sync_state.clone();
@@ -3640,6 +3646,333 @@ mod tests {
             assert!(
                 !chain.contains("lifecycle exited during init with reason"),
                 "iteration {iteration}: JoinHandle arm must not win when oneshot is also ready; got: {chain}"
+            );
+        }
+    }
+
+    /// `fetch_genesis_from_trusted_peer` checks the header, then requests
+    /// commitment transactions. Moving that fetch above the checks requests a
+    /// transaction for a header the node is about to reject.
+    mod genesis_header_before_commitments {
+        use super::*;
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_testing_utils::{TempDirBuilder, mock_header_with_commitments};
+        use irys_types::{
+            Base64, BlockIndexItem, CombinedBlockHeader, ExecutionHeader, H256, IrysBlockHeader,
+            NodeMode, PeerAddress, RethPeerInfo, hash_sha256,
+        };
+        use std::io::{ErrorKind, Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::panic::AssertUnwindSafe;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::{self, TryRecvError};
+        use std::time::Duration;
+
+        #[derive(Clone, Copy, Debug)]
+        enum HeaderFault {
+            Version2,
+            BadV1Signature,
+            WrongPin,
+        }
+
+        fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+            if let Some(message) = payload.downcast_ref::<String>() {
+                return message.clone();
+            }
+            if let Some(message) = payload.downcast_ref::<&str>() {
+                return (*message).to_string();
+            }
+            "panic payload was not text".to_string()
+        }
+
+        fn system_tx_id() -> H256 {
+            H256::repeat_byte(0x11)
+        }
+
+        /// A signed header with one commitment id, and the pin the node expects.
+        fn header_and_pin(fault: HeaderFault) -> (IrysBlockHeader, H256) {
+            let mut header = mock_header_with_commitments(0, vec![system_tx_id()]);
+            match fault {
+                HeaderFault::Version2 => {
+                    header = match header {
+                        IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+                        IrysBlockHeader::V2(inner) => IrysBlockHeader::V2(inner),
+                    };
+                    let chunk = vec![0xA5; 32];
+                    header.chunk_hash = H256::from(hash_sha256(&chunk));
+                    header.poa.chunk = Some(Base64(chunk));
+                    header.test_sign();
+                    let pin = H256::repeat_byte(0xAB);
+                    assert_ne!(pin, header.block_hash, "the pin must miss this header");
+                    assert!(
+                        header.is_signature_and_poa_chunk_valid(
+                            &irys_types::ConsensusConfig::testing()
+                        ),
+                        "a later version check would still pass the signature"
+                    );
+                    (header, pin)
+                }
+                HeaderFault::BadV1Signature => {
+                    header.test_sign();
+                    let pin = header.block_hash;
+                    // `reward_address` is in the version 1 signing preimage.
+                    // The stored id is the hash of the signature, so it stays.
+                    header.reward_address = irys_types::IrysAddress::repeat_byte(0x42);
+                    let chain_id = irys_types::ConsensusConfig::testing().chain_id;
+                    assert_eq!(header.block_hash, pin, "the stored id is unchanged");
+                    assert_eq!(
+                        header.compute_block_hash(chain_id),
+                        pin,
+                        "a version 1 id is the hash of the signature"
+                    );
+                    assert!(
+                        !header.is_signature_and_poa_chunk_valid(
+                            &irys_types::ConsensusConfig::testing()
+                        ),
+                        "a signed field no longer matches the signature"
+                    );
+                    (header, pin)
+                }
+                HeaderFault::WrongPin => {
+                    header.test_sign();
+                    let pin = H256::repeat_byte(0xAB);
+                    assert_ne!(pin, header.block_hash);
+                    assert!(
+                        header.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id),
+                        "the signature is valid, so only the pin rejects this header"
+                    );
+                    (header, pin)
+                }
+            }
+        }
+
+        fn expected_panic(fault: HeaderFault) -> &'static str {
+            match fault {
+                HeaderFault::Version2 => "genesis header must be version 1",
+                HeaderFault::BadV1Signature => "Invalid genesis block signature",
+                HeaderFault::WrongPin => "Genesis block hash mismatch",
+            }
+        }
+
+        const REQUEST_LINE_LIMIT: usize = 8192;
+
+        /// Stops the accept loop when dropped.
+        struct ServeGuard(Option<mpsc::Sender<()>>);
+
+        impl Drop for ServeGuard {
+            fn drop(&mut self) {
+                if let Some(shutdown) = self.0.take() {
+                    let _ = shutdown.send(());
+                }
+            }
+        }
+
+        /// Read until the request line ends, the size bound, EOF, or the 2 s
+        /// read timeout. `partial_reads` counts reads that have not reached
+        /// the terminator yet.
+        fn read_request(stream: &mut std::net::TcpStream, partial_reads: &AtomicUsize) -> String {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 512];
+            while buf.len() < REQUEST_LINE_LIMIT && !buf.windows(2).any(|window| window == b"\r\n")
+            {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = REQUEST_LINE_LIMIT - buf.len();
+                        buf.extend_from_slice(&tmp[..n.min(room)]);
+                        if !buf.windows(2).any(|window| window == b"\r\n") {
+                            partial_reads.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        /// Serves the block index and the header. A transaction route returns
+        /// 404 and counts the request. The listener stops when the guard drops.
+        /// `split_body` writes the headers and then the body. The body is larger
+        /// than one 4,096-byte read and smaller than the 8,192-byte limit, so
+        /// that one read cannot include the end marker. The genesis tests
+        /// leave the split off.
+        fn serve(
+            index_json: String,
+            block_json: String,
+            tx_requests: Arc<AtomicUsize>,
+            split_body: bool,
+        ) -> (std::net::SocketAddr, ServeGuard, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind the mock peer");
+            listener.set_nonblocking(true).expect("nonblocking accept");
+            let addr = listener.local_addr().expect("mock peer address");
+            let (shutdown_tx, shutdown_rx) = mpsc::channel();
+            let partial_reads = Arc::new(AtomicUsize::new(0));
+            let partial = Arc::clone(&partial_reads);
+            std::thread::spawn(move || {
+                loop {
+                    match shutdown_rx.try_recv() {
+                        Ok(()) | Err(TryRecvError::Disconnected) => break,
+                        Err(TryRecvError::Empty) => {}
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let request = read_request(&mut stream, &partial);
+                            let line = request.lines().next().unwrap_or("");
+                            let (status, body) = if line.contains("/v1/tx/") {
+                                tx_requests.fetch_add(1, Ordering::SeqCst);
+                                ("404 Not Found", String::new())
+                            } else if line.contains("block-index") {
+                                ("200 OK", index_json.clone())
+                            } else if line.contains("/v1/block/") {
+                                ("200 OK", block_json.clone())
+                            } else {
+                                ("404 Not Found", String::new())
+                            };
+                            let headers = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            if split_body {
+                                let _ = stream.set_nodelay(true);
+                                let _ = stream.write_all(headers.as_bytes());
+                                let _ = stream.flush();
+                                let _ = stream.write_all(body.as_bytes());
+                                let _ = stream.flush();
+                            } else {
+                                let _ = stream.write_all(headers.as_bytes());
+                                let _ = stream.write_all(body.as_bytes());
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (addr, ServeGuard(Some(shutdown_tx)), partial_reads)
+        }
+
+        #[rstest::rstest]
+        #[case::version_2(HeaderFault::Version2)]
+        #[case::bad_v1_signature(HeaderFault::BadV1Signature)]
+        #[case::wrong_pin(HeaderFault::WrongPin)]
+        #[tokio::test]
+        async fn genesis_header_is_rejected_before_commitment_requests(#[case] fault: HeaderFault) {
+            let (header, pin) = header_and_pin(fault);
+            let index_json = serde_json::to_string(&vec![BlockIndexItem {
+                block_hash: header.block_hash,
+                ..BlockIndexItem::default()
+            }])
+            .expect("index json");
+            let block_json = serde_json::to_string(&CombinedBlockHeader {
+                irys: header,
+                execution: ExecutionHeader::default(),
+            })
+            .expect("block json");
+            let tx_requests = Arc::new(AtomicUsize::new(0));
+            let (peer, _guard, _partial_reads) =
+                serve(index_json, block_json, Arc::clone(&tx_requests), false);
+
+            let dir = TempDirBuilder::new().build();
+            let mut node_config = NodeConfig::testing();
+            node_config.base_directory = dir.path().to_path_buf();
+            node_config.node_mode = NodeMode::Miner;
+            node_config.trusted_peers = vec![PeerAddress {
+                api: peer,
+                gossip: peer,
+                execution: RethPeerInfo::default(),
+            }];
+            node_config.consensus.get_mut().expected_genesis_hash = Some(pin);
+            let (node_config, http_listener, gossip_listener) =
+                IrysNode::bind_listeners(node_config).expect("bind node listeners");
+            let node = IrysNode::new_with_listeners(node_config, http_listener, gossip_listener)
+                .expect("open the joining node");
+
+            let result = futures::FutureExt::catch_unwind(AssertUnwindSafe(
+                node.fetch_genesis_from_trusted_peer(pin),
+            ))
+            .await;
+            let text = panic_text(result.expect_err("a bad genesis header panics"));
+            assert!(
+                text.contains(expected_panic(fault)),
+                "expected {}, got {text}",
+                expected_panic(fault)
+            );
+            assert_eq!(
+                tx_requests.load(Ordering::SeqCst),
+                0,
+                "a rejected header must not request its transactions"
+            );
+        }
+
+        /// A read that ends inside `/v1/block/` must wait for the rest of the
+        /// request line. Routing the first fragment returns 404. The response
+        /// body is larger than one 4,096-byte read and smaller than the
+        /// 8,192-byte limit. Its end marker is present only when the read
+        /// continues through the body.
+        #[test]
+        fn split_request_line_reaches_the_block_route() {
+            let marker = "END-OF-BODY";
+            let body_len = 5_000;
+            assert!(
+                body_len > 4_096 && body_len < REQUEST_LINE_LIMIT,
+                "the body must exceed one 4096-byte read and fit under 8192"
+            );
+            let mut body_bytes = vec![b'a'; body_len];
+            let marker_at = body_len - marker.len();
+            body_bytes[marker_at..].copy_from_slice(marker.as_bytes());
+            let body = String::from_utf8(body_bytes).expect("the marker body is ascii");
+            let (addr, _guard, partial_reads) =
+                serve(String::new(), body, Arc::new(AtomicUsize::new(0)), true);
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+            stream.set_nodelay(true).expect("nodelay");
+            stream.write_all(b"GET /v1/bl").expect("partial line");
+            let started = std::time::Instant::now();
+            while partial_reads.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "the server did not observe the partial line"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stream
+                .write_all(b"ock/abc HTTP/1.1\r\nHost: peer\r\n\r\n")
+                .expect("rest of the request line");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 512];
+            while buf.len() < REQUEST_LINE_LIMIT {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = REQUEST_LINE_LIMIT - buf.len();
+                        buf.extend_from_slice(&tmp[..n.min(room)]);
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err)
+                        if err.kind() == ErrorKind::WouldBlock
+                            || err.kind() == ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let response = String::from_utf8_lossy(&buf);
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "a split request line still selects the block route, got {response}"
+            );
+            assert!(
+                response.ends_with(marker),
+                "the read must include the end marker, got {} bytes",
+                response.len()
             );
         }
     }

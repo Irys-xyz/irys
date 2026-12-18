@@ -198,9 +198,10 @@ ledgers. Term-ledger receipts are not supported.
 
 The receipt can be verified against a signed block header or against a trusted
 block-index anchor. A version 1 header must contain its signed PoA chunk. A
-version 2 header can have `poa.chunk` set to `null`. The version 2 signing
-preimage contains `chunkHash`, but it does not contain `poa.chunk`. Block
-validation binds the chunk bytes to this hash.
+version 2 header can have `poa.chunk` set to `null`. The version 2 miner signs
+`tagged("irys/l1/header/v2/signature", block_hash)`. `chunk_hash` is inside the
+mining group of that block hash. `poa.chunk` is outside the block hash. Block
+validation binds the chunk bytes to `chunk_hash`.
 
 The response fields are:
 
@@ -234,20 +235,23 @@ Example:
 ```
 
 Pass the transaction id from the request URL and the ledger from the query
-into the verifier. A receipt for another transaction in the same block, or for
-the other ledger, does not verify. The header path checks the position and
-count against the signed transaction list and takes the previous ledger total
-from a trusted chain index. The anchor path takes the root and both ledger
-totals from a trusted block index. The anchor fixes the ledger, so that path
-takes only the requested transaction id. The node builds `txPath` with its own
-consensus geometry. A verifier passes the geometry of the chain it trusts.
-That geometry must not come from the receipt or from the serving node. The
-receipt has no geometry field. In both paths, `txPath` is
-`be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC
-9162 siblings in leaf-to-root order. The verifier requires the authenticated
-block total to equal the trusted current total minus the previous total. The
-proved block chunk range comes from the bound start and transaction width. It
-does not come from a receipt field. The full trust rules are in
+into the header verifier. A receipt for another transaction in the same block,
+or for the other ledger, does not verify. The anchor path takes the root and
+both ledger totals from a trusted block index. The anchor fixes the ledger, so
+that path takes only the requested transaction id. A missing predecessor ledger
+entry has cumulative total 0. The header-opening path takes no previous total.
+It opens `txPath`, then sets the previous total to the trusted current total
+minus the proved block total, and rejects the receipt when the current total
+is below that proved total. The header path and the anchor path open `txPath`
+first, then subtract a trusted previous ledger total from the current total.
+Each requires the path's block total to equal that difference. The node builds
+`txPath` with its own consensus geometry. A verifier passes the geometry of
+the chain it trusts. That geometry must not come from the receipt or from the
+serving node. The receipt has no geometry field. In every path, `txPath` is
+`be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC 9162 siblings in
+leaf-to-root order. The proved block chunk range comes from the bound start
+and transaction width. It does not come from a receipt field. The full trust
+rules are in
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
 A receipt proves inclusion only. To prove data content, fetch the chunks in a
@@ -259,7 +263,7 @@ separate read and check them against `dataRoot` with their data paths.
   canonical inclusion block is unavailable.
 - `500`: Receipt construction or self-verification fails, a required
   transaction header is unavailable, or another internal error occurs.
-- `503`: The canonical chain is empty.
+- `503`: The canonical chain is empty, or eight receipt queries are already in flight. The second case also occurs on a healthy chain. Retry later.
 
 ## Error and probe conventions
 

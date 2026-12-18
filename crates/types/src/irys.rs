@@ -1,5 +1,6 @@
 use crate::chunked::ChunkedIterator;
 use crate::data_tree::Geometry;
+use crate::header_commitment::{HeaderCommitment, block_signature_digest};
 use crate::{
     Base64, BoundedFee, CommitmentTransaction, DataLedger, DataTransaction, DataTransactionHeader,
     H256, HandshakeRequest, HandshakeRequestV2, IngressProof, IrysAddress, IrysBlockHeader,
@@ -13,6 +14,18 @@ use alloy_signer_local::LocalSigner;
 use eyre::Result;
 use irys_data_tree::DataTreeBuilder;
 use k256::ecdsa::SigningKey;
+
+#[cfg(test)]
+thread_local! {
+    /// One-shot. A 32-byte digest almost never fails `sign_prehash_recoverable`.
+    static FAIL_NEXT_BLOCK_SIGNATURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The next `sign_block_header` returns an error from the signature call.
+#[cfg(test)]
+pub(crate) fn fail_next_block_signature() {
+    FAIL_NEXT_BLOCK_SIGNATURE.with(|flag| flag.set(true));
+}
 
 #[derive(Debug, Clone)]
 
@@ -152,18 +165,51 @@ impl IrysSigner {
     }
 
     pub fn sign_block_header(&self, block_header: &mut IrysBlockHeader) -> Result<()> {
-        // Store the signer address
+        // The address is an input to the version 2 hash, so it is written
+        // first. Put the old address back if the signature call fails. The
+        // stored id and signature stay unchanged.
+        let previous_miner = block_header.miner_address;
         block_header.miner_address = IrysAddress::from_public_key(self.signer.verifying_key());
 
-        // Create the signature hash and sign it
-        let prehash = block_header.signature_hash();
-        let signature: Signature = self.signer.sign_prehash_recoverable(&prehash)?.into();
-        block_header.signature = IrysSignature::new(signature);
+        // Version 2 hashes the header once. The signature covers that hash, and
+        // the stored id is the same hash. A failed sign stores neither.
+        // Version 1 signs first: its id is the hash of the signature.
+        let signed = self.store_block_signature(block_header);
+        if signed.is_err() {
+            block_header.miner_address = previous_miner;
+        }
+        signed
+    }
 
-        // Derive the block hash by hashing the signature
-        let id: [u8; 32] = keccak256(signature.as_bytes()).into();
-        block_header.block_hash = H256::from(id);
+    fn store_block_signature(&self, block_header: &mut IrysBlockHeader) -> Result<()> {
+        let v2_hash = match &*block_header {
+            IrysBlockHeader::V2(inner) => {
+                Some(HeaderCommitment::new(inner, self.chain_id).block_hash())
+            }
+            IrysBlockHeader::V1(_) => None,
+        };
+        if let Some(block_hash) = v2_hash {
+            let digest = block_signature_digest(&block_hash);
+            let signature = self.recoverable_block_signature(&digest)?;
+            block_header.signature = IrysSignature::new(signature);
+            block_header.block_hash = block_hash;
+            return Ok(());
+        }
+
+        let digest = block_header.signing_digest(self.chain_id);
+        let signature = self.recoverable_block_signature(&digest)?;
+        block_header.signature = IrysSignature::new(signature);
+        block_header.block_hash = block_header.compute_block_hash(self.chain_id);
         Ok(())
+    }
+
+    /// Sign a 32-byte digest. Tests can fail this once without a bad key.
+    fn recoverable_block_signature(&self, digest: &[u8; 32]) -> Result<Signature> {
+        #[cfg(test)]
+        if FAIL_NEXT_BLOCK_SIGNATURE.with(|flag| flag.replace(false)) {
+            return Err(eyre::eyre!("injected block signature failure"));
+        }
+        Ok(self.signer.sign_prehash_recoverable(digest)?.into())
     }
 
     pub fn sign_p2p_handshake_v1(&self, handshake_message: &mut HandshakeRequest) -> Result<()> {

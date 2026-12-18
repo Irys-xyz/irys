@@ -125,7 +125,7 @@ tagged_hash(name, msg) = SHA-256(SHA-256(name) ‖ SHA-256(name) ‖ msg)
 
 Each `SHA-256(name)` hashes only the ASCII bytes of `name`, with no terminator, length, or other prefix. `name` is lowercase ASCII with `/`-separated segments that each match `[a-z0-9-]+`. Segment 1 is `irys`. Segment 2 is the owner prefix: `l1` for the node or `bundle` for the Bundle V2 codec. The product follows the owner. The next segment is `v` plus decimal digits. One optional part name can follow the version. Thus, the form is `irys/<owner>/<product>/v<N>[/<part>]`. The node owns `irys/l1/`. The Bundle V2 codec owns `irys/bundle/`. A name is never reused. A tag's version changes only when the bytes hashed under it change. Unchanged products keep their versions.
 
-This table is the L1 name registry. `msg` excludes the 64-byte tagged-hash prefix.
+This table is the L1 data-tree name registry. The block header tags are in `docs/20-datachain/05-header-commitment.md`. `msg` excludes the 64-byte tagged-hash prefix.
 
 | Name | `msg` layout and length | Use |
 | --- | --- | --- |
@@ -166,7 +166,7 @@ Every message has fixed-width fields followed by at most one variable-length fie
 
 A segment hashes at its exact length. No padding is hashed. A segment leaf does not include its index; the fixed shape gives the position (§9). A chunk leaf includes its index, so a chunk root shown at another index fails (§6, §9).
 
-Tagged hashes are not domain-separated from untagged hashes over raw data, such as packed-chunk hashes, v1 Merkle hashes, VDF steps, block ids, and transaction ids. Never compare a tagged hash with an untagged raw-data hash. Every verifier rebuilds a leaf value from its complete named message. It never accepts an untyped 32-byte value as a leaf.
+Tagged hashes are not domain-separated from untagged hashes over raw data, such as packed-chunk hashes, v1 Merkle hashes, VDF steps, block ids, and transaction ids. The untagged block ids in that list are version 1 headers. Never compare a tagged hash with an untagged raw-data hash. Every verifier rebuilds a leaf value from its complete named message. It never accepts an untyped 32-byte value as a leaf.
 
 Implementation note: an implementation can hash `name` once, initialize a SHA-256 state with the repeated 64-byte tag hash, and clone that state for each message. This midstate cache is an optimization, not a protocol rule.
 
@@ -941,7 +941,7 @@ be64(start) ‖ be64(block_total_chunks) ‖ sibling_0 ‖ ... ‖ sibling_(dept
 
 Its exact length is `16 + 32 × depth(index, N)`. The verifier checks this length before it hashes. It requires `1 <= N <= u32::MAX` and `index < N`. It rejects every inclusion check when `N = 0`. It derives the width with overflow-safe ceiling division, computes `end` with checked addition, and requires `end <= block_total_chunks`. The first leaf must start at 0. The last leaf must end at `block_total_chunks`. It gets every direction from only `(index, N)`, climbs the siblings, applies the count root, and compares the trusted root. It returns `[start, end)` and the authenticated block total. The at-offset form also requires `start` to equal a trusted offset.
 
-Receipt verification also requires the authenticated block total to equal `total_chunks - previous_total_chunks`, with checked subtraction. PoA validation applies the same rule with the trusted block ledger totals already available to it. Block validation still recomputes `total_chunks`, because the zero root does not bind a total.
+Receipt verification against a whole block header requires the authenticated block total to equal the checked difference of the trusted current total and the trusted previous total. Receipt verification against a trusted anchor requires that same checked difference. Only a version 2 header opening derives the previous total. It does that after it verifies the block hash and opens the path. It requires the trusted current total to be at least the proved block total, and sets the previous total to that difference. PoA validation applies that checked difference with the trusted block ledger totals already available to it. Block validation still recomputes `total_chunks`, because the zero root does not bind a total.
 
 A plain proof does not prove that ranges in a root from an unvalidated block are ordered and non-overlapping. Internal offset boundaries are not committed in the path. `[start, end)` is block-relative. Under a validated root, a transaction owns absolute ledger offset `X` when `X.checked_sub(previous_total)` succeeds and the result lies in `[start, end)`. Previous total 17 and range `[1, 4)` own ledger offsets `[18, 21)`.
 
