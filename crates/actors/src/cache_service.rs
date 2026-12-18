@@ -5803,13 +5803,16 @@ mod tests {
                     old_tx.header.data_root != data_root,
                     "fixture old root collided with the cached root"
                 );
+                // The path leaf must name Submit, not the header default.
+                let mut header = old_tx.header.clone();
+                header.ledger_id = u32::from(DataLedger::Submit);
                 let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
-                    old_tx.header.ledger_id,
-                    std::slice::from_ref(&old_tx.header),
+                    header.ledger_id,
+                    std::slice::from_ref(&header),
                     sm.config.consensus.chunk_size,
                 )?;
                 sm.index_transaction_data(
-                    &old_tx.header,
+                    &header,
                     &proofs[0].proof,
                     LedgerChunkRange(ii(
                         LedgerChunkOffset::from(ledger_at),
