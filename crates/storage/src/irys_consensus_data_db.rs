@@ -53,8 +53,10 @@ pub fn open_or_create_irys_consensus_data_db_with_args(
 /// Read-only stamp check boot runs, when a consensus store is already on disk.
 ///
 /// A missing `mdbx.dat` is a new store. A V5 or V6 stamp with any data
-/// transaction header is refused: those bytes are not rewritten. A blocks-only
-/// older stamp is left for the migration under the writer lock.
+/// transaction header is refused: those bytes are not rewritten. An older
+/// stamp is also refused when a raw header still carries a version-1 ingress
+/// proof, before the caller creates the cache env. The same checks run again
+/// under the writer lock.
 fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
     if !path.join("mdbx.dat").is_file() {
         return Ok(());
@@ -81,7 +83,6 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
     };
     let has_data_transactions = tx.entries::<IrysDataTxHeaders>()? != 0;
     drop(tx);
-    drop(env);
 
     if stored.is_none_or(|version| version < irys_types::DatabaseVersion::V5)
         && has_data_transactions
@@ -99,6 +100,14 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
         return Err(
             irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
                 .into(),
+        );
+    }
+    // Same gate as the writer-lock check. V6 was stamped only after this scan.
+    if stored.is_none_or(|version| version < irys_types::DatabaseVersion::V6)
+        && irys_database::migration::database_contains_v5_ingress_proofs(&env)?
+    {
+        return Err(
+            irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1.into(),
         );
     }
     Ok(())

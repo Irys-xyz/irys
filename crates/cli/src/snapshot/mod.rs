@@ -184,6 +184,56 @@ mod round_trip_tests {
         block.block_hash
     }
 
+    /// V5 stamp, no data transaction. The lowest block-hash key is a current
+    /// header. A later key holds one version-1 publish ingress proof.
+    fn build_v5_source_with_later_legacy_proof(data_dir: &Path) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_types::H256;
+
+        let irys_path = data_dir.join(IRYS_CONSENSUS_SUBDIR);
+        let irys_db = open_or_create_db(
+            &irys_path,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open irys db");
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.block_hash = H256::zero();
+        irys_db
+            .update_eyre(|tx| {
+                irys_database::insert_block_header(tx, &block)?;
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(H256::repeat_byte(0x22)),
+                    RawValue::from_vec(
+                        include_bytes!("../../../database/fixtures/v5_publish_v1_proof_header.bin")
+                            .to_vec(),
+                    ),
+                )?;
+                set_database_schema_version(tx, DatabaseVersion::V5)?;
+                Ok(())
+            })
+            .expect("seed V5 header with a later legacy proof");
+        drop(irys_db);
+
+        std::fs::write(data_dir.join(".irys_genesis.json"), b"{}").expect("write genesis");
+        let reth_db = data_dir.join("reth/db");
+        std::fs::create_dir_all(&reth_db).expect("mk reth db");
+        let env = DatabaseEnv::open(
+            &reth_db,
+            DatabaseEnvKind::RW,
+            DatabaseArguments::new(default_client_version())
+                .with_log_level(None)
+                .with_exclusive(Some(false)),
+        )
+        .expect("open reth rw");
+        env.update(|_tx| Ok::<(), eyre::Report>(()))
+            .expect("rw outer")
+            .expect("rw inner");
+        drop(env);
+    }
+
     fn file_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         let mut stack = vec![root.to_path_buf()];
@@ -646,5 +696,29 @@ mod round_trip_tests {
             irys_database::database_schema_version(&mut schema_tx).expect("schema"),
             Some(u32::from(DatabaseVersion::V6))
         );
+    }
+
+    #[test]
+    fn forced_import_of_v5_with_a_legacy_proof_after_a_clean_block_leaves_the_target_unchanged() {
+        let src_keep = TempDirBuilder::new().build();
+        let src_dir = src_keep.path().to_path_buf();
+        build_v5_source_with_later_legacy_proof(&src_dir);
+        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
+
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(ImportOpts {
+            input: archive_path,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4242,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect_err("a V5 snapshot with a later legacy proof must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
+        );
+        assert_eq!(file_bytes(&target_dir), before);
     }
 }

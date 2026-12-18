@@ -3345,6 +3345,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v5_with_a_legacy_proof_after_a_clean_block_does_not_create_the_cache_dir() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{ConsensusTables, IrysBlockHeaders};
+        use irys_database::{
+            IrysDatabaseArgs as _, insert_block_header, open_or_create_db,
+            set_database_schema_version,
+        };
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
+
+        let dir = TempDirBuilder::new().build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = dir.path().to_path_buf();
+        let db = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.block_hash = H256::zero();
+        db.update_eyre(|tx| {
+            insert_block_header(tx, &block)?;
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(H256::repeat_byte(0x22)),
+                RawValue::from_vec(
+                    include_bytes!("../../database/fixtures/v5_publish_v1_proof_header.bin")
+                        .to_vec(),
+                ),
+            )?;
+            set_database_schema_version(tx, DatabaseVersion::V5)?;
+            Ok(())
+        })
+        .expect("seed V5 header with a later legacy proof");
+        drop(db);
+
+        let cache_dir = config.irys_cache_data_dir();
+        assert!(!cache_dir.exists());
+        let err = super::init_irys_db(&config)
+            .expect_err("a V5 store with a legacy proof must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
+        );
+        assert!(
+            !cache_dir.exists(),
+            "refusing a V5 store with a legacy proof must not create the cache dir"
+        );
+    }
+
     mod vdf_free_run {
         use super::*;
 

@@ -84,10 +84,10 @@ pub(crate) fn run_import(opts: ImportOpts) -> eyre::Result<()> {
     Ok(())
 }
 
-/// Open the consensus mdbx env RO and walk one block header. A truncated
-/// `mdbx.dat` fails to open here; an empty DB fails the header check. Run
-/// against the staging dir BEFORE placement so bad archives never overwrite
-/// the target.
+/// Open the consensus mdbx env RO, refuse a pre-V6 stamp that still holds a
+/// version-1 ingress proof, then walk one block header. A truncated `mdbx.dat`
+/// fails to open here; an empty DB fails the header check. Run against the
+/// staging dir BEFORE placement so bad archives never overwrite the target.
 fn sanity_check_consensus_db(root: &Path) -> eyre::Result<()> {
     let consensus_dir = root.join(IRYS_CONSENSUS_SUBDIR);
     if !consensus_dir.join("mdbx.dat").is_file() {
@@ -109,6 +109,33 @@ fn sanity_check_consensus_db(root: &Path) -> eyre::Result<()> {
             consensus_dir.display()
         )
     })?;
+    // Before any typed header decode, and before purge. A version-1 ingress
+    // proof must not reach the current decoder, and must not be placed.
+    let stored = {
+        let mut schema_tx = env
+            .tx()
+            .context("starting RO tx on snapshot consensus DB")?;
+        let raw = irys_database::database_schema_version(&mut schema_tx)
+            .context("reading the staged consensus schema version")?;
+        match raw {
+            Some(raw) => Some(irys_types::DatabaseVersion::from_u32(raw).ok_or_else(|| {
+                eyre::eyre!(
+                    "Consensus database schema version {} is newer than this binary supports \
+                     (version {}). Use the newer binary or restore from backup.",
+                    raw,
+                    irys_types::DatabaseVersion::CURRENT
+                )
+            })?),
+            None => None,
+        }
+    };
+    if stored.is_none_or(|version| version < irys_types::DatabaseVersion::V6)
+        && irys_database::migration::database_contains_v5_ingress_proofs(&env)?
+    {
+        return Err(
+            irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1.into(),
+        );
+    }
     let tx = env
         .tx()
         .context("starting RO tx on snapshot consensus DB")?;

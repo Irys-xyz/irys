@@ -987,7 +987,8 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
 }
 
 /// Same read-only consensus refusals as boot, when the copy is already on disk.
-/// A missing `mdbx.dat` is a new copy. A blocks-only older stamp still migrates.
+/// A missing `mdbx.dat` is a new copy. An older stamp with a version-1 ingress
+/// proof is refused before the cache copy is opened.
 fn refuse_unbootable_consensus_copy(path: &Path) -> eyre::Result<()> {
     if !path.join("mdbx.dat").is_file() {
         return Ok(());
@@ -1006,7 +1007,6 @@ fn refuse_unbootable_consensus_copy(path: &Path) -> eyre::Result<()> {
         None => None,
     };
     let has_data_transactions = env.view(|tx| tx.entries::<IrysDataTxHeaders>())?? != 0;
-    drop(env);
 
     if stored.is_none_or(|version| version < DatabaseVersion::V5) && has_data_transactions {
         return Err(
@@ -1018,6 +1018,14 @@ fn refuse_unbootable_consensus_copy(path: &Path) -> eyre::Result<()> {
         return Err(
             irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
                 .into(),
+        );
+    }
+    // Same gate as boot. V6 was stamped only after this scan.
+    if stored.is_none_or(|version| version < DatabaseVersion::V6)
+        && irys_database::migration::database_contains_v5_ingress_proofs(&env)?
+    {
+        return Err(
+            irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1.into(),
         );
     }
     Ok(())
@@ -2639,6 +2647,55 @@ mod tests {
             Some(
                 &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
             )
+        );
+        assert_eq!(std::fs::read(&cache_file).expect("sentinel"), b"not-a-db");
+    }
+
+    #[test]
+    fn migrate_consensus_refuses_v5_legacy_proofs_before_opening_the_cache() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{ConsensusTables, IrysBlockHeaders};
+        use irys_database::{
+            IrysDatabaseArgs as _, insert_block_header, open_or_create_db,
+            set_database_schema_version,
+        };
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
+
+        let root = TempDirBuilder::new().build();
+        let consensus_dir = root.path().join("node.copy");
+        let db = open_or_create_db(
+            &consensus_dir,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.block_hash = H256::zero();
+        db.update_eyre(|tx| {
+            insert_block_header(tx, &block)?;
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(H256::repeat_byte(0x22)),
+                RawValue::from_vec(
+                    include_bytes!("../../fixtures/v5_publish_v1_proof_header.bin").to_vec(),
+                ),
+            )?;
+            set_database_schema_version(tx, DatabaseVersion::V5)?;
+            Ok(())
+        })
+        .expect("seed V5 header with a later legacy proof");
+        drop(db);
+        let cache_file = consensus_dir.join("cache.copy");
+        std::fs::write(&cache_file, b"not-a-db").expect("cache sentinel");
+
+        let err = super::migrate_consensus(&consensus_dir)
+            .expect_err("a V5 store with a legacy proof must be refused before the cache open");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
         );
         assert_eq!(std::fs::read(&cache_file).expect("sentinel"), b"not-a-db");
     }

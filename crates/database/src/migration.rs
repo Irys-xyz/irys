@@ -796,7 +796,10 @@ mod v5_header_scan {
     }
 }
 
-pub(crate) fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Result<bool> {
+/// Same raw scan boot runs before it decodes a block header. Callers outside
+/// this crate use it so a legacy proof is refused before a cache env is created
+/// or a snapshot is purged. The scan stops once the stamp is V6.
+pub fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Result<bool> {
     use crate::tables::IrysBlockHeaders;
     use reth_db::cursor::DbCursorRO as _;
     use reth_db_api::tables::RawTable;
