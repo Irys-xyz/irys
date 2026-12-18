@@ -22,12 +22,16 @@ use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_
 use irys_types::{
     Base64, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
     IrysBlockHeader, IrysTransactionResponse, SealedBlock, TxReceipt, TxReceiptStatus,
-    TxRootAnchor, UnixTimestamp, data_tree::Geometry, option_u64_stringify, u64_stringify,
-    verify_tx_receipt_against_anchor,
+    UnixTimestamp, data_tree::Geometry, option_u64_stringify, u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
+
+/// Receipt builds running at once. Each one walks the resident canonical
+/// chain and rebuilds a transaction tree on the blocking pool.
+pub const MAX_IN_FLIGHT_RECEIPT_QUERIES: usize = 8;
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,11 +62,15 @@ pub async fn get_tx_receipt(
 ) -> Result<Json<TxReceipt>, ApiError> {
     let tx_id = path.into_inner();
     let ledger = DataLedger::from(query.into_inner().ledger);
+    // Acquire before spawn. A full gate must not put another tree rebuild on
+    // the shared blocking pool.
+    let permit = admit_receipt_query(&state.receipt_query_admission)?;
     let block_tree = state.block_tree.clone();
     let db = state.db.clone();
     let geometry = state.config.data_tree_geometry();
     // MDBX reads and the tx-root rebuild block the thread. The Actix worker stays free.
     let receipt = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         assemble_tx_receipt(&block_tree, &db, geometry, ledger, tx_id)
     })
     .await
@@ -145,6 +153,25 @@ fn build_tx_receipt(
             err: String::from("rebuilt transaction root does not match the block header"),
         });
     }
+    // `build_tx_root_proof` already checked this path. Bind its block total to
+    // the header's chunk growth without walking the path again.
+    let proved_block_total = proved_block_total(&tx_proof.proof)?;
+    let trusted_block_total = ledger_entry
+        .total_chunks
+        .checked_sub(source.previous_total_chunks)
+        .ok_or_else(|| ApiError::Internal {
+            err: format!(
+                "previous total {} exceeds ledger total {}",
+                source.previous_total_chunks, ledger_entry.total_chunks
+            ),
+        })?;
+    if proved_block_total != trusted_block_total {
+        return Err(ApiError::Internal {
+            err: format!(
+                "transaction path total {proved_block_total} does not match the block's chunk growth {trusted_block_total}"
+            ),
+        });
+    }
 
     let receipt = TxReceipt {
         block_hash: source.header.block_hash(),
@@ -159,22 +186,18 @@ fn build_tx_receipt(
         tx_path: Base64(tx_proof.proof),
         status,
     };
-    verify_tx_receipt_against_anchor(
-        tx_id,
-        &receipt,
-        &TxRootAnchor {
-            block_hash: source.header.block_hash(),
-            ledger_id: ledger_entry.ledger_id,
-            tx_root: ledger_entry.tx_root,
-            total_chunks: ledger_entry.total_chunks,
-            previous_total_chunks: source.previous_total_chunks,
-        },
-        &geometry,
-    )
-    .map_err(|error| ApiError::Internal {
-        err: format!("built receipt failed verification: {error}"),
-    })?;
     Ok(receipt)
+}
+
+/// The path header is `be64(start) || be64(block_total)`. The caller has
+/// already authenticated the path, so this only reads the total.
+fn proved_block_total(proof: &[u8]) -> Result<u64, ApiError> {
+    let bytes = proof.get(8..16).ok_or_else(|| ApiError::Internal {
+        err: String::from("transaction path is shorter than its block total"),
+    })?;
+    let mut total = [0_u8; 8];
+    total.copy_from_slice(bytes);
+    Ok(u64::from_be_bytes(total))
 }
 
 struct CanonicalReceiptSource {
@@ -195,6 +218,15 @@ fn required_ledger_total(header: &IrysBlockHeader, ledger: DataLedger) -> eyre::
         .find(|entry| entry.ledger_id == u32::from(ledger))
         .map(|entry| entry.total_chunks)
         .ok_or_else(|| eyre::eyre!("block {} has no {ledger:?} ledger", header.block_hash()))
+}
+
+fn admit_receipt_query(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    Arc::clone(admission).try_acquire_owned().map_err(|_| {
+        ApiError::from((
+            "Too many receipt lookups in flight. Please try again later.",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ))
+    })
 }
 
 fn receipt_internal(error: eyre::Report) -> ApiError {
@@ -1424,6 +1456,52 @@ mod tests {
         assert!(!receipt.tx_path.0.is_empty());
     }
 
+    #[test]
+    fn receipt_rejects_a_header_total_that_disagrees_with_the_path() {
+        let (db, _tmp) = open_db();
+        let tx_id = H256::repeat_byte(0x78);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_root: DataRoot(H256::repeat_byte(0x22)),
+                ledger_id: u32::from(DataLedger::Submit),
+                data_size: 32,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (tx_root, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut inclusion =
+            signed_block(1, parent.block_hash(), DataLedger::Submit, 4, vec![tx_id]);
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("submit ledger")
+            .tx_root = tx_root;
+        store_canonical(&db, &parent);
+        store_canonical(&db, &inclusion);
+        db.update_eyre(|tx| {
+            insert_tx_header(tx, &tx_header)?;
+            set_data_tx_included_height(tx, &tx_id, 1)?;
+            Ok(())
+        })
+        .expect("submit tx write");
+
+        let tree = tree_at_height(2);
+        let error =
+            super::assemble_tx_receipt(&tree, &db, Geometry::TESTING, DataLedger::Submit, tx_id)
+                .expect_err("a header total of 4 is not the one-chunk path");
+        assert!(error.to_string().contains("chunk growth"), "got: {error}");
+    }
+
     use irys_domain::{CommitmentSnapshot, EmaSnapshot};
     use irys_types::{BlockTransactions, SealedBlock};
 
@@ -1565,6 +1643,19 @@ mod tests {
             .expect("schedule validation");
         tree.mark_block_as_valid(&block.block_hash)
             .expect("mark valid");
+    }
+
+    #[test]
+    fn receipt_admission_sheds_when_full_and_recovers_on_release() {
+        let admission = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = super::admit_receipt_query(&admission).expect("first receipt is admitted");
+        let err = super::admit_receipt_query(&admission).expect_err("a full gate sheds");
+        assert_eq!(
+            actix_web::ResponseError::status_code(&err),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(held);
+        assert!(super::admit_receipt_query(&admission).is_ok());
     }
 
     #[test]
