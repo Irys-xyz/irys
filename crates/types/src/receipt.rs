@@ -6,7 +6,9 @@
 //! chunk data after it authenticates a header. A version 1 header must contain
 //! its signed PoA chunk. A version 2 header can have `poa.chunk = None`.
 
-use crate::header_commitment::{block_hash_from_parts, data_ledger_hash};
+use crate::header_commitment::{
+    HeaderCommitment, block_hash_from_parts, data_ledger_detail_hash, data_ledger_hash,
+};
 use crate::{
     Base64, DataLedger, DataRoot, H256, IrysBlockHeader, TxRootError, string_u64,
     verify_tx_root_proof,
@@ -71,6 +73,42 @@ pub struct ReceiptHeaderOpening {
     pub system_ledgers: H256,
 }
 
+impl ReceiptHeaderOpening {
+    /// Open one data ledger of a version 2 header.
+    ///
+    /// `chain_id` comes from the consensus config. The header has no such
+    /// field. The opening records that ledger's position in the header list.
+    pub fn from_header(
+        header: &IrysBlockHeader,
+        ledger: DataLedger,
+        chain_id: ChainId,
+    ) -> Result<Self, TxReceiptError> {
+        let IrysBlockHeader::V2(inner) = header else {
+            return Err(TxReceiptError::Version2HeaderRequired);
+        };
+        let ledger_id = u32::from(ledger);
+        let position = inner
+            .data_ledgers
+            .iter()
+            .position(|entry| entry.ledger_id == ledger_id)
+            .ok_or(TxReceiptError::LedgerNotFound { ledger_id })?;
+        let commitment = HeaderCommitment::new(inner, chain_id);
+        let entry = &inner.data_ledgers[position];
+        let mut other_data_ledger_hashes = commitment.data_ledger_hashes;
+        other_data_ledger_hashes.remove(position);
+        Ok(Self {
+            ledger_position: u32::try_from(position).expect("a data ledger index fits in u32"),
+            total_chunks: entry.total_chunks,
+            tx_root: entry.tx_root,
+            ledger_detail_hash: data_ledger_detail_hash(entry),
+            other_data_ledger_hashes,
+            chain: commitment.chain,
+            detail: commitment.detail,
+            system_ledgers: commitment.system_ledgers,
+        })
+    }
+}
+
 /// Receipt values that were bound to trusted header or block-index values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedTxReceipt {
@@ -96,6 +134,8 @@ pub enum TxReceiptError {
     LedgerIdMismatch { receipt: u32, anchor: u32 },
     #[error("block header has no data ledger {ledger_id}")]
     LedgerNotFound { ledger_id: u32 },
+    #[error("a receipt header opening requires a version 2 header")]
+    Version2HeaderRequired,
     #[error("transaction {tx_id} is not in data ledger {ledger_id}")]
     TransactionNotFound { ledger_id: u32, tx_id: H256 },
     #[error("trusted transaction count {leaf_count} exceeds the u32 receipt limit")]
@@ -860,26 +900,46 @@ mod tests {
         assert_eq!(verified.block_hash, fixture.receipt.block_hash);
     }
 
+    #[test]
+    fn public_header_opening_opens_one_version_2_ledger() {
+        let version_2 = version_2_fixture();
+        let chain_id = ConsensusConfig::testing().chain_id;
+        let opening =
+            ReceiptHeaderOpening::from_header(&version_2.header, DataLedger::Submit, chain_id)
+                .expect("a version 2 Submit ledger opens");
+        let from_header = verify_tx_receipt(&version_2.receipt, &version_2.header).unwrap();
+        let from_opening = verify_tx_receipt_with_header_opening(
+            &version_2.receipt,
+            &opening,
+            version_2.receipt.block_hash,
+            &GEOMETRY,
+        )
+        .unwrap();
+        assert_eq!(from_opening, from_header);
+
+        let version_1 = fixture(32);
+        assert_eq!(
+            ReceiptHeaderOpening::from_header(&version_1.header, DataLedger::Publish, chain_id),
+            Err(TxReceiptError::Version2HeaderRequired)
+        );
+        assert_eq!(
+            ReceiptHeaderOpening::from_header(&version_2.header, DataLedger::Publish, chain_id),
+            Err(TxReceiptError::LedgerNotFound {
+                ledger_id: u32::from(DataLedger::Publish),
+            })
+        );
+    }
+
     fn opening_from(header: &IrysBlockHeader, position: u32) -> ReceiptHeaderOpening {
-        use crate::header_commitment::{HeaderCommitment, data_ledger_detail_hash};
         let IrysBlockHeader::V2(inner) = header else {
             panic!("an opening is for a version 2 header");
         };
-        let commitment = HeaderCommitment::new(inner, ConsensusConfig::testing().chain_id);
         let index = usize::try_from(position).unwrap();
-        let ledger = &inner.data_ledgers[index];
-        let mut other_data_ledger_hashes = commitment.data_ledger_hashes.clone();
-        other_data_ledger_hashes.remove(index);
-        ReceiptHeaderOpening {
-            ledger_position: position,
-            total_chunks: ledger.total_chunks,
-            tx_root: ledger.tx_root,
-            ledger_detail_hash: data_ledger_detail_hash(ledger),
-            other_data_ledger_hashes,
-            chain: commitment.chain,
-            detail: commitment.detail,
-            system_ledgers: commitment.system_ledgers,
-        }
+        let ledger_id = inner.data_ledgers[index].ledger_id;
+        let ledger =
+            DataLedger::try_from(ledger_id).expect("the fixture ledger id is a data ledger");
+        ReceiptHeaderOpening::from_header(header, ledger, ConsensusConfig::testing().chain_id)
+            .expect("the fixture header opens")
     }
 
     fn version_2_fixture() -> Fixture {

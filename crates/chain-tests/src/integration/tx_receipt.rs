@@ -5,8 +5,8 @@ use irys_api_client::{ApiClient as _, ApiClientExt as _, IrysApiClient};
 use irys_chain::IrysNodeCtx;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, NodeConfig, TxRootAnchor, irys::IrysSigner, verify_tx_receipt,
-    verify_tx_receipt_against_anchor,
+    DataLedger, NodeConfig, ReceiptHeaderOpening, TxRootAnchor, irys::IrysSigner,
+    verify_tx_receipt, verify_tx_receipt_against_anchor, verify_tx_receipt_with_header_opening,
 };
 use std::time::Duration;
 
@@ -172,6 +172,30 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     assert_eq!(
         verify_tx_receipt_against_anchor(&publish, &publish_anchor, &geometry)?,
         publish_verified
+    );
+    // Testing fission is active at timestamp 0, so a mined block is version 2.
+    assert!(matches!(publish_header, irys_types::IrysBlockHeader::V2(_)));
+    let publish_opening =
+        ReceiptHeaderOpening::from_header(&publish_header, DataLedger::Publish, chain_id)?;
+    assert_eq!(
+        verify_tx_receipt_with_header_opening(
+            &publish,
+            &publish_opening,
+            publish.block_hash,
+            &geometry,
+        )?,
+        publish_verified
+    );
+    let submit_opening =
+        ReceiptHeaderOpening::from_header(&submit_header, DataLedger::Submit, chain_id)?;
+    assert_eq!(
+        verify_tx_receipt_with_header_opening(
+            &submit,
+            &submit_opening,
+            submit.block_hash,
+            &geometry,
+        )?,
+        submit_verified
     );
     assert_eq!(submit_verified.data_root, tx.header.data_root);
     assert_eq!(publish_verified.data_root, tx.header.data_root);
