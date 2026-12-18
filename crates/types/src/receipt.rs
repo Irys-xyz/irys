@@ -26,6 +26,7 @@ pub enum TxReceiptStatus {
     Final,
     Pending,
 }
+
 /// Proof that one data transaction is in one block data ledger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -607,19 +608,16 @@ mod tests {
     #[test]
     fn verified_receipt_range_proves_boundary_offset_ownership() {
         let fixture = fixture_with_chunk_widths(32, &[1, 3, 2]);
-        for index in 0..fixture.txs.len() {
+        // Widths 1, 3, 2. The ranges follow from those widths, not from the verifier output.
+        let expected_ranges = [0..1, 1..4, 4..6];
+        for (index, expected_range) in expected_ranges.into_iter().enumerate() {
             let receipt = receipt_for_index(&fixture, index);
             let verified = verify_tx_receipt(&receipt, &fixture.header).unwrap();
-            let absolute_start = verified.ledger_chunk_offset;
-            let absolute_end = absolute_start
-                + (verified.block_chunk_range.end - verified.block_chunk_range.start);
-
-            assert!((absolute_start..absolute_end).contains(&absolute_start));
-            assert!((absolute_start..absolute_end).contains(&(absolute_end - 1)));
-            assert!(!(absolute_start..absolute_end).contains(&absolute_end));
-            if absolute_start > 0 {
-                assert!(!(absolute_start..absolute_end).contains(&(absolute_start - 1)));
-            }
+            assert_eq!(verified.block_chunk_range, expected_range.clone());
+            assert_eq!(
+                verified.ledger_chunk_offset,
+                TRUSTED_PREVIOUS_TOTAL_CHUNKS + expected_range.start
+            );
         }
     }
 
