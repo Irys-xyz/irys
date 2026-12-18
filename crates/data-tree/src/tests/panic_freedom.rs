@@ -286,6 +286,50 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
         segment.is_err(),
         "verify_segment accepted a commitment that was not built from these bytes (spec §6, §9)"
     );
+    let unrelated_root = NodeHash::from([0x5a; crate::HASH_SIZE]);
+    assert!(
+        crate::verify_segment_in_chunk(
+            &geometry,
+            &unrelated_root,
+            input.data_size,
+            input.chunk_index,
+            input.segment_index,
+            &input.bytes,
+            &input.proof,
+        )
+        .is_err(),
+        "verify_segment_in_chunk accepted bytes under an unrelated chunk root"
+    );
+    let paths = [input.proof.as_slice()];
+    let first_segment = u64::from(input.chunk_index)
+        .checked_mul(u64::from(geometry.segments_per_chunk()))
+        .and_then(|first| first.checked_add(u64::from(input.segment_index)))
+        .unwrap_or(u64::MAX);
+    assert!(
+        crate::chunk_root_range_proof(
+            &geometry,
+            &input.commitment,
+            input.data_size,
+            input.chunk_index,
+            &paths,
+        )
+        .is_err(),
+        "chunk_root_range_proof accepted a commitment that was not built from these paths"
+    );
+    assert!(
+        crate::segment_range_proof_from_chunk_proofs(
+            &geometry,
+            &input.commitment,
+            input.data_size,
+            first_segment,
+            1,
+            &paths,
+            &input.bytes,
+            &input.bytes,
+        )
+        .is_err(),
+        "segment_range_proof_from_chunk_proofs accepted a commitment that was not built from these paths"
+    );
     let ingress_chunk = verify_ingress_chunk(
         &geometry,
         &input.commitment,
@@ -321,10 +365,6 @@ fn check_untrusted(input: &strategies::UntrustedVerifierInput) {
         ingress_segment.is_err(),
         "verify_ingress_segment accepted an unrelated commitment and ingress root"
     );
-    let first_segment = u64::from(input.chunk_index)
-        .checked_mul(u64::from(geometry.segments_per_chunk()))
-        .and_then(|first| first.checked_add(u64::from(input.segment_index)))
-        .unwrap_or(u64::MAX);
     let range = verify_segment_range(
         &geometry,
         &input.commitment,

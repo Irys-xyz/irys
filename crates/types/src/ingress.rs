@@ -578,19 +578,33 @@ pub fn verify_ingress_proof<C: AsRef<[u8]>>(
         None
     };
 
-    verify_ingress_proof_range(proof, chunks_in_range, chain_id, geometry, signer)?;
+    // Reject a wrong count before taking a view of every chunk. The part
+    // check above still wins when both are wrong.
+    let expected_chunk_count: usize = proof
+        .chunk_end
+        .checked_sub(proof.chunk_start)
+        .ok_or_else(|| eyre::eyre!("Ingress proof range end is before its start"))?
+        .try_into()?;
+    eyre::ensure!(
+        expected_chunk_count > 0 && chunks_in_range.len() == expected_chunk_count,
+        "Ingress proof chunk count does not match its range"
+    );
+
+    // One view of each chunk. A later `as_ref` could return different bytes.
+    let chunks: Vec<&[u8]> = chunks_in_range.iter().map(AsRef::as_ref).collect();
+    verify_ingress_proof_range(proof, &chunks, chain_id, geometry, signer)?;
 
     if let Some(chunk_roots) = opened_chunk_roots {
-        for (chunk, chunk_root) in chunks_in_range.iter().zip(&chunk_roots) {
+        for (chunk, chunk_root) in chunks.iter().zip(&chunk_roots) {
             eyre::ensure!(
-                irys_data_tree::chunk_root(geometry, chunk.as_ref())? == *chunk_root,
+                irys_data_tree::chunk_root(geometry, chunk)? == *chunk_root,
                 "Ingress proof range bytes are not the named data"
             );
         }
     } else {
         let mut builder = DataTreeBuilder::new(*geometry);
-        for chunk in chunks_in_range {
-            builder.push_chunk(chunk.as_ref())?;
+        for chunk in &chunks {
+            builder.push_chunk(chunk)?;
         }
         eyre::ensure!(
             DataRoot::from(builder.finish()?.data_root()) == proof.data_root,
@@ -926,6 +940,60 @@ mod tests {
                 "range {start}..{end}"
             );
         }
+        Ok(())
+    }
+
+    /// Returns `first` on even calls and `second` on odd calls.
+    struct AlternatingBytes {
+        first: Vec<u8>,
+        second: Vec<u8>,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl AsRef<[u8]> for AlternatingBytes {
+        fn as_ref(&self) -> &[u8] {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            if call.is_multiple_of(2) {
+                &self.first
+            } else {
+                &self.second
+            }
+        }
+    }
+
+    #[test]
+    fn one_read_of_each_chunk_fixes_the_ingress_proof() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&config);
+        let (chunks, tree) = uploaded_chunks(&config)?;
+        let data_root = tree.data_root().into();
+        let full = proof_for_range(&signer, data_root, tree.data_size(), 0, 3, &chunks)?;
+        let adapters: Vec<AlternatingBytes> = chunks
+            .iter()
+            .map(|chunk| {
+                let mut second = chunk.clone();
+                second[0] ^= 1;
+                AlternatingBytes {
+                    first: chunk.clone(),
+                    second,
+                    calls: std::cell::Cell::new(0),
+                }
+            })
+            .collect();
+        assert_eq!(
+            super::verify_ingress_proof(&full, &adapters, None, 17, &geometry)?,
+            signer.address()
+        );
+        for adapter in &adapters {
+            adapter.calls.set(0);
+        }
+        let part = tree.chunk_root_range_proof(0, 3)?;
+        assert_eq!(
+            super::verify_ingress_proof(&full, &adapters, Some(&part), 17, &geometry)?,
+            signer.address()
+        );
         Ok(())
     }
 

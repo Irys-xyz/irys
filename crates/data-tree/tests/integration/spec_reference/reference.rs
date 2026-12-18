@@ -1128,6 +1128,83 @@ pub(crate) fn verify_chunk_root(
     }
 }
 
+/// Chunk-range part: `be32(a) ‖ R_a ‖ ... ‖ be32(z) ‖ R_z ‖` the boundary hashes of `[a, z + 1)` (spec §5).
+pub(crate) fn chunk_root_range_part(
+    chunk_roots: &[Hash],
+    first_chunk: u32,
+    chunk_count: u32,
+) -> Vec<u8> {
+    let end = first_chunk + chunk_count;
+    let mut part = Vec::new();
+    for chunk_index in first_chunk..end {
+        let index = usize::try_from(chunk_index).expect("index fits");
+        part.extend(chunk_root_item(chunk_index, &chunk_roots[index]));
+    }
+    part.extend(concatenate(&boundary_hashes(
+        &chunk_leaves(chunk_roots),
+        first_chunk,
+        end,
+    )));
+    part
+}
+
+/// `verify_chunk_root_range(G, D, n, a, count, part)` in the exact spec §5 order.
+pub(crate) fn verify_chunk_root_range(
+    geometry: &Geometry,
+    commitment: &Hash,
+    data_size: u64,
+    first_chunk: u32,
+    chunk_count: u32,
+    part: &[u8],
+) -> Result<Vec<Hash>, Rejection> {
+    if !(1..=geometry.max_data_size()).contains(&data_size) {
+        return Err(Rejection::Range);
+    }
+    if chunk_count == 0 {
+        return Err(Rejection::Range);
+    }
+    let tree_chunk_count = geometry.chunk_count(data_size);
+    let Some(end) = first_chunk.checked_add(chunk_count) else {
+        return Err(Rejection::Range);
+    };
+    if end > tree_chunk_count {
+        return Err(Rejection::Range);
+    }
+    let items_len = CHUNK_ROOT_ITEM_SIZE * usize::try_from(chunk_count).expect("count fits usize");
+    let expected_len =
+        items_len + HASH_SIZE * boundary_hash_count(first_chunk, end, tree_chunk_count);
+    if part.len() != expected_len {
+        return Err(Rejection::ProofLength);
+    }
+    let mut roots = Vec::with_capacity(usize::try_from(chunk_count).expect("count fits usize"));
+    for index in 0..chunk_count {
+        let chunk_index = first_chunk + index;
+        let offset = CHUNK_ROOT_ITEM_SIZE * usize::try_from(index).expect("index fits usize");
+        roots.push(read_chunk_root_item(part, offset, chunk_index)?);
+    }
+    let leaves = (first_chunk..)
+        .zip(&roots)
+        .map(|(chunk_index, root)| chunk_leaf(chunk_index, root))
+        .collect();
+    let boundary = proof_hashes(&part[items_len..]);
+    let mut cursor = BoundaryCursor::new(&boundary);
+    let root = climb_interval(
+        leaves,
+        first_chunk,
+        end,
+        tree_chunk_count,
+        None,
+        &mut cursor,
+    )?;
+    if !cursor.is_empty() {
+        return Err(Rejection::Commitment);
+    }
+    if data_commitment(geometry, &root, data_size) != *commitment {
+        return Err(Rejection::Commitment);
+    }
+    Ok(roots)
+}
+
 /// `verify_chunk(G, D, n, c, bytes, path)` in the exact spec §5 order.
 pub(crate) fn verify_chunk(
     geometry: &Geometry,
