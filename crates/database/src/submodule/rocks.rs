@@ -1041,10 +1041,9 @@ pub fn check_rocks_index_opens(path: &Path) -> eyre::Result<()> {
 /// One step of a data-root prefix page. The value is read only for `Read`.
 enum PageStep {
     Stop,
-    Skip,
     Malformed,
     Full,
-    Read(u32),
+    Read,
 }
 
 impl RocksSubmoduleStore {
@@ -1302,17 +1301,21 @@ impl RocksSubmoduleStore {
         Ok(())
     }
 
-    /// One page of data-commitment rows, in partition-start order.
+    /// One page of data-commitment rows, in key order.
     ///
-    /// `after` is the last start already returned. `None` starts at the first row.
-    /// At most `limit` rows are charged. The key is checked before the value
-    /// is read. A further key sets `more` and its value is left for the next
-    /// page. A key or a value that does not decode still counts toward
-    /// `limit` and `data_root_rows_read`. An iterator error returns the rows already decoded.
+    /// `after` is the first key this page reads. `None` starts at the first
+    /// row for `commitment`. At most `limit` rows are charged. The key is
+    /// checked before the value is read. A further key sets `more` and its
+    /// value is left for the next page. When this page read a decodable key,
+    /// `last_start` is the first unread key and the next page seeks it. A page
+    /// of only undecodable keys leaves `last_start` empty. A key or a value
+    /// that does not decode still counts toward
+    /// `limit` and `data_root_rows_read`. An iterator error returns the rows
+    /// already decoded.
     pub(crate) fn data_root_info_page(
         &self,
         commitment: &DataCommitment,
-        after: Option<u32>,
+        after: Option<&[u8]>,
         limit: usize,
     ) -> eyre::Result<super::store::DataRootInfoPage> {
         let limit = limit.max(1);
@@ -1320,31 +1323,24 @@ impl RocksSubmoduleStore {
         let mut opts = ReadOptions::default();
         opts.set_prefix_same_as_start(true);
         let prefix = commitment.0.0;
-        let start_key;
-        let start: &[u8] = match after {
-            None => &prefix,
-            Some(start) => {
-                let Some(next) = start.checked_add(1) else {
-                    return Ok(super::store::DataRootInfoPage {
-                        rows: Vec::new(),
-                        last_start: None,
-                        more: false,
-                        error: None,
-                        data_root_rows_read: 0,
-                    });
-                };
-                start_key = records::data_root_key(commitment, next);
-                &start_key
-            }
-        };
+        let start: &[u8] = after.unwrap_or(&prefix);
         let snap = self.db.snapshot();
         let mut iter = snap.raw_iterator_cf_opt(&handle, opts);
         iter.seek(start);
         let mut rows = Vec::new();
-        let mut last_start = None;
+        let mut saw_valid = false;
         let mut data_root_rows_read = 0_usize;
+        // Resume at the look-ahead key only after a decodable row. A page of
+        // undecodable keys has no cursor the caller can trust to mean "continue".
+        let resume_at = |saw_valid: bool, key: Option<&[u8]>| -> Option<Vec<u8>> {
+            if saw_valid {
+                key.map(<[u8]>::to_vec)
+            } else {
+                None
+            }
+        };
         let finish = |rows: Vec<DataRootInfo>,
-                      last_start: Option<u32>,
+                      last_start: Option<Vec<u8>>,
                       more: bool,
                       error: Option<eyre::Report>,
                       data_root_rows_read: usize| {
@@ -1360,7 +1356,7 @@ impl RocksSubmoduleStore {
             if let Err(error) = iter.status() {
                 return Ok(finish(
                     rows,
-                    last_start,
+                    None,
                     false,
                     Some(eyre::eyre!("scan data-root placements: {error}")),
                     data_root_rows_read,
@@ -1375,11 +1371,8 @@ impl RocksSubmoduleStore {
                     match records::decode_data_root_key(key) {
                         Err(_) => PageStep::Malformed,
                         Ok((found, _)) if found != *commitment => PageStep::Stop,
-                        Ok((_, row_start)) if after.is_some_and(|prev| row_start <= prev) => {
-                            PageStep::Skip
-                        }
                         Ok((_, _)) if data_root_rows_read == limit => PageStep::Full,
-                        Ok((_, row_start)) => PageStep::Read(row_start),
+                        Ok((_, _)) => PageStep::Read,
                     }
                 }
             } else {
@@ -1387,37 +1380,32 @@ impl RocksSubmoduleStore {
             };
             match step {
                 PageStep::Stop => break,
-                PageStep::Skip => iter.next(),
                 PageStep::Malformed => {
                     if data_root_rows_read == limit {
-                        return Ok(finish(rows, last_start, true, None, data_root_rows_read));
+                        let cursor = resume_at(saw_valid, iter.key());
+                        return Ok(finish(rows, cursor, true, None, data_root_rows_read));
                     }
                     data_root_rows_read += 1;
                     iter.next();
                 }
                 PageStep::Full => {
-                    return Ok(finish(rows, last_start, true, None, data_root_rows_read));
+                    let cursor = resume_at(saw_valid, iter.key());
+                    return Ok(finish(rows, cursor, true, None, data_root_rows_read));
                 }
-                PageStep::Read(row_start) => {
+                PageStep::Read => {
                     let Some(value) = iter.value() else {
                         let error = match iter.status() {
                             Err(error) => eyre::eyre!("scan data-root placements: {error}"),
                             Ok(()) => eyre::eyre!("scan data-root placements: missing value"),
                         };
-                        return Ok(finish(
-                            rows,
-                            last_start,
-                            false,
-                            Some(error),
-                            data_root_rows_read,
-                        ));
+                        return Ok(finish(rows, None, false, Some(error), data_root_rows_read));
                     };
                     let value = value.to_vec();
                     // Count the copy, not the decode. A bad value still costs a read.
                     #[cfg(any(test, feature = "test-utils"))]
                     note_data_root_row_read();
                     data_root_rows_read += 1;
-                    last_start = Some(row_start);
+                    saw_valid = true;
                     if let Ok(point) = records::decode_data_root(&value) {
                         rows.push(DataRootInfo {
                             start_offset: irys_types::RelativeChunkOffset(point.tx_start),
@@ -1432,13 +1420,13 @@ impl RocksSubmoduleStore {
         if let Err(error) = iter.status() {
             return Ok(finish(
                 rows,
-                last_start,
+                None,
                 false,
                 Some(eyre::eyre!("scan data-root placements: {error}")),
                 data_root_rows_read,
             ));
         }
-        Ok(finish(rows, last_start, false, None, data_root_rows_read))
+        Ok(finish(rows, None, false, None, data_root_rows_read))
     }
 
     /// Extra data-commitment rows for one upload. The interval and the path are not written.

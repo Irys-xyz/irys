@@ -936,7 +936,7 @@ impl ChunkProvider {
                 scan.stopped_early = true;
                 return;
             }
-            let mut after = None;
+            let mut after: Option<Vec<u8>> = None;
             loop {
                 if path_slots_full(slots) || scan.stopped_early {
                     return;
@@ -949,8 +949,12 @@ impl ChunkProvider {
                 let limit = usize::try_from(room)
                     .unwrap_or(usize::MAX)
                     .min(PLACEMENT_ROW_PAGE);
-                let page = match sm.data_root_info_page_at(submodule, data_commitment, after, limit)
-                {
+                let page = match sm.data_root_info_page_at(
+                    submodule,
+                    data_commitment,
+                    after.as_deref(),
+                    limit,
+                ) {
                     Ok(page) => page,
                     Err(error) => {
                         debug!(error = %error, "data_commitment index read failed");
@@ -1045,8 +1049,9 @@ impl ChunkProvider {
                     scan.stopped_early = true;
                     return;
                 }
-                // A key that does not decode has no start. `more` means a
-                // further key was left unread, so the search did not finish.
+                // A page of only undecodable keys has no resume key. `more`
+                // means a further key was left unread, so the search did not
+                // finish. A mixed page resumes at that key.
                 let Some(last_start) = last_start else {
                     scan.stopped_early = true;
                     break;
@@ -3896,6 +3901,175 @@ mod tests {
         assert!(
             stopped && rows == 0,
             "a malformed key counts against the cap and its value is not read; rows={rows}, served={}",
+            result.is_ok()
+        );
+        Ok(())
+    }
+
+    /// One page of `(rows charged, tx starts)`. The cursor is the page's own
+    /// resume value, passed back with nothing added.
+    fn placement_page_charges(
+        db: &irys_database::submodule::store::SubmoduleIndex,
+        commitment: DataCommitment,
+    ) -> Vec<(u32, Vec<i32>)> {
+        let mut after: Option<Vec<u8>> = None;
+        let mut pages = Vec::new();
+        for _ in 0..6 {
+            let page = db
+                .data_root_info_page(commitment, after.as_deref(), super::PLACEMENT_ROW_PAGE)
+                .expect("placement page");
+            let starts = page.rows.iter().map(|info| info.start_offset.0).collect();
+            let more = page.more;
+            pages.push((page.data_root_rows_read, starts));
+            if !more {
+                return pages;
+            }
+            after = page.last_start;
+            assert!(
+                after.is_some(),
+                "a page that decoded a row resumes at the first unread key; pages={pages:?}"
+            );
+        }
+        panic!("placement pages did not end: {pages:?}");
+    }
+
+    fn malformed_placement_key(commitment: &DataCommitment, start: u32) -> Vec<u8> {
+        let mut key = commitment.0.0.to_vec();
+        key.extend_from_slice(&start.to_be_bytes());
+        key.push(0xff);
+        key
+    }
+
+    /// Starts 0–30, a malformed key built from start 31, then 32–63.
+    /// The only path is at 63. Each index row is charged once, so the path is served.
+    #[test]
+    fn stored_chunk_paths_charge_a_malformed_key_between_valid_keys_once() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-malformed-between", 64);
+        let sm = assigned(&config, 0, 0, "hdd0", 64);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 63);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..31,
+        )?;
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            32..63,
+        )?;
+        let malformed = malformed_placement_key(&commitment, 31);
+        submodule
+            .db
+            .insert_raw_data_root_key(&malformed, &[0_u8; 4])?;
+        let pages = placement_page_charges(&submodule.db, commitment);
+        let charged: u32 = pages.iter().map(|(rows, _)| rows).sum();
+        assert_eq!(
+            pages.len(),
+            2,
+            "the malformed key is charged on the first page only; pages={pages:?}"
+        );
+        assert_eq!(
+            pages[0].0, 32,
+            "page 1 charges 31 valid rows and the malformed key; {pages:?}"
+        );
+        assert_eq!(
+            pages[0].1,
+            (0..31).collect::<Vec<_>>(),
+            "page 1 decodes starts 0–30; {pages:?}"
+        );
+        assert_eq!(
+            pages[1].0, 32,
+            "page 2 charges starts 32–63 once; {pages:?}"
+        );
+        assert_eq!(
+            pages[1].1,
+            (32..64).collect::<Vec<_>>(),
+            "page 2 includes the path at 63; {pages:?}"
+        );
+        assert_eq!(
+            charged, 64,
+            "64 index rows, each charged once; pages={pages:?}"
+        );
+
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        assert_eq!(rows, 63, "the malformed key's value is not copied");
+        assert_eq!(
+            result.expect("the path at 63 is served").as_deref(),
+            Some(paths_of(&tx, 0, 1).as_slice())
+        );
+        Ok(())
+    }
+
+    /// Same index, plus a valid start 31. The malformed key is the look-ahead
+    /// of the first page, so the next page must charge it. The path at 63 is
+    /// then past the 64-row cap.
+    #[test]
+    fn stored_chunk_paths_charge_a_malformed_lookahead_key() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-malformed-lookahead", 65);
+        let sm = assigned(&config, 0, 0, "hdd0", 65);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 63);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..63,
+        )?;
+        let malformed = malformed_placement_key(&commitment, 31);
+        submodule
+            .db
+            .insert_raw_data_root_key(&malformed, &[0_u8; 4])?;
+        let pages = placement_page_charges(&submodule.db, commitment);
+        let charged: u32 = pages.iter().map(|(rows, _)| rows).sum();
+        assert_eq!(
+            pages.len(),
+            3,
+            "the malformed look-ahead is charged; pages={pages:?}"
+        );
+        assert_eq!(pages[0].0, 32, "{pages:?}");
+        assert_eq!(pages[0].1, (0..32).collect::<Vec<_>>(), "{pages:?}");
+        assert_eq!(
+            pages[1].0, 32,
+            "page 2 charges the malformed key and starts 32–62; {pages:?}"
+        );
+        assert_eq!(pages[1].1, (32..63).collect::<Vec<_>>(), "{pages:?}");
+        assert_eq!(pages[2].0, 1, "{pages:?}");
+        assert_eq!(pages[2].1, vec![63], "{pages:?}");
+        assert_eq!(
+            charged, 65,
+            "the malformed key is one of the 65 charges; pages={pages:?}"
+        );
+
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        let stopped = result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some()
+        });
+        assert!(
+            stopped && rows == 63,
+            "charging the malformed look-ahead stops before start 63; rows={rows}, served={}",
             result.is_ok()
         );
         Ok(())

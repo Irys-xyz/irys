@@ -1413,10 +1413,15 @@ macro_rules! dispatch_index {
 /// the iterator failed after those rows were decoded. The rows stay usable.
 /// `data_root_rows_read` counts every data-root index row read for this page,
 /// decodable or not. The look-ahead key is not included.
+///
+/// `last_start`, when `more` is set, is the cursor for the next page. Pass it
+/// back as `after` with nothing added. RocksDB stores the first unread key.
+/// A page of only undecodable keys leaves it empty. MDBX stores the last
+/// returned start, big-endian.
 #[derive(Debug)]
 pub struct DataRootInfoPage {
     pub rows: Vec<DataRootInfo>,
-    pub last_start: Option<u32>,
+    pub last_start: Option<Vec<u8>>,
     pub more: bool,
     pub error: Option<eyre::Report>,
     pub data_root_rows_read: u32,
@@ -1426,13 +1431,24 @@ pub(super) fn data_root_rows_read_count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
+fn mdbx_page_cursor(after: Option<&[u8]>) -> eyre::Result<Option<u32>> {
+    let Some(bytes) = after else {
+        return Ok(None);
+    };
+    let bytes: [u8; 4] = bytes
+        .try_into()
+        .map_err(|_| eyre::eyre!("data-root page cursor is {} bytes, expected 4", bytes.len()))?;
+    Ok(Some(u32::from_be_bytes(bytes)))
+}
+
 fn mdbx_data_root_info_page(
     store: &MdbxSubmoduleStore,
     commitment: irys_types::DataCommitment,
-    after: Option<u32>,
+    after: Option<&[u8]>,
     limit: usize,
 ) -> eyre::Result<DataRootInfoPage> {
     let limit = limit.max(1);
+    let after = mdbx_page_cursor(after)?;
     let infos = store.view(|tx| tx.get_data_root_infos_for_commitment(commitment))?;
     let mut rows = infos.unwrap_or_default().0;
     // The blob is insert order. The page cursor assumes start order.
@@ -1448,7 +1464,7 @@ fn mdbx_data_root_info_page(
         return Ok(DataRootInfoPage {
             data_root_rows_read: data_root_rows_read_count(rows.len()),
             rows,
-            last_start,
+            last_start: last_start.map(|start| start.to_be_bytes().to_vec()),
             more: false,
             error: None,
         });
@@ -1470,7 +1486,7 @@ fn mdbx_data_root_info_page(
     Ok(DataRootInfoPage {
         data_root_rows_read: data_root_rows_read_count(rows.len()),
         rows,
-        last_start: Some(cursor),
+        last_start: Some(cursor.to_be_bytes().to_vec()),
         more: true,
         error: None,
     })
@@ -1585,16 +1601,17 @@ impl SubmoduleIndex {
 
     /// One page of data-commitment rows for `commitment`.
     ///
-    /// RocksDB v1 reads the prefix in partition-start order and stops after
-    /// `limit` values. A value that does not decode still counts. `after` is
-    /// the previous page's last start. `more` is true when another row
-    /// remains, and that look-ahead key is not included in `data_root_rows_read`. MDBX
-    /// stores one blob: this slices that list. A blob whose cursor cannot
-    /// advance is returned whole.
+    /// RocksDB v1 reads the prefix in key order and stops after `limit`
+    /// values. A value that does not decode still counts. `after` is the
+    /// previous page's cursor: the first unread key, not one past a decoded
+    /// start. `more` is true when another row remains, and that look-ahead
+    /// key is not included in `data_root_rows_read`. MDBX stores one blob:
+    /// this slices that list. Its cursor is the last returned start. A blob
+    /// whose cursor cannot advance is returned whole.
     pub fn data_root_info_page(
         &self,
         commitment: irys_types::DataCommitment,
-        after: Option<u32>,
+        after: Option<&[u8]>,
         limit: usize,
     ) -> eyre::Result<DataRootInfoPage> {
         match self {
@@ -2098,7 +2115,7 @@ mod tests {
         assert!(first.more);
         assert!(first.error.is_none());
         let cursor = first.last_start.expect("first page has a cursor");
-        let second = store.data_root_info_page(commitment, Some(cursor), 1)?;
+        let second = store.data_root_info_page(commitment, Some(&cursor), 1)?;
         assert_eq!(second.rows.len(), 1, "{second:?}");
         assert_eq!(second.rows[0].start_offset.0, 7);
         assert!(!second.more);
