@@ -3267,6 +3267,93 @@ async fn placement_read_failure_delays_offset_and_continues_round() {
     assert_placement_read_failure_yields_to_next_offset(false);
 }
 
+/// A placement-read delay is a local fault, so the exhaustion counter stays
+/// put. The counter moves when every current peer is already excluded, or
+/// when every current peer is absent for this offset. It breaks if the
+/// record moves into `delay_request`: the placement path would count too.
+#[test_log::test(tokio::test)]
+async fn peers_exhausted_count_skips_a_placement_delay() {
+    let before_placement = metrics::test_peers_exhausted_count();
+    assert_placement_read_failure_yields_to_next_offset(true);
+    assert_eq!(
+        metrics::test_peers_exhausted_count(),
+        before_placement,
+        "a placement-read delay is not peer exhaustion"
+    );
+
+    let before_excluded = metrics::test_peers_exhausted_count();
+    dispatch_with_every_peer_excluded();
+    assert_eq!(
+        metrics::test_peers_exhausted_count(),
+        before_excluded + 1,
+        "every current peer excluded counts once"
+    );
+
+    let before_absent = metrics::test_peers_exhausted_count();
+    dispatch_with_every_peer_absent();
+    assert_eq!(
+        metrics::test_peers_exhausted_count(),
+        before_absent + 1,
+        "every current peer absent counts once"
+    );
+}
+
+fn dispatch_with_every_peer_excluded() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let sm = packed_sm(&config, 4);
+    let mut orch = make_orchestrator(sm, &config);
+    let peer = add_assigned_peer(&mut orch, &config, 70, 9070);
+    let offset = PartitionChunkOffset::from(0);
+    insert_request(&mut orch, offset, ChunkRequestState::Pending, true);
+    orch.chunk_requests
+        .get_mut(&offset)
+        .expect("request")
+        .excluded
+        .insert(peer);
+
+    assert!(
+        !orch.dispatch_next(),
+        "no peer remains, so the round does not start a fetch"
+    );
+    assert!(
+        matches!(
+            orch.chunk_requests[&offset].request_state,
+            ChunkRequestState::Delayed { .. }
+        ),
+        "the offset waits instead of being fetched"
+    );
+}
+
+fn dispatch_with_every_peer_absent() {
+    let tmp = TempDirBuilder::new().with_tracing().build();
+    let config = test_config(tmp.path().to_path_buf(), 4);
+    let sm = packed_sm(&config, 4);
+    let mut orch = make_orchestrator(sm, &config);
+    let peer = add_assigned_peer(&mut orch, &config, 71, 9071);
+    let offset = PartitionChunkOffset::from(0);
+    insert_request(&mut orch, offset, ChunkRequestState::Pending, true);
+    orch.assignee_intervals = AssigneeIntervals::new(0);
+    orch.assignee_intervals
+        .insert_known(peer, (0, 3), Vec::new(), Instant::now());
+    assert!(
+        orch.chunk_requests[&offset].excluded.is_empty(),
+        "absence is not an exclusion entry"
+    );
+
+    assert!(
+        !orch.dispatch_next(),
+        "an absent peer set does not start a fetch"
+    );
+    assert!(
+        matches!(
+            orch.chunk_requests[&offset].request_state,
+            ChunkRequestState::Delayed { .. }
+        ),
+        "the offset waits instead of being fetched"
+    );
+}
+
 /// The fetcher is created for one ledger, then the assignment is read again.
 /// A match builds. A clear, or a different live ledger, aborts the build.
 #[test_log::test(tokio::test)]

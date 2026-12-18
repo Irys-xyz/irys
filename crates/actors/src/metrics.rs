@@ -511,7 +511,20 @@ pub(crate) fn record_data_sync_unique_offset_attempted(ledger_id: u32) {
 }
 
 pub(crate) fn record_data_sync_peers_exhausted(ledger_id: u32) {
+    #[cfg(test)]
+    PEERS_EXHAUSTED_TEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     DATA_SYNC_PEERS_EXHAUSTED.add(1, &[KeyValue::new("ledger", i64::from(ledger_id))]);
+}
+
+#[cfg(test)]
+static PEERS_EXHAUSTED_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process-wide count of [`record_data_sync_peers_exhausted`] calls.
+///
+/// Crate tests share one process. Compare a delta, not an absolute total.
+#[cfg(test)]
+pub(crate) fn test_peers_exhausted_count() -> u64 {
+    PEERS_EXHAUSTED_TEST.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn record_data_sync_delivery_route(route: &'static str) {
