@@ -1484,10 +1484,28 @@ impl DataSyncServiceInner {
     /// A direct body no current attempt owns. Ingress writes it wherever the
     /// bytes belong now, including after this module's orchestrator is gone.
     /// No result comes back, and the replacement request is left as it is.
+    ///
+    /// The body is already unpacked. It still takes the untracked ingress
+    /// path: counted until the task ends, one shared permit, the overload
+    /// backoff, and the delivery timeout.
     fn hand_unmatched_direct_body(&self, unpacked: UnpackedChunk) {
-        let senders = self.service_senders.clone();
+        let pipeline = self.delivery.clone();
+        let held = HeldBody::new(&pipeline.held_bodies);
+        let chunk = ChunkFormat::Unpacked(unpacked);
         self.runtime_handle.spawn(async move {
-            if let Err(error) = forward_chunk_to_ingress(&senders, unpacked).await {
+            let result = settle_delivery(
+                process_delivered_body(
+                    chunk,
+                    DeliveryRoute::Ingress {
+                        expected_placement: None,
+                    },
+                    &pipeline,
+                ),
+                pipeline.timeout,
+            )
+            .await;
+            drop(held);
+            if let Err(error) = result {
                 debug!("untracked data-sync body was not accepted: {error}");
             }
         });
@@ -8536,6 +8554,80 @@ mod assignment_follow_tests {
             "an untracked body sends no result"
         );
         assert!(matches!(t.state(offset).0, ChunkRequestState::Pending));
+    }
+
+    /// A direct body whose attempt is already gone still uses the untracked
+    /// ingress path. It waits for a permit, and one `Overloaded` sends the
+    /// same bytes again.
+    ///
+    /// Breaks if that handoff skips the permit or drops the body on the first
+    /// `Overloaded`.
+    #[tokio::test]
+    async fn a_late_direct_body_waits_for_a_permit_and_retries_one_overload() {
+        use crate::chunk_ingress_service::{AdvisoryChunkIngressError, ChunkIngressError};
+        use std::sync::atomic::Ordering;
+
+        let mut t = pipelined();
+        let permits = Arc::clone(&t.inner.delivery.ingress_permits);
+        let mut held_permits = Vec::new();
+        for _ in 0..super::DATA_SYNC_INGRESS_PERMITS {
+            held_permits.push(
+                Arc::clone(&permits)
+                    .acquire_owned()
+                    .await
+                    .expect("ingress permit"),
+            );
+        }
+        assert_eq!(permits.available_permits(), 0);
+
+        let body = t.chunks[0].clone();
+        t.inner
+            .on_chunk_ingressed(
+                999,
+                PartitionChunkOffset::from(0_u32),
+                t.assignee,
+                1,
+                Instant::now(),
+                true,
+                Ok(body.clone()),
+            )
+            .expect("the late direct body is handed on");
+
+        assert_eq!(
+            t.inner.delivery.held_bodies.load(Ordering::SeqCst),
+            1,
+            "the late body is counted until ingress finishes"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), t.held_rx.recv())
+                .await
+                .is_err(),
+            "a late direct body must wait while every ingress permit is held"
+        );
+
+        held_permits.pop();
+        let (first, reply) = t.next_ingress().await;
+        assert_eq!(first, body);
+        assert_eq!(
+            permits.available_permits(),
+            0,
+            "the late body holds the permit it waited for"
+        );
+        reply
+            .send(Err(ChunkIngressError::from(
+                AdvisoryChunkIngressError::Overloaded,
+            )))
+            .expect("overload reply");
+
+        let (again, reply) = t.next_ingress().await;
+        assert_eq!(again, body, "one Overloaded sends the same body again");
+        reply.send(Ok(())).expect("success reply");
+        t.wait_held_below(1).await;
+        assert_eq!(
+            permits.available_permits(),
+            1,
+            "the permit returns when the late body is done"
+        );
     }
 
     /// Breaks if a body that arrived before the API change still blames or
