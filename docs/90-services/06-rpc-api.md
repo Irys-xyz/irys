@@ -234,6 +234,12 @@ stored chunk paths. It does not read `chunks.dat` and it does not unpack. A
 cache row may include a chunk body. That body is decoded with the row and is
 not used.
 
+If more than 16 chunks in the range are not in a storage module, the node does
+not read the chunk cache. The request is refused with 400 and the message
+`this node holds this range in its chunk cache and serves at most 16 such chunks per request, so ask for a shorter range`.
+Ask for a shorter range. A range of 16 or fewer of those chunks is served. A
+range whose paths are in storage modules can still be 256 chunks.
+
 When both bounds are set, the response adds `chunkRange`:
 
 - `chunkStart`: the first chunk index.
@@ -271,8 +277,11 @@ separate read and check them against `dataRoot` with their data paths.
 - `400`: The ledger is invalid. Only one of `chunk_start` and `chunk_end` is
   set (`chunk_start and chunk_end must both be set`). The range is empty or
   inverted (`chunk range is empty`). The range is longer than 256 chunks
-  (`chunk range is longer than 256 chunks`). The node checks the range before
-  it builds the transaction part.
+  (`chunk range is longer than 256 chunks`). More than 16 chunks would be read
+  from the chunk cache
+  (`this node holds this range in its chunk cache and serves at most 16 such chunks per request, so ask for a shorter range`).
+  The node checks the range length before it builds the transaction part. The
+  cache limit is checked after the storage-module reads.
 - `404`: The transaction is unknown, is not in the requested ledger, or its
   canonical inclusion block is unavailable. A chunk range past the end of the
   transaction returns `chunk range is past the end of the transaction`. A range

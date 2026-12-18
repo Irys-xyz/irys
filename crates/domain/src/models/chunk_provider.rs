@@ -96,6 +96,9 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// Remaining `collect_data_root_infos` reads that fail before the database.
     static DATA_ROOT_INDEX_FAULTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// `CachedChunks` rows read while collecting receipt paths. The row decode
+    /// includes the chunk body, so this counts that cost.
+    static CACHE_PATH_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -129,6 +132,17 @@ fn take_data_root_index_fault() -> bool {
 #[cfg(test)]
 fn take_chunk_read_notes() -> Vec<(&'static str, &'static str, &'static str)> {
     CHUNK_READ_NOTES.with(|notes| std::mem::take(&mut *notes.borrow_mut()))
+}
+
+/// Rows read since the last take. The next count starts at zero.
+#[cfg(test)]
+fn take_cache_path_rows_read() -> u64 {
+    CACHE_PATH_ROWS_READ.with(|cell| cell.replace(0))
+}
+
+#[cfg(test)]
+fn note_cache_path_row_read() {
+    CACHE_PATH_ROWS_READ.with(|cell| cell.set(cell.get().saturating_add(1)));
 }
 
 /// `true` when `error` is a storage hole: the index names a body this file does not hold.
@@ -172,6 +186,22 @@ fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<Unpacked
 /// stops when every requested chunk has a path. Placements examined before
 /// that are not capped.
 pub const MAX_CHUNK_RECEIPT_CHUNKS: u32 = 256;
+
+/// Most chunks one receipt request may read from the chunk cache.
+///
+/// A cache row decodes its chunk body before the path. A range that still
+/// needs more than this after the storage modules are read is refused, and
+/// the cache is not read. Ranges served from modules keep
+/// [`MAX_CHUNK_RECEIPT_CHUNKS`].
+pub const MAX_CACHED_CHUNK_RECEIPT_CHUNKS: u32 = 16;
+
+/// More than [`MAX_CACHED_CHUNK_RECEIPT_CHUNKS`] chunks are still missing
+/// after the storage modules are read. The chunk cache was not read.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "this node holds this range in its chunk cache and serves at most {MAX_CACHED_CHUNK_RECEIPT_CHUNKS} such chunks per request, so ask for a shorter range"
+)]
+pub struct CachedChunkReceiptLimit;
 
 /// Provides chunks to `actix::web` front end (mostly)
 #[derive(Debug, Clone)]
@@ -775,8 +805,10 @@ impl ChunkProvider {
     ///
     /// `Ok(None)` when the range is past `data_size`, or when a chunk has no
     /// path and no source failed for it. An error when each chunk with no path
-    /// had a failed source, or when the range is empty or longer than
-    /// [`MAX_CHUNK_RECEIPT_CHUNKS`].
+    /// had a failed source, when the range is empty or longer than
+    /// [`MAX_CHUNK_RECEIPT_CHUNKS`], or when more than
+    /// [`MAX_CACHED_CHUNK_RECEIPT_CHUNKS`] chunks are still missing after the
+    /// modules are read ([`CachedChunkReceiptLimit`]).
     pub fn get_stored_chunk_paths(
         &self,
         data_commitment: DataCommitment,
@@ -821,6 +853,11 @@ impl ChunkProvider {
                 );
             }
         });
+        // The cache row decodes the chunk body. Slots with no path and no
+        // error are the ones that must come from the cache.
+        if missing_path_slots(&slots) > MAX_CACHED_CHUNK_RECEIPT_CHUNKS {
+            return Err(CachedChunkReceiptLimit.into());
+        }
         if !path_slots_full(&slots) {
             self.fill_stored_paths_from_cache(
                 data_commitment,
@@ -986,6 +1023,17 @@ fn path_slots_full(slots: &[PathSlot]) -> bool {
     slots.iter().all(|slot| matches!(slot, PathSlot::Found(_)))
 }
 
+/// Slots with no path and no failed source.
+fn missing_path_slots(slots: &[PathSlot]) -> u32 {
+    u32::try_from(
+        slots
+            .iter()
+            .filter(|slot| matches!(slot, PathSlot::Missing))
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
 /// Keep the first error. A slot that already failed is left as it is.
 fn block_slot(slot: &mut PathSlot, error: String) {
     if matches!(slot, PathSlot::Missing) {
@@ -1030,6 +1078,9 @@ fn cached_path_row(
     let Some(meta) = cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)? else {
         return Ok(None);
     };
+    // The body sits before the path in the row, so this get decodes it.
+    #[cfg(test)]
+    note_cache_path_row_read();
     let Some(row) = tx.get::<CachedChunks>(meta.chunk_key)? else {
         return Ok(None);
     };
@@ -3468,5 +3519,120 @@ mod tests {
             "a clean miss is missing even when another chunk's read failed"
         );
         Ok(())
+    }
+
+    fn cache_bodies(db: &DatabaseProvider, config: &Config, tx: &DataTransaction) {
+        cache_chunks(db, config, tx, &tx.data_chunks().expect("chunks"));
+    }
+
+    fn assert_paths_verify(
+        geometry: &irys_types::data_tree::Geometry,
+        commitment: DataCommitment,
+        data_size: u64,
+        start: u32,
+        paths: &[Vec<u8>],
+    ) {
+        for (index, path) in paths.iter().enumerate() {
+            let offset = start + u32::try_from(index).expect("index fits");
+            verify_data_chunk_path(
+                geometry,
+                commitment,
+                data_size,
+                TxChunkOffset::from(offset),
+                path,
+            )
+            .unwrap_or_else(|error| panic!("chunk {offset} path does not verify: {error}"));
+        }
+    }
+
+    /// 17 chunks are only in the cache. The lookup refuses them and does not
+    /// decode a cache row.
+    #[test]
+    fn stored_chunk_paths_refuse_seventeen_cached_chunks_without_reading_a_row() -> eyre::Result<()>
+    {
+        let (tmp, config) = opened_span("stored-paths-cache-cap", 32);
+        let tx = tx_of_chunks(&config, 17);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_bodies(&db, &config, &tx);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, Vec::new(), db);
+        let _ = take_cache_path_rows_read();
+
+        let error = match provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 17) {
+            Err(error) => error,
+            Ok(paths) => panic!(
+                "17 cached chunks were served ({})",
+                paths.map(|paths| paths.len()).unwrap_or(0)
+            ),
+        };
+        assert_eq!(
+            error.to_string(),
+            "this node holds this range in its chunk cache and serves at most 16 such chunks per request, so ask for a shorter range"
+        );
+        assert_eq!(take_cache_path_rows_read(), 0, "the cache was read");
+        Ok(())
+    }
+
+    /// 16 chunks are only in the cache. Their paths are returned and each one verifies.
+    #[test]
+    fn stored_chunk_paths_return_sixteen_cached_chunks_that_verify() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-cache-16", 32);
+        let tx = tx_of_chunks(&config, 16);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_bodies(&db, &config, &tx);
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        let provider = make_provider(config, Vec::new(), db);
+        let _ = take_cache_path_rows_read();
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 16)?
+            .expect("16 cache paths");
+        assert_eq!(paths, paths_of(&tx, 0, 16));
+        assert_paths_verify(&geometry, commitment, tx.header.data_size, 0, &paths);
+        assert_eq!(take_cache_path_rows_read(), 16);
+        Ok(())
+    }
+
+    /// 20 chunks are in a module and 16 are only in the cache. The range is served.
+    #[test]
+    fn stored_chunk_paths_serve_a_module_range_with_sixteen_cached_chunks() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-module-and-cache-cap", 36);
+        let tx = tx_of_chunks(&config, 36);
+        let sm = assigned(&config, 0, 0, "hdd0", 36);
+        store_paths_at(&sm, &tx, 0, &(0..20).collect::<Vec<_>>());
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_bodies_at(&db, &config, &tx, 20, 36);
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        let provider = make_provider(config, vec![Arc::new(sm)], db);
+        let _ = take_cache_path_rows_read();
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 36)?
+            .expect("module paths plus 16 cache paths");
+        assert_eq!(paths, paths_of(&tx, 0, 36));
+        assert_paths_verify(&geometry, commitment, tx.header.data_size, 0, &paths);
+        assert_eq!(take_cache_path_rows_read(), 16);
+        Ok(())
+    }
+
+    fn cache_bodies_at(
+        db: &DatabaseProvider,
+        config: &Config,
+        tx: &DataTransaction,
+        start: u32,
+        end: u32,
+    ) {
+        let chunks: Vec<_> = tx
+            .data_chunks()
+            .expect("chunks")
+            .into_iter()
+            .filter(|chunk| {
+                chunk.tx_offset >= TxChunkOffset::from(start)
+                    && chunk.tx_offset < TxChunkOffset::from(end)
+            })
+            .collect();
+        cache_chunks(db, config, tx, &chunks);
     }
 }

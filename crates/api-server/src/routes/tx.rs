@@ -194,10 +194,21 @@ async fn stored_chunk_paths(
     .map_err(|error| ApiError::Internal {
         err: format!("chunk path lookup failed: {error}"),
     })?
-    .map_err(|error| ApiError::Internal {
-        err: format!("chunk path lookup failed: {error:#}"),
-    })?;
+    .map_err(map_chunk_path_lookup_error)?;
     paths.ok_or_else(missing_chunk_paths_error)
+}
+
+fn map_chunk_path_lookup_error(error: eyre::Report) -> ApiError {
+    // The cache cap is a client limit. Other lookup failures stay internal.
+    if error
+        .downcast_ref::<irys_domain::CachedChunkReceiptLimit>()
+        .is_some()
+    {
+        return ApiError::Custom(error.to_string());
+    }
+    ApiError::Internal {
+        err: format!("chunk path lookup failed: {error:#}"),
+    }
 }
 
 async fn build_tx_receipt(
@@ -1283,6 +1294,25 @@ mod tests {
             &rejected,
             StatusCode::BAD_REQUEST,
             "chunk range is longer than 256 chunks",
+        );
+    }
+
+    #[test]
+    fn chunk_receipt_cache_limit_is_a_bad_request() {
+        use actix_web::ResponseError as _;
+
+        let error =
+            map_chunk_path_lookup_error(eyre::Report::from(irys_domain::CachedChunkReceiptLimit));
+        assert_api_error(
+            &error,
+            StatusCode::BAD_REQUEST,
+            "this node holds this range in its chunk cache and serves at most 16 such chunks per request, so ask for a shorter range",
+        );
+        let other = map_chunk_path_lookup_error(eyre::eyre!("disk failed"));
+        assert_eq!(other.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            other.to_string().contains("chunk path lookup failed"),
+            "{other}"
         );
     }
 
