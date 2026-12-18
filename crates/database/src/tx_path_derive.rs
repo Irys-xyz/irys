@@ -276,7 +276,7 @@ fn derive_tx_path_at_offset_timed(
         let cpu_at = Instant::now();
         let (tx_index, tx_ledger_start) =
             assign_tx_index(&headers, &bounds, chunk_offset, chunk_size)?;
-        let (tx_root, proof) =
+        let (tx_root, proof, _) =
             build_tx_root_proof(ledger.get_id(), &headers, tx_index, chunk_size)?;
         let committed = committed_tx_root(&header, ledger)?;
         eyre::ensure!(
@@ -551,7 +551,7 @@ pub fn derive_tx_path_synthetic_with(
     let headers = fetch_tx_headers(db, tx_ids, pool)?;
     let built = {
         let cpu_at = Instant::now();
-        let (tx_root, proof) = build_tx_root_proof(
+        let (tx_root, proof, _) = build_tx_root_proof(
             DataLedger::Publish.get_id(),
             &headers,
             leaf_index,
@@ -664,13 +664,13 @@ fn tree_for_headers(
     Ok(TxRootTree::from_entries(&entries)?)
 }
 
-/// Build a transaction root and encode the proof for one requested leaf.
+/// Build a transaction root, the proof for one leaf, and the block total that proof authenticates.
 pub fn build_tx_root_proof(
     ledger_id: u32,
     headers: &[DataTransactionHeader],
     index: usize,
     chunk_size: u64,
-) -> eyre::Result<(H256, TxRootProof)> {
+) -> eyre::Result<(H256, TxRootProof, u64)> {
     eyre::ensure!(
         index < headers.len(),
         "tx index {index} >= {}",
@@ -680,7 +680,7 @@ pub fn build_tx_root_proof(
     let tx_root = H256(*tree.root().as_bytes());
     let (last_chunk_index, proof) = proof_at(&tree, headers, index, chunk_size)?;
     let header = &headers[index];
-    verify_database_tx_root_proof(
+    let (_, block_total) = verify_database_tx_root_proof(
         &tx_root,
         index,
         headers.len(),
@@ -694,6 +694,7 @@ pub fn build_tx_root_proof(
             last_chunk_index,
             proof,
         },
+        block_total,
     ))
 }
 
@@ -1358,7 +1359,7 @@ mod tests {
         let data_path = tree.chunk_proof(0).expect("chunk proof");
         let mut header = tx_at(1, chunk_size);
         header.data_root = DataRoot(data_root);
-        let (tx_root, proof) = build_tx_root_proof(
+        let (tx_root, proof, _) = build_tx_root_proof(
             DataLedger::Publish.get_id(),
             std::slice::from_ref(&header),
             0,
@@ -1513,7 +1514,7 @@ mod tests {
             .expect("tree");
             assert_eq!(all.len(), count);
             for index in 0..count {
-                let (one_root, one) = build_tx_root_proof(
+                let (one_root, one, _) = build_tx_root_proof(
                     DataLedger::Publish.get_id(),
                     &headers,
                     index,
@@ -1598,7 +1599,7 @@ mod tests {
             let (tx_index, tx_start) =
                 super::assign_tx_index(&headers, &bounds, offset, chunk_size)
                     .unwrap_or_else(|error| panic!("{name} offset {offset}: {error}"));
-            let (tx_root, proof) =
+            let (tx_root, proof, _) =
                 build_tx_root_proof(DataLedger::Publish.get_id(), &headers, tx_index, chunk_size)
                     .unwrap_or_else(|error| panic!("{name} offset {offset}: {error}"));
             assert_eq!(tx_root, merkle_root, "{name} offset {offset} root");
@@ -1888,7 +1889,7 @@ mod tests {
             TEST_CHUNK_SIZE,
         )
         .expect("tree");
-        let (root, derived) =
+        let (root, derived, _) =
             build_tx_root_proof(DataLedger::Publish.get_id(), &headers, 1, TEST_CHUNK_SIZE)
                 .expect("proof");
         assert_eq!(root, proofs_root(DataLedger::Publish, &headers));
