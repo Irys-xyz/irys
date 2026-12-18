@@ -203,9 +203,12 @@ pub struct ChunkRequest {
     /// API this attempt was sent to. A later result is matched by
     /// [`Self::attempt_id`], because this API can be selected again.
     pub(super) fetch_api: Option<std::net::SocketAddr>,
-    /// Set when the attempt is dispatched. Cleared when it is retired.
-    /// `None` matches no result.
+    /// Set when the attempt is dispatched. Stays set while that body is in
+    /// ingress, including after retirement. `None` matches no result.
     pub(super) attempt_id: Option<u64>,
+    /// The attempt was retired. The id stays so only that attempt can settle
+    /// the body. A retired attempt does not move slots or blame the peer.
+    pub(super) attempt_retired: bool,
 }
 
 /// Next identity for a chunk fetch. Zero is never issued, so a result that
@@ -1340,6 +1343,7 @@ impl ChunkOrchestrator {
             expected_placement: None,
             fetch_api: None,
             attempt_id: None,
+            attempt_retired: false,
         });
         if at_front {
             self.ready_offsets.push_front(chunk_offset);
@@ -2316,6 +2320,7 @@ impl ChunkOrchestrator {
         request.fetch_api = Some(api_addr);
         let attempt = NEXT_CHUNK_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         request.attempt_id = Some(attempt);
+        request.attempt_retired = false;
 
         let chunk_fetcher = self.chunk_fetcher.clone();
         let tx = self.service_senders.data_sync.clone();
@@ -2419,9 +2424,9 @@ impl ChunkOrchestrator {
     /// [`Self::on_ingressed_chunk_rejected`] decides the local outcome.
     /// `dispatch_next` sends only `Pending` offsets, so this one is not
     /// fetched again while ingress runs. A second call for the same delivery
-    /// is an error and releases nothing. The returned record's `start_time`
-    /// identifies this attempt in [`Self::body_awaiting_ingress`]. The success
-    /// credit waits for [`Self::credit_accepted_delivery`].
+    /// is an error and releases nothing. [`Self::attempt_id`] identifies this
+    /// attempt in [`Self::body_awaiting_ingress`]. The success credit waits
+    /// for [`Self::credit_accepted_delivery`].
     ///
     /// Peer delivery success must not be conflated with durable local storage.
     pub fn on_chunk_fetched(
@@ -2498,20 +2503,21 @@ impl ChunkOrchestrator {
         }
     }
 
-    /// True while the body `peer_addr` delivered for the attempt that started
-    /// at `requested_at` is still in the spawned ingress. A `ChunkIngressed`
-    /// result is applied only then, so a result from a replaced orchestrator
-    /// or an earlier attempt cannot settle a newer one.
+    /// True while the body for `attempt` is still in the spawned ingress.
+    /// The attempt id is the match. The same peer and the same start time
+    /// are not enough: another attempt can share that clock reading.
     pub fn body_awaiting_ingress(
         &self,
         chunk_offset: PartitionChunkOffset,
         peer_addr: IrysAddress,
         requested_at: Instant,
+        attempt: u64,
     ) -> bool {
         self.chunk_requests
             .get(&chunk_offset)
             .is_some_and(|request| {
                 request.body_in_ingress
+                    && request.attempt_id == Some(attempt)
                     && matches!(
                         request.request_state,
                         ChunkRequestState::Requested(addr, started)
@@ -2879,13 +2885,15 @@ impl ChunkOrchestrator {
         }
     }
 
-    /// True when `attempt` is the dispatch still in `Requested` at this offset.
-    /// A cleared id matches nothing, so a retired attempt cannot move slots.
+    /// True when `attempt` is the dispatch still in `Requested` at this offset
+    /// and it has not been retired. A retired id stays on the row so ingress
+    /// can find that body, but it must not move slots.
     pub(super) fn attempt_matches(&self, chunk_offset: PartitionChunkOffset, attempt: u64) -> bool {
         self.chunk_requests
             .get(&chunk_offset)
             .is_some_and(|request| {
                 request.attempt_id == Some(attempt)
+                    && !request.attempt_retired
                     && matches!(request.request_state, ChunkRequestState::Requested(..))
             })
     }
@@ -2893,9 +2901,10 @@ impl ChunkOrchestrator {
     /// The miner changed API, or its manager is about to disappear (`new_api`
     /// is `None`). Drop its exclusions. Release fetches that are not already
     /// aimed at `new_api`, and queue those offsets again. A body already in
-    /// ingress keeps its `Requested` row so the result can still find it, but
-    /// the attempt id is cleared: the result must not credit or blame whoever
-    /// serves the address next, and it must not free a later slot.
+    /// ingress keeps its `Requested` row and its attempt id, and the attempt
+    /// is marked retired. The result must not credit or blame whoever serves
+    /// the address next, and it must not free a later slot. A different id
+    /// does not settle that body, even when the start time matches.
     pub(super) fn retire_outstanding_attempts(
         &mut self,
         miner: IrysAddress,
@@ -2916,7 +2925,7 @@ impl ChunkOrchestrator {
             if new_api.is_some_and(|api| request.fetch_api == Some(api)) {
                 continue;
             }
-            request.attempt_id = None;
+            request.attempt_retired = true;
             request.fetch_api = None;
             if request.body_in_ingress {
                 continue;

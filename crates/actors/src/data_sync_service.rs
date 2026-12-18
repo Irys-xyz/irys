@@ -1525,7 +1525,8 @@ impl DataSyncServiceInner {
             );
             return Ok(());
         };
-        let awaiting = orchestrator.body_awaiting_ingress(chunk_offset, peer_addr, requested_at);
+        let awaiting =
+            orchestrator.body_awaiting_ingress(chunk_offset, peer_addr, requested_at, attempt);
         let live = awaiting && orchestrator.attempt_matches(chunk_offset, attempt);
         if !awaiting {
             // A later dispatch owns this offset. An ingress-route body was
@@ -3801,6 +3802,7 @@ mod peer_chunk_validation_tests {
                 expected_placement,
                 fetch_api: None,
                 attempt_id: Some(1),
+                attempt_retired: false,
             },
         );
     }
@@ -4638,6 +4640,7 @@ mod peer_chunk_validation_tests {
                     expected_placement: replacement_placement,
                     fetch_api: None,
                     attempt_id: Some(2),
+                    attempt_retired: false,
                 },
             );
         {
@@ -6542,6 +6545,7 @@ mod bandwidth_manager_reconcile_tests {
                     expected_placement: None,
                     fetch_api: Some(api_c),
                     attempt_id: Some(1),
+                    attempt_retired: false,
                 },
             );
         let chunk = one_valid_chunk(&shared.inner.config);
@@ -6618,6 +6622,7 @@ mod bandwidth_manager_reconcile_tests {
                     expected_placement: None,
                     fetch_api: None,
                     attempt_id: None,
+                    attempt_retired: false,
                 },
             );
         let chunk = one_valid_chunk(&shared.inner.config);
@@ -6653,6 +6658,124 @@ mod bandwidth_manager_reconcile_tests {
                 .expect("sender")
                 .active_requests(),
             0
+        );
+    }
+
+    /// Two attempt ids share one start time. The rejection for the id that is
+    /// not on the row must leave that row in ingress. The id that is on the
+    /// row still settles it after retirement, and retirement does not clear it.
+    #[tokio::test]
+    async fn only_the_matching_attempt_settles_a_body_with_the_same_start_time() {
+        let mut shared = SharedMining::open();
+        let started = Instant::now();
+        let waiting = PartitionChunkOffset::from(0_u32);
+        let replacement = 2_u64;
+        {
+            let orchestrator = shared
+                .inner
+                .chunk_orchestrators
+                .get_mut(&shared.sm_id)
+                .expect("orchestrator");
+            orchestrator.chunk_requests.insert(
+                waiting,
+                ChunkRequest {
+                    excluded: Default::default(),
+                    request_state: ChunkRequestState::Requested(shared.mining, started),
+                    attempt_count: 2,
+                    retry_round: 1,
+                    ready_since: started,
+                    local_cache_miss: true,
+                    body_in_ingress: true,
+                    expected_placement: None,
+                    fetch_api: Some(shared.api_a),
+                    attempt_id: Some(replacement),
+                    attempt_retired: false,
+                },
+            );
+        }
+        shared
+            .inner
+            .handle_message(super::DataSyncServiceMessage::ChunkIngressed {
+                storage_module_id: shared.sm_id,
+                chunk_offset: waiting,
+                peer_address: shared.mining,
+                attempt: replacement.wrapping_sub(1),
+                requested_at: started,
+                direct: false,
+                result: Err(super::DeliveryError::InvalidBody("other attempt".into())),
+            })
+            .await
+            .expect("rejection for the other attempt");
+
+        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&waiting];
+        assert!(
+            matches!(request.request_state, ChunkRequestState::Requested(..)),
+            "the other attempt must not requeue the waiting body: {:?}",
+            request.request_state
+        );
+        assert_eq!(request.attempt_id, Some(replacement));
+        assert!(request.body_in_ingress);
+
+        let retired = PartitionChunkOffset::from(1_u32);
+        let retired_id = 7_u64;
+        {
+            let orchestrator = shared
+                .inner
+                .chunk_orchestrators
+                .get_mut(&shared.sm_id)
+                .expect("orchestrator");
+            orchestrator.chunk_requests.insert(
+                retired,
+                ChunkRequest {
+                    excluded: Default::default(),
+                    request_state: ChunkRequestState::Requested(shared.mining, started),
+                    attempt_count: 1,
+                    retry_round: 1,
+                    ready_since: started,
+                    local_cache_miss: true,
+                    body_in_ingress: true,
+                    expected_placement: None,
+                    fetch_api: Some(shared.api_a),
+                    attempt_id: Some(retired_id),
+                    attempt_retired: false,
+                },
+            );
+            orchestrator.retire_outstanding_attempts(shared.mining, None);
+        }
+        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&retired];
+        assert_eq!(
+            request.attempt_id,
+            Some(retired_id),
+            "retirement keeps the id of a body that is still in ingress"
+        );
+        assert!(matches!(
+            request.request_state,
+            ChunkRequestState::Requested(..)
+        ));
+
+        // Apply the result directly. The service loop refills a freed slot,
+        // which would hide the Pending row this rejection just wrote.
+        shared
+            .inner
+            .on_chunk_ingressed(
+                shared.sm_id,
+                retired,
+                shared.mining,
+                retired_id,
+                started,
+                false,
+                Err(super::DeliveryError::InvalidBody("retired attempt".into())),
+            )
+            .expect("rejection for the retired attempt");
+        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&retired];
+        assert!(
+            matches!(request.request_state, ChunkRequestState::Pending),
+            "the matching retired attempt still settles its own row: {:?}",
+            request.request_state
+        );
+        assert!(
+            !request.excluded.contains(&shared.mining),
+            "a retired rejection does not exclude the miner"
         );
     }
 }
@@ -6889,6 +7012,7 @@ mod assignment_follow_tests {
                     expected_placement: None,
                     fetch_api: None,
                     attempt_id: None,
+                    attempt_retired: false,
                 },
             );
 
@@ -7112,6 +7236,7 @@ mod assignment_follow_tests {
                     expected_placement: None,
                     fetch_api: None,
                     attempt_id: None,
+                    attempt_retired: false,
                 },
             );
     }

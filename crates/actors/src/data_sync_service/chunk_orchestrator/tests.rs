@@ -247,6 +247,7 @@ fn insert_request(
 ) {
     let pending = matches!(request_state, ChunkRequestState::Pending);
     let delayed = matches!(request_state, ChunkRequestState::Delayed { .. });
+    let attempt_id = matches!(request_state, ChunkRequestState::Requested(..)).then_some(1);
     orch.chunk_requests.insert(
         offset,
         ChunkRequest {
@@ -255,7 +256,8 @@ fn insert_request(
             body_in_ingress: false,
             expected_placement: None,
             fetch_api: None,
-            attempt_id: None,
+            attempt_id,
+            attempt_retired: false,
             request_state,
             attempt_count: u32::from(!pending),
             retry_round: u32::from(delayed),
@@ -362,6 +364,7 @@ async fn mark_helpers_require_valid_source_state() {
             expected_placement: None,
             fetch_api: None,
             attempt_id: None,
+            attempt_retired: false,
             request_state: ChunkRequestState::Pending,
             attempt_count: 0,
             retry_round: 0,
@@ -692,6 +695,7 @@ async fn blocked_excluded_from_pending_budget_and_dispatch_selection() {
             expected_placement: None,
             fetch_api: None,
             attempt_id: None,
+            attempt_retired: false,
             request_state: ChunkRequestState::Pending,
             attempt_count: 0,
             retry_round: 0,
@@ -738,6 +742,7 @@ async fn unblock_missing_data_root_index_requeues_only_that_reason() {
             expected_placement: None,
             fetch_api: None,
             attempt_id: None,
+            attempt_retired: false,
             request_state: ChunkRequestState::Pending,
             attempt_count: 0,
             retry_round: 0,
@@ -1130,6 +1135,7 @@ async fn delayed_retry_metadata_discards_soonest_deadline_within_bound() {
                 expected_placement: None,
                 fetch_api: None,
                 attempt_id: None,
+                attempt_retired: false,
                 request_state: ChunkRequestState::Delayed {
                     retry_at: now + Duration::from_secs(u64::from(value) + 1),
                 },
@@ -3451,6 +3457,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
             expected_placement: None,
             fetch_api: None,
             attempt_id: None,
+            attempt_retired: false,
             request_state: ChunkRequestState::Completed,
             attempt_count: 1,
             retry_round: 0,
@@ -3466,6 +3473,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
             expected_placement: None,
             fetch_api: None,
             attempt_id: None,
+            attempt_retired: false,
             request_state: ChunkRequestState::AwaitingDurability(Instant::now()),
             attempt_count: 1,
             retry_round: 0,
@@ -3481,6 +3489,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
             expected_placement: None,
             fetch_api: None,
             attempt_id: None,
+            attempt_retired: false,
             request_state: ChunkRequestState::Delayed {
                 retry_at: Instant::now(),
             },
@@ -3498,6 +3507,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
             expected_placement: None,
             fetch_api: None,
             attempt_id: None,
+            attempt_retired: false,
             request_state: ChunkRequestState::Blocked(ChunkBlockReason::MissingDataRootIndex),
             attempt_count: 1,
             retry_round: 0,
@@ -3513,6 +3523,7 @@ async fn release_in_flight_slots_restores_peer_selection() {
             expected_placement: None,
             fetch_api: None,
             attempt_id: None,
+            attempt_retired: false,
             request_state: ChunkRequestState::HeldByBodyWorker,
             attempt_count: 1,
             retry_round: 0,
@@ -3648,15 +3659,22 @@ async fn delivered_body_releases_its_slot_once_and_is_not_dispatched_again() {
         orch.chunk_requests[&delivered].request_state,
         ChunkRequestState::Requested(..)
     ));
-    let attempt = orch
+    let attempt_id = orch.chunk_requests[&delivered]
+        .attempt_id
+        .expect("dispatch id");
+    let started = orch
         .on_chunk_fetched(delivered, peer)
         .expect("delivery")
         .start_time;
     assert_eq!(peer_active(&orch, peer), 19);
-    assert!(orch.body_awaiting_ingress(delivered, peer, attempt));
+    assert!(orch.body_awaiting_ingress(delivered, peer, started, attempt_id));
     assert!(
-        !orch.body_awaiting_ingress(delivered, peer, Instant::now()),
-        "a result for another attempt does not match"
+        !orch.body_awaiting_ingress(delivered, peer, Instant::now(), attempt_id),
+        "a result for another start time does not match"
+    );
+    assert!(
+        !orch.body_awaiting_ingress(delivered, peer, started, attempt_id.wrapping_add(1)),
+        "another id with the same start time does not match"
     );
     assert!(
         orch.on_chunk_fetched(delivered, peer).is_err(),
@@ -3666,7 +3684,7 @@ async fn delivered_body_releases_its_slot_once_and_is_not_dispatched_again() {
 
     assert!(orch.dispatch_next(), "the released slot is used at once");
     assert_eq!(peer_active(&orch, peer), 20);
-    assert!(orch.body_awaiting_ingress(delivered, peer, attempt));
+    assert!(orch.body_awaiting_ingress(delivered, peer, started, attempt_id));
     wait_for_ledger_requests(&fetcher, 21).await;
     let delivered_ledger = LedgerChunkOffset::from(0);
     let fetches = fetcher
@@ -3751,7 +3769,10 @@ async fn body_in_ingress_survives_peer_removal_and_slot_sweep() {
         insert_requested(&mut orch, offset, peer);
         start_slot(&orch, peer);
     }
-    let attempt = orch
+    let attempt_id = orch.chunk_requests[&delivered]
+        .attempt_id
+        .expect("request id");
+    let started = orch
         .on_chunk_fetched(delivered, peer)
         .expect("delivery")
         .start_time;
@@ -3770,7 +3791,11 @@ async fn body_in_ingress_survives_peer_removal_and_slot_sweep() {
     // Count that slot again so retirement's one release is visible.
     start_slot(&orch, peer);
     orch.retire_outstanding_attempts(peer, None);
-    assert!(orch.body_awaiting_ingress(delivered, peer, attempt));
+    assert!(orch.body_awaiting_ingress(delivered, peer, started, attempt_id));
+    assert!(
+        !orch.body_awaiting_ingress(delivered, peer, started, attempt_id.wrapping_add(1)),
+        "a retired body still matches only its own attempt id"
+    );
     assert!(matches!(
         orch.chunk_requests[&in_flight].request_state,
         ChunkRequestState::Pending
