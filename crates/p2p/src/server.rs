@@ -44,6 +44,16 @@ use tracing_actix_web::TracingLogger;
 /// Prevents rapid duplicate requests within this time window.
 const DEFAULT_DUPLICATE_REQUEST_WINDOW: Duration = Duration::from_secs(10);
 
+/// Body of a V2 get or pull. `peer_id` is optional so a body that omits it
+/// still decodes. A present id is the V2 sender. A missing id is the V1 pair.
+#[derive(Debug, serde::Deserialize)]
+struct OptionalPeerDataRequest<T> {
+    #[serde(default)]
+    peer_id: Option<IrysPeerId>,
+    miner_address: IrysAddress,
+    data: T,
+}
+
 /// How long a chunk push waits before answering `RateLimited`.
 /// The sender's gossip client times out at 5s and treats that as a dead peer.
 /// Packing can outlive this budget; the write keeps running after the answer.
@@ -267,6 +277,23 @@ where
     ) -> Result<PeerListItem, HttpResponse> {
         Self::check_peer_v1_reason(peer_list, req, miner_address)
             .map_err(|reason| rejection_response(ProtocolVersion::V1, reason))
+    }
+
+    /// A data body that names `peer_id` is that peer. A body that omits the
+    /// id uses the unique miner-and-IP check. `wire` is the envelope for the
+    /// id-less rejection. A present id rejects through the V2 envelope.
+    fn admit_data_peer(
+        peer_list: &PeerList,
+        req: &actix_web::HttpRequest,
+        peer_id: Option<IrysPeerId>,
+        miner_address: IrysAddress,
+        wire: ProtocolVersion,
+    ) -> Result<PeerListItem, HttpResponse> {
+        match peer_id {
+            Some(peer_id) => Self::check_peer_v2(peer_list, req, peer_id, miner_address),
+            None => Self::check_peer_v1_reason(peer_list, req, miner_address)
+                .map_err(|reason| rejection_response(wire, reason)),
+        }
     }
 
     /// Check peer for V2 requests - uses peer_id as primary identifier
@@ -1817,7 +1844,7 @@ where
             data: v2_data_request,
         };
 
-        Self::handle_data_request_inner(server, v2_request, req, ProtocolVersion::V1).await
+        Self::handle_data_request_inner(server, v2_request, None, req, ProtocolVersion::V1).await
     }
 
     #[tracing::instrument(skip_all)]
@@ -1879,25 +1906,34 @@ where
         }
     }
 
-    /// Handles V2 data requests. Uses the V1 request wrapper (no peer_id) for
-    /// backward compatibility — data requests don't require peer identification.
+    /// Handles V2 data requests. A body that names `peer_id` is checked as V2.
+    /// A body that omits it uses the unique miner-and-IP check.
     #[tracing::instrument(skip_all)]
     async fn handle_data_request(
         server: Data<Self>,
-        data_request: web::Json<wire_types::GossipRequestV1<wire_types::GossipDataRequestV2>>,
+        data_request: web::Json<OptionalPeerDataRequest<wire_types::GossipDataRequestV2>>,
         req: actix_web::HttpRequest,
     ) -> HttpResponse {
-        let v1_request: GossipRequest<irys_types::v2::GossipDataRequestV2> = data_request.0.into();
-        Self::handle_data_request_inner(server, v1_request, req, ProtocolVersion::V2).await
+        let body = data_request.into_inner();
+        let v1_request = GossipRequest {
+            miner_address: body.miner_address,
+            data: body.data.into(),
+        };
+        Self::handle_data_request_inner(server, v1_request, body.peer_id, req, ProtocolVersion::V2)
+            .await
     }
 
     /// `wire` selects the rejection envelope: v2 GetData routes pass
     /// [`ProtocolVersion::V2`] so `HandshakeRequired` keeps its diagnostic
     /// payload; the v1 GetData route passes [`ProtocolVersion::V1`] for the
     /// bare-string form mainnet v1 peers can parse.
+    ///
+    /// `peer_id` is the V2 sender when the body carried one. `None` keeps the
+    /// unique miner-and-IP check for a body that has no id.
     async fn handle_data_request_inner(
         server: Data<Self>,
         v1_request: GossipRequest<irys_types::v2::GossipDataRequestV2>,
+        peer_id: Option<IrysPeerId>,
         req: actix_web::HttpRequest,
         wire: ProtocolVersion,
     ) -> HttpResponse {
@@ -1931,9 +1967,15 @@ where
             ));
         }
         let source_miner_address = v1_request.miner_address;
-        let peer = match Self::check_peer_v1_reason(&server.peer_list, &req, source_miner_address) {
+        let peer = match Self::admit_data_peer(
+            &server.peer_list,
+            &req,
+            peer_id,
+            source_miner_address,
+            wire,
+        ) {
             Ok(peer) => peer,
-            Err(reason) => return rejection_response(wire, reason),
+            Err(response) => return response,
         };
 
         let v2_request = v1_request.into_v2(peer.peer_id);
@@ -1960,19 +2002,29 @@ where
     #[tracing::instrument(skip_all)]
     async fn handle_pull_data(
         server: Data<Self>,
-        data_request: web::Json<wire_types::GossipRequestV1<wire_types::GossipDataRequestV2>>,
+        data_request: web::Json<OptionalPeerDataRequest<wire_types::GossipDataRequestV2>>,
         req: actix_web::HttpRequest,
     ) -> HttpResponse {
-        let v1_request: GossipRequest<irys_types::v2::GossipDataRequestV2> = data_request.0.into();
-        let source_miner_address = v1_request.miner_address;
+        let body = data_request.into_inner();
+        let source_miner_address = body.miner_address;
 
         // v2-only route: keep the `HandshakeRequired` diagnostic payload on the
         // wire so v2 peers (incl. testnet-3.0.0's strict decoder) can parse it.
-        let peer = match Self::check_peer_v1_reason(&server.peer_list, &req, source_miner_address) {
+        let peer = match Self::admit_data_peer(
+            &server.peer_list,
+            &req,
+            body.peer_id,
+            source_miner_address,
+            ProtocolVersion::V2,
+        ) {
             Ok(peer) => peer,
-            Err(reason) => return rejection_response(ProtocolVersion::V2, reason),
+            Err(response) => return response,
         };
 
+        let v1_request = GossipRequest {
+            miner_address: source_miner_address,
+            data: body.data.into(),
+        };
         let v2_request = v1_request.into_v2(peer.peer_id);
 
         match server
@@ -2985,5 +3037,98 @@ mod tests {
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Two V2 peers share a mining key and a source IP. Each request that
+    /// names its peer id is that peer. A request with no peer id is still the
+    /// ambiguous V1 pair and is rejected. A peer id that is not registered is
+    /// rejected. Breaks if the V2 routes drop the peer id and fall through to
+    /// the unique miner-and-IP check.
+    #[actix_web::test]
+    async fn v2_data_routes_use_the_peer_id_when_the_body_has_one() {
+        use crate::tests::util::data_handler_stub;
+        use actix_web::test;
+        use irys_domain::ChainSyncState;
+
+        let mining = IrysAddress::from([0x11; 20]);
+        let ip = Ipv4Addr::new(10, 4, 0, 4);
+        let peer_a = IrysPeerId::from([0xA1; 20]);
+        let peer_b = IrysPeerId::from([0xB1; 20]);
+        let peer_list = scored_peer_list();
+        peer_list.add_or_update_peer(shared_peer([0xA1; 20], mining, ip, 19001), true);
+        peer_list.add_or_update_peer(shared_peer([0xB1; 20], mining, ip, 19002), true);
+
+        let temp_dir = TempDirBuilder::new().build();
+        let cache_dir = TempDirBuilder::new().build();
+        let db = irys_database::DatabaseProvider::for_testing(temp_dir.path(), cache_dir.path())
+            .expect("test database");
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let server = GossipServer::new(handler, peer_list, 4, 1, CancellationToken::new());
+        let app = test::init_service(
+            App::new()
+                .app_data(Data::new(server))
+                .service(GossipServer::<MempoolStub, BlockDiscoveryStub>::routes()),
+        )
+        .await;
+
+        let source = SocketAddr::V4(SocketAddrV4::new(ip, 9));
+        let handshake = serde_json::json!({
+            "Rejected": { "HandshakeRequired": "RequestOriginDoesNotMatchExpected" }
+        });
+        let with_id = |peer_id: IrysPeerId| wire_types::GossipRequestV2 {
+            peer_id,
+            miner_address: mining,
+            data: wire_types::GossipDataRequestV2::BlockHeader(irys_types::H256::zero()),
+        };
+        let without_id = wire_types::GossipRequestV1 {
+            miner_address: mining,
+            data: wire_types::GossipDataRequestV2::BlockHeader(irys_types::H256::zero()),
+        };
+
+        for path in ["/gossip/v2/pull_data", "/gossip/v2/get_data"] {
+            for (label, body) in [
+                (
+                    "peer A",
+                    serde_json::to_value(with_id(peer_a)).expect("peer A json"),
+                ),
+                (
+                    "peer B",
+                    serde_json::to_value(with_id(peer_b)).expect("peer B json"),
+                ),
+                (
+                    "unknown peer id",
+                    serde_json::to_value(with_id(IrysPeerId::from([0xEE; 20])))
+                        .expect("unknown id json"),
+                ),
+                (
+                    "no peer id",
+                    serde_json::to_value(&without_id).expect("id-less json"),
+                ),
+            ] {
+                let request = test::TestRequest::post()
+                    .uri(path)
+                    .peer_addr(source)
+                    .set_json(body)
+                    .to_request();
+                let response = test::call_service(&app, request).await;
+                let status = response.status();
+                let bytes = test::read_body(response).await;
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                    panic!(
+                        "{path} {label}: status {status}, body {}",
+                        String::from_utf8_lossy(&bytes)
+                    )
+                });
+                if label == "peer A" || label == "peer B" {
+                    assert!(
+                        json.get("Accepted").is_some(),
+                        "{path} must admit {label}, got {json}"
+                    );
+                } else {
+                    assert_eq!(json, handshake, "{path} must reject {label}");
+                }
+            }
+        }
     }
 }
