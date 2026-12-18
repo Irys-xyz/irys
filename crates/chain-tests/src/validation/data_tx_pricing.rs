@@ -472,7 +472,13 @@ async fn ema_price_change_promotion_pricing() -> eyre::Result<()> {
                             self.proofs
                                 .0
                                 .iter()
-                                .map(|proof| proof.recover_signer().expect("valid test proof"))
+                                .flatten()
+                                .map(|proof| {
+                                    proof
+                                        .to_ingress_proof(&self.data_tx, self.data_tx.chain_id)
+                                        .recover_signer()
+                                        .expect("valid test proof")
+                                })
                                 .collect(),
                         ],
                     },
@@ -557,7 +563,7 @@ async fn ema_price_change_promotion_pricing() -> eyre::Result<()> {
 
         let block_prod_strategy = EvilSameBlockPromoteStrategy {
             data_tx: tx.header,
-            proofs: IngressProofsList(vec![manual_proof]),
+            proofs: IngressProofsList(vec![vec![manual_proof.to_block_proof()]]),
             prod: ProductionStrategy {
                 inner: genesis_node.node_ctx.block_producer_inner.clone(),
             },

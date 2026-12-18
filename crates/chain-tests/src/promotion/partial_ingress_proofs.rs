@@ -453,11 +453,17 @@ fn assert_promoted_tx_proofs(
         publish_ledger.required_proof_count,
         Some(u8::try_from(network.required_proofs)?)
     );
-    let proofs = &publish_ledger
+    let block_proofs = &publish_ledger
         .proofs
         .as_ref()
         .expect("the Publish ledger carries ingress proofs")
         .0;
+    let proofs = block_proofs[0]
+        .iter()
+        .map(|proof| {
+            proof.to_ingress_proof(&target.header, network.config.consensus_config().chain_id)
+        })
+        .collect::<Vec<_>>();
     let partition_chunks = network
         .genesis_node
         .node_ctx
@@ -467,7 +473,7 @@ fn assert_promoted_tx_proofs(
         .expect("promotion parent has an epoch snapshot")
         .partition_chunks();
     let groups = split_into_groups(
-        proofs,
+        &proofs,
         &[(
             target.header.id,
             target.header.data_root,
@@ -1219,13 +1225,19 @@ async fn heavy_promotion_across_an_epoch_change_in_assignment() -> eyre::Result<
         "promotion must use the parent snapshot's reassigned assignee"
     );
     let publish_ledger = &promotion_block.data_ledgers[DataLedger::Publish];
-    let proofs = &publish_ledger
+    let block_proofs = &publish_ledger
         .proofs
         .as_ref()
         .expect("the promotion carries a proof group")
         .0;
+    let proofs = block_proofs[0]
+        .iter()
+        .map(|proof| {
+            proof.to_ingress_proof(&target.header, network.config.consensus_config().chain_id)
+        })
+        .collect::<Vec<_>>();
     let groups = split_into_groups(
-        proofs,
+        &proofs,
         &[(
             target.header.id,
             target.header.data_root,
@@ -1635,7 +1647,12 @@ async fn heavy_reorg_moving_the_submit_offset_keeps_a_containing_proof() -> eyre
         .0;
     let published_proof_ranges = published_proofs
         .iter()
-        .map(|proof| Ok((proof.recover_signer()?, proof.chunk_start, proof.chunk_end)))
+        .flatten()
+        .map(|proof| {
+            let proof =
+                proof.to_ingress_proof(&target.header, network.config.consensus_config().chain_id);
+            Ok((proof.recover_signer()?, proof.chunk_start, proof.chunk_end))
+        })
         .collect::<eyre::Result<BTreeSet<_>>>()?;
     assert!(
         !published_proof_ranges.is_disjoint(&common_proofs),

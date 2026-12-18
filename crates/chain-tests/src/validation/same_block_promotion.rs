@@ -5,7 +5,6 @@
 use crate::utils::{BlockValidationOutcome, IrysNodeTest, solution_context};
 use crate::validation::send_block_and_read_state;
 use irys_actors::block_validation::{PreValidationError, ValidationError};
-use irys_actors::ingress_proof_coverage::CoverageRuleError;
 use irys_actors::{
     BlockProdStrategy, BlockProducerInner, ProductionStrategy, async_trait,
     block_producer::ledger_expiry::LedgerExpiryBalanceDelta,
@@ -59,7 +58,13 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
                         self.proofs
                             .0
                             .iter()
-                            .map(|proof| proof.recover_signer().expect("valid test proof"))
+                            .flatten()
+                            .map(|proof| {
+                                proof
+                                    .to_ingress_proof(&self.data_tx, self.data_tx.chain_id)
+                                    .recover_signer()
+                                    .expect("valid test proof")
+                            })
                             .collect(),
                     ],
                 },
@@ -166,7 +171,7 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
         genesis_config.consensus_config().chain_id,
         anchor,
     )?;
-    let proofs_list = IngressProofsList(vec![manual_proof]);
+    let proofs_list = IngressProofsList(vec![vec![manual_proof.to_block_proof()]]);
     let mut older_tx = tx.clone();
     older_tx.header.prefix_hash = irys_types::H256::repeat_byte(0xa5);
     let older_tx = test_signer.sign_transaction(older_tx)?;
@@ -218,7 +223,7 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
 
     let mut wrong_header = (**block.header()).clone();
     wrong_header.data_ledgers[DataLedger::Publish].proofs =
-        Some(IngressProofsList(vec![older_proof]));
+        Some(IngressProofsList(vec![vec![older_proof.to_block_proof()]]));
     genesis_config
         .signer()
         .sign_block_header(&mut wrong_header)?;
@@ -229,10 +234,7 @@ async fn heavy_same_block_promotion_accepted_by_peer() -> eyre::Result<()> {
     assert!(matches!(
         wrong_outcome,
         BlockValidationOutcome::Discarded(ValidationError::PreValidation(
-            PreValidationError::IngressProofCoverageRule {
-                rule: CoverageRuleError::ProofForAnotherTransaction { .. },
-                ..
-            }
+            PreValidationError::UnstakedIngressProofSigner { .. }
         ))
     ));
 
@@ -420,6 +422,7 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
         .as_ref()
         .expect("the target has assigned proofs")
         .iter()
+        .flatten()
         .map(|proof| (proof.chunk_start, proof.chunk_end))
         .collect::<Vec<_>>();
     assert_eq!(selected_ranges, vec![(0, 6), (6, 10)]);
@@ -446,6 +449,7 @@ async fn heavy_same_block_promotion_uses_sealed_submit_order_for_assigned_ranges
             .as_ref()
             .expect("the produced Publish ledger has proofs")
             .iter()
+            .flatten()
             .map(|proof| (proof.chunk_start, proof.chunk_end))
             .collect::<Vec<_>>(),
         vec![(0, 6), (6, 10)]

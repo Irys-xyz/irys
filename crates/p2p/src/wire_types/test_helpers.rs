@@ -13,7 +13,7 @@ use irys_types::{
     commitment_v1::{CommitmentTransactionV1, CommitmentTypeV1},
     commitment_v2::{CommitmentTransactionV2, CommitmentTypeV2},
     ingress::{IngressProof, IngressProofV2},
-    serialization::{Base64, H256List},
+    serialization::{Base64, H256List, IngressProofsList},
     storage_pricing::Amount,
     transaction::{
         DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
@@ -324,8 +324,10 @@ pub(crate) fn canonical_block_header() -> IrysBlockHeader {
             tx_ids: H256List(vec![test_h256(0xF2)]),
             total_chunks: 256,
             expires: Some(100),
-            proofs: None,
-            required_proof_count: None,
+            proofs: Some(IngressProofsList::from_full_proofs(&[vec![
+                canonical_ingress_proof(),
+            ]])),
+            required_proof_count: Some(1),
         }],
         evm_block_hash: B256::from([0xF3; 32]),
         vdf_limiter_info: VDFLimiterInfo {
