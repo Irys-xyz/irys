@@ -5470,25 +5470,26 @@ mod bandwidth_manager_reconcile_tests {
                 peer: updated,
             });
 
-        let managers = shared.inner.active_peer_bandwidth_managers.read().unwrap();
-        let manager = managers.get(&shared.mining).expect("manager stays");
-        assert_eq!(manager.peer_address.api, shared.api_a);
-        assert_eq!(
-            manager.consecutive_failures(),
-            0,
-            "a new endpoint must not keep the old failure streak"
-        );
-        assert_eq!(
-            manager.health_score(),
-            1.0,
-            "a new endpoint must not keep the old health penalty"
-        );
-        assert_eq!(
-            manager.active_requests(),
-            0,
-            "the retired fetch must release its slot once"
-        );
-        drop(managers);
+        {
+            let managers = shared.inner.active_peer_bandwidth_managers.read().unwrap();
+            let manager = managers.get(&shared.mining).expect("manager stays");
+            assert_eq!(manager.peer_address.api, shared.api_a);
+            assert_eq!(
+                manager.consecutive_failures(),
+                0,
+                "a new endpoint must not keep the old failure streak"
+            );
+            assert_eq!(
+                manager.health_score(),
+                1.0,
+                "a new endpoint must not keep the old health penalty"
+            );
+            assert_eq!(
+                manager.active_requests(),
+                0,
+                "the retired fetch must release its slot once"
+            );
+        }
         let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
             [&PartitionChunkOffset::from(0)];
         assert!(
