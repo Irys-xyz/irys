@@ -967,27 +967,27 @@ fn reference_rederives_every_printed_ingress_value() {
     let signer = [0x31; 20];
     assert_eq!(
         hex_of(&reference::ingress_segment_leaf(&signer, b"segment")),
-        "81cdfa25874d8a371e7feba55449384558d9183fb6fbe330ad129973b2d1c380"
+        "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002"
     );
     assert_eq!(
         hex_of(&reference::ingress_empty(&signer, 0)),
-        "d5f0b6ed01ddf2be8e2d2757d65f5db686892d26da13d3688094072da572100c"
+        "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d"
     );
 
     let cases = [
         (
             Geometry::new(32, 4).unwrap(),
-            "5f40360cd3431c0ba40634c47d4ec1cc47a2162d9b8e440c9ab62a966f8b38b0",
-            "6e9e3f444de28fbb7be324383b9ace013d66d0764964ea7b9297b683e206becd",
-            "a3c0584f494efb630fdab0303f4568153d638b9ed7bb16f5bc3a2423af19838e",
-            "7bd85dd4531b2d5eb81740a5bbb64ea92312d3c4e5dd1e6e0f84a719a46cfa6d",
+            "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
+            "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
+            "681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c",
+            "91ef60becb06eabb99d301aaad2a92a8cb8a2ac829841cd82df0c7f29ccd25a6",
         ),
         (
             Geometry::new(262_144, 64).unwrap(),
-            "289ea41644a5810c85a5b439163441376c68b3bf9a04135f35ae03a4518043a7",
-            "b3b6e29c0bb2cbcd0d456a3d9f5af16d8932b87e8355fa6d19e44891600dd04c",
-            "96f1926be4f187eaf5093107ebe573513d436e7013091e5c993a4defea968c71",
-            "50353e2442d130c8c6709c0f71917d5fa3c6a5e37d97bdb7b029a3564dd79d63",
+            "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
+            "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
+            "62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de",
+            "c7c327380d38f0a4016786b51bb72830382ca89f1dc5561b10b7006fe953ef40",
         ),
     ];
     for (geometry, expected_empty, expected_chunk, expected_range_root, expected_root) in cases {

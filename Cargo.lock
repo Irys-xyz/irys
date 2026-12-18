@@ -5293,6 +5293,7 @@ dependencies = [
  "hex",
  "irys-config",
  "irys-database",
+ "irys-testing-utils",
  "irys-types",
  "reth-node-core",
  "toml 0.8.23",
