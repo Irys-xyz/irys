@@ -2539,9 +2539,9 @@ pub trait BlockProdStrategy {
         // chunks added by this block's selected txs. This is the exact value that
         // lands in the block header (see produce_block_*), so the validator — which
         // reads it from that header — settles the identical expiring set.
-        // Overflow fails the attempt. The parent total does not change, so a
-        // retry overflows again and the selector treats that error as
-        // irrecoverable. A saturated total would settle the wrong slots. Term
+        // Overflow drops this solution. A later selection can add fewer
+        // chunks. A saturated total would settle the wrong slots. The
+        // validator still rejects the overflow. Term
         // ledgers are settled only while Cascade is active for the epoch.
         // Their txs are not in the block otherwise, so a bad term tx must not
         // drop the attempt here.
@@ -2716,8 +2716,8 @@ pub use irys_types::calculate_chunks_added;
 
 /// Parent ledger total plus the chunks this block adds.
 ///
-/// Overflow is an error. A retry sees the same parent total, so it overflows
-/// again. The same check in block assembly is irrecoverable.
+/// Overflow is an error. A later selection can add fewer chunks, so the
+/// producer drops this solution. Block assembly drops the same overflow.
 fn checked_expiry_ledger_total(
     parent_total: u64,
     chunks_added: u64,
@@ -3752,7 +3752,7 @@ mod error_classification_tests {
     }
 
     #[test]
-    fn expiry_total_chunks_overflow_is_irrecoverable() {
+    fn expiry_total_chunks_overflow_drops_the_attempt() {
         use super::checked_expiry_ledger_total;
 
         let overflow = checked_expiry_ledger_total(u64::MAX, 1, DataLedger::Submit).unwrap_err();
@@ -3767,9 +3767,18 @@ mod error_classification_tests {
             u64::MAX
         );
 
+        // The selected-sum overflow and this parent-add overflow share the
+        // variant. A later selection can add fewer chunks, so the producer
+        // drops the solution.
         let err: BlockProductionError = TxSelectorError::LedgerExpiry(overflow).into();
         assert!(
-            matches!(err, BlockProductionError::Irrecoverable { .. }),
+            matches!(
+                err,
+                BlockProductionError::Recoverable {
+                    reason: "ledger_chunk_total_overflow",
+                    ..
+                }
+            ),
             "{err:?}"
         );
     }

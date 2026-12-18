@@ -88,8 +88,9 @@ pub enum LedgerExpiryError {
     /// reads, so a difference is a local bug: every attempt computes it again.
     #[error("the expired {ledger:?} txs attributed to miners do not match the tx headers read")]
     AttributedTxHeadersMismatch { ledger: DataLedger },
-    /// The parent total plus this block's chunks does not fit in `u64`.
-    /// The parent total does not change, so the next attempt overflows again.
+    /// The selected chunk sum does not fit in `u64`, or the parent total
+    /// cannot hold that sum. A later selection can add fewer chunks.
+    /// The producer drops the solution.
     #[error("{ledger:?} total_chunks overflow")]
     TotalChunksOverflow { ledger: DataLedger },
     /// Any other failure.
