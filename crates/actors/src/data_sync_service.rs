@@ -6344,10 +6344,7 @@ mod bandwidth_manager_reconcile_tests {
             .await
             .expect("capacity sync");
         assert!(
-            !shared
-                .inner
-                .chunk_orchestrators
-                .contains_key(&shared.sm_id),
+            !shared.inner.chunk_orchestrators.contains_key(&shared.sm_id),
             "capacity drops the orchestrator"
         );
         assert_eq!(
@@ -6360,11 +6357,7 @@ mod bandwidth_manager_reconcile_tests {
             "the sender's current endpoint is A's API"
         );
 
-        let permits = shared
-            .inner
-            .delivery
-            .ingress_permits
-            .available_permits();
+        let permits = shared.inner.delivery.ingress_permits.available_permits();
         let retired = one_valid_chunk(&shared.inner.config);
         shared
             .inner
@@ -6383,11 +6376,7 @@ mod bandwidth_manager_reconcile_tests {
             "a retired sender must not reach ingress after the orchestrator is gone"
         );
         assert_eq!(
-            shared
-                .inner
-                .delivery
-                .ingress_permits
-                .available_permits(),
+            shared.inner.delivery.ingress_permits.available_permits(),
             permits,
             "a retired sender must not take a delivery permit"
         );
@@ -6411,11 +6400,7 @@ mod bandwidth_manager_reconcile_tests {
             .expect("the current sender still reaches ingress");
         assert_eq!(received, current);
         assert_eq!(
-            shared
-                .inner
-                .delivery
-                .ingress_permits
-                .available_permits(),
+            shared.inner.delivery.ingress_permits.available_permits(),
             permits - 1,
             "the current sender's body holds one delivery permit"
         );
@@ -6478,15 +6463,16 @@ mod bandwidth_manager_reconcile_tests {
             .await
             .expect("stale timeout");
 
-        let managers = manager(&shared);
-        let peer = managers.get(&shared.mining).expect("manager");
-        assert_eq!(
-            peer.active_requests(),
-            2,
-            "the earlier attempt must not free the slot the new attempt holds"
-        );
-        assert_eq!(peer.consecutive_failures(), 0);
-        drop(managers);
+        {
+            let managers = manager(&shared);
+            let peer = managers.get(&shared.mining).expect("manager");
+            assert_eq!(
+                peer.active_requests(),
+                2,
+                "the earlier attempt must not free the slot the new attempt holds"
+            );
+            assert_eq!(peer.consecutive_failures(), 0);
+        }
         for offset in [0_u32, 1] {
             let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
                 [&PartitionChunkOffset::from(offset)];
@@ -6498,6 +6484,44 @@ mod bandwidth_manager_reconcile_tests {
             assert!(
                 !request.excluded.contains(&shared.mining),
                 "offset {offset} must not exclude the miner"
+            );
+        }
+
+        // Same miner and the same API as the new fetch. Only the attempt id
+        // separates this body from the request that is in flight.
+        let replay = one_valid_chunk(&shared.inner.config);
+        shared
+            .inner
+            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
+                storage_module_id: shared.sm_id,
+                chunk_offset: PartitionChunkOffset::from(0),
+                peer_address: shared.mining,
+                api: shared.api_b,
+                attempt: first_attempt,
+                chunk: irys_types::ChunkFormat::Unpacked(replay),
+            })
+            .await
+            .expect("old success");
+
+        let managers = manager(&shared);
+        let peer = managers.get(&shared.mining).expect("manager");
+        assert_eq!(
+            peer.active_requests(),
+            2,
+            "an old success must not free either live slot"
+        );
+        drop(managers);
+        for offset in [0_u32, 1] {
+            let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
+                [&PartitionChunkOffset::from(offset)];
+            assert!(
+                matches!(request.request_state, ChunkRequestState::Requested(..)),
+                "offset {offset} stays in flight after the old success: {:?}",
+                request.request_state
+            );
+            assert!(
+                !request.body_in_ingress,
+                "the new request at {offset} is not carrying the old body"
             );
         }
     }
@@ -7769,6 +7793,8 @@ mod assignment_follow_tests {
             tokio::sync::mpsc::UnboundedReceiver<irys_types::Traced<DataSyncServiceMessage>>,
         /// Valid chunks of one transaction, indexed by tx offset.
         chunks: Vec<UnpackedChunk>,
+        tx_header: irys_types::DataTransactionHeader,
+        tx_path: irys_types::TxPath,
     }
 
     const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -7820,11 +7846,12 @@ mod assignment_follow_tests {
         let data: Vec<u8> = (0..8 * config.consensus.chunk_size)
             .map(|i| u8::try_from(i % 251).expect("byte"))
             .collect();
-        let chunks = signer
-            .create_transaction(data, H256::zero())
-            .expect("tx")
-            .data_chunks()
-            .expect("chunks");
+        let tx = signer.create_transaction(data, H256::zero()).expect("tx");
+        let (_root, proofs) =
+            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let tx_path = proofs.into_iter().next().expect("tx path").proof;
+        let chunks = tx.data_chunks().expect("chunks");
+        let tx_header = tx.header;
 
         let (service_senders, receivers) = ServiceSenders::new();
         let data_sync_rx = receivers.data_sync;
@@ -7880,6 +7907,8 @@ mod assignment_follow_tests {
             held_rx,
             data_sync_rx,
             chunks,
+            tx_header,
+            tx_path,
         }
     }
 
@@ -7960,6 +7989,25 @@ mod assignment_follow_tests {
                     applied += 1;
                 }
             }
+        }
+
+        /// Place this fixture's transaction at ledger offsets 0 through 7,
+        /// which are partition offsets 0 through 7 on slot 0.
+        fn index_its_transaction(&self) {
+            use irys_types::{LedgerChunkOffset, LedgerChunkRange, ledger_chunk_offset_ii};
+            use nodit::interval::ii;
+            let modules = self.inner.storage_modules.read().unwrap();
+            let sm = modules
+                .iter()
+                .find(|module| module.id == self.sm_id)
+                .expect("module");
+            sm.index_transaction_data(
+                &self.tx_header,
+                &self.tx_path,
+                LedgerChunkRange(ledger_chunk_offset_ii!(0, 7)),
+                0,
+            )
+            .expect("index the transaction");
         }
 
         async fn wait_held_below(&self, limit: usize) {
@@ -8576,7 +8624,7 @@ mod assignment_follow_tests {
         assert!(!rejected_request.excluded.contains(&t.assignee));
 
         let (accepted_body, accepted) = held.pop().expect("the second body is held");
-        let _ = accepted_body;
+        t.index_its_transaction();
         accepted.send(Ok(())).expect("accept");
         t.apply_results(1).await;
 
@@ -8594,14 +8642,25 @@ mod assignment_follow_tests {
         );
         let (accepted_state, _) = t.state(second);
         assert!(
-            !matches!(
-                accepted_state,
-                ChunkRequestState::Requested(..)
-                    | ChunkRequestState::Pending
-                    | ChunkRequestState::Delayed { .. }
-            ),
-            "the accepted bytes are kept: {accepted_state:?}"
+            matches!(accepted_state, ChunkRequestState::AwaitingDurability(..)),
+            "the accepted body is buffered for its indexed offset: {accepted_state:?}"
         );
+        {
+            use irys_types::partition_chunk_offset_ii;
+            use nodit::interval::ii;
+            let modules = t.inner.storage_modules.read().unwrap();
+            let sm = modules
+                .iter()
+                .find(|module| module.id == t.sm_id)
+                .expect("module");
+            sm.force_sync_pending_chunks()
+                .expect("flush the accepted chunk");
+            let stored = sm
+                .read_chunks(partition_chunk_offset_ii!(second.0, second.0))
+                .expect("read the accepted chunk");
+            let (bytes, _) = stored.get(&second).expect("the flushed chunk is readable");
+            assert_eq!(bytes, &accepted_body.bytes.0);
+        }
         for offset in siblings {
             let (state, in_ingress) = t.state(offset);
             assert!(
