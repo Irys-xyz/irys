@@ -802,6 +802,10 @@ pub enum DataSyncServiceMessage {
         /// Start of the attempt this body answered. A result for another
         /// start is ignored.
         requested_at: Instant,
+        /// Completion used the direct route, so this body has not been sent
+        /// to ingress yet. A result that no longer matches its request must
+        /// go there instead of writing a storage module.
+        direct: bool,
         result: Result<UnpackedChunk, DeliveryError>,
     },
     ChunkFailed {
@@ -925,6 +929,7 @@ impl DataSyncServiceInner {
                 peer_address: peer_addr,
                 attempt,
                 requested_at,
+                direct,
                 result,
             } => {
                 if let Err(e) = self.on_chunk_ingressed(
@@ -933,6 +938,7 @@ impl DataSyncServiceInner {
                     peer_addr,
                     attempt,
                     requested_at,
+                    direct,
                     result,
                 ) {
                     error!(
@@ -1401,6 +1407,7 @@ impl DataSyncServiceInner {
                         peer_address: peer_addr,
                         attempt,
                         requested_at,
+                        direct: matches!(route, DeliveryRoute::Direct { .. }),
                         result,
                     },
                 );
@@ -1476,19 +1483,16 @@ impl DataSyncServiceInner {
         orchestrator.on_ingressed_chunk_rejected(chunk_offset, peer_addr)
     }
 
-    /// Write bytes no current attempt owns. The newer request is left as it is.
-    fn store_unmatched_body(&self, storage_module_id: usize, unpacked: &UnpackedChunk) {
-        let Some(sm) =
-            storage_module_by_id(&self.storage_modules.read().unwrap(), storage_module_id)
-        else {
-            return;
-        };
-        if let Err(error) = sm.enqueue_ingress_batch(std::slice::from_ref(unpacked)) {
-            debug!(
-                storage_module.id = storage_module_id,
-                "unmatched data-sync body was not written: {error}"
-            );
-        }
+    /// A direct body no current attempt owns. Ingress writes it wherever the
+    /// bytes belong now, including after this module's orchestrator is gone.
+    /// No result comes back, and the replacement request is left as it is.
+    fn hand_unmatched_direct_body(&self, unpacked: UnpackedChunk) {
+        let senders = self.service_senders.clone();
+        self.runtime_handle.spawn(async move {
+            if let Err(error) = forward_chunk_to_ingress(&senders, unpacked).await {
+                debug!("untracked data-sync body was not accepted: {error}");
+            }
+        });
     }
 
     /// Apply the result for a body [`Self::on_chunk_completed`] handed off.
@@ -1505,9 +1509,15 @@ impl DataSyncServiceInner {
         peer_addr: IrysAddress,
         attempt: u64,
         requested_at: Instant,
+        direct: bool,
         result: Result<UnpackedChunk, DeliveryError>,
     ) -> eyre::Result<()> {
         let Some(orchestrator) = self.chunk_orchestrators.get(&storage_module_id) else {
+            // The delivery task already sent an ingress-route body. A direct
+            // body skipped that path, so it still has to reach ingress.
+            if direct && let Ok(unpacked) = result {
+                self.hand_unmatched_direct_body(unpacked);
+            }
             debug!(
                 storage_module.id = storage_module_id,
                 chunk.offset = %chunk_offset,
@@ -1518,10 +1528,11 @@ impl DataSyncServiceInner {
         let awaiting = orchestrator.body_awaiting_ingress(chunk_offset, peer_addr, requested_at);
         let live = awaiting && orchestrator.attempt_matches(chunk_offset, attempt);
         if !awaiting {
-            // A later dispatch owns this offset. Keep valid bytes and leave
-            // that dispatch alone.
-            if let Ok(unpacked) = result {
-                self.store_unmatched_body(storage_module_id, &unpacked);
+            // A later dispatch owns this offset. An ingress-route body was
+            // already sent. A direct body was not: send it now, and do not
+            // write the module from here. The replacement request stays as it is.
+            if direct && let Ok(unpacked) = result {
+                self.hand_unmatched_direct_body(unpacked);
             }
             debug!(
                 storage_module.id = storage_module_id,
@@ -3671,6 +3682,7 @@ mod peer_chunk_validation_tests {
     use crate::services::ServiceSenders;
     use irys_database::DatabaseProvider;
     use irys_database::DatabaseProviderTestExt as _;
+    use irys_database::db::DatabaseProviderCacheExt as _;
     use irys_domain::{BlockTree, ChunkType, PeerList, StorageModule, StorageModuleInfo};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::DataRoot;
@@ -3748,6 +3760,7 @@ mod peer_chunk_validation_tests {
             peer_address,
             attempt,
             requested_at,
+            direct,
             result,
         } = msg
         else {
@@ -3759,6 +3772,7 @@ mod peer_chunk_validation_tests {
             peer_address,
             attempt,
             requested_at,
+            direct,
             result,
         )
     }
@@ -4440,6 +4454,263 @@ mod peer_chunk_validation_tests {
         }
     }
 
+    /// A ThirtyDay fetch validates on the direct route. The module becomes
+    /// Submit, with a cache row for the same commitment, before that result is
+    /// applied. The body must take the Submit ingress path: the signer leaf is
+    /// written, and the replacement request keeps the slot it already holds.
+    #[tokio::test]
+    async fn a_held_direct_body_writes_the_submit_leaf_and_keeps_the_new_slot() {
+        let tmp = TempDirBuilder::new().with_tracing().build();
+        let config = Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
+        let storage_modules = Arc::new(RwLock::new(Vec::new()));
+        let sm = Arc::new(
+            StorageModule::new(
+                &StorageModuleInfo {
+                    id: 0,
+                    partition_assignment: Some(PartitionAssignment {
+                        ledger_id: Some(DataLedger::ThirtyDay.into()),
+                        slot_index: Some(0),
+                        miner_address: IrysAddress::from([1_u8; 20]),
+                        partition_hash: H256::random(),
+                        packing: irys_types::partition_packing::PartitionPacking::legacy(
+                            &config.consensus,
+                        ),
+                    }),
+                    submodules: vec![(partition_chunk_offset_ie!(0, 4), tmp.path().join("chunks"))],
+                },
+                &config,
+            )
+            .expect("storage module"),
+        );
+        sm.pack_with_zeros();
+        storage_modules.write().unwrap().push(Arc::clone(&sm));
+
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let tx = signer
+            .create_transaction(vec![3_u8; 32], H256::zero())
+            .expect("tx");
+        let tx = signer.sign_transaction(tx).expect("sign");
+        let chunk = tx.data_chunks().expect("chunk").remove(0);
+        let (_root, proofs) =
+            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        sm.index_transaction_data(
+            &tx.header,
+            &proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
+            0,
+        )
+        .expect("index tx");
+
+        let db = DatabaseProvider::for_testing(
+            &(tmp.path().join("db")),
+            &(tmp.path().join("db")).join("cache"),
+        )
+        .expect("db");
+        let geometry = config.data_tree_geometry();
+        let data_key = chunk.data_commitment(&geometry);
+        let ingress_address = config.irys_signer().address();
+        db.update_cache_eyre(|cache_tx| {
+            irys_database::cache_data_root(cache_tx, &tx.header, None, &geometry)?;
+            Ok(())
+        })
+        .expect("cache row");
+
+        let (service_senders, receivers) = ServiceSenders::new();
+        let mut data_sync_rx = receivers.data_sync;
+        let mut genesis = IrysBlockHeader::new_mock_header();
+        {
+            use irys_testing_utils::IrysBlockHeaderTestExt as _;
+            genesis.test_sign();
+        }
+        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
+        let block_tree_guard =
+            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
+        let block_index = irys_domain::BlockIndexReadGuard::new(
+            irys_domain::BlockIndex::new_for_testing(db.clone()),
+        );
+        let (_ingress_handle, _ingress_state) =
+            crate::chunk_ingress_service::ChunkIngressService::spawn_service(
+                db.clone(),
+                irys_domain::StorageModulesReadGuard::new(Arc::clone(&storage_modules)),
+                &block_tree_guard,
+                &block_index,
+                receivers.chunk_ingress,
+                &config,
+                &service_senders,
+                crate::chunk_ingress_service::IngressProofGenerationState::default(),
+                tokio::runtime::Handle::current(),
+                reth::tasks::TaskExecutor::test(),
+            );
+        let peer_list = PeerList::from_peers(
+            Vec::new(),
+            service_senders.peer_network.clone(),
+            &config,
+            tokio::sync::broadcast::channel(8).0,
+        )
+        .expect("peer list");
+        let mut inner = DataSyncServiceInner::new(
+            block_tree_guard,
+            storage_modules,
+            peer_list,
+            db.clone(),
+            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize))),
+            service_senders,
+            config.clone(),
+            tokio::runtime::Handle::current(),
+            irys_domain::ChainSyncState::new(false, false),
+        );
+
+        let offset = PartitionChunkOffset::from(0_u32);
+        let peer = IrysAddress::from([9_u8; 20]);
+        mark_requested(&mut inner, sm.id, offset, peer);
+        inner
+            .on_chunk_completed(
+                sm.id,
+                offset,
+                peer,
+                std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+                1,
+                ChunkFormat::Unpacked(chunk.clone()),
+            )
+            .expect("the ThirtyDay body starts direct validation");
+        let (msg, _span) = data_sync_rx.recv().await.expect("result").into_parts();
+        let DataSyncServiceMessage::ChunkIngressed {
+            storage_module_id,
+            chunk_offset,
+            peer_address,
+            attempt,
+            requested_at,
+            direct,
+            result,
+        } = msg
+        else {
+            panic!("expected ChunkIngressed");
+        };
+        assert!(
+            result.is_ok(),
+            "direct validation accepted the body: {result:?}"
+        );
+        let leaf_now = db
+            .view_cache_eyre(|cache_tx| {
+                Ok(irys_database::cached_ingress_chunk_root(
+                    cache_tx.inner(),
+                    data_key,
+                    ingress_address,
+                    chunk.tx_offset,
+                )?)
+            })
+            .expect("leaf read");
+        assert!(
+            leaf_now.is_none(),
+            "the direct route must not write the Submit leaf before the result is applied"
+        );
+
+        let mut assignment = sm.partition_assignment().expect("assignment");
+        assignment.ledger_id = Some(DataLedger::Submit.into());
+        sm.assign_partition(assignment, 1)
+            .expect("reassign to Submit");
+        inner
+            .handle_message(DataSyncServiceMessage::SyncPartitions)
+            .await
+            .expect("ledger change");
+        assert_eq!(
+            inner.chunk_orchestrators[&sm.id].ledger_id(),
+            u32::from(DataLedger::Submit),
+            "the module is Submit before the held body is applied"
+        );
+        let replacement_started = Instant::now();
+        let replacement_placement = inner.local_placement(sm.id, offset);
+        inner
+            .chunk_orchestrators
+            .get_mut(&sm.id)
+            .expect("rebuilt orchestrator")
+            .chunk_requests
+            .insert(
+                offset,
+                ChunkRequest {
+                    excluded: Default::default(),
+                    request_state: ChunkRequestState::Requested(peer, replacement_started),
+                    attempt_count: 1,
+                    retry_round: 0,
+                    ready_since: replacement_started,
+                    local_cache_miss: false,
+                    body_in_ingress: false,
+                    expected_placement: replacement_placement,
+                    fetch_api: None,
+                    attempt_id: Some(2),
+                },
+            );
+        {
+            let mut managers = inner.active_peer_bandwidth_managers.write().unwrap();
+            let manager = managers.entry(peer).or_insert_with(|| {
+                PeerBandwidthManager::new(
+                    &peer,
+                    &PeerListItem {
+                        mining_address: peer,
+                        ..Default::default()
+                    },
+                    &inner.config,
+                )
+            });
+            manager.on_chunk_request_started();
+            assert_eq!(manager.active_requests(), 1);
+        }
+
+        inner
+            .on_chunk_ingressed(
+                storage_module_id,
+                chunk_offset,
+                peer_address,
+                attempt,
+                requested_at,
+                direct,
+                result,
+            )
+            .expect("the held body is applied");
+
+        let request = &inner.chunk_orchestrators[&sm.id].chunk_requests[&offset];
+        assert!(
+            matches!(
+                request.request_state,
+                ChunkRequestState::Requested(addr, started)
+                    if addr == peer && started == replacement_started
+            ),
+            "the replacement request stays in flight: {:?}",
+            request.request_state
+        );
+        assert!(!request.body_in_ingress);
+        assert_eq!(request.attempt_id, Some(2));
+        assert_eq!(
+            inner.active_peer_bandwidth_managers.read().unwrap()[&peer].active_requests(),
+            1,
+            "the replacement keeps its slot"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut leaf = None;
+        while tokio::time::Instant::now() < deadline {
+            leaf = db
+                .view_cache_eyre(|cache_tx| {
+                    Ok(irys_database::cached_ingress_chunk_root(
+                        cache_tx.inner(),
+                        data_key,
+                        ingress_address,
+                        chunk.tx_offset,
+                    )?)
+                })
+                .expect("leaf read");
+            if leaf.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            leaf.is_some(),
+            "a direct body applied after the module becomes Submit must write the ingress leaf; pending module write is {}",
+            sm.is_data_write_pending_at(offset)
+        );
+    }
+
     /// Ingress can reject a fetched body because this node has no placement
     /// for it. Data sync requeues the offset as a local failure: it neither
     /// marks the requested offset stored nor gives the peer success credit.
@@ -4635,6 +4906,7 @@ mod peer_chunk_validation_tests {
             peer_address,
             attempt,
             requested_at,
+            direct,
             result,
         } = msg
         else {
@@ -4648,6 +4920,7 @@ mod peer_chunk_validation_tests {
                 peer_address,
                 attempt,
                 requested_at,
+                direct,
                 result,
             )
             .expect_err("the body is not stored");
@@ -4949,6 +5222,7 @@ mod peer_chunk_validation_tests {
             peer_address,
             attempt,
             requested_at,
+            direct,
             result,
         } = msg
         else {
@@ -4970,6 +5244,7 @@ mod peer_chunk_validation_tests {
             peer_address,
             attempt,
             requested_at,
+            direct,
             result,
         );
         DeliveryOutcome {
