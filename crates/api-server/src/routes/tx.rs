@@ -145,12 +145,30 @@ pub async fn get_tx_receipt(
     let query = query.into_inner();
     let chunk_range = parse_chunk_receipt_range(query.chunk_start, query.chunk_end)?;
     let ledger = DataLedger::from(query.ledger);
-    // Stored paths are read before the transaction tree. A missing path does
-    // not rebuild that tree.
+    // A missing ledger is reported before a missing path. The path read stays
+    // before the transaction tree, so a missing path does not rebuild that tree.
     let paths = match chunk_range {
         Some(range) => {
             let tx = lookup_data_tx_header(&state, tx_id).await?;
             reject_chunk_range_past_end(tx.data_size, &state.config.data_tree_geometry(), range)?;
+            let permit = admit_receipt_query(&state.receipt_query_admission)?;
+            let block_tree = state.block_tree.clone();
+            let db = state.db.clone();
+            let included = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                load_canonical_receipt_source(&block_tree, &db, ledger, tx_id)
+                    .map(|source| source.is_some())
+            })
+            .await
+            .map_err(|error| ApiError::Internal {
+                err: format!("receipt build task failed: {error}"),
+            })??;
+            if !included {
+                return Err(ApiError::ErrNoId {
+                    id: tx_id.to_string(),
+                    err: format!("transaction is not included in the {ledger:?} ledger"),
+                });
+            }
             Some((range, stored_chunk_paths(&state, &tx, range).await?))
         }
         None => None,
