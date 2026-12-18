@@ -91,39 +91,58 @@ macro_rules! impl_json_version_tagged_serde {
 
         impl<'de> serde::Deserialize<'de> for $enum_name {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-                if let serde_json::Value::Object(obj) = value {
-                    let mut version: Option<u8> = None;
-                    let mut fields = serde_json::Map::new();
-                    for (key, val) in obj {
-                        if key == "version" {
-                            version = Some(
-                                serde_json::from_value(val)
-                                    .map_err(serde::de::Error::custom)?,
-                            );
-                        } else {
-                            fields.insert(key, val);
+                struct __Visitor;
+
+                impl<'de> serde::de::Visitor<'de> for __Visitor {
+                    type Value = $enum_name;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        formatter.write_str(concat!("object for ", stringify!($enum_name)))
+                    }
+
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        // Walk the raw map. `serde_json::Value` would keep only the
+                        // last copy of a repeated key before this code can see it.
+                        let mut version: Option<u8> = None;
+                        let mut fields = serde_json::Map::new();
+                        while let Some(key) = map.next_key::<String>()? {
+                            if key == "version" {
+                                if version.is_some() {
+                                    return Err(serde::de::Error::custom(
+                                        "duplicate field `version`",
+                                    ));
+                                }
+                                version = Some(map.next_value()?);
+                            } else if fields.contains_key(&key) {
+                                return Err(serde::de::Error::custom(format!(
+                                    "duplicate field `{key}`"
+                                )));
+                            } else {
+                                let value: serde_json::Value = map.next_value()?;
+                                fields.insert(key, value);
+                            }
+                        }
+                        let inner_value = serde_json::Value::Object(fields);
+                        match version {
+                            $(
+                                Some($version) => {
+                                    let inner: $inner = serde_json::from_value(inner_value)
+                                        .map_err(serde::de::Error::custom)?;
+                                    Ok($enum_name::$variant(inner))
+                                }
+                            )+
+                            Some(v) => Err(serde::de::Error::custom(
+                                format!("unknown {} version: {}", stringify!($enum_name), v),
+                            )),
+                            None => Err(serde::de::Error::missing_field("version")),
                         }
                     }
-                    let inner_value = serde_json::Value::Object(fields);
-                    match version {
-                        $(
-                            Some($version) => {
-                                let inner: $inner = serde_json::from_value(inner_value)
-                                    .map_err(serde::de::Error::custom)?;
-                                Ok(Self::$variant(inner))
-                            }
-                        )+
-                        Some(v) => Err(serde::de::Error::custom(
-                            format!("unknown {} version: {}", stringify!($enum_name), v),
-                        )),
-                        None => Err(serde::de::Error::missing_field("version")),
-                    }
-                } else {
-                    Err(serde::de::Error::custom(
-                        concat!("expected object for ", stringify!($enum_name)),
-                    ))
                 }
+
+                deserializer.deserialize_map(__Visitor)
             }
         }
     };
