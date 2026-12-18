@@ -282,11 +282,20 @@ impl IrysApiClient {
                 if text.trim().is_empty() {
                     return Ok(JsonResponse::Empty);
                 }
-                let body: RESBODY = serde_json::from_str(text).map_err(|e| {
+                let body: RESBODY = serde_json::from_str(text).map_err(|error| {
+                    // The Display of a data error repeats the bad value. An
+                    // invalid enum can copy the whole body into the message.
+                    // Keep the category, the position, and one short preview.
+                    let category = match error.classify() {
+                        serde_json::error::Category::Io => "io",
+                        serde_json::error::Category::Syntax => "syntax",
+                        serde_json::error::Category::Data => "data",
+                        serde_json::error::Category::Eof => "eof",
+                    };
                     eyre::eyre!(
-                        "{}: Failed to parse JSON: {} - Response: {}",
-                        url,
-                        e,
+                        "{url}: Failed to parse JSON ({category}) at line {} column {} - Response: {}",
+                        error.line(),
+                        error.column(),
                         error_body_preview(text)
                     )
                 })?;
@@ -1116,6 +1125,32 @@ mod cap_tests {
             !msg.contains("TAIL_MARKER"),
             "parse error kept the tail: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_enum_error_does_not_repeat_the_value() {
+        let invalid = format!("{}TAIL_MARKER", "n".repeat(4_000));
+        let body = format!(r#"{{"status":"{invalid}"}}"#);
+        let port = spawn_response(http_response(200, &body));
+        let client = IrysApiClient::new(64 * 1024);
+        let err = client
+            .get_tx_receipt(
+                format!("127.0.0.1:{port}").parse().expect("addr"),
+                H256([0_u8; 32]),
+                irys_types::DataLedger::Submit,
+            )
+            .await
+            .expect_err("invalid status");
+        let msg = err.to_string();
+        assert!(
+            msg.len() <= ERROR_BODY_PREVIEW_BYTES + 400,
+            "full error is {} bytes",
+            msg.len()
+        );
+        assert!(!msg.contains("TAIL_MARKER"), "{msg}");
+        assert!(msg.contains("(data)"), "{msg}");
+        assert!(msg.contains("line "), "{msg}");
+        assert!(msg.contains("column "), "{msg}");
     }
 
     #[tokio::test]
