@@ -378,7 +378,7 @@ mod tests {
     use super::*;
     use crate::{
         ConsensusConfig, DataLedger, DataTransactionHeader, DataTransactionLedger, H256List,
-        irys::IrysSigner,
+        ToBase58 as _, irys::IrysSigner,
     };
     use irys_data_tree::{Geometry, TxRootTree};
 
@@ -1008,9 +1008,19 @@ mod tests {
         let json = serde_json::to_value(&fixture.receipt).unwrap();
         assert_eq!(json.as_object().unwrap().len(), 11);
         assert_eq!(json["status"], "pending");
-        assert!(json["blockHash"].is_string());
-        assert!(json["dataRoot"].is_string());
-        assert!(json["txPath"].is_string());
+        // RPC: blockHash and dataRoot are base58. txPath is unpadded base64url.
+        assert_eq!(
+            json["blockHash"],
+            fixture.receipt.block_hash.as_bytes().to_base58()
+        );
+        assert_eq!(
+            json["dataRoot"],
+            fixture.receipt.data_root.0.as_bytes().to_base58()
+        );
+        assert_eq!(
+            json["txPath"],
+            base64_url::encode(fixture.receipt.tx_path.as_slice())
+        );
         assert!(json["leafIndex"].is_number());
         assert!(json["leafCount"].is_number());
         assert_eq!(json["leafIndex"], 0);
