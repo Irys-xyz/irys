@@ -495,11 +495,6 @@ pub struct DataSyncServiceInner {
     /// slots across a completion turn it off.
     #[cfg(test)]
     refill_on_release: bool,
-    /// Runs after the disconnect path has read the peer list and before
-    /// reconciliation reads it again. A handshake can restore a miner in
-    /// that window.
-    #[cfg(test)]
-    between_peer_list_reads: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Re-arm `Blocked(MissingDataRootIndex)` when the local index looks ready.
@@ -780,11 +775,6 @@ pub enum DataSyncServiceMessage {
         storage_module_id: usize,
         chunk_offset: PartitionChunkOffset,
         peer_address: IrysAddress,
-        /// API the fetch was sent to.
-        api: std::net::SocketAddr,
-        /// Dispatch this body answers. A different attempt does not touch the
-        /// offset's current request.
-        attempt: u64,
         /// Packed from assignee ledger-offset fetch, or Unpacked from cache-backed
         /// data_commitment fetch (ingress-proof signers).
         chunk: ChunkFormat,
@@ -796,27 +786,15 @@ pub enum DataSyncServiceMessage {
         storage_module_id: usize,
         chunk_offset: PartitionChunkOffset,
         peer_address: IrysAddress,
-        /// Dispatch this result answers. A different attempt does not credit
-        /// or blame the peer that serves the address now.
-        attempt: u64,
         /// Start of the attempt this body answered. A result for another
-        /// start is ignored.
+        /// attempt is ignored.
         requested_at: Instant,
-        /// Completion used the direct route, so this body has not been sent
-        /// to ingress yet. A result that no longer matches its request must
-        /// go there instead of writing a storage module.
-        direct: bool,
         result: Result<UnpackedChunk, DeliveryError>,
     },
     ChunkFailed {
         storage_module_id: usize,
         chunk_offset: PartitionChunkOffset,
         peer_addr: IrysAddress,
-        /// API the fetch was sent to.
-        api: std::net::SocketAddr,
-        /// Dispatch this failure answers. A different attempt does not change
-        /// slots, exclusions, or peer health.
-        attempt: u64,
         failure_kind: ChunkFetchFailureKind,
     },
     GetActivePeersList(oneshot::Sender<Arc<RwLock<HashMap<IrysAddress, PeerBandwidthManager>>>>),
@@ -884,8 +862,6 @@ impl DataSyncServiceInner {
             max_delivered_bodies: MAX_DELIVERED_BODIES,
             #[cfg(test)]
             refill_on_release: true,
-            #[cfg(test)]
-            between_peer_list_reads: None,
         };
         data_sync.synchronize_peers_and_orchestrators();
         data_sync
@@ -903,17 +879,8 @@ impl DataSyncServiceInner {
                 storage_module_id,
                 chunk_offset,
                 peer_address: peer_addr,
-                api,
-                attempt,
                 chunk,
-            } => match self.on_chunk_completed(
-                storage_module_id,
-                chunk_offset,
-                peer_addr,
-                api,
-                attempt,
-                chunk,
-            ) {
+            } => match self.on_chunk_completed(storage_module_id, chunk_offset, peer_addr, chunk) {
                 Ok(true) => self.dispatch_after_release(),
                 Ok(false) => {}
                 Err(e) => error!(
@@ -927,18 +894,14 @@ impl DataSyncServiceInner {
                 storage_module_id,
                 chunk_offset,
                 peer_address: peer_addr,
-                attempt,
                 requested_at,
-                direct,
                 result,
             } => {
                 if let Err(e) = self.on_chunk_ingressed(
                     storage_module_id,
                     chunk_offset,
                     peer_addr,
-                    attempt,
                     requested_at,
-                    direct,
                     result,
                 ) {
                     error!(
@@ -956,30 +919,13 @@ impl DataSyncServiceInner {
                 storage_module_id,
                 chunk_offset,
                 peer_addr,
-                api: _api,
-                attempt,
                 failure_kind,
             } => {
-                let live = self
-                    .chunk_orchestrators
-                    .get(&storage_module_id)
-                    .is_some_and(|orchestrator| {
-                        orchestrator.attempt_matches(chunk_offset, attempt)
-                    });
-                if live {
-                    metrics::record_data_sync_chunk_failure();
-                }
+                metrics::record_data_sync_chunk_failure();
                 // A failure that matched a live request released its slot.
-                // A retired attempt did not, so it must not start another fetch.
-                match self.on_chunk_failed(
-                    storage_module_id,
-                    chunk_offset,
-                    peer_addr,
-                    attempt,
-                    failure_kind,
-                ) {
-                    Ok(()) if live => self.dispatch_after_release(),
-                    Ok(()) => {}
+                match self.on_chunk_failed(storage_module_id, chunk_offset, peer_addr, failure_kind)
+                {
+                    Ok(()) => self.dispatch_after_release(),
                     Err(e) => error!(
                         "Failed to handle chunk failure for storage_module {} chunk_offset {} from peer {}: {e:?}",
                         storage_module_id, chunk_offset, peer_addr
@@ -1295,27 +1241,14 @@ impl DataSyncServiceInner {
         }
     }
 
-    /// The live mining lookup for `peer` still names `api`.
-    ///
-    /// The bandwidth manager changes only when the peer event is applied. An
-    /// unmatched reply can arrive while that event is still queued, so the
-    /// peer list is the source for this check.
-    fn sender_endpoint_is_current(&self, peer: IrysAddress, api: std::net::SocketAddr) -> bool {
-        self.peer_list
-            .peer_by_mining_address(&peer)
-            .is_some_and(|item| item.address.api == api)
-    }
-
     /// A peer delivered a body. Release its slot now and carry the body
     /// through unpack, validation, and ingress in a spawned task, so the
     /// service loop keeps ticking and `dispatch_next` can refill the slot. The
     /// offset stays `Requested` until [`DataSyncServiceMessage::ChunkIngressed`].
     ///
     /// A body no request is waiting for (its orchestrator is gone, or the
-    /// offset was requeued) still goes to ingress when this sender is the
-    /// current endpoint for its miner. A retired endpoint is dropped. Ingress
-    /// writes a kept body to any module with a writeable offset. No result
-    /// comes back for it.
+    /// offset was requeued) still goes to ingress, which writes it to any
+    /// module with a writeable offset. No result comes back for it.
     #[tracing::instrument(level = "trace", skip_all, fields(
         chunk.storage_module_id = storage_module_id,
         chunk.offset = %chunk_offset,
@@ -1326,47 +1259,30 @@ impl DataSyncServiceInner {
         storage_module_id: usize,
         chunk_offset: PartitionChunkOffset,
         peer_addr: IrysAddress,
-        api: std::net::SocketAddr,
-        attempt: u64,
         chunk: ChunkFormat,
     ) -> eyre::Result<bool> {
-        let matched = self
-            .chunk_orchestrators
-            .get(&storage_module_id)
-            .is_some_and(|orchestrator| orchestrator.attempt_matches(chunk_offset, attempt));
-        // Every unmatched network body, including one whose orchestrator is
-        // gone, is kept only when this sender is still the endpoint for its
-        // own miner. A retired endpoint is dropped and takes no permit.
-        if !matched && !self.sender_endpoint_is_current(peer_addr, api) {
-            return Ok(false);
-        }
-        let tracked_request = if matched {
-            match self.chunk_orchestrators.get_mut(&storage_module_id) {
-                // Releases the peer slot. Validation and ingress can still reject
-                // the body; that path counts the failure without a second release.
-                Some(orchestrator) => {
-                    match orchestrator.on_chunk_fetched(chunk_offset, peer_addr) {
-                        Ok(record) => Some((
-                            record.start_time,
-                            orchestrator
-                                .chunk_requests
-                                .get(&chunk_offset)
-                                .and_then(|request| request.expected_placement),
-                        )),
-                        Err(error) => {
-                            debug!(
-                                storage_module.id = storage_module_id,
-                                chunk.offset = %chunk_offset,
-                                "no request is waiting for this body; handing it to ingress only: {error}"
-                            );
-                            None
-                        }
-                    }
+        let tracked_request = match self.chunk_orchestrators.get_mut(&storage_module_id) {
+            // Releases the peer slot. Validation and ingress can still reject
+            // the body; that path counts the failure without a second release.
+            Some(orchestrator) => match orchestrator.on_chunk_fetched(chunk_offset, peer_addr) {
+                Ok(record) => Some((
+                    record.start_time,
+                    orchestrator
+                        .chunk_requests
+                        .get(&chunk_offset)
+                        .and_then(|request| request.expected_placement),
+                )),
+                Err(error) => {
+                    debug!(
+                        storage_module.id = storage_module_id,
+                        chunk.offset = %chunk_offset,
+                        "no request is waiting for this body; handing it to ingress only: {error}"
+                    );
+                    None
                 }
-                None => None,
-            }
-        } else {
-            None
+            },
+            // The orchestrator was removed and released its slots.
+            None => None,
         };
 
         // A body no request waits for still goes to ingress, which writes it
@@ -1405,9 +1321,7 @@ impl DataSyncServiceInner {
                         storage_module_id,
                         chunk_offset,
                         peer_address: peer_addr,
-                        attempt,
                         requested_at,
-                        direct: matches!(route, DeliveryRoute::Direct { .. }),
                         result,
                     },
                 );
@@ -1483,36 +1397,6 @@ impl DataSyncServiceInner {
         orchestrator.on_ingressed_chunk_rejected(chunk_offset, peer_addr)
     }
 
-    /// A direct body no current attempt owns. Ingress writes it wherever the
-    /// bytes belong now, including after this module's orchestrator is gone.
-    /// No result comes back, and the replacement request is left as it is.
-    ///
-    /// The body is already unpacked. It still takes the untracked ingress
-    /// path: counted until the task ends, one shared permit, the overload
-    /// backoff, and the delivery timeout.
-    fn hand_unmatched_direct_body(&self, unpacked: UnpackedChunk) {
-        let pipeline = self.delivery.clone();
-        let held = HeldBody::new(&pipeline.held_bodies);
-        let chunk = ChunkFormat::Unpacked(unpacked);
-        self.runtime_handle.spawn(async move {
-            let result = settle_delivery(
-                process_delivered_body(
-                    chunk,
-                    DeliveryRoute::Ingress {
-                        expected_placement: None,
-                    },
-                    &pipeline,
-                ),
-                pipeline.timeout,
-            )
-            .await;
-            drop(held);
-            if let Err(error) = result {
-                debug!("untracked data-sync body was not accepted: {error}");
-            }
-        });
-    }
-
     /// Apply the result for a body [`Self::on_chunk_completed`] handed off.
     /// The peer slot was released there and is not touched again.
     #[tracing::instrument(level = "trace", skip_all, fields(
@@ -1525,17 +1409,10 @@ impl DataSyncServiceInner {
         storage_module_id: usize,
         chunk_offset: PartitionChunkOffset,
         peer_addr: IrysAddress,
-        attempt: u64,
         requested_at: Instant,
-        direct: bool,
         result: Result<UnpackedChunk, DeliveryError>,
     ) -> eyre::Result<()> {
         let Some(orchestrator) = self.chunk_orchestrators.get(&storage_module_id) else {
-            // The delivery task already sent an ingress-route body. A direct
-            // body skipped that path, so it still has to reach ingress.
-            if direct && let Ok(unpacked) = result {
-                self.hand_unmatched_direct_body(unpacked);
-            }
             debug!(
                 storage_module.id = storage_module_id,
                 chunk.offset = %chunk_offset,
@@ -1543,16 +1420,8 @@ impl DataSyncServiceInner {
             );
             return Ok(());
         };
-        let awaiting =
-            orchestrator.body_awaiting_ingress(chunk_offset, peer_addr, requested_at, attempt);
-        let live = awaiting && orchestrator.attempt_matches(chunk_offset, attempt);
-        if !awaiting {
-            // A later dispatch owns this offset. An ingress-route body was
-            // already sent. A direct body was not: send it now, and do not
-            // write the module from here. The replacement request stays as it is.
-            if direct && let Ok(unpacked) = result {
-                self.hand_unmatched_direct_body(unpacked);
-            }
+        if !orchestrator.body_awaiting_ingress(chunk_offset, peer_addr, requested_at) {
+            // A replaced orchestrator or a later dispatch owns this offset now.
             debug!(
                 storage_module.id = storage_module_id,
                 chunk.offset = %chunk_offset,
@@ -1561,9 +1430,6 @@ impl DataSyncServiceInner {
             );
             return Ok(());
         }
-        // `awaiting` without `live` is the body that was already in ingress
-        // when the attempt was retired. Its bytes are kept. The replacement
-        // is not credited, excluded, or charged a slot.
 
         let expected_placement = orchestrator
             .chunk_requests
@@ -1584,16 +1450,6 @@ impl DataSyncServiceInner {
         let unpacked_chunk = match result {
             Ok(unpacked) => unpacked,
             Err(error) => {
-                // The attempt was retired while this body was in ingress.
-                // Requeue the offset and leave the replacement's slots,
-                // exclusions, and health alone.
-                if !live {
-                    self.chunk_orchestrators
-                        .get_mut(&storage_module_id)
-                        .expect("orchestrator checked above")
-                        .requeue_retired_attempt(chunk_offset)?;
-                    return Ok(());
-                }
                 if error.is_peer_fault() {
                     self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
                 } else if matches!(error, DeliveryError::UnconfirmedPacking(_)) {
@@ -1632,13 +1488,6 @@ impl DataSyncServiceInner {
                 || unpacked_chunk.tx_offset != tx_offset
                 || unpacked_chunk.data_size != data_size)
         {
-            if !live {
-                self.chunk_orchestrators
-                    .get_mut(&storage_module_id)
-                    .expect("orchestrator checked above")
-                    .requeue_retired_attempt(chunk_offset)?;
-                return Ok(());
-            }
             self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
             return Err(eyre::eyre!(
                 "data sync rejected peer chunk at offset {chunk_offset}: fetched data_root {} tx_offset {} data_size {} does not match the requested data_root {data_root} tx_offset {tx_offset} data_size {data_size}",
@@ -1680,13 +1529,6 @@ impl DataSyncServiceInner {
         if let Some((delivered_commitment, placed_commitment, local_tx_offset)) =
             mismatched_placement
         {
-            if !live {
-                self.chunk_orchestrators
-                    .get_mut(&storage_module_id)
-                    .expect("orchestrator checked above")
-                    .requeue_retired_attempt(chunk_offset)?;
-                return Ok(());
-            }
             self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
             return Err(eyre::eyre!(
                 "data sync rejected peer chunk at offset {chunk_offset}: fetched data commitment {delivered_commitment} tx_offset {} does not match the local data commitment {placed_commitment} tx_offset {local_tx_offset}",
@@ -1694,11 +1536,10 @@ impl DataSyncServiceInner {
             ));
         }
 
-        // The body is accepted. A live attempt earns the success credit: its
-        // failure streak clears and its bytes count. A retired attempt keeps
-        // the bytes and does not credit whoever serves the address now.
+        // The body is accepted. Now the peer earns the success credit: its
+        // failure streak clears and its bytes count.
         metrics::record_data_sync_chunk_fetched();
-        if live && let Some(orchestrator) = self.chunk_orchestrators.get(&storage_module_id) {
+        if let Some(orchestrator) = self.chunk_orchestrators.get(&storage_module_id) {
             orchestrator.credit_accepted_delivery(peer_addr);
         }
 
@@ -1878,8 +1719,6 @@ impl DataSyncServiceInner {
         Ok(())
     }
 
-    /// A local write miss. A live attempt starts a new retry round. A retired
-    /// attempt keeps the exclusions and the round already in progress.
     fn requeue_requested(
         &mut self,
         storage_module_id: usize,
@@ -1888,17 +1727,15 @@ impl DataSyncServiceInner {
         let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) else {
             return Ok(());
         };
-        let retired = orchestrator
-            .chunk_requests
-            .get(&chunk_offset)
-            .and_then(|request| {
-                matches!(request.request_state, ChunkRequestState::Requested(..))
-                    .then_some(request.attempt_retired)
-            });
-        match retired {
-            Some(true) => orchestrator.requeue_retired_attempt(chunk_offset)?,
-            Some(false) => orchestrator.requeue_after_local_write_failure(chunk_offset)?,
-            None => {}
+        let requested = matches!(
+            orchestrator
+                .chunk_requests
+                .get(&chunk_offset)
+                .map(|request| &request.request_state),
+            Some(ChunkRequestState::Requested(..))
+        );
+        if requested {
+            orchestrator.requeue_after_local_write_failure(chunk_offset)?;
         }
         Ok(())
     }
@@ -1909,16 +1746,8 @@ impl DataSyncServiceInner {
         storage_module_id: usize,
         chunk_offset: PartitionChunkOffset,
         peer_addr: IrysAddress,
-        attempt: u64,
         failure_kind: ChunkFetchFailureKind,
     ) -> eyre::Result<()> {
-        let live = self
-            .chunk_orchestrators
-            .get(&storage_module_id)
-            .is_some_and(|orchestrator| orchestrator.attempt_matches(chunk_offset, attempt));
-        if !live {
-            return Ok(());
-        }
         if let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) {
             orchestrator.on_chunk_failed(chunk_offset, peer_addr, failure_kind)?;
 
@@ -1935,14 +1764,13 @@ impl DataSyncServiceInner {
     }
 
     fn handle_peer_disconnection(&mut self, peer_addr: IrysAddress) {
-        // This read and the one inside reconciliation are not one critical
-        // section. A handshake can restore the miner between them. Rows stay
-        // Requested so reconciliation can release each slot before it requeues.
-        // Moving them to Pending here would skip that release.
-        let _still_served = self.peer_list.peer_by_mining_address(&peer_addr);
-        #[cfg(test)]
-        if let Some(rejoin) = self.between_peer_list_reads.take() {
-            rejoin();
+        // Another peer can still serve this mining address. Excluding it
+        // would skip that peer on the next fetch.
+        let still_served = self.peer_list.peer_by_mining_address(&peer_addr).is_some();
+        if !still_served {
+            for orchestrator in self.chunk_orchestrators.values_mut() {
+                orchestrator.remove_peer(peer_addr);
+            }
         }
         self.update_orchestrator_peers();
     }
@@ -1950,13 +1778,8 @@ impl DataSyncServiceInner {
     /// Point each manager at the peer the mining lookup selects now.
     /// Drop a manager when no peer serves its address. An API change drops
     /// interval hints from the previous endpoint.
-    ///
-    /// Outstanding attempts are retired before a manager is removed, so their
-    /// slots release on that manager and not on whoever is inserted next.
     fn reconcile_bandwidth_managers(&mut self) {
         let mut forget: Vec<IrysAddress> = Vec::new();
-        let mut retarget: Vec<(IrysAddress, std::net::SocketAddr)> = Vec::new();
-        let mut removed: Vec<IrysAddress> = Vec::new();
         {
             let mut managers = self.active_peer_bandwidth_managers.write().unwrap();
             let miners: Vec<IrysAddress> = managers.keys().copied().collect();
@@ -1967,45 +1790,15 @@ impl DataSyncServiceInner {
                             continue;
                         };
                         if manager.peer_address.api != peer.address.api {
-                            retarget.push((miner, peer.address.api));
                             forget.push(miner);
                         }
                         manager.peer_address = peer.address;
                     }
                     None => {
-                        // Keep the manager until its fetches have released.
-                        removed.push(miner);
+                        managers.remove(&miner);
                         forget.push(miner);
                     }
                 }
-            }
-        }
-        // The new API does not inherit the old endpoint's failures, byte
-        // window, exclusions, or in-flight fetches. Slots for fetches already
-        // sent to the new API stay. The managers lock is not held here:
-        // retiring writes that same lock.
-        for (miner, new_api) in retarget {
-            if let Some(manager) = self
-                .active_peer_bandwidth_managers
-                .write()
-                .unwrap()
-                .get_mut(&miner)
-            {
-                manager.reset_endpoint_health();
-            }
-            for orchestrator in self.chunk_orchestrators.values_mut() {
-                orchestrator.retire_outstanding_attempts(miner, Some(new_api));
-            }
-        }
-        for miner in &removed {
-            for orchestrator in self.chunk_orchestrators.values_mut() {
-                orchestrator.retire_outstanding_attempts(*miner, None);
-            }
-        }
-        if !removed.is_empty() {
-            let mut managers = self.active_peer_bandwidth_managers.write().unwrap();
-            for miner in &removed {
-                managers.remove(miner);
             }
         }
         for miner in forget {
@@ -3705,7 +3498,6 @@ mod peer_chunk_validation_tests {
     use crate::services::ServiceSenders;
     use irys_database::DatabaseProvider;
     use irys_database::DatabaseProviderTestExt as _;
-    use irys_database::db::DatabaseProviderCacheExt as _;
     use irys_domain::{BlockTree, ChunkType, PeerList, StorageModule, StorageModuleInfo};
     use irys_testing_utils::TempDirBuilder;
     use irys_types::DataRoot;
@@ -3764,14 +3556,7 @@ mod peer_chunk_validation_tests {
         peer: IrysAddress,
         chunk: ChunkFormat,
     ) -> eyre::Result<()> {
-        inner.on_chunk_completed(
-            storage_module_id,
-            offset,
-            peer,
-            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-            1,
-            chunk,
-        )?;
+        inner.on_chunk_completed(storage_module_id, offset, peer, chunk)?;
         let (msg, _span) = data_sync_rx
             .recv()
             .await
@@ -3781,9 +3566,7 @@ mod peer_chunk_validation_tests {
             storage_module_id,
             chunk_offset,
             peer_address,
-            attempt,
             requested_at,
-            direct,
             result,
         } = msg
         else {
@@ -3793,9 +3576,7 @@ mod peer_chunk_validation_tests {
             storage_module_id,
             chunk_offset,
             peer_address,
-            attempt,
             requested_at,
-            direct,
             result,
         )
     }
@@ -3822,9 +3603,6 @@ mod peer_chunk_validation_tests {
                 local_cache_miss: false,
                 body_in_ingress: false,
                 expected_placement,
-                fetch_api: None,
-                attempt_id: Some(1),
-                attempt_retired: false,
             },
         );
     }
@@ -4478,264 +4256,6 @@ mod peer_chunk_validation_tests {
         }
     }
 
-    /// A ThirtyDay fetch validates on the direct route. The module becomes
-    /// Submit, with a cache row for the same commitment, before that result is
-    /// applied. The body must take the Submit ingress path: the signer leaf is
-    /// written, and the replacement request keeps the slot it already holds.
-    #[tokio::test]
-    async fn a_held_direct_body_writes_the_submit_leaf_and_keeps_the_new_slot() {
-        let tmp = TempDirBuilder::new().with_tracing().build();
-        let config = Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
-        let storage_modules = Arc::new(RwLock::new(Vec::new()));
-        let sm = Arc::new(
-            StorageModule::new(
-                &StorageModuleInfo {
-                    id: 0,
-                    partition_assignment: Some(PartitionAssignment {
-                        ledger_id: Some(DataLedger::ThirtyDay.into()),
-                        slot_index: Some(0),
-                        miner_address: IrysAddress::from([1_u8; 20]),
-                        partition_hash: H256::random(),
-                        packing: irys_types::partition_packing::PartitionPacking::legacy(
-                            &config.consensus,
-                        ),
-                    }),
-                    submodules: vec![(partition_chunk_offset_ie!(0, 4), tmp.path().join("chunks"))],
-                },
-                &config,
-            )
-            .expect("storage module"),
-        );
-        sm.pack_with_zeros();
-        storage_modules.write().unwrap().push(Arc::clone(&sm));
-
-        let signer = IrysSigner::random_signer(&config.consensus);
-        let tx = signer
-            .create_transaction(vec![3_u8; 32], H256::zero())
-            .expect("tx");
-        let tx = signer.sign_transaction(tx).expect("sign");
-        let chunk = tx.data_chunks().expect("chunk").remove(0);
-        let (_root, proofs) =
-            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
-        sm.index_transaction_data(
-            &tx.header,
-            &proofs[0].proof,
-            LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
-            0,
-        )
-        .expect("index tx");
-
-        let db = DatabaseProvider::for_testing(
-            &(tmp.path().join("db")),
-            &(tmp.path().join("db")).join("cache"),
-        )
-        .expect("db");
-        let geometry = config.data_tree_geometry();
-        let data_key = chunk.data_commitment(&geometry);
-        let ingress_address = config.irys_signer().address();
-        db.update_cache_eyre(|cache_tx| {
-            irys_database::cache_data_root(cache_tx, &tx.header, None, &geometry)?;
-            Ok(())
-        })
-        .expect("cache row");
-
-        let (service_senders, receivers) = ServiceSenders::new();
-        let mut data_sync_rx = receivers.data_sync;
-        let mut genesis = IrysBlockHeader::new_mock_header();
-        {
-            use irys_testing_utils::IrysBlockHeaderTestExt as _;
-            genesis.test_sign();
-        }
-        let block_tree = BlockTree::new(&genesis, config.consensus.clone());
-        let block_tree_guard =
-            irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
-        let block_index = irys_domain::BlockIndexReadGuard::new(
-            irys_domain::BlockIndex::new_for_testing(db.clone()),
-        );
-        let (_ingress_handle, _ingress_state) =
-            crate::chunk_ingress_service::ChunkIngressService::spawn_service(
-                db.clone(),
-                irys_domain::StorageModulesReadGuard::new(Arc::clone(&storage_modules)),
-                &block_tree_guard,
-                &block_index,
-                receivers.chunk_ingress,
-                &config,
-                &service_senders,
-                crate::chunk_ingress_service::IngressProofGenerationState::default(),
-                tokio::runtime::Handle::current(),
-                reth::tasks::TaskExecutor::test(),
-            );
-        let peer_list = PeerList::from_peers(
-            Vec::new(),
-            service_senders.peer_network.clone(),
-            &config,
-            tokio::sync::broadcast::channel(8).0,
-        )
-        .expect("peer list");
-        let mut inner = DataSyncServiceInner::new(
-            block_tree_guard,
-            storage_modules,
-            peer_list,
-            db.clone(),
-            Box::new(|ledger_id| Arc::new(MockChunkFetcher::new(ledger_id as usize))),
-            service_senders,
-            config.clone(),
-            tokio::runtime::Handle::current(),
-            irys_domain::ChainSyncState::new(false, false),
-        );
-
-        let offset = PartitionChunkOffset::from(0_u32);
-        let peer = IrysAddress::from([9_u8; 20]);
-        mark_requested(&mut inner, sm.id, offset, peer);
-        inner
-            .on_chunk_completed(
-                sm.id,
-                offset,
-                peer,
-                std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-                1,
-                ChunkFormat::Unpacked(chunk.clone()),
-            )
-            .expect("the ThirtyDay body starts direct validation");
-        let (msg, _span) = data_sync_rx.recv().await.expect("result").into_parts();
-        let DataSyncServiceMessage::ChunkIngressed {
-            storage_module_id,
-            chunk_offset,
-            peer_address,
-            attempt,
-            requested_at,
-            direct,
-            result,
-        } = msg
-        else {
-            panic!("expected ChunkIngressed");
-        };
-        assert!(
-            result.is_ok(),
-            "direct validation accepted the body: {result:?}"
-        );
-        let leaf_now = db
-            .view_cache_eyre(|cache_tx| {
-                Ok(irys_database::cached_ingress_chunk_root(
-                    cache_tx.inner(),
-                    data_key,
-                    ingress_address,
-                    chunk.tx_offset,
-                )?)
-            })
-            .expect("leaf read");
-        assert!(
-            leaf_now.is_none(),
-            "the direct route must not write the Submit leaf before the result is applied"
-        );
-
-        let mut assignment = sm.partition_assignment().expect("assignment");
-        assignment.ledger_id = Some(DataLedger::Submit.into());
-        sm.assign_partition(assignment, 1)
-            .expect("reassign to Submit");
-        inner
-            .handle_message(DataSyncServiceMessage::SyncPartitions)
-            .await
-            .expect("ledger change");
-        assert_eq!(
-            inner.chunk_orchestrators[&sm.id].ledger_id(),
-            u32::from(DataLedger::Submit),
-            "the module is Submit before the held body is applied"
-        );
-        let replacement_started = Instant::now();
-        let replacement_placement = inner.local_placement(sm.id, offset);
-        inner
-            .chunk_orchestrators
-            .get_mut(&sm.id)
-            .expect("rebuilt orchestrator")
-            .chunk_requests
-            .insert(
-                offset,
-                ChunkRequest {
-                    excluded: Default::default(),
-                    request_state: ChunkRequestState::Requested(peer, replacement_started),
-                    attempt_count: 1,
-                    retry_round: 0,
-                    ready_since: replacement_started,
-                    local_cache_miss: false,
-                    body_in_ingress: false,
-                    expected_placement: replacement_placement,
-                    fetch_api: None,
-                    attempt_id: Some(2),
-                    attempt_retired: false,
-                },
-            );
-        {
-            let mut managers = inner.active_peer_bandwidth_managers.write().unwrap();
-            let manager = managers.entry(peer).or_insert_with(|| {
-                PeerBandwidthManager::new(
-                    &peer,
-                    &PeerListItem {
-                        mining_address: peer,
-                        ..Default::default()
-                    },
-                    &inner.config,
-                )
-            });
-            manager.on_chunk_request_started();
-            assert_eq!(manager.active_requests(), 1);
-        }
-
-        inner
-            .on_chunk_ingressed(
-                storage_module_id,
-                chunk_offset,
-                peer_address,
-                attempt,
-                requested_at,
-                direct,
-                result,
-            )
-            .expect("the held body is applied");
-
-        let request = &inner.chunk_orchestrators[&sm.id].chunk_requests[&offset];
-        assert!(
-            matches!(
-                request.request_state,
-                ChunkRequestState::Requested(addr, started)
-                    if addr == peer && started == replacement_started
-            ),
-            "the replacement request stays in flight: {:?}",
-            request.request_state
-        );
-        assert!(!request.body_in_ingress);
-        assert_eq!(request.attempt_id, Some(2));
-        assert_eq!(
-            inner.active_peer_bandwidth_managers.read().unwrap()[&peer].active_requests(),
-            1,
-            "the replacement keeps its slot"
-        );
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let mut leaf = None;
-        while tokio::time::Instant::now() < deadline {
-            leaf = db
-                .view_cache_eyre(|cache_tx| {
-                    Ok(irys_database::cached_ingress_chunk_root(
-                        cache_tx.inner(),
-                        data_key,
-                        ingress_address,
-                        chunk.tx_offset,
-                    )?)
-                })
-                .expect("leaf read");
-            if leaf.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            leaf.is_some(),
-            "a direct body applied after the module becomes Submit must write the ingress leaf; pending module write is {}",
-            sm.is_data_write_pending_at(offset)
-        );
-    }
-
     /// Ingress can reject a fetched body because this node has no placement
     /// for it. Data sync requeues the offset as a local failure: it neither
     /// marks the requested offset stored nor gives the peer success credit.
@@ -4918,8 +4438,6 @@ mod peer_chunk_validation_tests {
                 h.sm.id,
                 offset,
                 peer,
-                std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-                1,
                 ChunkFormat::Unpacked(h.chunk.clone()),
             )
             .expect("completion");
@@ -4929,9 +4447,7 @@ mod peer_chunk_validation_tests {
             storage_module_id,
             chunk_offset,
             peer_address,
-            attempt,
             requested_at,
-            direct,
             result,
         } = msg
         else {
@@ -4943,9 +4459,7 @@ mod peer_chunk_validation_tests {
                 storage_module_id,
                 chunk_offset,
                 peer_address,
-                attempt,
                 requested_at,
-                direct,
                 result,
             )
             .expect_err("the body is not stored");
@@ -5226,14 +4740,7 @@ mod peer_chunk_validation_tests {
     ) -> DeliveryOutcome {
         harness
             .inner
-            .on_chunk_completed(
-                harness.sm.id,
-                harness.offset,
-                harness.peer,
-                std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-                1,
-                chunk,
-            )
+            .on_chunk_completed(harness.sm.id, harness.offset, harness.peer, chunk)
             .expect("the offset is requested");
         let (msg, _span) =
             tokio::time::timeout(Duration::from_secs(2), harness.data_sync_rx.recv())
@@ -5245,9 +4752,7 @@ mod peer_chunk_validation_tests {
             storage_module_id,
             chunk_offset,
             peer_address,
-            attempt,
             requested_at,
-            direct,
             result,
         } = msg
         else {
@@ -5267,9 +4772,7 @@ mod peer_chunk_validation_tests {
             storage_module_id,
             chunk_offset,
             peer_address,
-            attempt,
             requested_at,
-            direct,
             result,
         );
         DeliveryOutcome {
@@ -5588,8 +5091,6 @@ mod entropy_peer_sync_tests {
 #[cfg(test)]
 mod bandwidth_manager_reconcile_tests {
     use super::DataSyncServiceInner;
-    use super::chunk_orchestrator::{ChunkRequest, ChunkRequestState};
-    use super::peer_bandwidth_manager::PeerBandwidthManager;
     use crate::chunk_fetcher::{ChunkFetcherFactory, MockChunkFetcher};
     use crate::services::ServiceSenders;
     use irys_database::DatabaseProvider;
@@ -5602,7 +5103,6 @@ mod bandwidth_manager_reconcile_tests {
         partition::PartitionAssignment, partition_chunk_offset_ie,
     };
     use std::{
-        collections::HashMap,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         sync::{Arc, RwLock},
         time::{Duration, Instant},
@@ -5620,9 +5120,6 @@ mod bandwidth_manager_reconcile_tests {
         api_a: SocketAddr,
         api_b: SocketAddr,
         sm_id: usize,
-        ingress_rx: tokio::sync::mpsc::UnboundedReceiver<
-            irys_types::Traced<crate::chunk_ingress_service::ChunkIngressMessage>,
-        >,
         _tmp: irys_testing_utils::tempfile::TempDir,
     }
 
@@ -5669,8 +5166,7 @@ mod bandwidth_manager_reconcile_tests {
                 &(tmp.path().join("db")).join("cache"),
             )
             .expect("db");
-            let (service_senders, receivers) = ServiceSenders::new();
-            let ingress_rx = receivers.chunk_ingress;
+            let (service_senders, _receivers) = ServiceSenders::new();
             let peer_list = PeerList::from_peers(
                 Vec::new(),
                 service_senders.peer_network.clone(),
@@ -5745,24 +5241,7 @@ mod bandwidth_manager_reconcile_tests {
                 api_a,
                 api_b,
                 sm_id,
-                ingress_rx,
                 _tmp: tmp,
-            }
-        }
-
-        /// `Some` when ingress accepts a body within two seconds.
-        async fn ingress_body(&mut self) -> Option<irys_types::UnpackedChunk> {
-            let Ok(Some(traced)) =
-                tokio::time::timeout(Duration::from_secs(2), self.ingress_rx.recv()).await
-            else {
-                return None;
-            };
-            let (msg, _) = traced.into_parts();
-            match msg {
-                crate::chunk_ingress_service::ChunkIngressMessage::IngestChunk(chunk, ..) => {
-                    Some(chunk)
-                }
-                _ => None,
             }
         }
 
@@ -5793,9 +5272,6 @@ mod bandwidth_manager_reconcile_tests {
                     .get_mut(&offset)
                     .expect("queued offset")
                     .local_cache_miss = true;
-                // Select this offset. A retired fetch may already be waiting
-                // ahead of it, and this helper is asking for one offset.
-                orchestrator.promote_ready_for_test(offset);
                 orchestrator.dispatch_next()
             };
             if !started {
@@ -5809,62 +5285,6 @@ mod bandwidth_manager_reconcile_tests {
                 };
                 if let Some(api) = observed {
                     return Some(api);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return None;
-                }
-                tokio::task::yield_now().await;
-            }
-        }
-
-        /// Ready queue after retirement, as partition offsets.
-        fn queued_partition_offsets(&self) -> Vec<u32> {
-            self.inner.chunk_orchestrators[&self.sm_id]
-                .ready_offsets_for_test()
-                .into_iter()
-                .map(|offset| *offset)
-                .collect()
-        }
-
-        /// Track `partition_offset` as a ledger fetch. Does not move it ahead
-        /// of offsets retirement already queued.
-        fn queue_untracked(&mut self, partition_offset: u32) {
-            let offset = PartitionChunkOffset::from(partition_offset);
-            let orchestrator = self
-                .inner
-                .chunk_orchestrators
-                .get_mut(&self.sm_id)
-                .expect("orchestrator");
-            orchestrator.queue_pending_for_test(offset);
-            orchestrator
-                .chunk_requests
-                .get_mut(&offset)
-                .expect("queued offset")
-                .local_cache_miss = true;
-        }
-
-        /// `dispatch_next` with no promote. The logged ledger offset and API
-        /// are what the peer was asked for.
-        async fn dispatch_logged(&mut self) -> Option<(u32, SocketAddr)> {
-            let before = self.request_log.read().unwrap().len();
-            let started = self
-                .inner
-                .chunk_orchestrators
-                .get_mut(&self.sm_id)
-                .expect("orchestrator")
-                .dispatch_next();
-            if !started {
-                return None;
-            }
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                let observed = {
-                    let log = self.request_log.read().unwrap();
-                    (log.len() > before).then(|| log[before])
-                };
-                if let Some((ledger_offset, api)) = observed {
-                    let partition = u32::try_from(*ledger_offset).expect("partition offset");
-                    return Some((partition, api));
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return None;
@@ -5932,128 +5352,6 @@ mod bandwidth_manager_reconcile_tests {
             Some(shared.api_a),
             "the next fetch must use the peer that now serves the mining address"
         );
-    }
-
-    /// Breaks if an API change keeps the old endpoint's failures and exclusions,
-    /// or if that endpoint's late timeout still penalizes the new one.
-    #[tokio::test]
-    async fn retired_endpoint_timeout_does_not_penalize_the_new_api() {
-        let mut shared = SharedMining::open();
-        assert_eq!(shared.fetch(0).await, Some(shared.api_b));
-        let first_attempt = attempt_of(&shared, 0);
-        {
-            let mut managers = shared.inner.active_peer_bandwidth_managers.write().unwrap();
-            let manager = managers.get_mut(&shared.mining).expect("manager");
-            manager.on_chunk_request_started();
-            manager.on_chunk_request_failure();
-        }
-        {
-            let request = shared
-                .inner
-                .chunk_orchestrators
-                .get_mut(&shared.sm_id)
-                .expect("orchestrator")
-                .chunk_requests
-                .get_mut(&PartitionChunkOffset::from(0))
-                .expect("in-flight request");
-            request.excluded.insert(shared.mining);
-        }
-
-        let new_mining = IrysAddress::from([0x22; 20]);
-        let mut moved = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
-        moved.mining_address = new_mining;
-        shared.peer_list.add_or_update_peer(moved, true);
-        let updated = shared.peer_list.peer_by_id(&shared.peer_b).expect("moved");
-        shared
-            .inner
-            .on_peer_event(irys_domain::PeerEvent::PeerUpdated {
-                mining_addr: new_mining,
-                peer: updated,
-            });
-
-        {
-            let managers = shared.inner.active_peer_bandwidth_managers.read().unwrap();
-            let manager = managers.get(&shared.mining).expect("manager stays");
-            assert_eq!(manager.peer_address.api, shared.api_a);
-            assert_eq!(
-                manager.consecutive_failures(),
-                0,
-                "a new endpoint must not keep the old failure streak"
-            );
-            assert_eq!(
-                manager.health_score(),
-                1.0,
-                "a new endpoint must not keep the old health penalty"
-            );
-            assert_eq!(
-                manager.active_requests(),
-                0,
-                "the retired fetch must release its slot once"
-            );
-        }
-        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
-            [&PartitionChunkOffset::from(0)];
-        assert!(
-            !request.excluded.contains(&shared.mining),
-            "the new endpoint must not stay excluded"
-        );
-        assert!(
-            matches!(request.request_state, ChunkRequestState::Pending),
-            "the offset must be fetched again from the new endpoint"
-        );
-        assert_eq!(
-            shared.queued_partition_offsets(),
-            vec![0],
-            "retirement queues that offset once"
-        );
-
-        let (offset, api) = shared
-            .dispatch_logged()
-            .await
-            .expect("the retired offset is dispatched from the queue");
-        assert_eq!(offset, 0, "the logged offset is the retired one");
-        assert_eq!(api, shared.api_a, "the retry uses the new endpoint");
-        let retried = attempt_of(&shared, 0);
-        assert_ne!(retried, first_attempt, "the retry is a new attempt");
-        shared.queue_untracked(1);
-        let (sibling, sibling_api) = shared
-            .dispatch_logged()
-            .await
-            .expect("a second offset stays in flight for the stale reply");
-        assert_eq!((sibling, sibling_api), (1, shared.api_a));
-
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkFailed {
-                storage_module_id: shared.sm_id,
-                chunk_offset: PartitionChunkOffset::from(0),
-                peer_addr: shared.mining,
-                api: shared.api_b,
-                attempt: first_attempt,
-                failure_kind: crate::chunk_fetcher::ChunkFetchFailureKind::Timeout,
-            })
-            .await
-            .expect("a retired timeout is ignored");
-
-        let managers = shared.inner.active_peer_bandwidth_managers.read().unwrap();
-        let manager = managers.get(&shared.mining).expect("manager");
-        assert_eq!(manager.consecutive_failures(), 0);
-        assert_eq!(
-            manager.active_requests(),
-            2,
-            "a retired timeout must not release the new endpoint's slots"
-        );
-        drop(managers);
-        for offset in [0_u32, 1] {
-            let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
-                [&PartitionChunkOffset::from(offset)];
-            assert!(!request.excluded.contains(&shared.mining));
-            assert!(
-                matches!(request.request_state, ChunkRequestState::Requested(..)),
-                "offset {offset} stays in flight: {:?}",
-                request.request_state
-            );
-        }
     }
 
     /// Breaks if a mining-key change only refreshes managers that already
@@ -6210,1136 +5508,6 @@ mod bandwidth_manager_reconcile_tests {
             shared.fetch(1).await,
             Some(new_api),
             "the next fetch must use the peer's current API"
-        );
-    }
-
-    fn one_valid_chunk(config: &Config) -> irys_types::UnpackedChunk {
-        let signer = irys_types::irys::IrysSigner::random_signer(&config.consensus);
-        let data = vec![7_u8; usize::try_from(config.consensus.chunk_size).expect("chunk size")];
-        signer
-            .create_transaction(data, H256::zero())
-            .expect("one-chunk transaction")
-            .data_chunks()
-            .expect("chunks")
-            .remove(0)
-    }
-
-    /// B leaves the mining address, so A becomes the lookup and the manager
-    /// follows A's API.
-    fn give_lookup_to_a(shared: &mut SharedMining) {
-        let moved_to = IrysAddress::from([0x22; 20]);
-        let mut moved = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
-        moved.mining_address = moved_to;
-        shared.peer_list.add_or_update_peer(moved.clone(), true);
-        shared
-            .inner
-            .on_peer_event(irys_domain::PeerEvent::PeerUpdated {
-                mining_addr: moved_to,
-                peer: moved,
-            });
-    }
-
-    /// B takes the mining address back. Its later `last_seen` wins the lookup.
-    fn give_lookup_back_to_b(shared: &mut SharedMining) {
-        let mut peer_b = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
-        peer_b.mining_address = shared.mining;
-        peer_b.last_seen = 3;
-        shared.peer_list.add_or_update_peer(peer_b.clone(), true);
-        shared
-            .inner
-            .on_peer_event(irys_domain::PeerEvent::PeerUpdated {
-                mining_addr: shared.mining,
-                peer: peer_b,
-            });
-    }
-
-    fn attempt_of(shared: &SharedMining, offset: u32) -> u64 {
-        shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
-            [&PartitionChunkOffset::from(offset)]
-            .attempt_id
-            .expect("the fetch was dispatched")
-    }
-
-    fn manager(
-        shared: &SharedMining,
-    ) -> std::sync::RwLockReadGuard<'_, HashMap<IrysAddress, PeerBandwidthManager>> {
-        shared
-            .inner
-            .active_peer_bandwidth_managers
-            .read()
-            .expect("peer bandwidth lock")
-    }
-
-    /// Breaks if a retarget keeps the previous endpoint's byte window. The
-    /// new API would then open at the concurrency ceiling before it delivers
-    /// anything.
-    #[tokio::test]
-    async fn retarget_starts_the_new_endpoint_at_the_fresh_allowance() {
-        let mut shared = SharedMining::open();
-        assert_eq!(shared.fetch(0).await, Some(shared.api_b));
-        {
-            let mut managers = shared.inner.active_peer_bandwidth_managers.write().unwrap();
-            let peer = managers.get_mut(&shared.mining).expect("manager");
-            peer.seed_previous_endpoint_throughput();
-            assert!(
-                peer.short_term_bandwidth_bps() > 0,
-                "the seeded bytes must sit inside the short window"
-            );
-            assert!(
-                peer.health_score() < 1.0,
-                "the slow sample must lower health, got {}",
-                peer.health_score()
-            );
-            assert!(
-                peer.available_concurrency() > 20,
-                "seeded throughput must raise the allowance above the fresh baseline, got {}",
-                peer.available_concurrency()
-            );
-        }
-
-        give_lookup_to_a(&mut shared);
-
-        let managers = manager(&shared);
-        let peer = managers.get(&shared.mining).expect("manager stays");
-        assert_eq!(peer.peer_address.api, shared.api_a);
-        assert_eq!(
-            peer.active_requests(),
-            0,
-            "the retired fetch releases its slot"
-        );
-        assert_eq!(
-            peer.available_concurrency(),
-            20,
-            "a new endpoint starts at the fresh allowance"
-        );
-        assert_eq!(peer.short_term_bandwidth_bps(), 0);
-        assert_eq!(peer.health_score(), 1.0);
-    }
-
-    /// Breaks if clearing the stored API lets a body from the endpoint that
-    /// left reach ingress.
-    #[tokio::test]
-    async fn a_body_from_the_retired_endpoint_does_not_reach_ingress() {
-        let mut shared = SharedMining::open();
-        assert_eq!(shared.fetch(0).await, Some(shared.api_b));
-        let first_attempt = attempt_of(&shared, 0);
-        give_lookup_to_a(&mut shared);
-        let chunk = one_valid_chunk(&shared.inner.config);
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
-                storage_module_id: shared.sm_id,
-                chunk_offset: PartitionChunkOffset::from(0),
-                peer_address: shared.mining,
-                api: shared.api_b,
-                attempt: first_attempt,
-                chunk: irys_types::ChunkFormat::Unpacked(chunk),
-            })
-            .await
-            .expect("completion");
-
-        assert!(
-            shared.ingress_body().await.is_none(),
-            "a body from the endpoint that left must not reach ingress"
-        );
-    }
-
-    /// The module has left the ledger, so no orchestrator owns the offset.
-    /// A body still has to come from the sender's current endpoint. The
-    /// endpoint that left must not take a delivery permit.
-    #[tokio::test]
-    async fn an_unmatched_body_checks_the_sender_after_the_orchestrator_is_gone() {
-        let mut shared = SharedMining::open();
-        give_lookup_to_a(&mut shared);
-        {
-            let modules = shared.inner.storage_modules.read().unwrap();
-            let sm = modules
-                .iter()
-                .find(|module| module.id == shared.sm_id)
-                .expect("module");
-            let mut assignment = sm.partition_assignment().expect("assignment");
-            assignment.ledger_id = None;
-            assignment.slot_index = None;
-            sm.assign_partition(assignment, 0).expect("capacity");
-        }
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::SyncPartitions)
-            .await
-            .expect("capacity sync");
-        assert!(
-            !shared.inner.chunk_orchestrators.contains_key(&shared.sm_id),
-            "capacity drops the orchestrator"
-        );
-        assert_eq!(
-            manager(&shared)
-                .get(&shared.mining)
-                .expect("manager")
-                .peer_address
-                .api,
-            shared.api_a,
-            "the sender's current endpoint is A's API"
-        );
-
-        let permits = shared.inner.delivery.ingress_permits.available_permits();
-        let retired = one_valid_chunk(&shared.inner.config);
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
-                storage_module_id: shared.sm_id,
-                chunk_offset: PartitionChunkOffset::from(0),
-                peer_address: shared.mining,
-                api: shared.api_b,
-                attempt: 1,
-                chunk: irys_types::ChunkFormat::Unpacked(retired),
-            })
-            .await
-            .expect("retired completion");
-        assert!(
-            shared.ingress_body().await.is_none(),
-            "a retired sender must not reach ingress after the orchestrator is gone"
-        );
-        assert_eq!(
-            shared.inner.delivery.ingress_permits.available_permits(),
-            permits,
-            "a retired sender must not take a delivery permit"
-        );
-
-        let current = one_valid_chunk(&shared.inner.config);
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
-                storage_module_id: shared.sm_id,
-                chunk_offset: PartitionChunkOffset::from(0),
-                peer_address: shared.mining,
-                api: shared.api_a,
-                attempt: 2,
-                chunk: irys_types::ChunkFormat::Unpacked(current.clone()),
-            })
-            .await
-            .expect("current completion");
-        let received = shared
-            .ingress_body()
-            .await
-            .expect("the current sender still reaches ingress");
-        assert_eq!(received, current);
-        assert_eq!(
-            shared.inner.delivery.ingress_permits.available_permits(),
-            permits - 1,
-            "the current sender's body holds one delivery permit"
-        );
-    }
-
-    /// The module is capacity, so the reply is unmatched. The manager is left
-    /// as it was: `SyncPartitions` already ran.
-    async fn move_to_capacity(shared: &mut SharedMining) {
-        {
-            let modules = shared.inner.storage_modules.read().unwrap();
-            let sm = modules
-                .iter()
-                .find(|module| module.id == shared.sm_id)
-                .expect("module");
-            let mut assignment = sm.partition_assignment().expect("assignment");
-            assignment.ledger_id = None;
-            assignment.slot_index = None;
-            sm.assign_partition(assignment, 0).expect("capacity");
-        }
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::SyncPartitions)
-            .await
-            .expect("capacity sync");
-        assert!(
-            !shared.inner.chunk_orchestrators.contains_key(&shared.sm_id),
-            "capacity drops the orchestrator"
-        );
-    }
-
-    /// Change who owns the mining lookup. Do not tell the service. A handshake
-    /// past the cooldown queues `PeerUpdated`; the manager stays on the old API
-    /// until that event is applied.
-    fn retarget_lookup_without_the_peer_event(shared: &mut SharedMining, owner_is_b: bool) {
-        let mut peer_b = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
-        if owner_is_b {
-            peer_b.mining_address = shared.mining;
-        } else {
-            peer_b.mining_address = IrysAddress::from([0x22; 20]);
-        }
-        // Past the handshake cooldown, so the peer list queues `PeerUpdated`.
-        peer_b.last_seen = 6_000;
-        shared.peer_list.add_or_update_peer(peer_b, true);
-    }
-
-    /// Breaks if an unmatched reply trusts the bandwidth manager while the
-    /// mining-lookup event is still queued. One direction keeps the sender
-    /// that the lookup just restored. The other drops the endpoint that left.
-    #[tokio::test]
-    async fn an_unmatched_reply_uses_the_live_mining_lookup_while_the_peer_event_is_queued() {
-        let mut returned = SharedMining::open();
-        give_lookup_to_a(&mut returned);
-        move_to_capacity(&mut returned).await;
-        let mut queued = returned.peer_list.subscribe_to_peer_events();
-        retarget_lookup_without_the_peer_event(&mut returned, true);
-        assert!(
-            queued.try_recv().is_ok(),
-            "the lookup change is still queued"
-        );
-        assert_eq!(
-            manager(&returned)
-                .get(&returned.mining)
-                .expect("manager")
-                .peer_address
-                .api,
-            returned.api_a,
-            "the manager still names the previous endpoint"
-        );
-        assert_eq!(
-            returned
-                .peer_list
-                .peer_by_mining_address(&returned.mining)
-                .expect("lookup")
-                .address
-                .api,
-            returned.api_b,
-            "the live lookup is B again"
-        );
-        let permits = returned.inner.delivery.ingress_permits.available_permits();
-        let restored = one_valid_chunk(&returned.inner.config);
-        returned
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
-                storage_module_id: returned.sm_id,
-                chunk_offset: PartitionChunkOffset::from(0),
-                peer_address: returned.mining,
-                api: returned.api_b,
-                attempt: 1,
-                chunk: irys_types::ChunkFormat::Unpacked(restored.clone()),
-            })
-            .await
-            .expect("restored completion");
-        let received = returned
-            .ingress_body()
-            .await
-            .expect("the restored lookup still reaches ingress");
-        assert_eq!(received, restored);
-        assert_eq!(
-            returned.inner.delivery.ingress_permits.available_permits(),
-            permits - 1,
-            "the restored sender holds one delivery permit"
-        );
-
-        let mut departed = SharedMining::open();
-        move_to_capacity(&mut departed).await;
-        let mut queued = departed.peer_list.subscribe_to_peer_events();
-        retarget_lookup_without_the_peer_event(&mut departed, false);
-        assert!(
-            queued.try_recv().is_ok(),
-            "the lookup change is still queued"
-        );
-        assert_eq!(
-            manager(&departed)
-                .get(&departed.mining)
-                .expect("manager")
-                .peer_address
-                .api,
-            departed.api_b,
-            "the manager still names the endpoint that left"
-        );
-        assert_eq!(
-            departed
-                .peer_list
-                .peer_by_mining_address(&departed.mining)
-                .expect("lookup")
-                .address
-                .api,
-            departed.api_a,
-            "the live lookup is A"
-        );
-        let permits = departed.inner.delivery.ingress_permits.available_permits();
-        let left = one_valid_chunk(&departed.inner.config);
-        departed
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
-                storage_module_id: departed.sm_id,
-                chunk_offset: PartitionChunkOffset::from(0),
-                peer_address: departed.mining,
-                api: departed.api_b,
-                attempt: 1,
-                chunk: irys_types::ChunkFormat::Unpacked(left),
-            })
-            .await
-            .expect("departed completion");
-        assert!(
-            departed.ingress_body().await.is_none(),
-            "an endpoint the lookup has left must not reach ingress"
-        );
-        assert_eq!(
-            departed.inner.delivery.ingress_permits.available_permits(),
-            permits,
-            "an endpoint the lookup has left must not take a delivery permit"
-        );
-    }
-
-    /// Breaks if the first request to B matches again after A and then B.
-    /// Offset 1 stays in flight so the stale timeout must not free that slot
-    /// either.
-    #[tokio::test]
-    async fn returning_to_an_api_does_not_match_the_earlier_attempt() {
-        let mut shared = SharedMining::open();
-        assert_eq!(shared.fetch(0).await, Some(shared.api_b));
-        assert_eq!(shared.fetch(1).await, Some(shared.api_b));
-        let first_attempt = attempt_of(&shared, 0);
-        let sibling_attempt = attempt_of(&shared, 1);
-        give_lookup_to_a(&mut shared);
-        assert_eq!(
-            shared.queued_partition_offsets(),
-            vec![1, 0],
-            "Submit retirement queues one entry per offset, high to low"
-        );
-        give_lookup_back_to_b(&mut shared);
-        assert_eq!(
-            shared.queued_partition_offsets(),
-            vec![1, 0],
-            "giving the lookup back does not rebuild the queue"
-        );
-        let (first_offset, first_api) = shared
-            .dispatch_logged()
-            .await
-            .expect("the first retired offset is dispatched");
-        let (second_offset, second_api) = shared
-            .dispatch_logged()
-            .await
-            .expect("the second retired offset is dispatched");
-        assert_eq!(
-            (first_offset, first_api, second_offset, second_api),
-            (1, shared.api_b, 0, shared.api_b),
-            "dispatch follows the queue and the current API"
-        );
-        assert_ne!(attempt_of(&shared, 0), first_attempt);
-        assert_ne!(attempt_of(&shared, 1), sibling_attempt);
-        {
-            let managers = manager(&shared);
-            let peer = managers.get(&shared.mining).expect("manager");
-            assert_eq!(peer.peer_address.api, shared.api_b);
-            assert_eq!(peer.active_requests(), 2, "both new fetches hold a slot");
-        }
-
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkFailed {
-                storage_module_id: shared.sm_id,
-                chunk_offset: PartitionChunkOffset::from(0),
-                peer_addr: shared.mining,
-                api: shared.api_b,
-                attempt: first_attempt,
-                failure_kind: crate::chunk_fetcher::ChunkFetchFailureKind::Timeout,
-            })
-            .await
-            .expect("stale timeout");
-
-        {
-            let managers = manager(&shared);
-            let peer = managers.get(&shared.mining).expect("manager");
-            assert_eq!(
-                peer.active_requests(),
-                2,
-                "the earlier attempt must not free the slot the new attempt holds"
-            );
-            assert_eq!(peer.consecutive_failures(), 0);
-        }
-        for offset in [0_u32, 1] {
-            let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
-                [&PartitionChunkOffset::from(offset)];
-            assert!(
-                matches!(request.request_state, ChunkRequestState::Requested(..)),
-                "offset {offset} must stay in flight: {:?}",
-                request.request_state
-            );
-            assert!(
-                !request.excluded.contains(&shared.mining),
-                "offset {offset} must not exclude the miner"
-            );
-        }
-
-        // Same miner and the same API as the new fetch. Only the attempt id
-        // separates this body from the request that is in flight.
-        let replay = one_valid_chunk(&shared.inner.config);
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
-                storage_module_id: shared.sm_id,
-                chunk_offset: PartitionChunkOffset::from(0),
-                peer_address: shared.mining,
-                api: shared.api_b,
-                attempt: first_attempt,
-                chunk: irys_types::ChunkFormat::Unpacked(replay),
-            })
-            .await
-            .expect("old success");
-
-        let managers = manager(&shared);
-        let peer = managers.get(&shared.mining).expect("manager");
-        assert_eq!(
-            peer.active_requests(),
-            2,
-            "an old success must not free either live slot"
-        );
-        drop(managers);
-        for offset in [0_u32, 1] {
-            let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
-                [&PartitionChunkOffset::from(offset)];
-            assert!(
-                matches!(request.request_state, ChunkRequestState::Requested(..)),
-                "offset {offset} stays in flight after the old success: {:?}",
-                request.request_state
-            );
-            assert!(
-                !request.body_in_ingress,
-                "the new request at {offset} is not carrying the old body"
-            );
-        }
-    }
-
-    /// Breaks if removing the last owner drops the manager but leaves the
-    /// fetch live. A later peer's slot is then charged for that timeout.
-    #[tokio::test]
-    async fn removing_the_manager_does_not_charge_the_peer_that_returns() {
-        let mut shared = SharedMining::open();
-        assert_eq!(shared.fetch(0).await, Some(shared.api_b));
-        let first_attempt = attempt_of(&shared, 0);
-        let elsewhere_a = IrysAddress::from([0x31; 20]);
-        let elsewhere_b = IrysAddress::from([0x32; 20]);
-        for (peer_id, mining) in [(shared.peer_a, elsewhere_a), (shared.peer_b, elsewhere_b)] {
-            let mut peer = shared.peer_list.peer_by_id(&peer_id).expect("peer");
-            peer.mining_address = mining;
-            shared.peer_list.add_or_update_peer(peer, true);
-        }
-        assert!(
-            shared
-                .peer_list
-                .peer_by_mining_address(&shared.mining)
-                .is_none(),
-            "nobody serves the mining address"
-        );
-        shared.inner.update_orchestrator_peers();
-        assert!(
-            manager(&shared).get(&shared.mining).is_none(),
-            "the manager is gone with its last owner"
-        );
-        assert!(
-            matches!(
-                shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
-                    [&PartitionChunkOffset::from(0)]
-                    .request_state,
-                ChunkRequestState::Pending
-            ),
-            "removing the manager requeues its fetch"
-        );
-        assert_eq!(
-            shared.queued_partition_offsets(),
-            vec![0],
-            "retirement queues that offset once"
-        );
-
-        let mut peer_a = shared.peer_list.peer_by_id(&shared.peer_a).expect("peer a");
-        peer_a.mining_address = shared.mining;
-        peer_a.last_seen = 4;
-        shared.peer_list.add_or_update_peer(peer_a.clone(), true);
-        shared
-            .inner
-            .on_peer_event(irys_domain::PeerEvent::PeerUpdated {
-                mining_addr: shared.mining,
-                peer: peer_a,
-            });
-        let (offset, api) = shared
-            .dispatch_logged()
-            .await
-            .expect("the retired offset is dispatched from the queue");
-        assert_eq!(
-            (offset, api),
-            (0, shared.api_a),
-            "the returning peer fetches the retired offset on its own API"
-        );
-        assert_ne!(attempt_of(&shared, 0), first_attempt);
-        shared.queue_untracked(1);
-        let (sibling, sibling_api) = shared
-            .dispatch_logged()
-            .await
-            .expect("a second offset stays in flight for the stale reply");
-        assert_eq!((sibling, sibling_api), (1, shared.api_a));
-        {
-            let managers = manager(&shared);
-            let peer = managers.get(&shared.mining).expect("replacement manager");
-            assert_eq!(peer.active_requests(), 2);
-        }
-
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkFailed {
-                storage_module_id: shared.sm_id,
-                chunk_offset: PartitionChunkOffset::from(0),
-                peer_addr: shared.mining,
-                api: shared.api_b,
-                attempt: first_attempt,
-                failure_kind: crate::chunk_fetcher::ChunkFetchFailureKind::Timeout,
-            })
-            .await
-            .expect("late timeout");
-
-        let managers = manager(&shared);
-        let peer = managers.get(&shared.mining).expect("replacement manager");
-        assert_eq!(
-            peer.active_requests(),
-            2,
-            "the removed manager's timeout must not free the new peer's slots"
-        );
-        assert_eq!(peer.consecutive_failures(), 0);
-        drop(managers);
-        for offset in [0_u32, 1] {
-            let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
-                [&PartitionChunkOffset::from(offset)];
-            assert!(
-                matches!(request.request_state, ChunkRequestState::Requested(..)),
-                "offset {offset} stays in flight: {:?}",
-                request.request_state
-            );
-            assert!(!request.excluded.contains(&shared.mining));
-        }
-    }
-
-    /// Breaks if a body is dropped because the offset's current API belongs
-    /// to another miner. The sender is still the endpoint for its own miner,
-    /// so the bytes go to ingress and the other miner's request stays put.
-    #[tokio::test]
-    async fn a_current_sender_still_reaches_ingress_when_another_miner_owns_the_offset() {
-        let mut shared = SharedMining::open();
-        let miner_c = IrysAddress::from([0xC3; 20]);
-        let api_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 3, 0, 3)), 19003);
-        let peer_c = peer_item(IrysPeerId::from([0xC4; 20]), miner_c, api_c, 1);
-        {
-            let mut managers = shared.inner.active_peer_bandwidth_managers.write().unwrap();
-            let mut created = PeerBandwidthManager::new(&miner_c, &peer_c, &shared.inner.config);
-            created.on_chunk_request_started();
-            managers.insert(miner_c, created);
-        }
-        let offset = PartitionChunkOffset::from(0_u32);
-        shared
-            .inner
-            .chunk_orchestrators
-            .get_mut(&shared.sm_id)
-            .expect("orchestrator")
-            .chunk_requests
-            .insert(
-                offset,
-                ChunkRequest {
-                    excluded: Default::default(),
-                    request_state: ChunkRequestState::Requested(miner_c, Instant::now()),
-                    attempt_count: 1,
-                    retry_round: 0,
-                    ready_since: Instant::now(),
-                    local_cache_miss: true,
-                    body_in_ingress: false,
-                    expected_placement: None,
-                    fetch_api: Some(api_c),
-                    attempt_id: Some(1),
-                    attempt_retired: false,
-                },
-            );
-        let chunk = one_valid_chunk(&shared.inner.config);
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
-                storage_module_id: shared.sm_id,
-                chunk_offset: offset,
-                peer_address: shared.mining,
-                api: shared.api_b,
-                attempt: 2,
-                chunk: irys_types::ChunkFormat::Unpacked(chunk.clone()),
-            })
-            .await
-            .expect("completion");
-
-        let received = shared
-            .ingress_body()
-            .await
-            .expect("the current sender's body reaches ingress");
-        assert_eq!(received, chunk);
-        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&offset];
-        assert!(
-            matches!(request.request_state, ChunkRequestState::Requested(peer, _) if peer == miner_c),
-            "the other miner's request is unchanged: {:?}",
-            request.request_state
-        );
-        assert!(!request.body_in_ingress);
-        let managers = manager(&shared);
-        assert_eq!(
-            managers.get(&miner_c).expect("miner c").active_requests(),
-            1
-        );
-        assert_eq!(
-            managers
-                .get(&shared.mining)
-                .expect("sender")
-                .active_requests(),
-            0
-        );
-    }
-
-    /// The same bytes still reach ingress when this offset has no attempt in
-    /// flight. The waiting request and the other miner's slot stay as they are.
-    #[tokio::test]
-    async fn a_current_sender_reaches_ingress_when_the_offset_is_waiting() {
-        let mut shared = SharedMining::open();
-        let miner_c = IrysAddress::from([0xC5; 20]);
-        let api_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 5, 0, 5)), 19005);
-        let peer_c = peer_item(IrysPeerId::from([0xC6; 20]), miner_c, api_c, 1);
-        {
-            let mut managers = shared.inner.active_peer_bandwidth_managers.write().unwrap();
-            let mut created = PeerBandwidthManager::new(&miner_c, &peer_c, &shared.inner.config);
-            created.on_chunk_request_started();
-            managers.insert(miner_c, created);
-        }
-        let offset = PartitionChunkOffset::from(2_u32);
-        shared
-            .inner
-            .chunk_orchestrators
-            .get_mut(&shared.sm_id)
-            .expect("orchestrator")
-            .chunk_requests
-            .insert(
-                offset,
-                ChunkRequest {
-                    excluded: Default::default(),
-                    request_state: ChunkRequestState::Pending,
-                    attempt_count: 0,
-                    retry_round: 0,
-                    ready_since: Instant::now(),
-                    local_cache_miss: true,
-                    body_in_ingress: false,
-                    expected_placement: None,
-                    fetch_api: None,
-                    attempt_id: None,
-                    attempt_retired: false,
-                },
-            );
-        let chunk = one_valid_chunk(&shared.inner.config);
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
-                storage_module_id: shared.sm_id,
-                chunk_offset: offset,
-                peer_address: shared.mining,
-                api: shared.api_b,
-                attempt: 2,
-                chunk: irys_types::ChunkFormat::Unpacked(chunk.clone()),
-            })
-            .await
-            .expect("completion");
-
-        let received = shared
-            .ingress_body()
-            .await
-            .expect("a waiting offset still accepts a current sender");
-        assert_eq!(received, chunk);
-        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&offset];
-        assert!(matches!(request.request_state, ChunkRequestState::Pending));
-        assert!(!request.body_in_ingress);
-        let managers = manager(&shared);
-        assert_eq!(
-            managers.get(&miner_c).expect("miner c").active_requests(),
-            1
-        );
-        assert_eq!(
-            managers
-                .get(&shared.mining)
-                .expect("sender")
-                .active_requests(),
-            0
-        );
-    }
-
-    /// Two attempt ids share one start time. The rejection for the id that is
-    /// not on the row must leave that row in ingress. The id that is on the
-    /// row still settles it after retirement, and retirement does not clear it.
-    #[tokio::test]
-    async fn only_the_matching_attempt_settles_a_body_with_the_same_start_time() {
-        let mut shared = SharedMining::open();
-        let started = Instant::now();
-        let waiting = PartitionChunkOffset::from(0_u32);
-        let replacement = 2_u64;
-        {
-            let orchestrator = shared
-                .inner
-                .chunk_orchestrators
-                .get_mut(&shared.sm_id)
-                .expect("orchestrator");
-            orchestrator.chunk_requests.insert(
-                waiting,
-                ChunkRequest {
-                    excluded: Default::default(),
-                    request_state: ChunkRequestState::Requested(shared.mining, started),
-                    attempt_count: 2,
-                    retry_round: 1,
-                    ready_since: started,
-                    local_cache_miss: true,
-                    body_in_ingress: true,
-                    expected_placement: None,
-                    fetch_api: Some(shared.api_a),
-                    attempt_id: Some(replacement),
-                    attempt_retired: false,
-                },
-            );
-        }
-        shared
-            .inner
-            .handle_message(super::DataSyncServiceMessage::ChunkIngressed {
-                storage_module_id: shared.sm_id,
-                chunk_offset: waiting,
-                peer_address: shared.mining,
-                attempt: replacement.wrapping_sub(1),
-                requested_at: started,
-                direct: false,
-                result: Err(super::DeliveryError::InvalidBody("other attempt".into())),
-            })
-            .await
-            .expect("rejection for the other attempt");
-
-        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&waiting];
-        assert!(
-            matches!(request.request_state, ChunkRequestState::Requested(..)),
-            "the other attempt must not requeue the waiting body: {:?}",
-            request.request_state
-        );
-        assert_eq!(request.attempt_id, Some(replacement));
-        assert!(request.body_in_ingress);
-
-        let retired = PartitionChunkOffset::from(1_u32);
-        let retired_id = 7_u64;
-        {
-            let orchestrator = shared
-                .inner
-                .chunk_orchestrators
-                .get_mut(&shared.sm_id)
-                .expect("orchestrator");
-            orchestrator.chunk_requests.insert(
-                retired,
-                ChunkRequest {
-                    excluded: Default::default(),
-                    request_state: ChunkRequestState::Requested(shared.mining, started),
-                    attempt_count: 1,
-                    retry_round: 1,
-                    ready_since: started,
-                    local_cache_miss: true,
-                    body_in_ingress: true,
-                    expected_placement: None,
-                    fetch_api: Some(shared.api_a),
-                    attempt_id: Some(retired_id),
-                    attempt_retired: false,
-                },
-            );
-            orchestrator.retire_outstanding_attempts(shared.mining, None);
-        }
-        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&retired];
-        assert_eq!(
-            request.attempt_id,
-            Some(retired_id),
-            "retirement keeps the id of a body that is still in ingress"
-        );
-        assert!(matches!(
-            request.request_state,
-            ChunkRequestState::Requested(..)
-        ));
-
-        // Apply the result directly. The service loop refills a freed slot,
-        // which would hide the Pending row this rejection just wrote.
-        shared
-            .inner
-            .on_chunk_ingressed(
-                shared.sm_id,
-                retired,
-                shared.mining,
-                retired_id,
-                started,
-                false,
-                Err(super::DeliveryError::InvalidBody("retired attempt".into())),
-            )
-            .expect("rejection for the retired attempt");
-        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&retired];
-        assert!(
-            matches!(request.request_state, ChunkRequestState::Pending),
-            "the matching retired attempt still settles its own row: {:?}",
-            request.request_state
-        );
-        assert!(
-            !request.excluded.contains(&shared.mining),
-            "a retired rejection does not exclude the miner"
-        );
-    }
-
-    /// C already missed this offset. B's body is in ingress when B is replaced.
-    /// B's rejection must leave C excluded and the retry round alone, so the
-    /// replacement is the peer that gets the next fetch.
-    #[tokio::test]
-    async fn a_retired_rejection_keeps_the_other_miners_excluded() {
-        let mut shared = SharedMining::open();
-        let miner_c = IrysAddress::from([0xC1; 20]);
-        let replacement = IrysAddress::from([0xB2; 20]);
-        let api_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)), 19101);
-        let api_r = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)), 19102);
-        let peer_c = peer_item(IrysPeerId::from([0xC2; 20]), miner_c, api_c, 1);
-        let peer_r = peer_item(IrysPeerId::from([0xB3; 20]), replacement, api_r, 1);
-        {
-            let mut managers = shared.inner.active_peer_bandwidth_managers.write().unwrap();
-            managers.insert(
-                miner_c,
-                PeerBandwidthManager::new(&miner_c, &peer_c, &shared.inner.config),
-            );
-            let mut created =
-                PeerBandwidthManager::new(&replacement, &peer_r, &shared.inner.config);
-            created.on_chunk_request_failure();
-            managers.insert(replacement, created);
-            // Both miners serve this slot. A cleared exclusion set then prefers
-            // C: the replacement already has a failure, so it ranks lower.
-            let packing = irys_types::partition_packing::PartitionPacking::legacy(
-                &shared.inner.config.consensus,
-            );
-            for miner in [miner_c, replacement] {
-                managers
-                    .get_mut(&miner)
-                    .expect("manager")
-                    .partition_assignments = vec![PartitionAssignment {
-                    ledger_id: Some(DataLedger::Submit.into()),
-                    slot_index: Some(0),
-                    miner_address: miner,
-                    partition_hash: H256::from([0x55; 32]),
-                    packing,
-                }];
-            }
-        }
-
-        let started = Instant::now();
-        let offset = PartitionChunkOffset::from(0_u32);
-        let attempt = 4_u64;
-        let retry_round = 2_u32;
-        {
-            let orchestrator = shared
-                .inner
-                .chunk_orchestrators
-                .get_mut(&shared.sm_id)
-                .expect("orchestrator");
-            let mut excluded = std::collections::HashSet::new();
-            excluded.insert(miner_c);
-            orchestrator.chunk_requests.insert(
-                offset,
-                ChunkRequest {
-                    excluded,
-                    request_state: ChunkRequestState::Requested(shared.mining, started),
-                    attempt_count: 3,
-                    retry_round,
-                    ready_since: started,
-                    local_cache_miss: true,
-                    body_in_ingress: true,
-                    expected_placement: None,
-                    fetch_api: Some(shared.api_a),
-                    attempt_id: Some(attempt),
-                    attempt_retired: false,
-                },
-            );
-            orchestrator.current_peers = vec![miner_c, replacement];
-            orchestrator.retire_outstanding_attempts(shared.mining, None);
-        }
-
-        shared
-            .inner
-            .on_chunk_ingressed(
-                shared.sm_id,
-                offset,
-                shared.mining,
-                attempt,
-                started,
-                false,
-                Err(super::DeliveryError::InvalidBody(
-                    "retired rejection".into(),
-                )),
-            )
-            .expect("retired rejection");
-
-        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&offset];
-        assert!(
-            request.excluded.contains(&miner_c),
-            "C stays excluded: {:?}",
-            request.excluded
-        );
-        assert_eq!(request.retry_round, retry_round);
-        assert!(
-            !request.excluded.contains(&replacement),
-            "the replacement stays eligible"
-        );
-
-        let (fetched, api) = shared
-            .dispatch_logged()
-            .await
-            .expect("the offset is fetched again");
-        assert_eq!(fetched, 0);
-        assert_eq!(api, api_r, "the replacement is asked, not C");
-    }
-
-    /// B's body is in ingress when B is replaced. The indexed offset then has
-    /// no entropy target. That local miss must not clear C or restart the
-    /// retry round. The replacement is still the next fetch.
-    #[tokio::test]
-    async fn a_retired_success_with_no_writeable_offset_keeps_the_other_miners_excluded() {
-        let mut shared = SharedMining::open();
-        let miner_c = IrysAddress::from([0xC1; 20]);
-        let replacement = IrysAddress::from([0xB2; 20]);
-        let api_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)), 19101);
-        let api_r = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)), 19102);
-        let peer_c = peer_item(IrysPeerId::from([0xC2; 20]), miner_c, api_c, 1);
-        let peer_r = peer_item(IrysPeerId::from([0xB3; 20]), replacement, api_r, 1);
-        {
-            let mut managers = shared.inner.active_peer_bandwidth_managers.write().unwrap();
-            managers.insert(
-                miner_c,
-                PeerBandwidthManager::new(&miner_c, &peer_c, &shared.inner.config),
-            );
-            let mut created =
-                PeerBandwidthManager::new(&replacement, &peer_r, &shared.inner.config);
-            created.on_chunk_request_failure();
-            managers.insert(replacement, created);
-            let packing = irys_types::partition_packing::PartitionPacking::legacy(
-                &shared.inner.config.consensus,
-            );
-            for miner in [miner_c, replacement] {
-                managers
-                    .get_mut(&miner)
-                    .expect("manager")
-                    .partition_assignments = vec![PartitionAssignment {
-                    ledger_id: Some(DataLedger::Submit.into()),
-                    slot_index: Some(0),
-                    miner_address: miner,
-                    partition_hash: H256::from([0x55; 32]),
-                    packing,
-                }];
-            }
-        }
-
-        let chunk = {
-            use nodit::interval::ii;
-            let modules = shared.inner.storage_modules.read().unwrap();
-            let sm = modules
-                .iter()
-                .find(|module| module.id == shared.sm_id)
-                .expect("module");
-            let signer =
-                irys_types::irys::IrysSigner::random_signer(&shared.inner.config.consensus);
-            let bytes =
-                vec![7_u8; usize::try_from(shared.inner.config.consensus.chunk_size).unwrap()];
-            let tx = signer
-                .create_transaction(bytes, H256::zero())
-                .expect("transaction");
-            let tx = signer.sign_transaction(tx).expect("signed transaction");
-            let chunk = tx.data_chunks().expect("chunks").remove(0);
-            let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-                std::slice::from_ref(&tx.header),
-            );
-            sm.index_transaction_data(
-                &tx.header,
-                &proofs[0].proof,
-                irys_types::LedgerChunkRange(irys_types::ledger_chunk_offset_ii!(0, 0)),
-                0,
-            )
-            .expect("index");
-            {
-                let mut intervals = sm.intervals().write().unwrap();
-                let point = ii(
-                    PartitionChunkOffset::from(0_u32),
-                    PartitionChunkOffset::from(0_u32),
-                );
-                let _ = intervals.cut(point);
-            }
-            let offset = PartitionChunkOffset::from(0_u32);
-            assert_eq!(
-                sm.get_chunk_type(&offset),
-                None,
-                "the indexed offset has no entropy target"
-            );
-            let (placed_commitment, _, placed_tx_offset) = sm
-                .data_root_and_tx_offset_at(offset)
-                .expect("placement read")
-                .expect("the commitment stays indexed");
-            assert_eq!(
-                placed_commitment,
-                chunk.data_commitment(&sm.config.data_tree_geometry())
-            );
-            assert_eq!(placed_tx_offset, chunk.tx_offset);
-            chunk
-        };
-
-        let started = Instant::now();
-        let offset = PartitionChunkOffset::from(0_u32);
-        let attempt = 4_u64;
-        let retry_round = 2_u32;
-        {
-            let orchestrator = shared
-                .inner
-                .chunk_orchestrators
-                .get_mut(&shared.sm_id)
-                .expect("orchestrator");
-            let mut excluded = std::collections::HashSet::new();
-            excluded.insert(miner_c);
-            orchestrator.chunk_requests.insert(
-                offset,
-                ChunkRequest {
-                    excluded,
-                    request_state: ChunkRequestState::Requested(shared.mining, started),
-                    attempt_count: 3,
-                    retry_round,
-                    ready_since: started,
-                    local_cache_miss: true,
-                    body_in_ingress: true,
-                    expected_placement: None,
-                    fetch_api: Some(shared.api_a),
-                    attempt_id: Some(attempt),
-                    attempt_retired: false,
-                },
-            );
-            orchestrator.current_peers = vec![miner_c, replacement];
-            orchestrator.retire_outstanding_attempts(shared.mining, None);
-        }
-
-        shared
-            .inner
-            .on_chunk_ingressed(
-                shared.sm_id,
-                offset,
-                shared.mining,
-                attempt,
-                started,
-                false,
-                Ok(chunk),
-            )
-            .expect("retired success");
-
-        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&offset];
-        assert!(
-            matches!(request.request_state, ChunkRequestState::Pending),
-            "a missing entropy target requeues the offset: {:?}",
-            request.request_state
-        );
-        assert!(
-            request.excluded.contains(&miner_c),
-            "C stays excluded: {:?}",
-            request.excluded
-        );
-        assert_eq!(request.retry_round, retry_round);
-        assert!(
-            !request.excluded.contains(&replacement),
-            "the replacement stays eligible"
-        );
-        assert_eq!(
-            shared.queued_partition_offsets(),
-            [0],
-            "the offset stays on the ready queue"
         );
     }
 }
@@ -7574,9 +5742,6 @@ mod assignment_follow_tests {
                     local_cache_miss: false,
                     body_in_ingress: false,
                     expected_placement: None,
-                    fetch_api: None,
-                    attempt_id: None,
-                    attempt_retired: false,
                 },
             );
 
@@ -7798,9 +5963,6 @@ mod assignment_follow_tests {
                     local_cache_miss: false,
                     body_in_ingress: false,
                     expected_placement: None,
-                    fetch_api: None,
-                    attempt_id: None,
-                    attempt_retired: false,
                 },
             );
     }
@@ -8084,11 +6246,6 @@ mod assignment_follow_tests {
                 storage_module_id: sm_id,
                 chunk_offset: PartitionChunkOffset::from(7),
                 peer_addr: assignee,
-                api: std::net::SocketAddr::new(
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                    0,
-                ),
-                attempt: 0,
                 failure_kind: super::chunk_fetcher::ChunkFetchFailureKind::Timeout,
             })
             .await
@@ -8119,15 +6276,11 @@ mod assignment_follow_tests {
         inner: DataSyncServiceInner,
         sm_id: usize,
         assignee: IrysAddress,
-        /// API the assignee peer advertises. A dispatched fetch records it.
-        api: std::net::SocketAddr,
         held_rx: tokio::sync::mpsc::UnboundedReceiver<(UnpackedChunk, IngressReply)>,
         data_sync_rx:
             tokio::sync::mpsc::UnboundedReceiver<irys_types::Traced<DataSyncServiceMessage>>,
         /// Valid chunks of one transaction, indexed by tx offset.
         chunks: Vec<UnpackedChunk>,
-        tx_header: irys_types::DataTransactionHeader,
-        tx_path: irys_types::TxPath,
     }
 
     const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -8179,12 +6332,11 @@ mod assignment_follow_tests {
         let data: Vec<u8> = (0..8 * config.consensus.chunk_size)
             .map(|i| u8::try_from(i % 251).expect("byte"))
             .collect();
-        let tx = signer.create_transaction(data, H256::zero()).expect("tx");
-        let (_root, proofs) =
-            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
-        let tx_path = proofs.into_iter().next().expect("tx path").proof;
-        let chunks = tx.data_chunks().expect("chunks");
-        let tx_header = tx.header;
+        let chunks = signer
+            .create_transaction(data, H256::zero())
+            .expect("tx")
+            .data_chunks()
+            .expect("chunks");
 
         let (service_senders, receivers) = ServiceSenders::new();
         let data_sync_rx = receivers.data_sync;
@@ -8198,10 +6350,8 @@ mod assignment_follow_tests {
                 }
             }
         });
-        let peer = peer_item(assignee, 19193);
-        let api = peer.address.api;
         let peer_list = PeerList::from_peers(
-            vec![peer],
+            vec![peer_item(assignee, 19193)],
             service_senders.peer_network.clone(),
             &config,
             tokio::sync::broadcast::channel(8).0,
@@ -8236,12 +6386,9 @@ mod assignment_follow_tests {
             inner,
             sm_id,
             assignee,
-            api,
             held_rx,
             data_sync_rx,
             chunks,
-            tx_header,
-            tx_path,
         }
     }
 
@@ -8269,11 +6416,6 @@ mod assignment_follow_tests {
 
         /// `ChunkCompleted` must return without waiting for ingress.
         async fn complete(&mut self, offset: PartitionChunkOffset, body: UnpackedChunk) {
-            let attempt = self.inner.chunk_orchestrators[&self.sm_id]
-                .chunk_requests
-                .get(&offset)
-                .and_then(|request| request.attempt_id)
-                .unwrap_or(0);
             tokio::time::timeout(
                 WAIT,
                 self.inner
@@ -8281,8 +6423,6 @@ mod assignment_follow_tests {
                         storage_module_id: self.sm_id,
                         chunk_offset: offset,
                         peer_address: self.assignee,
-                        api: self.api,
-                        attempt,
                         chunk: irys_types::ChunkFormat::Unpacked(body),
                     }),
             )
@@ -8322,25 +6462,6 @@ mod assignment_follow_tests {
                     applied += 1;
                 }
             }
-        }
-
-        /// Place this fixture's transaction at ledger offsets 0 through 7,
-        /// which are partition offsets 0 through 7 on slot 0.
-        fn index_its_transaction(&self) {
-            use irys_types::{LedgerChunkOffset, LedgerChunkRange, ledger_chunk_offset_ii};
-            use nodit::interval::ii;
-            let modules = self.inner.storage_modules.read().unwrap();
-            let sm = modules
-                .iter()
-                .find(|module| module.id == self.sm_id)
-                .expect("module");
-            sm.index_transaction_data(
-                &self.tx_header,
-                &self.tx_path,
-                LedgerChunkRange(ledger_chunk_offset_ii!(0, 7)),
-                0,
-            )
-            .expect("index the transaction");
         }
 
         async fn wait_held_below(&self, limit: usize) {
@@ -8814,16 +6935,11 @@ mod assignment_follow_tests {
         assert_eq!(first.len(), 20, "the tick fills the allowance");
 
         // A 404 frees its slot. The next offset goes out at once.
-        let attempt = t.inner.chunk_orchestrators[&t.sm_id].chunk_requests[&first[0]]
-            .attempt_id
-            .expect("the fetch was dispatched");
         t.inner
             .handle_message(DataSyncServiceMessage::ChunkFailed {
                 storage_module_id: t.sm_id,
                 chunk_offset: first[0],
                 peer_addr: t.assignee,
-                api: t.api,
-                attempt,
                 failure_kind: super::chunk_fetcher::ChunkFetchFailureKind::NotFound,
             })
             .await
@@ -8869,289 +6985,6 @@ mod assignment_follow_tests {
             "an untracked body sends no result"
         );
         assert!(matches!(t.state(offset).0, ChunkRequestState::Pending));
-    }
-
-    /// A direct body whose attempt is already gone still uses the untracked
-    /// ingress path. It waits for a permit, and one `Overloaded` sends the
-    /// same bytes again.
-    ///
-    /// Breaks if that handoff skips the permit or drops the body on the first
-    /// `Overloaded`.
-    #[tokio::test]
-    async fn a_late_direct_body_waits_for_a_permit_and_retries_one_overload() {
-        use crate::chunk_ingress_service::{AdvisoryChunkIngressError, ChunkIngressError};
-        use std::sync::atomic::Ordering;
-
-        let mut t = pipelined();
-        let permits = Arc::clone(&t.inner.delivery.ingress_permits);
-        let mut held_permits = Vec::new();
-        for _ in 0..super::DATA_SYNC_INGRESS_PERMITS {
-            held_permits.push(
-                Arc::clone(&permits)
-                    .acquire_owned()
-                    .await
-                    .expect("ingress permit"),
-            );
-        }
-        assert_eq!(permits.available_permits(), 0);
-
-        let body = t.chunks[0].clone();
-        t.inner
-            .on_chunk_ingressed(
-                999,
-                PartitionChunkOffset::from(0_u32),
-                t.assignee,
-                1,
-                Instant::now(),
-                true,
-                Ok(body.clone()),
-            )
-            .expect("the late direct body is handed on");
-
-        assert_eq!(
-            t.inner.delivery.held_bodies.load(Ordering::SeqCst),
-            1,
-            "the late body is counted until ingress finishes"
-        );
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(150), t.held_rx.recv())
-                .await
-                .is_err(),
-            "a late direct body must wait while every ingress permit is held"
-        );
-
-        held_permits.pop();
-        let (first, reply) = t.next_ingress().await;
-        assert_eq!(first, body);
-        assert_eq!(
-            permits.available_permits(),
-            0,
-            "the late body holds the permit it waited for"
-        );
-        reply
-            .send(Err(ChunkIngressError::from(
-                AdvisoryChunkIngressError::Overloaded,
-            )))
-            .expect("overload reply");
-
-        let (again, reply) = t.next_ingress().await;
-        assert_eq!(again, body, "one Overloaded sends the same body again");
-        reply.send(Ok(())).expect("success reply");
-        t.wait_held_below(1).await;
-        assert_eq!(
-            permits.available_permits(),
-            1,
-            "the permit returns when the late body is done"
-        );
-    }
-
-    /// Breaks if a body that arrived before the API change still blames or
-    /// credits the replacement when ingress answers.
-    #[tokio::test]
-    async fn ingress_results_after_retarget_do_not_credit_or_blame_the_replacement() {
-        use crate::chunk_ingress_service::{ChunkIngressError, CriticalChunkIngressError};
-
-        let mut t = pipelined();
-        t.inner.refill_on_release = false;
-        t.inner.tick().expect("tick");
-        let first = t.requested()[0];
-        let second = t.requested()[1];
-        t.complete(first, t.chunks[0].clone()).await;
-        t.complete(second, t.chunks[1].clone()).await;
-        let mut held = Vec::new();
-        for _ in 0..2 {
-            held.push(t.next_ingress().await);
-        }
-        assert_eq!(t.slots().0, 18, "the two deliveries released their slots");
-
-        let new_api =
-            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 19194);
-        let mut peer = t
-            .inner
-            .peer_list
-            .peer_by_id(&irys_types::IrysPeerId::from(t.assignee))
-            .expect("assignee");
-        peer.address.api = new_api;
-        t.inner.peer_list.add_or_update_peer(peer.clone(), true);
-        t.inner.on_peer_event(irys_domain::PeerEvent::PeerUpdated {
-            mining_addr: t.assignee,
-            peer,
-        });
-        {
-            let mut peers = t
-                .inner
-                .active_peer_bandwidth_managers
-                .write()
-                .expect("peer bandwidth lock");
-            let assignee = peers.get_mut(&t.assignee).expect("assignee");
-            assert_eq!(assignee.peer_address.api, new_api);
-            assert_eq!(assignee.active_requests(), 0);
-            assignee.on_delivered_chunk_rejected();
-            assignee.on_delivered_chunk_rejected();
-        }
-        t.inner.tick().expect("tick after the switch");
-        let siblings: Vec<_> = t
-            .requested()
-            .into_iter()
-            .filter(|offset| *offset != first && *offset != second)
-            .collect();
-        assert_eq!(
-            siblings.len(),
-            5,
-            "two failures leave five slots, and the replacement fills them"
-        );
-        assert_eq!(t.slots().0, 5);
-        assert_eq!(t.slots().2, 2);
-
-        let (rejected_body, rejected) = held
-            .iter()
-            .position(|(chunk, _)| chunk.tx_offset == t.chunks[0].tx_offset)
-            .map(|index| held.swap_remove(index))
-            .expect("the first body is held");
-        let _ = rejected_body;
-        rejected
-            .send(Err(ChunkIngressError::Critical(
-                CriticalChunkIngressError::InvalidProof,
-            )))
-            .expect("reject");
-        t.apply_results(1).await;
-
-        assert_eq!(
-            t.slots().2,
-            2,
-            "a rejection of the old body must not blame the replacement"
-        );
-        assert_eq!(t.slots().0, 5, "the rejection must not free a new slot");
-        let rejected_request = &t.inner.chunk_orchestrators[&t.sm_id].chunk_requests[&first];
-        assert!(
-            matches!(rejected_request.request_state, ChunkRequestState::Pending),
-            "the old offset is fetched again: {:?}",
-            rejected_request.request_state
-        );
-        assert!(!rejected_request.excluded.contains(&t.assignee));
-
-        let (accepted_body, accepted) = held.pop().expect("the second body is held");
-        t.index_its_transaction();
-        accepted.send(Ok(())).expect("accept");
-        t.apply_results(1).await;
-
-        assert_eq!(
-            t.slots().2,
-            2,
-            "a success for the old body must not clear the replacement's failures"
-        );
-        assert_eq!(t.slots().0, 5);
-        assert_eq!(
-            t.inner.active_peer_bandwidth_managers.read().unwrap()[&t.assignee]
-                .short_term_bandwidth_bps(),
-            0,
-            "the old body must not credit the replacement"
-        );
-        let (accepted_state, _) = t.state(second);
-        assert!(
-            matches!(accepted_state, ChunkRequestState::AwaitingDurability(..)),
-            "the accepted body is buffered for its indexed offset: {accepted_state:?}"
-        );
-        {
-            use irys_types::partition_chunk_offset_ii;
-            use nodit::interval::ii;
-            let modules = t.inner.storage_modules.read().unwrap();
-            let sm = modules
-                .iter()
-                .find(|module| module.id == t.sm_id)
-                .expect("module");
-            sm.force_sync_pending_chunks()
-                .expect("flush the accepted chunk");
-            let stored = sm
-                .read_chunks(partition_chunk_offset_ii!(second.0, second.0))
-                .expect("read the accepted chunk");
-            let (bytes, _) = stored.get(&second).expect("the flushed chunk is readable");
-            assert_eq!(bytes, &accepted_body.bytes.0);
-        }
-        for offset in siblings {
-            let (state, in_ingress) = t.state(offset);
-            assert!(
-                matches!(state, ChunkRequestState::Requested(..)) && !in_ingress,
-                "sibling {offset} changed: {state:?} in_ingress={in_ingress}"
-            );
-        }
-    }
-
-    /// Breaks if a disconnect moves in-flight rows to Pending before
-    /// reconciliation reads the peer list again. A handshake can restore the
-    /// miner, on a new API, in that window. The allowance is full, so the
-    /// next dispatch starts only when those slots were released while the
-    /// rows were still Requested.
-    #[tokio::test]
-    async fn a_miner_that_rejoins_between_the_peer_list_reads_can_dispatch_at_once() {
-        let mut t = pipelined();
-        t.inner.tick().expect("tick");
-        assert_eq!(
-            t.slots().0,
-            20,
-            "the only miner holds the full fresh allowance"
-        );
-
-        let mut restored = t
-            .inner
-            .peer_list
-            .peer_by_mining_address(&t.assignee)
-            .expect("the miner is connected");
-        t.inner
-            .peer_list
-            .remove_peer_by_api_address(&t.api)
-            .expect("the miner leaves");
-        assert!(
-            t.inner
-                .peer_list
-                .peer_by_mining_address(&t.assignee)
-                .is_none(),
-            "the first lookup must find no owner"
-        );
-
-        let new_api = std::net::SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 9, 0, 9)),
-            19099,
-        );
-        restored.address.api = new_api;
-        restored.address.gossip = new_api;
-        restored.last_seen = restored.last_seen.saturating_add(1);
-        let peer_list = t.inner.peer_list.clone();
-        t.inner.between_peer_list_reads = Some(Box::new(move || {
-            peer_list.add_or_update_peer(restored, true);
-        }));
-        t.inner.handle_peer_disconnection(t.assignee);
-
-        let managers = t.inner.active_peer_bandwidth_managers.read().unwrap();
-        let manager = managers
-            .get(&t.assignee)
-            .expect("the miner that rejoined keeps its manager");
-        assert_eq!(manager.peer_address.api, new_api);
-        assert_eq!(
-            manager.active_requests(),
-            0,
-            "every in-flight slot is released while its row is still Requested"
-        );
-        drop(managers);
-
-        assert!(
-            t.inner
-                .chunk_orchestrators
-                .get_mut(&t.sm_id)
-                .expect("orchestrator")
-                .dispatch_next(),
-            "the next fetch starts on the restored allowance"
-        );
-        assert_eq!(t.slots().0, 1, "the new fetch holds the only slot");
-        let started = t.inner.chunk_orchestrators[&t.sm_id]
-            .chunk_requests
-            .values()
-            .find(|request| {
-                matches!(request.request_state, ChunkRequestState::Requested(..))
-                    && request.fetch_api == Some(new_api)
-            })
-            .expect("the new fetch records the restored API");
-        assert!(started.attempt_id.is_some());
     }
 
     #[test]
