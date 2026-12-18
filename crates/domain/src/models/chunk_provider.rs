@@ -3138,8 +3138,8 @@ mod tests {
         offset: u32,
     ) {
         match provider.get_chunk_by_commitment(ledger, commitment, TxChunkOffset::from(offset)) {
-            Ok(None) | Err(_) => {}
-            Ok(Some(chunk)) => panic!("chunk body was read at {offset}: {chunk:?}"),
+            Ok(None) => {}
+            other => panic!("chunk body lookup at {offset} was {other:?}"),
         }
     }
 
@@ -3169,6 +3169,36 @@ mod tests {
                 .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 3)?
                 .is_none(),
             "a range past the transaction is missing"
+        );
+        Ok(())
+    }
+
+    /// The path is in the index and the body is on disk. The lookup does not read the file.
+    #[test]
+    fn stored_chunk_paths_do_not_read_the_packed_file() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-no-disk-read", 4);
+        let sm = Arc::new(assigned(&config, 0, 0, "hdd0", 4));
+        let (tx, data) = one_chunk(&config, 7);
+        pack_entropy(&sm, &config, 0);
+        index_one(&sm, &tx, 0);
+        write_one(&sm, &tx, &data);
+        sm.sync_pending_chunks()?;
+        let before = sm.source_pread_count();
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(
+            config,
+            vec![Arc::clone(&sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("stored path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        assert_eq!(
+            sm.source_pread_count(),
+            before,
+            "a path lookup read the packed file"
         );
         Ok(())
     }

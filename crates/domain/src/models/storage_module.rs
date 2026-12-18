@@ -4055,6 +4055,12 @@ impl StorageModule {
         self.index_views.load(Ordering::SeqCst)
     }
 
+    /// Packed-file reads on the recall path.
+    #[cfg(test)]
+    pub(crate) fn source_pread_count(&self) -> u64 {
+        self.disk.source_preads.load(Ordering::SeqCst)
+    }
+
     /// Intervals a label scan has examined.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn interval_visit_count(&self) -> u64 {
