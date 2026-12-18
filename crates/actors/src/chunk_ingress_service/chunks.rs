@@ -479,11 +479,10 @@ fn enqueue_chunk_to_assigned_modules(
         match enqueued {
             Ok(Some(BatchEnqueueItem::Queued(_))) => queued_any = true,
             // Another writer took the placement after the offset check.
+            // `enqueue_ingress_batch` reports that as `NotQueued`, not as
+            // `Backpressure`.
             Ok(_) => in_flight = true,
             Err(WriteDataChunkError::WritesPaused) => paused = true,
-            Err(WriteDataChunkError::Backpressure) => {
-                return Err(AdvisoryChunkIngressError::Overloaded.into());
-            }
             Err(error) => {
                 error!(
                     "Failed to queue chunk data_root {:?} tx_offset {} on storage_module {}: {:?}",
