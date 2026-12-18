@@ -5278,18 +5278,20 @@ impl<'a> Batch<'a> {
     }
 }
 
-/// Placement rows decoded for one commitment. Tests use this to see a full prefix scan.
 #[cfg(any(test, feature = "test-utils"))]
-static DATA_ROOT_ROWS_READ: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Placement rows decoded on this thread. A parallel test does not add to it.
+    static DATA_ROOT_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(any(test, feature = "test-utils"))]
 pub fn take_data_root_rows_read() -> u64 {
-    DATA_ROOT_ROWS_READ.swap(0, Ordering::Relaxed)
+    DATA_ROOT_ROWS_READ.with(|cell| cell.replace(0))
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 fn note_data_root_row_read() {
-    DATA_ROOT_ROWS_READ.fetch_add(1, Ordering::Relaxed);
+    DATA_ROOT_ROWS_READ.with(|cell| cell.set(cell.get().saturating_add(1)));
 }
 
 impl Rows<'_> {

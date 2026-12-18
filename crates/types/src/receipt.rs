@@ -1785,19 +1785,21 @@ mod tests {
         running
     }
 
-    /// Counts allocations of at least 1 MiB while `COUNT_BIG_ALLOCS` is set.
+    /// Counts allocations of at least 1 MiB on this thread while the flag is set.
     struct BigAllocCounter;
 
-    static COUNT_BIG_ALLOCS: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    static BIG_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    thread_local! {
+        static COUNT_BIG_ALLOCS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static BIG_ALLOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 
     unsafe impl std::alloc::GlobalAlloc for BigAllocCounter {
         unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-            if COUNT_BIG_ALLOCS.load(std::sync::atomic::Ordering::Relaxed)
-                && layout.size() >= 1_048_576
-            {
-                BIG_ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let counting = COUNT_BIG_ALLOCS
+                .try_with(|cell| cell.get())
+                .unwrap_or(false);
+            if counting && layout.size() >= 1_048_576 {
+                let _ = BIG_ALLOCS.try_with(|cell| cell.set(cell.get().saturating_add(1)));
             }
             unsafe { std::alloc::System.alloc(layout) }
         }
@@ -1819,12 +1821,12 @@ mod tests {
         let mut proof = chunk_proof(&tree, 0, 1);
         assert_eq!(proof.proof.0.len(), 36);
         proof.proof.0 = vec![0_u8; 1_048_576];
-        BIG_ALLOCS.store(0, std::sync::atomic::Ordering::Relaxed);
-        COUNT_BIG_ALLOCS.store(true, std::sync::atomic::Ordering::Relaxed);
+        BIG_ALLOCS.with(|cell| cell.set(0));
+        COUNT_BIG_ALLOCS.with(|cell| cell.set(true));
         let error = verify_chunk_range_proof(&verified, &proof, 0, 1, &Geometry::TESTING);
-        COUNT_BIG_ALLOCS.store(false, std::sync::atomic::Ordering::Relaxed);
+        COUNT_BIG_ALLOCS.with(|cell| cell.set(false));
         assert_eq!(
-            BIG_ALLOCS.load(std::sync::atomic::Ordering::Relaxed),
+            BIG_ALLOCS.with(|cell| cell.get()),
             0,
             "the oversized proof was copied"
         );
