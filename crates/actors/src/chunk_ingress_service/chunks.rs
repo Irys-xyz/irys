@@ -1166,7 +1166,7 @@ impl ChunkIngressServiceInner {
         let commit_start = Instant::now();
         let commit_result = queued_write.committed().await;
         record_cache_commit_duration(commit_start.elapsed_ms());
-        match commit_result {
+        let fresh_cache_write = match commit_result {
             Err(error) => {
                 error!(
                     %error,
@@ -1232,10 +1232,16 @@ impl ChunkIngressServiceInner {
                     }
                 }
             }
-            Ok(CacheChunkOutcome::Written | CacheChunkOutcome::Duplicate) => {}
-        }
+            // A duplicate body was already counted, broadcast and scheduled.
+            // The module write below still runs, so a placement that missed
+            // the first copy can take this retry.
+            Ok(CacheChunkOutcome::Written) => true,
+            Ok(CacheChunkOutcome::Duplicate) => false,
+        };
 
-        record_chunk_ingested(chunk_len);
+        if fresh_cache_write {
+            record_chunk_ingested(chunk_len);
+        }
 
         // Write chunk to storage modules that have writeable offsets for this chunk.
         // Note: get_writeable_offsets() only returns offsets within the data_size
@@ -1265,6 +1271,10 @@ impl ChunkIngressServiceInner {
                 error,
                 body_committed: true,
             })?;
+
+        if !fresh_cache_write {
+            return Ok(());
+        }
 
         // Gossip the chunk before moving onto ingress proof checks
         let chunk_data_root = chunk.data_root;
@@ -9957,6 +9967,104 @@ mod tests {
             failed.is_data_chunk_durable_at(offset),
             "the resend stores the chunk on the module that recovered"
         );
+        Ok(())
+    }
+
+    /// A body that is already cached still retries a module that missed it.
+    /// The retry does not count another ingest, broadcast the chunk again, or
+    /// schedule another proof check. The worker has already taken the first
+    /// check off the pending set.
+    #[tokio::test]
+    async fn duplicate_cache_chunk_retries_the_module_and_skips_rebroadcast() -> eyre::Result<()> {
+        use irys_domain::StorageModulesReadGuard;
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-duplicate-module-retry")
+            .build();
+        let failed_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-duplicate-module-retry-failed")
+            .build();
+        let chunk = valid_single_chunk(vec![8_u8; 32]);
+        let (mut inner, mut receivers, healthy) = ingress_inner_with_module(&tmp, &[&chunk]);
+        let (failed_inner, _receivers) = test_ingress_inner(&failed_tmp, 8, 8);
+        let failed = indexed_module(&failed_inner.config, &[&chunk]);
+        failed.fail_data_root_index_reads(true);
+        inner.storage_modules_guard =
+            StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![
+                Arc::clone(&failed),
+                Arc::clone(&healthy),
+            ])));
+        inner.ingress_proof_readiness_scheduler = IngressProofReadinessScheduler::new();
+        let commitment = chunk.data_commitment(&inner.config.data_tree_geometry());
+        let offset = PartitionChunkOffset::from(0);
+
+        inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await?;
+        receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("the first copy is broadcast");
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_err(),
+            "the first copy is broadcast once"
+        );
+        assert!(
+            inner
+                .ingress_proof_readiness_scheduler
+                .pending
+                .lock()
+                .expect("readiness pending set lock poisoned")
+                .contains(&commitment),
+            "the first copy schedules a proof check"
+        );
+        let ingested = super::super::metrics::test_chunks_ingested();
+        healthy.force_sync_pending_chunks()?;
+        assert!(healthy.is_data_chunk_durable_at(offset));
+
+        inner
+            .ingress_proof_readiness_scheduler
+            .remove_pending(commitment);
+        failed.fail_data_root_index_reads(false);
+        inner
+            .handle_chunk_ingress_message(
+                chunk,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await?;
+
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_err(),
+            "a duplicate cache write must not be broadcast again"
+        );
+        assert!(
+            !inner
+                .ingress_proof_readiness_scheduler
+                .pending
+                .lock()
+                .expect("readiness pending set lock poisoned")
+                .contains(&commitment),
+            "a duplicate cache write must not schedule another proof check"
+        );
+        assert_eq!(
+            super::super::metrics::test_chunks_ingested(),
+            ingested,
+            "a duplicate cache write must not count another ingest"
+        );
+        failed.force_sync_pending_chunks()?;
+        assert!(
+            failed.is_data_chunk_durable_at(offset),
+            "the duplicate still writes the module that missed the chunk"
+        );
+        inner.ingress_proof_readiness_scheduler.shutdown();
         Ok(())
     }
 

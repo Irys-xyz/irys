@@ -17,6 +17,8 @@ irys_utils::define_metrics! {
 pub(super) fn record_chunk_ingested(bytes: u64) {
     CHUNKS_INGESTED.add(1, &[]);
     BYTES_INGESTED.add(bytes, &[]);
+    #[cfg(test)]
+    CHUNKS_INGESTED_TEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(super) fn record_chunk_duplicate() {
@@ -58,6 +60,17 @@ pub(super) fn record_module_write_skipped() {
 #[cfg(test)]
 static MODULE_WRITES_SKIPPED_TEST: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+static CHUNKS_INGESTED_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process-wide count of [`record_chunk_ingested`] calls.
+///
+/// Crate tests share one process. Compare a delta, not an absolute total.
+#[cfg(test)]
+pub(super) fn test_chunks_ingested() -> u64 {
+    CHUNKS_INGESTED_TEST.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Process-wide count of [`record_module_write_skipped`] calls.
 ///
