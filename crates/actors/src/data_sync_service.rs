@@ -1764,16 +1764,48 @@ impl DataSyncServiceInner {
     }
 
     fn handle_peer_disconnection(&mut self, peer_addr: IrysAddress) {
-        // Remove peer from all orchestrators
-        for orchestrator in self.chunk_orchestrators.values_mut() {
-            orchestrator.remove_peer(peer_addr);
+        // Another peer can still serve this mining address. Excluding it
+        // would skip that peer on the next fetch.
+        let still_served = self.peer_list.peer_by_mining_address(&peer_addr).is_some();
+        if !still_served {
+            for orchestrator in self.chunk_orchestrators.values_mut() {
+                orchestrator.remove_peer(peer_addr);
+            }
         }
+        self.update_orchestrator_peers();
+    }
 
-        // Remove from peer list
-        self.active_peer_bandwidth_managers
-            .write()
-            .unwrap()
-            .remove(&peer_addr);
+    /// Point each manager at the peer the mining lookup selects now.
+    /// Drop a manager when no peer serves its address. An API change drops
+    /// interval hints from the previous endpoint.
+    fn reconcile_bandwidth_managers(&mut self) {
+        let mut forget: Vec<IrysAddress> = Vec::new();
+        {
+            let mut managers = self.active_peer_bandwidth_managers.write().unwrap();
+            let miners: Vec<IrysAddress> = managers.keys().copied().collect();
+            for miner in miners {
+                match self.peer_list.peer_by_mining_address(&miner) {
+                    Some(peer) => {
+                        let Some(manager) = managers.get_mut(&miner) else {
+                            continue;
+                        };
+                        if manager.peer_address.api != peer.address.api {
+                            forget.push(miner);
+                        }
+                        manager.peer_address = peer.address;
+                    }
+                    None => {
+                        managers.remove(&miner);
+                        forget.push(miner);
+                    }
+                }
+            }
+        }
+        for miner in forget {
+            for orchestrator in self.chunk_orchestrators.values_mut() {
+                orchestrator.assignee_intervals.forget(&miner);
+            }
+        }
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -2097,6 +2129,9 @@ impl DataSyncServiceInner {
     }
 
     fn update_orchestrator_peers(&mut self) {
+        // PeerUpdated and resync do not rebuild an existing manager. The
+        // lookup may now name a different API for the same mining address.
+        self.reconcile_bandwidth_managers();
         let storage_modules = self.storage_modules.read().unwrap().clone();
 
         // Collect storage_module IDs first to avoid borrowing conflicts
@@ -5036,6 +5071,353 @@ mod entropy_peer_sync_tests {
             inner.chunk_orchestrators[&sm.id]
                 .get_max_chunk_offset()
                 .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod bandwidth_manager_reconcile_tests {
+    use super::DataSyncServiceInner;
+    use crate::chunk_fetcher::{ChunkFetcherFactory, MockChunkFetcher};
+    use crate::services::ServiceSenders;
+    use irys_database::DatabaseProvider;
+    use irys_database::DatabaseProviderTestExt as _;
+    use irys_domain::{BlockTree, ChunkType, PeerList, StorageModule, StorageModuleInfo};
+    use irys_testing_utils::TempDirBuilder;
+    use irys_types::{
+        Config, DataLedger, H256, IrysAddress, IrysBlockHeader, IrysPeerId, LedgerChunkOffset,
+        PartitionChunkOffset, PeerAddress, PeerListItem, PeerScore, ProtocolVersion,
+        partition::PartitionAssignment, partition_chunk_offset_ie,
+    };
+    use std::{
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        sync::{Arc, RwLock},
+        time::{Duration, Instant},
+    };
+
+    /// Two peers share one mining address. The bandwidth manager is created
+    /// while the later peer owns the lookup, so it starts on that peer's API.
+    struct SharedMining {
+        inner: DataSyncServiceInner,
+        request_log: Arc<RwLock<Vec<(LedgerChunkOffset, SocketAddr)>>>,
+        peer_list: PeerList,
+        mining: IrysAddress,
+        peer_a: IrysPeerId,
+        peer_b: IrysPeerId,
+        api_a: SocketAddr,
+        api_b: SocketAddr,
+        sm_id: usize,
+        _tmp: irys_testing_utils::tempfile::TempDir,
+    }
+
+    impl SharedMining {
+        fn open() -> Self {
+            let tmp = TempDirBuilder::new().with_tracing().build();
+            let config =
+                Config::new_with_random_peer_id(super::sync_test_node_config(tmp.path(), 4));
+            let mining = IrysAddress::from([0x11; 20]);
+            let api_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)), 19001);
+            let api_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)), 19002);
+            let peer_a = IrysPeerId::from([0xA1; 20]);
+            let peer_b = IrysPeerId::from([0xB1; 20]);
+            let pa = PartitionAssignment {
+                ledger_id: Some(DataLedger::Submit.into()),
+                slot_index: Some(0),
+                miner_address: mining,
+                partition_hash: H256::from([0x44; 32]),
+                packing: irys_types::partition_packing::PartitionPacking::legacy(&config.consensus),
+            };
+            let sm_id = 7_usize;
+            let sm = Arc::new(
+                StorageModule::new(
+                    &StorageModuleInfo {
+                        id: sm_id,
+                        partition_assignment: Some(pa),
+                        submodules: vec![(
+                            partition_chunk_offset_ie!(0, 4),
+                            tmp.path().join("chunks"),
+                        )],
+                    },
+                    &config,
+                )
+                .expect("storage module"),
+            );
+            sm.pack_with_zeros();
+            assert!(
+                !sm.get_intervals(ChunkType::Entropy).is_empty(),
+                "the module must have entropy before peer sync, or no manager is created"
+            );
+
+            let db = DatabaseProvider::for_testing(
+                &(tmp.path().join("db")),
+                &(tmp.path().join("db")).join("cache"),
+            )
+            .expect("db");
+            let (service_senders, _receivers) = ServiceSenders::new();
+            let peer_list = PeerList::from_peers(
+                Vec::new(),
+                service_senders.peer_network.clone(),
+                &config,
+                tokio::sync::broadcast::channel(8).0,
+            )
+            .expect("peer list");
+            // The later insert owns the mining lookup.
+            peer_list.add_or_update_peer(peer_item(peer_a, mining, api_a, 1), true);
+            peer_list.add_or_update_peer(peer_item(peer_b, mining, api_b, 2), true);
+            assert_eq!(
+                peer_list
+                    .peer_by_mining_address(&mining)
+                    .expect("shared mining address")
+                    .peer_id,
+                peer_b,
+                "the later peer must own the lookup before the manager is created"
+            );
+
+            let mut genesis = IrysBlockHeader::new_mock_header();
+            {
+                use irys_testing_utils::IrysBlockHeaderTestExt as _;
+                genesis.test_sign();
+            }
+            let block_tree = BlockTree::new(&genesis, config.consensus.clone());
+            let block_tree_guard =
+                irys_domain::BlockTreeReadGuard::new(Arc::new(RwLock::new(block_tree)));
+            {
+                let tip = block_tree_guard.read().tip;
+                let mut tree = block_tree_guard.write();
+                let entry = tree.blocks.get_mut(&tip).expect("genesis entry");
+                let mut snapshot = irys_domain::EpochSnapshot::default();
+                snapshot
+                    .partition_assignments
+                    .data_partitions
+                    .insert(pa.partition_hash, pa);
+                entry.epoch_snapshot = Arc::new(snapshot);
+            }
+
+            let mock = Arc::new(MockChunkFetcher::new(u32::from(DataLedger::Submit) as usize));
+            let request_log = Arc::clone(&mock.request_log);
+            let chunk_fetcher_factory: ChunkFetcherFactory = Box::new(move |_| mock.clone());
+            let inner = DataSyncServiceInner::new(
+                block_tree_guard,
+                Arc::new(RwLock::new(vec![sm])),
+                peer_list.clone(),
+                db,
+                chunk_fetcher_factory,
+                service_senders,
+                config,
+                tokio::runtime::Handle::current(),
+                irys_domain::ChainSyncState::new(false, false),
+            );
+            {
+                let managers = inner.active_peer_bandwidth_managers.read().unwrap();
+                let manager = managers
+                    .get(&mining)
+                    .expect("a manager for the shared mining address");
+                assert_eq!(
+                    manager.peer_address.api, api_b,
+                    "the manager must start on the lookup owner's API"
+                );
+            }
+
+            Self {
+                inner,
+                request_log,
+                peer_list,
+                mining,
+                peer_a,
+                peer_b,
+                api_a,
+                api_b,
+                sm_id,
+                _tmp: tmp,
+            }
+        }
+
+        /// The assignee answered this partition and holds nothing. Dispatch
+        /// skips that miner until the hint is dropped.
+        fn block_with_empty_answer(&mut self) {
+            self.inner
+                .chunk_orchestrators
+                .get_mut(&self.sm_id)
+                .expect("orchestrator")
+                .assignee_intervals
+                .insert_known(self.mining, (0, 3), Vec::new(), Instant::now());
+        }
+
+        /// One ledger fetch. `None` when dispatch does not start a request.
+        async fn fetch(&mut self, partition_offset: u32) -> Option<SocketAddr> {
+            let before = self.request_log.read().unwrap().len();
+            let started = {
+                let orchestrator = self
+                    .inner
+                    .chunk_orchestrators
+                    .get_mut(&self.sm_id)
+                    .expect("orchestrator");
+                let offset = PartitionChunkOffset::from(partition_offset);
+                orchestrator.queue_pending_for_test(offset);
+                orchestrator
+                    .chunk_requests
+                    .get_mut(&offset)
+                    .expect("queued offset")
+                    .local_cache_miss = true;
+                orchestrator.dispatch_next()
+            };
+            if !started {
+                return None;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let log = self.request_log.read().unwrap();
+                if log.len() > before {
+                    return Some(log[before].1);
+                }
+                drop(log);
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    fn peer_item(
+        peer_id: IrysPeerId,
+        mining: IrysAddress,
+        api: SocketAddr,
+        last_seen: u64,
+    ) -> PeerListItem {
+        PeerListItem {
+            peer_id,
+            mining_address: mining,
+            address: PeerAddress {
+                gossip: api,
+                api,
+                ..Default::default()
+            },
+            reputation_score: PeerScore::new(PeerScore::INITIAL),
+            is_online: true,
+            protocol_version: ProtocolVersion::V2,
+            last_seen,
+            ..Default::default()
+        }
+    }
+
+    async fn assert_starts_on_lookup_owner(shared: &mut SharedMining) {
+        assert_eq!(
+            shared.fetch(0).await,
+            Some(shared.api_b),
+            "before the peer change, the fetch must use the lookup owner's API"
+        );
+    }
+
+    /// Breaks if a mining-key change leaves the manager on the old API, or
+    /// refreshes the API but keeps a hint that skips the miner.
+    #[tokio::test]
+    async fn next_fetch_follows_the_mining_lookup_after_the_owner_changes_key() {
+        let mut shared = SharedMining::open();
+        assert_starts_on_lookup_owner(&mut shared).await;
+        shared.block_with_empty_answer();
+
+        let mut moved = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
+        moved.mining_address = IrysAddress::from([0x22; 20]);
+        shared.peer_list.add_or_update_peer(moved, true);
+        assert_eq!(
+            shared
+                .peer_list
+                .peer_by_mining_address(&shared.mining)
+                .expect("surviving owner")
+                .peer_id,
+            shared.peer_a
+        );
+        // PeerUpdated refreshes orchestrator membership and does not rebuild
+        // managers. The stale API must still be replaced on this path.
+        shared.inner.update_orchestrator_peers();
+
+        assert_eq!(
+            shared.fetch(1).await,
+            Some(shared.api_a),
+            "the next fetch must use the peer that now serves the mining address"
+        );
+    }
+
+    /// Breaks if removing the lookup owner drops the manager while another
+    /// peer still serves the address, or excludes that address.
+    #[tokio::test]
+    async fn next_fetch_follows_the_mining_lookup_after_the_owner_is_removed() {
+        let mut shared = SharedMining::open();
+        assert_starts_on_lookup_owner(&mut shared).await;
+        shared.block_with_empty_answer();
+
+        shared
+            .peer_list
+            .remove_peer_by_api_address(&shared.api_b)
+            .expect("removed peer b");
+        assert_eq!(
+            shared
+                .peer_list
+                .peer_by_mining_address(&shared.mining)
+                .expect("surviving owner")
+                .peer_id,
+            shared.peer_a
+        );
+        shared.inner.handle_peer_disconnection(shared.mining);
+
+        assert_eq!(
+            shared.fetch(1).await,
+            Some(shared.api_a),
+            "the next fetch must use the peer that still serves the mining address"
+        );
+    }
+
+    /// Breaks if removing a peer that shares the address drops the manager
+    /// for the peer that still owns the lookup.
+    #[tokio::test]
+    async fn next_fetch_keeps_the_lookup_owner_after_the_other_peer_is_removed() {
+        let mut shared = SharedMining::open();
+        assert_starts_on_lookup_owner(&mut shared).await;
+
+        shared
+            .peer_list
+            .remove_peer_by_api_address(&shared.api_a)
+            .expect("removed peer a");
+        assert_eq!(
+            shared
+                .peer_list
+                .peer_by_mining_address(&shared.mining)
+                .expect("lookup owner")
+                .peer_id,
+            shared.peer_b
+        );
+        shared.inner.handle_peer_disconnection(shared.mining);
+
+        assert_eq!(
+            shared.fetch(1).await,
+            Some(shared.api_b),
+            "the next fetch must stay on the peer that still serves the mining address"
+        );
+    }
+
+    /// Breaks if a resync keeps the previous API through `or_insert`, or
+    /// refreshes it but still skips the miner because of the old hint.
+    #[tokio::test]
+    async fn next_fetch_uses_the_new_api_after_partition_resync() {
+        let mut shared = SharedMining::open();
+        assert_starts_on_lookup_owner(&mut shared).await;
+        shared.block_with_empty_answer();
+
+        let new_api = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)), 19099);
+        let mut peer_b = shared.peer_list.peer_by_id(&shared.peer_b).expect("peer b");
+        peer_b.address.api = new_api;
+        shared.peer_list.add_or_update_peer(peer_b, true);
+        shared
+            .inner
+            .handle_message(super::DataSyncServiceMessage::SyncPartitions)
+            .await
+            .expect("resync");
+
+        assert_eq!(
+            shared.fetch(1).await,
+            Some(new_api),
+            "the next fetch must use the peer's current API"
         );
     }
 }
