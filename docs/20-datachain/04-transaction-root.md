@@ -50,9 +50,10 @@ tree with their data paths.
 The node does not use a fork switch for this change, for the same reason as
 the leaf format: no existing block includes a data transaction. The node
 ignores an unknown `prefixHash` field in a JSON data transaction header. These
-formats change in place. The current `DatabaseVersion` is V6. A database
-written by an earlier build of this branch line that contains data transactions
-is not supported and must be wiped. There is no migration.
+formats change in place. The current `DatabaseVersion` is V7. A V6 database
+that contains data transactions is not supported and must be wiped. A V6
+database with no data transaction is stamped V7. The header bytes are not
+rewritten.
 
 ## Tree and root
 
