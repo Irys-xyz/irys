@@ -1702,7 +1702,121 @@ mod differential {
             input.chunk_index,
             input.segment_index
         );
+        compare_chunk_root_openings(pair, commitment, input);
         tally.record(oracle);
+        oracle
+    }
+
+    /// The chunk path inside this input. A segment proof stores it after the in-chunk siblings.
+    fn chunk_path<'a>(pair: &Pair, input: &'a Input) -> &'a [u8] {
+        match input.segment_index {
+            None => input.proof.as_slice(),
+            Some(_) => {
+                let offset = pair.reference.subtree_height() as usize * reference::HASH_SIZE;
+                input.proof.get(offset..).unwrap_or(&[])
+            }
+        }
+    }
+
+    fn opened_roots(
+        roots: Result<Vec<irys_data_tree::NodeHash>, VerifyError>,
+    ) -> Result<Vec<Hash>, Rejection> {
+        roots
+            .map(|roots| roots.into_iter().map(|root| *root.as_bytes()).collect())
+            .map_err(rejection_of)
+    }
+
+    /// `verify_chunk_root` and the one-chunk `verify_chunk_root_range` see the same path.
+    fn compare_chunk_root_openings(pair: &Pair, commitment: &Hash, input: &Input) {
+        let path = chunk_path(pair, input);
+        let anchored = DataCommitment::from(*commitment);
+        let oracle = reference::verify_chunk_root(
+            &pair.reference,
+            commitment,
+            input.data_size,
+            input.chunk_index,
+            path,
+        );
+        let actual = crate::verify_chunk_root(
+            &pair.crate_geometry,
+            &anchored,
+            input.data_size,
+            input.chunk_index,
+            path,
+        )
+        .map(|root| *root.as_bytes())
+        .map_err(rejection_of);
+        assert_eq!(
+            oracle,
+            actual,
+            "chunk root chunk_size {} segments_per_chunk {}: {} {}: n {} c {} j {:?}",
+            pair.reference.chunk_size,
+            pair.reference.segments_per_chunk,
+            input.what,
+            input.detail,
+            input.data_size,
+            input.chunk_index,
+            input.segment_index
+        );
+        let oracle_range = reference::verify_chunk_root_range(
+            &pair.reference,
+            commitment,
+            input.data_size,
+            input.chunk_index,
+            1,
+            path,
+        );
+        let actual_range = opened_roots(crate::verify_chunk_root_range(
+            &pair.crate_geometry,
+            &anchored,
+            input.data_size,
+            input.chunk_index,
+            1,
+            path,
+        ));
+        assert_eq!(
+            oracle_range,
+            actual_range,
+            "one-chunk range chunk_size {} segments_per_chunk {}: {} {}: n {} c {} j {:?}",
+            pair.reference.chunk_size,
+            pair.reference.segments_per_chunk,
+            input.what,
+            input.detail,
+            input.data_size,
+            input.chunk_index,
+            input.segment_index
+        );
+    }
+
+    fn compare_chunk_root_range(
+        pair: &Pair,
+        commitment: &Hash,
+        data_size: u64,
+        first_chunk: u32,
+        chunk_count: u32,
+        part: &[u8],
+        what: &str,
+    ) -> Result<Vec<Hash>, Rejection> {
+        let oracle = reference::verify_chunk_root_range(
+            &pair.reference,
+            commitment,
+            data_size,
+            first_chunk,
+            chunk_count,
+            part,
+        );
+        let actual = opened_roots(crate::verify_chunk_root_range(
+            &pair.crate_geometry,
+            &DataCommitment::from(*commitment),
+            data_size,
+            first_chunk,
+            chunk_count,
+            part,
+        ));
+        assert_eq!(
+            oracle, actual,
+            "{what}: n {data_size} a {first_chunk} count {chunk_count}"
+        );
         oracle
     }
 
@@ -1914,6 +2028,11 @@ mod differential {
                 chunk_proof,
                 "n {data_size} c {chunk_index} chunk proof"
             );
+            assert_eq!(
+                reference::chunk_root_range_part(&chunk_roots, chunk_index, 1),
+                chunk_proof,
+                "n {data_size} c {chunk_index} one-chunk range part"
+            );
             let honest_chunk = Input {
                 what: "honest chunk",
                 detail: 0,
@@ -1980,6 +2099,118 @@ mod differential {
                         let _ = compare_verifiers(pair, &commitment, &input, tally);
                     }
                 }
+            }
+        }
+
+        let full_part = reference::chunk_root_range_part(&chunk_roots, 0, chunk_count);
+        assert_eq!(
+            tree.chunk_root_range_proof(0, chunk_count)
+                .unwrap()
+                .as_bytes(),
+            full_part.as_slice(),
+            "n {data_size} full chunk-range part"
+        );
+        assert_eq!(
+            compare_chunk_root_range(
+                pair,
+                &commitment,
+                data_size,
+                0,
+                chunk_count,
+                &full_part,
+                "honest full chunk range",
+            ),
+            Ok(chunk_roots.clone()),
+            "n {data_size} full chunk range roots"
+        );
+        if chunk_count >= 2 {
+            let prefix_count = chunk_count - 1;
+            let prefix = reference::chunk_root_range_part(&chunk_roots, 0, prefix_count);
+            assert_eq!(
+                tree.chunk_root_range_proof(0, prefix_count)
+                    .unwrap()
+                    .as_bytes(),
+                prefix.as_slice(),
+                "n {data_size} prefix chunk-range part"
+            );
+            assert_eq!(
+                compare_chunk_root_range(
+                    pair,
+                    &commitment,
+                    data_size,
+                    0,
+                    prefix_count,
+                    &prefix,
+                    "honest prefix chunk range",
+                ),
+                Ok(chunk_roots[..usize::try_from(prefix_count).unwrap()].to_vec())
+            );
+            let tail_start = chunk_count - 2;
+            let tail = reference::chunk_root_range_part(&chunk_roots, tail_start, 2);
+            assert_eq!(
+                tree.chunk_root_range_proof(tail_start, 2)
+                    .unwrap()
+                    .as_bytes(),
+                tail.as_slice(),
+                "n {data_size} tail chunk-range part"
+            );
+            assert_eq!(
+                compare_chunk_root_range(
+                    pair,
+                    &commitment,
+                    data_size,
+                    tail_start,
+                    2,
+                    &tail,
+                    "honest tail chunk range",
+                ),
+                Ok(chunk_roots[usize::try_from(tail_start).unwrap()..].to_vec())
+            );
+        }
+        if mutate_this_size {
+            let mut flipped = full_part.clone();
+            flip_bit(&mut flipped, 0);
+            assert!(
+                compare_chunk_root_range(
+                    pair,
+                    &commitment,
+                    data_size,
+                    0,
+                    chunk_count,
+                    &flipped,
+                    "flipped chunk-range part",
+                )
+                .is_err(),
+                "n {data_size} flipped chunk-range part accepted"
+            );
+            let short = &full_part[..full_part.len() - reference::HASH_SIZE];
+            assert!(
+                compare_chunk_root_range(
+                    pair,
+                    &commitment,
+                    data_size,
+                    0,
+                    chunk_count,
+                    short,
+                    "short chunk-range part",
+                )
+                .is_err(),
+                "n {data_size} short chunk-range part accepted"
+            );
+            if let Some(too_many) = chunk_count.checked_add(1) {
+                assert!(
+                    compare_chunk_root_range(
+                        pair,
+                        &commitment,
+                        data_size,
+                        0,
+                        too_many,
+                        &full_part,
+                        "chunk range past the tree",
+                    )
+                    .is_err(),
+                    "n {data_size} chunk range past the tree accepted"
+                );
             }
         }
     }

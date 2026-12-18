@@ -9565,6 +9565,8 @@ mod tests {
                 tx: DataTransactionHeaderV1 {
                     data_root: chunk.data_root,
                     data_size: chunk.data_size,
+                    // The path leaf must name Submit, not the header default.
+                    ledger_id: u32::from(DataLedger::Submit),
                     ..Default::default()
                 },
                 metadata: DataTransactionMetadata::new(),

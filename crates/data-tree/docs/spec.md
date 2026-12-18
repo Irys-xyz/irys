@@ -34,6 +34,7 @@ Data      chunk 0   chunk 1   chunk 2   chunk 3
 
 A segment proof climbs both levels: 6 siblings in its segment subtree, then
 its chunk path (the chunk index, the chunk root, and the chunk-tree siblings).
+```
 
 Read it from the bottom up: each chunk's 64 segments hash into a chunk root; each chunk root is hashed with its chunk index into a chunk leaf; the chunk leaves form the chunk tree, whose root is `data_root`; `data_commitment` joins that root with the size and the geometry. Every change, against v1 as it exists today:
 
@@ -191,6 +192,7 @@ T(L[0..C]):
 data_root  = T(L_0 ..= L_{C−1})
 data_commitment = tagged_hash("irys/l1/data-commitment/v2",
     data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
+```
 
 **Why the commitment has its own name.** A commitment must not have the same hash form as an internal tree node. For an honest upload of `2^k` chunks, a party can name the commitment as a tree root without hash work and can open the chunks under that name. A store or an API that keeps tree roots and commitments together can then use one type as the other type. Separate tagged-hash names make the commitment and internal-node constructions different.
 
@@ -455,7 +457,7 @@ All sizes are in bytes and exclude the segment and chunk bytes. The last column 
 
 Verify chunks and segments only against an **anchored** `data_commitment`. A `data_commitment` is anchored when it is taken from a source the verifier already trusts, for example a signature-checked header, and never when a verifier re-derives it from an unauthenticated `(data_root, data_size)`. A commitment derived that way, under a chosen geometry, binds nothing. The attacker chooses the claimed size and the claimed chunk index. The claimed size may be smaller or larger than the size the tree was built for. The claimed index may differ from the honest index.
 
-A signed header binds `data_root` and `data_size`. It does not bind the geometry. A consumer must get the geometry from a trusted source. For the node, this source is the consensus configuration. If the consumer chooses the geometry, a commitment derived from the signed root and size does not authenticate that geometry. A commitment that the verifier derives from its own wrong `G` rejects a path only when the wrong `G` changes the chunk count so that the length or the steps of the path change. When they stay equal, a path with no bytes passes under the wrong `G`; the chunk bytes then fail, because their length or their chunk root differs. A commitment that is already anchored under the correct geometry always fails under another geometry (§3).
+A signed header binds `data_root` and `data_size`. It does not bind the geometry. A consumer must get the geometry from a trusted source. For the node, this source is the consensus configuration. If the consumer chooses the geometry, a commitment derived from the signed root and size does not authenticate that geometry. A commitment that the verifier derives from its own wrong `G` rejects a path only when the wrong `G` changes the chunk count so that the length or the steps of the path change. When they stay equal, a path with no bytes passes under the wrong `G`. The bytes fail if their required length or their chunk root changes. Those two values do not always change. For the bytes `xyz`, geometries `(32, 4)` and `(64, 4)` give the same data root and the same path, and each accepts those bytes under the commitment derived from that root, that size, and its own geometry. An independently anchored commitment always binds the geometry: the same bytes fail against the commitment anchored under the other geometry (§3).
 
 **Derive the commitment; do not sign it.** A consumer signs `data_root` and `data_size`, and derives `data_commitment` from them. It does not sign `data_commitment` next to a separate size field. A signed commitment has its size inside its message, but a separate size field is not checked against it: a verifier cannot read `n` out of a commitment without the root. A record can then name one commitment and a different size. Every proof of that record fails, because the verifier computes another commitment for the record's size. But the record shares its key (§7) with every honest record of the same data. Anything bound only to the commitment, for example a signature over the commitment, then also covers the divergent record, and the divergent size reaches state that is sized by the record (fees, ledger space). A derived commitment is consistent with the signed size by construction, so two records with different sizes always have different keys.
 

@@ -12,12 +12,13 @@ use std::path::{Path, PathBuf};
 
 use super::{verify_chunk, verify_segment, verify_segment_range};
 use irys_data_tree::{
-    CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, DataTree, Geometry, HASH_SIZE,
+    CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE,
     IngressTreeBuilder, MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree,
     NotedTreeDomain, NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TxRootEntry,
     TxRootError, TxRootTree, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment,
     depth, empty, ingress_chunk_leaf, ingress_node, leaf, node, signer_chunk_root,
-    verify_noted_path, verify_tx_root_path, verify_tx_root_path_at_offset,
+    verify_chunk_root, verify_noted_path, verify_segment_in_chunk, verify_tx_root_path,
+    verify_tx_root_path_at_offset,
 };
 use serde::Deserialize;
 
@@ -1681,6 +1682,14 @@ fn check_one_multi_segment(
         let stored_chunk_proof = decode_hex(&chunk.chunk_proof, &chunk_label);
         assert_eq!(stored_chunk_proof, chunk_proof, "{chunk_label}");
         let chunk_bytes = chunk_slice(geometry, data, case.data_size, chunk.chunk_index);
+        let opened_root = verify_chunk_root(
+            geometry,
+            &tree.data_commitment(),
+            case.data_size,
+            chunk.chunk_index,
+            &DataPath::from_untrusted_bytes(stored_chunk_proof.clone()),
+        )
+        .unwrap_or_else(|err| panic!("{chunk_label}: {err}"));
         assert_eq!(chunk.segments.len(), segment_indexes.len(), "{chunk_label}");
         for (segment, &segment_index) in chunk.segments.iter().zip(segment_indexes) {
             assert_eq!(segment.segment_index, segment_index, "{chunk_label}");
@@ -1707,8 +1716,6 @@ fn check_one_multi_segment(
                 chunk_proof.as_slice(),
                 "{segment_label}"
             );
-            let mut proof = stored_siblings;
-            proof.extend_from_slice(&stored_chunk_proof);
             let segment_bytes = segment_slice(
                 geometry,
                 data,
@@ -1716,6 +1723,18 @@ fn check_one_multi_segment(
                 chunk.chunk_index,
                 segment_index,
             );
+            verify_segment_in_chunk(
+                geometry,
+                &opened_root,
+                case.data_size,
+                chunk.chunk_index,
+                segment_index,
+                segment_bytes,
+                &stored_siblings,
+            )
+            .unwrap_or_else(|err| panic!("{segment_label}: {err}"));
+            let mut proof = stored_siblings;
+            proof.extend_from_slice(&stored_chunk_proof);
             verify_segment(
                 geometry,
                 &tree.data_commitment(),

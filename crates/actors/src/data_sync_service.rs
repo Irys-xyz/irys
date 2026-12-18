@@ -319,6 +319,44 @@ mod packed_path_checks {
                 .expect_err("the embedded index is not the caller's index");
         assert!(error.contains("before unpack"), "{error}");
     }
+
+    #[test]
+    fn an_oversized_path_fails_before_the_bytes_are_hashed() {
+        let geometry = Geometry::TESTING;
+        let data = vec![7_u8; 32];
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, &data).expect("one chunk");
+        let root = DataRoot(H256(*tree.data_root().as_bytes()));
+        let max_depth =
+            irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).expect("maximum depth");
+        let max_len = irys_data_tree::CHUNK_ROOT_ITEM_SIZE
+            + usize::try_from(max_depth).expect("depth fits") * irys_data_tree::HASH_SIZE;
+        let oversized = vec![0_u8; max_len + irys_data_tree::HASH_SIZE];
+        let error =
+            reject_unopened_packed_path(&geometry, root, 32, TxChunkOffset::from(0), &oversized)
+                .expect_err("a path longer than any chunk path is rejected");
+        assert_eq!(
+            error,
+            format!(
+                "peer chunk data path failed before unpack: proof length {} does not match {max_len}",
+                oversized.len()
+            )
+        );
+        let commitment = irys_types::data_tree::data_commitment(&geometry, root, 32);
+        assert_eq!(
+            irys_types::data_tree::verify_data_chunk(
+                &geometry,
+                commitment,
+                32,
+                TxChunkOffset::from(0),
+                &data,
+                &oversized,
+            ),
+            Err(irys_data_tree::VerifyError::InvalidProofLength {
+                expected: max_len,
+                actual: oversized.len(),
+            })
+        );
+    }
 }
 
 /// The placement a route captured, when it captured one.
@@ -3198,14 +3236,17 @@ mod ingress_proof_peer_tests {
         let irys = IrysSigner::random_signer(&config.consensus);
         let tx = irys.create_transaction(data_bytes, H256::zero()).unwrap();
         let tx = irys.sign_transaction(tx).unwrap();
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(DataLedger::Submit);
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            header.ledger_id,
+            std::slice::from_ref(&header),
             config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             0,
@@ -4121,6 +4162,8 @@ mod peer_chunk_validation_tests {
             .expect("sign delivered");
         let mut placed_header = delivered_tx.header.clone();
         placed_header.data_size = 3 * chunk_size;
+        // The path leaf must name Submit, not the header default.
+        placed_header.ledger_id = u32::from(DataLedger::Submit);
         let (_root, placed_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             placed_header.ledger_id,
             std::slice::from_ref(&placed_header),
@@ -4269,14 +4312,17 @@ mod peer_chunk_validation_tests {
         let tx = signer.sign_transaction(tx).expect("sign");
         let chunk = tx.data_chunks().expect("chunk").remove(0);
         if index {
+            // The path leaf must name this module's ledger, not the header default.
+            let mut header = tx.header;
+            header.ledger_id = u32::from(ledger);
             let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-                tx.header.ledger_id,
-                std::slice::from_ref(&tx.header),
+                header.ledger_id,
+                std::slice::from_ref(&header),
                 config.consensus.chunk_size,
             )
             .unwrap();
             sm.index_transaction_data(
-                &tx.header,
+                &header,
                 &proofs[0].proof,
                 LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
                 0,
