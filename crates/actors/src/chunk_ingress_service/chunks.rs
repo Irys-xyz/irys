@@ -556,15 +556,23 @@ pub(super) fn module_write_policy_for_admission(
     }
 }
 
-/// An in-flight placement is accepted but not remembered: if the occupying
-/// write fails, its sender's retry must reach the storage modules rather
-/// than the `recent_valid_chunks` early return.
-///
-/// A partial write is not remembered either. One module stored the chunk and
-/// another did not, so a later send must still reach the module that missed
-/// it. This returns success: gossip and ingress proofs for the stored copy
-/// still run. A broken module index fails for every chunk, so an error here
-/// would stop that work for all data.
+/// The module write did not finish on every placement. A replay key from an
+/// earlier success must not suppress the retry.
+fn module_write_is_incomplete(result: &Result<ModuleWriteOutcome, ChunkIngressError>) -> bool {
+    matches!(
+        result,
+        Err(_)
+            | Ok(ModuleWriteOutcome::InFlight
+                | ModuleWriteOutcome::PartialWrite
+                | ModuleWriteOutcome::Paused)
+    )
+}
+
+/// An in-flight, paused or partial module write is not remembered. A later
+/// send must still reach the module that did not take the chunk. A paused or
+/// partial write returns success: gossip and ingress proofs for copies that
+/// landed still run. A broken module index fails for every chunk, so an error
+/// here would stop that work for all data.
 async fn remember_after_module_writes(
     recent_valid_chunks: &RwLock<LruCache<ChunkKey, ()>>,
     recent_chunk: ChunkKey,
@@ -581,14 +589,14 @@ async fn remember_after_module_writes(
         // A concurrently inserted key would also stop the occupying sender's
         // retry, so it is removed here too. A partial write leaves one module
         // without the chunk, so its key is removed for the same reason.
-        Ok(ModuleWriteOutcome::InFlight | ModuleWriteOutcome::PartialWrite) => {
+        Ok(
+            ModuleWriteOutcome::InFlight
+            | ModuleWriteOutcome::PartialWrite
+            | ModuleWriteOutcome::Paused,
+        ) => {
             recent_valid_chunks.write().await.pop(&recent_chunk);
         }
-        Ok(
-            ModuleWriteOutcome::Written
-            | ModuleWriteOutcome::Paused
-            | ModuleWriteOutcome::NothingToWrite,
-        ) => {
+        Ok(ModuleWriteOutcome::Written | ModuleWriteOutcome::NothingToWrite) => {
             recent_valid_chunks.write().await.put(recent_chunk, ());
         }
     }
@@ -1247,6 +1255,10 @@ impl ChunkIngressServiceInner {
             ModuleWritePolicy::Enqueue => info_span!("chunk.enqueue_storage_modules")
                 .in_scope(|| enqueue_chunk_to_assigned_modules(&modules, chunk.as_ref(), false)),
         };
+        // An earlier placement success must not hide this incomplete write.
+        if module_write_is_incomplete(&write_result) {
+            self.recent_placed_chunks.write().await.pop(&chunk_key);
+        }
         remember_after_module_writes(&self.recent_valid_chunks, chunk_key, write_result)
             .await
             .map_err(|error| IngressFailure {
@@ -1448,11 +1460,16 @@ impl ChunkIngressServiceInner {
             ModuleWritePolicy::Await => {
                 write_chunk_to_assigned_modules(&modules, chunk.as_ref(), true)
                     .instrument(info_span!("chunk.write_storage_modules"))
-                    .await?
+                    .await
             }
             ModuleWritePolicy::Enqueue => info_span!("chunk.enqueue_storage_modules")
-                .in_scope(|| enqueue_chunk_to_assigned_modules(&modules, chunk.as_ref(), true))?,
+                .in_scope(|| enqueue_chunk_to_assigned_modules(&modules, chunk.as_ref(), true)),
         };
+        // An earlier placement success must not hide this incomplete write.
+        if module_write_is_incomplete(&outcome) {
+            self.recent_placed_chunks.write().await.pop(&chunk_key);
+        }
+        let outcome = outcome?;
         match outcome {
             ModuleWriteOutcome::Written => {
                 record_chunk_ingested(chunk_len);
@@ -3604,6 +3621,26 @@ mod tests {
         .await?;
         assert!(recent.read().await.contains(&chunk_key));
         Ok(())
+    }
+
+    /// A full queue is not a finished write. Gossip and proofs still run, and
+    /// a later send must be able to reach the module that paused.
+    #[tokio::test]
+    async fn paused_module_write_does_not_set_the_replay_key() {
+        let chunk = five_byte_chunk(1);
+        let chunk_key = chunk.chunk_key(&irys_types::data_tree::Geometry::TESTING);
+        let recent = RwLock::new(LruCache::new(
+            std::num::NonZeroUsize::new(8).expect("nonzero"),
+        ));
+        recent.write().await.put(chunk_key, ());
+
+        remember_after_module_writes(&recent, chunk_key, Ok(ModuleWriteOutcome::Paused))
+            .await
+            .expect("a paused write still lets gossip and proofs run");
+        assert!(
+            !recent.read().await.contains(&chunk_key),
+            "a paused write must not be remembered"
+        );
     }
 
     /// A chunk's key is its own root and size. With only a header of another
@@ -9919,6 +9956,91 @@ mod tests {
         assert!(
             failed.is_data_chunk_durable_at(offset),
             "the resend stores the chunk on the module that recovered"
+        );
+        Ok(())
+    }
+
+    /// A placement that already stored the chunk must not survive a later
+    /// partial write. After the cache row is gone, the retry fills the module
+    /// that missed it instead of parking and returning.
+    #[tokio::test]
+    async fn a_later_partial_write_drops_the_placement_replay_key() -> eyre::Result<()> {
+        use irys_domain::StorageModulesReadGuard;
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-partial-drops-placement-key")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let (stored, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
+        let chunk = UnpackedChunk {
+            data_root: DataRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+        let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+        let data_commitment = size_key(data_root, 64);
+
+        inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await?;
+        assert!(
+            inner.recent_placed_chunks.read().await.contains(&chunk_key),
+            "the first placement records the replay key"
+        );
+
+        // The second send has a cache row, so it writes the body through the
+        // cache writer before the module write.
+        inner.chunk_data_writer = super::super::chunk_data_writer::ChunkDataWriter::spawn(
+            inner.irys_db.clone(),
+            inner.config.irys_signer().address(),
+            inner.config.data_tree_geometry(),
+            8,
+            &tokio::runtime::Handle::current(),
+        );
+        let missed = placed_module(&inner.config, 1, 0, "hdd1", data_root)?;
+        missed.fail_data_root_index_reads(true);
+        inner.storage_modules_guard =
+            StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![
+                Arc::clone(&stored),
+                Arc::clone(&missed),
+            ])));
+        insert_cached_data_root(&inner.irys_db, data_root, 64);
+        inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await?;
+        assert!(
+            !inner.recent_placed_chunks.read().await.contains(&chunk_key),
+            "a partial write must drop the earlier placement key"
+        );
+
+        missed.fail_data_root_index_reads(false);
+        prune_cache_row(&inner, data_commitment)?;
+        inner
+            .handle_chunk_ingress_message(
+                chunk,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await?;
+        missed.force_sync_pending_chunks()?;
+        assert_eq!(
+            missed.get_chunk_type(&PartitionChunkOffset::from(1)),
+            Some(irys_domain::ChunkType::Data),
+            "the retry writes the module that the partial write skipped"
         );
         Ok(())
     }
