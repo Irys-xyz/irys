@@ -507,15 +507,27 @@ impl TrustedChain for HttpTrustedChain {
         tx_id: H256,
         ledger: DataLedger,
     ) -> Result<Option<TrustedReceipt>, ReceiptClientError> {
-        Ok(self
+        let Some(receipt) = self
             .client
             .get_tx_receipt(self.peer, tx_id, ledger)
             .await
             .map_err(missing)?
-            .map(|receipt| TrustedReceipt {
-                block_hash: receipt.block_hash,
-                status: receipt.status,
-            }))
+        else {
+            return Ok(None);
+        };
+        // The route fills both fields from the request. A reply that names
+        // another transaction or ledger is not this inclusion.
+        if receipt.tx_id != tx_id || receipt.ledger_id != u32::from(ledger) {
+            return Err(missing(eyre!(
+                "trusted receipt names tx {} ledger {} but the request was tx {tx_id} ledger {ledger}",
+                receipt.tx_id,
+                receipt.ledger_id
+            )));
+        }
+        Ok(Some(TrustedReceipt {
+            block_hash: receipt.block_hash,
+            status: receipt.status,
+        }))
     }
 }
 
@@ -703,6 +715,38 @@ mod tests {
             .expect("the trusted node still includes the transaction");
         assert_eq!(trusted.block_hash, receipt.block_hash);
         assert_eq!(trusted.status, TxReceiptStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn trusted_receipt_rejects_a_different_transaction() {
+        let (receipt, _, _) = indexed_submit(8);
+        let mut other = receipt.clone();
+        other.tx_id = H256::repeat_byte(0x02);
+        let addr = serve_json(serde_json::to_vec(&other).expect("receipt json"));
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust
+            .trusted_receipt(receipt.tx_id, DataLedger::Submit)
+            .await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
+            "a receipt for another transaction is not this request: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_receipt_rejects_a_different_ledger() {
+        let (receipt, _, _) = indexed_submit(8);
+        let mut other = receipt.clone();
+        other.ledger_id = DataLedger::Publish.get_id();
+        let addr = serve_json(serde_json::to_vec(&other).expect("receipt json"));
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust
+            .trusted_receipt(receipt.tx_id, DataLedger::Submit)
+            .await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
+            "a Publish receipt is not the Submit request: {got:?}"
+        );
     }
 
     /// One response per body, then the thread exits. The caller joins it.
