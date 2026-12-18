@@ -371,7 +371,7 @@ proptest! {
 
     #[test]
     fn counts_outside_u32_stop_before_the_path(
-        count in prop_oneof![Just(0_usize), (1_u64..=64).prop_map(|extra| (u64::from(u32::MAX) + extra) as usize)],
+        count in counts_that_stop_before_the_path(),
         bytes in prop::collection::vec(any::<u8>(), 0..=64)
     ) {
         let root = NodeHash::from([0; HASH_SIZE]);
@@ -411,6 +411,26 @@ proptest! {
             matches!(offset, Err(TxRootError::LeafIndexOutOfRange { .. })),
             "{offset:?}"
         );
+    }
+}
+
+/// Zero is out of range on every width. A count above `u32::MAX` fits only in
+/// a 64-bit `usize`; the old cast truncated it to a valid count on 32-bit.
+fn counts_that_stop_before_the_path() -> impl Strategy<Value = usize> {
+    let zero = Just(0_usize);
+    #[cfg(target_pointer_width = "64")]
+    {
+        prop_oneof![
+            zero,
+            (1_u64..=64).prop_map(|extra| {
+                usize::try_from(u64::from(u32::MAX) + extra)
+                    .expect("count above u32::MAX fits usize")
+            })
+        ]
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        zero
     }
 }
 
