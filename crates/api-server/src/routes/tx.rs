@@ -1816,7 +1816,7 @@ mod tests {
     }
 
     async fn poll_until_build_holds<F>(
-        call: &mut std::pin::Pin<&mut F>,
+        call: &mut std::pin::Pin<Box<F>>,
         hold: &super::ReceiptBuildHold,
     ) where
         F: std::future::Future<Output = Result<actix_web::dev::ServiceResponse, actix_web::Error>>,
@@ -1845,7 +1845,7 @@ mod tests {
     }
 
     async fn poll_until_ready<F>(
-        call: &mut std::pin::Pin<&mut F>,
+        call: &mut std::pin::Pin<Box<F>>,
     ) -> Result<actix_web::dev::ServiceResponse, actix_web::Error>
     where
         F: std::future::Future<Output = Result<actix_web::dev::ServiceResponse, actix_web::Error>>,
@@ -2001,7 +2001,7 @@ mod tests {
         ));
         let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
         let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
-        let mut call = std::pin::pin!(app.call(request));
+        let mut call = Box::pin(app.call(request));
         poll_until_build_holds(&mut call, &hold).await;
         drop(call);
 
@@ -2094,7 +2094,7 @@ mod tests {
         ));
         let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
         let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
-        let mut call = std::pin::pin!(app.call(request));
+        let mut call = Box::pin(app.call(request));
         poll_until_build_holds(&mut call, &hold).await;
         release_tx.send(()).expect("release the build");
         let response = poll_until_ready(&mut call).await.expect("unwind response");
