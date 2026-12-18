@@ -12,7 +12,8 @@ pub mod ext;
 pub use ext::ApiClientExt;
 pub mod receipt;
 pub use receipt::{
-    HttpTrustedChain, ReceiptClientError, TrustedCanonicalBlock, TrustedChain, VerifiedReceipt,
+    HttpTrustedChain, ReceiptClientError, TrustedCanonicalBlock, TrustedChain, TrustedReceipt,
+    VerifiedReceipt,
 };
 
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);

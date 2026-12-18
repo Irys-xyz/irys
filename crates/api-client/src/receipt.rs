@@ -1,8 +1,10 @@
 //! Fetch a transaction receipt from one node and check it against another.
 //!
 //! The server is untrusted. The [`TrustedChain`] supplies the geometry, the
-//! canonical block, and the finalized height. A caller never receives a
-//! receipt that skipped those checks.
+//! canonical block, and that node's own receipt. Finality comes from the
+//! trusted receipt: the node reads its stored finalized height before it
+//! looks up the inclusion. A caller never receives a receipt that skipped
+//! those checks.
 
 use crate::{ApiClient as _, ApiClientExt as _, IrysApiClient, Method};
 use eyre::eyre;
@@ -34,8 +36,26 @@ pub trait TrustedChain: Send + Sync {
         ledger: DataLedger,
     ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError>;
 
-    /// Finalized height on the trusted node.
+    /// Finalized height derived from the trusted node's index tip.
     async fn finalized_height(&self) -> Result<u64, ReceiptClientError>;
+
+    /// Receipt the trusted node serves for this transaction and ledger.
+    ///
+    /// `Ok(None)` means that node has no canonical inclusion. The node's route
+    /// reads the stored finalized height before the lookup, so `status` cannot
+    /// run ahead of the height that node has stored.
+    async fn trusted_receipt(
+        &self,
+        tx_id: H256,
+        ledger: DataLedger,
+    ) -> Result<Option<TrustedReceipt>, ReceiptClientError>;
+}
+
+/// Block hash and finality from the trusted node's receipt route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustedReceipt {
+    pub block_hash: H256,
+    pub status: TxReceiptStatus,
 }
 
 /// One canonical block, either migrated or still in the live tree.
@@ -65,7 +85,7 @@ pub struct VerifiedReceipt {
     pub metadata_format: u8,
     pub block_chunk_range: std::ops::Range<u64>,
     pub ledger_chunk_offset: u64,
-    /// Final when the inclusion height is at or below the trusted finalized height.
+    /// Final only when the trusted receipt names this block and says final.
     ///
     /// This is not the `status` field from the serving node.
     pub status: TxReceiptStatus,
@@ -127,7 +147,8 @@ impl IrysApiClient {
     /// Fetch a receipt from `server` and check it against `trust`.
     ///
     /// Returns a verified receipt, or an error. It does not return an
-    /// unchecked receipt. `status` comes from `trust`, not from the server.
+    /// unchecked receipt. `status` comes from the trusted node's receipt,
+    /// not from the server and not from a height derived here.
     pub async fn fetch_verified_tx_receipt(
         &self,
         server: SocketAddr,
@@ -153,33 +174,47 @@ impl IrysApiClient {
             });
         };
         let geometry = trust.geometry().await?;
-        let (height, verified) = match canonical {
-            TrustedCanonicalBlock::Indexed { height, anchor } => (
-                height,
-                verify_tx_receipt_against_anchor(tx_id, &receipt, &anchor, &geometry)?,
-            ),
+        let verified = match canonical {
+            TrustedCanonicalBlock::Indexed { anchor, .. } => {
+                verify_tx_receipt_against_anchor(tx_id, &receipt, &anchor, &geometry)?
+            }
             TrustedCanonicalBlock::Live {
-                height,
                 header,
                 previous_total_chunks,
-            } => (
-                height,
-                verify_tx_receipt(
-                    tx_id,
-                    ledger,
-                    &receipt,
-                    &header,
-                    previous_total_chunks,
-                    &geometry,
-                )?,
-            ),
+                ..
+            } => verify_tx_receipt(
+                tx_id,
+                ledger,
+                &receipt,
+                &header,
+                previous_total_chunks,
+                &geometry,
+            )?,
         };
-        let status = if height <= trust.finalized_height().await? {
-            TxReceiptStatus::Final
-        } else {
-            TxReceiptStatus::Pending
-        };
+        // Asked after the proof check. A reorg in between cannot turn the
+        // orphan into Final: the trusted receipt names the block it stored.
+        let status = status_from_trusted_receipt(
+            verified.block_hash(),
+            trust.trusted_receipt(tx_id, ledger).await?,
+        )?;
         Ok(verified_receipt(verified, status))
+    }
+}
+
+/// Final only when the trusted receipt names `block_hash` and says final.
+///
+/// A different block hash is not canonical. No trusted receipt, or a pending
+/// one for this block, stays pending.
+fn status_from_trusted_receipt(
+    block_hash: H256,
+    trusted: Option<TrustedReceipt>,
+) -> Result<TxReceiptStatus, ReceiptClientError> {
+    match trusted {
+        Some(trusted) if trusted.block_hash != block_hash => {
+            Err(ReceiptClientError::BlockNotCanonical { block_hash })
+        }
+        Some(trusted) if trusted.status == TxReceiptStatus::Final => Ok(TxReceiptStatus::Final),
+        _ => Ok(TxReceiptStatus::Pending),
     }
 }
 
@@ -376,6 +411,22 @@ impl TrustedChain for HttpTrustedChain {
             config.block_tree_depth,
             u64::from(config.block_migration_depth),
         ))
+    }
+
+    async fn trusted_receipt(
+        &self,
+        tx_id: H256,
+        ledger: DataLedger,
+    ) -> Result<Option<TrustedReceipt>, ReceiptClientError> {
+        Ok(self
+            .client
+            .get_tx_receipt(self.peer, tx_id, ledger)
+            .await
+            .map_err(missing)?
+            .map(|receipt| TrustedReceipt {
+                block_hash: receipt.block_hash,
+                status: receipt.status,
+            }))
     }
 }
 
@@ -631,5 +682,230 @@ mod tests {
             u64::from(config.block_migration_depth),
         );
         assert_eq!(trust.finalized_height().await.expect("finalized"), expected);
+    }
+
+    /// One indexed Submit inclusion. The anchor matches the receipt. Height is
+    /// not final by itself; the scripted trust decides what finality it reports.
+    fn indexed_submit(height: u64) -> (irys_types::TxReceipt, TrustedCanonicalBlock, Geometry) {
+        let geometry = Geometry::MAINNET;
+        let mut tx = irys_types::DataTransactionHeader::default();
+        tx.id = H256::repeat_byte(0x01);
+        tx.data_root = irys_types::DataRoot(H256::repeat_byte(0x07));
+        tx.data_size = geometry.chunk_size();
+        tx.prefix_size = 32;
+        tx.metadata_format = 1;
+        let ledger_id = u32::from(DataLedger::Submit);
+        let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            ledger_id,
+            std::slice::from_ref(&tx),
+            geometry.chunk_size(),
+        )
+        .expect("one-leaf tx root");
+        let block_hash = H256::repeat_byte(0x44);
+        let receipt = irys_types::TxReceipt {
+            block_hash,
+            ledger_id,
+            tx_id: tx.id,
+            leaf_index: 0,
+            leaf_count: 1,
+            data_root: tx.data_root,
+            data_size: tx.data_size,
+            prefix_size: tx.prefix_size,
+            metadata_format: tx.metadata_format,
+            tx_path: irys_types::Base64(proofs[0].proof.clone()),
+            status: TxReceiptStatus::Pending,
+        };
+        let canonical = TrustedCanonicalBlock::Indexed {
+            height,
+            anchor: irys_types::TxRootAnchor {
+                block_hash,
+                ledger_id,
+                tx_root,
+                total_chunks: 1,
+                previous_total_chunks: 0,
+            },
+        };
+        (receipt, canonical, geometry)
+    }
+
+    fn serve_json(body: Vec<u8>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 1024];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        buf.extend_from_slice(&tmp[..count]);
+                        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(error) => panic!("read request: {error}"),
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).expect("headers");
+            stream.write_all(&body).expect("body");
+        });
+        addr
+    }
+
+    /// Canonical view and a finalized height that can disagree with it.
+    ///
+    /// `saw_canonical` flips when the canonical read runs. Finality read after
+    /// that returns `finalized_after`. Finality read before that returns
+    /// `finalized_before`. The old client reads finality second.
+    struct ScriptedTrust {
+        geometry: Geometry,
+        block_hash: H256,
+        canonical: TrustedCanonicalBlock,
+        saw_canonical: std::sync::atomic::AtomicBool,
+        finalized_before: u64,
+        finalized_after: u64,
+        /// Block the trusted receipt route names. A different hash is the
+        /// replacement after a reorg. `None` means that route has no inclusion.
+        trusted_block_hash: Option<H256>,
+        trusted_status: TxReceiptStatus,
+    }
+
+    #[async_trait::async_trait]
+    impl TrustedChain for ScriptedTrust {
+        async fn geometry(&self) -> Result<Geometry, ReceiptClientError> {
+            Ok(self.geometry.clone())
+        }
+
+        async fn canonical_block(
+            &self,
+            block_hash: H256,
+            _ledger: DataLedger,
+        ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError> {
+            self.saw_canonical
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if block_hash == self.block_hash {
+                Ok(Some(self.canonical.clone()))
+            } else {
+                Ok(None)
+            }
+        }
+
+        async fn finalized_height(&self) -> Result<u64, ReceiptClientError> {
+            if self.saw_canonical.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(self.finalized_after)
+            } else {
+                Ok(self.finalized_before)
+            }
+        }
+
+        async fn trusted_receipt(
+            &self,
+            _tx_id: H256,
+            _ledger: DataLedger,
+        ) -> Result<Option<TrustedReceipt>, ReceiptClientError> {
+            Ok(self.trusted_block_hash.map(|block_hash| TrustedReceipt {
+                block_hash,
+                status: self.trusted_status,
+            }))
+        }
+    }
+
+    async fn fetch_scripted(
+        receipt: &irys_types::TxReceipt,
+        trust: &ScriptedTrust,
+    ) -> Result<VerifiedReceipt, ReceiptClientError> {
+        let body = serde_json::to_vec(receipt).expect("receipt json");
+        let addr = serve_json(body);
+        IrysApiClient::default()
+            .fetch_verified_tx_receipt(addr, trust, receipt.tx_id, DataLedger::Submit)
+            .await
+    }
+
+    #[tokio::test]
+    async fn reorg_between_canonical_read_and_finality_is_not_final() {
+        // The production change that must fail this test: combining a canonical
+        // read of block A with a later finality read that no longer names A.
+        let height = 8;
+        let (receipt, canonical, geometry) = indexed_submit(height);
+        let trust = ScriptedTrust {
+            geometry,
+            block_hash: receipt.block_hash,
+            canonical,
+            saw_canonical: std::sync::atomic::AtomicBool::new(false),
+            // Not final yet if this read wins the race.
+            finalized_before: height - 1,
+            // A replacement block at this height is final. The canonical read
+            // already returned the orphan. The old client uses this height.
+            finalized_after: height,
+            trusted_block_hash: Some(H256::repeat_byte(0x99)),
+            trusted_status: TxReceiptStatus::Final,
+        };
+        let result = fetch_scripted(&receipt, &trust).await;
+        assert!(
+            matches!(
+                result,
+                Err(ReceiptClientError::BlockNotCanonical { block_hash })
+                    if block_hash == receipt.block_hash
+            ),
+            "orphan must not be final when finality moves to another block: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalized_height_lead_does_not_mark_a_pending_receipt_final() {
+        // The old client marks Final when inclusion height <= finalized_height.
+        // A leading height must not override a trusted receipt that is still pending.
+        let height = 11;
+        let (receipt, canonical, geometry) = indexed_submit(height);
+        let trust = ScriptedTrust {
+            geometry,
+            block_hash: receipt.block_hash,
+            canonical,
+            saw_canonical: std::sync::atomic::AtomicBool::new(false),
+            finalized_before: height,
+            finalized_after: height,
+            trusted_block_hash: Some(receipt.block_hash),
+            trusted_status: TxReceiptStatus::Pending,
+        };
+        let got = fetch_scripted(&receipt, &trust)
+            .await
+            .expect("the block is still canonical");
+        assert_eq!(got.status, TxReceiptStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn receding_finalized_height_does_not_hide_a_final_receipt() {
+        // The old formula can move down. A trusted receipt that is already
+        // final for this block must stay final.
+        let height = 8;
+        let (receipt, canonical, geometry) = indexed_submit(height);
+        let trust = ScriptedTrust {
+            geometry,
+            block_hash: receipt.block_hash,
+            canonical,
+            saw_canonical: std::sync::atomic::AtomicBool::new(false),
+            finalized_before: 0,
+            finalized_after: 0,
+            trusted_block_hash: Some(receipt.block_hash),
+            trusted_status: TxReceiptStatus::Final,
+        };
+        let got = fetch_scripted(&receipt, &trust)
+            .await
+            .expect("the block is still canonical");
+        assert_eq!(got.status, TxReceiptStatus::Final);
     }
 }
