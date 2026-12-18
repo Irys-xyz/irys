@@ -14,10 +14,12 @@ use irys_types::{
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 const WAIT_SECONDS: usize = 30;
 
@@ -131,6 +133,24 @@ fn expected_offset(
         range: start..end,
         absolute,
     })
+}
+
+fn assert_indexed_verifier(paths: &[String], height: u64) {
+    let index_at = paths
+        .iter()
+        .position(|path| path.contains("block-index"))
+        .unwrap_or_else(|| panic!("no block index request: {paths:?}"));
+    let parent = height - 1;
+    let index = &paths[index_at];
+    assert!(
+        index.contains(&format!("height={parent}&limit=2")),
+        "the index page must be the migrated block and its parent: {index}"
+    );
+    let next = paths.get(index_at + 1).map(String::as_str).unwrap_or("");
+    assert!(
+        next.contains("/network/config"),
+        "the indexed anchor does not read another header after the index page; next was {next}; paths {paths:?}"
+    );
 }
 
 fn assert_offset(got: &VerifiedReceipt, expected: &Offset, status: TxReceiptStatus) {
@@ -277,6 +297,115 @@ impl ReceiptProxy {
 impl Drop for ReceiptProxy {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// Forwards one trusted node. The first block header is answered as it is.
+/// The first block-index request waits until [`IndexGate::release`] so a test
+/// can migrate that block before the client chooses a verifier.
+struct IndexGate {
+    addr: SocketAddr,
+    shared: GateShared,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct GateShared {
+    paths: Arc<Mutex<Vec<String>>>,
+    first_header: Arc<Notify>,
+    first_header_pending: Arc<AtomicBool>,
+    release: Arc<Notify>,
+    hold_index: Arc<AtomicBool>,
+}
+
+impl IndexGate {
+    async fn start(upstream: SocketAddr) -> eyre::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let shared = GateShared {
+            paths: Arc::new(Mutex::new(Vec::new())),
+            first_header: Arc::new(Notify::new()),
+            first_header_pending: Arc::new(AtomicBool::new(true)),
+            release: Arc::new(Notify::new()),
+            hold_index: Arc::new(AtomicBool::new(true)),
+        };
+        let shared_task = shared.clone();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let shared = shared_task.clone();
+                let http = http.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = forward_gated(socket, upstream, http, shared).await {
+                        tracing::error!(%error, "index gate failed");
+                    }
+                });
+            }
+        });
+        Ok(Self { addr, shared, task })
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.shared.paths.lock().expect("index gate paths").clone()
+    }
+}
+
+impl Drop for IndexGate {
+    fn drop(&mut self) {
+        self.shared.release.notify_one();
+        self.task.abort();
+    }
+}
+
+async fn forward_gated(
+    mut socket: TcpStream,
+    upstream: SocketAddr,
+    http: reqwest::Client,
+    gate: GateShared,
+) -> eyre::Result<()> {
+    let headers = read_headers(&mut socket).await?;
+    let target = request_target(&headers)?;
+    gate.paths
+        .lock()
+        .expect("index gate paths")
+        .push(target.clone());
+    // `/v1/block/...` is a header. `/v1/block-index` is the page that chooses
+    // the verifier, and it does not contain `/block/`.
+    let header_request = target.contains("/block/") && !target.contains("block-index");
+    if target.contains("block-index") && gate.hold_index.swap(false, Ordering::SeqCst) {
+        gate.release.notified().await;
+    }
+    let url = format!("http://{upstream}{target}");
+    let response = http.get(url).send().await?;
+    let status = response.status();
+    let body = response.bytes().await?.to_vec();
+    let reason = status.canonical_reason().unwrap_or("Status");
+    let header = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status.as_u16(),
+        body.len()
+    );
+    socket.write_all(header.as_bytes()).await?;
+    socket.write_all(&body).await?;
+    if header_request && gate.first_header_pending.swap(false, Ordering::SeqCst) {
+        gate.first_header.notify_one();
+    }
+    Ok(())
+}
+
+/// Aborts the receipt fetch if this function returns before the handle is taken.
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -591,6 +720,66 @@ fn rewrite_cases(
     ]
 }
 
+/// The block is live when the fetch starts. The first trusted header is
+/// answered then, and the block-index request waits. One mined block migrates
+/// this inclusion before that page is released. The client has to use the
+/// indexed anchor: the next trusted request is the consensus config, not the
+/// live parent header. The offset stays the one computed before the migration.
+async fn migration_during_one_fetch(nodes: &Nodes<'_>, offset: &Offset) -> eyre::Result<()> {
+    eyre::ensure!(offset.height > 0, "a live parent is required");
+    eyre::ensure!(
+        nodes.genesis.node_ctx.block_index_guard.latest_height() < offset.height,
+        "block {} is already in the index",
+        offset.height
+    );
+    let gate = IndexGate::start(nodes.genesis.get_peer_addr()).await?;
+    let header_seen = gate.shared.first_header.notified();
+    tokio::pin!(header_seen);
+    let server = nodes.proxy.addr;
+    let trust_addr = gate.addr;
+    let client = nodes.client.clone();
+    let tx_id = offset.tx_id;
+    nodes.proxy.clear();
+    let mut fetch = AbortOnDrop(Some(tokio::spawn(async move {
+        let trust = HttpTrustedChain::new(client.clone(), trust_addr);
+        client
+            .fetch_verified_tx_receipt(server, &trust, tx_id, DataLedger::Submit)
+            .await
+    })));
+    tokio::time::timeout(Duration::from_secs(5), header_seen)
+        .await
+        .map_err(|_| eyre::eyre!("trusted header request did not arrive"))?;
+    // Mining overlaps the rest of this fetch. The index response stays held,
+    // so the client's five-second request budget covers only the mine.
+    let _confirmation = nodes.genesis.mine_block().await?;
+    let started = Instant::now();
+    while !gate.paths().iter().any(|path| path.contains("block-index")) {
+        eyre::ensure!(
+            started.elapsed() < Duration::from_secs(2),
+            "trusted index request did not arrive"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    while nodes.genesis.node_ctx.block_index_guard.latest_height() < offset.height {
+        eyre::ensure!(
+            started.elapsed() < Duration::from_secs(4),
+            "block {} did not enter the index during the fetch",
+            offset.height
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    gate.shared.release.notify_one();
+    let got = fetch
+        .0
+        .take()
+        .expect("fetch handle")
+        .await
+        .map_err(|error| eyre::eyre!("receipt fetch task stopped: {error}"))??;
+    assert_offset(&got, offset, TxReceiptStatus::Pending);
+    assert_indexed_verifier(&gate.paths(), offset.height);
+    Ok(())
+}
+
 /// One confirmation puts the block in the index. It is not final yet.
 async fn reject_bad_receipts(
     nodes: &Nodes<'_>,
@@ -849,6 +1038,7 @@ async fn slow_heavy_untrusted_receipt_is_checked_against_one_trusted_node() -> e
     let first = include_first(&nodes, &tx1.header, &sizes, chunk_size).await?;
     let (second, sibling_id) =
         include_later(&nodes, &tx2.header, &tx3.header, &sizes, chunk_size).await?;
+    migration_during_one_fetch(&nodes, &second).await?;
     reject_bad_receipts(&nodes, &second, sibling_id).await?;
     wait_for_final_status(&nodes, &first, &second).await?;
 

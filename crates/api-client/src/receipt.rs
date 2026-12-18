@@ -1891,8 +1891,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn one_verified_fetch_reads_consensus_config_once() {
+    /// The index names this block, but its transaction root is not the receipt's
+    /// proof. Verification fails. The trusted receipt route answers 404 if asked.
+    async fn fetch_submit_receipt_against_foreign_index()
+    -> (Result<VerifiedReceipt, ReceiptClientError>, Vec<String>) {
         let (receipt, _, _) = indexed_submit(8);
         let block_hash = receipt.block_hash;
         let previous = H256::repeat_byte(0x11);
@@ -1927,6 +1929,12 @@ mod tests {
             .await;
         let paths = recorded.paths();
         recorded.shutdown();
+        (got, paths)
+    }
+
+    #[tokio::test]
+    async fn one_verified_fetch_reads_consensus_config_once() {
+        let (got, paths) = fetch_submit_receipt_against_foreign_index().await;
         let config_reads = paths
             .iter()
             .filter(|path| path.contains("/network/config"))
@@ -1938,6 +1946,21 @@ mod tests {
         assert_eq!(
             config_reads, 1,
             "consensus config is read once per verified fetch: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_proof_does_not_request_a_trusted_receipt() {
+        // Break: reading the trusted receipt before the proof check. A 404
+        // there is still Pending, so the fetch error stays Verify.
+        let (got, paths) = fetch_submit_receipt_against_foreign_index().await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::Verify(_))),
+            "a proof that does not match the index fails verification: {got:?} paths {paths:?}"
+        );
+        assert!(
+            paths.iter().all(|path| request_segment(path) != "receipt"),
+            "a failed proof must not request the trusted receipt: {paths:?}"
         );
     }
 
