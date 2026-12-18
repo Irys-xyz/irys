@@ -118,9 +118,11 @@ prove that all ranges in a root from an unvalidated block are ordered and do
 not overlap. Internal offset boundaries are not in the path.
 
 Consensus block validation rebuilds the root from the ordered transaction
-list. Under that validated root, a transaction owns ledger offset `X` when
-`start <= X < end`. A middle-leaf proof from an unvalidated malformed root can
-hide an overlap or a gap in another leaf.
+list. `[start, end)` is block-relative. Under that validated root, a
+transaction owns absolute ledger offset `X` when `X.checked_sub(previous_total)`
+succeeds and the result lies in `[start, end)`. Previous total 17 and range
+`[1, 4)` own ledger offsets `[18, 21)`. A middle-leaf proof from an unvalidated
+malformed root can hide an overlap or a gap in another leaf.
 
 Ranges count chunks, not raw bytes. A path does not prove the raw byte offset
 of a transaction in the block or the raw byte total of the block. Those values
@@ -271,8 +273,9 @@ block ledger and encodes only the requested leaf's path. It checks the new root
 against the signed block header. It does not read or unpack data chunks.
 
 To prove that a transaction owns an absolute ledger offset `X`, verify the
-receipt and subtract the trusted previous total from `X`. Then require the
-result to be in the returned half-open range.
+receipt and require that `X.checked_sub(previous_total)` succeeds and the
+result lies in the returned half-open range. Previous total 17 and range
+`[1, 4)` own ledger offsets `[18, 21)`.
 
 A receipt proves inclusion only. To prove data content, fetch the chunks in a
 separate read and check each chunk against `dataRoot` with its data path.

@@ -887,7 +887,7 @@ Its exact length is `16 + 32 × depth(index, N)`. The verifier checks this lengt
 
 Receipt verification also requires the authenticated block total to equal `total_chunks - previous_total_chunks`, with checked subtraction. PoA validation applies the same rule with the trusted block ledger totals already available to it. Block validation still recomputes `total_chunks`, because the zero root does not bind a total.
 
-A plain proof does not prove that ranges in a root from an unvalidated block are ordered and non-overlapping. Internal offset boundaries are not committed in the path. Under a validated root, transaction ownership of ledger offset `X` is proved by checking `start <= X < end` in the returned range.
+A plain proof does not prove that ranges in a root from an unvalidated block are ordered and non-overlapping. Internal offset boundaries are not committed in the path. `[start, end)` is block-relative. Under a validated root, a transaction owns absolute ledger offset `X` when `X.checked_sub(previous_total)` succeeds and the result lies in `[start, end)`. Previous total 17 and range `[1, 4)` own ledger offsets `[18, 21)`.
 
 No fraud proof is defined for a malformed range layout. One can be added without a format change because each leaf binds `start` and `end`, and the count root binds `N` and `block_total_chunks`.
 
