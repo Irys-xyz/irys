@@ -1573,7 +1573,7 @@ impl DataSyncServiceInner {
                     self.chunk_orchestrators
                         .get_mut(&storage_module_id)
                         .expect("orchestrator checked above")
-                        .requeue_after_local_write_failure(chunk_offset)?;
+                        .requeue_retired_attempt(chunk_offset)?;
                     return Ok(());
                 }
                 if error.is_peer_fault() {
@@ -1618,7 +1618,7 @@ impl DataSyncServiceInner {
                 self.chunk_orchestrators
                     .get_mut(&storage_module_id)
                     .expect("orchestrator checked above")
-                    .requeue_after_local_write_failure(chunk_offset)?;
+                    .requeue_retired_attempt(chunk_offset)?;
                 return Ok(());
             }
             self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
@@ -1666,7 +1666,7 @@ impl DataSyncServiceInner {
                 self.chunk_orchestrators
                     .get_mut(&storage_module_id)
                     .expect("orchestrator checked above")
-                    .requeue_after_local_write_failure(chunk_offset)?;
+                    .requeue_retired_attempt(chunk_offset)?;
                 return Ok(());
             }
             self.reject_delivered_body(storage_module_id, chunk_offset, peer_addr)?;
@@ -6777,6 +6777,114 @@ mod bandwidth_manager_reconcile_tests {
             !request.excluded.contains(&shared.mining),
             "a retired rejection does not exclude the miner"
         );
+    }
+
+    /// C already missed this offset. B's body is in ingress when B is replaced.
+    /// B's rejection must leave C excluded and the retry round alone, so the
+    /// replacement is the peer that gets the next fetch.
+    #[tokio::test]
+    async fn a_retired_rejection_keeps_the_other_miners_excluded() {
+        let mut shared = SharedMining::open();
+        let miner_c = IrysAddress::from([0xC1; 20]);
+        let replacement = IrysAddress::from([0xB2; 20]);
+        let api_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)), 19101);
+        let api_r = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)), 19102);
+        let peer_c = peer_item(IrysPeerId::from([0xC2; 20]), miner_c, api_c, 1);
+        let peer_r = peer_item(IrysPeerId::from([0xB3; 20]), replacement, api_r, 1);
+        {
+            let mut managers = shared.inner.active_peer_bandwidth_managers.write().unwrap();
+            managers.insert(
+                miner_c,
+                PeerBandwidthManager::new(&miner_c, &peer_c, &shared.inner.config),
+            );
+            let mut created =
+                PeerBandwidthManager::new(&replacement, &peer_r, &shared.inner.config);
+            created.on_chunk_request_failure();
+            managers.insert(replacement, created);
+            // Both miners serve this slot. A cleared exclusion set then prefers
+            // C: the replacement already has a failure, so it ranks lower.
+            let packing = irys_types::partition_packing::PartitionPacking::legacy(
+                &shared.inner.config.consensus,
+            );
+            for miner in [miner_c, replacement] {
+                managers
+                    .get_mut(&miner)
+                    .expect("manager")
+                    .partition_assignments = vec![PartitionAssignment {
+                    ledger_id: Some(DataLedger::Submit.into()),
+                    slot_index: Some(0),
+                    miner_address: miner,
+                    partition_hash: H256::from([0x55; 32]),
+                    packing,
+                }];
+            }
+        }
+
+        let started = Instant::now();
+        let offset = PartitionChunkOffset::from(0_u32);
+        let attempt = 4_u64;
+        let retry_round = 2_u32;
+        {
+            let orchestrator = shared
+                .inner
+                .chunk_orchestrators
+                .get_mut(&shared.sm_id)
+                .expect("orchestrator");
+            let mut excluded = std::collections::HashSet::new();
+            excluded.insert(miner_c);
+            orchestrator.chunk_requests.insert(
+                offset,
+                ChunkRequest {
+                    excluded,
+                    request_state: ChunkRequestState::Requested(shared.mining, started),
+                    attempt_count: 3,
+                    retry_round,
+                    ready_since: started,
+                    local_cache_miss: true,
+                    body_in_ingress: true,
+                    expected_placement: None,
+                    fetch_api: Some(shared.api_a),
+                    attempt_id: Some(attempt),
+                    attempt_retired: false,
+                },
+            );
+            orchestrator.current_peers = vec![miner_c, replacement];
+            orchestrator.retire_outstanding_attempts(shared.mining, None);
+        }
+
+        shared
+            .inner
+            .on_chunk_ingressed(
+                shared.sm_id,
+                offset,
+                shared.mining,
+                attempt,
+                started,
+                false,
+                Err(super::DeliveryError::InvalidBody(
+                    "retired rejection".into(),
+                )),
+            )
+            .expect("retired rejection");
+
+        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&offset];
+        assert!(
+            request.excluded.contains(&miner_c),
+            "C stays excluded: {:?}",
+            request.excluded
+        );
+        assert_eq!(request.retry_round, retry_round);
+        assert!(
+            !request.excluded.contains(&replacement),
+            "the replacement stays eligible"
+        );
+
+        let (fetched, api) = shared
+            .dispatch_logged()
+            .await
+            .expect("the offset is fetched again");
+        assert_eq!(fetched, 0);
+        assert_eq!(api, api_r, "the replacement is asked, not C");
     }
 }
 

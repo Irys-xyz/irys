@@ -2715,6 +2715,32 @@ impl ChunkOrchestrator {
         Ok(())
     }
 
+    /// The attempt was retired while its body was in ingress. Queue the
+    /// offset again. The exclusion set and the retry round belong to the
+    /// cycle already in progress, so they stay as they are.
+    pub fn requeue_retired_attempt(
+        &mut self,
+        chunk_offset: PartitionChunkOffset,
+    ) -> eyre::Result<()> {
+        let request = self.chunk_requests.get_mut(&chunk_offset).ok_or_else(|| {
+            eyre::eyre!(
+                "requeue_retired_attempt for unknown offset: {:?}",
+                chunk_offset
+            )
+        })?;
+        if !matches!(request.request_state, ChunkRequestState::Requested(..)) {
+            return Err(eyre::eyre!(
+                "requeue_retired_attempt expected Requested at {:?}, got {:?}",
+                chunk_offset,
+                request.request_state
+            ));
+        }
+        request.request_state = ChunkRequestState::Pending;
+        request.ready_since = Instant::now();
+        self.ready_offsets.push_back(chunk_offset);
+        Ok(())
+    }
+
     #[tracing::instrument(level = "trace", skip_all, fields(
         chunk.offset = %chunk_offset,
         peer.address = %peer_addr
