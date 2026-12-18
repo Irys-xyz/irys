@@ -17,6 +17,8 @@ use crate::{
 };
 use alloy_primitives::ChainId;
 use irys_data_tree::TaggedHashDomain;
+#[cfg(feature = "test-utils")]
+use std::cell::Cell;
 
 static BLOCK_HASH: TaggedHashDomain = TaggedHashDomain::new("irys/l1/header/v2");
 static SIGNATURE: TaggedHashDomain = TaggedHashDomain::new("irys/l1/header/v2/signature");
@@ -274,11 +276,36 @@ fn ingress_proofs_hash(proofs: &IngressProofsList) -> [u8; 32] {
         .0
         .iter()
         .map(|group| {
+            // Admission tests read this count. A malformed list must stay at zero.
+            #[cfg(feature = "test-utils")]
+            note_ingress_proof_group_hash();
             let encoded: Vec<u8> = group.iter().flat_map(encode_ingress_proof).collect();
             H256(INGRESS_PROOF_GROUP.digest(&[&encoded]))
         })
         .collect();
     digest_hash_list(&INGRESS_PROOFS, &group_hashes)
+}
+
+// Group hashes on this thread. Signing also hashes, so a test resets the
+// count after it signs and before it admits the header.
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static INGRESS_PROOF_GROUP_HASHES: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-utils")]
+fn note_ingress_proof_group_hash() {
+    INGRESS_PROOF_GROUP_HASHES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[cfg(feature = "test-utils")]
+pub fn reset_ingress_proof_group_hash_count() {
+    INGRESS_PROOF_GROUP_HASHES.with(|count| count.set(0));
+}
+
+#[cfg(feature = "test-utils")]
+pub fn ingress_proof_group_hash_count() -> u64 {
+    INGRESS_PROOF_GROUP_HASHES.with(|count| count.get())
 }
 
 /// The version byte comes first because it fixes the width of the rest.

@@ -3629,6 +3629,228 @@ mod body_fetch_recovery_tests {
     }
 }
 
+/// The version 2 proof-group guard in `is_signature_and_poa_chunk_valid` runs
+/// before the block hash reads any group. Moving that guard to after
+/// `is_signature_valid` makes a malformed list hash its groups. The counter is
+/// thread-local, so these tests stay on the current-thread runtime.
+#[cfg(test)]
+mod proof_list_admission_order_tests {
+    use super::*;
+    use crate::tests::util::{FakeGossipServer, data_handler_stub_with_sync, peer_list_item};
+    use crate::types::GossipResponse;
+    use irys_database::DatabaseProvider;
+    use irys_database::DatabaseProviderTestExt as _;
+    use irys_domain::PeerList;
+    use irys_domain::chain_sync_state::ChainSyncState;
+    use irys_testing_utils::IrysBlockHeaderTestExt as _;
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::ingress::BlockIngressProof;
+    use irys_types::v2::GossipDataV2;
+    use irys_types::{
+        Base64, Config, DataLedger, H256, H256List, IngressProof, IngressProofsList, IrysAddress,
+        IrysBlockHeader, NodeConfig, PeerNetworkError, PeerScore, hash_sha256,
+        ingress_proof_group_hash_count, reset_ingress_proof_group_hash_count,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type TestHandler =
+        GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
+
+    /// Groups in a list the guard accepts. A pull checks the header once when
+    /// it arrives and once in `handle_block_header`.
+    const WELL_FORMED_GROUPS: u64 = 2;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Arrival {
+        Push,
+        Pull,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum MalformedList {
+        ExtraEmptyGroup,
+        MissingGroup,
+        EmptyMiddle,
+    }
+
+    fn test_handler() -> (
+        irys_testing_utils::tempfile::TempDir,
+        PeerList,
+        Arc<TestHandler>,
+    ) {
+        let dir = TempDirBuilder::new().with_tracing().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = dir.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let db = DatabaseProvider::for_testing(
+            &config.node_config.base_directory,
+            &config.node_config.irys_cache_data_dir(),
+        )
+        .expect("open test db");
+        let peer_list = PeerList::test_mock().expect("peer list");
+        let (handler, _sync_rx) =
+            data_handler_stub_with_sync(&config, &peer_list, db, ChainSyncState::new(false, false));
+        (dir, peer_list, handler)
+    }
+
+    fn one_proof() -> BlockIngressProof {
+        IngressProof::default().to_block_proof()
+    }
+
+    fn signed_header(tx_count: u64, groups: Vec<Vec<BlockIngressProof>>) -> IrysBlockHeader {
+        let header = irys_testing_utils::new_mock_signed_header();
+        let mut header = match header {
+            IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+            IrysBlockHeader::V2(_) => panic!("the mock helper returns version 1"),
+        };
+        header.height = 1;
+        header.previous_block_hash = H256::random();
+        let chunk = vec![0xA5; 32];
+        header.chunk_hash = H256::from(hash_sha256(&chunk));
+        header.poa.chunk = Some(Base64(chunk));
+        header.data_ledgers[DataLedger::Publish].tx_ids =
+            H256List((1..=tx_count).map(H256::from_low_u64_be).collect());
+        header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(groups));
+        header.test_sign();
+        header
+    }
+
+    fn malformed_header(shape: MalformedList) -> IrysBlockHeader {
+        let proof = one_proof();
+        match shape {
+            MalformedList::ExtraEmptyGroup => signed_header(1, vec![vec![proof], vec![]]),
+            MalformedList::MissingGroup => signed_header(2, vec![vec![proof]]),
+            MalformedList::EmptyMiddle => {
+                signed_header(3, vec![vec![proof.clone()], vec![], vec![proof]])
+            }
+        }
+    }
+
+    fn well_formed_header() -> IrysBlockHeader {
+        let proof = one_proof();
+        signed_header(WELL_FORMED_GROUPS, vec![vec![proof.clone()], vec![proof]])
+    }
+
+    async fn admit(
+        handler: &TestHandler,
+        peer_list: &PeerList,
+        header: IrysBlockHeader,
+        arrival: Arrival,
+    ) -> (GossipResult<()>, usize) {
+        let header = Arc::new(header);
+        let block_hash = header.block_hash;
+        let bodies = Arc::new(AtomicUsize::new(0));
+        let bodies_for_server = Arc::clone(&bodies);
+        let served = Arc::clone(&header);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |request| match request {
+            GossipDataRequestV2::BlockHeader(requested) if requested == served.block_hash => {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
+            }
+            GossipDataRequestV2::BlockBody(_) => {
+                bodies_for_server.fetch_add(1, Ordering::SeqCst);
+                GossipResponse::Accepted(None)
+            }
+            _ => GossipResponse::Accepted(None),
+        });
+        let addr = server.spawn();
+        let peer_id = {
+            let peer = peer_list_item(0x91, addr, true, PeerScore::INITIAL);
+            let peer_id = peer.peer_id;
+            peer_list.add_or_update_peer(peer, true);
+            peer_id
+        };
+
+        // Signing hashed the groups. Count only the admission that follows.
+        reset_ingress_proof_group_hash_count();
+        let result = match arrival {
+            Arrival::Push => {
+                handler
+                    .handle_block_header(peer_id, IrysAddress::repeat_byte(0x91), header, addr)
+                    .await
+            }
+            Arrival::Pull => handler.pull_and_process_block(block_hash, false).await,
+        };
+        (result, bodies.load(Ordering::SeqCst))
+    }
+
+    #[rstest::rstest]
+    #[case::extra_empty_group_push(MalformedList::ExtraEmptyGroup, Arrival::Push)]
+    #[case::extra_empty_group_pull(MalformedList::ExtraEmptyGroup, Arrival::Pull)]
+    #[case::missing_group_push(MalformedList::MissingGroup, Arrival::Push)]
+    #[case::missing_group_pull(MalformedList::MissingGroup, Arrival::Pull)]
+    #[case::empty_middle_push(MalformedList::EmptyMiddle, Arrival::Push)]
+    #[case::empty_middle_pull(MalformedList::EmptyMiddle, Arrival::Pull)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn malformed_proof_list_is_refused_before_any_group_is_hashed(
+        #[case] shape: MalformedList,
+        #[case] arrival: Arrival,
+    ) {
+        let (_dir, peer_list, handler) = test_handler();
+        let header = malformed_header(shape);
+        assert!(
+            header.is_signature_valid(handler.config.consensus.chain_id),
+            "the signature covers this list, so the signature check would hash it"
+        );
+
+        let (result, body_requests) = admit(&handler, &peer_list, header, arrival).await;
+
+        match arrival {
+            Arrival::Push => assert!(
+                matches!(
+                    result,
+                    Err(GossipError::InvalidData(
+                        InvalidDataError::InvalidBlockSignature
+                    ))
+                ),
+                "push must reject the list before the body pull, got {result:?}"
+            ),
+            Arrival::Pull => assert!(
+                matches!(
+                    result,
+                    Err(GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData(ref message)))
+                        if message.contains("Invalid block signature or PoA chunk")
+                ),
+                "pull must reject the list before the body pull, got {result:?}"
+            ),
+        }
+        assert_eq!(
+            ingress_proof_group_hash_count(),
+            0,
+            "a malformed list must not hash a group"
+        );
+        assert_eq!(body_requests, 0, "a malformed list must not request a body");
+    }
+
+    #[rstest::rstest]
+    #[case::push(Arrival::Push, WELL_FORMED_GROUPS)]
+    #[case::pull(Arrival::Pull, WELL_FORMED_GROUPS * 2)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn admitted_proof_list_is_hashed_and_the_body_is_requested(
+        #[case] arrival: Arrival,
+        #[case] group_hashes: u64,
+    ) {
+        let (_dir, peer_list, handler) = test_handler();
+        let header = well_formed_header();
+        assert!(
+            header.is_signature_and_poa_chunk_valid(&handler.config.consensus),
+            "the control list passes admission"
+        );
+
+        let (result, body_requests) = admit(&handler, &peer_list, header, arrival).await;
+
+        assert_eq!(
+            ingress_proof_group_hash_count(),
+            group_hashes,
+            "admission hashed a different number of groups: {result:?}"
+        );
+        assert!(
+            body_requests > 0,
+            "a well-formed list must request the body, got {result:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod execution_payload_tests {
     use super::*;
