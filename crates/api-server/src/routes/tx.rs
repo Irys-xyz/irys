@@ -27,6 +27,11 @@ use irys_types::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
 
@@ -132,15 +137,100 @@ fn missing_chunk_paths_error() -> ApiError {
     )
 }
 
+/// Pieces of [`ApiState`] the receipt route reads. Tests mount this directly.
+/// Production builds it from the API state. The blocking build owns the permit
+/// until it returns, including when the waiter is dropped.
+#[derive(Clone)]
+struct ReceiptRouteState {
+    admission: Arc<Semaphore>,
+    block_tree: BlockTreeReadGuard,
+    db: DatabaseProvider,
+    geometry: Geometry,
+    #[cfg(test)]
+    hold: Option<Arc<ReceiptBuildHold>>,
+    /// Set after the permit drops, so a test can see that the gate is free.
+    #[cfg(test)]
+    finished: Option<Arc<AtomicBool>>,
+}
+
+impl From<&ApiState> for ReceiptRouteState {
+    fn from(state: &ApiState) -> Self {
+        Self {
+            admission: Arc::clone(&state.receipt_query_admission),
+            block_tree: state.block_tree.clone(),
+            db: state.db.clone(),
+            geometry: state.config.data_tree_geometry(),
+            #[cfg(test)]
+            hold: None,
+            #[cfg(test)]
+            finished: None,
+        }
+    }
+}
+
+fn receipt_route_state(request: &actix_web::HttpRequest) -> Result<ReceiptRouteState, ApiError> {
+    #[cfg(test)]
+    if let Some(route) = request.app_data::<web::Data<ReceiptRouteState>>() {
+        return Ok(ReceiptRouteState::clone(route.get_ref()));
+    }
+    let Some(state) = request.app_data::<web::Data<ApiState>>() else {
+        return Err(ApiError::Internal {
+            err: "receipt route has no API state".to_owned(),
+        });
+    };
+    Ok(ReceiptRouteState::from(state.get_ref()))
+}
+
+/// Test barrier inside the blocking receipt build, while that build owns the permit.
+#[cfg(test)]
+struct ReceiptBuildHold {
+    entered: AtomicBool,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    unwind: bool,
+}
+
+#[cfg(test)]
+impl ReceiptBuildHold {
+    fn wait(&self) {
+        // One build waits. A later request on this route must not block again.
+        if self.entered.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.release.lock().expect("receipt build hold").recv();
+        if self.unwind {
+            panic!("receipt build unwind");
+        }
+    }
+}
+
+/// Drops the permit, then signals. The signal is after the drop so a waiter
+/// can tell that the gate is free.
+#[cfg(test)]
+struct ReceiptPermitHold {
+    permit: Option<OwnedSemaphorePermit>,
+    finished: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(test)]
+impl Drop for ReceiptPermitHold {
+    fn drop(&mut self) {
+        self.permit.take();
+        if let Some(finished) = self.finished.take() {
+            finished.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// GET /v1/tx/{tx_id}/receipt?ledger={submit|publish}
 ///
 /// Optional `chunk_start` and `chunk_end` add a chunk-range proof. Set both, or
 /// set neither. `chunk_end` is exclusive.
 pub async fn get_tx_receipt(
-    state: web::Data<ApiState>,
+    request: actix_web::HttpRequest,
     path: web::Path<H256>,
     query: web::Query<TxReceiptQuery>,
 ) -> Result<Json<TxReceipt>, ApiError> {
+    let route = receipt_route_state(&request)?;
     let tx_id = path.into_inner();
     let query = query.into_inner();
     let chunk_range = parse_chunk_receipt_range(query.chunk_start, query.chunk_end)?;
@@ -174,14 +264,29 @@ pub async fn get_tx_receipt(
         None => None,
     };
     // Acquire before spawn. A full gate must not put another tree rebuild on
-    // the shared blocking pool.
-    let permit = admit_receipt_query(&state.receipt_query_admission)?;
-    let block_tree = state.block_tree.clone();
-    let db = state.db.clone();
-    let geometry = state.config.data_tree_geometry();
+    // the shared blocking pool. The closure keeps the permit if the waiter
+    // disconnects: the rebuild is still on the pool.
+    let permit = admit_receipt_query(&route.admission)?;
+    let block_tree = route.block_tree.clone();
+    let db = route.db.clone();
+    let geometry = route.geometry;
+    #[cfg(test)]
+    let hold = route.hold.clone();
+    #[cfg(test)]
+    let finished = route.finished.clone();
     // MDBX reads and the tx-root rebuild block the thread. The Actix worker stays free.
     let mut receipt = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _permit = ReceiptPermitHold {
+            permit: Some(permit),
+            finished,
+        };
+        #[cfg(not(test))]
         let _permit = permit;
+        #[cfg(test)]
+        if let Some(hold) = hold {
+            hold.wait();
+        }
         assemble_tx_receipt(&block_tree, &db, geometry, ledger, tx_id)
     })
     .await
@@ -1928,17 +2033,170 @@ mod tests {
             .expect("mark valid");
     }
 
-    #[test]
-    fn receipt_admission_sheds_when_full_and_recovers_on_release() {
-        let admission = Arc::new(tokio::sync::Semaphore::new(1));
-        let held = super::admit_receipt_query(&admission).expect("first receipt is admitted");
-        let err = super::admit_receipt_query(&admission).expect_err("a full gate sheds");
-        assert_eq!(
-            actix_web::ResponseError::status_code(&err),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        drop(held);
-        assert!(super::admit_receipt_query(&admission).is_ok());
+    fn receipt_uri(tx_id: H256, ledger: &str) -> String {
+        let tx_id = serde_json::to_value(tx_id)
+            .expect("tx id")
+            .as_str()
+            .expect("base58 tx id")
+            .to_owned();
+        format!("/v1/tx/{tx_id}/receipt?ledger={ledger}")
+    }
+
+    fn receipt_route(
+        admission: Arc<Semaphore>,
+        block_tree: BlockTreeReadGuard,
+        db: irys_database::DatabaseProvider,
+        hold: Option<Arc<super::ReceiptBuildHold>>,
+        finished: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> super::ReceiptRouteState {
+        super::ReceiptRouteState {
+            admission,
+            block_tree,
+            db,
+            geometry: Geometry::TESTING,
+            hold,
+            finished,
+        }
+    }
+
+    /// The service type from `init_service` is not nameable here. The macro keeps it inferred.
+    macro_rules! mount_receipt {
+        ($route:expr) => {
+            actix_web::test::init_service(
+                actix_web::App::new()
+                    .app_data(web::Data::new($route))
+                    .service(
+                        web::scope(crate::API_VERSION)
+                            .route("/tx/{tx_id}/receipt", web::get().to(super::get_tx_receipt)),
+                    ),
+            )
+            .await
+        };
+    }
+
+    macro_rules! receipt_status {
+        ($app:expr, $uri:expr) => {
+            async {
+                let response = actix_web::test::call_service(
+                    $app,
+                    actix_web::test::TestRequest::get().uri($uri).to_request(),
+                )
+                .await;
+                response.status()
+            }
+        };
+    }
+
+    fn one_receipt_permit() -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(1))
+    }
+
+    fn hold_pair(unwind: bool) -> (Arc<super::ReceiptBuildHold>, std::sync::mpsc::Sender<()>) {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hold = Arc::new(super::ReceiptBuildHold {
+            entered: std::sync::atomic::AtomicBool::new(false),
+            release: Mutex::new(release_rx),
+            unwind,
+        });
+        (hold, release_tx)
+    }
+
+    async fn poll_until_build_holds<F>(
+        call: &mut std::pin::Pin<Box<F>>,
+        hold: &super::ReceiptBuildHold,
+    ) where
+        F: std::future::Future<Output = Result<actix_web::dev::ServiceResponse, actix_web::Error>>,
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if hold.entered.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("receipt build did not take the permit");
+            }
+            // The runtime waker has to drive the route. A noop waker leaves the
+            // request pending, so the build never starts.
+            tokio::select! {
+                result = call.as_mut() => {
+                    let response = result.expect("held receipt request");
+                    panic!(
+                        "receipt request finished before the build held the permit: {}",
+                        response.status()
+                    );
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+    }
+
+    async fn poll_until_ready<F>(
+        call: &mut std::pin::Pin<Box<F>>,
+    ) -> Result<actix_web::dev::ServiceResponse, actix_web::Error>
+    where
+        F: std::future::Future<Output = Result<actix_web::dev::ServiceResponse, actix_web::Error>>,
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(5), call.as_mut())
+            .await
+            .expect("receipt request did not finish")
+    }
+
+    async fn wait_until_worker_exits(finished: &std::sync::atomic::AtomicBool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if finished.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("receipt build did not release the permit");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn included_submit_route(
+        tx_id: H256,
+    ) -> (
+        super::ReceiptRouteState,
+        irys_testing_utils::tempfile::TempDir,
+    ) {
+        let (db, tmp) = open_db();
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_root: DataRoot(H256::repeat_byte(0x22)),
+                ledger_id: u32::from(DataLedger::Submit),
+                data_size: 32,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (tx_root, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut inclusion =
+            signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("submit ledger")
+            .tx_root = tx_root;
+        store_canonical(&db, &parent);
+        store_canonical(&db, &inclusion);
+        db.update_eyre(|tx| {
+            insert_tx_header(tx, &tx_header)?;
+            set_data_tx_included_height(tx, &tx_id, 1)?;
+            Ok(())
+        })
+        .expect("submit tx write");
+        let route = receipt_route(one_receipt_permit(), tree_at_height(2), db, None, None);
+        (route, tmp)
     }
 
     #[test]
@@ -2009,55 +2267,127 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unknown_receipt_tx_is_not_found() {
+    fn finished_flag() -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    #[actix_web::test]
+    async fn cancelled_receipt_waiter_stays_unavailable_until_the_build_exits() {
+        use actix_web::dev::Service as _;
+
         let (db, _tmp) = open_db();
-        let tree = tree_at_height(0);
-        let err = super::assemble_tx_receipt(
-            &tree,
-            &db,
-            Geometry::TESTING,
-            DataLedger::Submit,
-            H256::repeat_byte(0x99),
+        let (hold, release_tx) = hold_pair(false);
+        let finished = finished_flag();
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(0),
+            db,
+            Some(Arc::clone(&hold)),
+            Some(Arc::clone(&finished)),
+        ));
+        let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
+        let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
+        let mut call = Box::pin(app.call(request));
+        poll_until_build_holds(&mut call, &hold).await;
+        drop(call);
+
+        // A request that enters the build blocks on the barrier. The gate must
+        // reject it while the cancelled build still owns the permit.
+        let shed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            receipt_status!(&app, &uri),
         )
-        .expect_err("unknown tx");
-        assert!(matches!(err, ApiError::ErrNoId { .. }), "{err}");
+        .await
+        .expect("second receipt request blocked instead of returning 503");
+        assert_eq!(shed, StatusCode::SERVICE_UNAVAILABLE);
+
+        release_tx.send(()).expect("release the build");
+        wait_until_worker_exits(&finished).await;
+        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn receipt_route_serves_again_after_a_successful_build() {
+        let tx_id = H256::repeat_byte(0x77);
+        let (route, _tmp) = included_submit_route(tx_id);
+        let app = mount_receipt!(route);
+        let uri = receipt_uri(tx_id, "submit");
+
+        let first = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get().uri(&uri).to_request(),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let body = actix_web::test::read_body(first).await;
+        let receipt: serde_json::Value = serde_json::from_slice(&body).expect("receipt json");
+        assert_eq!(receipt["dataSize"], "32");
+        assert_eq!(receipt["status"], "pending");
+        assert_eq!(receipt["leafCount"], 1);
         assert_eq!(
-            actix_web::ResponseError::status_code(&err),
-            StatusCode::NOT_FOUND
+            receipt["txId"],
+            serde_json::to_value(tx_id).expect("tx id json")
+        );
+
+        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::OK);
+    }
+
+    #[actix_web::test]
+    async fn receipt_route_rejects_an_unknown_ledger() {
+        let (db, _tmp) = open_db();
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(0),
+            db,
+            None,
+            None,
+        ));
+        let tx_id = H256::repeat_byte(0x99);
+        assert_eq!(
+            receipt_status!(&app, &receipt_uri(tx_id, "nope")).await,
+            StatusCode::BAD_REQUEST
         );
     }
 
     #[actix_web::test]
-    async fn receipt_query_rejects_an_unknown_ledger() {
+    async fn receipt_route_serves_again_after_a_missing_tx() {
+        let (db, _tmp) = open_db();
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(0),
+            db,
+            None,
+            None,
+        ));
+        let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
+        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
+        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn receipt_route_serves_again_after_the_build_unwinds() {
         use actix_web::dev::Service as _;
 
-        async fn ready(
-            _path: web::Path<H256>,
-            _query: web::Query<super::TxReceiptQuery>,
-        ) -> Result<Json<String>, ApiError> {
-            Ok(Json("ok".to_owned()))
-        }
-
-        let app = actix_web::test::init_service(actix_web::App::new().service(
-            web::scope(crate::API_VERSION).route("/tx/{tx_id}/receipt", web::get().to(ready)),
-        ))
-        .await;
-        let tx_id = serde_json::to_value(H256::repeat_byte(0x11))
-            .expect("tx id")
-            .as_str()
-            .expect("base58 tx id")
-            .to_owned();
-        let bad = actix_web::test::TestRequest::get()
-            .uri(&format!("/v1/tx/{tx_id}/receipt?ledger=nope"))
-            .to_request();
-        let bad = app.call(bad).await.expect("bad ledger request");
-        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
-
-        let good = actix_web::test::TestRequest::get()
-            .uri(&format!("/v1/tx/{tx_id}/receipt?ledger=submit"))
-            .to_request();
-        let good = app.call(good).await.expect("submit request");
-        assert_eq!(good.status(), StatusCode::OK);
+        let (db, _tmp) = open_db();
+        let (hold, release_tx) = hold_pair(true);
+        let finished = finished_flag();
+        let app = mount_receipt!(receipt_route(
+            one_receipt_permit(),
+            tree_at_height(0),
+            db,
+            Some(Arc::clone(&hold)),
+            Some(Arc::clone(&finished)),
+        ));
+        let uri = receipt_uri(H256::repeat_byte(0x99), "submit");
+        let request = actix_web::test::TestRequest::get().uri(&uri).to_request();
+        let mut call = Box::pin(app.call(request));
+        poll_until_build_holds(&mut call, &hold).await;
+        release_tx.send(()).expect("release the build");
+        let response = poll_until_ready(&mut call).await.expect("unwind response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        drop(response);
+        drop(call);
+        wait_until_worker_exits(&finished).await;
+        assert_eq!(receipt_status!(&app, &uri).await, StatusCode::NOT_FOUND);
     }
 }
