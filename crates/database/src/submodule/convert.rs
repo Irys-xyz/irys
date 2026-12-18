@@ -28,7 +28,6 @@ use reth_db::mdbx::DatabaseArguments;
 use reth_db::transaction::DbTx as _;
 use reth_db::{Database as _, DatabaseEnv, DatabaseEnvKind, DatabaseError};
 
-use crate::database_schema_version;
 use crate::db::IrysDatabaseExt as _;
 use crate::metadata::MetadataKey;
 use crate::submodule::db::read_schema_bytes;
@@ -37,7 +36,7 @@ use irys_types::DataCommitment;
 
 use crate::tx_path_derive::{
     DerivedTxPath, TxPathBlockCache, consensus_is_behind, derive_tx_path_at_offset_cached,
-    ledger_frontier, tx_header_schema, tx_path_hash,
+    ledger_frontier, tx_path_hash,
 };
 
 use super::migrate::{self, OpenRun};
@@ -1153,15 +1152,7 @@ fn open_consensus(options: &ConvertOptions) -> eyre::Result<DatabaseEnv> {
 }
 
 fn check_consensus_schema(db: &DatabaseEnv) -> eyre::Result<()> {
-    let version = db
-        .view(database_schema_version)
-        .map_err(|err| eyre::eyre!("schema txn failed: {err}"))?
-        .map_err(|err| eyre::eyre!("read consensus schema stamp: {err}"))?;
-    let schema = tx_header_schema(version);
-    if !schema.readable {
-        eyre::bail!("{}", schema.message);
-    }
-    Ok(())
+    crate::tx_path_derive::ensure_offline_consensus_headers(db)
 }
 
 /// Orphan and frontier skips for rows that follow a placement pass.
@@ -5427,7 +5418,7 @@ mod tests {
                 insert_block_header(tx, block)?;
                 insert_block_index_items_for_block(tx, block)?;
             }
-            crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
+            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
             Ok(())
         })?;
         drop(db);
@@ -7950,7 +7941,7 @@ mod tests {
                 insert_block_header(tx, block)?;
                 insert_block_index_items_for_block(tx, block)?;
             }
-            crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
+            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
             Ok(())
         })?;
         drop(db);
@@ -8103,7 +8094,7 @@ mod tests {
                 insert_block_header(tx, block)?;
                 insert_block_index_items_for_block(tx, block)?;
             }
-            crate::set_database_schema_version(tx, DatabaseVersion::V3)?;
+            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
             Ok(())
         })?;
         drop(db);

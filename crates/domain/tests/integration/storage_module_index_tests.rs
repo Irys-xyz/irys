@@ -163,7 +163,7 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     let (tx_ledger_range, tx_partition_range) = calculate_tx_ranges(
         LedgerChunkOffset::from(0),
         &partition_0_range,
-        tx_headers[0].data_size - 1,
+        tx_headers[0].data_size,
         config.consensus.chunk_size,
     );
 
@@ -191,6 +191,15 @@ fn tx_path_overlap_tests() -> eyre::Result<()> {
     verify_data_root_start_offset(submodule, data_commitment, 0);
 
     verify_data_root_data_size(submodule, data_commitment, data_size);
+
+    // The range helper must not drop the last exact chunk. Offset 2 is the
+    // third chunk of this 96-byte transaction.
+    let at_two = submodule
+        .db
+        .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(2)))
+        .expect("read offset 2")
+        .expect("offset 2 is indexed with the first transaction");
+    assert_eq!(at_two.tx_path_hash, Some(placement_root));
 
     // Tx:2 - Overlapping case, tx chunks start in one submodule and go to another
     let start_chunk_offset = LedgerChunkOffset::from(num_chunks_in_tx);

@@ -1078,6 +1078,16 @@ fn read_phase(
             },
         )?;
     }
+    // The index write stored this hash. rmw_path and rmw_root must leave it.
+    // MDBX keeps the tx-path hash. RocksDB v1 reports the placement data root.
+    // Neither value is the transaction id at offset 0.
+    let tx_path_before_rmw = {
+        let store = open(dir)?;
+        store
+            .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
+            .ok_or_else(|| eyre::eyre!("offset 0 missing before rmw"))?
+            .tx_path_hash
+    };
     time_reopen(
         dir,
         disk.as_ref(),
@@ -1120,17 +1130,9 @@ fn read_phase(
     let store = open(dir)?;
     let kept = store.view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?;
     let kept = kept.ok_or_else(|| eyre::eyre!("offset 0 missing after rmw"))?;
-    // MDBX keeps the stored tx-path hash. RocksDB v1 reports the
-    // placement data root. Offset 0 is the start of the first transaction.
-    // MDBX-SUBMODULE-INDEX: delete this arm. Only MDBX stores the tx-path hash.
-    let expected_tx = if store.stores_tx_paths() {
-        hash_at(0)
-    } else {
-        hash_at(0x1000_0000)
-    };
     eyre::ensure!(
-        kept.tx_path_hash == Some(expected_tx),
-        "rmw_path dropped the tx path hash"
+        kept.tx_path_hash == tx_path_before_rmw,
+        "rmw dropped the offset 0 tx path hash"
     );
     Ok(())
 }
@@ -1160,13 +1162,17 @@ fn rmw_root_sample(store: &SubmoduleIndex, args: &Args, i: u32) -> eyre::Result<
         return Ok(RmwRoot::Skipped(ROCKS_RMW_ROOT_SKIP));
     }
     let at = sample_offset(i.wrapping_add(4), args.data_chunks);
-    let tx_start = at / args.tx_chunks * args.tx_chunks;
-    let root = hash_at(u64::from(tx_start) + 0x1000_0000);
-    // Distinct from the indexed row and from every other sample, so
-    // the read-before-write always appends and both engines commit.
+    let place = place_tx(args, at);
+    let root = hash_at(u64::from(place.start) + 0x1000_0000);
+    // Same root and full size as the indexed row, so this is the same
+    // data_commitment. A distinct start offset appends one list element.
     let info = DataRootInfo {
-        start_offset: RelativeChunkOffset(-1),
-        data_size: indexed_data_size(args, 1).saturating_add(u64::from(i) + 1),
+        start_offset: RelativeChunkOffset(
+            i32::try_from(i.saturating_add(1))
+                .unwrap_or(i32::MAX)
+                .saturating_neg(),
+        ),
+        data_size: place.leaves.saturating_mul(CHUNK_SIZE),
         data_root: DataRoot(root),
     };
     let data_commitment =
@@ -1926,17 +1932,6 @@ fn mid_spans(chunks: u32) -> Vec<(u32, u32)> {
         at += stored;
     }
     spans
-}
-
-fn indexed_data_size(args: &Args, count: u32) -> u64 {
-    // A short tail is still the start of a max transaction, so the row records
-    // the full transaction size. The filled mode records only the chunks written.
-    let chunks = if args.workload.is_worst() {
-        MAX_DATA_TX_CHUNKS
-    } else {
-        u64::from(count)
-    };
-    chunks * CHUNK_SIZE
 }
 
 fn rewritten_data_path(args: &Args, offset: u32) -> Vec<u8> {
@@ -3556,6 +3551,124 @@ VmHWM:\t   8600000 kB
         assert_eq!(after.data_size, before.data_size);
         assert_eq!(after.data_root.0, before.data_root.0);
         assert_eq!(after.tx_start_offset, before.tx_start_offset);
+        Ok(())
+    }
+
+    #[test]
+    fn rmw_root_on_mdbx_appends_one_info_for_the_indexed_root() -> eyre::Result<()> {
+        use irys_database::IrysDatabaseArgs as _;
+        use irys_database::submodule::SubmoduleStore as _;
+        use irys_types::DbSyncMode;
+        use reth_db::mdbx::DatabaseArguments;
+
+        let args = parse(&[
+            "--dir",
+            "index-bench",
+            "--chunks",
+            "4",
+            "--small-txs",
+            "2",
+            "--engine",
+            "mdbx",
+            "--reads",
+            "1",
+            "--batch",
+            "4",
+        ])?;
+        let dir = irys_testing_utils::TempDirBuilder::new()
+            .prefix("index_bench_rmw_root_mdbx")
+            .build();
+        let path = dir.path().join("mdbx");
+        std::fs::create_dir_all(&path)?;
+        let store = SubmoduleIndex::open_mdbx(
+            &path,
+            DatabaseArguments::irys_default(DbSyncMode::Durable)?
+                .with_geometry_max_size(Some(1 << 26)),
+        )?;
+        write_tx_index(&store, &args, 8)?;
+        let at = sample_offset(4, args.data_chunks);
+        let place = place_tx(&args, at);
+        let root = hash_at(u64::from(place.start) + 0x1000_0000);
+        let data_size = place.leaves.saturating_mul(super::CHUNK_SIZE);
+        let commitment = irys_types::data_tree::data_commitment(
+            &Geometry::MAINNET,
+            irys_types::DataRoot(root),
+            data_size,
+        );
+        let before = store
+            .view(|tx| tx.get_data_root_infos_for_commitment(commitment))?
+            .expect("indexed infos");
+        assert_eq!(before.0.len(), 1);
+        assert_eq!(before.0[0].data_root.0, root);
+        assert_eq!(before.0[0].data_size, data_size);
+        let outcome = super::rmw_root_sample(&store, &args, 0)?;
+        assert!(matches!(outcome, super::RmwRoot::Wrote));
+        let after = store
+            .view(|tx| tx.get_data_root_infos_for_commitment(commitment))?
+            .expect("infos after append");
+        assert_eq!(after.0.len(), before.0.len() + 1);
+        assert!(
+            after
+                .0
+                .iter()
+                .all(|info| info.data_root.0 == root && info.data_size == data_size)
+        );
+        Ok(())
+    }
+
+    /// The read phase rewrites data paths and appends an info. Offset 0 keeps
+    /// the tx-path hash from the index write. That hash is not `hash_at(0)`.
+    #[test]
+    fn mdbx_read_phase_keeps_the_offset_zero_key() -> eyre::Result<()> {
+        use irys_database::IrysDatabaseArgs as _;
+        use irys_database::submodule::SubmoduleStore as _;
+        use irys_types::DbSyncMode;
+        use irys_types::PartitionChunkOffset;
+        use reth_db::mdbx::DatabaseArguments;
+
+        let args = parse(&[
+            "--dir",
+            "index-bench",
+            "--chunks",
+            "4",
+            "--small-txs",
+            "2",
+            "--engine",
+            "mdbx",
+            "--reads",
+            "1",
+            "--batch",
+            "4",
+        ])?;
+        let dir = irys_testing_utils::TempDirBuilder::new()
+            .prefix("index_bench_mdbx_reads")
+            .build();
+        let path = dir.path().join("mdbx");
+        std::fs::create_dir_all(&path)?;
+        let open = |dir: &std::path::Path| {
+            SubmoduleIndex::open_mdbx(
+                dir,
+                DatabaseArguments::irys_default(DbSyncMode::Durable)?
+                    .with_geometry_max_size(Some(1 << 26)),
+            )
+        };
+        let store = open(&path)?;
+        write_tx_index(&store, &args, 8)?;
+        write_data_paths(&store, &args, 4)?;
+        let before = store
+            .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
+            .expect("offset 0");
+        assert_ne!(
+            before.tx_path_hash,
+            Some(hash_at(0)),
+            "offset 0 stores the path hash, not the transaction id"
+        );
+        drop(store);
+        super::read_phase(&path, "mdbx", &args, &open)?;
+        let after = open(&path)?
+            .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
+            .expect("offset 0 after reads");
+        assert_eq!(after.tx_path_hash, before.tx_path_hash);
         Ok(())
     }
 

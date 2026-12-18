@@ -282,7 +282,17 @@ pub fn verify_ingress_chunk(
         bytes,
         data_path,
     )?;
-    if signer_chunk_root(geometry, signer, bytes) == proven_root {
+    let signer_root = signer_chunk_root(geometry, signer, bytes).map_err(|error| {
+        let actual = match error {
+            crate::error::ChunkLengthError::Empty => 0,
+            crate::error::ChunkLengthError::TooLong { chunk_length, .. } => chunk_length,
+        };
+        VerifyError::InvalidChunkLength {
+            expected: chunk_length,
+            actual,
+        }
+    })?;
+    if signer_root == proven_root {
         Ok(())
     } else {
         Err(VerifyError::ChunkRootMismatch)
