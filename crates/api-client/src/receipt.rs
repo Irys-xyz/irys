@@ -1709,7 +1709,7 @@ mod tests {
 
     #[tokio::test]
     async fn receipt_bad_json_is_fetch() {
-        // Break: treating a 200 with unparseable JSON as NotFound.
+        // Break: treating a 200 with unparsable JSON as NotFound.
         let addr = serve_status(200, b"{");
         let got = fetch_untrusted(addr, &TrustMustNotBeCalled, DataLedger::Submit).await;
         assert!(
