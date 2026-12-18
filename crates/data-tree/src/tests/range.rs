@@ -746,6 +746,76 @@ fn chunk_range_part_opens_every_root_without_bytes() {
     }
 }
 
+/// Returns `first` on even calls and `second` on odd calls.
+struct AlternatingBytes<'a> {
+    first: &'a [u8],
+    second: &'a [u8],
+    calls: std::cell::Cell<usize>,
+}
+
+impl AsRef<[u8]> for AlternatingBytes<'_> {
+    fn as_ref(&self) -> &[u8] {
+        let call = self.calls.get();
+        self.calls.set(call + 1);
+        if call % 2 == 0 {
+            self.first
+        } else {
+            self.second
+        }
+    }
+}
+
+#[test]
+fn one_read_of_a_path_fixes_the_chunk_range_part() {
+    let geometry = Geometry::TESTING;
+    let data = super::pattern(64);
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    // Chunk 1's left sibling is read from the second view of this one path.
+    let honest = tree.chunk_proof(1).unwrap().into_bytes();
+    let mut flipped = honest.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    let path = AlternatingBytes {
+        first: &honest,
+        second: &flipped,
+        calls: std::cell::Cell::new(0),
+    };
+    chunk_root_range_proof(
+        &geometry,
+        &tree.data_commitment(),
+        tree.data_size(),
+        1,
+        &[path],
+    )
+    .expect("the first read is the path used for every check");
+}
+
+#[test]
+fn one_read_of_a_path_fixes_the_segment_range() {
+    let geometry = Geometry::TESTING;
+    let data = super::pattern(64);
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let honest = tree.chunk_proof(0).unwrap().into_bytes();
+    let mut flipped = honest.clone();
+    flipped[size_of::<u32>()] ^= 1;
+    let path = AlternatingBytes {
+        first: &honest,
+        second: &flipped,
+        calls: std::cell::Cell::new(0),
+    };
+    let chunk = &data[..usize::try_from(geometry.chunk_size()).unwrap()];
+    segment_range_proof_from_chunk_proofs(
+        &geometry,
+        &tree.data_commitment(),
+        tree.data_size(),
+        0,
+        u64::from(geometry.segments_per_chunk()),
+        &[path],
+        chunk,
+        chunk,
+    )
+    .expect("the first read is the path used for every check");
+}
+
 #[test]
 fn chunk_range_part_rejects_bad_indexes_roots_and_lengths() {
     let geometry = Geometry::TESTING;

@@ -213,16 +213,16 @@ pub fn chunk_root_range_proof<P: AsRef<[u8]>>(
     first_chunk: u32,
     chunk_paths: &[P],
 ) -> Result<DataPath, VerifyError> {
+    let paths: Vec<&[u8]> = chunk_paths.iter().map(AsRef::as_ref).collect();
     let path_count =
-        u32::try_from(chunk_paths.len()).map_err(|_| VerifyError::ChunkPathCountMismatch {
+        u32::try_from(paths.len()).map_err(|_| VerifyError::ChunkPathCountMismatch {
             expected: geometry.chunk_count(data_size).unwrap_or(0),
-            actual: chunk_paths.len(),
+            actual: paths.len(),
         })?;
     let range = ChunkRange::new(geometry, data_size, first_chunk, path_count)?;
     let tree_chunk_count = geometry.chunk_count(data_size)?;
     let mut part = Vec::with_capacity(chunk_range_part_len(tree_chunk_count, range).unwrap_or(0));
-    for (path, chunk_index) in chunk_paths.iter().zip(range.start..range.end) {
-        let path = path.as_ref();
+    for (path, chunk_index) in paths.iter().zip(range.start..range.end) {
         let expected = CHUNK_ROOT_ITEM_SIZE
             + usize::try_from(
                 depth(chunk_index, tree_chunk_count)
@@ -241,8 +241,8 @@ pub fn chunk_root_range_proof<P: AsRef<[u8]>>(
     append_chunk_boundaries_from_paths(
         range,
         tree_chunk_count,
-        &chunk_paths[0].as_ref()[CHUNK_ROOT_ITEM_SIZE..],
-        &chunk_paths[chunk_paths.len() - 1].as_ref()[CHUNK_ROOT_ITEM_SIZE..],
+        &paths[0][CHUNK_ROOT_ITEM_SIZE..],
+        &paths[paths.len() - 1][CHUNK_ROOT_ITEM_SIZE..],
         &mut part,
     )?;
     let part = DataPath::from_generated(part);
@@ -278,13 +278,14 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
     first_chunk_bytes: &[u8],
     last_chunk_bytes: &[u8],
 ) -> Result<DataPath, VerifyError> {
+    let paths: Vec<&[u8]> = chunk_paths.iter().map(AsRef::as_ref).collect();
     let range = validate_segment_range(geometry, data_size, first_segment, segment_count)?;
     let chunks = range.chunks(geometry);
     let covered = chunks.end - chunks.start;
-    if u32::try_from(chunk_paths.len()) != Ok(covered) {
+    if u32::try_from(paths.len()) != Ok(covered) {
         return Err(VerifyError::ChunkPathCountMismatch {
             expected: covered,
-            actual: chunk_paths.len(),
+            actual: paths.len(),
         });
     }
     for (chunk_index, bytes) in [
@@ -297,14 +298,14 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
             return Err(VerifyError::InvalidChunkLength { expected, actual });
         }
     }
-    let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, chunk_paths)?;
+    let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, &paths)?;
     for (path, bytes) in [
-        (&chunk_paths[0], first_chunk_bytes),
-        (&chunk_paths[chunk_paths.len() - 1], last_chunk_bytes),
+        (paths[0], first_chunk_bytes),
+        (paths[paths.len() - 1], last_chunk_bytes),
     ] {
         let root = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
         // The part was verified, so this copy of `R_k` is the committed root.
-        if root.as_bytes() != &path.as_ref()[size_of::<u32>()..CHUNK_ROOT_ITEM_SIZE] {
+        if root.as_bytes() != &path[size_of::<u32>()..CHUNK_ROOT_ITEM_SIZE] {
             return Err(VerifyError::ChunkRootMismatch);
         }
     }
