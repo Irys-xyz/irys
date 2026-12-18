@@ -1015,33 +1015,94 @@ pub struct AssignmentSnapshot {
     canonical_partition_chunks: u64,
 }
 
+/// A captured slot's ledger range, or why it has none.
+///
+/// A missing slot and a width change are not failed reads. An end that does
+/// not fit still names the offsets at and above `start`.
+#[derive(Debug)]
+pub(crate) enum LedgerRangeRead {
+    Ready(LedgerChunkRange),
+    NoPartition,
+    NoSlot,
+    WidthChanged {
+        retained: u64,
+        canonical: u64,
+    },
+    EndOverflow {
+        start: u64,
+        chunks: u64,
+    },
+    /// No offset of this slot fits in `u64`.
+    NotRepresentable(eyre::Report),
+}
+
+impl LedgerRangeRead {
+    pub(crate) fn into_range(self) -> eyre::Result<LedgerChunkRange> {
+        match self {
+            Self::Ready(range) => Ok(range),
+            Self::NoPartition => Err(eyre::eyre!("Partition not assigned!")),
+            Self::NoSlot => Err(eyre::eyre!("Ledger slot not assigned!")),
+            Self::WidthChanged {
+                retained,
+                canonical,
+            } => Err(eyre::eyre!(
+                "ledger mapping refused: retained width {retained} differs from canonical width {canonical}"
+            )),
+            Self::EndOverflow { .. } => Err(eyre::eyre!("ledger slot end overflow")),
+            Self::NotRepresentable(error) => Err(error),
+        }
+    }
+
+    /// `true` when this read covers any offset of `requested`.
+    pub(crate) fn overlaps(&self, requested: &LedgerChunkRange) -> bool {
+        match self {
+            Self::Ready(range) => range.overlaps(requested),
+            Self::EndOverflow { start, .. } => *requested.end() >= *start,
+            _ => false,
+        }
+    }
+
+    /// `true` when `offset` is inside this read.
+    pub(crate) fn contains_point(&self, offset: LedgerChunkOffset) -> bool {
+        match self {
+            Self::Ready(range) => range.contains_point(offset),
+            Self::EndOverflow { start, .. } => *offset >= *start,
+            _ => false,
+        }
+    }
+}
+
 impl AssignmentSnapshot {
     /// Ledger range of the captured slot and widths.
     ///
     /// Does not read the live assignment. A resize or a slot move after
     /// this snapshot was taken stays out of the translation.
-    pub(crate) fn ledger_range(&self) -> eyre::Result<LedgerChunkRange> {
+    pub(crate) fn ledger_range(&self) -> LedgerRangeRead {
         let Some(assignment) = self.assignment else {
-            return Err(eyre::eyre!("Partition not assigned!"));
+            return LedgerRangeRead::NoPartition;
         };
         let Some(slot_index) = assignment.slot_index else {
-            return Err(eyre::eyre!("Ledger slot not assigned!"));
+            return LedgerRangeRead::NoSlot;
         };
-        eyre::ensure!(
-            self.partition_chunks == self.canonical_partition_chunks,
-            "ledger mapping refused: retained width {} differs from canonical width {}",
-            self.partition_chunks,
-            self.canonical_partition_chunks
-        );
+        if self.partition_chunks != self.canonical_partition_chunks {
+            return LedgerRangeRead::WidthChanged {
+                retained: self.partition_chunks,
+                canonical: self.canonical_partition_chunks,
+            };
+        }
         let chunks = self.partition_chunks;
-        let start = u64::try_from(slot_index)
-            .wrap_err("ledger slot index does not fit in u64")?
-            .checked_mul(chunks)
-            .ok_or_else(|| eyre!("ledger slot base overflow"))?;
-        let end = start
-            .checked_add(chunks)
-            .ok_or_else(|| eyre!("ledger slot end overflow"))?;
-        Ok(LedgerChunkRange(ledger_chunk_offset_ie!(start, end)))
+        let Ok(slot) = u64::try_from(slot_index) else {
+            return LedgerRangeRead::NotRepresentable(eyre::eyre!(
+                "ledger slot index does not fit in u64"
+            ));
+        };
+        let Some(start) = slot.checked_mul(chunks) else {
+            return LedgerRangeRead::NotRepresentable(eyre::eyre!("ledger slot base overflow"));
+        };
+        let Some(end) = start.checked_add(chunks) else {
+            return LedgerRangeRead::EndOverflow { start, chunks };
+        };
+        LedgerRangeRead::Ready(LedgerChunkRange(ledger_chunk_offset_ie!(start, end)))
     }
 
     /// `chunk_range` as partition offsets, using the captured ledger range.
@@ -1049,7 +1110,7 @@ impl AssignmentSnapshot {
         &self,
         chunk_range: LedgerChunkRange,
     ) -> eyre::Result<PartitionChunkRange> {
-        let storage_module_range = self.ledger_range()?;
+        let storage_module_range = self.ledger_range().into_range()?;
         eyre::ensure!(
             storage_module_range.contains_interval(&chunk_range),
             "chunk_range {:?} is not contained in the storage module's ledger range {:?}; intersect it with the module range first",
@@ -1072,7 +1133,7 @@ impl AssignmentSnapshot {
         &self,
         ledger_offset: LedgerChunkOffset,
     ) -> eyre::Result<PartitionChunkOffset> {
-        let storage_module_range = self.ledger_range()?;
+        let storage_module_range = self.ledger_range().into_range()?;
         let start = (*ledger_offset)
             .checked_sub(*storage_module_range.start())
             .ok_or_else(|| eyre!("chunk offset not in storage module"))?;
@@ -9693,7 +9754,7 @@ impl StorageModule {
         // Use the captured slot and widths. A later read could see a
         // different slot and back, and the equality check would then commit
         // the wrong rows.
-        let storage_range = snapshot.ledger_range()?;
+        let storage_range = snapshot.ledger_range().into_range()?;
         let tx_path_hash = H256::from(irys_types::hash_sha256(tx_path));
         let (partition_overlap, start_offset) =
             self.partition_overlap_in(chunk_range, storage_range)?;
@@ -11532,7 +11593,7 @@ impl StorageModule {
 
     /// Ledger range from the slot and widths in one snapshot.
     pub fn get_storage_module_ledger_offsets(&self) -> eyre::Result<LedgerChunkRange> {
-        self.assignment_snapshot().ledger_range()
+        self.assignment_snapshot().ledger_range().into_range()
     }
 
     /// Ledger range as partition offsets.
@@ -11864,9 +11925,7 @@ pub fn get_overlapped_storage_modules(
                 .assignment
                 .and_then(|assignment| assignment.ledger_id)
                 == Some(ledger as u32)
-                && snapshot
-                    .ledger_range()
-                    .is_ok_and(|range| range.overlaps(tx_chunk_range))
+                && snapshot.ledger_range().overlaps(tx_chunk_range)
         })
         .cloned()
         .collect()
@@ -11888,9 +11947,7 @@ pub fn get_storage_module_at_offset(
                 .assignment
                 .and_then(|assignment| assignment.ledger_id)
                 == Some(ledger as u32)
-                && snapshot
-                    .ledger_range()
-                    .is_ok_and(|range| range.contains_point(chunk_offset))
+                && snapshot.ledger_range().contains_point(chunk_offset)
         })
         .cloned()
 }
@@ -12133,7 +12190,7 @@ mod tests {
         storage.assign_partition(next, 3)?;
         storage.set_partition_chunks(4)?;
 
-        assert_eq!(snapshot.ledger_range()?.0, before);
+        assert_eq!(snapshot.ledger_range().into_range()?.0, before);
         assert_eq!(
             storage.get_storage_module_ledger_offsets()?.0,
             ledger_chunk_offset_ie!(16, 20)

@@ -17,6 +17,12 @@ irys_utils::define_metrics! {
 pub(super) fn record_chunk_ingested(bytes: u64) {
     CHUNKS_INGESTED.add(1, &[]);
     BYTES_INGESTED.add(bytes, &[]);
+    // A process-wide count moves when another test ingests during an await.
+    // This counter belongs to the task that set it.
+    #[cfg(test)]
+    let _ = CHUNK_INGESTED_OBSERVER.try_with(|counter| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
 }
 
 pub(super) fn record_chunk_duplicate() {
@@ -58,6 +64,12 @@ pub(super) fn record_module_write_skipped() {
 #[cfg(test)]
 static MODULE_WRITES_SKIPPED_TEST: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+// Ingest count for the task that installed it. Other tests do not move it.
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static CHUNK_INGESTED_OBSERVER: std::sync::Arc<std::sync::atomic::AtomicU64>;
+}
 
 /// Process-wide count of [`record_module_write_skipped`] calls.
 ///
