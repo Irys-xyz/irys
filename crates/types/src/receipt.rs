@@ -61,6 +61,9 @@ pub struct TxRootAnchor {
     pub ledger_id: u32,
     pub tx_root: H256,
     pub total_chunks: u64,
+    /// Cumulative chunk total of the previous block's entry for this ledger.
+    /// The predecessor comes from a trusted chain index. A missing predecessor
+    /// ledger entry has cumulative total 0.
     pub previous_total_chunks: u64,
 }
 
@@ -183,7 +186,8 @@ pub enum TxReceiptError {
 /// membership. A version 1 header must contain its signed PoA chunk. A version
 /// 2 header can have `poa.chunk = None` because its signing preimage does not
 /// contain the chunk. `trusted_previous_total_chunks` must come from the
-/// previous block's ledger entry in a trusted chain index.
+/// previous block's ledger entry in a trusted chain index. A missing
+/// predecessor ledger entry has cumulative total 0.
 pub fn verify_tx_receipt(
     expected_tx_id: H256,
     expected_ledger: DataLedger,
