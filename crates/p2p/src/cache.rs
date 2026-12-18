@@ -300,6 +300,13 @@ mod tests {
     #[test]
     fn transactions_do_not_exceed_the_capacity() {
         let cache = GossipCache::new();
+        let peer = IrysPeerId::from(irys_types::IrysAddress::from([7_u8; 20]));
+        let key = GossipCacheKey::Transaction(H256::from_low_u64_be(1));
+        cache.record_seen(peer, key).unwrap();
+        assert!(
+            cache.peers_that_have_seen(&key).unwrap().contains(&peer),
+            "the lookup returns the peer that saw the transaction"
+        );
 
         for value in 0..=GOSSIP_CACHE_MAX_TRANSACTIONS {
             cache
@@ -317,6 +324,14 @@ mod tests {
     #[test]
     fn payloads_do_not_exceed_the_capacity() {
         let cache = GossipCache::new();
+        let peer = IrysPeerId::from(irys_types::IrysAddress::from([7_u8; 20]));
+        let key =
+            GossipCacheKey::ExecutionPayload(B256::from(reth::revm::primitives::U256::from(1_u64)));
+        cache.record_seen(peer, key).unwrap();
+        assert!(
+            cache.peers_that_have_seen(&key).unwrap().contains(&peer),
+            "the lookup returns the peer that saw the execution payload"
+        );
 
         for value in 0..=GOSSIP_CACHE_MAX_PAYLOADS {
             cache

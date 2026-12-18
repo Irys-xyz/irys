@@ -9920,8 +9920,10 @@ mod tests {
                 Arc::clone(&failed),
                 Arc::clone(&healthy),
             ])));
+        inner.ingress_proof_readiness_scheduler = IngressProofReadinessScheduler::new();
 
         let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+        let commitment = chunk.data_commitment(&inner.config.data_tree_geometry());
         let offset = PartitionChunkOffset::from(0);
 
         inner
@@ -9938,6 +9940,15 @@ mod tests {
         assert!(
             !failed.is_data_chunk_durable_at(offset),
             "the failed module does not hold the chunk"
+        );
+        assert!(
+            inner
+                .ingress_proof_readiness_scheduler
+                .pending
+                .lock()
+                .expect("readiness pending set lock poisoned")
+                .contains(&commitment),
+            "a partial module write must schedule a proof check"
         );
         let (broadcast, _) = receivers
             .gossip_broadcast
@@ -9966,6 +9977,7 @@ mod tests {
             failed.is_data_chunk_durable_at(offset),
             "the resend stores the chunk on the module that recovered"
         );
+        inner.ingress_proof_readiness_scheduler.shutdown();
         Ok(())
     }
 
@@ -10182,6 +10194,7 @@ mod tests {
 
         let geometry = inner.config.data_tree_geometry();
         let commitment = chunk.data_commitment(&geometry);
+        inner.ingress_proof_readiness_scheduler = IngressProofReadinessScheduler::new();
         let db = inner.irys_db.clone();
         inner.chunk_data_writer =
             super::super::chunk_data_writer::ChunkDataWriter::spawn_with_before_write_for_test(
@@ -10221,6 +10234,15 @@ mod tests {
             receivers.gossip_broadcast.try_recv().is_err(),
             "an uncached body must not be gossiped"
         );
+        assert!(
+            !inner
+                .ingress_proof_readiness_scheduler
+                .pending
+                .lock()
+                .expect("readiness pending set lock poisoned")
+                .contains(&commitment),
+            "a pruned cache row must not schedule a proof check"
+        );
         healthy.force_sync_pending_chunks()?;
         assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
 
@@ -10238,6 +10260,7 @@ mod tests {
             .expect("the retry writes the module that failed");
         failed.force_sync_pending_chunks()?;
         assert!(failed.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
+        inner.ingress_proof_readiness_scheduler.shutdown();
         Ok(())
     }
 
