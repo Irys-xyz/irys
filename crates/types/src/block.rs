@@ -384,10 +384,11 @@ impl IrysBlockHeader {
     ///
     /// The parent epoch is not available here. Admission therefore allows both
     /// data-ledger shapes validation can accept, and it does not check the
-    /// stake-clamped `required_proof_count`. A positive epoch height carries at
-    /// most one per-block commitment list from each ordinary block since the
-    /// previous epoch. Height 0 is genesis and stays uncapped. Proof caps use
-    /// the same hardfork accessors as validation, at this header's timestamp.
+    /// stake-clamped `required_proof_count`. An epoch boundary carries at most
+    /// one per-block commitment list from each ordinary block in the epoch.
+    /// Height 0 is that boundary too: genesis is version 1, so this check does
+    /// not see a genesis header. Proof caps use the same hardfork accessors as
+    /// validation, at this header's timestamp.
     fn v2_admission_bounds_hold(&self, consensus: &crate::ConsensusConfig) -> bool {
         // The mining hash reads every path byte. Validation rejects a
         // transaction path above 16 bytes plus 32 siblings, and a data path
@@ -423,28 +424,27 @@ impl IrysBlockHeader {
                 return false;
             }
         }
-        // Height 0 is genesis, not an epoch rollup. A later epoch block can
-        // hold one capped list from each ordinary block since the previous
-        // epoch, and no more. Validation requires that exact snapshot.
-        if self.height != 0 {
-            let per_block = consensus.mempool.max_commitment_txs_per_block;
-            let cap = if self
-                .height
-                .is_multiple_of(consensus.epoch.num_blocks_in_epoch)
-            {
-                per_block.saturating_mul(consensus.epoch.num_blocks_in_epoch.saturating_sub(1))
-            } else {
-                per_block
-            };
-            let commitment_ids = self
-                .system_ledgers
-                .iter()
-                .find(|ledger| ledger.ledger_id == SystemLedger::Commitment.get_id())
-                .map(|ledger| ledger.tx_ids.len())
-                .unwrap_or(0);
-            if count_exceeds(commitment_ids, cap) {
-                return false;
-            }
+        // An epoch block can hold one capped list from each ordinary block
+        // since the previous epoch, and no more. Validation requires that
+        // snapshot. Height 0 is an epoch boundary. Genesis is version 1, so a
+        // version 2 header here uses the same ceiling.
+        let per_block = consensus.mempool.max_commitment_txs_per_block;
+        let cap = if self
+            .height
+            .is_multiple_of(consensus.epoch.num_blocks_in_epoch)
+        {
+            per_block.saturating_mul(consensus.epoch.num_blocks_in_epoch.saturating_sub(1))
+        } else {
+            per_block
+        };
+        let commitment_ids = self
+            .system_ledgers
+            .iter()
+            .find(|ledger| ledger.ledger_id == SystemLedger::Commitment.get_id())
+            .map(|ledger| ledger.tx_ids.len())
+            .unwrap_or(0);
+        if count_exceeds(commitment_ids, cap) {
+            return false;
         }
         // Publish followed by Submit, or the full ledger list. The parent
         // epoch's cascade state picks one. Both are valid shapes.
@@ -2772,10 +2772,11 @@ mod tests {
         );
     }
 
-    /// A positive epoch height can carry one capped commitment list from each
+    /// An epoch boundary can carry one capped commitment list from each
     /// ordinary block since the previous epoch. That largest list is admitted
-    /// and hashed. One more id is refused before the hash. Height 0 is genesis
-    /// and stays uncapped, including a version 1 header.
+    /// and hashed. One more id is refused before the hash. Height 0 is an
+    /// epoch boundary for a version 2 header, so it uses the same ceiling.
+    /// A version 1 header at height 0 stays uncapped.
     #[test]
     fn version_2_admission_caps_an_epoch_commitment_list() {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
@@ -2823,6 +2824,25 @@ mod tests {
             "one id over the epoch ceiling must not be hashed"
         );
 
+        let height_zero_at_ceiling = signed_v2(&config, |inner| {
+            inner.height = 0;
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+            inner.system_ledgers = vec![SystemTransactionLedger {
+                ledger_id: SystemLedger::Commitment.get_id(),
+                tx_ids: ids(ceiling),
+            }];
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&height_zero_at_ceiling, &consensus);
+        assert!(
+            admitted,
+            "a version 2 header at height 0 must admit the epoch commitment ceiling"
+        );
+        assert_eq!(
+            hashed, 1,
+            "a height 0 header at the ceiling hashes its publish group"
+        );
+
         let height_zero = signed_v2(&config, |inner| {
             inner.height = 0;
             inner.data_ledgers[0].tx_ids = ids(1);
@@ -2834,12 +2854,12 @@ mod tests {
         });
         let (admitted, hashed) = groups_hashed_by_admission(&height_zero, &consensus);
         assert!(
-            admitted,
-            "height 0 is genesis and keeps an uncapped commitment list"
+            !admitted,
+            "one id over the epoch ceiling at height 0 must be rejected"
         );
         assert_eq!(
-            hashed, 1,
-            "a height 0 header still hashes its publish group"
+            hashed, 0,
+            "an oversized version 2 header at height 0 must not be hashed"
         );
 
         let mut version_1 = mock_header();
