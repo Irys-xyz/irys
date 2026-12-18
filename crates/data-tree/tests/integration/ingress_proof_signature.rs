@@ -38,7 +38,7 @@ fn independent_signing_digest_matches_the_python_vector() {
     let text = fs::read_to_string(path).expect("read ingress-proof signature vectors");
     let cases: Vec<Case> =
         serde_json::from_str(&text).expect("parse ingress-proof signature vectors");
-    assert_eq!(cases.len(), 2);
+    assert_eq!(cases.len(), 3);
 
     for case in &cases {
         assert_eq!(case.message_len, 144, "{}", case.name);

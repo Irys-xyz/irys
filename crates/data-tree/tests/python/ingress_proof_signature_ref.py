@@ -113,6 +113,21 @@ def main():
             0xEF,
             0x10,
         ),
+        # Chain id uses both 32-bit halves. The range sets bit 31.
+        # The size does not fit in 32 bits. The end is inside the chunk count.
+        case(
+            "wide-chain-and-range",
+            262144,
+            64,
+            0x0102030405060708,
+            0x55,
+            0x66,
+            0x80000001 * 262144,
+            0x80000000,
+            0x80000001,
+            0x77,
+            0x88,
+        ),
     ]
     out = Path(__file__).resolve().parents[2] / "vectors" / "ingress-proof-signature.json"
     out.write_text(json.dumps(cases, indent=2) + "\n", encoding="ascii")

@@ -30,5 +30,21 @@
     "commitment_hex": "440aaa003397d0a812de2f6917b04b4662793df758c5e35c87250df461de2863",
     "digest_hex": "4e62ccbfa925f1833e64cc041541aab206e07edf1b92c3b6a7f64150ad0e50c4",
     "message_len": 144
+  },
+  {
+    "name": "wide-chain-and-range",
+    "chunk_size": 262144,
+    "segments_per_chunk": 64,
+    "chain_id": 72623859790382856,
+    "tx_id_hex": "55565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374",
+    "data_root_hex": "666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485",
+    "data_size": 562949953683456,
+    "chunk_start": 2147483648,
+    "chunk_end": 2147483649,
+    "ingress_root_hex": "7778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293949596",
+    "anchor_hex": "88898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7",
+    "commitment_hex": "86dffb4d172941b9beda8988febde77527903834b947b9e56c306476d23e174d",
+    "digest_hex": "b0e3744c67fd86b79cf8d73087280305c31ab6eebbbe53a2f0672eef437ccc3c",
+    "message_len": 144
   }
 ]

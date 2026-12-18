@@ -594,10 +594,11 @@ pub fn verify_ingress_proof<C: AsRef<[u8]>>(
 #[cfg(test)]
 mod tests {
     use alloy_rlp::{Decodable as _, Encodable as _};
+    use k256::ecdsa::SigningKey;
 
     use crate::{
         Compact as _, ConsensusConfig, DataRoot, DataTransactionHeader, H256, IngressProofsList,
-        IrysSignature, VersionDiscriminant as _,
+        IrysAddress, IrysSignature, VersionDiscriminant as _,
         ingress::{BlockIngressProof, IngressProof, IngressProofV2},
         irys::IrysSigner,
     };
@@ -717,15 +718,46 @@ mod tests {
         Ok(())
     }
 
+    /// Fixed key for the vector signer. RFC 6979 makes each signature deterministic.
+    const VECTOR_SIGNING_KEY: &str =
+        "db793353b633df950842415065f769699541160845d73db902eadee6bc5042d0";
+    const VECTOR_SIGNER_ADDRESS: &str = "64f1a2829e0e698c18e7792d6e74f67d89aa0a32";
+
+    /// 65-byte signature (`as_bytes`) and proof id for `VECTOR_SIGNING_KEY`.
+    fn pinned_vector_signature(name: &str) -> (&'static str, &'static str) {
+        match name {
+            "testing-one-chunk" => (
+                "29d40e8c54e8518d825cd6d97f141b83dcac28d4b197100a257f4194559503f14ac4e79e25a2e9f2e00e0a07e73f19f8c174c794dd33ece4cc278029a73043c71b",
+                "196bd20f622beff4dab837a45935dad126f05f33e11cbcdf86c64ef3d68c5c23",
+            ),
+            "mainnet-partial" => (
+                "195f02ea58e745471c249a7595c3ef46ac78d6edd83748ad17e0627c99f6575a21cdeac5232c890e21ee99a210cfbb9fddf60fe00f330b1a777109140baa4e501b",
+                "5e83583998069deb50169b2732a0f68bf647722e20ab0472a67ea4f27f4c538b",
+            ),
+            "wide-chain-and-range" => (
+                "fba44c13f3adb5be65e16846edba2eb423caa78ffdc03b2854ff6ad8b8b6383a76825cae38b0591f234697fa689eb2a837521de0ad388d3c4c68ee52f76b30d01c",
+                "27b000a141d93a0abe8ec2795efe29c06c47a093d43d9f6758bfcca8da8bc0f9",
+            ),
+            other => panic!("no pinned signature for {other}"),
+        }
+    }
+
     /// The vector file comes from the Python reference, not from this code.
+    ///
+    /// Each case is signed by [`IrysSigner::sign_ingress_proof`] under that
+    /// case's geometry. A signer that ignores the geometry still matches a
+    /// testing-geometry case.
     #[test]
     fn signing_digest_and_id_match_the_independent_vectors() -> eyre::Result<()> {
         let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
             "../../data-tree/vectors/ingress-proof-signature.json"
         ))?;
-        assert!(!cases.is_empty());
-        let signer = IrysSigner::random_signer(&ConsensusConfig::testing());
+        assert_eq!(cases.len(), 3);
+        let signing_key = SigningKey::from_slice(hex::decode(VECTOR_SIGNING_KEY)?.as_slice())?;
+        let expected_address =
+            IrysAddress::from_slice(hex::decode(VECTOR_SIGNER_ADDRESS)?.as_slice());
         for case in &cases {
+            let name = case["name"].as_str().expect("vector name");
             let number = |key: &str| case[key].as_u64().expect("vector number");
             let hash = |key: &str| {
                 let bytes = hex::decode(case[key].as_str().expect("vector hex")).expect("hex");
@@ -736,10 +768,8 @@ mod tests {
                 u32::try_from(number("segments_per_chunk"))?,
             )?;
             let digest = hash("digest_hex");
-            let signature: crate::Signature =
-                signer.signer.sign_prehash_recoverable(&digest.0)?.into();
-            let proof = IngressProof::V2(IngressProofV2 {
-                signature: IrysSignature::new(signature),
+            let mut proof = IngressProof::V2(IngressProofV2 {
+                signature: IrysSignature::default(),
                 tx_id: hash("tx_id_hex"),
                 data_root: DataRoot(hash("data_root_hex")),
                 data_size: number("data_size"),
@@ -749,18 +779,23 @@ mod tests {
                 chain_id: number("chain_id"),
                 anchor: hash("anchor_hex"),
             });
+            let signer = IrysSigner {
+                signer: signing_key.clone(),
+                chain_id: number("chain_id"),
+                data_tree_geometry: geometry,
+            };
+            assert_eq!(signer.address(), expected_address);
+            signer.sign_ingress_proof(&mut proof)?;
 
-            assert_eq!(proof.signing_digest(&geometry), digest.0);
-            assert_eq!(proof.recover_signer(&geometry)?, signer.address());
-
-            let mut preimage = digest.0.to_vec();
-            preimage.extend_from_slice(&signature.r().to_be_bytes::<32>());
-            preimage.extend_from_slice(&signature.s().to_be_bytes::<32>());
-            preimage.push(27 + u8::from(signature.v()));
+            assert_eq!(proof.signing_digest(&geometry), digest.0, "{name}");
+            assert_eq!(proof.recover_signer(&geometry)?, expected_address, "{name}");
+            let (signature_hex, id_hex) = pinned_vector_signature(name);
             assert_eq!(
-                proof.id(&geometry),
-                H256::from(alloy_primitives::keccak256(&preimage).0)
+                hex::encode(proof.signature.as_bytes()),
+                signature_hex,
+                "{name}"
             );
+            assert_eq!(hex::encode(proof.id(&geometry).0), id_hex, "{name}");
         }
         Ok(())
     }
