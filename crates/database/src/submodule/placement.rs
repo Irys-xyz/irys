@@ -231,9 +231,10 @@ fn covering_info(
 
 /// Data root and data commitment for a stored tx path.
 ///
-/// The leaf re-check binds the returned root and size to the stored leaf. It
-/// does not check a ledger root. `Ok(None)` means that the path bytes are
-/// absent. A missing binding or a leaf mismatch is corruption.
+/// The stored-path check rebuilds the tx-entry hash and compares the storage
+/// key. It does not walk siblings or check a ledger root. `Ok(None)` means
+/// that the path bytes are absent. A missing binding or a key mismatch is
+/// corruption.
 fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
     reader: &R,
     tx_path_hash: H256,

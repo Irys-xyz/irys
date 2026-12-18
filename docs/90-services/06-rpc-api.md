@@ -248,7 +248,7 @@ separate read and check them against `dataRoot` with their data paths.
 
 - `200`: The receipt was built and verified.
 - `400`: The ledger is invalid.
-- `404`: The transaction is unknown, is not in the requested ledger, its
+- `404`: The transaction is unknown, is not in the requested ledger, or its
   canonical inclusion block is unavailable.
 - `500`: Receipt construction or self-verification fails, a required
   transaction header is unavailable, or another internal error occurs.

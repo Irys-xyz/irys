@@ -1032,7 +1032,8 @@ impl DataTransactionLedger {
     /// Compute a ledger `tx_root` and all transaction paths.
     ///
     /// Leaves use transaction order and block-relative chunk ranges. An empty
-    /// ledger keeps the protocol value `H256::zero()`.
+    /// ledger keeps the protocol value `H256::zero()`. Geometry is checked per
+    /// entry, so an empty list accepts `chunk_size` 0.
     pub fn merklize_tx_root(
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
@@ -1059,6 +1060,8 @@ impl DataTransactionLedger {
     }
 
     /// Compute a ledger `tx_root` without transaction paths.
+    ///
+    /// Geometry is checked per entry. An empty list accepts `chunk_size` 0.
     pub fn compute_tx_root(
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
