@@ -454,17 +454,27 @@ impl TrustedChain for HttpTrustedChain {
             IndexLookup::Absent => {}
         }
 
-        // A version 1 header signs the PoA chunk. The anchor path does not need it.
-        let Some(full_header) = self.header_by_hash(block_hash, true).await? else {
-            return Err(missing(eyre!(
-                "trusted node no longer has live block {block_hash}"
-            )));
+        // A version 1 header signs the PoA chunk, so the live path reads /full
+        // and checks it is the same block. Version 2 leaves the chunk out of
+        // the signing preimage, so the header already read is enough.
+        let full_header = if matches!(header, IrysBlockHeader::V1(_)) {
+            let Some(full_header) = self.header_by_hash(block_hash, true).await? else {
+                return Err(missing(eyre!(
+                    "trusted node no longer has live block {block_hash}"
+                )));
+            };
+            if full_header.block_hash() != block_hash
+                || full_header.height != header.height
+                || full_header.previous_block_hash != header.previous_block_hash
+            {
+                return Err(missing(eyre!(
+                    "trusted full header for {block_hash} does not match the header at its height"
+                )));
+            }
+            full_header
+        } else {
+            header.clone()
         };
-        if full_header.block_hash() != block_hash {
-            return Err(missing(eyre!(
-                "trusted full header hash does not match the requested block"
-            )));
-        }
         let previous_total_chunks = if header.height == 0 {
             0
         } else {
@@ -1656,5 +1666,160 @@ mod tests {
         assert_eq!(got.tx_id(), receipt.tx_id);
         assert_eq!(got.block_hash(), receipt.block_hash);
         assert_eq!(got.status(), TxReceiptStatus::Final);
+    }
+
+    fn versioned_submit_header(
+        version2: bool,
+        height: u64,
+        block_hash: H256,
+        previous: H256,
+        submit_total: u64,
+    ) -> Vec<u8> {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = height;
+        header.block_hash = block_hash;
+        header.previous_block_hash = previous;
+        let submit = header
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("mock header has a Submit ledger");
+        submit.total_chunks = submit_total;
+        if version2 {
+            let IrysBlockHeader::V1(inner) = header else {
+                panic!("mock header is version 1");
+            };
+            header = IrysBlockHeader::V2(inner);
+        }
+        serde_json::to_vec(&CombinedBlockHeader {
+            irys: header,
+            execution: Default::default(),
+        })
+        .expect("header json")
+    }
+
+    #[tokio::test]
+    async fn v2_live_header_is_reused_without_the_full_route() {
+        // Version 2 does not sign the PoA chunk. The header already fetched
+        // is enough. A /full miss must not fail the live path.
+        let child = H256::repeat_byte(0x44);
+        let parent = H256::repeat_byte(0x11);
+        let child_header = versioned_submit_header(true, 5, child, parent, 10);
+        let parent_header = versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), 9);
+        let child_path = child.to_string();
+        let (addr, paths) = serve_recorded(move |target| {
+            if target.contains("block-index") {
+                (200, b"[]".to_vec())
+            } else if target.contains("/full") {
+                (404, Vec::new())
+            } else if target.contains("/block/4") {
+                (200, parent_header.clone())
+            } else if target.contains(&child_path) || target.contains("/block/5") {
+                (200, child_header.clone())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust.canonical_block(child, DataLedger::Submit).await;
+        let paths = paths.lock().expect("paths").clone();
+        match got {
+            Ok(Some(TrustedCanonicalBlock::Live {
+                header,
+                previous_total_chunks,
+            })) => {
+                assert!(
+                    matches!(header.as_ref(), IrysBlockHeader::V2(_)),
+                    "live header must stay version 2"
+                );
+                assert_eq!(header.block_hash(), child);
+                assert_eq!(previous_total_chunks, 9);
+            }
+            other => panic!("version 2 live header was not reused: {other:?} paths {paths:?}"),
+        }
+        assert!(
+            paths.iter().all(|path| !path.contains("/full")),
+            "version 2 must not fetch /full: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_full_header_must_match_the_hash_header() {
+        // The full header carries the signed chunk. Its height and parent
+        // still have to be the header already read.
+        let child = H256::repeat_byte(0x44);
+        let parent = H256::repeat_byte(0x11);
+        let other_parent = H256::repeat_byte(0x22);
+        let plain = versioned_submit_header(false, 5, child, parent, 10);
+        let full = versioned_submit_header(false, 5, child, other_parent, 10);
+        let parent_header = versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), 9);
+        let child_path = child.to_string();
+        let (addr, _) = serve_recorded(move |target| {
+            if target.contains("block-index") {
+                (200, b"[]".to_vec())
+            } else if target.contains("/full") {
+                (200, full.clone())
+            } else if target.contains("/block/4") {
+                (200, parent_header.clone())
+            } else if target.contains(&child_path) || target.contains("/block/5") {
+                (200, plain.clone())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust.canonical_block(child, DataLedger::Submit).await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
+            "a full header with a different parent is missing data: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_verified_fetch_reads_consensus_config_once() {
+        let (receipt, _, _) = indexed_submit(8);
+        let block_hash = receipt.block_hash;
+        let previous = H256::repeat_byte(0x11);
+        let child_header = chain_header_json(8, block_hash, previous);
+        let parent_header = chain_header_json(7, previous, H256::repeat_byte(0x10));
+        let index = serde_json::to_vec(&vec![
+            chain_index_item(previous, 0),
+            chain_index_item(block_hash, 1),
+        ])
+        .expect("index json");
+        let config = serde_json::to_vec(&Canonical(ConsensusConfig::testing())).expect("config");
+        let receipt_body = serde_json::to_vec(&receipt).expect("receipt json");
+        let hash_path = block_hash.to_string();
+        let (trust_addr, paths) = serve_recorded(move |target| {
+            if target.contains("/network/config") {
+                (200, config.clone())
+            } else if target.contains("block-index") {
+                (200, index.clone())
+            } else if target.contains("/block/7") {
+                (200, parent_header.clone())
+            } else if target.contains(&hash_path) || target.contains("/block/8") {
+                (200, child_header.clone())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let server = serve_json(receipt_body);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), trust_addr);
+        let got = IrysApiClient::default()
+            .fetch_verified_tx_receipt(server, &trust, receipt.tx_id, DataLedger::Submit)
+            .await;
+        let paths = paths.lock().expect("paths").clone();
+        let config_reads = paths
+            .iter()
+            .filter(|path| path.contains("/network/config"))
+            .count();
+        assert!(
+            matches!(got, Err(ReceiptClientError::Verify(_))),
+            "the fixture proof does not match the index, so verification must fail after config: {got:?} paths {paths:?}"
+        );
+        assert_eq!(
+            config_reads, 1,
+            "consensus config is read once per verified fetch: {paths:?}"
+        );
     }
 }
