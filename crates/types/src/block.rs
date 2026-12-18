@@ -384,9 +384,10 @@ impl IrysBlockHeader {
     ///
     /// The parent epoch is not available here. Admission therefore allows both
     /// data-ledger shapes validation can accept, and it does not check the
-    /// stake-clamped `required_proof_count`. An epoch block's commitment list
-    /// stays uncapped, matching validation. Proof caps use the same hardfork
-    /// accessors as validation, at this header's timestamp.
+    /// stake-clamped `required_proof_count`. A positive epoch height carries at
+    /// most one per-block commitment list from each ordinary block since the
+    /// previous epoch. Height 0 is genesis and stays uncapped. Proof caps use
+    /// the same hardfork accessors as validation, at this header's timestamp.
     fn v2_admission_bounds_hold(&self, consensus: &crate::ConsensusConfig) -> bool {
         // The mining hash reads every path byte. Validation rejects a
         // transaction path above 16 bytes plus 32 siblings, and a data path
@@ -422,22 +423,26 @@ impl IrysBlockHeader {
                 return false;
             }
         }
-        // Epoch blocks carry every commitment from the epoch. Validation does
-        // not cap that list, and neither does admission.
-        if !self
-            .height
-            .is_multiple_of(consensus.epoch.num_blocks_in_epoch)
-        {
+        // Height 0 is genesis, not an epoch rollup. A later epoch block can
+        // hold one capped list from each ordinary block since the previous
+        // epoch, and no more. Validation requires that exact snapshot.
+        if self.height != 0 {
+            let per_block = consensus.mempool.max_commitment_txs_per_block;
+            let cap = if self
+                .height
+                .is_multiple_of(consensus.epoch.num_blocks_in_epoch)
+            {
+                per_block.saturating_mul(consensus.epoch.num_blocks_in_epoch.saturating_sub(1))
+            } else {
+                per_block
+            };
             let commitment_ids = self
                 .system_ledgers
                 .iter()
                 .find(|ledger| ledger.ledger_id == SystemLedger::Commitment.get_id())
                 .map(|ledger| ledger.tx_ids.len())
                 .unwrap_or(0);
-            if count_exceeds(
-                commitment_ids,
-                consensus.mempool.max_commitment_txs_per_block,
-            ) {
+            if count_exceeds(commitment_ids, cap) {
                 return false;
             }
         }
@@ -2629,8 +2634,9 @@ mod tests {
         assert!(!admitted, "a Publish transaction requires its proof group");
     }
 
-    /// Ledger and id caps match full validation. The epoch commitment rollup stays uncapped.
-    /// Both data-ledger shapes stay admissible: the parent epoch that picks one is not here.
+    /// Ledger and id caps match full validation. A short epoch commitment list
+    /// stays under the rollup ceiling. Both data-ledger shapes stay admissible:
+    /// the parent epoch that picks one is not here.
     #[test]
     fn version_2_admission_bounds_ledger_and_id_counts() {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
@@ -2716,7 +2722,91 @@ mod tests {
         let (admitted, _) = groups_hashed_by_admission(&epoch_rollup, &consensus);
         assert!(
             admitted,
-            "an epoch block keeps the uncapped commitment rollup"
+            "an epoch list under the rollup ceiling must be admitted"
+        );
+    }
+
+    /// A positive epoch height can carry one capped commitment list from each
+    /// ordinary block since the previous epoch. That largest list is admitted
+    /// and hashed. One more id is refused before the hash. Height 0 is genesis
+    /// and stays uncapped, including a version 1 header.
+    #[test]
+    fn version_2_admission_caps_an_epoch_commitment_list() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = consensus_with_caps(&config, 80, 2_200, 2, 100, 1);
+        let epoch_len = consensus.epoch.num_blocks_in_epoch;
+        assert!(epoch_len > 1, "the ceiling needs an ordinary block");
+        let per_block = consensus.mempool.max_commitment_txs_per_block;
+        assert_eq!(per_block, 1);
+        // Plain arithmetic, so this expected count is not the implementation.
+        let ceiling = per_block * (epoch_len - 1);
+        assert_eq!(ceiling, 99);
+
+        let at_ceiling = signed_v2(&config, |inner| {
+            inner.height = epoch_len;
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+            inner.system_ledgers = vec![SystemTransactionLedger {
+                ledger_id: SystemLedger::Commitment.get_id(),
+                tx_ids: ids(ceiling),
+            }];
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&at_ceiling, &consensus);
+        assert!(
+            admitted,
+            "the largest epoch commitment list validation can accept must be admitted"
+        );
+        assert_eq!(hashed, 1, "admission hashes the publish group once");
+
+        let over = signed_v2(&config, |inner| {
+            inner.height = epoch_len;
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+            inner.system_ledgers = vec![SystemTransactionLedger {
+                ledger_id: SystemLedger::Commitment.get_id(),
+                tx_ids: ids(ceiling + 1),
+            }];
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&over, &consensus);
+        assert!(
+            !admitted,
+            "one id over the epoch commitment ceiling must be rejected"
+        );
+        assert_eq!(
+            hashed, 0,
+            "one id over the epoch ceiling must not be hashed"
+        );
+
+        let height_zero = signed_v2(&config, |inner| {
+            inner.height = 0;
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+            inner.system_ledgers = vec![SystemTransactionLedger {
+                ledger_id: SystemLedger::Commitment.get_id(),
+                tx_ids: ids(ceiling + 1),
+            }];
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&height_zero, &consensus);
+        assert!(
+            admitted,
+            "height 0 is genesis and keeps an uncapped commitment list"
+        );
+        assert_eq!(hashed, 1, "a height 0 header still hashes its publish group");
+
+        let mut version_1 = mock_header();
+        version_1.height = 0;
+        version_1.system_ledgers = vec![SystemTransactionLedger {
+            ledger_id: SystemLedger::Commitment.get_id(),
+            tx_ids: ids(ceiling + 1),
+        }];
+        let mut version_1 = IrysBlockHeader::V1(version_1);
+        config
+            .irys_signer()
+            .sign_block_header(&mut version_1)
+            .unwrap();
+        assert!(
+            version_1.is_signature_and_poa_chunk_valid(&consensus),
+            "version 1 genesis admission does not use the epoch ceiling"
         );
     }
 
