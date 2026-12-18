@@ -178,7 +178,17 @@ Validation rejects a version 2 header that has one of these values:
   with no format change.
 
 `Some(0)` is a usual value for `poa.ledger_id`, because the Publish ledger has
-ID 0, and for `required_proof_count`.
+ID 0.
+
+The Publish ledger carries `required_proof_count = Some(N)`, including when
+the ledger has no transactions. `N` is the configured ingress-proof total at
+the block timestamp, capped by `max(1, active stakes in the parent epoch)`.
+Configuration requires that total to be greater than 0, and the cap keeps `N`
+at least 1. A valid block does not use `Some(0)`. The encoding of `Some(0)`
+still differs from the encoding of `None`. An empty Publish ledger has
+`proofs = None`. A Publish ledger with transactions has one non-empty proof
+group for each transaction ID. Every other ledger omits `required_proof_count`
+and `proofs`.
 
 Every version rejects a block with no VDF steps and a ledger total that
 overflows `u64`.
