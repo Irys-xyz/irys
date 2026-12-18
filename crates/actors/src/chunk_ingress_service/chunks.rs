@@ -560,10 +560,11 @@ pub(super) fn module_write_policy_for_admission(
 /// write fails, its sender's retry must reach the storage modules rather
 /// than the `recent_valid_chunks` early return.
 ///
-/// A partial write is remembered like a paused one. The chunk cache holds the
-/// body, and data sync fills the skipped module. With no data-sync peers, that
-/// fill can wait for a peer or a restart. A broken module index fails for every
-/// chunk, so an error here would stop gossip and ingress proofs for all data.
+/// A partial write is not remembered either. One module stored the chunk and
+/// another did not, so a later send must still reach the module that missed
+/// it. This returns success: gossip and ingress proofs for the stored copy
+/// still run. A broken module index fails for every chunk, so an error here
+/// would stop that work for all data.
 async fn remember_after_module_writes(
     recent_valid_chunks: &RwLock<LruCache<ChunkKey, ()>>,
     recent_chunk: ChunkKey,
@@ -578,14 +579,14 @@ async fn remember_after_module_writes(
             return Err(error);
         }
         // A concurrently inserted key would also stop the occupying sender's
-        // retry, so it is removed here too.
-        Ok(ModuleWriteOutcome::InFlight) => {
+        // retry, so it is removed here too. A partial write leaves one module
+        // without the chunk, so its key is removed for the same reason.
+        Ok(ModuleWriteOutcome::InFlight | ModuleWriteOutcome::PartialWrite) => {
             recent_valid_chunks.write().await.pop(&recent_chunk);
         }
         Ok(
             ModuleWriteOutcome::Written
             | ModuleWriteOutcome::Paused
-            | ModuleWriteOutcome::PartialWrite
             | ModuleWriteOutcome::NothingToWrite,
         ) => {
             recent_valid_chunks.write().await.put(recent_chunk, ());
@@ -9870,12 +9871,40 @@ mod tests {
         failed.fail_data_root_index_reads(true);
         inner.storage_modules_guard =
             StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![
-                failed,
+                Arc::clone(&failed),
                 Arc::clone(&healthy),
             ])));
 
         let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+        let offset = PartitionChunkOffset::from(0);
 
+        inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await?;
+
+        healthy.force_sync_pending_chunks()?;
+        assert!(healthy.is_data_chunk_durable_at(offset));
+        assert!(
+            !failed.is_data_chunk_durable_at(offset),
+            "the failed module does not hold the chunk"
+        );
+        let (broadcast, _) = receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("the accepted chunk is broadcast")
+            .into_parts();
+        assert_eq!(broadcast.chunk_mode, ChunkBroadcastMode::Push);
+        assert!(
+            !inner.recent_valid_chunks.read().await.contains(&chunk_key),
+            "a partial module write must not be remembered"
+        );
+
+        failed.fail_data_root_index_reads(false);
         inner
             .handle_chunk_ingress_message(
                 chunk,
@@ -9884,16 +9913,13 @@ mod tests {
                 ModuleWritePolicy::Await,
             )
             .await?;
-
+        failed.force_sync_pending_chunks()?;
         healthy.force_sync_pending_chunks()?;
-        assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
-        let (broadcast, _) = receivers
-            .gossip_broadcast
-            .try_recv()
-            .expect("the accepted chunk is broadcast")
-            .into_parts();
-        assert_eq!(broadcast.chunk_mode, ChunkBroadcastMode::Push);
-        assert!(inner.recent_valid_chunks.read().await.contains(&chunk_key));
+        assert!(healthy.is_data_chunk_durable_at(offset));
+        assert!(
+            failed.is_data_chunk_durable_at(offset),
+            "the resend stores the chunk on the module that recovered"
+        );
         Ok(())
     }
 
