@@ -174,7 +174,7 @@ pub fn generate_signer_chunk_root(
     );
     let signer = address.0.0;
     Ok(H256::from(
-        *irys_data_tree::signer_chunk_root(geometry, &signer, chunk).as_bytes(),
+        *irys_data_tree::signer_chunk_root(geometry, &signer, chunk)?.as_bytes(),
     ))
 }
 

@@ -216,7 +216,16 @@ pub fn verify_ingress_chunk(
         chunk_end,
         ingress_path.as_bytes(),
     )?;
-    let signer_chunk_root = signer_chunk_root(geometry, signer, bytes);
+    let signer_chunk_root = signer_chunk_root(geometry, signer, bytes).map_err(|error| {
+        let actual = match error {
+            crate::error::ChunkLengthError::Empty => 0,
+            crate::error::ChunkLengthError::TooLong { chunk_length, .. } => chunk_length,
+        };
+        VerifyError::InvalidChunkLength {
+            expected: chunk_length,
+            actual,
+        }
+    })?;
     let leaf = ingress_chunk_leaf(chunk_index, &signer_chunk_root);
     verify_ingress_climb(
         ingress_root,
