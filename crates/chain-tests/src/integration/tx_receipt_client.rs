@@ -691,14 +691,29 @@ async fn wait_for_final_status(
     second: &Offset,
 ) -> eyre::Result<()> {
     for _ in 0..30 {
-        if let Ok(got) = nodes.verified(second.tx_id).await
-            && got.status() == TxReceiptStatus::Final
-        {
+        // The receipt route snapshots the stored marker when the request
+        // starts. Read that marker after this fetch, before mining again.
+        // A fetch error stops the wait.
+        let got = nodes.verified(second.tx_id).await?;
+        let stored =
+            irys_domain::forkchoice_markers::stored_finalized_height(&nodes.genesis.node_ctx.db)?;
+        if got.status() == TxReceiptStatus::Final {
+            eyre::ensure!(
+                second.height <= stored,
+                "client reports final at height {} while the stored marker is {stored}",
+                second.height
+            );
             let final_first = nodes.verified(first.tx_id).await?;
             assert_offset(&final_first, first, TxReceiptStatus::Final);
             assert_offset(&got, second, TxReceiptStatus::Final);
             return Ok(());
         }
+        assert_eq!(
+            got.status(),
+            TxReceiptStatus::Pending,
+            "height {} is pending at stored marker {stored}",
+            second.height
+        );
         let block = nodes.genesis.mine_block().await?;
         nodes
             .peer

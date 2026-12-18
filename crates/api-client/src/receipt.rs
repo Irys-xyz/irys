@@ -612,6 +612,7 @@ mod tests {
     use irys_types::CombinedBlockHeader;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -1861,5 +1862,230 @@ mod tests {
             config_reads, 1,
             "consensus config is read once per verified fetch: {paths:?}"
         );
+    }
+
+    /// Last path segment, so `/block/11` does not match a hash that contains `11`.
+    fn request_segment(target: &str) -> &str {
+        target
+            .split('?')
+            .next()
+            .unwrap_or(target)
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+    }
+
+    /// One chunk proved with the testing geometry. The HTTP trust serves that
+    /// same geometry, so a height check cannot fail before finality.
+    fn proved_receipt(ledger: DataLedger) -> (irys_types::TxReceipt, H256) {
+        let geometry = ConsensusConfig::testing()
+            .data_tree_geometry()
+            .expect("testing geometry");
+        let mut tx = irys_types::DataTransactionHeader::default();
+        tx.id = H256::repeat_byte(0x01);
+        tx.data_root = irys_types::DataRoot(H256::repeat_byte(0x07));
+        tx.data_size = geometry.chunk_size();
+        tx.prefix_size = 0;
+        tx.metadata_format = 1;
+        let ledger_id = u32::from(ledger);
+        let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            ledger_id,
+            std::slice::from_ref(&tx),
+            geometry.chunk_size(),
+        )
+        .expect("one-leaf tx root");
+        let receipt = irys_types::TxReceipt {
+            block_hash: H256::repeat_byte(0x44),
+            ledger_id,
+            tx_id: tx.id,
+            leaf_index: 0,
+            leaf_count: 1,
+            data_root: tx.data_root,
+            data_size: tx.data_size,
+            prefix_size: tx.prefix_size,
+            metadata_format: tx.metadata_format,
+            tx_path: irys_types::Base64(proofs[0].proof.clone()),
+            status: TxReceiptStatus::Pending,
+        };
+        (receipt, tx_root)
+    }
+
+    fn index_ledger_item(
+        block_hash: H256,
+        ledger: DataLedger,
+        tx_root: H256,
+        total_chunks: u64,
+    ) -> BlockIndexItem {
+        BlockIndexItem {
+            block_hash,
+            num_ledgers: 1,
+            ledgers: vec![LedgerIndexItem {
+                total_chunks,
+                tx_root,
+                ledger,
+            }],
+        }
+    }
+
+    fn consensus_body(block_tree_depth: u64) -> Vec<u8> {
+        let mut config = ConsensusConfig::testing();
+        config.block_tree_depth = block_tree_depth;
+        config.block_migration_depth = 1;
+        serde_json::to_vec(&Canonical(config)).expect("config json")
+    }
+
+    fn index_tip_body(tip: u64) -> Vec<u8> {
+        let info = irys_types::NodeInfo {
+            height: tip,
+            block_index_height: tip,
+            ..irys_types::NodeInfo::default()
+        };
+        serde_json::to_vec(&info).expect("info json")
+    }
+
+    #[derive(Clone, Copy)]
+    enum TrustedReply {
+        Pending,
+        Missing,
+        Failed,
+    }
+
+    struct HttpFetch {
+        got: Result<VerifiedReceipt, ReceiptClientError>,
+        paths: Vec<String>,
+        tx_id: H256,
+    }
+
+    /// Height 11 is indexed. Tip 15 with tree depth 4 and migration depth 1
+    /// used to derive finalized height 12. `recede` makes a second info or
+    /// config read derive a lower height.
+    async fn fetch_against_index_tip(
+        ledger: DataLedger,
+        recede: bool,
+        reply: TrustedReply,
+    ) -> HttpFetch {
+        const HEIGHT: u64 = 11;
+        let (receipt, tx_root) = proved_receipt(ledger);
+        let previous = H256::repeat_byte(0x11);
+        let child_header = chain_header_json(HEIGHT, receipt.block_hash, previous);
+        let page = serde_json::to_vec(&vec![
+            index_ledger_item(previous, ledger, H256::repeat_byte(0x22), 0),
+            index_ledger_item(receipt.block_hash, ledger, tx_root, 1),
+        ])
+        .expect("index json");
+        let receipt_body = serde_json::to_vec(&receipt).expect("receipt json");
+        let untrusted = receipt_body.clone();
+        let hash_path = receipt.block_hash.to_string();
+        let config_count = Arc::new(AtomicUsize::new(0));
+        let info_count = Arc::new(AtomicUsize::new(0));
+        let (trust_addr, paths) = serve_recorded(move |target| {
+            let segment = request_segment(target);
+            if target.contains("/network/config") {
+                let read = config_count.fetch_add(1, Ordering::SeqCst);
+                let depth = if recede && read > 0 { 20 } else { 4 };
+                return (200, consensus_body(depth));
+            }
+            if segment == "info" {
+                let read = info_count.fetch_add(1, Ordering::SeqCst);
+                let tip = if recede && read > 0 { 8 } else { 15 };
+                return (200, index_tip_body(tip));
+            }
+            if target.contains("block-index") {
+                if query_usize(target, "height") == Some(10)
+                    && query_usize(target, "limit") == Some(2)
+                {
+                    return (200, page.clone());
+                }
+                return (200, b"[]".to_vec());
+            }
+            if segment == "receipt" {
+                return match reply {
+                    TrustedReply::Pending => (200, receipt_body.clone()),
+                    TrustedReply::Missing => (404, Vec::new()),
+                    TrustedReply::Failed => (500, b"db down".to_vec()),
+                };
+            }
+            if segment == hash_path || segment == "11" {
+                return (200, child_header.clone());
+            }
+            (404, Vec::new())
+        });
+        let server = serve_json(untrusted);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), trust_addr);
+        let got = IrysApiClient::default()
+            .fetch_verified_tx_receipt(server, &trust, receipt.tx_id, ledger)
+            .await;
+        let paths = paths.lock().expect("paths").clone();
+        HttpFetch {
+            got,
+            paths,
+            tx_id: receipt.tx_id,
+        }
+    }
+
+    fn assert_one_config_and_no_info(paths: &[String]) {
+        let config_reads = paths
+            .iter()
+            .filter(|path| path.contains("/network/config"))
+            .count();
+        assert_eq!(config_reads, 1, "consensus config is read once: {paths:?}");
+        assert!(
+            paths.iter().all(|path| request_segment(path) != "info"),
+            "the index tip is not an input: {paths:?}"
+        );
+    }
+
+    fn assert_trusted_receipt_url(paths: &[String], tx_id: H256, ledger: &str) {
+        let expected = format!("/v1/tx/{tx_id}/receipt?ledger={ledger}");
+        let receipts: Vec<&String> = paths
+            .iter()
+            .filter(|path| request_segment(path) == "receipt")
+            .collect();
+        assert_eq!(receipts, vec![&expected], "{paths:?}");
+    }
+
+    #[tokio::test]
+    async fn leading_index_tip_does_not_finalize_a_pending_receipt() {
+        // Break: deriving finalized height 12 from tip 15 and reporting Final.
+        let fetch = fetch_against_index_tip(DataLedger::Submit, false, TrustedReply::Pending).await;
+        let got = fetch.got.expect("valid proof against the index");
+        assert_eq!(got.status(), TxReceiptStatus::Pending);
+        assert_one_config_and_no_info(&fetch.paths);
+        assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "submit");
+    }
+
+    #[tokio::test]
+    async fn receding_index_tip_does_not_finalize_a_pending_receipt() {
+        // Break: a second info or config read that derives a lower height and
+        // then reports Final, or that hides the trusted pending receipt.
+        let fetch = fetch_against_index_tip(DataLedger::Submit, true, TrustedReply::Pending).await;
+        let got = fetch.got.expect("valid proof against the index");
+        assert_eq!(got.status(), TxReceiptStatus::Pending);
+        assert_one_config_and_no_info(&fetch.paths);
+        assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "submit");
+    }
+
+    #[tokio::test]
+    async fn trusted_publish_404_after_a_valid_proof_stays_pending() {
+        // Break: treating a missing trusted receipt as MissingTrustedData, or
+        // asking for the Submit receipt.
+        let fetch =
+            fetch_against_index_tip(DataLedger::Publish, false, TrustedReply::Missing).await;
+        let got = fetch.got.expect("a missing trusted receipt stays pending");
+        assert_eq!(got.status(), TxReceiptStatus::Pending);
+        assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "publish");
+    }
+
+    #[tokio::test]
+    async fn trusted_publish_500_after_a_valid_proof_is_missing_data() {
+        // Break: mapping a trusted 500 to Pending, Fetch, or NotFound.
+        let fetch = fetch_against_index_tip(DataLedger::Publish, false, TrustedReply::Failed).await;
+        assert!(
+            matches!(fetch.got, Err(ReceiptClientError::MissingTrustedData(_))),
+            "trusted 500 is missing data: {:?}",
+            fetch.got
+        );
+        assert_trusted_receipt_url(&fetch.paths, fetch.tx_id, "publish");
     }
 }
