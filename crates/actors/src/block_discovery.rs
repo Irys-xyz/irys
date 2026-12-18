@@ -788,18 +788,19 @@ impl BlockDiscoveryServiceInner {
             // Validate the anchors (bounded by the ingress-proof window)
             for proof in group.proofs.iter() {
                 if !anchor_valid_for(&proof.anchor, min_ingress_proof_anchor_height)? {
+                    let proof_id = proof.id(&geometry);
                     info!(
                         "valid anchor blocks: {:?},  bt_finished_height {} min_ingress_proof_anchor_height {} anchor {}, ID {}",
                         &valid_anchor_block_heights,
                         &bt_finished_height,
                         &min_ingress_proof_anchor_height,
                         &proof.anchor,
-                        &proof.id(&geometry)
+                        &proof_id
                     );
                     return Err(BlockDiscoveryError::InvalidAnchor {
                         item_type: AnchorItemType::IngressProof {
                             promotion_target_id,
-                            id: proof.id(&geometry),
+                            id: proof_id,
                         },
                         anchor: proof.anchor,
                     });

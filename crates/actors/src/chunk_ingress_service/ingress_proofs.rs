@@ -826,17 +826,19 @@ impl ChunkIngressServiceInner {
             .lock()
             .expect("pending ingress proofs lock poisoned")
             .take_for_anchor(anchor, latest_height, anchor_expiry_depth);
+        let geometry = self.config.data_tree_geometry();
         let mut requested_result = None;
         for pending in pending {
+            let proof_id_matches =
+                result_for.is_some_and(|wanted| pending.proof.id(&geometry) == wanted);
             let proof = pending.proof;
-            let proof_id = proof.id(&self.config.data_tree_geometry());
             let proof_anchor = proof.anchor;
             let result = self.handle_ingest_ingress_proof_with_before_park(
                 proof,
                 Some(pending.parked_at_height),
                 || {},
             );
-            if result_for == Some(proof_id) {
+            if proof_id_matches {
                 requested_result = Some(result);
             } else if let Err(error) = result {
                 warn!(
@@ -869,15 +871,17 @@ impl ChunkIngressServiceInner {
             .lock()
             .expect("pending ingress proofs lock poisoned")
             .take_for_tx(tx_id, latest_height, anchor_expiry_depth);
+        let geometry = self.config.data_tree_geometry();
         let mut requested_result = None;
         for pending in pending {
-            let proof_id = pending.proof.id(&self.config.data_tree_geometry());
+            let proof_id_matches =
+                result_for.is_some_and(|wanted| pending.proof.id(&geometry) == wanted);
             let result = self.handle_ingest_ingress_proof_with_before_park(
                 pending.proof,
                 Some(pending.parked_at_height),
                 || {},
             );
-            if result_for == Some(proof_id) {
+            if proof_id_matches {
                 requested_result = Some(result);
             } else if let Err(error) = result {
                 warn!(

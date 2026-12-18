@@ -264,8 +264,7 @@ pub(crate) fn assess_submit_ingress_proofs(
     } else {
         configured_assigned
     };
-    let selector_ready =
-        block_range.is_some() && input.select(&query.config.data_tree_geometry()).is_some();
+    let selector_ready = block_range.is_some() && input.select(&geometry).is_some();
     Ok(IngressProofAssessment {
         required_total,
         required_assigned,
