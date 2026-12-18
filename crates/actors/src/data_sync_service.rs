@@ -5266,11 +5266,13 @@ mod bandwidth_manager_reconcile_tests {
             }
             let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
             loop {
-                let log = self.request_log.read().unwrap();
-                if log.len() > before {
-                    return Some(log[before].1);
+                let observed = {
+                    let log = self.request_log.read().unwrap();
+                    (log.len() > before).then(|| log[before].1)
+                };
+                if let Some(api) = observed {
+                    return Some(api);
                 }
-                drop(log);
                 if tokio::time::Instant::now() >= deadline {
                     return None;
                 }
