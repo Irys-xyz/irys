@@ -226,7 +226,7 @@ impl BlockIndex {
                 checked_ledger_total_chunks(parent_total, ledger_txs, chunk_size).map_err(
                     |error| {
                         eyre::eyre!(
-                            "ledger {:?} chunk total overflow at height {}: {error}",
+                            "ledger {:?} invalid chunk total at height {}: {error}",
                             ledger,
                             block.height
                         )

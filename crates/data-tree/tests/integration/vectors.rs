@@ -79,7 +79,7 @@ const MULTI_SEGMENT_CASES: usize = 6;
 /// plus the spec §5 verifier-rule cases.
 const FIXED_NEGATIVE_CASES: usize = 23;
 
-/// Six positive shapes, including the empty tree, and nine negative cases (spec §10).
+/// Six positive shapes, including the empty tree, and eleven negative cases (spec §10).
 const NOTED_TREE_CASES: usize = 17;
 /// Plain transaction-tree shapes in the shared corpus, plus the Publish tree,
 /// the 32-sibling max-count path, and its two rejected paths.
@@ -592,7 +592,6 @@ fn decode_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<([u8; HASH_SIZE], u64)
 
 fn noted_error_kind(error: &NotedError) -> &'static str {
     match error {
-        NotedError::ChunkSizeZero => "ChunkSizeZero",
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
         NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",

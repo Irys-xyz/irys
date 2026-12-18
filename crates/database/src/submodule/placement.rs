@@ -2,7 +2,9 @@
 //!
 //! A placement is the tx-path interval, the data root and data commitment
 //! recovered from the stored path and its leaf binding, and the
-//! [`DataRootInfo`] that covers the probe offset. v2 does not store a ledger, a block height, or a tx index.
+//! [`DataRootInfo`] that covers the probe offset. The returned placement omits
+//! the ledger, the block height, and the tx index. The leaf binding still
+//! stores the ledger.
 
 use eyre::eyre;
 use irys_types::{

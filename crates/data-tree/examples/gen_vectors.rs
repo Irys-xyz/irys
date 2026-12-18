@@ -962,8 +962,8 @@ fn fold_index_zero_root(
     tagged_parts(TreeDomainTag::TxRootCount, &[&running, &count, &total])
 }
 
-fn tagged_parts(tag: TreeDomainTag, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
-    let tag_hash = Sha256::digest(tag.name().as_bytes());
+fn tagged_bytes(tag: &[u8], parts: &[&[u8]]) -> [u8; HASH_SIZE] {
+    let tag_hash = Sha256::digest(tag);
     let mut hasher = Sha256::new();
     hasher.update(tag_hash);
     hasher.update(tag_hash);
@@ -971,6 +971,10 @@ fn tagged_parts(tag: TreeDomainTag, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
         hasher.update(part);
     }
     hasher.finalize().into()
+}
+
+fn tagged_parts(tag: TreeDomainTag, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
+    tagged_bytes(tag.name().as_bytes(), parts)
 }
 
 fn varied_hash(seed: u8) -> [u8; HASH_SIZE] {
@@ -1360,19 +1364,11 @@ fn forged_noted_root(leaf_index: usize, leaf_count: usize, proof: &[u8]) -> Node
 }
 
 fn tagged_digest(tag: &str, parts: &[&[u8]]) -> NodeHash {
-    let tag_hash = Sha256::digest(tag.as_bytes());
-    let mut hasher = Sha256::new();
-    hasher.update(tag_hash);
-    hasher.update(tag_hash);
-    for part in parts {
-        hasher.update(part);
-    }
-    NodeHash::from(<[u8; HASH_SIZE]>::from(hasher.finalize()))
+    NodeHash::from(tagged_bytes(tag.as_bytes(), parts))
 }
 
 fn noted_error_kind(error: &NotedError) -> &'static str {
     match error {
-        NotedError::ChunkSizeZero => "ChunkSizeZero",
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
         NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",

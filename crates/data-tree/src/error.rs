@@ -221,9 +221,6 @@ pub enum VerifyError {
 /// A noted-tree build, proof request, or proof check failed (spec §13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum NotedError {
-    /// An entry cannot derive a positive width when its chunk size is zero.
-    #[error("noted entry chunk_size must be greater than 0")]
-    ChunkSizeZero,
     /// A leaf size must be positive.
     #[error("noted leaf {leaf_index} has size 0")]
     ZeroSizeLeaf {

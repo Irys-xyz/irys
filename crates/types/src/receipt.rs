@@ -159,6 +159,8 @@ pub enum TxReceiptError {
     },
     #[error("receipt leaf index {leaf_index} is outside leaf count {leaf_count}")]
     InvalidLeafHints { leaf_index: u32, leaf_count: u32 },
+    /// Defensive: `previous_total + range` must not wrap. Current checks keep
+    /// that sum at or below the trusted ledger total.
     #[error("absolute ledger chunk offset overflows u64")]
     LedgerChunkOffsetOverflow,
     #[error("transaction path verification failed: {0}")]
@@ -349,6 +351,7 @@ fn verify_tx_receipt_with_trusted_values(
             actual: proved_block_total,
         });
     }
+    // A range past the proved block total must not wrap the absolute offset.
     let ledger_chunk_offset = trusted_previous_total_chunks
         .checked_add(block_chunk_range.start)
         .ok_or(TxReceiptError::LedgerChunkOffsetOverflow)?;
