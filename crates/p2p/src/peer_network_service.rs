@@ -1847,6 +1847,119 @@ mod tests {
         );
     }
 
+    /// An ordinary unstaked peer changes id and changes back on one socket
+    /// before flush. The returned id stays staged for deletion. Score
+    /// promotion must cancel that delete, or flush removes the row it just
+    /// earned and a restart loses it.
+    #[test]
+    async fn score_promotion_keeps_a_peer_id_that_round_tripped_before_flush() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let (mining, peer) = create_test_peer(
+            "0x2222222222222222222222222222222222222222",
+            8080,
+            true,
+            None,
+        );
+        let returned_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer.clone(), false);
+
+        let mut away = peer.clone();
+        away.peer_id = IrysPeerId::random();
+        peer_list.add_or_update_peer(away, false);
+        peer_list.add_or_update_peer(peer, false);
+
+        assert!(
+            peer_list.temporary_peers().contains(&returned_id),
+            "the round trip leaves the peer in purgatory"
+        );
+        assert!(
+            !peer_list.persistable_peers().contains_key(&returned_id),
+            "the peer is not persistent before the score threshold"
+        );
+
+        for _ in 0..40 {
+            if peer_list.persistable_peers().contains_key(&returned_id) {
+                break;
+            }
+            peer_list.increase_peer_score(&mining, ScoreIncreaseReason::Online);
+        }
+        assert!(
+            peer_list.persistable_peers().contains_key(&returned_id),
+            "score promotion moves the peer into the persistent cache"
+        );
+
+        harness.inner.flush().await.expect("flush after promotion");
+        let db = harness.inner.state.lock().await.db.clone();
+        let stored_mining = db
+            .view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(returned_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.mining_address
+                }))
+            })
+            .expect("read peer row");
+        assert_eq!(
+            stored_mining,
+            Some(Some(mining)),
+            "flush must store the promoted peer"
+        );
+
+        let reloaded = build_peer_list(&harness.config, &db);
+        assert_eq!(
+            reloaded
+                .peer_by_id(&returned_id)
+                .map(|peer| peer.mining_address),
+            Some(mining),
+            "a restart must load the promoted peer"
+        );
+    }
+
+    /// A demotion follows the row onto the new peer id. Raising that id's
+    /// score must not put it back into the persistent cache.
+    #[test]
+    async fn stake_guard_follows_a_demoted_row_onto_its_new_peer_id() {
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let (_old_mining, mut peer) = create_test_peer(
+            "0x1111111111111111111111111111111111111111",
+            8080,
+            true,
+            None,
+        );
+        peer_list.add_or_update_peer(peer.clone(), true);
+        harness.inner.flush().await.expect("flush");
+
+        let new_mining = IrysAddress::from([9_u8; 20]);
+        peer.mining_address = new_mining;
+        peer_list.add_or_update_peer(peer.clone(), false);
+
+        let mut moved = peer;
+        moved.peer_id = IrysPeerId::random();
+        let moved_id = moved.peer_id;
+        peer_list.add_or_update_peer(moved, false);
+
+        for _ in 0..40 {
+            peer_list.increase_peer_score(&new_mining, ScoreIncreaseReason::Online);
+        }
+
+        assert!(
+            peer_list.temporary_peers().contains(&moved_id),
+            "the stake guard must keep the demoted row in purgatory after the id change"
+        );
+        assert!(
+            !peer_list.persistable_peers().contains_key(&moved_id),
+            "score must not restore a demoted row on its new peer id"
+        );
+    }
+
     #[test]
     async fn flush_deletes_v1_row_orphaned_when_loading_the_same_gossip_socket() {
         use irys_database::reth_db::transaction::DbTx as _;

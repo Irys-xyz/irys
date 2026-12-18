@@ -1051,8 +1051,10 @@ impl PeerListDataInner {
                     "Unstaked peer {:?} has reached persistence threshold, promoting to persistent cache",
                     peer_id
                 );
-                // Move from purgatory to persistent cache
+                // Move from purgatory to persistent cache. A delete staged
+                // while this id was away must not erase the row flush stores.
                 let peer_clone = peer.clone();
+                self.pending_db_removals.remove(peer_id);
                 self.unstaked_peer_purgatory.pop(peer_id);
                 self.persistent_peers_cache.insert(*peer_id, peer_clone);
             }
