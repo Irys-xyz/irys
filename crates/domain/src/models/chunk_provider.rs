@@ -4082,13 +4082,14 @@ mod tests {
         }
     }
 
-    /// The first page read fails. The next page keeps its rows and then fails.
-    /// The submodule after that fills the range. Either error must not return
-    /// from the module scan: the path is only on the last submodule.
+    /// The first read fails. The next page holds one path the request needs
+    /// and then fails. The following submodule holds the other path. The
+    /// three rows on that partial page leave 61 of the 64 slots, so the
+    /// index row after the second path is not read.
     #[test]
     fn stored_chunk_paths_read_the_next_submodule_after_an_index_error() -> eyre::Result<()> {
         let _clear = ClearPageFaults;
-        let (tmp, config) = opened_span("stored-paths-submodule-fault", 12);
+        let (tmp, config) = opened_span("stored-paths-submodule-fault", 200);
         let info = StorageModuleInfo {
             id: 0,
             partition_assignment: Some(PartitionAssignment {
@@ -4097,22 +4098,45 @@ mod tests {
                 ..PartitionAssignment::default()
             }),
             submodules: vec![
-                (partition_chunk_offset_ie!(0, 4), "sub0".into()),
-                (partition_chunk_offset_ie!(4, 8), "sub1".into()),
-                (partition_chunk_offset_ie!(8, 12), "sub2".into()),
+                (partition_chunk_offset_ie!(0, 50), "sub0".into()),
+                (partition_chunk_offset_ie!(50, 100), "sub1".into()),
+                (partition_chunk_offset_ie!(100, 200), "sub2".into()),
             ],
         };
         let sm = StorageModule::new(&info, &config)?;
-        let tx = tx_of_chunks(&config, 1);
-        let (_, earlier) = sm.get_submodule_for_offset(PartitionChunkOffset::from(4))?;
+        let tx = tx_of_chunks(&config, 2);
         let commitment = tx.header.data_commitment(&config.data_tree_geometry());
-        earlier.db.insert_data_root_copies(
+        // Chunk 0 is only on the partial page. Two pathless rows share that page.
+        store_paths_at(&sm, &tx, 50, &[0]);
+        let (_, partial) = sm.get_submodule_for_offset(PartitionChunkOffset::from(50))?;
+        partial.db.insert_data_root_copies(
             &commitment,
             &tx.header.data_root,
             tx.header.data_size,
-            0..3,
+            0..2,
         )?;
-        store_slot_paths(&sm, &tx, 8);
+        // Chunk 1 is the 61st row of the next submodule. One more row sits past the cap.
+        store_paths_at(&sm, &tx, 100, &[1]);
+        let (_, next) = sm.get_submodule_for_offset(PartitionChunkOffset::from(100))?;
+        // Skip start 50: that tx start is the partial page's chunk-0 path.
+        next.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..50,
+        )?;
+        next.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            51..61,
+        )?;
+        next.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            101..102,
+        )?;
         let provider = make_provider(
             config,
             vec![Arc::new(sm)],
@@ -4124,20 +4148,16 @@ mod tests {
         ]);
         let _ = irys_database::submodule::take_data_root_rows_read();
 
-        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2);
         let rows = irys_database::submodule::take_data_root_rows_read();
-        let paths = result.as_ref().ok().and_then(|paths| paths.as_ref());
-        assert!(
-            paths.is_some() && rows == 4,
-            "the partial page's 3 rows are kept and the next submodule fills the gap; rows={rows}, served={}, err={}",
-            paths.is_some(),
-            result
-                .as_ref()
-                .err()
-                .map(ToString::to_string)
-                .unwrap_or_default()
+        assert_eq!(
+            rows, 64,
+            "three earlier reads leave 61 of 64 slots; the following index row is not read"
         );
-        assert_eq!(paths.unwrap(), &paths_of(&tx, 0, 1));
+        assert_eq!(
+            result.expect("both submodule paths are served").as_deref(),
+            Some(paths_of(&tx, 0, 2).as_slice())
+        );
         Ok(())
     }
 
