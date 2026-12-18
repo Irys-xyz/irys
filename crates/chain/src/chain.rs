@@ -3647,8 +3647,10 @@ mod tests {
 
         /// Serves the block index and the header. A transaction route returns
         /// 404 and counts the request. The listener stops when the guard drops.
-        /// `split_body` writes the headers, pauses, then writes the body, so a
-        /// single read can miss the body. The genesis tests leave it off.
+        /// `split_body` writes the headers and then the body. The body is larger
+        /// than one 4,096-byte read and smaller than the 8,192-byte limit, so
+        /// that one read cannot include the end marker. The genesis tests
+        /// leave the split off.
         fn serve(
             index_json: String,
             block_json: String,
@@ -3690,7 +3692,6 @@ mod tests {
                                 let _ = stream.set_nodelay(true);
                                 let _ = stream.write_all(headers.as_bytes());
                                 let _ = stream.flush();
-                                std::thread::sleep(Duration::from_millis(200));
                                 let _ = stream.write_all(body.as_bytes());
                                 let _ = stream.flush();
                             } else {
@@ -3763,10 +3764,21 @@ mod tests {
 
         /// A read that ends inside `/v1/block/` must wait for the rest of the
         /// request line. Routing the first fragment returns 404. The response
-        /// is read through EOF, because one read can end after the headers.
+        /// body is larger than one 4,096-byte read and smaller than the
+        /// 8,192-byte limit. Its end marker is present only when the read
+        /// continues through the body.
         #[test]
         fn split_request_line_reaches_the_block_route() {
-            let body = r#"{"block":true}"#;
+            let marker = "END-OF-BODY";
+            let body_len = 5_000;
+            assert!(
+                body_len > 4_096 && body_len < REQUEST_LINE_LIMIT,
+                "the body must exceed one 4096-byte read and fit under 8192"
+            );
+            let mut body_bytes = vec![b'a'; body_len];
+            let marker_at = body_len - marker.len();
+            body_bytes[marker_at..].copy_from_slice(marker.as_bytes());
+            let body = String::from_utf8(body_bytes).expect("the marker body is ascii");
             let (addr, _guard, partial_reads) = serve(
                 String::new(),
                 body.to_string(),
@@ -3814,7 +3826,11 @@ mod tests {
                 response.starts_with("HTTP/1.1 200"),
                 "a split request line still selects the block route, got {response}"
             );
-            assert!(response.contains(body), "{response}");
+            assert!(
+                response.ends_with(marker),
+                "the read must include the end marker, got {} bytes",
+                response.len()
+            );
         }
     }
 }
