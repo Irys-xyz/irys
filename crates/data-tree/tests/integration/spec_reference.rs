@@ -727,6 +727,14 @@ fn reference_matches_tx_root_vectors() {
             })
             .collect();
         let declared_count = case.leaf_count.is_some();
+        if matches!(
+            case.name.as_str(),
+            "index_0_of_u32_max"
+                | "index_0_of_u32_max_flipped_sibling"
+                | "index_0_of_u32_max_short_path"
+        ) {
+            assert_eq!(case.leaf_count, Some(u64::from(u32::MAX)), "{}", case.name);
+        }
         let leaf_count = case
             .leaf_count
             .map(|count| usize::try_from(count).expect("N fits usize"))

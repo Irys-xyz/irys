@@ -1079,14 +1079,18 @@ fn read_phase(
         )?;
     }
     // The index write stored this hash. rmw_path and rmw_root must leave it.
-    // MDBX keeps the tx-path hash. RocksDB v1 reports the placement data root.
-    // Neither value is the transaction id at offset 0.
+    // A data-path row with no tx-path hash is not that write: both sides would
+    // be None and a later equality check would pass. MDBX keeps the tx-path
+    // hash. RocksDB v1 reports the placement data root. Neither value is the
+    // transaction id at offset 0.
     let tx_path_before_rmw = {
         let store = open(dir)?;
-        store
+        let hashes = store
             .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
-            .ok_or_else(|| eyre::eyre!("offset 0 missing before rmw"))?
+            .ok_or_else(|| eyre::eyre!("offset 0 missing before rmw"))?;
+        hashes
             .tx_path_hash
+            .ok_or_else(|| eyre::eyre!("offset 0 has no tx path hash before the updates"))?
     };
     time_reopen(
         dir,
@@ -1131,7 +1135,7 @@ fn read_phase(
     let kept = store.view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?;
     let kept = kept.ok_or_else(|| eyre::eyre!("offset 0 missing after rmw"))?;
     eyre::ensure!(
-        kept.tx_path_hash == tx_path_before_rmw,
+        kept.tx_path_hash == Some(tx_path_before_rmw),
         "rmw dropped the offset 0 tx path hash"
     );
     Ok(())
@@ -3658,9 +3662,10 @@ VmHWM:\t   8600000 kB
         let before = store
             .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
             .expect("offset 0");
+        let saved = before.tx_path_hash.expect("offset 0 tx path hash");
         assert_ne!(
-            before.tx_path_hash,
-            Some(hash_at(0)),
+            saved,
+            hash_at(0),
             "offset 0 stores the path hash, not the transaction id"
         );
         drop(store);
@@ -3668,7 +3673,57 @@ VmHWM:\t   8600000 kB
         let after = open(&path)?
             .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
             .expect("offset 0 after reads");
-        assert_eq!(after.tx_path_hash, before.tx_path_hash);
+        assert_eq!(after.tx_path_hash, Some(saved));
+        Ok(())
+    }
+
+    /// A data-path row at offset 0 with no tx-path hash must stop the read
+    /// phase before the updates. `None == None` is not a kept hash.
+    #[test]
+    fn mdbx_read_phase_rejects_a_data_only_offset_zero_row() -> eyre::Result<()> {
+        use irys_database::IrysDatabaseArgs as _;
+        use irys_database::submodule::SubmoduleStore as _;
+        use irys_types::DbSyncMode;
+        use irys_types::PartitionChunkOffset;
+        use reth_db::mdbx::DatabaseArguments;
+
+        let args = parse(&[
+            "--dir",
+            "index-bench",
+            "--chunks",
+            "4",
+            "--small-txs",
+            "2",
+            "--engine",
+            "mdbx",
+            "--reads",
+            "1",
+            "--batch",
+            "4",
+        ])?;
+        let dir = irys_testing_utils::TempDirBuilder::new()
+            .prefix("index_bench_mdbx_data_only")
+            .build();
+        let path = dir.path().join("mdbx");
+        std::fs::create_dir_all(&path)?;
+        let open = |dir: &std::path::Path| {
+            SubmoduleIndex::open_mdbx(
+                dir,
+                DatabaseArguments::irys_default(DbSyncMode::Durable)?
+                    .with_geometry_max_size(Some(1 << 26)),
+            )
+        };
+        let store = open(&path)?;
+        write_data_paths(&store, &args, 4)?;
+        let before = store
+            .view(|tx| tx.get_path_hashes_by_offset(PartitionChunkOffset::from(0)))?
+            .expect("offset 0 data row");
+        assert!(before.data_path_hash.is_some());
+        assert!(before.tx_path_hash.is_none());
+        drop(store);
+        let error = super::read_phase(&path, "mdbx", &args, &open)
+            .expect_err("a data row without a tx path hash");
+        assert!(error.to_string().contains("tx path hash"), "{error:#}");
         Ok(())
     }
 
