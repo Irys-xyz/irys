@@ -1296,9 +1296,10 @@ impl RocksSubmoduleStore {
     /// One page of data-commitment rows, in partition-start order.
     ///
     /// `after` is the last start already returned. `None` starts at the first row.
-    /// At most `limit` rows are decoded. A further key sets `more` and is left
-    /// for the next page. It is not decoded. A value that does not decode is
-    /// skipped. An iterator error returns the rows already decoded.
+    /// At most `limit` values are read. A further key sets `more` and is left
+    /// for the next page. It is not read. A value that does not decode is
+    /// skipped and still counts toward `limit` and `examined`. An iterator
+    /// error returns the rows already decoded.
     pub(crate) fn data_root_info_page(
         &self,
         commitment: &DataCommitment,
@@ -1320,6 +1321,7 @@ impl RocksSubmoduleStore {
                         last_start: None,
                         more: false,
                         error: None,
+                        examined: 0,
                     });
                 };
                 start_key = records::data_root_key(commitment, next);
@@ -1341,6 +1343,7 @@ impl RocksSubmoduleStore {
                         last_start,
                         more: false,
                         error: Some(eyre::eyre!("scan data-root placements: {error}")),
+                        examined: super::store::examined_count(examined),
                     });
                 }
             };
@@ -1363,10 +1366,11 @@ impl RocksSubmoduleStore {
                     last_start,
                     more: true,
                     error: None,
+                    examined: super::store::examined_count(examined),
                 });
             }
             examined += 1;
-            // Count the row before the value decode. A bad value still costs a read.
+            // Count the value before the decode. A bad value still costs a read.
             #[cfg(any(test, feature = "test-utils"))]
             note_data_root_row_read();
             last_start = Some(start);
@@ -1384,6 +1388,7 @@ impl RocksSubmoduleStore {
             last_start,
             more: false,
             error: None,
+            examined: super::store::examined_count(examined),
         })
     }
 

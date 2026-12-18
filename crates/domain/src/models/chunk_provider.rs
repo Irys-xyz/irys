@@ -188,7 +188,8 @@ fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<Unpacked
 /// [`MAX_PLACEMENT_ROWS_PER_RECEIPT`] rows stops.
 pub const MAX_CHUNK_RECEIPT_CHUNKS: u32 = 256;
 
-/// Placement rows read before a receipt search stops on this node.
+/// Placement values read before a receipt search stops on this node.
+/// A value that does not decode still counts.
 const MAX_PLACEMENT_ROWS_PER_RECEIPT: u32 = 64;
 
 /// Rows in one placement page. The search stops inside a page once every slot is found.
@@ -965,7 +966,7 @@ impl ChunkProvider {
                 let Some(page) = page else {
                     break;
                 };
-                let row_count = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
+                let examined = page.examined;
                 let last_start = page.last_start;
                 let more = page.more;
                 for info in page.rows {
@@ -1029,10 +1030,11 @@ impl ChunkProvider {
                         block_slot(&mut slots[index], error);
                     }
                 }
-                // The look-ahead row is not decoded. The next page charges it
-                // when that page returns it. A page error still charges the
-                // rows this page decoded.
-                scan.decoded = scan.decoded.saturating_add(row_count);
+                // The look-ahead key is not read and is not charged. The next
+                // page charges it when that page reads it. A value that does
+                // not decode is still charged. A page error charges the
+                // values read before it.
+                scan.decoded = scan.decoded.saturating_add(examined);
                 if let Some(error) = page.error {
                     debug!(error = %error, "data_commitment index read failed");
                     block_missing_slots(slots, error.to_string());
@@ -3803,6 +3805,52 @@ mod tests {
             .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
             .expect("the good placement still has the path");
         assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// A value that does not decode still counts toward the cap.
+    /// More than 64 bad values, then one good row: the search stops
+    /// before that good row.
+    #[test]
+    fn stored_chunk_paths_charge_a_bad_placement_value_against_the_cap() -> eyre::Result<()> {
+        const BAD: u32 = 65;
+        let chunks = u64::from(BAD) + 1;
+        let (tmp, config) = opened_span("stored-paths-bad-cap", chunks);
+        let sm = assigned(
+            &config,
+            0,
+            0,
+            "hdd0",
+            u32::try_from(chunks).expect("chunk count"),
+        );
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, u64::from(BAD));
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        for start in 0..BAD {
+            submodule
+                .db
+                .insert_raw_data_root_value(&commitment, start, &[0_u8; 4])?;
+        }
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        let stopped = result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some()
+        });
+        assert!(
+            stopped && rows == u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT),
+            "bad values must stop the search at the cap; rows={rows}, served={}",
+            result.is_ok()
+        );
         Ok(())
     }
 
