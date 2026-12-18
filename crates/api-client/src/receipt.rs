@@ -185,15 +185,15 @@ impl IrysApiClient {
 
 fn verified_receipt(verified: VerifiedTxReceipt, status: TxReceiptStatus) -> VerifiedReceipt {
     VerifiedReceipt {
-        block_hash: verified.block_hash,
-        ledger_id: verified.ledger_id,
-        tx_id: verified.tx_id,
-        data_root: verified.data_root,
-        data_size: verified.data_size,
-        prefix_size: verified.prefix_size,
-        metadata_format: verified.metadata_format,
-        block_chunk_range: verified.block_chunk_range,
-        ledger_chunk_offset: verified.ledger_chunk_offset,
+        block_hash: verified.block_hash(),
+        ledger_id: verified.ledger_id(),
+        tx_id: verified.tx_id(),
+        data_root: verified.data_root(),
+        data_size: verified.data_size(),
+        prefix_size: verified.prefix_size(),
+        metadata_format: verified.metadata_format(),
+        block_chunk_range: verified.block_chunk_range(),
+        ledger_chunk_offset: verified.ledger_chunk_offset(),
         status,
     }
 }
