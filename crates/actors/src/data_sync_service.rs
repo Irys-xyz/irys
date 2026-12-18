@@ -1878,6 +1878,8 @@ impl DataSyncServiceInner {
         Ok(())
     }
 
+    /// A local write miss. A live attempt starts a new retry round. A retired
+    /// attempt keeps the exclusions and the round already in progress.
     fn requeue_requested(
         &mut self,
         storage_module_id: usize,
@@ -1886,15 +1888,17 @@ impl DataSyncServiceInner {
         let Some(orchestrator) = self.chunk_orchestrators.get_mut(&storage_module_id) else {
             return Ok(());
         };
-        let requested = matches!(
-            orchestrator
-                .chunk_requests
-                .get(&chunk_offset)
-                .map(|request| &request.request_state),
-            Some(ChunkRequestState::Requested(..))
-        );
-        if requested {
-            orchestrator.requeue_after_local_write_failure(chunk_offset)?;
+        let retired = orchestrator
+            .chunk_requests
+            .get(&chunk_offset)
+            .and_then(|request| {
+                matches!(request.request_state, ChunkRequestState::Requested(..))
+                    .then_some(request.attempt_retired)
+            });
+        match retired {
+            Some(true) => orchestrator.requeue_retired_attempt(chunk_offset)?,
+            Some(false) => orchestrator.requeue_after_local_write_failure(chunk_offset)?,
+            None => {}
         }
         Ok(())
     }
@@ -7178,6 +7182,160 @@ mod bandwidth_manager_reconcile_tests {
             .expect("the offset is fetched again");
         assert_eq!(fetched, 0);
         assert_eq!(api, api_r, "the replacement is asked, not C");
+    }
+
+    /// B's body is in ingress when B is replaced. The indexed offset then has
+    /// no entropy target. That local miss must not clear C or restart the
+    /// retry round. The replacement is still the next fetch.
+    #[tokio::test]
+    async fn a_retired_success_with_no_writeable_offset_keeps_the_other_miners_excluded() {
+        let mut shared = SharedMining::open();
+        let miner_c = IrysAddress::from([0xC1; 20]);
+        let replacement = IrysAddress::from([0xB2; 20]);
+        let api_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)), 19101);
+        let api_r = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)), 19102);
+        let peer_c = peer_item(IrysPeerId::from([0xC2; 20]), miner_c, api_c, 1);
+        let peer_r = peer_item(IrysPeerId::from([0xB3; 20]), replacement, api_r, 1);
+        {
+            let mut managers = shared.inner.active_peer_bandwidth_managers.write().unwrap();
+            managers.insert(
+                miner_c,
+                PeerBandwidthManager::new(&miner_c, &peer_c, &shared.inner.config),
+            );
+            let mut created =
+                PeerBandwidthManager::new(&replacement, &peer_r, &shared.inner.config);
+            created.on_chunk_request_failure();
+            managers.insert(replacement, created);
+            let packing = irys_types::partition_packing::PartitionPacking::legacy(
+                &shared.inner.config.consensus,
+            );
+            for miner in [miner_c, replacement] {
+                managers
+                    .get_mut(&miner)
+                    .expect("manager")
+                    .partition_assignments = vec![PartitionAssignment {
+                    ledger_id: Some(DataLedger::Submit.into()),
+                    slot_index: Some(0),
+                    miner_address: miner,
+                    partition_hash: H256::from([0x55; 32]),
+                    packing,
+                }];
+            }
+        }
+
+        let chunk = {
+            use nodit::interval::ii;
+            let modules = shared.inner.storage_modules.read().unwrap();
+            let sm = modules
+                .iter()
+                .find(|module| module.id == shared.sm_id)
+                .expect("module");
+            let signer =
+                irys_types::irys::IrysSigner::random_signer(&shared.inner.config.consensus);
+            let bytes =
+                vec![7_u8; usize::try_from(shared.inner.config.consensus.chunk_size).unwrap()];
+            let tx = signer
+                .create_transaction(bytes, H256::zero())
+                .expect("transaction");
+            let tx = signer.sign_transaction(tx).expect("signed transaction");
+            let chunk = tx.data_chunks().expect("chunks").remove(0);
+            let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+                std::slice::from_ref(&tx.header),
+            );
+            sm.index_transaction_data(
+                &tx.header,
+                &proofs[0].proof,
+                irys_types::LedgerChunkRange(irys_types::ledger_chunk_offset_ii!(0, 0)),
+                0,
+            )
+            .expect("index");
+            {
+                let mut intervals = sm.intervals().write().unwrap();
+                let point = ii(
+                    PartitionChunkOffset::from(0_u32),
+                    PartitionChunkOffset::from(0_u32),
+                );
+                let _ = intervals.cut(point);
+            }
+            let offset = PartitionChunkOffset::from(0_u32);
+            assert_eq!(
+                sm.get_chunk_type(&offset),
+                None,
+                "the indexed offset has no entropy target"
+            );
+            let (placed_commitment, _, placed_tx_offset) = sm
+                .data_root_and_tx_offset_at(offset)
+                .expect("placement read")
+                .expect("the commitment stays indexed");
+            assert_eq!(
+                placed_commitment,
+                chunk.data_commitment(&sm.config.data_tree_geometry())
+            );
+            assert_eq!(placed_tx_offset, chunk.tx_offset);
+            chunk
+        };
+
+        let started = Instant::now();
+        let offset = PartitionChunkOffset::from(0_u32);
+        let attempt = 4_u64;
+        let retry_round = 2_u32;
+        {
+            let orchestrator = shared
+                .inner
+                .chunk_orchestrators
+                .get_mut(&shared.sm_id)
+                .expect("orchestrator");
+            let mut excluded = std::collections::HashSet::new();
+            excluded.insert(miner_c);
+            orchestrator.chunk_requests.insert(
+                offset,
+                ChunkRequest {
+                    excluded,
+                    request_state: ChunkRequestState::Requested(shared.mining, started),
+                    attempt_count: 3,
+                    retry_round,
+                    ready_since: started,
+                    local_cache_miss: true,
+                    body_in_ingress: true,
+                    expected_placement: None,
+                    fetch_api: Some(shared.api_a),
+                    attempt_id: Some(attempt),
+                    attempt_retired: false,
+                },
+            );
+            orchestrator.current_peers = vec![miner_c, replacement];
+            orchestrator.retire_outstanding_attempts(shared.mining, None);
+        }
+
+        shared
+            .inner
+            .on_chunk_ingressed(
+                shared.sm_id,
+                offset,
+                shared.mining,
+                attempt,
+                started,
+                false,
+                Ok(chunk),
+            )
+            .expect("retired success");
+
+        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests[&offset];
+        assert!(
+            matches!(request.request_state, ChunkRequestState::Pending),
+            "a missing entropy target requeues the offset: {:?}",
+            request.request_state
+        );
+        assert!(
+            request.excluded.contains(&miner_c),
+            "C stays excluded: {:?}",
+            request.excluded
+        );
+        assert_eq!(request.retry_round, retry_round);
+        assert!(
+            !request.excluded.contains(&replacement),
+            "the replacement stays eligible"
+        );
     }
 }
 
