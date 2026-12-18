@@ -1411,18 +1411,18 @@ macro_rules! dispatch_index {
 ///
 /// `more` is true when another row remains after `rows`. `error` is set when
 /// the iterator failed after those rows were decoded. The rows stay usable.
-/// `examined` counts every value read for this page, including one that did
-/// not decode. The next key that sets `more` is not included.
+/// `data_root_rows_read` counts every data-root index row read for this page,
+/// decodable or not. The look-ahead key is not included.
 #[derive(Debug)]
 pub struct DataRootInfoPage {
     pub rows: Vec<DataRootInfo>,
     pub last_start: Option<u32>,
     pub more: bool,
     pub error: Option<eyre::Report>,
-    pub examined: u32,
+    pub data_root_rows_read: u32,
 }
 
-pub(super) fn examined_count(len: usize) -> u32 {
+pub(super) fn data_root_rows_read_count(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
@@ -1446,7 +1446,7 @@ fn mdbx_data_root_info_page(
             .last()
             .and_then(|info| u32::try_from(info.start_offset.0).ok());
         return Ok(DataRootInfoPage {
-            examined: examined_count(rows.len()),
+            data_root_rows_read: data_root_rows_read_count(rows.len()),
             rows,
             last_start,
             more: false,
@@ -1459,7 +1459,7 @@ fn mdbx_data_root_info_page(
         .and_then(|info| u32::try_from(info.start_offset.0).ok());
     let Some(cursor) = cursor else {
         return Ok(DataRootInfoPage {
-            examined: examined_count(rows.len()),
+            data_root_rows_read: data_root_rows_read_count(rows.len()),
             rows,
             last_start: None,
             more: false,
@@ -1468,7 +1468,7 @@ fn mdbx_data_root_info_page(
     };
     rows.truncate(limit);
     Ok(DataRootInfoPage {
-        examined: examined_count(rows.len()),
+        data_root_rows_read: data_root_rows_read_count(rows.len()),
         rows,
         last_start: Some(cursor),
         more: true,
@@ -1587,8 +1587,8 @@ impl SubmoduleIndex {
     ///
     /// RocksDB v1 reads the prefix in partition-start order and stops after
     /// `limit` values. A value that does not decode still counts. `after` is
-    /// the previous page's last start. `more` is true when another value
-    /// remains, and that next value is not included in `examined`. MDBX
+    /// the previous page's last start. `more` is true when another row
+    /// remains, and that look-ahead key is not included in `data_root_rows_read`. MDBX
     /// stores one blob: this slices that list. A blob whose cursor cannot
     /// advance is returned whole.
     pub fn data_root_info_page(

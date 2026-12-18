@@ -961,7 +961,7 @@ impl ChunkProvider {
                 let Some(page) = page else {
                     break;
                 };
-                let examined = page.examined;
+                let data_root_rows_read = page.data_root_rows_read;
                 let last_start = page.last_start;
                 let more = page.more;
                 for info in page.rows {
@@ -1029,7 +1029,7 @@ impl ChunkProvider {
                 // page charges it when that page reads it. A value that does
                 // not decode is still charged. A page error charges the
                 // values read before it.
-                scan.decoded = scan.decoded.saturating_add(examined);
+                scan.decoded = scan.decoded.saturating_add(data_root_rows_read);
                 if let Some(error) = page.error {
                     debug!(error = %error, "data_commitment index read failed");
                     block_missing_slots(slots, error.to_string());
