@@ -36,9 +36,6 @@ pub trait TrustedChain: Send + Sync {
         ledger: DataLedger,
     ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError>;
 
-    /// Finalized height derived from the trusted node's index tip.
-    async fn finalized_height(&self) -> Result<u64, ReceiptClientError>;
-
     /// Receipt the trusted node serves for this transaction and ledger.
     ///
     /// `Ok(None)` means that node has no canonical inclusion. The node's route
@@ -400,19 +397,6 @@ impl TrustedChain for HttpTrustedChain {
         }))
     }
 
-    async fn finalized_height(&self) -> Result<u64, ReceiptClientError> {
-        let info = self.client.node_info(self.peer).await.map_err(missing)?;
-        let config = self.consensus_config().await?;
-        // The stored finalized height has no public route, and `/v1/block/finalized`
-        // is not implemented. This is the height derived from the index tip.
-        // It does not include the stored floor that keeps finality from moving down.
-        Ok(derived_finalized_height(
-            info.block_index_height,
-            config.block_tree_depth,
-            u64::from(config.block_migration_depth),
-        ))
-    }
-
     async fn trusted_receipt(
         &self,
         tx_id: H256,
@@ -428,11 +412,6 @@ impl TrustedChain for HttpTrustedChain {
                 status: receipt.status,
             }))
     }
-}
-
-/// `confirmed` is the block-index tip. The depth delta is `block_tree_depth - migration_depth`.
-fn derived_finalized_height(confirmed: u64, block_tree_depth: u64, migration_depth: u64) -> u64 {
-    confirmed.saturating_sub(block_tree_depth.saturating_sub(migration_depth))
 }
 
 fn indexed_previous_total(
@@ -513,7 +492,6 @@ fn missing(error: eyre::Report) -> ReceiptClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irys_types::NodeInfo;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::time::Duration;
@@ -603,11 +581,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn derived_finalized_height_uses_the_index_tip_and_depths() {
-        assert_eq!(derived_finalized_height(94, 18, 6), 82);
-        assert_eq!(derived_finalized_height(5, 18, 6), 0);
-        assert_eq!(derived_finalized_height(0, 3, 1), 0);
+    #[tokio::test]
+    async fn derived_index_tip_does_not_lead_a_pending_height() {
+        // Tip 15, tree depth 4, and migration depth 1 used to derive 12.
+        // That marked height 11 final. The trusted receipt says pending.
+        let (receipt, _, _) = indexed_submit(11);
+        let body = serde_json::to_vec(&receipt).expect("receipt json");
+        let addr = serve_json(body);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let trusted = trust
+            .trusted_receipt(receipt.tx_id, DataLedger::Submit)
+            .await
+            .expect("trusted receipt")
+            .expect("the trusted node still includes the transaction");
+        assert_eq!(trusted.block_hash, receipt.block_hash);
+        assert_eq!(trusted.status, TxReceiptStatus::Pending);
     }
 
     fn serve(config_body: &'static [u8], info_body: &'static [u8]) -> u16 {
@@ -657,18 +645,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_trust_reads_geometry_and_derived_finalized_height() {
+    async fn http_trust_reads_geometry() {
         let config = ConsensusConfig::testing();
         let config_body = serde_json::to_vec(&Canonical(config.clone())).expect("config json");
-        let info = NodeInfo {
-            block_index_height: 94,
-            ..NodeInfo::default()
-        };
-        let info_body = serde_json::to_vec(&info).expect("info json");
-        // Leak the bodies for the 'static server thread. The test process ends with them.
+        // Leak the body for the 'static server thread. The test process ends with it.
         let config_body: &'static [u8] = Box::leak(config_body.into_boxed_slice());
-        let info_body: &'static [u8] = Box::leak(info_body.into_boxed_slice());
-        let port = serve(config_body, info_body);
+        let port = serve(config_body, b"{}");
         let trust = HttpTrustedChain::new(
             IrysApiClient::default(),
             format!("127.0.0.1:{port}").parse().expect("addr"),
@@ -676,12 +658,6 @@ mod tests {
 
         let geometry = trust.geometry().await.expect("geometry");
         assert_eq!(geometry, config.data_tree_geometry().expect("geometry"));
-        let expected = derived_finalized_height(
-            94,
-            config.block_tree_depth,
-            u64::from(config.block_migration_depth),
-        );
-        assert_eq!(trust.finalized_height().await.expect("finalized"), expected);
     }
 
     /// One indexed Submit inclusion. The anchor matches the receipt. Height is
@@ -766,18 +742,11 @@ mod tests {
         addr
     }
 
-    /// Canonical view and a finalized height that can disagree with it.
-    ///
-    /// `saw_canonical` flips when the canonical read runs. Finality read after
-    /// that returns `finalized_after`. Finality read before that returns
-    /// `finalized_before`. The old client reads finality second.
+    /// Canonical view and the trusted node's own receipt, which can disagree.
     struct ScriptedTrust {
         geometry: Geometry,
         block_hash: H256,
         canonical: TrustedCanonicalBlock,
-        saw_canonical: std::sync::atomic::AtomicBool,
-        finalized_before: u64,
-        finalized_after: u64,
         /// Block the trusted receipt route names. A different hash is the
         /// replacement after a reorg. `None` means that route has no inclusion.
         trusted_block_hash: Option<H256>,
@@ -795,20 +764,10 @@ mod tests {
             block_hash: H256,
             _ledger: DataLedger,
         ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError> {
-            self.saw_canonical
-                .store(true, std::sync::atomic::Ordering::SeqCst);
             if block_hash == self.block_hash {
                 Ok(Some(self.canonical.clone()))
             } else {
                 Ok(None)
-            }
-        }
-
-        async fn finalized_height(&self) -> Result<u64, ReceiptClientError> {
-            if self.saw_canonical.load(std::sync::atomic::Ordering::SeqCst) {
-                Ok(self.finalized_after)
-            } else {
-                Ok(self.finalized_before)
             }
         }
 
@@ -845,12 +804,6 @@ mod tests {
             geometry,
             block_hash: receipt.block_hash,
             canonical,
-            saw_canonical: std::sync::atomic::AtomicBool::new(false),
-            // Not final yet if this read wins the race.
-            finalized_before: height - 1,
-            // A replacement block at this height is final. The canonical read
-            // already returned the orphan. The old client uses this height.
-            finalized_after: height,
             trusted_block_hash: Some(H256::repeat_byte(0x99)),
             trusted_status: TxReceiptStatus::Final,
         };
@@ -875,9 +828,6 @@ mod tests {
             geometry,
             block_hash: receipt.block_hash,
             canonical,
-            saw_canonical: std::sync::atomic::AtomicBool::new(false),
-            finalized_before: height,
-            finalized_after: height,
             trusted_block_hash: Some(receipt.block_hash),
             trusted_status: TxReceiptStatus::Pending,
         };
@@ -897,9 +847,6 @@ mod tests {
             geometry,
             block_hash: receipt.block_hash,
             canonical,
-            saw_canonical: std::sync::atomic::AtomicBool::new(false),
-            finalized_before: 0,
-            finalized_after: 0,
             trusted_block_hash: Some(receipt.block_hash),
             trusted_status: TxReceiptStatus::Final,
         };

@@ -152,15 +152,6 @@ fn verify_error(error: ReceiptClientError) -> TxReceiptError {
     }
 }
 
-fn derived_finalized(node: &IrysNodeTest<IrysNodeCtx>) -> u64 {
-    let consensus = &node.node_ctx.config.consensus;
-    irys_domain::forkchoice_markers::finalized_height(
-        node.node_ctx.block_index_guard.latest_height(),
-        consensus.block_tree_depth,
-        u64::from(consensus.block_migration_depth),
-    )
-}
-
 /// One rewrite of the receipt JSON the untrusted node returned.
 enum ReceiptRewrite {
     Replace(TxReceipt),
@@ -559,11 +550,11 @@ async fn reject_bad_receipts(
         .genesis
         .wait_for_block_in_index(offset.height, false, WAIT_SECONDS)
         .await?;
-    let finalized = nodes.trust.finalized_height().await?;
-    assert_eq!(finalized, derived_finalized(nodes.genesis));
+    let stored =
+        irys_domain::forkchoice_markers::stored_finalized_height(&nodes.genesis.node_ctx.db)?;
     eyre::ensure!(
-        offset.height > finalized,
-        "indexed block {} is already final at trusted height {finalized}",
+        offset.height > stored,
+        "indexed block {} is already final at stored height {stored}",
         offset.height
     );
     let indexed = nodes.verified(offset.tx_id).await?;
@@ -637,11 +628,13 @@ async fn wait_for_final_status(
     second: &Offset,
 ) -> eyre::Result<()> {
     for _ in 0..30 {
-        let stored =
-            irys_domain::forkchoice_markers::stored_finalized_height(&nodes.genesis.node_ctx.db)?;
-        let derived = derived_finalized(nodes.genesis);
-        if stored >= second.height && derived >= second.height {
-            break;
+        if let Ok(got) = nodes.verified(second.tx_id).await
+            && got.status == TxReceiptStatus::Final
+        {
+            let final_first = nodes.verified(first.tx_id).await?;
+            assert_offset(&final_first, first, TxReceiptStatus::Final);
+            assert_offset(&got, second, TxReceiptStatus::Final);
+            return Ok(());
         }
         let block = nodes.genesis.mine_block().await?;
         nodes
@@ -651,18 +644,10 @@ async fn wait_for_final_status(
     }
     let stored =
         irys_domain::forkchoice_markers::stored_finalized_height(&nodes.genesis.node_ctx.db)?;
-    let derived = derived_finalized(nodes.genesis);
-    eyre::ensure!(
-        stored >= second.height && derived >= second.height,
-        "finality did not reach height {}: stored {stored}, derived {derived}",
+    eyre::bail!(
+        "trusted receipt did not become final for height {}: stored {stored}",
         second.height
-    );
-    assert_eq!(nodes.trust.finalized_height().await?, derived);
-    let final_second = nodes.verified(second.tx_id).await?;
-    assert_offset(&final_second, second, TxReceiptStatus::Final);
-    let final_first = nodes.verified(first.tx_id).await?;
-    assert_offset(&final_first, first, TxReceiptStatus::Final);
-    Ok(())
+    )
 }
 
 /// Two nodes: A is trusted, B serves the receipt through a rewriting proxy.
