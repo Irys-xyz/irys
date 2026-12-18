@@ -239,6 +239,14 @@ pub async fn get_tx_receipt(
     // before the transaction tree, so a missing path does not rebuild that tree.
     let paths = match chunk_range {
         Some(range) => {
+            // The route state is enough to rebuild the receipt. The header
+            // lookup and the stored paths still need the API state.
+            let state = request
+                .app_data::<web::Data<ApiState>>()
+                .cloned()
+                .ok_or_else(|| ApiError::Internal {
+                    err: "receipt route has no API state".to_owned(),
+                })?;
             let tx = lookup_data_tx_header(&state, tx_id).await?;
             reject_chunk_range_past_end(tx.data_size, &state.config.data_tree_geometry(), range)?;
             let permit = admit_receipt_query(&state.receipt_query_admission)?;
@@ -294,7 +302,7 @@ pub async fn get_tx_receipt(
         err: format!("receipt build task failed: {error}"),
     })??;
     if let Some((range, paths)) = paths {
-        let geometry = state.config.data_tree_geometry();
+        let geometry = route.geometry;
         receipt.chunk_range = Some(
             build_chunk_range_proof(
                 receipt.data_root,
