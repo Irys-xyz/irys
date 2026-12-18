@@ -2031,7 +2031,7 @@ mod tests {
             .expect("flush with a promotion between the snapshot reads");
         assert!(
             lock_held.load(std::sync::atomic::Ordering::SeqCst),
-            "the promotion must run while the snapshot write lock is held"
+            "the snapshot write lock must block the promotion"
         );
         let db = after.inner.state.lock().await.db.clone();
         assert_eq!(
