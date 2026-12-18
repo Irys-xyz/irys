@@ -340,7 +340,6 @@ pub struct DataTransactionHeaderV1 {
     #[rlp(default)]
     pub signature: IrysSignature,
 
-    #[serde(default)]
     /// WARNING: None == Some(0) for RLP!!
     /// TODO: make an enum
     /// 0 = no/custom format (ignored by normal indexers)
@@ -1120,6 +1119,29 @@ mod tests {
         assert_eq!(decoded_tx.version(), 2);
         assert_eq!(buffer[0], 2); // First byte should be the version discriminant
         assert!(rest.is_empty(), "the whole buffer should be consumed");
+    }
+
+    /// `metadataFormat` is a signed byte. Omitting it must not become 0.
+    /// An explicit 0 is a real value and still parses.
+    #[test]
+    fn omitted_metadata_format_is_an_error_and_explicit_zero_parses() {
+        let config = ConsensusConfig::testing();
+        let mut header = mock_header(&config);
+        let DataTransactionHeader::V1(inner) = &mut header;
+        inner.tx.metadata_format = 0;
+
+        let mut json = serde_json::to_value(&header).unwrap();
+        assert_eq!(json["metadataFormat"], 0);
+        let parsed: DataTransactionHeader = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(parsed.metadata_format, 0);
+
+        json.as_object_mut().unwrap().remove("metadataFormat");
+        let err = serde_json::from_value::<DataTransactionHeader>(json)
+            .expect_err("omitted metadataFormat must not default to 0");
+        assert!(
+            err.to_string().contains("metadataFormat"),
+            "error should name metadataFormat, got {err}"
+        );
     }
 
     #[test]

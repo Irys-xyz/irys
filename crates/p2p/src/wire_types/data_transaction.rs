@@ -21,7 +21,6 @@ pub struct DataTransactionHeaderV1Inner {
     #[serde(with = "irys_types::string_u64")]
     pub chain_id: u64,
     pub signature: IrysSignature,
-    #[serde(default)]
     pub metadata_format: u8,
     #[serde(default)]
     pub perm_fee: Option<BoundedFee>,

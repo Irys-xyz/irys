@@ -167,6 +167,30 @@ fn test_block_body_roundtrip() {
 // None/empty edge case tests
 // =============================================================================
 
+/// Gossip must reject a storage header that omits `metadataFormat`.
+/// An explicit 0 still parses.
+#[test]
+fn omitted_metadata_format_is_an_error_and_explicit_zero_parses() {
+    let mut canonical = canonical_data_tx_header();
+    let DataTransactionHeader::V1(inner) = &mut canonical;
+    inner.tx.metadata_format = 0;
+    let wire_type: wire::DataTransactionHeader = canonical.into();
+
+    let mut json = serde_json::to_value(&wire_type).unwrap();
+    assert_eq!(json["metadataFormat"], 0);
+    let parsed: wire::DataTransactionHeader = serde_json::from_value(json.clone()).unwrap();
+    let roundtrip: DataTransactionHeader = parsed.into();
+    assert_eq!(roundtrip.metadata_format, 0);
+
+    json.as_object_mut().unwrap().remove("metadataFormat");
+    let err = serde_json::from_value::<wire::DataTransactionHeader>(json)
+        .expect_err("omitted metadataFormat must not default to 0");
+    assert!(
+        err.to_string().contains("metadataFormat"),
+        "error should name metadataFormat, got {err}"
+    );
+}
+
 #[test]
 fn test_data_tx_header_with_none_optional_fields() {
     let canonical = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
