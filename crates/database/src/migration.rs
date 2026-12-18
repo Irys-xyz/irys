@@ -846,21 +846,8 @@ pub fn ensure_db_version_compatible(
     use crate::db::IrysDatabaseExt as _;
     use reth_db::Database as _;
 
-    // -- Fail fast if the cache DB is from a newer binary --
-    // Check before any consensus migration so we don't partially mutate state.
-    let stored_cache_version = cache.view(crate::cache_database_schema_version)??;
-    if let Some(cache_v) = stored_cache_version
-        && cache_v > DatabaseVersion::CURRENT as u32
-    {
-        eyre::bail!(
-            "Cache database schema version {} is newer than this binary supports \
-             (version {}). Use the newer binary or restore from backup.",
-            cache_v,
-            DatabaseVersion::CURRENT as u32
-        );
-    }
-
-    // -- consensus side: drive forward through V1/V2/V3/V4/V5/V6/V7 --
+    // Consensus refusals run before the cache-newer check. A newer cache stamp
+    // must not hide a store this binary cannot read, and nothing is written yet.
     let raw_consensus = consensus.view(crate::database_schema_version)??;
 
     let stored_consensus_version = match raw_consensus {
@@ -903,6 +890,20 @@ pub fn ensure_db_version_compatible(
         && database_contains_v5_ingress_proofs(consensus)?
     {
         return Err(DatabaseMigrationError::BlockHeadersWithIngressProofV1.into());
+    }
+
+    // Still before any stamp write, so a partial migration cannot follow a
+    // cache this binary does not understand.
+    let stored_cache_version = cache.view(crate::cache_database_schema_version)??;
+    if let Some(cache_v) = stored_cache_version
+        && cache_v > DatabaseVersion::CURRENT as u32
+    {
+        eyre::bail!(
+            "Cache database schema version {} is newer than this binary supports \
+             (version {}). Use the newer binary or restore from backup.",
+            cache_v,
+            DatabaseVersion::CURRENT as u32
+        );
     }
 
     // No version stamp → brand-new empty DB can be stamped CURRENT directly;
@@ -3118,6 +3119,52 @@ mod tests {
             Some(DatabaseVersion::V7 as u32)
         );
         assert_cache_chunk_and_data_root_empty(&cache, data_commitment, chunk_key)?;
+        Ok(())
+    }
+
+    #[test]
+    fn newer_cache_stamp_does_not_mask_v6_data_transactions() -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+        use crate::metadata::MetadataKey;
+        use crate::tables::CacheMetadata;
+        use irys_types::{ConsensusConfig, DataTransactionHeader};
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, _cache_dir) = open_test_cache_db();
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V6)?;
+            crate::insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
+            Ok(())
+        })?;
+        cache.update_eyre(|tx| {
+            tx.put::<CacheMetadata>(
+                MetadataKey::DBSchemaVersion,
+                (u32::from(DatabaseVersion::CURRENT) + 1)
+                    .to_le_bytes()
+                    .to_vec(),
+            )?;
+            Ok(())
+        })?;
+
+        let error = crate::migration::ensure_db_version_compatible(&consensus, &cache)
+            .expect_err("a populated V6 store must be refused");
+        assert_eq!(
+            error.downcast_ref::<super::DatabaseMigrationError>(),
+            Some(&super::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
+        );
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            Some(DatabaseVersion::V6 as u32)
+        );
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(u32::from(DatabaseVersion::CURRENT) + 1)
+        );
         Ok(())
     }
 

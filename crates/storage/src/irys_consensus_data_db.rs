@@ -1,7 +1,8 @@
 use irys_database::open_or_create_db;
-use irys_database::tables::{CacheTables, ConsensusTables};
-use reth_db::DatabaseEnv;
+use irys_database::tables::{CacheTables, ConsensusTables, IrysDataTxHeaders};
 use reth_db::mdbx::DatabaseArguments;
+use reth_db::transaction::DbTx as _;
+use reth_db::{ClientVersion, Database as _, DatabaseEnv, DatabaseEnvKind};
 use std::path::Path;
 
 // Only the test-gated convenience fns below need these; keep them out of
@@ -42,7 +43,65 @@ pub fn open_or_create_irys_consensus_data_db_with_args(
     path: impl AsRef<Path>,
     args: DatabaseArguments,
 ) -> eyre::Result<DatabaseEnv> {
+    let path = path.as_ref();
+    // Before this open, and before the caller creates the cache env. The same
+    // refusal still runs under the writer lock.
+    refuse_populated_legacy_headers(path)?;
     open_or_create_db(path, ConsensusTables::ALL, args)
+}
+
+/// Read-only stamp check boot runs, when a consensus store is already on disk.
+///
+/// A missing `mdbx.dat` is a new store. A V5 or V6 stamp with any data
+/// transaction header is refused: those bytes are not rewritten. A blocks-only
+/// older stamp is left for the migration under the writer lock.
+fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
+    if !path.join("mdbx.dat").is_file() {
+        return Ok(());
+    }
+    let env = DatabaseEnv::open(
+        path,
+        DatabaseEnvKind::RO,
+        DatabaseArguments::new(ClientVersion::default())
+            .with_log_level(None)
+            .with_exclusive(Some(false)),
+    )?;
+    let mut tx = env.tx()?;
+    let raw = irys_database::database_schema_version(&mut tx)?;
+    let stored = match raw {
+        Some(raw) => Some(irys_types::DatabaseVersion::from_u32(raw).ok_or_else(|| {
+            eyre::eyre!(
+                "Consensus database schema version {} is newer than this binary supports \
+                 (version {}). Use the newer binary or restore from backup.",
+                raw,
+                irys_types::DatabaseVersion::CURRENT
+            )
+        })?),
+        None => None,
+    };
+    let has_data_transactions = tx.entries::<IrysDataTxHeaders>()? != 0;
+    drop(tx);
+    drop(env);
+
+    if stored.is_none_or(|version| version < irys_types::DatabaseVersion::V5)
+        && has_data_transactions
+    {
+        return Err(
+            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeDataTreeV2
+                .into(),
+        );
+    }
+    if matches!(
+        stored,
+        Some(irys_types::DatabaseVersion::V5 | irys_types::DatabaseVersion::V6)
+    ) && has_data_transactions
+    {
+        return Err(
+            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Test-oriented convenience for opening the cache-side MDBX environment, with the

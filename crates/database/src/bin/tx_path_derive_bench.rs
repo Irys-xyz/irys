@@ -969,6 +969,9 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
     require_copy_dir(path, "consensus database")?;
     let cache_path = path.join("cache.copy");
     require_copy_dir(&cache_path, "cache database")?;
+    // Before either environment is opened for write. A newer cache must not
+    // be created, or hide a store this binary cannot read.
+    refuse_unbootable_consensus_copy(path)?;
     let cache = open_or_create_db(
         &cache_path,
         CacheTables::ALL,
@@ -980,6 +983,43 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
         DatabaseArguments::irys_default(DbSyncMode::Durable)?.with_exclusive(Some(true)),
     )?;
     ensure_db_version_compatible(&db, &cache)?;
+    Ok(())
+}
+
+/// Same read-only consensus refusals as boot, when the copy is already on disk.
+/// A missing `mdbx.dat` is a new copy. A blocks-only older stamp still migrates.
+fn refuse_unbootable_consensus_copy(path: &Path) -> eyre::Result<()> {
+    if !path.join("mdbx.dat").is_file() {
+        return Ok(());
+    }
+    let env = open_consensus_ro(path)?;
+    let raw = read_schema(&env)?;
+    let stored = match raw {
+        Some(raw) => Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
+            eyre!(
+                "Consensus database schema version {} is newer than this binary supports \
+                 (version {}). Use the newer binary or restore from backup.",
+                raw,
+                DatabaseVersion::CURRENT
+            )
+        })?),
+        None => None,
+    };
+    let has_data_transactions = env.view(|tx| tx.entries::<IrysDataTxHeaders>())?? != 0;
+    drop(env);
+
+    if stored.is_none_or(|version| version < DatabaseVersion::V5) && has_data_transactions {
+        return Err(
+            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeDataTreeV2
+                .into(),
+        );
+    }
+    if matches!(stored, Some(DatabaseVersion::V5 | DatabaseVersion::V6)) && has_data_transactions {
+        return Err(
+            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+                .into(),
+        );
+    }
     Ok(())
 }
 
@@ -2561,5 +2601,45 @@ mod tests {
             super::load_tx_ids(&empty_db).expect("empty V6 has no header bytes"),
             Vec::<H256>::new()
         );
+    }
+
+    #[test]
+    fn migrate_consensus_refuses_populated_v6_before_opening_the_cache() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::tables::ConsensusTables;
+        use irys_database::{
+            IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
+        };
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion};
+
+        let root = TempDirBuilder::new().build();
+        let consensus_dir = root.path().join("node.copy");
+        let db = open_or_create_db(
+            &consensus_dir,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        db.update_eyre(|tx| {
+            set_database_schema_version(tx, DatabaseVersion::V6)?;
+            insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
+            Ok(())
+        })
+        .expect("seed populated V6");
+        drop(db);
+        let cache_file = consensus_dir.join("cache.copy");
+        std::fs::write(&cache_file, b"not-a-db").expect("cache sentinel");
+
+        let err = super::migrate_consensus(&consensus_dir)
+            .expect_err("populated V6 must be refused before the cache open");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+        assert_eq!(std::fs::read(&cache_file).expect("sentinel"), b"not-a-db");
     }
 }

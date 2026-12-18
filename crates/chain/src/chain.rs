@@ -3258,6 +3258,93 @@ mod tests {
     use super::*;
     use tokio::runtime::Handle;
 
+    fn v6_config_with_a_data_transaction()
+    -> (NodeConfig, irys_testing_utils::utils::tempfile::TempDir) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::tables::ConsensusTables;
+        use irys_database::{
+            IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
+        };
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion};
+
+        let dir = TempDirBuilder::new().build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = dir.path().to_path_buf();
+        let db = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        db.update_eyre(|tx| {
+            set_database_schema_version(tx, DatabaseVersion::V6)?;
+            insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
+            Ok(())
+        })
+        .expect("seed V6 data transaction");
+        drop(db);
+        (config, dir)
+    }
+
+    #[test]
+    fn populated_v6_without_a_cache_dir_is_refused_before_the_cache_is_created() {
+        let (config, _dir) = v6_config_with_a_data_transaction();
+        let cache_dir = config.irys_cache_data_dir();
+        assert!(!cache_dir.exists());
+        let err = super::init_irys_db(&config).expect_err("populated V6 must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+        assert!(
+            !cache_dir.exists(),
+            "refusing a populated V6 store must not create the cache dir"
+        );
+    }
+
+    #[test]
+    fn newer_cache_stamp_still_reports_populated_v6_data_transactions() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::metadata::MetadataKey;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{CacheMetadata, CacheTables};
+        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
+        use irys_types::DatabaseVersion;
+
+        let (config, _dir) = v6_config_with_a_data_transaction();
+        let cache = open_or_create_db(
+            config.irys_cache_data_dir(),
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                tx.put::<CacheMetadata>(
+                    MetadataKey::DBSchemaVersion,
+                    (u32::from(DatabaseVersion::CURRENT) + 1)
+                        .to_le_bytes()
+                        .to_vec(),
+                )?;
+                Ok(())
+            })
+            .expect("stamp a newer cache");
+        drop(cache);
+
+        let err = super::init_irys_db(&config).expect_err("populated V6 must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+    }
+
     mod vdf_free_run {
         use super::*;
 
