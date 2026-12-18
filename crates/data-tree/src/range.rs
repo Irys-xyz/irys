@@ -202,10 +202,12 @@ pub(crate) fn assemble_segment_range_proof(
 /// Build a chunk-range part from stored chunk paths, with no chunk bytes (spec §5).
 ///
 /// `chunk_paths` holds exactly one path per covered chunk, in order from
-/// `first_chunk`. The result is verified once against `commitment`. Each path
-/// contributes `be32(k) ‖ R_k`, and only the outer boundary siblings of the
-/// first and last path are read. Siblings that the part does not use are not
-/// checked. The bytes equal [`crate::DataTree::chunk_root_range_proof`].
+/// `first_chunk`. The count and the range are checked before any path is
+/// borrowed. Each path is borrowed once. The result is verified once against
+/// `commitment`. Each path contributes `be32(k) ‖ R_k`, and only the outer
+/// boundary siblings of the first and last path are read. Siblings that the
+/// part does not use are not checked. The bytes equal
+/// [`crate::DataTree::chunk_root_range_proof`].
 pub fn chunk_root_range_proof<P: AsRef<[u8]>>(
     geometry: &Geometry,
     commitment: &DataCommitment,
@@ -213,16 +215,30 @@ pub fn chunk_root_range_proof<P: AsRef<[u8]>>(
     first_chunk: u32,
     chunk_paths: &[P],
 ) -> Result<DataPath, VerifyError> {
-    let paths: Vec<&[u8]> = chunk_paths.iter().map(AsRef::as_ref).collect();
     let path_count =
-        u32::try_from(paths.len()).map_err(|_| VerifyError::ChunkPathCountMismatch {
+        u32::try_from(chunk_paths.len()).map_err(|_| VerifyError::ChunkPathCountMismatch {
             expected: geometry.chunk_count(data_size).unwrap_or(0),
-            actual: paths.len(),
+            actual: chunk_paths.len(),
         })?;
     let range = ChunkRange::new(geometry, data_size, first_chunk, path_count)?;
     let tree_chunk_count = geometry.chunk_count(data_size)?;
     let mut part = Vec::with_capacity(chunk_range_part_len(tree_chunk_count, range).unwrap_or(0));
-    for (path, chunk_index) in paths.iter().zip(range.start..range.end) {
+    // The range is non-empty, so both endpoints exist. Hold those two slices
+    // and borrow every other path only inside the loop.
+    let first_path = chunk_paths[0].as_ref();
+    let last_path = if chunk_paths.len() == 1 {
+        first_path
+    } else {
+        chunk_paths[chunk_paths.len() - 1].as_ref()
+    };
+    for (offset, chunk_index) in (range.start..range.end).enumerate() {
+        let path = if offset == 0 {
+            first_path
+        } else if offset + 1 == chunk_paths.len() {
+            last_path
+        } else {
+            chunk_paths[offset].as_ref()
+        };
         let expected = CHUNK_ROOT_ITEM_SIZE
             + usize::try_from(
                 depth(chunk_index, tree_chunk_count)
@@ -241,8 +257,8 @@ pub fn chunk_root_range_proof<P: AsRef<[u8]>>(
     append_chunk_boundaries_from_paths(
         range,
         tree_chunk_count,
-        &paths[0][CHUNK_ROOT_ITEM_SIZE..],
-        &paths[paths.len() - 1][CHUNK_ROOT_ITEM_SIZE..],
+        &first_path[CHUNK_ROOT_ITEM_SIZE..],
+        &last_path[CHUNK_ROOT_ITEM_SIZE..],
         &mut part,
     )?;
     let part = DataPath::from_generated(part);
@@ -278,14 +294,13 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
     first_chunk_bytes: &[u8],
     last_chunk_bytes: &[u8],
 ) -> Result<DataPath, VerifyError> {
-    let paths: Vec<&[u8]> = chunk_paths.iter().map(AsRef::as_ref).collect();
     let range = validate_segment_range(geometry, data_size, first_segment, segment_count)?;
     let chunks = range.chunks(geometry);
     let covered = chunks.end - chunks.start;
-    if u32::try_from(paths.len()) != Ok(covered) {
+    if u32::try_from(chunk_paths.len()) != Ok(covered) {
         return Err(VerifyError::ChunkPathCountMismatch {
             expected: covered,
-            actual: paths.len(),
+            actual: chunk_paths.len(),
         });
     }
     for (chunk_index, bytes) in [
@@ -299,21 +314,21 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
         }
     }
     // One chunk is supplied twice. The slices must match, and that chunk is
-    // hashed once. Spec §5.
+    // hashed once. This runs before any path is read, so a bad path cannot
+    // hide unequal bytes. Spec §5.
     let one_chunk = chunks.start + 1 == chunks.end;
     if one_chunk && first_chunk_bytes != last_chunk_bytes {
         return Err(VerifyError::ChunkRootMismatch);
     }
-    let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, &paths)?;
-    let both = [
-        (paths[0], first_chunk_bytes),
-        (paths[paths.len() - 1], last_chunk_bytes),
-    ];
+    let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, chunk_paths)?;
+    // The part was verified, so each `R_k` in it is the committed root.
+    // Compare the endpoint slices with that copy. Do not borrow the paths again.
+    let last_index = usize::try_from(covered - 1).expect("a covered chunk index fits usize");
+    let both = [(0, first_chunk_bytes), (last_index, last_chunk_bytes)];
     let endpoints = if one_chunk { &both[..1] } else { &both[..] };
-    for (path, bytes) in endpoints {
+    for (index, bytes) in endpoints {
         let root = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
-        // The part was verified, so this copy of `R_k` is the committed root.
-        if root.as_bytes() != &path[size_of::<u32>()..CHUNK_ROOT_ITEM_SIZE] {
+        if root.as_bytes() != verified_chunk_root(part.as_bytes(), *index) {
             return Err(VerifyError::ChunkRootMismatch);
         }
     }
@@ -324,6 +339,12 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
         last_chunk_bytes,
         &part,
     ))
+}
+
+/// `R_k` of covered chunk `index` in a verified chunk-range part.
+fn verified_chunk_root(part: &[u8], index: usize) -> &[u8] {
+    let start = index * CHUNK_ROOT_ITEM_SIZE + size_of::<u32>();
+    &part[start..start + HASH_SIZE]
 }
 
 fn append_chunk_boundaries_from_paths(

@@ -578,6 +578,18 @@ pub fn verify_ingress_proof<C: AsRef<[u8]>>(
         None
     };
 
+    // Reject a wrong count before taking a view of every chunk. The part
+    // check above still wins when both are wrong.
+    let expected_chunk_count: usize = proof
+        .chunk_end
+        .checked_sub(proof.chunk_start)
+        .ok_or_else(|| eyre::eyre!("Ingress proof range end is before its start"))?
+        .try_into()?;
+    eyre::ensure!(
+        expected_chunk_count > 0 && chunks_in_range.len() == expected_chunk_count,
+        "Ingress proof chunk count does not match its range"
+    );
+
     // One view of each chunk. A later `as_ref` could return different bytes.
     let chunks: Vec<&[u8]> = chunks_in_range.iter().map(AsRef::as_ref).collect();
     verify_ingress_proof_range(proof, &chunks, chain_id, geometry, signer)?;
