@@ -253,10 +253,7 @@ fn load_canonical_receipt_source(
         // Tip first. The parent of a hit is the next block in this walk when
         // the tree still holds it.
         let mut resident = Vec::new();
-        loop {
-            let Some(sealed) = tree.get_sealed_block(&cursor) else {
-                break;
-            };
+        while let Some(sealed) = tree.get_sealed_block(&cursor) {
             let header = sealed.header();
             let next = header.previous_block_hash;
             let height = header.height;
@@ -1554,7 +1551,7 @@ mod tests {
             .get_canonical_chain()
             .0
             .iter()
-            .map(|entry| entry.height())
+            .map(irys_domain::BlockTreeEntry::height)
             .collect();
         assert_eq!(
             cached_heights,
@@ -1576,7 +1573,7 @@ mod tests {
             .get_canonical_chain()
             .0
             .iter()
-            .map(|entry| entry.height())
+            .map(irys_domain::BlockTreeEntry::height)
             .collect();
         assert_eq!(cached_after_prune, vec![3, 4, 5]);
         let parent_in_db = db
