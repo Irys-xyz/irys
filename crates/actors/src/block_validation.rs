@@ -10675,28 +10675,68 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn old_rlp_ingress_signature_recovers_an_unstaked_signer() {
-        let consensus = ConsensusConfig::testing();
-        let signer = IrysSigner::random_signer(&consensus);
-        let snapshot = snapshot_with_active_signers(&[&signer]);
+    /// Block recovery must run the production signer callback. The tagged
+    /// signature names the staked signer. The same proof signed over the
+    /// version-2 RLP preimage does not. A helper callback can miss a fallback
+    /// that this path would accept.
+    #[tokio::test]
+    async fn recover_validated_ingress_signers_rejects_an_old_rlp_signature() {
+        let mut snapshot = EpochSnapshot::default();
+        let config = snapshot.config.clone();
+        let signer = IrysSigner::random_signer(&config.consensus);
+        snapshot.commitment_state.stake_commitments.insert(
+            signer.address(),
+            irys_domain::StakeEntry {
+                id: H256::random(),
+                commitment_status: irys_types::CommitmentStatus::Active,
+                signer: signer.address(),
+                amount: U256::from(1),
+                reward_address: signer.address(),
+            },
+        );
+
+        let data_size = config.consensus.chunk_size;
         let root = DataRoot(H256::repeat_byte(46));
-        let tx = publish_tx_header(H256::repeat_byte(47), root, 5);
-        let valid = signed_range_proof(&signer, tx.id, root, tx.data_size, 0, 1);
-        let validate = |proof| {
-            let mut ledger = publish_ledger_with_proofs(vec![tx.id], 1, Some(1));
-            ledger.proofs = Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
-                proof,
-            ]]));
-            decode_and_validate_test_signers(&ledger, std::slice::from_ref(&tx), &snapshot, 80, 8)
+        let tx = publish_tx_header(H256::repeat_byte(47), root, data_size);
+        let proof = signed_range_proof(&signer, tx.id, root, data_size, 0, 1);
+        let mut old = proof.clone();
+        crate::test_helpers::replace_ingress_signature_with_old_rlp(&signer, &mut old);
+        let snapshot = Arc::new(snapshot);
+        let pool = Arc::new(test_pool());
+        let seal = |proof: IngressProof| {
+            let mut block = IrysBlockHeader::new_mock_header();
+            block.data_ledgers[DataLedger::Publish].tx_ids = H256List(vec![tx.id]);
+            block.data_ledgers[DataLedger::Publish].proofs =
+                Some(irys_types::IngressProofsList::from_full_proofs(&[vec![
+                    proof,
+                ]]));
+            block.data_ledgers[DataLedger::Publish].required_proof_count = Some(1);
+            block.test_sign();
+            SealedBlock::new_unchecked(
+                Arc::new(block),
+                BlockTransactions {
+                    data_txs: HashMap::from([(DataLedger::Publish, vec![tx.clone()])]),
+                    ..Default::default()
+                },
+            )
         };
 
-        assert_eq!(validate(valid.clone()).unwrap().1, [[signer.address()]]);
-        let mut old = valid;
-        crate::test_helpers::replace_ingress_signature_with_old_rlp(&signer, &mut old);
+        let accepted = recover_validated_ingress_signers(
+            &seal(proof),
+            Arc::clone(&snapshot),
+            config.clone(),
+            Arc::clone(&pool),
+        )
+        .await
+        .expect("the tagged signature recovers the staked signer");
+        assert_eq!(accepted.signers, vec![vec![signer.address()]]);
+
+        let rejected = recover_validated_ingress_signers(&seal(old), snapshot, config, pool)
+            .await
+            .expect_err("the version-2 RLP signature must not recover a staked signer");
         assert!(matches!(
-            validate(old),
-            Err(PreValidationError::UnstakedIngressProofSigner { tx_id, .. }) if tx_id == tx.id
+            rejected,
+            PreValidationError::UnstakedIngressProofSigner { tx_id, .. } if tx_id == tx.id
         ));
     }
 
