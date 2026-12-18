@@ -255,6 +255,21 @@ impl Compact for IrysBlockHeader {
     }
 }
 
+fn ledger_ids_are(ledgers: &[DataTransactionLedger], expected: &[DataLedger]) -> bool {
+    ledgers.len() == expected.len()
+        && ledgers
+            .iter()
+            .zip(expected)
+            .all(|(ledger, expected)| ledger.ledger_id == expected.get_id())
+}
+
+fn count_exceeds(len: usize, max: u64) -> bool {
+    match u64::try_from(len) {
+        Ok(count) => count > max,
+        Err(_) => true,
+    }
+}
+
 impl IrysBlockHeader {
     /// The digest that the miner signs.
     ///
@@ -324,10 +339,11 @@ impl IrysBlockHeader {
     /// The chain id and the chunk size both come from `consensus`. One value
     /// keeps those two `u64`s from being swapped.
     pub fn is_signature_and_poa_chunk_valid(&self, consensus: &crate::ConsensusConfig) -> bool {
-        // A version 2 proof list can disagree with its transaction ids. The
-        // block hash reads every group, and a later check rejects that shape.
-        // Refuse it before that hash.
-        if matches!(self, Self::V2(_)) && !self.v2_proof_groups_match_transaction_ids() {
+        // A version 2 header can carry more ledgers, ids, or proofs than
+        // validation allows. The block hash reads every proof group. Refuse
+        // that work before the hash. The bounds are the ones validation
+        // enforces, so a block validation accepts is not refused here.
+        if matches!(self, Self::V2(_)) && !self.v2_admission_bounds_hold(consensus) {
             return false;
         }
         if !self.is_signature_valid(consensus.chain_id) {
@@ -346,17 +362,105 @@ impl IrysBlockHeader {
             && H256::from(crate::hash_sha256(chunk.as_ref())) == self.chunk_hash
     }
 
-    /// One non-empty proof group for each transaction id, when `proofs` is present.
+    /// Structural limits full validation already enforces, applied before the
+    /// version 2 block hash reads every proof group.
     ///
-    /// Absent proofs are a separate case. A Publish ledger with no transactions
-    /// uses that case. The check does not decide which ledgers may carry proofs.
-    fn v2_proof_groups_match_transaction_ids(&self) -> bool {
-        self.data_ledgers.iter().all(|ledger| {
-            let Some(proofs) = &ledger.proofs else {
-                return true;
+    /// The parent epoch is not available here. Admission therefore allows both
+    /// data-ledger shapes validation can accept, and it does not check the
+    /// stake-clamped `required_proof_count`. An epoch block's commitment list
+    /// stays uncapped, matching validation. Proof caps use the same hardfork
+    /// accessors as validation, at this header's timestamp.
+    fn v2_admission_bounds_hold(&self, consensus: &crate::ConsensusConfig) -> bool {
+        if self.system_ledgers.len() > SystemLedger::ALL.len() {
+            return false;
+        }
+        for (index, ledger) in self.system_ledgers.iter().enumerate() {
+            if SystemLedger::try_from(ledger.ledger_id).is_err() || ledger.tx_ids.is_empty() {
+                return false;
+            }
+            if self.system_ledgers[..index]
+                .iter()
+                .any(|earlier| earlier.ledger_id == ledger.ledger_id)
+            {
+                return false;
+            }
+        }
+        // Epoch blocks carry every commitment from the epoch. Validation does
+        // not cap that list, and neither does admission.
+        if !self
+            .height
+            .is_multiple_of(consensus.epoch.num_blocks_in_epoch)
+        {
+            let commitment_ids = self
+                .system_ledgers
+                .iter()
+                .find(|ledger| ledger.ledger_id == SystemLedger::Commitment.get_id())
+                .map(|ledger| ledger.tx_ids.len())
+                .unwrap_or(0);
+            if count_exceeds(
+                commitment_ids,
+                consensus.mempool.max_commitment_txs_per_block,
+            ) {
+                return false;
+            }
+        }
+        // Publish followed by Submit, or the full ledger list. The parent
+        // epoch's cascade state picks one. Both are valid shapes.
+        let pre_cascade = [DataLedger::Publish, DataLedger::Submit];
+        if !ledger_ids_are(&self.data_ledgers, &pre_cascade)
+            && !ledger_ids_are(&self.data_ledgers, &DataLedger::ALL)
+        {
+            return false;
+        }
+
+        let publish = &self.data_ledgers[0];
+        if count_exceeds(
+            publish.tx_ids.len(),
+            consensus.mempool.max_publish_txs_per_block,
+        ) {
+            return false;
+        }
+        let mut term_ids = 0u64;
+        for ledger in &self.data_ledgers[1..] {
+            if ledger.proofs.is_some() || ledger.required_proof_count.is_some() {
+                return false;
+            }
+            let count = u64::try_from(ledger.tx_ids.len()).unwrap_or(u64::MAX);
+            term_ids = match term_ids.checked_add(count) {
+                Some(sum) => sum,
+                None => return false,
             };
-            proofs.len() == ledger.tx_ids.len() && proofs.iter().all(|group| !group.is_empty())
-        })
+        }
+        if term_ids > consensus.mempool.max_data_txs_per_block {
+            return false;
+        }
+
+        let timestamp = self.timestamp_secs();
+        let max_per_tx = usize::from(consensus.hardforks.max_ingress_proofs_per_tx_at(timestamp));
+        let max_per_block = usize::from(
+            consensus
+                .hardforks
+                .max_ingress_proofs_per_block_at(timestamp),
+        );
+        match &publish.proofs {
+            None => publish.tx_ids.is_empty(),
+            Some(proofs) => {
+                if publish.tx_ids.is_empty() || proofs.len() != publish.tx_ids.len() {
+                    return false;
+                }
+                let mut total = 0usize;
+                for group in proofs.iter() {
+                    if group.is_empty() || group.len() > max_per_tx {
+                        return false;
+                    }
+                    total = total.saturating_add(group.len());
+                    if total > max_per_block {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
     }
 
     /// Get the chunk hash (convenience method)
@@ -2239,6 +2343,230 @@ mod tests {
 
         let empty_middle = signed(3, Some(vec![vec![proof.clone()], vec![], vec![proof]]));
         assert!(!empty_middle.is_signature_and_poa_chunk_valid(consensus));
+    }
+
+    fn ids(count: u64) -> H256List {
+        H256List((1..=count).map(H256::from_low_u64_be).collect())
+    }
+
+    fn proof_groups(sizes: &[usize]) -> Option<IngressProofsList> {
+        let proof = IngressProof::default().to_block_proof();
+        Some(IngressProofsList(
+            sizes
+                .iter()
+                .map(|size| vec![proof.clone(); *size])
+                .collect(),
+        ))
+    }
+
+    fn signed_v2(config: &Config, build: impl FnOnce(&mut IrysBlockHeaderV1)) -> IrysBlockHeader {
+        let mut inner = mock_header();
+        build(&mut inner);
+        let mut header = IrysBlockHeader::V2(inner);
+        config.irys_signer().sign_block_header(&mut header).unwrap();
+        assert!(
+            header.is_signature_valid(config.consensus.chain_id),
+            "the block hash and signature are correct, so only the admission bounds can reject"
+        );
+        header
+    }
+
+    /// Admission after signing. The counter ignores the hashes `sign` already did.
+    fn groups_hashed_by_admission(
+        header: &IrysBlockHeader,
+        consensus: &crate::ConsensusConfig,
+    ) -> (bool, u64) {
+        crate::reset_ingress_proof_group_hash_count();
+        let admitted = header.is_signature_and_poa_chunk_valid(consensus);
+        (admitted, crate::ingress_proof_group_hash_count())
+    }
+
+    fn consensus_with_caps(
+        config: &Config,
+        per_tx: u16,
+        per_block: u16,
+        publish: u64,
+        data: u64,
+        commitment: u64,
+    ) -> crate::ConsensusConfig {
+        let mut consensus = config.consensus.clone();
+        consensus.hardforks.frontier.max_ingress_proofs_per_tx = per_tx;
+        consensus.hardforks.frontier.max_ingress_proofs_per_block = per_block;
+        consensus.mempool.max_publish_txs_per_block = publish;
+        consensus.mempool.max_data_txs_per_block = data;
+        consensus.mempool.max_commitment_txs_per_block = commitment;
+        consensus
+    }
+
+    /// A header at the configured proof caps is admitted and its groups are hashed.
+    /// One proof past either cap is rejected with no group hash.
+    #[test]
+    fn version_2_admission_uses_the_configured_proof_caps() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = consensus_with_caps(&config, 2, 4, 10, 100, 100);
+
+        let exact = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(2);
+            inner.data_ledgers[0].proofs = proof_groups(&[2, 2]);
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&exact, &consensus);
+        assert!(admitted, "a header at both proof caps must be admitted");
+        assert_eq!(hashed, 2, "admission hashes each group once");
+
+        let group_over = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = proof_groups(&[3]);
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&group_over, &consensus);
+        assert!(
+            !admitted,
+            "one proof over the per-transaction cap must be rejected"
+        );
+        assert_eq!(hashed, 0, "an over-limit group must not be hashed");
+
+        let total_over = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(3);
+            inner.data_ledgers[0].proofs = proof_groups(&[2, 2, 2]);
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&total_over, &consensus);
+        assert!(
+            !admitted,
+            "one proof over the per-block cap must be rejected"
+        );
+        assert_eq!(hashed, 0, "an over-limit block total must not hash a group");
+    }
+
+    /// Proof bytes belong only on Publish, and only when that ledger has transactions.
+    #[test]
+    fn version_2_admission_allows_proofs_only_on_a_non_empty_publish_ledger() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = &config.consensus;
+
+        let on_submit = signed_v2(&config, |inner| {
+            inner.data_ledgers[1].tx_ids = ids(1);
+            inner.data_ledgers[1].proofs = proof_groups(&[1]);
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&on_submit, consensus);
+        assert!(!admitted, "a Submit proof list must be rejected");
+        assert_eq!(hashed, 0, "a Submit proof list must not be hashed");
+
+        let count_on_submit = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+            inner.data_ledgers[1].required_proof_count = Some(1);
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&count_on_submit, consensus);
+        assert!(!admitted, "required_proof_count belongs only on Publish");
+        assert_eq!(hashed, 0);
+
+        let empty_list = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = H256List::new();
+            inner.data_ledgers[0].proofs = Some(IngressProofsList::default());
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&empty_list, consensus);
+        assert!(
+            !admitted,
+            "an empty Publish ledger has proofs absent, not an empty list"
+        );
+        assert_eq!(hashed, 0);
+
+        let missing = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = None;
+        });
+        let (admitted, _) = groups_hashed_by_admission(&missing, consensus);
+        assert!(!admitted, "a Publish transaction requires its proof group");
+    }
+
+    /// Ledger and id caps match full validation. The epoch commitment rollup stays uncapped.
+    /// Both data-ledger shapes stay admissible: the parent epoch that picks one is not here.
+    #[test]
+    fn version_2_admission_bounds_ledger_and_id_counts() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = consensus_with_caps(&config, 80, 2_200, 2, 1, 1);
+
+        let too_many_ledgers = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+            inner.data_ledgers.push(inner.data_ledgers[1].clone());
+            inner.data_ledgers.push(inner.data_ledgers[1].clone());
+            inner.data_ledgers.push(inner.data_ledgers[1].clone());
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&too_many_ledgers, &consensus);
+        assert!(!admitted, "five data ledgers cannot pass validation");
+        assert_eq!(hashed, 0);
+
+        let post_cascade_shape = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+            for ledger_id in [DataLedger::OneYear, DataLedger::ThirtyDay] {
+                let mut ledger = inner.data_ledgers[1].clone();
+                ledger.ledger_id = ledger_id.get_id();
+                ledger.proofs = None;
+                ledger.required_proof_count = None;
+                inner.data_ledgers.push(ledger);
+            }
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&post_cascade_shape, &consensus);
+        assert!(
+            admitted,
+            "the four-ledger shape must stay admissible without the parent epoch"
+        );
+        assert_eq!(hashed, 1);
+
+        let publish_over = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(3);
+            inner.data_ledgers[0].proofs = proof_groups(&[1, 1, 1]);
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&publish_over, &consensus);
+        assert!(
+            !admitted,
+            "publish ids over max_publish_txs_per_block must be rejected"
+        );
+        assert_eq!(hashed, 0);
+
+        let publish_exact = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(2);
+            inner.data_ledgers[0].proofs = proof_groups(&[1, 1]);
+        });
+        let (admitted, _) = groups_hashed_by_admission(&publish_exact, &consensus);
+        assert!(admitted, "publish ids at the cap must be admitted");
+
+        let term_over = signed_v2(&config, |inner| {
+            inner.data_ledgers[1].tx_ids = ids(2);
+        });
+        let (admitted, _) = groups_hashed_by_admission(&term_over, &consensus);
+        assert!(
+            !admitted,
+            "term ids over max_data_txs_per_block must be rejected"
+        );
+
+        let commitment_over = signed_v2(&config, |inner| {
+            inner.height = 1;
+            inner.system_ledgers = vec![SystemTransactionLedger {
+                ledger_id: SystemLedger::Commitment.get_id(),
+                tx_ids: ids(2),
+            }];
+        });
+        let (admitted, _) = groups_hashed_by_admission(&commitment_over, &consensus);
+        assert!(
+            !admitted,
+            "a non-epoch commitment list over the cap must be rejected"
+        );
+
+        let epoch_height = consensus.epoch.num_blocks_in_epoch;
+        let epoch_rollup = signed_v2(&config, |inner| {
+            inner.height = epoch_height;
+            inner.system_ledgers = vec![SystemTransactionLedger {
+                ledger_id: SystemLedger::Commitment.get_id(),
+                tx_ids: ids(2),
+            }];
+        });
+        let (admitted, _) = groups_hashed_by_admission(&epoch_rollup, &consensus);
+        assert!(
+            admitted,
+            "an epoch block keeps the uncapped commitment rollup"
+        );
     }
 
     /// Version 1 admission does not use the version 2 proof-group shape.

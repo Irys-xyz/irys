@@ -3678,9 +3678,20 @@ mod proof_list_admission_order_tests {
         PeerList,
         Arc<TestHandler>,
     ) {
+        test_handler_with(|_consensus| {})
+    }
+
+    fn test_handler_with(
+        configure: impl FnOnce(&mut irys_types::ConsensusConfig),
+    ) -> (
+        irys_testing_utils::tempfile::TempDir,
+        PeerList,
+        Arc<TestHandler>,
+    ) {
         let dir = TempDirBuilder::new().with_tracing().build();
         let mut node_config = NodeConfig::testing();
         node_config.base_directory = dir.path().to_path_buf();
+        configure(node_config.consensus.get_mut());
         let config = Config::new_with_random_peer_id(node_config);
         let db = DatabaseProvider::for_testing(
             &config.node_config.base_directory,
@@ -3847,6 +3858,93 @@ mod proof_list_admission_order_tests {
         assert!(
             body_requests > 0,
             "a well-formed list must request the body, got {result:?}"
+        );
+    }
+
+    fn proof_capped_handler() -> (
+        irys_testing_utils::tempfile::TempDir,
+        PeerList,
+        Arc<TestHandler>,
+    ) {
+        test_handler_with(|consensus| {
+            consensus.hardforks.frontier.max_ingress_proofs_per_tx = 2;
+            consensus.hardforks.frontier.max_ingress_proofs_per_block = 4;
+            // Above the proof cases, so only the proof caps decide.
+            consensus.mempool.max_publish_txs_per_block = 10;
+        })
+    }
+
+    /// The configured caps, on push and on pull. The exact header is admitted.
+    /// One proof past either cap hashes nothing and requests no body.
+    #[rstest::rstest]
+    #[case::exact_push(Arrival::Push, &[2usize, 2], true)]
+    #[case::exact_pull(Arrival::Pull, &[2usize, 2], true)]
+    #[case::group_over_push(Arrival::Push, &[3usize], false)]
+    #[case::group_over_pull(Arrival::Pull, &[3usize], false)]
+    #[case::total_over_push(Arrival::Push, &[2usize, 2, 2], false)]
+    #[case::total_over_pull(Arrival::Pull, &[2usize, 2, 2], false)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn proof_caps_bind_admission_before_any_group_is_hashed(
+        #[case] arrival: Arrival,
+        #[case] group_sizes: &[usize],
+        #[case] admitted: bool,
+    ) {
+        let (_dir, peer_list, handler) = proof_capped_handler();
+        let header = signed_header(
+            u64::try_from(group_sizes.len()).unwrap(),
+            group_sizes
+                .iter()
+                .map(|size| vec![one_proof(); *size])
+                .collect(),
+        );
+        assert!(
+            header.is_signature_valid(handler.config.consensus.chain_id),
+            "the signature is valid, so only the proof caps can reject"
+        );
+
+        let (result, body_requests) = admit(&handler, &peer_list, header, arrival).await;
+
+        if admitted {
+            let hashes = match arrival {
+                Arrival::Push => 2,
+                // Pull checks the header once when it arrives and once in handle_block_header.
+                Arrival::Pull => 4,
+            };
+            assert_eq!(
+                ingress_proof_group_hash_count(),
+                hashes,
+                "admission hashed a different number of groups: {result:?}"
+            );
+            assert!(
+                body_requests > 0,
+                "a header at the caps must request the body, got {result:?}"
+            );
+            return;
+        }
+
+        match arrival {
+            Arrival::Push => assert!(
+                matches!(
+                    result,
+                    Err(GossipError::InvalidData(
+                        InvalidDataError::InvalidBlockSignature
+                    ))
+                ),
+                "push must reject the list before the body pull, got {result:?}"
+            ),
+            Arrival::Pull => assert!(
+                matches!(
+                    result,
+                    Err(GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData(ref message)))
+                        if message.contains("Invalid block signature or PoA chunk")
+                ),
+                "pull must reject the list before the body pull, got {result:?}"
+            ),
+        }
+        assert_eq!(ingress_proof_group_hash_count(), 0);
+        assert_eq!(
+            body_requests, 0,
+            "an over-limit list must not request a body"
         );
     }
 }
