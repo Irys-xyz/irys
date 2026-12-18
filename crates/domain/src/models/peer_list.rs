@@ -243,101 +243,17 @@ impl PeerList {
 
     pub fn set_is_online(&self, mining_addr: &IrysAddress, is_online: bool) {
         let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
-
         // Look up peer_id from mining address
-        let peer_id = match inner.miner_addr_to_peer_id_map.get(mining_addr) {
-            Some(id) => *id,
-            None => return, // Peer not found
+        let Some(&peer_id) = inner.miner_addr_to_peer_id_map.get(mining_addr) else {
+            return; // Peer not found
         };
-
-        let mut became_active: Option<irys_types::PeerListItem> = None;
-        let mut became_inactive: Option<irys_types::PeerListItem> = None;
-        let mut activity_changed = false;
-        if let Some(peer) = inner.persistent_peers_cache.get_mut(&peer_id) {
-            let was_active = peer.is_active();
-            peer.is_online = is_online;
-            let now_active = peer.is_active();
-            activity_changed = was_active != now_active;
-            if !was_active && now_active {
-                became_active = Some(peer.clone());
-            }
-            if was_active && !now_active {
-                became_inactive = Some(peer.clone());
-            }
-        } else if let Some(peer) = inner.unstaked_peer_purgatory.get_mut(&peer_id) {
-            let was_active = peer.is_active();
-            peer.is_online = is_online;
-            let now_active = peer.is_active();
-            activity_changed = was_active != now_active;
-            if !was_active && now_active {
-                became_active = Some(peer.clone());
-            }
-            if was_active && !now_active {
-                became_inactive = Some(peer.clone());
-            }
-        }
-        if activity_changed {
-            inner.reselect_mining_address_lookup(*mining_addr);
-        }
-        if let Some(peer) = became_active {
-            inner.emit_peer_event(PeerEvent::BecameActive {
-                mining_addr: *mining_addr,
-                peer,
-            });
-        }
-        if let Some(peer) = became_inactive {
-            inner.emit_peer_event(PeerEvent::BecameInactive {
-                mining_addr: *mining_addr,
-                peer,
-            });
-        }
+        inner.set_is_online(&peer_id, is_online);
     }
 
     /// Set peer's online status by peer_id directly (for iteration-based callers)
     pub fn set_is_online_by_peer_id(&self, peer_id: &IrysPeerId, is_online: bool) {
         let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
-
-        let mut became_active: Option<irys_types::PeerListItem> = None;
-        let mut became_inactive: Option<irys_types::PeerListItem> = None;
-        let mut changed_mining: Option<IrysAddress> = None;
-        if let Some(peer) = inner.persistent_peers_cache.get_mut(peer_id) {
-            let was_active = peer.is_active();
-            peer.is_online = is_online;
-            let now_active = peer.is_active();
-            if was_active != now_active {
-                changed_mining = Some(peer.mining_address);
-            }
-            if !was_active && now_active {
-                became_active = Some(peer.clone());
-            }
-            if was_active && !now_active {
-                became_inactive = Some(peer.clone());
-            }
-        } else if let Some(peer) = inner.unstaked_peer_purgatory.get_mut(peer_id) {
-            let was_active = peer.is_active();
-            peer.is_online = is_online;
-            let now_active = peer.is_active();
-            if was_active != now_active {
-                changed_mining = Some(peer.mining_address);
-            }
-            if !was_active && now_active {
-                became_active = Some(peer.clone());
-            }
-            if was_active && !now_active {
-                became_inactive = Some(peer.clone());
-            }
-        }
-        if let Some(mining_addr) = changed_mining {
-            inner.reselect_mining_address_lookup(mining_addr);
-        }
-        if let Some(peer) = became_active {
-            let mining_addr = peer.mining_address;
-            inner.emit_peer_event(PeerEvent::BecameActive { mining_addr, peer });
-        }
-        if let Some(peer) = became_inactive {
-            let mining_addr = peer.mining_address;
-            inner.emit_peer_event(PeerEvent::BecameInactive { mining_addr, peer });
-        }
+        inner.set_is_online(peer_id, is_online);
     }
 
     /// Get a peer from any cache (persistent or purgatory) by peer_id
@@ -1083,6 +999,50 @@ impl PeerListDataInner {
                 .initiate_handshake(api_address, gossip_address, force)
         {
             error!("Failed to send a force announce message: {:?}", send_error);
+        }
+    }
+
+    fn set_is_online(&mut self, peer_id: &IrysPeerId, is_online: bool) {
+        let mut became_active: Option<irys_types::PeerListItem> = None;
+        let mut became_inactive: Option<irys_types::PeerListItem> = None;
+        let mut changed_mining: Option<IrysAddress> = None;
+        if let Some(peer) = self.persistent_peers_cache.get_mut(peer_id) {
+            let was_active = peer.is_active();
+            peer.is_online = is_online;
+            let now_active = peer.is_active();
+            if was_active != now_active {
+                changed_mining = Some(peer.mining_address);
+            }
+            if !was_active && now_active {
+                became_active = Some(peer.clone());
+            }
+            if was_active && !now_active {
+                became_inactive = Some(peer.clone());
+            }
+        } else if let Some(peer) = self.unstaked_peer_purgatory.get_mut(peer_id) {
+            let was_active = peer.is_active();
+            peer.is_online = is_online;
+            let now_active = peer.is_active();
+            if was_active != now_active {
+                changed_mining = Some(peer.mining_address);
+            }
+            if !was_active && now_active {
+                became_active = Some(peer.clone());
+            }
+            if was_active && !now_active {
+                became_inactive = Some(peer.clone());
+            }
+        }
+        if let Some(mining_addr) = changed_mining {
+            self.reselect_mining_address_lookup(mining_addr);
+        }
+        if let Some(peer) = became_active {
+            let mining_addr = peer.mining_address;
+            self.emit_peer_event(PeerEvent::BecameActive { mining_addr, peer });
+        }
+        if let Some(peer) = became_inactive {
+            let mining_addr = peer.mining_address;
+            self.emit_peer_event(PeerEvent::BecameInactive { mining_addr, peer });
         }
     }
 
