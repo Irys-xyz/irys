@@ -305,7 +305,7 @@ pub fn reset_ingress_proof_group_hash_count() {
 
 #[cfg(feature = "test-utils")]
 pub fn ingress_proof_group_hash_count() -> u64 {
-    INGRESS_PROOF_GROUP_HASHES.with(|count| count.get())
+    INGRESS_PROOF_GROUP_HASHES.with(Cell::get)
 }
 
 /// The version byte comes first because it fixes the width of the rest.
