@@ -29,7 +29,9 @@ use crate::types::{
 ///
 /// Returns the `R_c` committed at `chunk_index` under an anchored commitment
 /// (spec §6). It does not prove that anyone holds the bytes. Under a commitment
-/// derived from a claimed size it proves the chunk count and not the exact size.
+/// derived from a claimed size, the rightmost path (`c = C' − 1`, with `C'`
+/// taken from that size) fixes the chunk count and not the exact size. A path
+/// that is not the rightmost does not fix the count (spec §6).
 ///
 /// `c` is `chunk_index`: the index the caller asks for, never one read from the
 /// path.
