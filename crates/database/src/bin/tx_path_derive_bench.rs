@@ -27,7 +27,7 @@ use irys_database::submodule::{SubmoduleIndex, SubmoduleStore as _};
 use irys_database::tables::{CacheTables, ConsensusTables, IrysDataTxHeaders, MigratedBlockHashes};
 use irys_database::tx_path_derive::{
     LedgerSpan, collect_data_spans, derive_tx_path_at_offset_with, derive_tx_path_synthetic_with,
-    read_stored_tx_data_path, tx_header_schema, tx_path_hash,
+    ensure_offline_consensus_headers, read_stored_tx_data_path, tx_header_schema, tx_path_hash,
 };
 use irys_database::{
     IrysDatabaseArgs as _, block_index_latest_height, insert_block_header,
@@ -65,9 +65,9 @@ stored read. Mining does not call this binary.
                           cache.copy subdirectory. Not timed.
 --migrate-index           Migrate a v1 MDBX submodule copy in place. The directory
                           name must contain \"copy\". Not timed.
---prepare DIR             Write a small V3 fixture and exit. DIR's name must
+--prepare DIR             Write a small current-schema fixture and exit. DIR's name must
                           contain \"copy\". Writes DIR/consensus and
-                          DIR/submodule-db.copy.
+                          DIR/submodule-db.copy. The headers are the current layout.
 
 Cold drops file cache with posix_fadvise(DONTNEED) before each sample. Pages
 this process still has mapped can stay resident. A RocksDB block cache is not
@@ -77,10 +77,11 @@ baseline-stored offsets are partition offsets. derive-real offsets are ledger
 offsets. They name the same chunk only when the submodule stores that ledger
 from offset 0. Compare one stored read with one derive.
 
-Release 4.0.8 stamps consensus schema V3 on startup. A database last opened by
-that release reads here. An older stamp does not: tx headers still use
-bundle_format or an inline promoted_height, and this binary's decoder expects
-metadata_format. A read-only open does not migrate. On a copy:
+A V6 stamp is the current stamp. It does not prove the tx-header bytes: an
+earlier V6 store can still contain prefix_hash before the fees. Read headers
+only when the store already uses the current layout. Populated schema V3, V4,
+or V5 is refused. A V5 store can also hold ingress proofs this binary rejects.
+A stamp older than V3 is refused. A read-only open does not migrate. On a copy:
   cp -a irys_consensus_data /tmp/irys_consensus_data.copy
   tx-path-derive-bench --db /tmp/irys_consensus_data.copy --migrate-copy --samples 1000
 
@@ -190,6 +191,18 @@ fn entry() -> eyre::Result<i32> {
     run(&args)
 }
 
+/// Text printed for a schema stamp once the offline header guard has decided.
+///
+/// An accepted V3, V4, or V5 store has no header bytes this binary rejects.
+/// The classifier still calls that stamp unreadable, so that text is not printed.
+fn schema_notice(version: Option<u32>, accepted: bool) -> Option<String> {
+    let schema = tx_header_schema(version);
+    if accepted && !schema.readable {
+        return None;
+    }
+    Some(schema.message)
+}
+
 fn run(args: &Args) -> eyre::Result<i32> {
     let db_path = args.db.as_ref().ok_or_else(|| eyre!("--db is required"))?;
     if args.migrate_copy {
@@ -202,9 +215,12 @@ fn run(args: &Args) -> eyre::Result<i32> {
         "consensus schema stamp: {}",
         version.map_or_else(|| "absent".to_owned(), |value| value.to_string())
     );
-    let schema = tx_header_schema(version);
-    println!("{}", schema.message);
-    if !schema.readable {
+    let accepted = ensure_offline_consensus_headers(&db);
+    if let Some(message) = schema_notice(version, accepted.is_ok()) {
+        println!("{message}");
+    }
+    if let Err(err) = accepted {
+        eprintln!("{err}");
         return Ok(2);
     }
     println!(
@@ -1416,7 +1432,7 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
             insert_block_header(tx, block)?;
             insert_block_index_items_for_block(tx, block)?;
         }
-        set_database_schema_version(tx, DatabaseVersion::V3)?;
+        set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
         Ok(())
     })?;
     drop(db);
@@ -1426,7 +1442,9 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
     store_paths(&index, &publish_1000, 110)?;
     println!("prepared consensus {}", consensus.display());
     println!("prepared submodule {}", index_dir.display());
-    println!("schema V3. publish spans at heights 1, 2, 3. submit span at height 4.");
+    println!(
+        "schema V6, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
+    );
     println!(
         "stored tx paths for the 100-tx and 1000-tx publish blocks (partition offset = ledger offset)."
     );
@@ -1980,7 +1998,22 @@ fn validate(args: &Args) -> eyre::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Engine, Mode, parse_args, percentile};
+    use super::{Engine, Mode, parse_args, percentile, schema_notice};
+
+    #[test]
+    fn accepted_v3_to_v5_does_not_print_a_refusal() {
+        for version in [3, 4, 5] {
+            let notice = schema_notice(Some(version), true);
+            assert!(
+                notice.is_none(),
+                "an accepted V{version} store must not print a refusal: {notice:?}"
+            );
+        }
+        let refused = schema_notice(Some(3), false).expect("a refusal still names the stamp");
+        assert!(refused.contains("not the current"), "{refused}");
+        let current = schema_notice(Some(6), true).expect("V6 still describes the stamp");
+        assert!(current.contains("current stamp"), "{current}");
+    }
 
     fn temp() -> irys_testing_utils::tempfile::TempDir {
         irys_testing_utils::TempDirBuilder::new()

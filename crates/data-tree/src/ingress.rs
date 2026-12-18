@@ -1,6 +1,6 @@
 //! Streaming signer-bound ingress tree (spec §12).
 
-use crate::error::{BuildError, SizeError};
+use crate::error::{BuildError, ChunkLengthError, SizeError};
 use crate::geometry::Geometry;
 use crate::hash::{ingress_chunk_leaf, ingress_node, ingress_root, ingress_segment_leaf};
 use crate::types::{
@@ -233,11 +233,37 @@ pub(crate) fn signer_empty_table(geometry: &Geometry, signer: &[u8; 20]) -> Vec<
 }
 
 /// Compute the signer-bound root of one chunk, with canonical empty segments.
-pub fn signer_chunk_root(geometry: &Geometry, signer: &[u8; 20], bytes: &[u8]) -> NodeHash {
+///
+/// `bytes` must be in `1..=chunk_size`. A longer slice is an error. It is not
+/// truncated.
+pub fn signer_chunk_root(
+    geometry: &Geometry,
+    signer: &[u8; 20],
+    bytes: &[u8],
+) -> Result<NodeHash, ChunkLengthError> {
+    let chunk_length = u64::try_from(bytes.len()).expect("byte length fits u64");
+    if chunk_length == 0 {
+        return Err(ChunkLengthError::Empty);
+    }
+    if chunk_length > geometry.chunk_size() {
+        return Err(ChunkLengthError::TooLong {
+            chunk_length,
+            chunk_size: geometry.chunk_size(),
+        });
+    }
     let signer_empties = signer_empty_table(geometry, signer);
-    signer_chunk_root_with_empties(geometry, signer, &signer_empties, bytes)
+    Ok(signer_chunk_root_with_empties(
+        geometry,
+        signer,
+        &signer_empties,
+        bytes,
+    ))
 }
 
+/// Root of a chunk whose length is already in `1..=chunk_size`.
+///
+/// The streaming builder checks the length before this call. Bytes past
+/// `chunk_size` are not part of the hash, so an unchecked caller must not use it.
 fn signer_chunk_root_with_empties(
     geometry: &Geometry,
     signer: &[u8; 20],
@@ -305,6 +331,31 @@ fn signer_subtree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signer_chunk_root_rejects_a_length_outside_one_chunk() {
+        let geometry = Geometry::TESTING;
+        assert_eq!(geometry.chunk_size(), 32);
+        let signer = [0x51; 20];
+        assert_eq!(
+            signer_chunk_root(&geometry, &signer, &[]).unwrap_err(),
+            crate::error::ChunkLengthError::Empty
+        );
+
+        let exact = vec![0xab; 32];
+        let root = signer_chunk_root(&geometry, &signer, &exact).expect("chunk_size fits");
+        assert_ne!(root, NodeHash::from([0; 32]));
+
+        let mut over = exact;
+        over.push(0xcd);
+        assert_eq!(
+            signer_chunk_root(&geometry, &signer, &over).unwrap_err(),
+            crate::error::ChunkLengthError::TooLong {
+                chunk_length: 33,
+                chunk_size: 32,
+            }
+        );
+    }
 
     #[test]
     fn signer_empty_table_matches_the_public_formula() {

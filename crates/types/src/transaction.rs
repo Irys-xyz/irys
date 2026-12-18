@@ -331,7 +331,8 @@ pub struct DataTransactionHeaderV1 {
 
     /// Funds the storage of the transaction for the next 200+ years (protocol-enforced cost)
     ///
-    /// `None` and `Some(0)` have the same trailing-field RLP encoding.
+    /// A trailing `None` is omitted from the signing RLP. `Some(0)` appends
+    /// `0x80` and changes the list length and the signing bytes.
     #[serde(default)]
     pub perm_fee: Option<BoundedFee>,
 }
@@ -363,8 +364,9 @@ impl DataTransactionHeaderV1 {
     ///
     /// - **Transaction ID**: This is excluded from the prehash.
     /// - **Signature fields**: These are not part of the prehash.
-    /// - **Permanent fee**: A trailing `None` is omitted. Its RLP encoding is
-    ///                      the same as `Some(0)`.
+    /// - **Permanent fee**: A trailing `None` is omitted. `Some(0)` is encoded
+    ///   and is not the same preimage. The trailing-option decoder can read an
+    ///   explicit zero back as `None`.
     ///
     /// This method ensures that the transaction signature reflects only the
     /// essential data needed for validation and security purposes.
@@ -1013,6 +1015,38 @@ mod tests {
 
         // Assert: verify the nested structure
         assert_eq!(nested_outer, dec);
+    }
+
+    #[test]
+    fn trailing_perm_fee_none_and_zero_are_different_signing_preimages() {
+        let none = DataTransactionHeaderV1::default();
+        let mut zero = none.clone();
+        zero.perm_fee = Some(BoundedFee::from(0_u64));
+
+        let mut none_bytes = Vec::new();
+        none.encode(&mut none_bytes);
+        let mut zero_bytes = Vec::new();
+        zero.encode(&mut zero_bytes);
+
+        assert_ne!(none_bytes, zero_bytes);
+        assert!(
+            zero_bytes.ends_with(&[0x80]),
+            "Some(0) appends the empty RLP string, got {zero_bytes:?}"
+        );
+        assert_eq!(zero_bytes.len(), none_bytes.len() + 1);
+        assert_eq!(
+            DataTransactionHeaderV1::decode(&mut zero_bytes.as_slice())
+                .unwrap()
+                .perm_fee,
+            None,
+            "the trailing-option decoder reads an explicit zero as None"
+        );
+        assert_eq!(
+            DataTransactionHeaderV1::decode(&mut none_bytes.as_slice())
+                .unwrap()
+                .perm_fee,
+            None
+        );
     }
 
     #[test]

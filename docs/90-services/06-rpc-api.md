@@ -209,6 +209,11 @@ The response fields are:
   The leaf fields are in the `u32` range.
 - `dataSize` and `prefixSize`: Decimal JSON strings.
 - `txPath`: A Base64url, unpadded (no `=`), string.
+- `status`: `final` or `pending`. This is the serving node's view of whether
+  the inclusion height was at or below its stored finalized height when it
+  started the request. A block that becomes final during the request stays
+  `pending`. The verifiers do not read `status`. It is not part of the proof.
+  To decide finality, check the block against your own trusted chain.
 
 Example:
 
@@ -223,7 +228,8 @@ Example:
   "dataSize": "524289",
   "prefixSize": "32",
   "metadataFormat": 1,
-  "txPath": "base64url-plain-proof"
+  "txPath": "base64url-plain-proof",
+  "status": "pending"
 }
 ```
 
@@ -260,10 +266,17 @@ order. A proof for another range is rejected before the bytes are opened.
 This proves that those chunk roots belong to the transaction. It does not prove
 that the node stores those chunks now. A later read can miss.
 
-The header path checks the position and count against the signed transaction
-list and takes the previous ledger total from a trusted chain index. The anchor
-path takes the root and both ledger totals from a trusted block index. In both
-paths, `txPath` is `be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC
+Pass the transaction id from the request URL and the ledger from the query
+into the verifier. A receipt for another transaction in the same block, or for
+the other ledger, does not verify. The header path checks the position and
+count against the signed transaction list and takes the previous ledger total
+from a trusted chain index. The anchor path takes the root and both ledger
+totals from a trusted block index. The anchor fixes the ledger, so that path
+takes only the requested transaction id. The node builds `txPath` with its own
+consensus geometry. A verifier passes the geometry of the chain it trusts.
+That geometry must not come from the receipt or from the serving node. The
+receipt has no geometry field. In both paths, `txPath` is
+`be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC
 9162 siblings in leaf-to-root order. The verifier requires the authenticated
 block total to equal the trusted current total minus the previous total. The
 proved block chunk range comes from the bound start and transaction width. It

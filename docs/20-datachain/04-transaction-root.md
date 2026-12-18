@@ -118,9 +118,11 @@ prove that all ranges in a root from an unvalidated block are ordered and do
 not overlap. Internal offset boundaries are not in the path.
 
 Consensus block validation rebuilds the root from the ordered transaction
-list. Under that validated root, a transaction owns ledger offset `X` when
-`start <= X < end`. A middle-leaf proof from an unvalidated malformed root can
-hide an overlap or a gap in another leaf.
+list. `[start, end)` is block-relative. Under that validated root, a
+transaction owns absolute ledger offset `X` when `X.checked_sub(previous_total)`
+succeeds and the result lies in `[start, end)`. Previous total 17 and range
+`[1, 4)` own ledger offsets `[18, 21)`. A middle-leaf proof from an unvalidated
+malformed root can hide an overlap or a gap in another leaf.
 
 Ranges count chunks, not raw bytes. A path does not prove the raw byte offset
 of a transaction in the block or the raw byte total of the block. Those values
@@ -140,7 +142,7 @@ path does not contain its leaf. A path store therefore uses this key:
 SHA-256(tx_entry_hash || wire_path)
 ```
 
-The V5 submodule record stores the inputs of one tx entry:
+The submodule tx-entry record stores the inputs of one tx entry:
 
 - `ledger_id`
 - `tx_id`
@@ -186,6 +188,10 @@ block. It has two verification paths:
 
 Neither path needs a transaction header or checks a transaction signature.
 
+Both paths take a geometry. The caller takes it from the consensus config of a
+chain that the caller trusts. The receipt has no geometry field. The node that
+served the receipt is not a source for the geometry.
+
 The block signature covers the RLP signing preimage of the header. The header
 version selects this preimage. A version 1 preimage contains `PoaData.chunk`
 and `chunk_hash`. A version 2 preimage does not contain `PoaData.chunk`. It
@@ -224,12 +230,18 @@ The receipt has these fields:
 - `prefixSize`: The prefix size as a decimal JSON string.
 - `metadataFormat`: The metadata format as a JSON number.
 - `txPath`: The base64url, unpadded (no `=`) path bytes described above.
+- `status`: `final` or `pending`. The verifiers do not read this field. It is
+  the serving node's view, not part of the proof. To decide finality, check
+  the block against a chain that you trust.
 
 The header verifier does these steps in this order:
 
-1. Check the block-header signature. Check that `blockHash` equals the header
-   block hash. The caller must also check that the header is on a chain that
-   the caller trusts. Receipt verification does not check chain membership.
+1. Require `txId` to equal the transaction id the caller requested. A mismatch
+   is `TxIdMismatch`. Require `ledgerId` to equal the ledger the caller
+   requested. A mismatch is `LedgerIdMismatch`. Then check the block-header
+   signature. Check that `blockHash` equals the header block hash. The caller
+   must also check that the header is on a chain that the caller trusts.
+   Receipt verification does not check chain membership.
 2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
    `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
    length from the signed header.
@@ -237,18 +249,20 @@ The header verifier does these steps in this order:
    ledger `total_chunks` with checked subtraction. The result is the trusted
    block total.
 4. Open `txPath` with the trusted root, position, and count, and with the entry
-   rebuilt from the receipt fields. Require the path's block total to equal the
-   trusted block total. The block chunk range comes from the bound start and
-   the width `ceil(dataSize / chunk_size)`. It does not come from a receipt
-   field.
+   rebuilt from the receipt fields and the trusted geometry's chunk size.
+   Require the path's block total to equal the trusted block total. The block
+   chunk range comes from the bound start and the width
+   `ceil(dataSize / chunk_size)`. It does not come from a receipt field.
 5. Add the trusted previous ledger total to the range start. The result is the
    absolute ledger chunk offset.
 
-The anchor verifier takes a `TxRootAnchor` with `block_hash`, `ledger_id`,
-`tx_root`, `total_chunks`, and `previous_total_chunks`. Every field must come
-from the caller's trusted block index. It checks that the block hash and ledger
-ID match the receipt. It then runs steps 3 to 5 with
-the anchor root and totals and with the receipt's `leafIndex` and `leafCount`.
+The anchor verifier takes the transaction id the caller requested and a
+`TxRootAnchor` with `block_hash`, `ledger_id`, `tx_root`, `total_chunks`, and
+`previous_total_chunks`. Every anchor field must come from the caller's trusted
+block index. It first requires `txId` to equal the requested transaction id.
+The anchor fixes the ledger. It then checks that the block hash and ledger ID
+match the receipt. It then runs steps 3 to 5 with the anchor root and totals
+and with the receipt's `leafIndex` and `leafCount`.
 It requires `leafIndex < leafCount`; both values are in the `u32` range.
 
 The receipt position and count are safe hints. The count root binds
@@ -271,8 +285,9 @@ block ledger and encodes only the requested leaf's path. It checks the new root
 against the signed block header. It does not read or unpack data chunks.
 
 To prove that a transaction owns an absolute ledger offset `X`, verify the
-receipt and subtract the trusted previous total from `X`. Then require the
-result to be in the returned half-open range.
+receipt and require that `X.checked_sub(previous_total)` succeeds and the
+result lies in the returned half-open range. Previous total 17 and range
+`[1, 4)` own ledger offsets `[18, 21)`.
 
 A receipt proves inclusion only. To prove data content, fetch the chunks in a
 separate read and check each chunk against `dataRoot` with its data path.

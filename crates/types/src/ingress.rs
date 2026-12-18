@@ -1025,7 +1025,10 @@ mod tests {
         let proof = proof_for_range(&signer, data_root, tree.data_size(), 1, 3, range)?;
         let roots: Vec<_> = range
             .iter()
-            .map(|chunk| irys_data_tree::signer_chunk_root(&geometry, &signer.address().0.0, chunk))
+            .map(|chunk| {
+                irys_data_tree::signer_chunk_root(&geometry, &signer.address().0.0, chunk)
+                    .expect("uploaded chunk fits one chunk")
+            })
             .collect();
         let path = irys_data_tree::ingress_path_from_chunk_roots(1, &roots, 2)?;
 

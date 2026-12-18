@@ -139,7 +139,7 @@ fn data_root_for_tx_path_hash(
     tx: &dyn SubmoduleRead,
     tx_path_hash: irys_types::TxPathHash,
     geometry: &Geometry,
-) -> eyre::Result<Option<(DataRoot, DataCommitment)>> {
+) -> eyre::Result<Option<(DataRoot, DataCommitment, u64)>> {
     index_read_metrics::note("tx_path");
     let Some(tx_path) = tx.get_full_tx_path(tx_path_hash)? else {
         return Ok(None);
@@ -154,6 +154,7 @@ fn data_root_for_tx_path_hash(
     Ok(Some((
         DataRoot(binding.data_root),
         binding.data_commitment(geometry),
+        binding.data_size,
     )))
 }
 
@@ -211,7 +212,7 @@ fn metas_in_tx(
             index_read_metrics::note("data_commitment");
         }
     }
-    let mut tx_roots: HashMap<irys_types::TxPathHash, Option<(DataRoot, DataCommitment)>> =
+    let mut tx_roots: HashMap<irys_types::TxPathHash, Option<(DataRoot, DataCommitment, u64)>> =
         HashMap::new();
     let mut infos: HashMap<DataCommitment, DataRootInfos> = HashMap::new();
     let mut data_paths: HashMap<ChunkPathHash, Option<Base64>> = HashMap::new();
@@ -230,7 +231,8 @@ fn metas_in_tx(
             )
         } else {
             // No placement: missing path bytes are skipped. A data root with
-            // no info is an error.
+            // no info is an error. An info whose root or size disagrees with
+            // the binding is the same class of local corruption.
             let bound = if let Some(cached) = tx_roots.get(&tx_path_hash) {
                 *cached
             } else {
@@ -238,10 +240,13 @@ fn metas_in_tx(
                 tx_roots.insert(tx_path_hash, loaded);
                 loaded
             };
-            let Some((data_root, data_commitment)) = bound else {
+            let Some((data_root, data_commitment, bound_size)) = bound else {
                 continue;
             };
             let info = data_root_info_for_offset(tx, data_commitment, offset, &mut infos)?;
+            if info.data_root != data_root || info.data_size != bound_size {
+                return Err(eyre!("data root info does not match the tx binding"));
+            }
             (data_root, info.data_size, info.start_offset)
         };
         let Some(data_path_hash) = hashes.data_path_hash else {
@@ -9783,8 +9788,9 @@ impl StorageModule {
                 }
                 // Because each submodule index receives a copy of the path, we need to clone it
                 tx.add_full_tx_path(tx_path_hash, tx_path.clone())?;
-                // Keep the trusted leaf inputs with the stored path. A read
-                // rebuilds the leaf before it uses the data tree root.
+                // Keep the tx-entry inputs with the stored path. A read rebuilds
+                // the tx-entry hash and compares the storage key. It does not
+                // walk the path.
                 tx.add_tx_leaf_binding(tx_path_hash, &binding, &geometry)?;
                 if let Some(range) = interval.intersection(&partition_overlap) {
                     // Only the same commitment may replay live coverage. Data paths stay.
@@ -12224,6 +12230,230 @@ mod tests {
         (binding, proof)
     }
 
+    /// No placement was returned, so the read uses the info row. That row's
+    /// root and size still have to match the binding. 33 bytes against a
+    /// 32-byte binding must not come back as the chunk size.
+    #[test]
+    fn fallback_refuses_an_info_that_disagrees_with_the_binding() {
+        let root = H256::repeat_byte(1);
+        let (binding, proof) = stored_binding(root, H256::repeat_byte(2), 32);
+        let path_hash = tx_path_hash(binding.tx_entry_hash(), &proof);
+        let commitment = binding.data_commitment(&Geometry::TESTING);
+        let reader = StaleInfoRead {
+            path_hash,
+            proof,
+            binding,
+            commitment,
+            info: DataRootInfo {
+                start_offset: RelativeChunkOffset(0),
+                data_size: 33,
+                data_root: DataRoot(root),
+            },
+        };
+        let err = metas_in_tx(
+            &reader,
+            PartitionChunkOffset::from(0),
+            PartitionChunkOffset::from(0),
+            32,
+            &Geometry::TESTING,
+        )
+        .expect_err("a 33-byte info must not pair with the 32-byte binding");
+        assert!(
+            err.to_string().contains("does not match the tx binding"),
+            "{err}"
+        );
+
+        let (binding, proof) = stored_binding(root, H256::repeat_byte(2), 32);
+        let path_hash = tx_path_hash(binding.tx_entry_hash(), &proof);
+        let commitment = binding.data_commitment(&Geometry::TESTING);
+        let reader = StaleInfoRead {
+            path_hash,
+            proof,
+            binding,
+            commitment,
+            info: DataRootInfo {
+                start_offset: RelativeChunkOffset(0),
+                data_size: 32,
+                data_root: DataRoot(H256::repeat_byte(9)),
+            },
+        };
+        let err = metas_in_tx(
+            &reader,
+            PartitionChunkOffset::from(0),
+            PartitionChunkOffset::from(0),
+            32,
+            &Geometry::TESTING,
+        )
+        .expect_err("an info root must match the binding");
+        assert!(
+            err.to_string().contains("does not match the tx binding"),
+            "{err}"
+        );
+    }
+
+    struct StaleInfoRead {
+        path_hash: H256,
+        proof: Vec<u8>,
+        binding: TxLeafBinding,
+        commitment: DataCommitment,
+        info: DataRootInfo,
+    }
+
+    impl SubmoduleRead for StaleInfoRead {
+        fn get_data_path_by_offset(
+            &self,
+            offset: PartitionChunkOffset,
+        ) -> eyre::Result<Option<ChunkDataPath>> {
+            Ok((offset == PartitionChunkOffset::from(0)).then(|| vec![1]))
+        }
+
+        fn first_placement_identity(
+            &self,
+        ) -> eyre::Result<Option<(DataRoot, u64, DataCommitment)>> {
+            Ok(None)
+        }
+
+        fn get_tx_path_by_offset(
+            &self,
+            _offset: PartitionChunkOffset,
+        ) -> eyre::Result<Option<TxPath>> {
+            Ok(None)
+        }
+
+        fn get_path_hashes_by_offset(
+            &self,
+            _offset: PartitionChunkOffset,
+        ) -> eyre::Result<Option<irys_database::submodule::tables::ChunkPathHashes>> {
+            Ok(None)
+        }
+
+        fn path_hashes_in_inclusive_range(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<
+            Vec<(
+                PartitionChunkOffset,
+                irys_database::submodule::tables::ChunkPathHashes,
+            )>,
+        > {
+            Ok(vec![(
+                PartitionChunkOffset::from(0),
+                irys_database::submodule::tables::ChunkPathHashes {
+                    data_path_hash: Some(H256::repeat_byte(7)),
+                    tx_path_hash: Some(self.path_hash),
+                },
+            )])
+        }
+
+        fn first_missing_path_hash_offset(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<Option<PartitionChunkOffset>> {
+            Ok(None)
+        }
+
+        fn missing_path_hash_ranges(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<Vec<(PartitionChunkOffset, PartitionChunkOffset)>> {
+            Ok(Vec::new())
+        }
+
+        fn get_full_tx_path(&self, path_hash: H256) -> eyre::Result<Option<TxPath>> {
+            Ok((path_hash == self.path_hash).then(|| self.proof.clone()))
+        }
+
+        fn get_tx_leaf_binding(&self, path_hash: H256) -> eyre::Result<Option<TxLeafBinding>> {
+            Ok((path_hash == self.path_hash).then(|| self.binding.clone()))
+        }
+
+        fn get_data_root_infos_for_commitment(
+            &self,
+            data_commitment: DataCommitment,
+        ) -> eyre::Result<Option<DataRootInfos>> {
+            Ok(
+                (data_commitment == self.commitment)
+                    .then(|| DataRootInfos(vec![self.info.clone()])),
+            )
+        }
+
+        fn get_pending_body_migration(
+            &self,
+            _offset: PartitionChunkOffset,
+        ) -> eyre::Result<Option<PendingBodyMigration>> {
+            Ok(None)
+        }
+
+        fn pending_body_migrations_from(
+            &self,
+            _start: Option<PartitionChunkOffset>,
+            _limit: Option<usize>,
+        ) -> eyre::Result<Vec<(PartitionChunkOffset, PendingBodyMigration)>> {
+            Ok(Vec::new())
+        }
+
+        fn has_pending_in_inclusive_range(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<bool> {
+            Ok(false)
+        }
+
+        fn has_pending_in_ranges(
+            &self,
+            _ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
+        ) -> eyre::Result<bool> {
+            Ok(false)
+        }
+
+        fn tx_interval_overlaps(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<bool> {
+            Ok(false)
+        }
+
+        fn tx_intervals_overlap_ranges(
+            &self,
+            _ranges: &[(PartitionChunkOffset, PartitionChunkOffset)],
+        ) -> eyre::Result<bool> {
+            Ok(false)
+        }
+
+        fn data_root_entries(&self) -> eyre::Result<Vec<(DataCommitment, DataRootInfos)>> {
+            Ok(Vec::new())
+        }
+
+        fn tx_interval_at(
+            &self,
+            _offset: PartitionChunkOffset,
+        ) -> eyre::Result<Option<irys_database::submodule::IntervalRow>> {
+            Ok(None)
+        }
+
+        fn tx_intervals_in_range(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+        ) -> eyre::Result<Vec<irys_database::submodule::IntervalRow>> {
+            Ok(Vec::new())
+        }
+
+        fn placements_in_range(
+            &self,
+            _start: PartitionChunkOffset,
+            _end: PartitionChunkOffset,
+            _geometry: &Geometry,
+        ) -> eyre::Result<Vec<Placement>> {
+            Ok(Vec::new())
+        }
+    }
+
     #[test]
     fn stored_path_key_rechecks_all_claims() {
         let data_root = H256::repeat_byte(1);
@@ -12261,8 +12491,17 @@ mod tests {
             assert!(check_stored_tx_path(path_hash, &proof, &corrupt).is_err());
         }
 
-        for malformed in [&[][..], &proof[..proof.len() - 1]] {
-            assert!(check_stored_tx_path(path_hash, malformed, &binding).is_err());
+        // The key is the hash of these bytes. A stale key would reject them
+        // even if the length check were gone. 17 is not 16 plus a multiple of 32.
+        let seventeen = [0_u8; 17];
+        for malformed in [&[][..], seventeen.as_slice()] {
+            let key = tx_path_hash(binding.tx_entry_hash(), malformed);
+            let error = check_stored_tx_path(key, malformed, &binding)
+                .expect_err("path length must be 16 plus a multiple of 32");
+            assert!(
+                error.to_string().contains("16 plus a multiple of 32"),
+                "{error}"
+            );
         }
     }
 

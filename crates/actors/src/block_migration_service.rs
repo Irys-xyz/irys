@@ -1674,6 +1674,9 @@ mod tests {
                 data_root: DataRoot(data_root),
                 // Submit-ledger entries already carry Publish-targeting txs.
                 ledger_id: DataLedger::Publish as u32,
+                // The index rejects a zero data size. One byte is enough:
+                // this fixture checks inclusion heights, not chunk totals.
+                data_size: 1,
                 ..Default::default()
             },
             metadata: DataTransactionMetadata::new(),

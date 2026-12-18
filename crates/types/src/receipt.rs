@@ -2,18 +2,30 @@
 //!
 //! A receipt binds one data transaction to one block data ledger. Verification
 //! uses either a signed block header or values from a block index that the
-//! caller trusts. The verifier does not need the PoA chunk data after it
-//! authenticates a header. A version 1 header must contain its signed PoA
-//! chunk. A version 2 header can have `poa.chunk = None`.
+//! caller trusts, plus the consensus geometry of that chain. The geometry must
+//! come from trusted config. It must not come from the receipt or from the
+//! node that served the receipt. The verifier does not need the PoA chunk data
+//! after it authenticates a header. A version 1 header must contain its signed
+//! PoA chunk. A version 2 header can have `poa.chunk = None`.
 
 use crate::{
-    Base64, DataRoot, H256, IrysBlockHeader, TxRootError, string_u64, verify_tx_root_proof,
+    Base64, DataLedger, DataRoot, H256, IrysBlockHeader, TxRootError, string_u64,
+    verify_tx_root_proof,
 };
 use irys_data_tree::{Geometry, TxRootEntry, VerifyError};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use thiserror::Error;
 
+/// The serving node's view of whether the inclusion block is final.
+///
+/// This value is not part of the proof. The verifiers do not read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TxReceiptStatus {
+    Final,
+    Pending,
+}
 /// Proof that one data transaction is in one block data ledger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +51,8 @@ pub struct TxReceipt {
     /// its previous encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_range: Option<ChunkRangeProof>,
+    /// The serving node's view. Not part of the proof.
+    pub status: TxReceiptStatus,
 }
 
 /// Proof that `[chunk_start, chunk_end)` belongs to the receipt's transaction.
@@ -101,25 +115,75 @@ pub struct TxRootAnchor {
     pub ledger_id: u32,
     pub tx_root: H256,
     pub total_chunks: u64,
+    /// Cumulative chunk total of the previous block's entry for this ledger.
+    /// The predecessor comes from a trusted chain index. A missing predecessor
+    /// ledger entry has cumulative total 0.
     pub previous_total_chunks: u64,
 }
 
 /// Receipt values that were bound to trusted header or block-index values.
 ///
-/// `#[non_exhaustive]` so another crate cannot build a value that skipped
+/// The fields stay private. A caller reads them through the getters and cannot
+/// replace a value the verifier bound. `#[non_exhaustive]` stops another crate
+/// from building a value that skipped
 /// [`verify_tx_receipt`] or [`verify_tx_receipt_against_anchor`].
+///
+/// ```compile_fail
+/// use irys_types::{H256, VerifiedTxReceipt};
+/// fn peek(receipt: &VerifiedTxReceipt) -> H256 {
+///     receipt.tx_id
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VerifiedTxReceipt {
-    pub block_hash: H256,
-    pub ledger_id: u32,
-    pub tx_id: H256,
-    pub data_root: DataRoot,
-    pub data_size: u64,
-    pub prefix_size: u64,
-    pub metadata_format: u8,
-    pub block_chunk_range: Range<u64>,
-    pub ledger_chunk_offset: u64,
+    block_hash: H256,
+    ledger_id: u32,
+    tx_id: H256,
+    data_root: DataRoot,
+    data_size: u64,
+    prefix_size: u64,
+    metadata_format: u8,
+    block_chunk_range: Range<u64>,
+    ledger_chunk_offset: u64,
+}
+
+impl VerifiedTxReceipt {
+    pub fn block_hash(&self) -> H256 {
+        self.block_hash
+    }
+
+    pub fn ledger_id(&self) -> u32 {
+        self.ledger_id
+    }
+
+    pub fn tx_id(&self) -> H256 {
+        self.tx_id
+    }
+
+    pub fn data_root(&self) -> DataRoot {
+        self.data_root
+    }
+
+    pub fn data_size(&self) -> u64 {
+        self.data_size
+    }
+
+    pub fn prefix_size(&self) -> u64 {
+        self.prefix_size
+    }
+
+    pub fn metadata_format(&self) -> u8 {
+        self.metadata_format
+    }
+
+    pub fn block_chunk_range(&self) -> Range<u64> {
+        self.block_chunk_range.clone()
+    }
+
+    pub fn ledger_chunk_offset(&self) -> u64 {
+        self.ledger_chunk_offset
+    }
 }
 
 /// A receipt did not bind to the supplied trusted values.
@@ -129,6 +193,10 @@ pub enum TxReceiptError {
     InvalidBlockSignature,
     #[error("receipt block hash does not match the trusted block hash")]
     BlockHashMismatch,
+    #[error(
+        "receipt transaction id {actual} does not match the requested transaction id {expected}"
+    )]
+    TxIdMismatch { expected: H256, actual: H256 },
     #[error("receipt ledger id {receipt} does not match anchor ledger id {anchor}")]
     LedgerIdMismatch { receipt: u32, anchor: u32 },
     #[error("block header has no data ledger {ledger_id}")]
@@ -148,6 +216,8 @@ pub enum TxReceiptError {
     },
     #[error("receipt leaf index {leaf_index} is outside leaf count {leaf_count}")]
     InvalidLeafHints { leaf_index: u32, leaf_count: u32 },
+    /// Defensive: `previous_total + range` must not wrap. Current checks keep
+    /// that sum at or below the trusted ledger total.
     #[error("absolute ledger chunk offset overflows u64")]
     LedgerChunkOffsetOverflow,
     #[error("transaction path verification failed: {0}")]
@@ -165,20 +235,41 @@ pub enum TxReceiptError {
 
 /// Verify a transaction receipt against a signed block header.
 ///
-/// This function does not check `chunk_range`. Use [`verify_chunk_range_proof`]
-/// for that. This function does no I/O. The caller must make sure that `block_header` is
-/// on a chain that the caller trusts. Signature verification does not prove
+/// `expected_tx_id` and `expected_ledger` are the transaction and ledger the
+/// caller asked for. `geometry` is the consensus geometry of the chain the
+/// caller trusts. It must not come from the receipt or from the node that
+/// served the receipt. This function does not check `chunk_range`. Use
+/// [`verify_chunk_range_proof`] for that. This function does no I/O and does
+/// not read `receipt.status`. Status is the serving node's view of finality.
+/// It is not part of the proof. The caller must make sure that `block_header`
+/// is on a chain that the caller trusts. Signature verification does not prove
 /// chain membership. A version 1 header must contain its signed PoA chunk. A
 /// version 2 header can have `poa.chunk = None` because its signing preimage
 /// does not contain the chunk. `trusted_previous_total_chunks` must come from
-/// the previous block's ledger entry in a trusted chain index. `geometry` must
-/// come from the consensus configuration of that chain.
+/// the previous block's ledger entry in a trusted chain index. A missing
+/// predecessor ledger entry has cumulative total 0.
 pub fn verify_tx_receipt(
+    expected_tx_id: H256,
+    expected_ledger: DataLedger,
     receipt: &TxReceipt,
     block_header: &IrysBlockHeader,
     trusted_previous_total_chunks: u64,
     geometry: &Geometry,
 ) -> Result<VerifiedTxReceipt, TxReceiptError> {
+    // The caller names the transaction and ledger it requested. A valid receipt
+    // for another transaction in the same block must not verify.
+    if receipt.tx_id != expected_tx_id {
+        return Err(TxReceiptError::TxIdMismatch {
+            expected: expected_tx_id,
+            actual: receipt.tx_id,
+        });
+    }
+    if receipt.ledger_id != expected_ledger.get_id() {
+        return Err(TxReceiptError::LedgerIdMismatch {
+            receipt: receipt.ledger_id,
+            anchor: expected_ledger.get_id(),
+        });
+    }
     // 1. Authenticate the supplied header before any receipt field is trusted.
     if !block_header.is_signature_valid() {
         return Err(TxReceiptError::InvalidBlockSignature);
@@ -230,16 +321,27 @@ pub fn verify_tx_receipt(
 
 /// Verify a transaction receipt against a trusted block-index anchor.
 ///
-/// This function does not check `chunk_range`. Use [`verify_chunk_range_proof`]
-/// for that. This function does no I/O. Every anchor field must come from a block index
-/// that the caller trusts, for example the caller's own synced node. No anchor
-/// field may come from the receipt. `geometry` must come from the consensus
-/// configuration of that chain.
+/// `expected_tx_id` is the transaction the caller asked for. The anchor fixes
+/// the ledger. `geometry` is the consensus geometry of the chain the caller
+/// trusts. It must not come from the receipt or from the node that served the
+/// receipt. This function does not check `chunk_range`. Use
+/// [`verify_chunk_range_proof`] for that. This function does no I/O and does
+/// not read `receipt.status`. Status is the serving node's view of finality.
+/// It is not part of the proof. Every anchor field must come from a block
+/// index that the caller trusts, for example the caller's own synced node. No
+/// anchor field may come from the receipt.
 pub fn verify_tx_receipt_against_anchor(
+    expected_tx_id: H256,
     receipt: &TxReceipt,
     anchor: &TxRootAnchor,
     geometry: &Geometry,
 ) -> Result<VerifiedTxReceipt, TxReceiptError> {
+    if receipt.tx_id != expected_tx_id {
+        return Err(TxReceiptError::TxIdMismatch {
+            expected: expected_tx_id,
+            actual: receipt.tx_id,
+        });
+    }
     if receipt.block_hash != anchor.block_hash {
         return Err(TxReceiptError::BlockHashMismatch);
     }
@@ -390,6 +492,7 @@ fn verify_tx_receipt_with_trusted_values(
             actual: proved_block_total,
         });
     }
+    // A range past the proved block total must not wrap the absolute offset.
     let ledger_chunk_offset = trusted_previous_total_chunks
         .checked_add(block_chunk_range.start)
         .ok_or(TxReceiptError::LedgerChunkOffsetOverflow)?;
@@ -418,9 +521,8 @@ mod tests {
         ConsensusConfig, DataLedger, DataTransactionHeader, DataTransactionLedger, H256List,
         irys::IrysSigner,
     };
-    use irys_data_tree::TxRootTree;
+    use irys_data_tree::{Geometry, TxRootTree};
 
-    const GEOMETRY: Geometry = Geometry::MAINNET;
     const TRUSTED_PREVIOUS_TOTAL_CHUNKS: u64 = 17;
 
     struct Fixture {
@@ -442,6 +544,19 @@ mod tests {
     }
 
     fn fixture_with_chunk_widths(prefix_size: u64, chunk_widths: &[u64]) -> Fixture {
+        fixture_on_ledger(prefix_size, chunk_widths, DataLedger::Submit)
+    }
+
+    fn fixture_on_ledger(prefix_size: u64, chunk_widths: &[u64], ledger: DataLedger) -> Fixture {
+        fixture_on_ledger_with_geometry(prefix_size, chunk_widths, ledger, &Geometry::MAINNET)
+    }
+
+    fn fixture_on_ledger_with_geometry(
+        prefix_size: u64,
+        chunk_widths: &[u64],
+        ledger: DataLedger,
+        geometry: &Geometry,
+    ) -> Fixture {
         let mut tx = DataTransactionHeader::default();
         tx.data_root = DataRoot(H256::repeat_byte(7));
         tx.prefix_size = prefix_size;
@@ -454,13 +569,13 @@ mod tests {
             .map(|(index, width)| {
                 let mut tx = tx.clone();
                 tx.id = H256::repeat_byte(u8::try_from(index + 1).unwrap());
-                tx.data_size = width.checked_mul(GEOMETRY.chunk_size()).unwrap();
+                tx.data_size = width.checked_mul(geometry.chunk_size()).unwrap();
                 tx
             })
             .collect::<Vec<_>>();
-        let ledger_id = u32::from(DataLedger::Submit);
+        let ledger_id = u32::from(ledger);
         let (tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(ledger_id, &txs, GEOMETRY.chunk_size())
+            DataTransactionLedger::merklize_tx_root(ledger_id, &txs, geometry.chunk_size())
                 .unwrap();
         let paths = proofs
             .iter()
@@ -490,6 +605,7 @@ mod tests {
             metadata_format: txs[0].metadata_format,
             tx_path: Base64(paths[0].clone()),
             chunk_range: None,
+            status: TxReceiptStatus::Pending,
         };
         Fixture {
             receipt,
@@ -509,14 +625,21 @@ mod tests {
         receipt: &TxReceipt,
         header: &IrysBlockHeader,
     ) -> Result<VerifiedTxReceipt, TxReceiptError> {
-        super::verify_tx_receipt(receipt, header, TRUSTED_PREVIOUS_TOTAL_CHUNKS, &GEOMETRY)
+        super::verify_tx_receipt(
+            receipt.tx_id,
+            DataLedger::try_from(receipt.ledger_id).expect("fixture ledger id"),
+            receipt,
+            header,
+            TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+            &Geometry::MAINNET,
+        )
     }
 
-    fn verify_tx_receipt_against_anchor(
+    fn verify_against_anchor(
         receipt: &TxReceipt,
         anchor: &TxRootAnchor,
     ) -> Result<VerifiedTxReceipt, TxReceiptError> {
-        super::verify_tx_receipt_against_anchor(receipt, anchor, &GEOMETRY)
+        super::verify_tx_receipt_against_anchor(receipt.tx_id, receipt, anchor, &Geometry::MAINNET)
     }
 
     fn anchor(fixture: &Fixture) -> TxRootAnchor {
@@ -551,8 +674,7 @@ mod tests {
         for (index, expected_range) in expected_ranges.into_iter().enumerate() {
             let receipt = receipt_for_index(&fixture, index);
             let from_header = verify_tx_receipt(&receipt, &fixture.header).unwrap();
-            let from_anchor =
-                verify_tx_receipt_against_anchor(&receipt, &anchor(&fixture)).unwrap();
+            let from_anchor = verify_against_anchor(&receipt, &anchor(&fixture)).unwrap();
 
             assert_eq!(from_header.block_chunk_range, expected_range.clone());
             assert_eq!(
@@ -602,6 +724,8 @@ mod tests {
         for (geometry, accepted) in [(testing, true), (Geometry::MAINNET, false)] {
             assert_eq!(
                 super::verify_tx_receipt(
+                    fixture.receipt.tx_id,
+                    DataLedger::Submit,
                     &fixture.receipt,
                     &fixture.header,
                     TRUSTED_PREVIOUS_TOTAL_CHUNKS,
@@ -612,6 +736,7 @@ mod tests {
             );
             assert_eq!(
                 super::verify_tx_receipt_against_anchor(
+                    fixture.receipt.tx_id,
                     &fixture.receipt,
                     &anchor(&fixture),
                     &geometry,
@@ -642,11 +767,76 @@ mod tests {
     }
 
     #[test]
+    fn sibling_receipt_fails_with_tx_id_mismatch() {
+        let fixture = fixture(32);
+        let sibling = receipt_for_index(&fixture, 1);
+        let mismatch = TxReceiptError::TxIdMismatch {
+            expected: fixture.txs[0].id,
+            actual: fixture.txs[1].id,
+        };
+        assert_eq!(
+            super::verify_tx_receipt(
+                fixture.txs[0].id,
+                DataLedger::Submit,
+                &sibling,
+                &fixture.header,
+                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+                &Geometry::MAINNET,
+            ),
+            Err(mismatch.clone())
+        );
+        assert_eq!(
+            super::verify_tx_receipt_against_anchor(
+                fixture.txs[0].id,
+                &sibling,
+                &anchor(&fixture),
+                &Geometry::MAINNET,
+            ),
+            Err(mismatch)
+        );
+    }
+
+    #[test]
+    fn publish_receipt_checked_as_submit_fails_with_ledger_mismatch() {
+        let fixture = fixture_on_ledger(32, &[1, 1], DataLedger::Publish);
+        super::verify_tx_receipt(
+            fixture.receipt.tx_id,
+            DataLedger::Publish,
+            &fixture.receipt,
+            &fixture.header,
+            TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+            &Geometry::MAINNET,
+        )
+        .expect("the Publish receipt is valid for Publish");
+        assert_eq!(
+            super::verify_tx_receipt(
+                fixture.receipt.tx_id,
+                DataLedger::Submit,
+                &fixture.receipt,
+                &fixture.header,
+                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+                &Geometry::MAINNET,
+            ),
+            Err(TxReceiptError::LedgerIdMismatch {
+                receipt: u32::from(DataLedger::Publish),
+                anchor: u32::from(DataLedger::Submit),
+            })
+        );
+    }
+
+    #[test]
     fn trusted_totals_must_not_underflow_by_both_paths() {
         let fixture = fixture(32);
 
         assert_eq!(
-            super::verify_tx_receipt(&fixture.receipt, &fixture.header, u64::MAX, &GEOMETRY),
+            super::verify_tx_receipt(
+                fixture.receipt.tx_id,
+                DataLedger::Submit,
+                &fixture.receipt,
+                &fixture.header,
+                u64::MAX,
+                &Geometry::MAINNET,
+            ),
             Err(TxReceiptError::TotalChunksUnderflow {
                 total_chunks: 19,
                 previous_total_chunks: u64::MAX,
@@ -656,7 +846,7 @@ mod tests {
         let mut overflowing = anchor(&fixture);
         overflowing.previous_total_chunks = u64::MAX;
         assert_eq!(
-            verify_tx_receipt_against_anchor(&fixture.receipt, &overflowing),
+            verify_against_anchor(&fixture.receipt, &overflowing),
             Err(TxReceiptError::TotalChunksUnderflow {
                 total_chunks: 19,
                 previous_total_chunks: u64::MAX,
@@ -685,7 +875,7 @@ mod tests {
         let mut inconsistent = anchor(&fixture);
         inconsistent.total_chunks += 1;
         assert_eq!(
-            verify_tx_receipt_against_anchor(&receipt, &inconsistent),
+            verify_against_anchor(&receipt, &inconsistent),
             Err(TxReceiptError::BlockTotalMismatch {
                 expected: 3,
                 actual: 2,
@@ -699,14 +889,14 @@ mod tests {
         let mut wrong_block = anchor(&fixture);
         wrong_block.block_hash = H256::repeat_byte(9);
         assert_eq!(
-            verify_tx_receipt_against_anchor(&fixture.receipt, &wrong_block),
+            verify_against_anchor(&fixture.receipt, &wrong_block),
             Err(TxReceiptError::BlockHashMismatch)
         );
 
         let mut wrong_ledger = anchor(&fixture);
         wrong_ledger.ledger_id = u32::from(DataLedger::Publish);
         assert_eq!(
-            verify_tx_receipt_against_anchor(&fixture.receipt, &wrong_ledger),
+            verify_against_anchor(&fixture.receipt, &wrong_ledger),
             Err(TxReceiptError::LedgerIdMismatch {
                 receipt: u32::from(DataLedger::Submit),
                 anchor: u32::from(DataLedger::Publish),
@@ -720,7 +910,7 @@ mod tests {
         let mut wrong_root = anchor(&fixture);
         wrong_root.tx_root = H256::repeat_byte(9);
         assert_eq!(
-            verify_tx_receipt_against_anchor(&fixture.receipt, &wrong_root),
+            verify_against_anchor(&fixture.receipt, &wrong_root),
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
 
@@ -728,7 +918,7 @@ mod tests {
         let mut wrong_previous = anchor(&fixture);
         wrong_previous.previous_total_chunks -= 1;
         assert_eq!(
-            verify_tx_receipt_against_anchor(&receipt, &wrong_previous),
+            verify_against_anchor(&receipt, &wrong_previous),
             Err(TxReceiptError::BlockTotalMismatch {
                 expected: 3,
                 actual: 2,
@@ -742,7 +932,7 @@ mod tests {
         let mut too_short = anchor(&fixture);
         too_short.total_chunks = fixture.trusted_previous_total_chunks;
         assert_eq!(
-            verify_tx_receipt_against_anchor(&fixture.receipt, &too_short),
+            verify_against_anchor(&fixture.receipt, &too_short),
             Err(TxReceiptError::BlockTotalMismatch {
                 expected: 0,
                 actual: 2,
@@ -762,7 +952,7 @@ mod tests {
         let mut receipt = fixture.receipt.clone();
         receipt.leaf_count += 1;
         assert_eq!(
-            verify_tx_receipt_against_anchor(&receipt, &anchor(&fixture)),
+            verify_against_anchor(&receipt, &anchor(&fixture)),
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
     }
@@ -778,7 +968,7 @@ mod tests {
         receipt.leaf_index = 1;
         receipt.tx_path = Base64(fixture.paths[1].clone());
         assert_eq!(
-            verify_tx_receipt_against_anchor(&receipt, &anchor(&fixture)),
+            verify_against_anchor(&receipt, &anchor(&fixture)),
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
     }
@@ -789,7 +979,7 @@ mod tests {
         let mut receipt = fixture.receipt.clone();
         receipt.leaf_index = receipt.leaf_count;
         assert_eq!(
-            verify_tx_receipt_against_anchor(&receipt, &anchor(&fixture)),
+            verify_against_anchor(&receipt, &anchor(&fixture)),
             Err(TxReceiptError::InvalidLeafHints {
                 leaf_index: 2,
                 leaf_count: 2,
@@ -801,7 +991,7 @@ mod tests {
         let mut zero_root = anchor(&fixture);
         zero_root.tx_root = H256::zero();
         assert_eq!(
-            verify_tx_receipt_against_anchor(&receipt, &zero_root),
+            verify_against_anchor(&receipt, &zero_root),
             Err(TxReceiptError::InvalidLeafHints {
                 leaf_index: u32::MAX,
                 leaf_count: 0,
@@ -842,7 +1032,14 @@ mod tests {
         let fixture = fixture(32);
         let receipt = receipt_for_index(&fixture, 1);
         assert_eq!(
-            super::verify_tx_receipt(&receipt, &fixture.header, 16, &GEOMETRY),
+            super::verify_tx_receipt(
+                receipt.tx_id,
+                DataLedger::Submit,
+                &receipt,
+                &fixture.header,
+                16,
+                &Geometry::MAINNET,
+            ),
             Err(TxReceiptError::BlockTotalMismatch {
                 expected: 3,
                 actual: 2,
@@ -905,7 +1102,7 @@ mod tests {
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
         assert_eq!(
-            verify_tx_receipt_against_anchor(&changed, &anchor(&fixture)),
+            verify_against_anchor(&changed, &anchor(&fixture)),
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
         changed = fixture.receipt.clone();
@@ -915,7 +1112,7 @@ mod tests {
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
         assert_eq!(
-            verify_tx_receipt_against_anchor(&changed, &anchor(&fixture)),
+            verify_against_anchor(&changed, &anchor(&fixture)),
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
         changed = fixture.receipt.clone();
@@ -925,7 +1122,7 @@ mod tests {
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
         assert_eq!(
-            verify_tx_receipt_against_anchor(&changed, &anchor(&fixture)),
+            verify_against_anchor(&changed, &anchor(&fixture)),
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
         changed = fixture.receipt.clone();
@@ -935,7 +1132,7 @@ mod tests {
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
         assert_eq!(
-            verify_tx_receipt_against_anchor(&changed, &anchor(&fixture)),
+            verify_against_anchor(&changed, &anchor(&fixture)),
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
         changed = fixture.receipt.clone();
@@ -948,7 +1145,7 @@ mod tests {
             })
         );
         assert_eq!(
-            verify_tx_receipt_against_anchor(&changed, &anchor(&fixture)),
+            verify_against_anchor(&changed, &anchor(&fixture)),
             Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
         );
         changed = fixture.receipt.clone();
@@ -960,7 +1157,7 @@ mod tests {
             })
         );
         assert_eq!(
-            verify_tx_receipt_against_anchor(&changed, &anchor(&fixture)),
+            verify_against_anchor(&changed, &anchor(&fixture)),
             Err(TxReceiptError::LedgerIdMismatch {
                 receipt: u32::from(DataLedger::Publish),
                 anchor: u32::from(DataLedger::Submit),
@@ -1010,7 +1207,7 @@ mod tests {
                 DataTransactionLedger::tx_root_entry(
                     fixture.receipt.ledger_id,
                     tx,
-                    GEOMETRY.chunk_size() / 2,
+                    Geometry::MAINNET.chunk_size() / 2,
                 )
             })
             .collect::<Vec<_>>();
@@ -1031,7 +1228,8 @@ mod tests {
     fn receipt_json_has_only_the_minimal_fields_and_encodings() {
         let fixture = fixture(32);
         let json = serde_json::to_value(&fixture.receipt).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 10);
+        assert_eq!(json.as_object().unwrap().len(), 11);
+        assert_eq!(json["status"], "pending");
         assert!(json["blockHash"].is_string());
         assert!(json["dataRoot"].is_string());
         assert!(json["txPath"].is_string());
@@ -1041,6 +1239,27 @@ mod tests {
         assert_eq!(json["leafCount"], 2);
         assert_eq!(json["dataSize"], fixture.receipt.data_size.to_string());
         assert_eq!(json["prefixSize"], "32");
+    }
+
+    #[test]
+    fn verifiers_ignore_receipt_status() {
+        let fixture = fixture(32);
+        let mut final_receipt = fixture.receipt.clone();
+        final_receipt.status = TxReceiptStatus::Final;
+        assert_eq!(
+            serde_json::to_value(&final_receipt).unwrap()["status"],
+            "final"
+        );
+        assert_ne!(fixture.receipt.status, final_receipt.status);
+        assert_eq!(
+            verify_tx_receipt(&fixture.receipt, &fixture.header).unwrap(),
+            verify_tx_receipt(&final_receipt, &fixture.header).unwrap()
+        );
+        let trusted = anchor(&fixture);
+        assert_eq!(
+            verify_against_anchor(&fixture.receipt, &trusted).unwrap(),
+            verify_against_anchor(&final_receipt, &trusted).unwrap()
+        );
     }
 
     #[test]
@@ -1116,7 +1335,7 @@ mod tests {
         assert!(fixture.receipt.chunk_range.is_none());
         let json = serde_json::to_value(&fixture.receipt).unwrap();
         assert!(json.get("chunkRange").is_none());
-        assert_eq!(json.as_object().unwrap().len(), 10);
+        assert_eq!(json.as_object().unwrap().len(), 11);
         let parsed: TxReceipt = serde_json::from_value(json).unwrap();
         assert_eq!(parsed, fixture.receipt);
     }
@@ -1130,7 +1349,7 @@ mod tests {
             proof: Base64(b"proof".to_vec()),
         });
         let json = serde_json::to_value(&receipt).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 11);
+        assert_eq!(json.as_object().unwrap().len(), 12);
         assert_eq!(json["chunkRange"]["chunkStart"], 1);
         assert_eq!(json["chunkRange"]["chunkEnd"], 3);
         assert!(json["chunkRange"]["proof"].is_string());
@@ -1513,5 +1732,125 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn testing_geometry_receipt_verifies_and_mainnet_geometry_rejects_it() {
+        // Two testing chunks. Mainnet's chunk is larger, so the width is 1.
+        let geometry = Geometry::TESTING;
+        let fixture = fixture_on_ledger_with_geometry(32, &[2], DataLedger::Submit, &geometry);
+        let verified = super::verify_tx_receipt(
+            fixture.receipt.tx_id,
+            DataLedger::Submit,
+            &fixture.receipt,
+            &fixture.header,
+            TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+            &geometry,
+        )
+        .expect("a receipt verifies under the geometry that built it");
+        assert_eq!(verified.block_chunk_range, 0..2);
+        assert_eq!(verified.ledger_chunk_offset, TRUSTED_PREVIOUS_TOTAL_CHUNKS);
+        let from_anchor = super::verify_tx_receipt_against_anchor(
+            fixture.receipt.tx_id,
+            &fixture.receipt,
+            &anchor(&fixture),
+            &geometry,
+        )
+        .expect("the anchor path uses the same geometry");
+        assert_eq!(from_anchor, verified);
+
+        let wrong = Err(TxReceiptError::TransactionPath(
+            TxRootError::LastLeafEndMismatch {
+                expected: 2,
+                actual: 1,
+            },
+        ));
+        assert_eq!(
+            super::verify_tx_receipt(
+                fixture.receipt.tx_id,
+                DataLedger::Submit,
+                &fixture.receipt,
+                &fixture.header,
+                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+                &Geometry::MAINNET,
+            ),
+            wrong
+        );
+        assert_eq!(
+            super::verify_tx_receipt_against_anchor(
+                fixture.receipt.tx_id,
+                &fixture.receipt,
+                &anchor(&fixture),
+                &Geometry::MAINNET,
+            ),
+            wrong
+        );
+    }
+
+    #[test]
+    fn receipt_rejects_zero_size_a_short_path_and_an_empty_ledger() {
+        let fixture = fixture(32);
+        let mut zero = fixture.receipt.clone();
+        zero.data_size = 0;
+        assert_eq!(
+            verify_tx_receipt(&zero, &fixture.header),
+            Err(TxReceiptError::TransactionPath(TxRootError::DataSizeZero))
+        );
+
+        let mut empty_path = fixture.receipt.clone();
+        empty_path.tx_path = Base64(Vec::new());
+        assert!(matches!(
+            verify_tx_receipt(&empty_path, &fixture.header),
+            Err(TxReceiptError::TransactionPath(
+                TxRootError::InvalidProofLength { .. }
+            ))
+        ));
+
+        let mut short = fixture.receipt.clone();
+        short.tx_path.0.pop();
+        assert!(matches!(
+            verify_tx_receipt(&short, &fixture.header),
+            Err(TxReceiptError::TransactionPath(
+                TxRootError::InvalidProofLength { .. }
+            ))
+        ));
+
+        let mut corrupt = fixture.receipt.clone();
+        let last = corrupt.tx_path.0.len() - 1;
+        corrupt.tx_path.0[last] ^= 1;
+        assert!(verify_tx_receipt(&corrupt, &fixture.header).is_err());
+
+        let mut header = fixture.header.clone();
+        header.data_ledgers[0].tx_ids.0.clear();
+        resign(&fixture, &mut header);
+        let mut missing = fixture.receipt.clone();
+        missing.block_hash = header.block_hash();
+        missing.leaf_count = 0;
+        assert!(matches!(
+            verify_tx_receipt(&missing, &header),
+            Err(TxReceiptError::TransactionNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn receipt_accepts_a_ledger_total_of_u64_max() {
+        let geometry = Geometry::new(1, 1).expect("one-byte chunks");
+        let fixture = fixture_on_ledger_with_geometry(0, &[1], DataLedger::Submit, &geometry);
+        let mut header = fixture.header.clone();
+        header.data_ledgers[0].total_chunks = u64::MAX;
+        resign(&fixture, &mut header);
+        let mut receipt = fixture.receipt.clone();
+        receipt.block_hash = header.block_hash();
+        let verified = super::verify_tx_receipt(
+            receipt.tx_id,
+            DataLedger::Submit,
+            &receipt,
+            &header,
+            u64::MAX - 1,
+            &geometry,
+        )
+        .expect("one chunk at the last u64 offset fits");
+        assert_eq!(verified.ledger_chunk_offset, u64::MAX - 1);
+        assert_eq!(verified.block_chunk_range, 0..1);
     }
 }
