@@ -21,7 +21,8 @@ pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Error text keeps a short prefix so a large body cannot fill a log line.
 const ERROR_BODY_PREVIEW_BYTES: usize = 512;
 
-/// A receipt is a few KiB. This route does not use the peer response cap.
+/// Upper bound for one receipt body. The request uses the smaller of this
+/// value and the configured peer response limit.
 pub(crate) const TX_RECEIPT_RESPONSE_CAP: u64 = 64 * 1024;
 
 fn error_body_preview(text: &str) -> &str {
@@ -1136,5 +1137,55 @@ mod cap_tests {
             !msg.contains(&"x".repeat(1024)),
             "oversized receipt body leaked into the error: {msg}"
         );
+    }
+
+    /// 321 bytes: under the 64 KiB receipt cap, over an 8-byte client limit.
+    fn receipt_body_over_a_small_cap() -> String {
+        "x".repeat(321)
+    }
+
+    fn http_chunked_response(body: &str) -> Vec<u8> {
+        let bytes = body.as_bytes();
+        let (first, rest) = bytes.split_at(5);
+        let mut raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for part in [first, rest] {
+            raw.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            raw.extend_from_slice(part);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        raw
+    }
+
+    async fn receipt_over_small_cap(raw: Vec<u8>) {
+        let port = spawn_response(raw);
+        let client = IrysApiClient::new(8);
+        let err = client
+            .get_tx_receipt(
+                format!("127.0.0.1:{port}").parse().expect("addr"),
+                H256([0_u8; 32]),
+                irys_types::DataLedger::Submit,
+            )
+            .await
+            .expect_err("321-byte receipt over an 8-byte cap");
+        let msg = err.to_string();
+        assert!(msg.contains("exceeds cap"), "{msg}");
+        assert!(
+            !msg.contains(&"x".repeat(64)),
+            "receipt body leaked into the error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn smaller_cap_rejects_a_fixed_length_receipt() {
+        let body = receipt_body_over_a_small_cap();
+        receipt_over_small_cap(http_response(200, &body)).await;
+    }
+
+    #[tokio::test]
+    async fn smaller_cap_rejects_a_chunked_receipt() {
+        let body = receipt_body_over_a_small_cap();
+        receipt_over_small_cap(http_chunked_response(&body)).await;
     }
 }
