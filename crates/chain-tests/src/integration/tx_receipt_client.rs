@@ -1,0 +1,722 @@
+//! The receipt client checks an untrusted node against one trusted node.
+
+use crate::utils::{IrysNodeTest, TimeMode};
+use irys_api_client::{
+    ApiClientExt as _, HttpTrustedChain, IrysApiClient, ReceiptClientError, TrustedChain as _,
+    VerifiedReceipt,
+};
+use irys_chain::IrysNodeCtx;
+use irys_testing_utils::initialize_tracing;
+use irys_types::{
+    DataLedger, DataTransactionHeader, H256, IrysBlockHeader, NodeConfig, TxReceipt,
+    TxReceiptError, TxReceiptStatus, TxRootError, irys::IrysSigner,
+};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+const WAIT_SECONDS: usize = 30;
+
+fn receipt_config() -> NodeConfig {
+    NodeConfig::testing()
+        .with_consensus(|consensus| {
+            consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
+            consensus.num_chunks_in_partition = 8;
+            consensus.num_chunks_in_recall_range = 2;
+            consensus.block_migration_depth = 1;
+            consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
+            consensus.hardforks.cascade = None;
+            consensus.match_fission_geometry();
+        })
+        .with_genesis_peer_discovery_timeout(1000)
+}
+
+fn ledger_total(header: &IrysBlockHeader, ledger: DataLedger) -> eyre::Result<u64> {
+    header
+        .data_ledgers
+        .iter()
+        .find(|entry| entry.ledger_id == ledger.get_id())
+        .map(|entry| entry.total_chunks)
+        .ok_or_else(|| eyre::eyre!("block {} has no {ledger:?} ledger", header.block_hash()))
+}
+
+/// Chunk width used by the transaction path: data size divided by the chunk size, rounding up.
+fn chunk_span(data_size: u64, chunk_size: u64) -> eyre::Result<u64> {
+    if chunk_size == 0 || data_size == 0 {
+        eyre::bail!("chunk span needs a positive data size and chunk size");
+    }
+    Ok(data_size.div_ceil(chunk_size))
+}
+
+struct Offset {
+    block_hash: H256,
+    height: u64,
+    tx_id: H256,
+    data_root: irys_types::DataRoot,
+    data_size: u64,
+    prefix_size: u64,
+    metadata_format: u8,
+    parent_total: u64,
+    range: std::ops::Range<u64>,
+    absolute: u64,
+}
+
+/// Absolute offset from the parent ledger total and the sizes of earlier transactions.
+///
+/// The parent header is still in the block tree here. Finality removes it, so the
+/// test keeps this value and reuses it after the block is final.
+fn expected_offset(
+    node: &IrysNodeTest<IrysNodeCtx>,
+    header: &IrysBlockHeader,
+    tx: &DataTransactionHeader,
+    sizes: &HashMap<H256, u64>,
+    chunk_size: u64,
+) -> eyre::Result<Offset> {
+    let parent_total = if header.height == 0 {
+        0
+    } else {
+        let parent = node.get_block_by_hash(&header.previous_block_hash)?;
+        ledger_total(&parent, DataLedger::Submit)?
+    };
+    let ids = header
+        .get_data_ledger_tx_ids_ordered(DataLedger::Submit)
+        .ok_or_else(|| eyre::eyre!("inclusion block has no Submit ledger"))?;
+    let mut start = 0_u64;
+    let mut target_width = None;
+    for id in ids {
+        let data_size = sizes.get(id).copied().ok_or_else(|| {
+            eyre::eyre!("Submit ledger contains {id}, which this test did not post")
+        })?;
+        let width = chunk_span(data_size, chunk_size)?;
+        if *id == tx.id {
+            target_width = Some(width);
+            break;
+        }
+        start = start
+            .checked_add(width)
+            .ok_or_else(|| eyre::eyre!("block-relative chunk offset overflow"))?;
+    }
+    let width = target_width
+        .ok_or_else(|| eyre::eyre!("transaction {} is not in the Submit ledger", tx.id))?;
+    let end = start
+        .checked_add(width)
+        .ok_or_else(|| eyre::eyre!("block-relative chunk range overflow"))?;
+    let absolute = parent_total
+        .checked_add(start)
+        .ok_or_else(|| eyre::eyre!("absolute chunk offset overflow"))?;
+    let mut summed = parent_total;
+    for id in ids {
+        summed = summed
+            .checked_add(chunk_span(sizes[id], chunk_size)?)
+            .ok_or_else(|| eyre::eyre!("ledger total overflow"))?;
+    }
+    let block_total = ledger_total(header, DataLedger::Submit)?;
+    eyre::ensure!(
+        summed == block_total,
+        "chunk widths sum to {summed}, ledger total is {block_total}"
+    );
+    Ok(Offset {
+        block_hash: header.block_hash(),
+        height: header.height,
+        tx_id: tx.id,
+        data_root: tx.data_root,
+        data_size: tx.data_size,
+        prefix_size: tx.prefix_size,
+        metadata_format: tx.metadata_format,
+        parent_total,
+        range: start..end,
+        absolute,
+    })
+}
+
+fn assert_offset(got: &VerifiedReceipt, expected: &Offset, status: TxReceiptStatus) {
+    assert_eq!(got.block_hash, expected.block_hash);
+    assert_eq!(got.ledger_id, DataLedger::Submit.get_id());
+    assert_eq!(got.tx_id, expected.tx_id);
+    assert_eq!(got.data_root, expected.data_root);
+    assert_eq!(got.data_size, expected.data_size);
+    assert_eq!(got.prefix_size, expected.prefix_size);
+    assert_eq!(got.metadata_format, expected.metadata_format);
+    assert_eq!(got.block_chunk_range, expected.range);
+    assert_eq!(got.ledger_chunk_offset, expected.absolute);
+    assert_eq!(got.status, status);
+}
+
+fn verify_error(error: ReceiptClientError) -> TxReceiptError {
+    match error {
+        ReceiptClientError::Verify(error) => error,
+        other => panic!("expected a verify error, got {other}"),
+    }
+}
+
+fn derived_finalized(node: &IrysNodeTest<IrysNodeCtx>) -> u64 {
+    let consensus = &node.node_ctx.config.consensus;
+    irys_domain::forkchoice_markers::finalized_height(
+        node.node_ctx.block_index_guard.latest_height(),
+        consensus.block_tree_depth,
+        u64::from(consensus.block_migration_depth),
+    )
+}
+
+/// One rewrite of the receipt JSON the untrusted node returned.
+enum ReceiptRewrite {
+    Replace(TxReceipt),
+    OtherLedger,
+    FlipSiblingByte,
+    FlipDataRoot,
+    IncrementBlockTotal,
+    TruncatePath,
+    ExtendPath,
+    BlockHash(H256),
+    StatusFinal,
+}
+
+fn apply_rewrite(body: &[u8], rewrite: ReceiptRewrite) -> eyre::Result<Vec<u8>> {
+    let receipt = match rewrite {
+        ReceiptRewrite::Replace(replacement) => replacement,
+        rewrite => {
+            let mut receipt: TxReceipt = serde_json::from_slice(body)?;
+            match rewrite {
+                ReceiptRewrite::Replace(_) => {
+                    eyre::bail!("replace is handled above");
+                }
+                ReceiptRewrite::OtherLedger => receipt.ledger_id = DataLedger::Publish.get_id(),
+                ReceiptRewrite::FlipSiblingByte => {
+                    eyre::ensure!(receipt.tx_path.0.len() > 16, "path has no sibling byte");
+                    receipt.tx_path.0[16] ^= 0xff;
+                }
+                ReceiptRewrite::FlipDataRoot => receipt.data_root.0.0[0] ^= 0xff,
+                ReceiptRewrite::IncrementBlockTotal => {
+                    eyre::ensure!(receipt.tx_path.0.len() >= 16, "path has no block total");
+                    let total = u64::from_be_bytes(receipt.tx_path.0[8..16].try_into().unwrap());
+                    let next = total
+                        .checked_add(1)
+                        .ok_or_else(|| eyre::eyre!("block total overflow"))?;
+                    receipt.tx_path.0[8..16].copy_from_slice(&next.to_be_bytes());
+                }
+                ReceiptRewrite::TruncatePath => {
+                    eyre::ensure!(receipt.tx_path.0.pop().is_some(), "path is empty");
+                }
+                ReceiptRewrite::ExtendPath => receipt.tx_path.0.push(0),
+                ReceiptRewrite::BlockHash(block_hash) => receipt.block_hash = block_hash,
+                ReceiptRewrite::StatusFinal => receipt.status = TxReceiptStatus::Final,
+            }
+            receipt
+        }
+    };
+    Ok(serde_json::to_vec(&receipt)?)
+}
+
+struct ReceiptProxy {
+    addr: SocketAddr,
+    rewrite: Arc<Mutex<Option<ReceiptRewrite>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ReceiptProxy {
+    async fn start(upstream: SocketAddr) -> eyre::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let rewrite = Arc::new(Mutex::new(None));
+        let rewrite_task = Arc::clone(&rewrite);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let rewrite = Arc::clone(&rewrite_task);
+                let http = http.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = forward_receipt(socket, upstream, http, rewrite).await {
+                        tracing::error!(%error, "receipt proxy failed");
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            addr,
+            rewrite,
+            task,
+        })
+    }
+
+    fn arm(&self, rewrite: ReceiptRewrite) {
+        *self.rewrite.lock().expect("rewrite lock") = Some(rewrite);
+    }
+
+    fn clear(&self) {
+        self.rewrite.lock().expect("rewrite lock").take();
+    }
+}
+
+impl Drop for ReceiptProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn forward_receipt(
+    mut socket: TcpStream,
+    upstream: SocketAddr,
+    http: reqwest::Client,
+    rewrite: Arc<Mutex<Option<ReceiptRewrite>>>,
+) -> eyre::Result<()> {
+    let headers = read_headers(&mut socket).await?;
+    let target = request_target(&headers)?;
+    let url = format!("http://{upstream}{target}");
+    let response = http.get(url).send().await?;
+    let status = response.status();
+    let mut body = response.bytes().await?.to_vec();
+    let armed = {
+        let mut guard = rewrite.lock().expect("rewrite lock");
+        if status.is_success() && target.contains("/receipt") {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(armed) = armed {
+        body = apply_rewrite(&body, armed)?;
+    }
+    let reason = status.canonical_reason().unwrap_or("Status");
+    let header = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status.as_u16(),
+        body.len()
+    );
+    socket.write_all(header.as_bytes()).await?;
+    socket.write_all(&body).await?;
+    Ok(())
+}
+
+async fn read_headers(socket: &mut TcpStream) -> eyre::Result<String> {
+    let mut buf = Vec::new();
+    let mut tmp = [0_u8; 2048];
+    loop {
+        let count = socket.read(&mut tmp).await?;
+        if count == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..count]);
+        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+        eyre::ensure!(buf.len() <= 64 * 1024, "receipt proxy request is too large");
+    }
+    Ok(String::from_utf8(buf)?)
+}
+
+fn request_target(headers: &str) -> eyre::Result<String> {
+    let line = headers.lines().next().unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    eyre::ensure!(method == "GET", "receipt proxy expected GET, got {line}");
+    eyre::ensure!(
+        target.starts_with('/'),
+        "receipt proxy expected an origin path, got {target}"
+    );
+    Ok(target.to_string())
+}
+
+async fn wait_for_peer_receipt(
+    client: &IrysApiClient,
+    peer: SocketAddr,
+    tx_id: H256,
+) -> eyre::Result<()> {
+    for _ in 0..WAIT_SECONDS {
+        match client
+            .get_tx_receipt(peer, tx_id, DataLedger::Submit)
+            .await?
+        {
+            Some(_) => return Ok(()),
+            None => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+    eyre::bail!("peer has no Submit receipt for {tx_id} after {WAIT_SECONDS}s")
+}
+
+async fn fetch(
+    client: &IrysApiClient,
+    proxy: &ReceiptProxy,
+    trust: &HttpTrustedChain,
+    tx_id: H256,
+) -> Result<VerifiedReceipt, ReceiptClientError> {
+    proxy.clear();
+    client
+        .fetch_verified_tx_receipt(proxy.addr, trust, tx_id, DataLedger::Submit)
+        .await
+}
+
+async fn fetch_rewritten(
+    client: &IrysApiClient,
+    proxy: &ReceiptProxy,
+    trust: &HttpTrustedChain,
+    tx_id: H256,
+    rewrite: ReceiptRewrite,
+) -> Result<VerifiedReceipt, ReceiptClientError> {
+    proxy.arm(rewrite);
+    let result = client
+        .fetch_verified_tx_receipt(proxy.addr, trust, tx_id, DataLedger::Submit)
+        .await;
+    proxy.clear();
+    result
+}
+
+struct Nodes<'a> {
+    genesis: &'a IrysNodeTest<IrysNodeCtx>,
+    peer: &'a IrysNodeTest<IrysNodeCtx>,
+    client: &'a IrysApiClient,
+    trust: &'a HttpTrustedChain,
+    proxy: &'a ReceiptProxy,
+}
+
+impl Nodes<'_> {
+    async fn verified(&self, tx_id: H256) -> Result<VerifiedReceipt, ReceiptClientError> {
+        fetch(self.client, self.proxy, self.trust, tx_id).await
+    }
+
+    async fn rewritten(
+        &self,
+        tx_id: H256,
+        rewrite: ReceiptRewrite,
+    ) -> Result<VerifiedReceipt, ReceiptClientError> {
+        fetch_rewritten(self.client, self.proxy, self.trust, tx_id, rewrite).await
+    }
+}
+
+async fn mine_posted(
+    genesis: &IrysNodeTest<IrysNodeCtx>,
+    headers: &[&DataTransactionHeader],
+) -> eyre::Result<IrysBlockHeader> {
+    for header in headers {
+        genesis.post_data_tx_raw(header).await;
+    }
+    for header in headers {
+        genesis.wait_for_mempool(header.id, WAIT_SECONDS).await?;
+    }
+    genesis.mine_block().await
+}
+
+fn submit_ids(header: &IrysBlockHeader) -> eyre::Result<&[H256]> {
+    header
+        .get_data_ledger_tx_ids_ordered(DataLedger::Submit)
+        .ok_or_else(|| eyre::eyre!("block {} has no Submit ledger", header.block_hash()))
+}
+
+/// The block is not in the index yet. The client still returns a pending receipt.
+async fn assert_pending_before_index(nodes: &Nodes<'_>, offset: &Offset) -> eyre::Result<()> {
+    eyre::ensure!(
+        nodes.genesis.node_ctx.block_index_guard.latest_height() < offset.height,
+        "block {} is already in the block index",
+        offset.height
+    );
+    nodes
+        .peer
+        .wait_until_height(offset.height, WAIT_SECONDS)
+        .await?;
+    wait_for_peer_receipt(nodes.client, nodes.peer.get_peer_addr(), offset.tx_id).await?;
+    let got = nodes.verified(offset.tx_id).await?;
+    assert_offset(&got, offset, TxReceiptStatus::Pending);
+    Ok(())
+}
+
+async fn include_first(
+    nodes: &Nodes<'_>,
+    tx: &DataTransactionHeader,
+    sizes: &HashMap<H256, u64>,
+    chunk_size: u64,
+) -> eyre::Result<Offset> {
+    let block = mine_posted(nodes.genesis, &[tx]).await?;
+    let ids = submit_ids(&block)?;
+    eyre::ensure!(
+        ids == [tx.id].as_slice(),
+        "first block Submit transactions: {ids:?}"
+    );
+    let offset = expected_offset(nodes.genesis, &block, tx, sizes, chunk_size)?;
+    eyre::ensure!(
+        offset.range.start == 0,
+        "the first transaction must start at 0"
+    );
+    assert_pending_before_index(nodes, &offset).await?;
+    Ok(offset)
+}
+
+async fn include_later(
+    nodes: &Nodes<'_>,
+    tx2: &DataTransactionHeader,
+    tx3: &DataTransactionHeader,
+    sizes: &HashMap<H256, u64>,
+    chunk_size: u64,
+) -> eyre::Result<(Offset, H256)> {
+    let block = mine_posted(nodes.genesis, &[tx2, tx3]).await?;
+    let ids = submit_ids(&block)?;
+    let target = if ids.last() == Some(&tx2.id) {
+        tx2
+    } else if ids.last() == Some(&tx3.id) {
+        tx3
+    } else {
+        eyre::bail!("second block does not end with a posted transaction: {ids:?}");
+    };
+    let sibling_id = if target.id == tx2.id { tx3.id } else { tx2.id };
+    eyre::ensure!(
+        ids.contains(&sibling_id),
+        "second block split the two transactions: {ids:?}"
+    );
+    eyre::ensure!(
+        ids.len() >= 2 && ids[0] != target.id,
+        "target transaction is not a later transaction in the block: {ids:?}"
+    );
+    let offset = expected_offset(nodes.genesis, &block, target, sizes, chunk_size)?;
+    eyre::ensure!(
+        offset.parent_total > 0,
+        "the later block has a zero parent total"
+    );
+    eyre::ensure!(
+        offset.range.start > 0,
+        "the later transaction starts at the beginning of the block"
+    );
+    assert_pending_before_index(nodes, &offset).await?;
+    Ok((offset, sibling_id))
+}
+
+fn path_error(error: TxRootError) -> TxReceiptError {
+    TxReceiptError::TransactionPath(error)
+}
+
+fn rewrite_cases(
+    sibling: TxReceipt,
+    sibling_id: H256,
+    target_id: H256,
+    path_len: usize,
+    proved_total: u64,
+) -> Vec<(ReceiptRewrite, TxReceiptError)> {
+    vec![
+        (
+            ReceiptRewrite::Replace(sibling),
+            TxReceiptError::TxIdMismatch {
+                expected: target_id,
+                actual: sibling_id,
+            },
+        ),
+        (
+            ReceiptRewrite::OtherLedger,
+            TxReceiptError::LedgerIdMismatch {
+                receipt: DataLedger::Publish.get_id(),
+                anchor: DataLedger::Submit.get_id(),
+            },
+        ),
+        (
+            ReceiptRewrite::FlipSiblingByte,
+            path_error(TxRootError::RootMismatch),
+        ),
+        (
+            ReceiptRewrite::FlipDataRoot,
+            path_error(TxRootError::RootMismatch),
+        ),
+        (
+            ReceiptRewrite::IncrementBlockTotal,
+            path_error(TxRootError::LastLeafEndMismatch {
+                expected: proved_total + 1,
+                actual: proved_total,
+            }),
+        ),
+        (
+            ReceiptRewrite::TruncatePath,
+            path_error(TxRootError::InvalidProofLength {
+                expected: path_len,
+                actual: path_len - 1,
+            }),
+        ),
+        (
+            ReceiptRewrite::ExtendPath,
+            path_error(TxRootError::InvalidProofLength {
+                expected: path_len,
+                actual: path_len + 1,
+            }),
+        ),
+    ]
+}
+
+/// One confirmation puts the block in the index. It is not final yet.
+async fn reject_bad_receipts(
+    nodes: &Nodes<'_>,
+    offset: &Offset,
+    sibling_id: H256,
+) -> eyre::Result<()> {
+    let confirmation = nodes.genesis.mine_block().await?;
+    nodes
+        .peer
+        .wait_until_height(confirmation.height, WAIT_SECONDS)
+        .await?;
+    nodes
+        .genesis
+        .wait_for_block_in_index(offset.height, false, WAIT_SECONDS)
+        .await?;
+    let finalized = nodes.trust.finalized_height().await?;
+    assert_eq!(finalized, derived_finalized(nodes.genesis));
+    eyre::ensure!(
+        offset.height > finalized,
+        "indexed block {} is already final at trusted height {finalized}",
+        offset.height
+    );
+    let indexed = nodes.verified(offset.tx_id).await?;
+    assert_offset(&indexed, offset, TxReceiptStatus::Pending);
+
+    let raw = nodes
+        .client
+        .get_tx_receipt(nodes.peer.get_peer_addr(), offset.tx_id, DataLedger::Submit)
+        .await?
+        .ok_or_else(|| eyre::eyre!("peer lost the later receipt"))?;
+    let path_len = raw.tx_path.0.len();
+    eyre::ensure!(
+        path_len > 16,
+        "two transactions produced a path of {path_len} bytes"
+    );
+    eyre::ensure!(
+        raw.leaf_index + 1 == raw.leaf_count,
+        "target leaf {} is not the last of {}",
+        raw.leaf_index,
+        raw.leaf_count
+    );
+    let proved_total = u64::from_be_bytes(raw.tx_path.0[8..16].try_into().unwrap());
+    let sibling = nodes
+        .client
+        .get_tx_receipt(nodes.peer.get_peer_addr(), sibling_id, DataLedger::Submit)
+        .await?
+        .ok_or_else(|| eyre::eyre!("peer has no sibling receipt"))?;
+    eyre::ensure!(
+        sibling.tx_id == sibling_id,
+        "sibling receipt is for {}, not {sibling_id}",
+        sibling.tx_id
+    );
+
+    for (rewrite, expected) in
+        rewrite_cases(sibling, sibling_id, offset.tx_id, path_len, proved_total)
+    {
+        let honest = nodes.verified(offset.tx_id).await?;
+        assert_offset(&honest, offset, TxReceiptStatus::Pending);
+        let error = nodes
+            .rewritten(offset.tx_id, rewrite)
+            .await
+            .expect_err("rewritten receipt must fail");
+        assert_eq!(verify_error(error), expected);
+    }
+
+    let honest = nodes.verified(offset.tx_id).await?;
+    assert_offset(&honest, offset, TxReceiptStatus::Pending);
+    let lied = nodes
+        .rewritten(offset.tx_id, ReceiptRewrite::StatusFinal)
+        .await?;
+    assert_offset(&lied, offset, TxReceiptStatus::Pending);
+
+    let fake_hash = H256::repeat_byte(0xab);
+    assert_ne!(fake_hash, offset.block_hash);
+    let unknown = nodes
+        .rewritten(offset.tx_id, ReceiptRewrite::BlockHash(fake_hash))
+        .await
+        .expect_err("unknown block hash must fail");
+    match unknown {
+        ReceiptClientError::BlockNotCanonical { block_hash } => assert_eq!(block_hash, fake_hash),
+        other => panic!("expected a block that is not canonical, got {other}"),
+    }
+    let honest = nodes.verified(offset.tx_id).await?;
+    assert_offset(&honest, offset, TxReceiptStatus::Pending);
+    Ok(())
+}
+
+async fn wait_for_final_status(
+    nodes: &Nodes<'_>,
+    first: &Offset,
+    second: &Offset,
+) -> eyre::Result<()> {
+    for _ in 0..30 {
+        let stored =
+            irys_domain::forkchoice_markers::stored_finalized_height(&nodes.genesis.node_ctx.db)?;
+        let derived = derived_finalized(nodes.genesis);
+        if stored >= second.height && derived >= second.height {
+            break;
+        }
+        let block = nodes.genesis.mine_block().await?;
+        nodes
+            .peer
+            .wait_until_height(block.height, WAIT_SECONDS)
+            .await?;
+    }
+    let stored =
+        irys_domain::forkchoice_markers::stored_finalized_height(&nodes.genesis.node_ctx.db)?;
+    let derived = derived_finalized(nodes.genesis);
+    eyre::ensure!(
+        stored >= second.height && derived >= second.height,
+        "finality did not reach height {}: stored {stored}, derived {derived}",
+        second.height
+    );
+    assert_eq!(nodes.trust.finalized_height().await?, derived);
+    let final_second = nodes.verified(second.tx_id).await?;
+    assert_offset(&final_second, second, TxReceiptStatus::Final);
+    let final_first = nodes.verified(first.tx_id).await?;
+    assert_offset(&final_first, first, TxReceiptStatus::Final);
+    Ok(())
+}
+
+/// Two nodes: A is trusted, B serves the receipt through a rewriting proxy.
+///
+/// The absolute offsets are computed from the parent ledger total and the
+/// posted data sizes, then kept. Later checks reuse them after the parent has
+/// left the block tree.
+#[test_log::test(tokio::test)]
+async fn slow_heavy_untrusted_receipt_is_checked_against_one_trusted_node() -> eyre::Result<()> {
+    initialize_tracing();
+    let mut config = receipt_config();
+    // Depth 3 and migration 1 leave a block in the index before it is final.
+    config.consensus.get_mut().block_tree_depth = 3;
+    let geometry = config.consensus_config().data_tree_geometry()?;
+    let chunk_size = geometry.chunk_size();
+    let user = IrysSigner::random_signer(&config.consensus_config());
+    config.fund_genesis_accounts(vec![&user]);
+
+    let genesis = IrysNodeTest::new_genesis(config)
+        .with_time_mode(TimeMode::Accelerated)
+        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
+        .await;
+    let peer = IrysNodeTest::new(genesis.testing_peer())
+        .start_with_name("PEER")
+        .await;
+    let client = IrysApiClient::default();
+    let trust = HttpTrustedChain::new(client.clone(), genesis.get_peer_addr());
+    let proxy = ReceiptProxy::start(peer.get_peer_addr()).await?;
+    assert_eq!(trust.geometry().await?, geometry);
+    let nodes = Nodes {
+        genesis: &genesis,
+        peer: &peer,
+        client: &client,
+        trust: &trust,
+        proxy: &proxy,
+    };
+
+    let chunk = |byte: u8| -> Vec<u8> { vec![byte; usize::try_from(chunk_size).unwrap()] };
+    let tx1 = genesis.create_signed_data_tx(&user, chunk(1)).await?;
+    let tx2 = genesis.create_signed_data_tx(&user, chunk(2)).await?;
+    let tx3 = genesis.create_signed_data_tx(&user, chunk(3)).await?;
+    let sizes = HashMap::from([
+        (tx1.header.id, tx1.header.data_size),
+        (tx2.header.id, tx2.header.data_size),
+        (tx3.header.id, tx3.header.data_size),
+    ]);
+
+    let first = include_first(&nodes, &tx1.header, &sizes, chunk_size).await?;
+    let (second, sibling_id) =
+        include_later(&nodes, &tx2.header, &tx3.header, &sizes, chunk_size).await?;
+    reject_bad_receipts(&nodes, &second, sibling_id).await?;
+    wait_for_final_status(&nodes, &first, &second).await?;
+
+    peer.stop().await;
+    genesis.stop().await;
+    Ok(())
+}
