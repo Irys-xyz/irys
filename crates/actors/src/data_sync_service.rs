@@ -6464,6 +6464,8 @@ mod assignment_follow_tests {
         inner: DataSyncServiceInner,
         sm_id: usize,
         assignee: IrysAddress,
+        /// API the assignee peer advertises. A dispatched fetch records it.
+        api: std::net::SocketAddr,
         held_rx: tokio::sync::mpsc::UnboundedReceiver<(UnpackedChunk, IngressReply)>,
         data_sync_rx:
             tokio::sync::mpsc::UnboundedReceiver<irys_types::Traced<DataSyncServiceMessage>>,
@@ -6538,8 +6540,10 @@ mod assignment_follow_tests {
                 }
             }
         });
+        let peer = peer_item(assignee, 19193);
+        let api = peer.address.api;
         let peer_list = PeerList::from_peers(
-            vec![peer_item(assignee, 19193)],
+            vec![peer],
             service_senders.peer_network.clone(),
             &config,
             tokio::sync::broadcast::channel(8).0,
@@ -6574,6 +6578,7 @@ mod assignment_follow_tests {
             inner,
             sm_id,
             assignee,
+            api,
             held_rx,
             data_sync_rx,
             chunks,
@@ -6611,10 +6616,7 @@ mod assignment_follow_tests {
                         storage_module_id: self.sm_id,
                         chunk_offset: offset,
                         peer_address: self.assignee,
-                        api: std::net::SocketAddr::new(
-                            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                            0,
-                        ),
+                        api: self.api,
                         chunk: irys_types::ChunkFormat::Unpacked(body),
                     }),
             )
@@ -7132,10 +7134,7 @@ mod assignment_follow_tests {
                 storage_module_id: t.sm_id,
                 chunk_offset: first[0],
                 peer_addr: t.assignee,
-                api: std::net::SocketAddr::new(
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                    0,
-                ),
+                api: t.api,
                 failure_kind: super::chunk_fetcher::ChunkFetchFailureKind::NotFound,
             })
             .await
