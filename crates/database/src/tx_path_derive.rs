@@ -164,9 +164,10 @@ pub fn ensure_offline_consensus_headers(db: &DatabaseEnv) -> eyre::Result<()> {
                 "schema V{found} contains data transactions. This binary does not read those header bytes. A read-only tool does not migrate."
             );
         }
-        if found == 5 && crate::migration::database_contains_v5_ingress_proofs(db)? {
+        // V3 and V4 use this same header layout. A proof list is the shape this binary rejects.
+        if crate::migration::database_contains_v5_ingress_proofs(db)? {
             eyre::bail!(
-                "schema V5 contains ingress proofs this binary rejects. A read-only tool does not migrate."
+                "schema V{found} contains ingress proofs this binary rejects. A read-only tool does not migrate."
             );
         }
         return Ok(());

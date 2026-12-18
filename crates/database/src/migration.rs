@@ -831,8 +831,9 @@ pub(crate) fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> ey
 /// is changed because its version 1 data cannot be verified against version 2 commitments.
 /// A V5 database with any data transaction is rejected for the same reason the stamp must not
 /// move: migration does not rewrite those header bytes, and a V6 stamp would make a reader use
-/// the current decoder on them. A V5 database with a non-empty proof list on any data ledger is
-/// likewise rejected before either changes. Every ledger is scanned because validators never
+/// the current decoder on them. A V3, V4, or V5 database with a non-empty proof list on any
+/// data ledger is likewise rejected before either changes. Those stamps share the header layout.
+/// Every ledger is scanned because validators never
 /// enforced the producer rule that only Publish ledgers carry proofs.
 pub fn ensure_db_version_compatible(
     consensus: &DatabaseEnv,
@@ -886,10 +887,11 @@ pub fn ensure_db_version_compatible(
         return Err(DatabaseMigrationError::DataTransactionsBeforeCurrentHeader.into());
     }
 
-    // V5 proofs use the incompatible V1 Compact shape. Validators never enforced
-    // the producer rule that only Publish ledgers carry proofs, so scan every ledger.
-    // Refuse before stamping consensus or clearing cache ingress rows.
-    if stored_consensus_version == Some(DatabaseVersion::V5)
+    // V3, V4, and V5 share the header layout. Proofs use the V1 Compact shape.
+    // Validators never enforced the producer rule that only Publish ledgers carry
+    // proofs, so scan every ledger. Refuse before stamping either database.
+    if stored_consensus_version
+        .is_some_and(|version| (DatabaseVersion::V3..=DatabaseVersion::V5).contains(&version))
         && database_contains_v5_ingress_proofs(consensus)?
     {
         return Err(DatabaseMigrationError::BlockHeadersWithIngressProofV1.into());
@@ -2316,6 +2318,70 @@ mod tests {
             Ok(())
         })?;
         crate::tx_path_derive::ensure_offline_consensus_headers(&empty)?;
+        Ok(())
+    }
+
+    /// V3 and V4 store the same header bytes as V5. A proof list on any ledger
+    /// is the V1 shape this binary rejects, even when the data-tx table is empty.
+    #[test]
+    fn offline_tool_refuses_v3_and_v4_ingress_proofs() -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+
+        for version in [DatabaseVersion::V3, DatabaseVersion::V4] {
+            let consensus_path = TempDirBuilder::new().build();
+            let consensus = open_or_create_db(
+                consensus_path.path(),
+                ConsensusTables::ALL,
+                DatabaseArguments::irys_testing()?,
+            )?;
+            consensus.update_eyre(|tx| {
+                crate::set_database_schema_version(tx, version)?;
+                insert_v5_header_raw(
+                    tx,
+                    H256::repeat_byte(version as u8),
+                    irys_types::DataLedger::Publish,
+                    1,
+                )?;
+                Ok(())
+            })?;
+            let err = crate::tx_path_derive::ensure_offline_consensus_headers(&consensus)
+                .expect_err("ingress proofs on the V5 header layout");
+            assert!(err.to_string().contains("ingress proofs"), "{err}");
+
+            let (cache, _cache_dir) = open_test_cache_db();
+            cache.update_eyre(|tx| {
+                crate::set_cache_database_schema_version(tx, version)?;
+                Ok(())
+            })?;
+            let error =
+                crate::migration::ensure_db_version_compatible(&consensus, &cache).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<super::DatabaseMigrationError>(),
+                Some(&super::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
+            );
+            assert_eq!(
+                crate::database_schema_version(&mut consensus.tx()?)?,
+                Some(version as u32)
+            );
+            assert_eq!(
+                crate::cache_database_schema_version(&mut cache.tx()?)?,
+                Some(version as u32)
+            );
+
+            let empty_proofs_path = TempDirBuilder::new().build();
+            let empty_proofs = open_or_create_db(
+                empty_proofs_path.path(),
+                ConsensusTables::ALL,
+                DatabaseArguments::irys_testing()?,
+            )?;
+            empty_proofs.update_eyre(|tx| {
+                crate::set_database_schema_version(tx, version)?;
+                insert_v5_header_raw(tx, H256::repeat_byte(9), irys_types::DataLedger::Publish, 0)?;
+                Ok(())
+            })?;
+            crate::tx_path_derive::ensure_offline_consensus_headers(&empty_proofs)
+                .expect("a header with no proofs is readable");
+        }
         Ok(())
     }
 
