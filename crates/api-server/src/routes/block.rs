@@ -56,21 +56,13 @@ pub async fn get_block(
             if let Some(hash) = in_block_tree {
                 break 'outer hash;
             }
-            // The height route needs the hash only. None is a missing row.
-            // A database error is not absence.
-            let hash = state
-                .db
-                .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, height))
-                .map_err(|error| {
-                    tracing::error!("block index read failed at height {height}: {error}");
-                    ApiError::Internal {
-                        err: "DB error".to_string(),
-                    }
-                })?;
-            hash.ok_or(ApiError::ErrNoId {
-                id: path.to_string(),
-                err: String::from("Invalid block height"),
-            })?
+            hash_from_migrated_index(
+                height,
+                state
+                    .db
+                    .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, height)),
+                path.as_str(),
+            )?
         }
         BlockParam::Finalized | BlockParam::Pending => {
             return Err(ApiError::NotImplemented {
@@ -80,6 +72,25 @@ pub async fn get_block(
         BlockParam::Hash(hash) => hash,
     };
     get_block_by_hash(&state, block_hash, with_poa)
+}
+
+/// The height route needs the hash only. `None` is a missing row.
+/// A database error is not absence.
+fn hash_from_migrated_index(
+    height: u64,
+    read: eyre::Result<Option<H256>>,
+    id: &str,
+) -> Result<H256, ApiError> {
+    let hash = read.map_err(|error| {
+        tracing::error!("block index read failed at height {height}: {error}");
+        ApiError::Internal {
+            err: "DB error".to_string(),
+        }
+    })?;
+    hash.ok_or(ApiError::ErrNoId {
+        id: id.to_string(),
+        err: String::from("Invalid block height"),
+    })
 }
 
 fn get_block_by_hash(
@@ -333,7 +344,30 @@ impl Display for BlockParam {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::ResponseError as _;
     use proptest::prelude::*;
+
+    #[test]
+    fn height_route_maps_a_read_error_to_500_and_a_missing_row_to_404() {
+        // Break: mapping a database error to 404. The wording of the error
+        // is not part of the decision.
+        let read_error = hash_from_migrated_index(
+            9,
+            Err(eyre::eyre!("synthetic block index read failure")),
+            "9",
+        )
+        .expect_err("a read error is not a missing row");
+        assert_eq!(read_error.status_code().as_u16(), 500);
+
+        let missing = hash_from_migrated_index(9, Ok(None), "9").expect_err("missing row");
+        assert_eq!(missing.status_code().as_u16(), 404);
+
+        let present = H256::repeat_byte(0x44);
+        assert_eq!(
+            hash_from_migrated_index(9, Ok(Some(present)), "9").expect("present row"),
+            present
+        );
+    }
 
     proptest! {
         #[test]
