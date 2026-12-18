@@ -1310,8 +1310,10 @@ impl DataSyncServiceInner {
     /// offset stays `Requested` until [`DataSyncServiceMessage::ChunkIngressed`].
     ///
     /// A body no request is waiting for (its orchestrator is gone, or the
-    /// offset was requeued) still goes to ingress, which writes it to any
-    /// module with a writeable offset. No result comes back for it.
+    /// offset was requeued) still goes to ingress when this sender is the
+    /// current endpoint for its miner. A retired endpoint is dropped. Ingress
+    /// writes a kept body to any module with a writeable offset. No result
+    /// comes back for it.
     #[tracing::instrument(level = "trace", skip_all, fields(
         chunk.storage_module_id = storage_module_id,
         chunk.offset = %chunk_offset,
@@ -1330,14 +1332,10 @@ impl DataSyncServiceInner {
             .chunk_orchestrators
             .get(&storage_module_id)
             .is_some_and(|orchestrator| orchestrator.attempt_matches(chunk_offset, attempt));
-        // An orchestrator that is gone has already released its slots. The
-        // body can still fill whatever module holds the bytes. A live
-        // orchestrator only accepts an unmatched body when this sender is
-        // still the endpoint for its own miner; a retired endpoint is dropped.
-        if !matched
-            && self.chunk_orchestrators.contains_key(&storage_module_id)
-            && !self.sender_endpoint_is_current(peer_addr, api)
-        {
+        // Every unmatched network body, including one whose orchestrator is
+        // gone, is kept only when this sender is still the endpoint for its
+        // own miner. A retired endpoint is dropped and takes no permit.
+        if !matched && !self.sender_endpoint_is_current(peer_addr, api) {
             return Ok(false);
         }
         let tracked_request = if matched {
@@ -6319,6 +6317,107 @@ mod bandwidth_manager_reconcile_tests {
         assert!(
             shared.ingress_body().await.is_none(),
             "a body from the endpoint that left must not reach ingress"
+        );
+    }
+
+    /// The module has left the ledger, so no orchestrator owns the offset.
+    /// A body still has to come from the sender's current endpoint. The
+    /// endpoint that left must not take a delivery permit.
+    #[tokio::test]
+    async fn an_unmatched_body_checks_the_sender_after_the_orchestrator_is_gone() {
+        let mut shared = SharedMining::open();
+        give_lookup_to_a(&mut shared);
+        {
+            let modules = shared.inner.storage_modules.read().unwrap();
+            let sm = modules
+                .iter()
+                .find(|module| module.id == shared.sm_id)
+                .expect("module");
+            let mut assignment = sm.partition_assignment().expect("assignment");
+            assignment.ledger_id = None;
+            assignment.slot_index = None;
+            sm.assign_partition(assignment, 0).expect("capacity");
+        }
+        shared
+            .inner
+            .handle_message(super::DataSyncServiceMessage::SyncPartitions)
+            .await
+            .expect("capacity sync");
+        assert!(
+            !shared
+                .inner
+                .chunk_orchestrators
+                .contains_key(&shared.sm_id),
+            "capacity drops the orchestrator"
+        );
+        assert_eq!(
+            manager(&shared)
+                .get(&shared.mining)
+                .expect("manager")
+                .peer_address
+                .api,
+            shared.api_a,
+            "the sender's current endpoint is A's API"
+        );
+
+        let permits = shared
+            .inner
+            .delivery
+            .ingress_permits
+            .available_permits();
+        let retired = one_valid_chunk(&shared.inner.config);
+        shared
+            .inner
+            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
+                storage_module_id: shared.sm_id,
+                chunk_offset: PartitionChunkOffset::from(0),
+                peer_address: shared.mining,
+                api: shared.api_b,
+                attempt: 1,
+                chunk: irys_types::ChunkFormat::Unpacked(retired),
+            })
+            .await
+            .expect("retired completion");
+        assert!(
+            shared.ingress_body().await.is_none(),
+            "a retired sender must not reach ingress after the orchestrator is gone"
+        );
+        assert_eq!(
+            shared
+                .inner
+                .delivery
+                .ingress_permits
+                .available_permits(),
+            permits,
+            "a retired sender must not take a delivery permit"
+        );
+
+        let current = one_valid_chunk(&shared.inner.config);
+        shared
+            .inner
+            .handle_message(super::DataSyncServiceMessage::ChunkCompleted {
+                storage_module_id: shared.sm_id,
+                chunk_offset: PartitionChunkOffset::from(0),
+                peer_address: shared.mining,
+                api: shared.api_a,
+                attempt: 2,
+                chunk: irys_types::ChunkFormat::Unpacked(current.clone()),
+            })
+            .await
+            .expect("current completion");
+        let received = shared
+            .ingress_body()
+            .await
+            .expect("the current sender still reaches ingress");
+        assert_eq!(received, current);
+        assert_eq!(
+            shared
+                .inner
+                .delivery
+                .ingress_permits
+                .available_permits(),
+            permits - 1,
+            "the current sender's body holds one delivery permit"
         );
     }
 
