@@ -2,14 +2,18 @@
 """Independent rebuild of the version 2 block hash.
 
 Written from the header-commitment design text alone. This file reads no
-crate source. It writes ``vectors/header-commitment.json``. Do not replace
-those expected hashes with values computed by the Rust crate.
+crate source. ``main`` writes ``vectors/header-commitment.json``. ``--check``
+compares that file and writes nothing. Do not replace those expected hashes
+with values computed by the Rust crate.
 """
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Optional
+
+VECTORS = Path(__file__).resolve().parents[2] / "vectors" / "header-commitment.json"
 
 
 def tagged(name: str, message: bytes) -> bytes:
@@ -44,6 +48,8 @@ def hex32(raw: bytes) -> str:
 
 
 def encode_proof(proof: dict) -> bytes:
+    if proof["version"] != 2:
+        raise ValueError(f"unsupported proof version {proof['version']}")
     signature = bytes.fromhex(proof["signature_hex"])
     if len(signature) != 65:
         raise ValueError("signature is 65 bytes")
@@ -209,6 +215,13 @@ def commitment(case: dict) -> dict:
 
 def h(byte: int) -> str:
     return (bytes([byte]) * 32).hex()
+
+
+def limb(tag: int, width: int = 32) -> str:
+    """Distinct bytes in one integer. A reversed copy is a different value."""
+    if not 0 <= tag < 251:
+        raise ValueError(tag)
+    return bytes((tag + index * 17) % 251 for index in range(width)).hex()
 
 
 def address(byte: int) -> str:
@@ -384,6 +397,99 @@ def proof_groups_header() -> dict:
     return header
 
 
+def asymmetric_header() -> dict:
+    """One distinct byte pattern per 256-bit field, including each proof scalar."""
+    proof = {
+        "version": 2,
+        "signature_hex": limb(40) + limb(41) + "1b",
+        "chunk_start": 0x01020304,
+        "chunk_end": 0x05060708,
+        "ingress_root_hex": limb(42),
+        "anchor_hex": limb(43),
+    }
+    publish = empty_ledger(0)
+    publish["tx_root_hex"] = limb(6)
+    publish["total_chunks"] = 0x010203
+    publish["required_proof_count"] = 1
+    publish["tx_ids_hex"] = [limb(7)]
+    publish["proofs"] = [[proof]]
+    submit = empty_ledger(1)
+    submit["tx_root_hex"] = limb(8)
+    submit["total_chunks"] = 0x040506
+    submit["expires"] = 0x070809
+    submit["tx_ids_hex"] = [limb(9), limb(10)]
+    header = empty_header()
+    header.update(
+        {
+            "height": 0x010203,
+            "diff_hex": limb(1),
+            "cumulative_diff_hex": limb(2),
+            "previous_cumulative_diff_hex": limb(3),
+            "last_diff_timestamp_ms": 0x010203040506,
+            "timestamp_ms": 0x0708090A0B0C,
+            "solution_hash_hex": limb(11),
+            "previous_solution_hash_hex": limb(12),
+            "last_epoch_hash_hex": limb(13),
+            "chunk_hash_hex": limb(14),
+            "previous_block_hash_hex": limb(15),
+            "evm_block_hash_hex": limb(16),
+            "miner_address_hex": limb(17, 20),
+            "reward_address_hex": limb(18, 20),
+            "reward_amount_hex": limb(19),
+            "oracle_irys_price_hex": limb(20),
+            "ema_irys_price_hex": limb(21),
+            "treasury_hex": limb(22),
+        }
+    )
+    header["poa"] = {
+        "partition_chunk_offset": 0x01020304,
+        "partition_hash_hex": limb(23),
+        "ledger_id": 0,
+        "tx_path_hex": "0102",
+        "data_path_hex": "030405",
+    }
+    header["vdf"] = {
+        "output_hex": limb(24),
+        "global_step_number": 0x0102030405,
+        "seed_hex": limb(25),
+        "next_seed_hex": limb(26),
+        "prev_output_hex": limb(27),
+        "last_step_checkpoints_hex": [limb(28), limb(29)],
+        "steps_hex": [limb(30)],
+        "vdf_difficulty": None,
+        "next_vdf_difficulty": None,
+    }
+    header["system_ledgers"] = [{"ledger_id": 1, "tx_ids_hex": [limb(31)]}]
+    header["data_ledgers"] = [publish, submit]
+    return header
+
+
+def assert_reversed_limb_changes_the_hash(case: dict) -> None:
+    original = commitment(case)["block_hash"]
+
+    def changed(edit) -> None:
+        mutated = json.loads(json.dumps(case))
+        edit(mutated)
+        if commitment(mutated)["block_hash"] == original:
+            raise SystemExit("a reversed limb did not change the block hash")
+
+    def flip_diff(mutated: dict) -> None:
+        raw = bytes.fromhex(mutated["header"]["diff_hex"])
+        if raw == raw[::-1]:
+            raise SystemExit("asymmetric diff is reversible")
+        mutated["header"]["diff_hex"] = raw[::-1].hex()
+
+    def flip_scalar(mutated: dict) -> None:
+        proof = mutated["header"]["data_ledgers"][0]["proofs"][0][0]
+        signature = bytes.fromhex(proof["signature_hex"])
+        if signature[:32] == signature[:32][::-1]:
+            raise SystemExit("asymmetric proof scalar is reversible")
+        proof["signature_hex"] = (signature[:32][::-1] + signature[32:]).hex()
+
+    changed(flip_diff)
+    changed(flip_scalar)
+
+
 def reject_other_recovery_bytes() -> None:
     """The reference hashes the recovery byte as written. Only 27 and 28 are canonical."""
     for recovery in ("00", "01", "23"):
@@ -396,30 +502,80 @@ def reject_other_recovery_bytes() -> None:
             raise SystemExit(f"recovery byte {recovery} was accepted")
 
 
-def main() -> None:
-    reject_other_recovery_bytes()
-    cases = [
+def reject_unsupported_proof_versions() -> None:
+    proof = ingress_proof("1b", 1, 2, 40, 41)
+    proof["version"] = 1
+    try:
+        encode_proof(proof)
+    except ValueError as error:
+        if "unsupported proof version" not in str(error):
+            raise
+    else:
+        raise SystemExit("proof version 1 was accepted")
+
+
+def case_inputs() -> list[dict]:
+    return [
         {"name": "empty", "chain_id": 1, "header": empty_header()},
         {"name": "chain_id", "chain_id": 2, "header": empty_header()},
         {"name": "some_zero_and_empty", "chain_id": 1, "header": some_zero_header()},
         {"name": "populated", "chain_id": 7, "header": populated_header()},
         {"name": "proof_groups", "chain_id": 7, "header": proof_groups_header()},
+        {"name": "asymmetric", "chain_id": 7, "header": asymmetric_header()},
     ]
+
+
+def built_cases() -> list[dict]:
+    reject_other_recovery_bytes()
+    reject_unsupported_proof_versions()
+    cases = case_inputs()
     for case in cases:
         case["expected"] = commitment(case)
+    asymmetric = next(case for case in cases if case["name"] == "asymmetric")
+    assert_reversed_limb_changes_the_hash(
+        {"chain_id": asymmetric["chain_id"], "header": asymmetric["header"]}
+    )
     empty_hash = cases[0]["expected"]["block_hash"]
-    chain_hash = cases[1]["expected"]["block_hash"]
-    if empty_hash == chain_hash:
+    if empty_hash == cases[1]["expected"]["block_hash"]:
         raise SystemExit("chain id did not change the block hash")
-    if cases[0]["expected"]["block_hash"] == cases[2]["expected"]["block_hash"]:
+    if empty_hash == cases[2]["expected"]["block_hash"]:
         raise SystemExit("Some(0) and Some(empty) did not change the block hash")
     if cases[3]["expected"]["block_hash"] == cases[4]["expected"]["block_hash"]:
         raise SystemExit("proof groups did not change the block hash")
-    out = Path(__file__).resolve().parents[2] / "vectors" / "header-commitment.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(cases, indent=2) + "\n", encoding="utf-8")
-    print(out)
+    if cases[4]["expected"]["block_hash"] == cases[5]["expected"]["block_hash"]:
+        raise SystemExit("asymmetric fields did not change the block hash")
+    return cases
+
+
+def check_vectors(path: Path) -> None:
+    """Compare the generator to the checked-in file. This mode writes nothing."""
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    built = built_cases()
+    if stored == built:
+        print(f"ok {path}")
+        return
+    stored_names = [case.get("name") for case in stored]
+    built_names = [case["name"] for case in built]
+    print(f"vector mismatch: stored {stored_names}, built {built_names}", file=sys.stderr)
+    by_name = {case.get("name"): case for case in stored}
+    for case in built:
+        previous = by_name.get(case["name"])
+        if previous != case:
+            print(f"differs: {case['name']}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def main() -> None:
+    cases = built_cases()
+    VECTORS.parent.mkdir(parents=True, exist_ok=True)
+    VECTORS.write_text(json.dumps(cases, indent=2) + "\n", encoding="utf-8")
+    print(VECTORS)
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--check"]:
+        check_vectors(VECTORS)
+    elif sys.argv[1:] == []:
+        main()
+    else:
+        raise SystemExit("usage: header_commitment_ref.py [--check]")

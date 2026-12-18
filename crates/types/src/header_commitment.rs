@@ -787,7 +787,7 @@ mod tests {
     }
 
     /// `tests/python/header_commitment_ref.py` writes the expected hashes from
-    /// the design text. This test only compares them.
+    /// the design text. This test reads that file and compares it.
     #[derive(serde::Deserialize)]
     struct Case {
         name: String,
@@ -887,7 +887,7 @@ mod tests {
         let cases: Vec<Case> =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read vectors"))
                 .expect("parse vectors");
-        assert_eq!(cases.len(), 5);
+        assert_eq!(cases.len(), 6);
 
         for case in cases {
             let built = vector_header(&case.header);
@@ -940,6 +940,17 @@ mod tests {
                 hex::encode(block_signature_digest(&commitment.block_hash())),
                 case.expected.signature_digest,
                 "{label} signature digest"
+            );
+            let public_header = IrysBlockHeader::V2(built.clone());
+            assert_eq!(
+                hex::encode(public_header.compute_block_hash(case.chain_id).0),
+                case.expected.block_hash,
+                "{label} public block hash"
+            );
+            assert_eq!(
+                hex::encode(public_header.signing_digest(case.chain_id)),
+                case.expected.signature_digest,
+                "{label} public signature digest"
             );
             assert_eq!(
                 hex::encode(state_hash(

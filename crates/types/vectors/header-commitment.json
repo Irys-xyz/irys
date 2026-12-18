@@ -411,5 +411,110 @@
       "block_hash": "35b99b404de7c3a27d54f5a12af77165cb0d994cccb1e39a3f49e439058197a7",
       "signature_digest": "71d865780395df817ff9eb0d500ab957a48a831a33634c36ff2482a1afc8f588"
     }
+  },
+  {
+    "name": "asymmetric",
+    "chain_id": 7,
+    "header": {
+      "height": 66051,
+      "diff_hex": "0112233445566778899aabbccddeef05162738495a6b7c8d9eafc0d1e2f3091a",
+      "cumulative_diff_hex": "02132435465768798a9bacbdcedff0061728394a5b6c7d8e9fb0c1d2e3f40a1b",
+      "previous_cumulative_diff_hex": "031425364758697a8b9cadbecfe0f10718293a4b5c6d7e8fa0b1c2d3e4f50b1c",
+      "last_diff_timestamp_ms": 1108152157446,
+      "timestamp_ms": 7731092785932,
+      "solution_hash_hex": "0b1c2d3e4f60718293a4b5c6d7e8f90f2031425364758697a8b9cadbec021324",
+      "previous_solution_hash_hex": "0c1d2e3f5061728394a5b6c7d8e9fa102132435465768798a9bacbdced031425",
+      "last_epoch_hash_hex": "0d1e2f405162738495a6b7c8d9ea00112233445566778899aabbccddee041526",
+      "chunk_hash_hex": "0e1f30415263748596a7b8c9daeb0112233445566778899aabbccddeef051627",
+      "previous_block_hash_hex": "0f2031425364758697a8b9cadbec02132435465768798a9bacbdcedff0061728",
+      "evm_block_hash_hex": "102132435465768798a9bacbdced031425364758697a8b9cadbecfe0f1071829",
+      "miner_address_hex": "112233445566778899aabbccddee041526374859",
+      "reward_address_hex": "12233445566778899aabbccddeef05162738495a",
+      "reward_amount_hex": "132435465768798a9bacbdcedff0061728394a5b6c7d8e9fb0c1d2e3f40a1b2c",
+      "oracle_irys_price_hex": "1425364758697a8b9cadbecfe0f10718293a4b5c6d7e8fa0b1c2d3e4f50b1c2d",
+      "ema_irys_price_hex": "15263748596a7b8c9daebfd0e1f208192a3b4c5d6e7f90a1b2c3d4e5f60c1d2e",
+      "treasury_hex": "162738495a6b7c8d9eafc0d1e2f3091a2b3c4d5e6f8091a2b3c4d5e6f70d1e2f",
+      "poa": {
+        "partition_chunk_offset": 16909060,
+        "partition_hash_hex": "1728394a5b6c7d8e9fb0c1d2e3f40a1b2c3d4e5f708192a3b4c5d6e7f80e1f30",
+        "ledger_id": 0,
+        "tx_path_hex": "0102",
+        "data_path_hex": "030405"
+      },
+      "vdf": {
+        "output_hex": "18293a4b5c6d7e8fa0b1c2d3e4f50b1c2d3e4f60718293a4b5c6d7e8f90f2031",
+        "global_step_number": 4328719365,
+        "seed_hex": "192a3b4c5d6e7f90a1b2c3d4e5f60c1d2e3f5061728394a5b6c7d8e9fa102132",
+        "next_seed_hex": "1a2b3c4d5e6f8091a2b3c4d5e6f70d1e2f405162738495a6b7c8d9ea00112233",
+        "prev_output_hex": "1b2c3d4e5f708192a3b4c5d6e7f80e1f30415263748596a7b8c9daeb01122334",
+        "last_step_checkpoints_hex": [
+          "1c2d3e4f60718293a4b5c6d7e8f90f2031425364758697a8b9cadbec02132435",
+          "1d2e3f5061728394a5b6c7d8e9fa102132435465768798a9bacbdced03142536"
+        ],
+        "steps_hex": [
+          "1e2f405162738495a6b7c8d9ea00112233445566778899aabbccddee04152637"
+        ],
+        "vdf_difficulty": null,
+        "next_vdf_difficulty": null
+      },
+      "system_ledgers": [
+        {
+          "ledger_id": 1,
+          "tx_ids_hex": [
+            "1f30415263748596a7b8c9daeb0112233445566778899aabbccddeef05162738"
+          ]
+        }
+      ],
+      "data_ledgers": [
+        {
+          "ledger_id": 0,
+          "tx_root_hex": "061728394a5b6c7d8e9fb0c1d2e3f40a1b2c3d4e5f708192a3b4c5d6e7f80e1f",
+          "total_chunks": 66051,
+          "expires": null,
+          "required_proof_count": 1,
+          "tx_ids_hex": [
+            "0718293a4b5c6d7e8fa0b1c2d3e4f50b1c2d3e4f60718293a4b5c6d7e8f90f20"
+          ],
+          "proofs": [
+            [
+              {
+                "version": 2,
+                "signature_hex": "28394a5b6c7d8e9fb0c1d2e3f40a1b2c3d4e5f708192a3b4c5d6e7f80e1f3041293a4b5c6d7e8fa0b1c2d3e4f50b1c2d3e4f60718293a4b5c6d7e8f90f2031421b",
+                "chunk_start": 16909060,
+                "chunk_end": 84281096,
+                "ingress_root_hex": "2a3b4c5d6e7f90a1b2c3d4e5f60c1d2e3f5061728394a5b6c7d8e9fa10213243",
+                "anchor_hex": "2b3c4d5e6f8091a2b3c4d5e6f70d1e2f405162738495a6b7c8d9ea0011223344"
+              }
+            ]
+          ]
+        },
+        {
+          "ledger_id": 1,
+          "tx_root_hex": "08192a3b4c5d6e7f90a1b2c3d4e5f60c1d2e3f5061728394a5b6c7d8e9fa1021",
+          "total_chunks": 263430,
+          "expires": 460809,
+          "required_proof_count": null,
+          "tx_ids_hex": [
+            "091a2b3c4d5e6f8091a2b3c4d5e6f70d1e2f405162738495a6b7c8d9ea001122",
+            "0a1b2c3d4e5f708192a3b4c5d6e7f80e1f30415263748596a7b8c9daeb011223"
+          ],
+          "proofs": null
+        }
+      ]
+    },
+    "expected": {
+      "chain": "8997b8e603eee886acf41f629e0897b37586e4d4cf82e3657bf781be57ca4904",
+      "state": "6a017639fdc0d862bbfcae8405222423f81e3c515d495fbf7a790ed52d273265",
+      "mining": "89bd4562a25c24588d45b590b9825fddadb84468e02c4a3fa751f2bef64b0a9e",
+      "detail": "19edc5faea65ee597319a02f319206a97b91a22c2c6a56b5d045ea3cdffacf51",
+      "system_ledgers": "7c969b3946863f5c3d436f1eac37112bafff3053337cfdf99a361d0bccddf1c3",
+      "data_ledger_hashes": [
+        "e15979fd939e68bd41e1ec542c3118b549ad97c8fa21b8958a3c8ec88dfe8ba2",
+        "38f21d3c0d0b1126d41cd7dd67bdb8ef1e95e60d92a15c0cf90f1c558e5307bf"
+      ],
+      "data_ledgers": "2563906cd100241fd41373e2f55ca817db558df02e931b9707ce8466ad8f47ff",
+      "block_hash": "4b34316e93474dd93e75afa1fb03b91dea678c744eeef7b1bd4b9247fb263698",
+      "signature_digest": "48d943d0ea2c47d2781d0ec765414da32d80b6e261eac6af3bb19bf595eab979"
+    }
   }
 ]
