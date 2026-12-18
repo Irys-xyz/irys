@@ -29,11 +29,13 @@ use crate::types::{
 ///
 /// Returns the `R_c` committed at `chunk_index` under an anchored commitment
 /// (spec §6). It does not prove that anyone holds the bytes. A path with no
-/// bytes is not a size proof (spec §9). Under a commitment derived from a
-/// claimed size, only the rightmost chunk's path fixes the chunk count, and
-/// not the exact size: every size with that count has the same path. Another
-/// chunk's path can fit several counts. Chunk 0 has the same two right
-/// siblings for 3 chunks and for 4.
+/// bytes is not a size proof (spec §9). For a fixed honest root and geometry,
+/// checking the claimed last chunk guarantees the chunk count, and not the
+/// exact size: every size with that count has the same path. Another path may
+/// leave the count ambiguous: chunk 0 with one right sibling fixes the count
+/// at two, and the same chunk with two right siblings fits both three and
+/// four. Checking the claimed last data segment is sufficient to prove the
+/// size (spec §6).
 ///
 /// `c` is `chunk_index`: the index the caller asks for, never one read from the
 /// path.

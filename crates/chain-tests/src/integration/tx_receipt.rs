@@ -667,3 +667,65 @@ async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
     node.stop().await;
     Ok(())
 }
+
+/// The second Submit inclusion has a nonzero parent total. The ledger offset
+/// is that total plus the block-relative start from the path. A route that
+/// drops the previous total cannot return this receipt.
+#[test_log::test(tokio::test)]
+async fn slow_heavy_later_block_receipt_adds_the_previous_ledger_total() -> eyre::Result<()> {
+    initialize_tracing();
+    let mut config = receipt_config();
+    let user = IrysSigner::random_signer(&config.consensus_config());
+    config.fund_genesis_accounts(vec![&user]);
+
+    let node = IrysNodeTest::new_genesis(config)
+        .with_time_mode(TimeMode::Accelerated)
+        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
+        .await;
+
+    let first_tx = node.create_signed_data_tx(&user, vec![7_u8; 64]).await?;
+    node.post_data_tx_raw(&first_tx.header).await;
+    let first_block = wait_for_ledger_block(&node, first_tx.header.id, DataLedger::Submit).await?;
+    let first_total = ledger_total(&first_block, DataLedger::Submit)?;
+    eyre::ensure!(first_total > 0, "the first inclusion adds no chunks");
+
+    let later_tx = node.create_signed_data_tx(&user, vec![9_u8; 64]).await?;
+    node.post_data_tx_raw(&later_tx.header).await;
+    let later_block = wait_for_ledger_block(&node, later_tx.header.id, DataLedger::Submit).await?;
+    eyre::ensure!(
+        later_block.height > first_block.height,
+        "the second transaction is not in a later block"
+    );
+
+    let parent = node.get_block_by_hash(&later_block.previous_block_hash)?;
+    let previous_total = ledger_total(&parent, DataLedger::Submit)?;
+    assert_eq!(previous_total, first_total);
+    assert!(previous_total > 0);
+
+    let client = IrysApiClient::default();
+    let receipt = client
+        .get_tx_receipt(node.get_peer_addr(), later_tx.header.id, DataLedger::Submit)
+        .await?
+        .ok_or_else(|| eyre::eyre!("Submit receipt is missing for the later inclusion"))?;
+    let geometry = node.node_ctx.config.data_tree_geometry();
+    assert_eq!(geometry, Geometry::TESTING);
+    let verified = verify_tx_receipt(
+        later_tx.header.id,
+        DataLedger::Submit,
+        &receipt,
+        &later_block,
+        previous_total,
+        &geometry,
+    )?;
+    let path = receipt.tx_path.as_ref();
+    eyre::ensure!(path.len() >= 16, "tx path is shorter than its header");
+    let block_start = u64::from_be_bytes(path[..8].try_into()?);
+    let proved_block_total = u64::from_be_bytes(path[8..16].try_into()?);
+    let later_total = ledger_total(&later_block, DataLedger::Submit)?;
+    assert_eq!(proved_block_total, later_total - previous_total);
+    assert_eq!(verified.block_chunk_range().start, block_start);
+    assert_eq!(verified.ledger_chunk_offset(), previous_total + block_start);
+
+    node.stop().await;
+    Ok(())
+}

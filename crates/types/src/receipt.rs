@@ -26,6 +26,7 @@ pub enum TxReceiptStatus {
     Final,
     Pending,
 }
+
 /// Proof that one data transaction is in one block data ledger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -529,7 +530,7 @@ mod tests {
     use super::*;
     use crate::{
         ConsensusConfig, DataLedger, DataTransactionHeader, DataTransactionLedger, H256List,
-        irys::IrysSigner,
+        ToBase58 as _, irys::IrysSigner,
     };
     use irys_data_tree::{Geometry, TxRootTree};
 
@@ -760,19 +761,16 @@ mod tests {
     #[test]
     fn verified_receipt_range_proves_boundary_offset_ownership() {
         let fixture = fixture_with_chunk_widths(32, &[1, 3, 2]);
-        for index in 0..fixture.txs.len() {
+        // Widths 1, 3, 2. The ranges follow from those widths, not from the verifier output.
+        let expected_ranges = [0..1, 1..4, 4..6];
+        for (index, expected_range) in expected_ranges.into_iter().enumerate() {
             let receipt = receipt_for_index(&fixture, index);
             let verified = verify_tx_receipt(&receipt, &fixture.header).unwrap();
-            let absolute_start = verified.ledger_chunk_offset;
-            let absolute_end = absolute_start
-                + (verified.block_chunk_range.end - verified.block_chunk_range.start);
-
-            assert!((absolute_start..absolute_end).contains(&absolute_start));
-            assert!((absolute_start..absolute_end).contains(&(absolute_end - 1)));
-            assert!(!(absolute_start..absolute_end).contains(&absolute_end));
-            if absolute_start > 0 {
-                assert!(!(absolute_start..absolute_end).contains(&(absolute_start - 1)));
-            }
+            assert_eq!(verified.block_chunk_range, expected_range.clone());
+            assert_eq!(
+                verified.ledger_chunk_offset,
+                TRUSTED_PREVIOUS_TOTAL_CHUNKS + expected_range.start
+            );
         }
     }
 
@@ -1240,9 +1238,19 @@ mod tests {
         let json = serde_json::to_value(&fixture.receipt).unwrap();
         assert_eq!(json.as_object().unwrap().len(), 11);
         assert_eq!(json["status"], "pending");
-        assert!(json["blockHash"].is_string());
-        assert!(json["dataRoot"].is_string());
-        assert!(json["txPath"].is_string());
+        // RPC: blockHash and dataRoot are base58. txPath is unpadded base64url.
+        assert_eq!(
+            json["blockHash"],
+            fixture.receipt.block_hash.as_bytes().to_base58()
+        );
+        assert_eq!(
+            json["dataRoot"],
+            fixture.receipt.data_root.0.as_bytes().to_base58()
+        );
+        assert_eq!(
+            json["txPath"],
+            base64_url::encode(fixture.receipt.tx_path.as_slice())
+        );
         assert!(json["leafIndex"].is_number());
         assert!(json["leafCount"].is_number());
         assert_eq!(json["leafIndex"], 0);

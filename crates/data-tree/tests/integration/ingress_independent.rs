@@ -7,9 +7,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::{verify_ingress_chunk, verify_ingress_segment};
+use super::{verify_ingress_chunk, verify_ingress_chunk_root, verify_ingress_segment};
 use irys_data_tree::{
-    DataCommitment, DataTree, Geometry, HASH_SIZE, IngressRoot, IngressTreeBuilder,
+    DataCommitment, DataRoot, DataTree, Geometry, HASH_SIZE, IngressRoot, IngressTreeBuilder,
+    signer_chunk_root,
 };
 use serde::Deserialize;
 
@@ -74,6 +75,11 @@ fn independent_ingress_vectors_match_every_field_and_opening() {
         );
 
         let signer = decode_array::<20>(&case.signer_hex, label, "signer");
+        let data_root = DataRoot::from(decode_array::<HASH_SIZE>(
+            &case.data_root_hex,
+            label,
+            "data root",
+        ));
         let commitment = DataCommitment::from(decode_array::<HASH_SIZE>(
             &case.data_commitment_hex,
             label,
@@ -120,6 +126,7 @@ fn independent_ingress_vectors_match_every_field_and_opening() {
                 label,
                 geometry,
                 &commitment,
+                &data_root,
                 case.data_size,
                 &ingress_root,
                 &signer,
@@ -141,6 +148,7 @@ fn check_opening(
     label: &str,
     geometry: Geometry,
     commitment: &DataCommitment,
+    data_root: &DataRoot,
     data_size: u64,
     ingress_root: &IngressRoot,
     signer: &[u8; 20],
@@ -190,6 +198,89 @@ fn check_opening(
         chunk_ingress_path,
     )
     .unwrap_or_else(|error| panic!("{label}: chunk opening: {error}"));
+    let opened_root = verify_ingress_chunk_root(
+        &geometry,
+        data_root,
+        data_size,
+        ingress_root,
+        signer,
+        chunk_start,
+        chunk_end,
+        opening.chunk,
+        chunk_ingress_path,
+    )
+    .unwrap_or_else(|error| panic!("{label}: ingress chunk root: {error}"));
+    let signer_root = signer_chunk_root(&geometry, signer, chunk)
+        .unwrap_or_else(|error| panic!("{label}: signer chunk root: {error}"));
+    assert_eq!(
+        opened_root, signer_root,
+        "{label}: opened signer chunk root"
+    );
+
+    let mut flipped_ingress_path = chunk_ingress_path.to_vec();
+    flipped_ingress_path[0] ^= 1;
+    assert!(
+        verify_ingress_chunk_root(
+            &geometry,
+            data_root,
+            data_size,
+            ingress_root,
+            signer,
+            chunk_start,
+            chunk_end,
+            opening.chunk,
+            &flipped_ingress_path,
+        )
+        .is_err(),
+        "{label}: ingress chunk root accepted a flipped path"
+    );
+    assert!(
+        verify_ingress_chunk_root(
+            &geometry,
+            data_root,
+            data_size,
+            ingress_root,
+            signer,
+            chunk_start,
+            chunk_end,
+            opening.chunk.wrapping_add(1),
+            chunk_ingress_path,
+        )
+        .is_err(),
+        "{label}: ingress chunk root accepted the next chunk index"
+    );
+    let mut bad_root_bytes = *data_root.as_bytes();
+    bad_root_bytes[0] ^= 1;
+    assert!(
+        verify_ingress_chunk_root(
+            &geometry,
+            &DataRoot::from(bad_root_bytes),
+            data_size,
+            ingress_root,
+            signer,
+            chunk_start,
+            chunk_end,
+            opening.chunk,
+            chunk_ingress_path,
+        )
+        .is_err(),
+        "{label}: ingress chunk root accepted a changed data root"
+    );
+    assert!(
+        verify_ingress_chunk_root(
+            &geometry,
+            data_root,
+            data_size,
+            ingress_root,
+            signer,
+            chunk_start.wrapping_add(1),
+            chunk_end,
+            opening.chunk,
+            chunk_ingress_path,
+        )
+        .is_err(),
+        "{label}: ingress chunk root accepted the next chunk start"
+    );
 
     for (path_name, flip_data_path) in [("data", true), ("ingress", false)] {
         let mut bad_data_path = data_path.clone();

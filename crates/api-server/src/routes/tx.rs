@@ -556,7 +556,7 @@ fn build_tx_receipt(
         .ok_or_else(|| ApiError::Internal {
             err: format!("inclusion block has no {ledger:?} ledger"),
         })?;
-    let (tx_root, tx_proof) = build_tx_root_proof(
+    let (tx_root, tx_proof, proved_block_total) = build_tx_root_proof(
         ledger_entry.ledger_id,
         &source.ledger_txs,
         leaf_index,
@@ -570,9 +570,8 @@ fn build_tx_receipt(
             err: String::from("rebuilt transaction root does not match the block header"),
         });
     }
-    // `build_tx_root_proof` already checked this path. Bind its block total to
-    // the header's chunk growth without walking the path again.
-    let proved_block_total = proved_block_total(&tx_proof.proof)?;
+    // `build_tx_root_proof` already checked this path and returns its block
+    // total. Bind that total to the header's chunk growth.
     let trusted_block_total = ledger_entry
         .total_chunks
         .checked_sub(source.previous_total_chunks)
@@ -605,17 +604,6 @@ fn build_tx_receipt(
         status,
     };
     Ok(receipt)
-}
-
-/// The path header is `be64(start) || be64(block_total)`. The caller has
-/// already authenticated the path, so this only reads the total.
-fn proved_block_total(proof: &[u8]) -> Result<u64, ApiError> {
-    let bytes = proof.get(8..16).ok_or_else(|| ApiError::Internal {
-        err: String::from("transaction path is shorter than its block total"),
-    })?;
-    let mut total = [0_u8; 8];
-    total.copy_from_slice(bytes);
-    Ok(u64::from_be_bytes(total))
 }
 
 struct CanonicalReceiptSource {
@@ -1955,7 +1943,7 @@ mod tests {
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let (tx_root, _) = build_tx_root_proof(
+        let (tx_root, _, _) = build_tx_root_proof(
             u32::from(DataLedger::Submit),
             std::slice::from_ref(&tx_header),
             0,
@@ -2004,7 +1992,7 @@ mod tests {
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let (tx_root, _) = build_tx_root_proof(
+        let (tx_root, _, _) = build_tx_root_proof(
             u32::from(DataLedger::Submit),
             std::slice::from_ref(&tx_header),
             0,
@@ -2321,7 +2309,7 @@ mod tests {
             },
             metadata: DataTransactionMetadata::new(),
         });
-        let (tx_root, _) = build_tx_root_proof(
+        let (tx_root, _, _) = build_tx_root_proof(
             u32::from(DataLedger::Submit),
             std::slice::from_ref(&tx_header),
             0,

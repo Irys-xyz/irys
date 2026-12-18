@@ -20261,13 +20261,16 @@ mod tests {
         let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
         assert_eq!(unpacked.len(), 4, "one tx covers the partition");
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header;
+        header.ledger_id = u32::from(DataLedger::Submit);
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            header.ledger_id,
+            std::slice::from_ref(&header),
             storage.config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 3)),
             0,
@@ -20288,20 +20291,23 @@ mod tests {
         let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
         assert_eq!(unpacked.len(), 4, "one tx covers the partition");
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header;
+        header.ledger_id = u32::from(DataLedger::Submit);
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            header.ledger_id,
+            std::slice::from_ref(&header),
             storage.config.consensus.chunk_size,
         )?;
         let tx_path = proofs[0].proof.clone();
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &tx_path,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 3)),
             0,
             DataLedger::Submit,
         )?;
-        Ok((unpacked, tx.header, tx_path))
+        Ok((unpacked, header, tx_path))
     }
 
     fn synced_packed_rows(storage: &StorageModule) -> eyre::Result<Vec<(Vec<u8>, Option<u32>)>> {
@@ -20578,13 +20584,16 @@ mod tests {
         let data = (0..chunks as u8).flat_map(|byte| vec![byte; 32]).collect();
         let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header;
+        header.ledger_id = u32::from(DataLedger::Submit);
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            header.ledger_id,
+            std::slice::from_ref(&header),
             config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, chunks - 1)),
             0,
@@ -20633,13 +20642,16 @@ mod tests {
         let data = (0..chunks as u8).flat_map(|byte| vec![byte; 32]).collect();
         let tx = signer.sign_transaction(signer.create_transaction(data, H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header;
+        header.ledger_id = u32::from(DataLedger::Submit);
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            header.ledger_id,
+            std::slice::from_ref(&header),
             config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, chunks - 1)),
             0,
@@ -24510,13 +24522,16 @@ mod tests {
         let tx =
             signer.sign_transaction(signer.create_transaction(vec![0x5A; 32], H256::zero())?)?;
         let unpacked = tx.data_chunks()?;
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header;
+        header.ledger_id = u32::from(DataLedger::Submit);
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            header.ledger_id,
+            std::slice::from_ref(&header),
             storage.config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
@@ -27894,13 +27909,16 @@ mod tests {
         let tx = signer
             .sign_transaction(signer.create_transaction(vec![0xAB; chunk_size], H256::zero())?)?;
         let replacement = tx.data_chunks()?;
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(DataLedger::Submit);
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            header.ledger_id,
+            std::slice::from_ref(&header),
             storage.config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             1,
@@ -28168,14 +28186,17 @@ mod tests {
             pattern.len(),
             unpacked.len()
         );
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(DataLedger::Submit);
         let (_, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            header.ledger_id,
+            std::slice::from_ref(&header),
             storage.config.consensus.chunk_size,
         )?;
         let last = u32::try_from(pattern.len() - 1)?;
         storage.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, last)),
             block_height,
