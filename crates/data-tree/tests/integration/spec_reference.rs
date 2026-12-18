@@ -144,6 +144,10 @@ struct TxRootCase {
     entries: Vec<TxRootEntryVector>,
     root: String,
     proofs: Vec<TxRootProofVector>,
+    #[serde(default)]
+    leaf_count: Option<u64>,
+    #[serde(default)]
+    expected_error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -722,6 +726,29 @@ fn reference_matches_tx_root_vectors() {
                 chunk_size: entry.chunk_size,
             })
             .collect();
+        if case.leaf_count.is_some() {
+            let vector = &case.proofs[0];
+            let proof = hex::decode(&vector.proof).expect("proof hex");
+            if case.expected_error.as_deref() == Some("invalid_proof_length") {
+                assert_ne!(proof.len(), 1040, "{}", case.name);
+                continue;
+            }
+            assert_eq!(proof.len(), 1040, "{}", case.name);
+            let folded = reference::tx_root_from_right_siblings(
+                &entries[0],
+                vector.start,
+                vector.end,
+                vector.block_total_chunks,
+                u32::MAX,
+                &proof[16..],
+            );
+            if case.expected_error.is_none() {
+                assert_eq!(hex_of(&folded), case.root, "{}", case.name);
+            } else {
+                assert_ne!(hex_of(&folded), case.root, "{}", case.name);
+            }
+            continue;
+        }
         assert_eq!(
             hex_of(&reference::tx_root(&entries)),
             case.root,

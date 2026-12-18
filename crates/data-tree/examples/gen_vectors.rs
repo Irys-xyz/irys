@@ -17,9 +17,10 @@ use std::process::ExitCode;
 use irys_data_tree::{
     DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, IngressTreeBuilder,
     MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree, NotedTreeDomain,
-    NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TxRootEntry, TxRootTree,
-    VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
-    ingress_range_witness, leaf, node, size_witness, verify_noted_path, verify_tx_root_path,
+    NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TreeDomainTag, TxRootEntry,
+    TxRootError, TxRootTree, VerifyError, checked_tx_chunk_count, chunk_key, chunk_leaf,
+    chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf, node, size_witness,
+    tx_entry_hash, verify_noted_path, verify_tx_root_path,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -296,7 +297,12 @@ const TX_ROOT_DESCRIPTION: &str = concat!(
     "The empty root is 32 zero bytes and has no path. ",
     "Each non-empty tree has paths for its first, middle, and last entries. ",
     "Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. ",
-    "The chunk size is 4 for every entry."
+    "The chunk size is 4 for every entry. ",
+    "One more tree uses Publish, distinct hash bytes, data sizes with a nonzero high byte, ",
+    "and prefixes within the data size. ",
+    "One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. ",
+    "Its proof is 1040 bytes. ",
+    "Two cases change that path: one sibling byte is flipped, and the path is one sibling short."
 );
 
 fn main() -> ExitCode {
@@ -755,47 +761,210 @@ fn noted_tree_cases() -> Vec<NotedTreeCase> {
 }
 
 fn tx_root_cases() -> Vec<TxRootCase> {
-    [0_usize, 1, 2, 3, 5, 8, 100]
+    let mut cases: Vec<TxRootCase> = [0_usize, 1, 2, 3, 5, 8, 100]
         .into_iter()
         .map(|entry_count| {
             let entries: Vec<TxRootEntry> = (0..entry_count).map(tx_root_entry).collect();
-            let tree = TxRootTree::from_entries(&entries).expect("vector entries are valid");
-            let mut indexes = if entry_count == 0 {
-                Vec::new()
-            } else {
-                vec![0, entry_count / 2, entry_count - 1]
-            };
-            indexes.sort_unstable();
-            indexes.dedup();
-            let proofs = indexes
-                .into_iter()
-                .map(|entry_index| {
-                    let proof = tree.proof(entry_index).expect("index is in range");
-                    let (range, block_total_chunks) = verify_tx_root_path(
-                        &tree.root(),
-                        entry_index,
-                        entries.len(),
-                        &proof,
-                        &entries[entry_index],
-                    )
-                    .expect("generated path verifies");
-                    TxRootProofVector {
-                        entry_index,
-                        start: range.start,
-                        end: range.end,
-                        block_total_chunks,
-                        proof: hex_of(proof),
-                    }
-                })
-                .collect();
-            TxRootCase {
-                name: format!("{entry_count}_entries"),
-                entries: entries.into_iter().map(Into::into).collect(),
-                root: hex_of(tree.root()),
-                proofs,
+            tx_root_tree_case(&format!("{entry_count}_entries"), entries)
+        })
+        .collect();
+    cases.push(tx_root_tree_case(
+        "publish_in_bounds",
+        publish_in_bound_entries(),
+    ));
+    let max_path = index_zero_max_count_path();
+    cases.push(max_path.honest);
+    cases.push(max_path.flipped_sibling);
+    cases.push(max_path.short_path);
+    cases
+}
+
+fn tx_root_tree_case(name: &str, entries: Vec<TxRootEntry>) -> TxRootCase {
+    let tree = TxRootTree::from_entries(&entries).expect("vector entries are valid");
+    let mut indexes = if entries.is_empty() {
+        Vec::new()
+    } else {
+        vec![0, entries.len() / 2, entries.len() - 1]
+    };
+    indexes.sort_unstable();
+    indexes.dedup();
+    let proofs = indexes
+        .into_iter()
+        .map(|entry_index| {
+            let proof = tree.proof(entry_index).expect("index is in range");
+            let (range, block_total_chunks) = verify_tx_root_path(
+                &tree.root(),
+                entry_index,
+                entries.len(),
+                &proof,
+                &entries[entry_index],
+            )
+            .expect("generated path verifies");
+            TxRootProofVector {
+                entry_index,
+                start: range.start,
+                end: range.end,
+                block_total_chunks,
+                proof: hex_of(proof),
+            }
+        })
+        .collect();
+    TxRootCase {
+        name: name.to_owned(),
+        entries: entries.into_iter().map(Into::into).collect(),
+        root: hex_of(tree.root()),
+        proofs,
+        leaf_count: None,
+        expected_error: None,
+    }
+}
+
+fn publish_in_bound_entries() -> Vec<TxRootEntry> {
+    (0..3)
+        .map(|index| {
+            // Bit 56 keeps the top byte of the u64 set. Bits 40, 48, and 56
+            // keep each size distinct and above 2^32. The +4 keeps a whole chunk.
+            let data_size = (1_u64 << 56) + (1_u64 << (40 + 8 * index)) + 4;
+            TxRootEntry {
+                ledger_id: 0,
+                tx_id: varied_hash(u8::try_from(index).expect("index fits u8")),
+                data_root: varied_hash(u8::try_from(index + 9).expect("index fits u8")),
+                data_size,
+                prefix_size: 4,
+                metadata_format: u8::try_from(index + 1).expect("index fits u8"),
+                chunk_size: 4,
             }
         })
         .collect()
+}
+
+struct MaxCountPath {
+    honest: TxRootCase,
+    flipped_sibling: TxRootCase,
+    short_path: TxRootCase,
+}
+
+fn index_zero_max_count_path() -> MaxCountPath {
+    let entry = TxRootEntry {
+        ledger_id: 0,
+        tx_id: varied_hash(4),
+        data_root: varied_hash(5),
+        data_size: (1_u64 << 40) + 4,
+        prefix_size: 4,
+        metadata_format: 1,
+        chunk_size: 4,
+    };
+    let width = checked_tx_chunk_count(entry.data_size, entry.chunk_size)
+        .expect("the max-count entry has a chunk width");
+    let start = 0_u64;
+    let end = start + width;
+    let block_total = end + (1_u64 << 40);
+    let mut siblings = Vec::with_capacity(32 * HASH_SIZE);
+    for sibling_index in 0..32 {
+        let mut sibling = [0_u8; HASH_SIZE];
+        for (byte_index, byte) in sibling.iter_mut().enumerate() {
+            *byte = u8::try_from((sibling_index * HASH_SIZE + byte_index) % 251)
+                .expect("the modulus fits u8");
+        }
+        siblings.extend_from_slice(&sibling);
+    }
+    let root = fold_index_zero_root(&entry, start, end, block_total, &siblings);
+    let mut proof = Vec::with_capacity(16 + siblings.len());
+    proof.extend_from_slice(&start.to_be_bytes());
+    proof.extend_from_slice(&block_total.to_be_bytes());
+    proof.extend_from_slice(&siblings);
+    assert_eq!(proof.len(), 1040, "index 0 at u32::MAX has 32 siblings");
+    let root_hash = NodeHash::from(root);
+    let leaf_count = usize::try_from(u32::MAX).expect("u32::MAX fits usize");
+    verify_tx_root_path(&root_hash, 0, leaf_count, &proof, &entry)
+        .expect("the folded max-count path verifies");
+
+    let mut flipped = proof.clone();
+    flipped[16] ^= 0x01;
+    let flipped_error = verify_tx_root_path(&root_hash, 0, leaf_count, &flipped, &entry)
+        .expect_err("a flipped sibling must not open the folded root");
+    assert!(
+        matches!(flipped_error, TxRootError::RootMismatch),
+        "{flipped_error}"
+    );
+
+    let short = proof[..proof.len() - HASH_SIZE].to_vec();
+    let short_error = verify_tx_root_path(&root_hash, 0, leaf_count, &short, &entry)
+        .expect_err("a short path must fail the length check");
+    assert!(
+        matches!(short_error, TxRootError::InvalidProofLength { .. }),
+        "{short_error}"
+    );
+
+    let case = |name: &str, proof: Vec<u8>, expected_error: Option<&str>| TxRootCase {
+        name: name.to_owned(),
+        entries: vec![entry.into()],
+        root: hex_of(root),
+        proofs: vec![TxRootProofVector {
+            entry_index: 0,
+            start,
+            end,
+            block_total_chunks: block_total,
+            proof: hex_of(proof),
+        }],
+        leaf_count: Some(u64::from(u32::MAX)),
+        expected_error: expected_error.map(str::to_owned),
+    };
+    MaxCountPath {
+        honest: case("index_0_of_u32_max", proof, None),
+        flipped_sibling: case(
+            "index_0_of_u32_max_flipped_sibling",
+            flipped,
+            Some("root_mismatch"),
+        ),
+        short_path: case(
+            "index_0_of_u32_max_short_path",
+            short,
+            Some("invalid_proof_length"),
+        ),
+    }
+}
+
+fn fold_index_zero_root(
+    entry: &TxRootEntry,
+    start: u64,
+    end: u64,
+    block_total: u64,
+    siblings: &[u8],
+) -> [u8; HASH_SIZE] {
+    let entry_hash = tx_entry_hash(entry);
+    let mut running = tagged_parts(
+        TreeDomainTag::TxRootLeaf,
+        &[&entry_hash, &start.to_be_bytes(), &end.to_be_bytes()],
+    );
+    for sibling in siblings.chunks_exact(HASH_SIZE) {
+        running = tagged_parts(TreeDomainTag::TxRootNode, &[&running, sibling]);
+    }
+    let count = u32::MAX.to_be_bytes();
+    let total = block_total.to_be_bytes();
+    tagged_parts(TreeDomainTag::TxRootCount, &[&running, &count, &total])
+}
+
+fn tagged_parts(tag: TreeDomainTag, parts: &[&[u8]]) -> [u8; HASH_SIZE] {
+    let tag_hash = Sha256::digest(tag.name().as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(tag_hash);
+    hasher.update(tag_hash);
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+fn varied_hash(seed: u8) -> [u8; HASH_SIZE] {
+    let mut bytes = [0_u8; HASH_SIZE];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = seed
+            .wrapping_add(u8::try_from(index).expect("hash width fits u8"))
+            .wrapping_mul(17)
+            .wrapping_add(3);
+    }
+    bytes
 }
 
 fn tx_root_entry(entry_index: usize) -> TxRootEntry {
@@ -3564,6 +3733,10 @@ struct TxRootCase {
     entries: Vec<TxRootEntryVector>,
     root: String,
     proofs: Vec<TxRootProofVector>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leaf_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_error: Option<String>,
 }
 
 #[derive(Serialize)]

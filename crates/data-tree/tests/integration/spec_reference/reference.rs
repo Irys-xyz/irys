@@ -187,6 +187,36 @@ pub(crate) fn tx_root_proof(entries: &[TxRootEntry], entry_index: usize) -> Vec<
     proof
 }
 
+/// Root of index 0 when every sibling sits on the right.
+///
+/// The siblings are the proof bytes after the 16-byte header. This does not
+/// build the other leaves. The count wrapper uses the supplied `leaf_count`.
+pub(crate) fn tx_root_from_right_siblings(
+    entry: &TxRootEntry,
+    start: u64,
+    end: u64,
+    block_total: u64,
+    leaf_count: u32,
+    siblings: &[u8],
+) -> Hash {
+    assert!(siblings.len().is_multiple_of(HASH_SIZE));
+    let entry_hash = tx_entry_hash(entry);
+    let mut message = Vec::with_capacity(48);
+    message.extend_from_slice(&entry_hash);
+    message.extend_from_slice(&start.to_be_bytes());
+    message.extend_from_slice(&end.to_be_bytes());
+    let mut running = tagged_hash(TX_ROOT_LEAF_TAG, &message);
+    for sibling in siblings.chunks_exact(HASH_SIZE) {
+        let sibling: Hash = sibling.try_into().expect("a sibling is one hash");
+        running = tx_root_node(&running, &sibling);
+    }
+    let mut count_message = Vec::with_capacity(44);
+    count_message.extend_from_slice(&running);
+    count_message.extend_from_slice(&leaf_count.to_be_bytes());
+    count_message.extend_from_slice(&block_total.to_be_bytes());
+    tagged_hash(TX_ROOT_COUNT_TAG, &count_message)
+}
+
 /// Block-relative range of one reference entry.
 pub(crate) fn tx_root_range(entries: &[TxRootEntry], entry_index: usize) -> (u64, u64, u64) {
     let leaves = tx_root_leaves(entries);
