@@ -2,8 +2,8 @@
 //! The node has chunk paths and no bytes. The holder has only the two end chunks.
 
 use irys_data_tree::{
-    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, NodeHash, SizeError,
-    TxRootEntry, TxRootError, TxRootTree, VerifyError, chunk_root_range_proof, data_commitment,
+    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, NodeHash, TxRootEntry,
+    TxRootError, TxRootTree, VerifyError, chunk_root_range_proof, data_commitment,
     segment_range_proof_from_chunk_range_part, verify_tx_root_path,
 };
 
@@ -54,6 +54,8 @@ enum Reject {
     TxPath(TxRootError),
     BlockTotal,
     Segment(VerifyError),
+    /// The segment bytes cover a different count from the one requested.
+    SegmentCount,
 }
 
 fn pattern(len: u64) -> Vec<u8> {
@@ -197,27 +199,35 @@ fn reader(trusted: &Trusted<'_>, got: &Untrusted<'_>) -> Result<(), Reject> {
     if got.entry.tx_id != *trusted.tx_id {
         return Err(Reject::TxId);
     }
+    // The entry hash does not include chunk size. The width comes from the
+    // geometry the caller trusts, not from the answer.
+    let mut entry = *got.entry;
+    entry.chunk_size = trusted.geometry.chunk_size();
     let (_range, block_total) = verify_tx_root_path(
         trusted.tx_root,
         got.index,
         got.tx_count,
         got.tx_path,
-        got.entry,
+        &entry,
     )
     .map_err(Reject::TxPath)?;
     if block_total != trusted.block_total {
         return Err(Reject::BlockTotal);
     }
-    let commitment = commitment(trusted.geometry, got.entry);
+    let commitment = commitment(trusted.geometry, &entry);
     verify_segment_range(
         trusted.geometry,
         &commitment,
-        got.entry.data_size,
+        entry.data_size,
         trusted.first,
         got.bytes,
         got.proof,
     )
     .map_err(Reject::Segment)?;
+    let derived = (got.bytes.len() as u64).div_ceil(trusted.geometry.segment_size());
+    if derived != trusted.count {
+        return Err(Reject::SegmentCount);
+    }
     // A one-segment range proof is that segment's proof.
     if trusted.count == 1 {
         let per_chunk = u64::from(trusted.geometry.segments_per_chunk());
@@ -301,6 +311,31 @@ fn check(geometry: Geometry) {
             count,
         };
         reader(&trusted, &view(&answer, bytes, &proof)).expect(name);
+        if geometry == Geometry::TESTING && first == 4 && count == 3 {
+            let short = node(&geometry, &produced.entries, &paths, &id, 4, 1);
+            let short_bytes = segments(&geometry, &bodies[TARGET], 4, 1);
+            let (start, last) = span(&geometry, 4, 1);
+            let short_proof = holder(
+                &geometry,
+                &short,
+                4,
+                1,
+                one_chunk(&geometry, &bodies[TARGET], start),
+                one_chunk(&geometry, &bodies[TARGET], last),
+            )
+            .expect("one segment");
+            assert_eq!(
+                reader(
+                    &Trusted {
+                        count: 3,
+                        ..trusted
+                    },
+                    &view(&short, short_bytes, &short_proof)
+                ),
+                Err(Reject::SegmentCount),
+                "a one-segment answer does not cover segments 4..7"
+            );
+        }
         if first == per_chunk && count == 1 {
             reject(
                 &geometry, &produced, &bodies, &trusted, &answer, bytes, &proof,
@@ -409,40 +444,32 @@ fn reject(
         ROOT_MISMATCH,
     );
 
-    // A testing upload is one mainnet segment, so a later segment is out of range.
-    // A mainnet proof is not the length testing derives for the same bytes.
-    let other_geometry = if *geometry == Geometry::TESTING {
-        Geometry::MAINNET
+    // Chunk size is not in the entry hash. The reader takes the width from the
+    // trusted geometry. Testing data is 99 bytes: one mainnet chunk, and that
+    // leaf does not match the testing transaction root. The mainnet target is
+    // 786435 bytes and starts at chunk 1 of a 9-chunk block. The testing chunk
+    // size makes its width 24577, so the path end is 24578.
+    let (other_geometry, wrong_width) = if *geometry == Geometry::TESTING {
+        (Geometry::MAINNET, Reject::TxPath(TxRootError::RootMismatch))
     } else {
-        Geometry::TESTING
+        (
+            Geometry::TESTING,
+            Reject::TxPath(TxRootError::EndPastBlockTotal {
+                end: 24_578,
+                block_total: 9,
+            }),
+        )
     };
-    let geometry_error = reader(
-        &Trusted {
-            geometry: &other_geometry,
-            ..*trusted
-        },
-        &honest,
+    assert_eq!(
+        reader(
+            &Trusted {
+                geometry: &other_geometry,
+                ..*trusted
+            },
+            &honest,
+        ),
+        Err(wrong_width)
     );
-    if *geometry == Geometry::TESTING {
-        assert_eq!(
-            geometry_error,
-            Err(Reject::Segment(VerifyError::Size(
-                SizeError::SegmentRangeOutOfRange {
-                    first_segment: trusted.first,
-                    segment_count: 1,
-                    data_segment_count: 1,
-                }
-            )))
-        );
-    } else {
-        assert_eq!(
-            geometry_error,
-            Err(Reject::Segment(VerifyError::InvalidProofLength {
-                expected: 4960,
-                actual: 292
-            }))
-        );
-    }
 }
 
 #[test]
