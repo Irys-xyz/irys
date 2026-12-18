@@ -710,9 +710,13 @@ fn chunk_range_part_segment_proof_rejects_a_wrong_end_chunk_and_a_changed_part()
         ),
         Err(VerifyError::ChunkRootMismatch)
     );
-    let mut changed = part.into_bytes();
-    changed[4] ^= 1;
-    assert!(
+    let part = part.into_bytes();
+    let items = 2 * CHUNK_ROOT_ITEM_SIZE;
+    assert!(part.len() > items);
+    assert_eq!((part.len() - items) % HASH_SIZE, 0);
+    let mut changed = part.clone();
+    changed[part.len() - HASH_SIZE] ^= 1;
+    assert_eq!(
         segment_range_proof_from_chunk_range_part(
             &geometry,
             &tree.data_commitment(),
@@ -722,8 +726,65 @@ fn chunk_range_part_segment_proof_rejects_a_wrong_end_chunk_and_a_changed_part()
             &changed,
             first_bytes,
             last_bytes,
-        )
-        .is_err()
+        ),
+        Err(VerifyError::CommitmentMismatch)
+    );
+    let mut wider = part.clone();
+    wider.push(0);
+    assert_eq!(
+        segment_range_proof_from_chunk_range_part(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            first,
+            count,
+            &wider,
+            first_bytes,
+            last_bytes,
+        ),
+        Err(VerifyError::InvalidProofLength {
+            expected: part.len(),
+            actual: wider.len(),
+        })
+    );
+}
+
+/// A one-chunk range takes that chunk's bytes twice. Equal length is not enough.
+#[test]
+fn chunk_range_part_rejects_unequal_end_slices_of_one_chunk() {
+    let geometry = Geometry::TESTING;
+    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let (first, count) = (0_u64, 4_u64);
+    let (first_bytes, last_bytes) = range_chunk_bytes(&geometry, &data, first, count);
+    assert_eq!(first_bytes, last_bytes);
+    let part = tree.chunk_root_range_proof(0, 1).unwrap();
+    segment_range_proof_from_chunk_range_part(
+        &geometry,
+        &tree.data_commitment(),
+        tree.data_size(),
+        first,
+        count,
+        &part,
+        first_bytes,
+        last_bytes,
+    )
+    .expect("equal end slices");
+    let mut other = last_bytes.to_vec();
+    other[0] ^= 1;
+    assert_eq!(other.len(), last_bytes.len());
+    assert_eq!(
+        segment_range_proof_from_chunk_range_part(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            first,
+            count,
+            &part,
+            first_bytes,
+            &other,
+        ),
+        Err(VerifyError::ChunkRootMismatch)
     );
 }
 
