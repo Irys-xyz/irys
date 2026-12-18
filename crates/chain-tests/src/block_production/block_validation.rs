@@ -13,12 +13,13 @@ use irys_chain::IrysNodeCtx;
 use irys_domain::{EmaSnapshot, EpochSnapshot, StakeEntry};
 use irys_types::DataRoot;
 use irys_types::{
-    Base64, BoundedFee, CommitmentStatus, CommitmentTransaction, Compact as _, Config,
+    Base64, BlockBody, BoundedFee, CommitmentStatus, CommitmentTransaction, Compact as _, Config,
     ConsensusOptions, DataLedger, DataTransactionHeader, DataTransactionLedger, H256, H256List,
     IngressProofsList, IngressRoot, IrysBlockHeader, IrysTransactionCommon as _, NodeConfig,
     SealedBlock, SystemLedger, SystemTransactionLedger, U256, UnixTimestampMs,
     VersionDiscriminant as _,
     ingress::{IngressProof, generate_ingress_proof_from_root},
+    irys::IrysSigner,
 };
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -197,6 +198,138 @@ async fn canonical_header_rules_reject_through_prevalidation() -> Result<()> {
 
     ctx.stop().await;
     Ok(())
+}
+
+/// Activation block E stays version 1. Its child is version 2. A reseal that
+/// swaps those versions still seals, and prevalidation reports the version.
+#[test_log::test(tokio::test)]
+async fn prevalidation_rejects_a_resealed_wrong_header_version() -> Result<()> {
+    let mut config = NodeConfig::testing_with_epochs(4);
+    {
+        let consensus = config.consensus.get_mut();
+        consensus.entropy_packing_iterations = 1;
+        let activation = super::partition_resize::activation_after_genesis(consensus);
+        let fission = consensus
+            .hardforks
+            .fission
+            .as_mut()
+            .expect("testing schedules fission");
+        // Keep the testing geometry. Only the activation time moves, so E is
+        // the first epoch block after genesis.
+        fission.activation_timestamp = activation;
+        fission.entropy_packing_iterations = 1;
+    }
+
+    let node = IrysNodeTest::new_genesis(config.clone())
+        .start_and_wait_for_packing("VERSION", 60)
+        .await;
+    node.mine_blocks(5).await?;
+
+    let epoch_block = node.get_block_by_height(4).await?;
+    let child = node.get_block_by_height(5).await?;
+    assert_eq!(epoch_block.version(), 1);
+    assert_eq!(child.version(), 2);
+    assert!(header_has_no_txs(&epoch_block));
+    assert!(header_has_no_txs(&child));
+
+    let chain_id = node.node_ctx.config.consensus.chain_id;
+    let signer = config.signer();
+    let epoch_as_v2 = reseal_as_version(&signer, epoch_block, 2, chain_id)?;
+    let child_as_v1 = reseal_as_version(&signer, child, 1, chain_id)?;
+
+    let epoch_parent = node.get_block_by_height(3).await?;
+    let child_parent = node.get_block_by_height(4).await?;
+    assert_eq!(
+        prevalidate_against(&node, &epoch_as_v2, &epoch_parent).await,
+        Err(PreValidationError::BlockHeaderVersionMismatch {
+            expected: 1,
+            got: 2,
+        })
+    );
+    assert_eq!(
+        prevalidate_against(&node, &child_as_v1, &child_parent).await,
+        Err(PreValidationError::BlockHeaderVersionMismatch {
+            expected: 2,
+            got: 1,
+        })
+    );
+
+    node.stop().await;
+    Ok(())
+}
+
+fn header_has_no_txs(header: &IrysBlockHeader) -> bool {
+    header
+        .data_ledgers
+        .iter()
+        .all(|ledger| ledger.tx_ids.is_empty())
+        && header
+            .system_ledgers
+            .iter()
+            .all(|ledger| ledger.tx_ids.is_empty())
+}
+
+/// Re-sign `header` as `version`. Version 2 canonical field rules run before
+/// the version check, so a version 1 capacity id or a set VDF difficulty would
+/// hide the mismatch. Clear only those fields.
+fn reseal_as_version(
+    signer: &IrysSigner,
+    header: IrysBlockHeader,
+    version: u8,
+    chain_id: u64,
+) -> Result<SealedBlock> {
+    let mut inner = match header {
+        IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => inner,
+    };
+    if version == 2 {
+        if inner.poa.ledger_id.is_some() && !inner.poa.is_data_poa() {
+            inner.poa.ledger_id = None;
+        }
+        inner.vdf_limiter_info.vdf_difficulty = None;
+        inner.vdf_limiter_info.next_vdf_difficulty = None;
+        inner
+            .system_ledgers
+            .retain(|ledger| !ledger.tx_ids.is_empty());
+    }
+    let mut header = if version == 2 {
+        IrysBlockHeader::V2(inner)
+    } else {
+        IrysBlockHeader::V1(inner)
+    };
+    signer.sign_block_header(&mut header)?;
+    let body = BlockBody {
+        block_hash: header.block_hash,
+        ..BlockBody::default()
+    };
+    Ok(SealedBlock::new(header, body, chain_id)?)
+}
+
+async fn prevalidate_against(
+    node: &IrysNodeTest<IrysNodeCtx>,
+    block: &SealedBlock,
+    parent: &IrysBlockHeader,
+) -> Result<(), PreValidationError> {
+    let (epoch, ema) = {
+        let read = node.node_ctx.block_tree_guard.read();
+        (
+            read.get_epoch_snapshot(&parent.block_hash)
+                .expect("parent epoch snapshot"),
+            read.get_ema_snapshot(&parent.block_hash)
+                .expect("parent ema snapshot"),
+        )
+    };
+    let pool = Arc::new(irys_vdf::build_verification_pool(&node.node_ctx.config.vdf));
+    prevalidate_block(
+        block,
+        parent,
+        epoch,
+        node.node_ctx.config.clone(),
+        pool,
+        node.node_ctx.reward_curve.clone(),
+        &ema,
+    )
+    .await
+    .map(|_| ())
 }
 
 #[test_log::test(tokio::test)]
