@@ -82,7 +82,7 @@ const FIXED_NEGATIVE_CASES: usize = 23;
 const NOTED_TREE_CASES: usize = 17;
 /// Plain transaction-tree shapes in the shared corpus, plus the Publish tree,
 /// the 32-sibling max-count path, and its two rejected paths.
-const TX_ROOT_CASES: usize = 11;
+const TX_ROOT_CASES: usize = 12;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -306,6 +306,12 @@ fn shared_vectors_match_the_crate_and_spec() {
     check_tx_root(&tx_root);
 }
 
+#[test]
+fn tx_root_vectors_keep_full_integers() {
+    let file: VectorFile<TxRootCase> = read_json("tx_root.json");
+    check_tx_root(&file);
+}
+
 fn check_tx_root(file: &VectorFile<TxRootCase>) {
     assert_eq!(
         file.description,
@@ -320,7 +326,8 @@ fn check_tx_root(file: &VectorFile<TxRootCase>) {
             "and prefixes within the data size. ",
             "One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. ",
             "Its proof is 1040 bytes. ",
-            "Two cases change that path: one sibling byte is flipped, and the path is one sibling short."
+            "Two cases change that path: one sibling byte is flipped, and the path is one sibling short. ",
+            "One tree uses a prefix above 2^32. Its low bits do not survive a binary64 parse."
         )
     );
     let expected_indexes: &[(&str, &[usize])] = &[
@@ -335,6 +342,7 @@ fn check_tx_root(file: &VectorFile<TxRootCase>) {
         ("index_0_of_u32_max", &[0]),
         ("index_0_of_u32_max_flipped_sibling", &[0]),
         ("index_0_of_u32_max_short_path", &[0]),
+        ("prefix_above_u32", &[0]),
     ];
     assert_eq!(file.cases.len(), expected_indexes.len());
     for (case, (name, indexes)) in file.cases.iter().zip(expected_indexes) {
@@ -350,12 +358,22 @@ fn check_tx_root(file: &VectorFile<TxRootCase>) {
         let entries: Vec<TxRootEntry> =
             case.entries.iter().map(TxRootEntryVector::decode).collect();
         if case.name == "publish_in_bounds" {
-            assert!(entries.iter().all(|entry| {
+            assert!(entries.iter().enumerate().all(|(index, entry)| {
+                let index = u64::try_from(index).expect("index fits");
+                let data_size = (1_u64 << 56) + (1_u64 << (40 + 8 * index)) + 4;
                 entry.ledger_id == 0
+                    && entry.data_size == data_size
+                    && entry.data_size != (entry.data_size as f64 as u64)
                     && entry.prefix_size <= entry.data_size
                     && entry.data_size.to_be_bytes()[0] != 0
                     && entry.tx_id.iter().any(|byte| *byte != entry.tx_id[0])
             }));
+        }
+        if case.name == "prefix_above_u32" {
+            let prefix = entries[0].prefix_size;
+            assert!(prefix > u64::from(u32::MAX));
+            assert_eq!(prefix, (1_u64 << 56) + 4);
+            assert_ne!(prefix, prefix as f64 as u64);
         }
         if let Some(expected_error) = &case.expected_error {
             let leaf_count = usize::try_from(case.leaf_count.expect("a rejected path names N"))

@@ -302,7 +302,8 @@ const TX_ROOT_DESCRIPTION: &str = concat!(
     "and prefixes within the data size. ",
     "One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. ",
     "Its proof is 1040 bytes. ",
-    "Two cases change that path: one sibling byte is flipped, and the path is one sibling short."
+    "Two cases change that path: one sibling byte is flipped, and the path is one sibling short. ",
+    "One tree uses a prefix above 2^32. Its low bits do not survive a binary64 parse."
 );
 
 fn main() -> ExitCode {
@@ -776,6 +777,10 @@ fn tx_root_cases() -> Vec<TxRootCase> {
     cases.push(max_path.honest);
     cases.push(max_path.flipped_sibling);
     cases.push(max_path.short_path);
+    cases.push(tx_root_tree_case(
+        "prefix_above_u32",
+        vec![prefix_above_u32_entry()],
+    ));
     cases
 }
 
@@ -824,7 +829,8 @@ fn publish_in_bound_entries() -> Vec<TxRootEntry> {
         .map(|index| {
             // Bit 56 keeps the top byte of the u64 set. Bits 40, 48, and 56
             // keep each size distinct and above 2^32. The +4 keeps a whole chunk.
-            let data_size = (1_u64 << 56) + (1_u64 << (40 + 8 * index)) + 4;
+            // Write and parse this as an integer. Binary64 drops the low bits.
+            let data_size = lossless_integer((1_u64 << 56) + (1_u64 << (40 + 8 * index)) + 4);
             TxRootEntry {
                 ledger_id: 0,
                 tx_id: varied_hash(u8::try_from(index).expect("index fits u8")),
@@ -965,6 +971,29 @@ fn varied_hash(seed: u8) -> [u8; HASH_SIZE] {
             .wrapping_add(3);
     }
     bytes
+}
+
+/// A value whose low bits a binary64 parse would drop.
+fn lossless_integer(value: u64) -> u64 {
+    assert_ne!(
+        value, value as f64 as u64,
+        "parse this integer from its decimal text; binary64 drops low bits"
+    );
+    value
+}
+
+fn prefix_above_u32_entry() -> TxRootEntry {
+    let prefix_size = lossless_integer((1_u64 << 56) + 4);
+    assert!(prefix_size > u64::from(u32::MAX));
+    TxRootEntry {
+        ledger_id: 0,
+        tx_id: varied_hash(7),
+        data_root: varied_hash(8),
+        data_size: 4,
+        prefix_size,
+        metadata_format: 1,
+        chunk_size: 4,
+    }
 }
 
 fn tx_root_entry(entry_index: usize) -> TxRootEntry {

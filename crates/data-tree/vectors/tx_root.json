@@ -1,5 +1,5 @@
 {
-  "description": "Plain RFC 9162 transaction roots and leaf-to-root paths (spec §10, §13.5). Trees have 0, 1, 2, 3, 5, 8, and 100 entries. The empty root is 32 zero bytes and has no path. Each non-empty tree has paths for its first, middle, and last entries. Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. The chunk size is 4 for every entry. One more tree uses Publish, distinct hash bytes, data sizes with a nonzero high byte, and prefixes within the data size. One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. Its proof is 1040 bytes. Two cases change that path: one sibling byte is flipped, and the path is one sibling short.",
+  "description": "Plain RFC 9162 transaction roots and leaf-to-root paths (spec §10, §13.5). Trees have 0, 1, 2, 3, 5, 8, and 100 entries. The empty root is 32 zero bytes and has no path. Each non-empty tree has paths for its first, middle, and last entries. Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. The chunk size is 4 for every entry. One more tree uses Publish, distinct hash bytes, data sizes with a nonzero high byte, and prefixes within the data size. One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. Its proof is 1040 bytes. Two cases change that path: one sibling byte is flipped, and the path is one sibling short. One tree uses a prefix above 2^32. Its low bits do not survive a binary64 parse.",
   "cases": [
     {
       "name": "0_entries",
@@ -1363,6 +1363,30 @@
       ],
       "leaf_count": 4294967295,
       "expected_error": "invalid_proof_length"
+    },
+    {
+      "name": "prefix_above_u32",
+      "entries": [
+        {
+          "ledger_id": 0,
+          "tx_id": "7a8b9cadbecfe0f102132435465768798a9bacbdcedff0011223344556677889",
+          "data_root": "8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899a",
+          "data_size": 4,
+          "prefix_size": 72057594037927940,
+          "metadata_format": 1,
+          "chunk_size": 4
+        }
+      ],
+      "root": "dbde93801009c917c484ab75d5ec1bca0242934fa7d490b79d3a3beab04b860f",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 1,
+          "proof": "00000000000000000000000000000001"
+        }
+      ]
     }
   ]
 }
