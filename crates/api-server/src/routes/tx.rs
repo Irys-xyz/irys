@@ -1313,7 +1313,7 @@ mod tests {
         assert_api_error(
             &error,
             StatusCode::BAD_REQUEST,
-            "this node holds this range in its chunk cache and serves at most 16 such chunks per request, so ask for a shorter range",
+            "a request can read at most 16 chunks from the chunk cache; ask for a shorter range",
         );
         let retry =
             map_chunk_path_lookup_error(eyre::Report::from(irys_domain::PlacementSearchIncomplete));

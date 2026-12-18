@@ -234,9 +234,10 @@ stored chunk paths. It does not read `chunks.dat` and it does not unpack. A
 cache row may include a chunk body. That body is decoded with the row and is
 not used.
 
-If more than 16 chunks in the range are not in a storage module, the node does
-not read the chunk cache. The request is refused with 400 and the message
-`this node holds this range in its chunk cache and serves at most 16 such chunks per request, so ask for a shorter range`.
+If more than 16 chunks in the range would be read from the chunk cache, the
+node does not read it. A chunk a storage module failed to read counts. The
+request is refused with 400 and the message
+`a request can read at most 16 chunks from the chunk cache; ask for a shorter range`.
 Ask for a shorter range. A range of 16 or fewer of those chunks is served. A
 range whose paths are in storage modules can still be 256 chunks.
 
@@ -279,7 +280,7 @@ separate read and check them against `dataRoot` with their data paths.
   inverted (`chunk range is empty`). The range is longer than 256 chunks
   (`chunk range is longer than 256 chunks`). More than 16 chunks would be read
   from the chunk cache
-  (`this node holds this range in its chunk cache and serves at most 16 such chunks per request, so ask for a shorter range`).
+  (`a request can read at most 16 chunks from the chunk cache; ask for a shorter range`).
   The node checks the range length before it builds the transaction part. The
   cache limit is checked after the storage-module reads.
 - `404`: The transaction is unknown, is not in the requested ledger, or its

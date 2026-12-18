@@ -202,11 +202,12 @@ const PLACEMENT_ROW_PAGE: usize = 32;
 /// [`MAX_CHUNK_RECEIPT_CHUNKS`].
 pub const MAX_CACHED_CHUNK_RECEIPT_CHUNKS: u32 = 16;
 
-/// More than [`MAX_CACHED_CHUNK_RECEIPT_CHUNKS`] chunks are still missing
-/// after the storage modules are read. The chunk cache was not read.
+/// More than [`MAX_CACHED_CHUNK_RECEIPT_CHUNKS`] chunks would be read from
+/// the chunk cache. The cache was not read. A module error counts: that slot
+/// is still read from the cache.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "this node holds this range in its chunk cache and serves at most {MAX_CACHED_CHUNK_RECEIPT_CHUNKS} such chunks per request, so ask for a shorter range"
+    "a request can read at most {MAX_CACHED_CHUNK_RECEIPT_CHUNKS} chunks from the chunk cache; ask for a shorter range"
 )]
 pub struct CachedChunkReceiptLimit;
 
@@ -824,8 +825,9 @@ impl ChunkProvider {
     /// path and no source failed for it. An error when each chunk with no path
     /// had a failed source, when the range is empty or longer than
     /// [`MAX_CHUNK_RECEIPT_CHUNKS`], or when more than
-    /// [`MAX_CACHED_CHUNK_RECEIPT_CHUNKS`] chunks are still missing after the
-    /// modules are read ([`CachedChunkReceiptLimit`]), or when the placement
+    /// [`MAX_CACHED_CHUNK_RECEIPT_CHUNKS`] chunks would be read from the chunk
+    /// cache, including a slot a module failed to read
+    /// ([`CachedChunkReceiptLimit`]), or when the placement
     /// search stops early and a hole remains ([`PlacementSearchIncomplete`]).
     pub fn get_stored_chunk_paths(
         &self,
@@ -876,9 +878,9 @@ impl ChunkProvider {
                 );
             }
         });
-        // The cache row decodes the chunk body. Slots with no path and no
-        // error are the ones that must come from the cache.
-        if missing_path_slots(&slots) > MAX_CACHED_CHUNK_RECEIPT_CHUNKS {
+        // The cache row decodes the chunk body. Every slot without a path is
+        // read, including one a module failed to read.
+        if cache_read_slots(&slots) > MAX_CACHED_CHUNK_RECEIPT_CHUNKS {
             return Err(CachedChunkReceiptLimit.into());
         }
         if !path_slots_full(&slots) {
@@ -1106,12 +1108,12 @@ fn path_slots_full(slots: &[PathSlot]) -> bool {
     slots.iter().all(|slot| matches!(slot, PathSlot::Found(_)))
 }
 
-/// Slots with no path and no failed source.
-fn missing_path_slots(slots: &[PathSlot]) -> u32 {
+/// Slots the cache fill would read. A module error still reads the cache.
+fn cache_read_slots(slots: &[PathSlot]) -> u32 {
     u32::try_from(
         slots
             .iter()
-            .filter(|slot| matches!(slot, PathSlot::Missing))
+            .filter(|slot| !matches!(slot, PathSlot::Found(_)))
             .count(),
     )
     .unwrap_or(u32::MAX)
@@ -3810,7 +3812,38 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "this node holds this range in its chunk cache and serves at most 16 such chunks per request, so ask for a shorter range"
+            "a request can read at most 16 chunks from the chunk cache; ask for a shorter range"
+        );
+        assert_eq!(take_cache_path_rows_read(), 0, "the cache was read");
+        Ok(())
+    }
+
+    /// 17 chunks failed in the module and their paths are in the cache.
+    /// The lookup refuses them and does not decode a cache row.
+    #[test]
+    fn stored_chunk_paths_refuse_seventeen_blocked_slots_without_reading_the_cache()
+    -> eyre::Result<()> {
+        let _clear = ClearIndexFault;
+        let (tmp, config) = opened_span("stored-paths-blocked-cap", 32);
+        let tx = tx_of_chunks(&config, 17);
+        let sm = assigned(&config, 0, 0, "hdd0", 32);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_bodies(&db, &config, &tx);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, vec![Arc::new(sm)], db);
+        set_data_root_index_faults(1);
+        let _ = take_cache_path_rows_read();
+
+        let error = match provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 17) {
+            Err(error) => error,
+            Ok(paths) => panic!(
+                "17 blocked chunks were served ({})",
+                paths.map(|paths| paths.len()).unwrap_or(0)
+            ),
+        };
+        assert_eq!(
+            error.to_string(),
+            "a request can read at most 16 chunks from the chunk cache; ask for a shorter range"
         );
         assert_eq!(take_cache_path_rows_read(), 0, "the cache was read");
         Ok(())
