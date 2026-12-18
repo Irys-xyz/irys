@@ -1650,6 +1650,62 @@ mod tests {
         );
     }
 
+    /// A mining-key change drops the persistent row. Flush deletes it. Staking
+    /// the new key writes that key back.
+    #[test]
+    async fn flush_replaces_a_persistent_row_when_the_mining_key_changes() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        let temp_dir = TempDirBuilder::new().build();
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let harness = TestHarness::new(temp_dir.path(), config);
+        let peer_list = harness.peer_list();
+        let (old_mining, mut peer) = create_test_peer(
+            "0x1111111111111111111111111111111111111111",
+            8080,
+            true,
+            None,
+        );
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer.clone(), true);
+        harness.inner.flush().await.expect("flush");
+
+        let db = harness.inner.state.lock().await.db.clone();
+        let stored_mining = || {
+            db.view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.mining_address
+                }))
+            })
+            .expect("read peer row")
+        };
+        assert_eq!(stored_mining(), Some(Some(old_mining)));
+
+        let new_mining = IrysAddress::from([9_u8; 20]);
+        peer.mining_address = new_mining;
+        peer_list.add_or_update_peer(peer.clone(), false);
+        harness
+            .inner
+            .flush()
+            .await
+            .expect("flush after the key change");
+        assert_eq!(
+            stored_mining(),
+            None,
+            "flush deletes the persistent row while the new key is unstaked"
+        );
+
+        peer_list.add_or_update_peer(peer, true);
+        harness.inner.flush().await.expect("flush after the stake");
+        assert_eq!(
+            stored_mining(),
+            Some(Some(new_mining)),
+            "flush stores the staked key"
+        );
+    }
+
     #[test]
     async fn flush_deletes_v1_row_orphaned_when_loading_the_same_gossip_socket() {
         use irys_database::reth_db::transaction::DbTx as _;

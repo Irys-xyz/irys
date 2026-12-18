@@ -1565,10 +1565,41 @@ impl PeerListDataInner {
 
         self.evict_duplicate_identities(gossip_addr, peer_id);
 
-        let in_persistent = self.persistent_peers_cache.contains_key(&peer_id);
-        let in_purgatory = self.unstaked_peer_purgatory.contains(&peer_id);
+        let mut in_persistent = self.persistent_peers_cache.contains_key(&peer_id);
+        let mut in_purgatory = self.unstaked_peer_purgatory.contains(&peer_id);
+        let was_persistent = in_persistent;
+        let mining_address_changed = self
+            .persistent_peers_cache
+            .get(&peer_id)
+            .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id))
+            .is_some_and(|existing| existing.mining_address != mining_addr);
 
-        if is_staked || in_persistent {
+        // The handshake does not prove the peer id, so a mining-key change
+        // does not keep this row's persistent status. The row returns to the
+        // persistent cache only when the new key is staked, on the same path
+        // as a new staked peer. A same-key update keeps the cache it is in.
+        if mining_address_changed && was_persistent {
+            if let Some(existing) = self.persistent_peers_cache.remove(&peer_id) {
+                if let Some((evicted_id, evicted)) =
+                    self.unstaked_peer_purgatory.push(peer_id, existing)
+                    && evicted_id != peer_id
+                {
+                    self.unlink_peer_lookups(evicted_id, &evicted);
+                }
+            }
+            in_persistent = false;
+            in_purgatory = self.unstaked_peer_purgatory.contains(&peer_id);
+        }
+
+        if mining_address_changed {
+            if is_staked {
+                // Staking the new key stores the row again. Cancel a delete
+                // staged for the previous persistent row.
+                self.pending_db_removals.remove(&peer_id);
+            } else if was_persistent {
+                self.pending_db_removals.insert(peer_id);
+            }
+        } else if is_staked || was_persistent {
             // A removal staged earlier must not delete the row of a peer that is back.
             self.pending_db_removals.remove(&peer_id);
         }
@@ -2811,6 +2842,147 @@ mod tests {
             inner.peer_id_to_miner_addr_map.get(&peer_id),
             Some(&new_mining_addr)
         );
+    }
+
+    /// A later handshake uses a new mining key and the same peer id. The row
+    /// stays, without the persistent status of the previous key, until that
+    /// new key is staked.
+    #[test]
+    fn mining_key_change_on_an_existing_row_drops_persistent_status() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (old_mining_addr, peer_id, peer) = create_test_peer(1);
+        peer_list.add_or_update_peer(peer.clone(), true);
+
+        let new_mining_addr = IrysAddress::from([9_u8; 20]);
+        let mut updated = peer.clone();
+        updated.mining_address = new_mining_addr;
+        peer_list.add_or_update_peer(updated.clone(), false);
+
+        let stored = peer_list.peer_by_id(&peer_id).expect("the row is kept");
+        assert_eq!(stored.mining_address, new_mining_addr);
+        assert!(
+            peer_list.temporary_peers().contains(&peer_id),
+            "the row is in the unstaked purgatory"
+        );
+        assert!(
+            !peer_list.persistable_peers().contains_key(&peer_id),
+            "the previous persistent status does not carry over"
+        );
+        assert!(peer_list.peer_by_mining_address(&old_mining_addr).is_none());
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&new_mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(peer_id)
+        );
+        assert!(
+            peer_list.read().pending_db_removals.contains(&peer_id),
+            "the old persistent row is staged for deletion"
+        );
+
+        peer_list.add_or_update_peer(updated, true);
+
+        assert!(
+            !peer_list.temporary_peers().contains(&peer_id),
+            "staking the new key leaves purgatory"
+        );
+        assert_eq!(
+            peer_list
+                .persistable_peers()
+                .get(&peer_id)
+                .map(|peer| peer.mining_address),
+            Some(new_mining_addr),
+            "the new key is stored on the same path as a new staked peer"
+        );
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&new_mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(peer_id)
+        );
+        assert!(
+            !peer_list.read().pending_db_removals.contains(&peer_id),
+            "the stake cancels the staged delete so flush keeps the row"
+        );
+    }
+
+    /// An existing persistent row receives a handshake for a mining key that
+    /// is not staked. The row remains, and it is not persistent.
+    #[test]
+    fn unstaked_mining_key_on_a_persistent_row_is_not_persistent() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (old_mining_addr, peer_id, peer) = create_test_peer(1);
+        peer_list.add_or_update_peer(peer.clone(), true);
+
+        let unstaked_key = IrysAddress::from([8_u8; 20]);
+        let mut updated = peer;
+        updated.mining_address = unstaked_key;
+        peer_list.add_or_update_peer(updated, false);
+
+        assert_eq!(
+            peer_list
+                .peer_by_id(&peer_id)
+                .map(|peer| peer.mining_address),
+            Some(unstaked_key)
+        );
+        assert!(peer_list.temporary_peers().contains(&peer_id));
+        assert!(
+            !peer_list.persistable_peers().contains_key(&peer_id),
+            "an unstaked key has no persistent row"
+        );
+        assert!(
+            peer_list
+                .persistable_peers()
+                .values()
+                .all(|peer| peer.mining_address != unstaked_key)
+        );
+        assert!(peer_list.peer_by_mining_address(&old_mining_addr).is_none());
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&unstaked_key)
+                .map(|peer| peer.peer_id),
+            Some(peer_id)
+        );
+        assert!(peer_list.read().pending_db_removals.contains(&peer_id));
+    }
+
+    /// The mining key is unchanged, so a socket move keeps the persistent row.
+    #[test]
+    fn same_mining_key_socket_move_stays_persistent() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining_addr, peer_id, peer) = create_test_peer(1);
+        let old_api = peer.address.api;
+        peer_list.add_or_update_peer(peer.clone(), true);
+
+        let mut moved = peer;
+        moved.address.gossip.set_port(18_009);
+        moved.address.api.set_port(18_080);
+        moved.last_seen = moved.last_seen.saturating_add(HANDSHAKE_COOLDOWN + 1);
+        peer_list.add_or_update_peer(moved.clone(), false);
+
+        let stored = peer_list.peer_by_id(&peer_id).expect("the row is kept");
+        assert_eq!(stored.mining_address, mining_addr);
+        assert_eq!(stored.address.gossip.port(), 18_009);
+        assert_eq!(stored.address.api.port(), 18_080);
+        assert!(peer_list.persistable_peers().contains_key(&peer_id));
+        assert!(!peer_list.temporary_peers().contains(&peer_id));
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&mining_addr)
+                .map(|peer| peer.peer_id),
+            Some(peer_id)
+        );
+        assert!(peer_list.peer_by_api_address(old_api).is_none());
+        assert_eq!(
+            peer_list
+                .peer_by_api_address(moved.address.api)
+                .map(|peer| peer.peer_id),
+            Some(peer_id)
+        );
+        assert!(!peer_list.read().pending_db_removals.contains(&peer_id));
     }
 
     #[test]
