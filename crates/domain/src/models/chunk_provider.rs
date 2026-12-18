@@ -188,7 +188,7 @@ fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<Unpacked
 /// [`MAX_PLACEMENT_ROWS_PER_RECEIPT`] rows stops.
 pub const MAX_CHUNK_RECEIPT_CHUNKS: u32 = 256;
 
-/// Placement rows read before a receipt search gives up and asks for a retry.
+/// Placement rows read before a receipt search stops on this node.
 const MAX_PLACEMENT_ROWS_PER_RECEIPT: u32 = 64;
 
 /// Rows in one placement page. The search stops inside a page once every slot is found.
@@ -213,7 +213,9 @@ pub struct CachedChunkReceiptLimit;
 
 /// The placement search hit its row bound before every copy was examined.
 #[derive(Debug, thiserror::Error)]
-#[error("the placement search stopped before it finished; retry the request")]
+#[error(
+    "the placement search stopped before it finished; this node cannot serve this range now, try another node"
+)]
 pub struct PlacementSearchIncomplete;
 
 struct PlacementScan {
@@ -3654,7 +3656,8 @@ mod tests {
         Ok(())
     }
 
-    /// Copies with no path. The search must stop and ask for a retry, not scan them all.
+    /// Copies with no path. The search must stop, not scan them all.
+    /// This node does not finish the range.
     ///
     /// One pathless copy is a finished search: the chunk is missing.
     #[test]
@@ -3686,8 +3689,13 @@ mod tests {
             u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT),
             "a stopped search reads the row cap, but {rows} placement rows were read"
         );
-        let error = result.expect_err("a stopped search can be retried");
-        assert!(error.to_string().contains("retry the request"), "{error}");
+        let error = result.expect_err("a stopped search is not served by this node");
+        assert!(
+            error.to_string().contains(
+                "the placement search stopped before it finished; this node cannot serve this range now, try another node"
+            ),
+            "{error}"
+        );
 
         let one = assigned(&config, 1, 1, "hdd1", COPIES);
         let (_, one_sub) = one.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
@@ -3712,7 +3720,7 @@ mod tests {
     }
 
     /// The cap is 64 decoded rows. The path on row 64 is in that cap. The path
-    /// on row 65 is past it, so the search stops and can be retried.
+    /// on row 65 is past it, so the search stops.
     #[test]
     fn stored_chunk_paths_include_the_path_on_the_last_row_of_the_cap() -> eyre::Result<()> {
         let (tmp, config) = opened_span("stored-paths-row-64", 64);
@@ -3764,7 +3772,12 @@ mod tests {
         let error = provider
             .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)
             .expect_err("row 65 is past the placement cap");
-        assert!(error.to_string().contains("retry the request"), "{error}");
+        assert!(
+            error.to_string().contains(
+                "the placement search stopped before it finished; this node cannot serve this range now, try another node"
+            ),
+            "{error}"
+        );
         Ok(())
     }
 
@@ -3827,9 +3840,9 @@ mod tests {
         Ok(())
     }
 
-    /// A stopped search with more holes than the cache cap is a retry, and it
-    /// does not read the cache. A finished search with that many holes stays a
-    /// shorter-range refusal.
+    /// A stopped search with more holes than the cache cap is not served by
+    /// this node, and it does not read the cache. A finished search with that
+    /// many holes stays a shorter-range refusal.
     #[test]
     fn stored_chunk_paths_report_a_stopped_search_before_the_cache_cap() -> eyre::Result<()> {
         const CHUNKS: usize = 17;
@@ -3854,7 +3867,12 @@ mod tests {
         let error = provider
             .get_stored_chunk_paths(commitment, tx.header.data_size, 0, CHUNKS as u32)
             .expect_err("the search stopped with holes");
-        assert!(error.to_string().contains("retry the request"), "{error}");
+        assert!(
+            error.to_string().contains(
+                "the placement search stopped before it finished; this node cannot serve this range now, try another node"
+            ),
+            "{error}"
+        );
         assert!(!error.to_string().contains("shorter range"), "{error}");
         assert_eq!(super::take_cache_path_rows_read(), 0);
 

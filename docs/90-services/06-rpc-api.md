@@ -309,7 +309,7 @@ separate read and check them against `dataRoot` with their data paths.
   in flight
   (`Too many receipt lookups in flight. Please try again later.`). On a
   chunk-range request, the placement search stopped before it finished
-  (`the placement search stopped before it finished; retry the request`), or
+  (`the placement search stopped before it finished; this node cannot serve this range now, try another node`), or
   too many chunk-path reads are in flight
   (`Too many chunk path reads in flight. Please try again later.`).
 

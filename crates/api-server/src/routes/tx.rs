@@ -477,8 +477,8 @@ fn build_admitted_receipt(
 }
 
 fn map_chunk_path_lookup_error(error: eyre::Report) -> ApiError {
-    // The cache cap is a client limit. A stopped placement search can be retried.
-    // Other lookup failures stay internal.
+    // The cache cap is a client limit. A stopped placement search is not
+    // finished on this node. Other lookup failures stay internal.
     if error
         .downcast_ref::<irys_domain::CachedChunkReceiptLimit>()
         .is_some()
@@ -1681,12 +1681,12 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "a request can read at most 16 chunks from the chunk cache; ask for a shorter range",
         );
-        let retry =
+        let stopped =
             map_chunk_path_lookup_error(eyre::Report::from(irys_domain::PlacementSearchIncomplete));
         assert_api_error(
-            &retry,
+            &stopped,
             StatusCode::SERVICE_UNAVAILABLE,
-            "the placement search stopped before it finished; retry the request",
+            "the placement search stopped before it finished; this node cannot serve this range now, try another node",
         );
         let other = map_chunk_path_lookup_error(eyre::eyre!("disk failed"));
         assert_eq!(other.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
