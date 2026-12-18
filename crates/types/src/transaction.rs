@@ -286,9 +286,9 @@ pub struct DataTransactionHeaderV1 {
     // NOTE: both rlp skip AND rlp default must be present in order for field skipping to work
     pub id: H256,
 
-    /// Hash of a recent canonical block. A transaction id is not an anchor.
-    /// The block must fall inside `tx_anchor_expiry_depth`. Several transactions
-    /// may share one anchor.
+    /// Hash of a recent ancestor of the block that first includes the
+    /// transaction, inside `tx_anchor_expiry_depth`. A transaction id is not an
+    /// anchor. Several transactions may share one anchor.
     pub anchor: H256,
 
     /// Signer address, 20 bytes.
