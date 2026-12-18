@@ -192,13 +192,8 @@ impl ApiClientExt for IrysApiClient {
             .pop_if_empty()
             .extend(["tx", &tx_id.to_string(), "receipt"]);
         url.query_pairs_mut().append_pair("ledger", ledger);
-        self.make_request_url_capped(
-            url.as_str(),
-            Method::GET,
-            None::<&()>,
-            crate::TX_RECEIPT_RESPONSE_CAP,
-        )
-        .await
+        self.get_json_capped(url.as_str(), crate::TX_RECEIPT_RESPONSE_CAP)
+            .await
     }
 
     async fn get_data_price(

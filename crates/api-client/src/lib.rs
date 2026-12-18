@@ -33,6 +33,14 @@ fn error_body_preview(text: &str) -> &str {
     }
 }
 
+/// A JSON body, an empty 200, or a 404. Callers decide which of the last two
+/// mean "absent".
+enum JsonResponse<T> {
+    Value(T),
+    Empty,
+    NotFound,
+}
+
 pub fn peer_base_url(peer: SocketAddr) -> Result<Url> {
     if let std::net::SocketAddr::V6(v6) = &peer
         && v6.scope_id() != 0
@@ -222,6 +230,34 @@ impl IrysApiClient {
         body: Option<&REQBODY>,
         cap: u64,
     ) -> Result<Option<RESBODY>> {
+        Ok(match self.read_json(url, method, body, cap).await? {
+            JsonResponse::Value(value) => Some(value),
+            // POST routes use an empty 200 for success. 404 stays absent here.
+            JsonResponse::Empty | JsonResponse::NotFound => None,
+        })
+    }
+
+    /// JSON GET. Only 404 is absence. An empty 200 is an error: it is not a
+    /// missing resource.
+    pub(crate) async fn get_json_capped<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        cap: u64,
+    ) -> Result<Option<T>> {
+        match self.read_json(url, Method::GET, None::<&()>, cap).await? {
+            JsonResponse::Value(value) => Ok(Some(value)),
+            JsonResponse::NotFound => Ok(None),
+            JsonResponse::Empty => Err(eyre::eyre!("GET {url} returned an empty body")),
+        }
+    }
+
+    async fn read_json<RESBODY: DeserializeOwned, REQBODY: Serialize>(
+        &self,
+        url: &str,
+        method: Method,
+        body: Option<&REQBODY>,
+        cap: u64,
+    ) -> Result<JsonResponse<RESBODY>> {
         let mut request = match method {
             Method::GET => self.client.get(url),
             Method::POST => self.client.post(url),
@@ -243,7 +279,7 @@ impl IrysApiClient {
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| eyre::eyre!("peer response is not valid utf-8"))?;
                 if text.trim().is_empty() {
-                    return Ok(None);
+                    return Ok(JsonResponse::Empty);
                 }
                 let body: RESBODY = serde_json::from_str(text).map_err(|e| {
                     eyre::eyre!(
@@ -253,9 +289,9 @@ impl IrysApiClient {
                         error_body_preview(text)
                     )
                 })?;
-                Ok(Some(body))
+                Ok(JsonResponse::Value(body))
             }
-            StatusCode::NOT_FOUND => Ok(None),
+            StatusCode::NOT_FOUND => Ok(JsonResponse::NotFound),
             _ => {
                 let error_text = match self.read_capped_bytes(response, cap).await {
                     Ok(bytes) => String::from_utf8(bytes)
@@ -335,7 +371,7 @@ impl IrysApiClient {
             &["block", &hash_str]
         };
         let url = extend_url(url, segments)?;
-        self.make_request_url::<CombinedBlockHeader, _>(url.as_str(), Method::GET, None::<&()>)
+        self.get_json_capped(url.as_str(), self.max_peer_response_bytes)
             .await
     }
 
@@ -352,7 +388,7 @@ impl IrysApiClient {
             &["block", &height_str]
         };
         let url = extend_url(url, segments)?;
-        self.make_request_url::<CombinedBlockHeader, _>(url.as_str(), Method::GET, None::<&()>)
+        self.get_json_capped(url.as_str(), self.max_peer_response_bytes)
             .await
     }
 
@@ -380,13 +416,14 @@ impl IrysApiClient {
         url.query_pairs_mut()
             .append_pair("height", &block_index_query.height.to_string())
             .append_pair("limit", &block_index_query.limit.to_string());
-        let response = self
-            .make_request_url::<Vec<BlockIndexItem>, _>(url.as_str(), Method::GET, None::<&()>)
-            .await;
-        match response {
-            Ok(Some(block_index)) => Ok(block_index),
-            Ok(None) => Ok(vec![]),
-            Err(e) => Err(e),
+        // 404 and an empty 200 are not an empty page. The route returns `[]`
+        // when the range is past the tip.
+        match self
+            .get_json_capped(url.as_str(), self.max_peer_response_bytes)
+            .await?
+        {
+            Some(block_index) => Ok(block_index),
+            None => Err(eyre::eyre!("block index route returned 404")),
         }
     }
 

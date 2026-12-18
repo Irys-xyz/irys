@@ -434,8 +434,13 @@ impl TrustedChain for HttpTrustedChain {
                 "trusted header hash does not match the requested block"
             )));
         }
+        // A hash hit followed by no height row is a lookup gap, not proof
+        // that the block left the chain. A different hash at that height is.
         let Some(canonical) = self.header_at_height(header.height).await? else {
-            return Ok(None);
+            return Err(missing(eyre!(
+                "trusted node has block {block_hash} but no header at height {}",
+                header.height
+            )));
         };
         if canonical.block_hash() != block_hash {
             return Ok(None);
@@ -463,10 +468,20 @@ impl TrustedChain for HttpTrustedChain {
         let previous_total_chunks = if header.height == 0 {
             0
         } else {
-            let Some(parent) = self.header_at_height(header.height - 1).await? else {
-                return Err(missing(eyre!(
-                    "trusted chain has no parent of live block {block_hash}"
-                )));
+            // The height route can miss a block the hash route still has.
+            // A different hash from the height route is not replaced by the
+            // hash route: that block is the canonical parent, or the data is
+            // inconsistent.
+            let parent = match self.header_at_height(header.height - 1).await? {
+                Some(parent) => parent,
+                None => self
+                    .header_by_hash(header.previous_block_hash, false)
+                    .await?
+                    .ok_or_else(|| {
+                        missing(eyre!(
+                            "trusted chain has no parent of live block {block_hash}"
+                        ))
+                    })?,
             };
             header_previous_total(&parent, header.previous_block_hash, ledger)?
         };
@@ -1233,5 +1248,203 @@ mod tests {
             }
             other => panic!("expected the indexed anchor, got {other:?}"),
         }
+    }
+
+    fn submit_header(height: u64, block_hash: H256, previous: H256, submit_total: u64) -> Vec<u8> {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = height;
+        header.block_hash = block_hash;
+        header.previous_block_hash = previous;
+        let submit = header
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("mock header has a Submit ledger");
+        submit.total_chunks = submit_total;
+        serde_json::to_vec(&CombinedBlockHeader {
+            irys: header,
+            execution: Default::default(),
+        })
+        .expect("header json")
+    }
+
+    #[tokio::test]
+    async fn known_hash_with_missing_height_is_missing_data() {
+        // The hash route has the block. The height route does not, during a
+        // migration lag. That is a gap, not proof the block left the chain.
+        let hash = H256::repeat_byte(0x44);
+        let header = submit_header(7, hash, H256::repeat_byte(0x11), 1);
+        let hash_path = hash.to_string();
+        let (addr, _) = serve_recorded(move |target| {
+            if target.contains(&hash_path) && !target.contains("/full") {
+                (200, header.clone())
+            } else if target.contains("/block/7") {
+                (404, Vec::new())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust.canonical_block(hash, DataLedger::Submit).await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
+            "a height gap is not an absent block: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn height_route_naming_another_block_stays_not_canonical() {
+        let asked = H256::repeat_byte(0x44);
+        let other = H256::repeat_byte(0x55);
+        let asked_header = submit_header(5, asked, H256::repeat_byte(0x11), 1);
+        let other_header = submit_header(5, other, H256::repeat_byte(0x11), 1);
+        let asked_path = asked.to_string();
+        let (addr, paths) = serve_recorded(move |target| {
+            if target.contains("/full") {
+                (200, asked_header.clone())
+            } else if target.contains(&asked_path) {
+                (200, asked_header.clone())
+            } else if target.contains("/block/5") {
+                (200, other_header.clone())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust.canonical_block(asked, DataLedger::Submit).await;
+        let paths = paths.lock().expect("paths").clone();
+        assert!(
+            matches!(got, Ok(None)),
+            "a different hash at that height is not canonical: {got:?} paths {paths:?}"
+        );
+        assert!(
+            paths.iter().all(|path| !path.contains("/full")),
+            "a conflicting height must not fall through to the live header: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_parent_missing_at_its_height_is_read_by_hash() {
+        let child = H256::repeat_byte(0x44);
+        let parent = H256::repeat_byte(0x11);
+        let child_header = submit_header(5, child, parent, 10);
+        let parent_header = submit_header(4, parent, H256::repeat_byte(0x10), 9);
+        let child_path = child.to_string();
+        let parent_path = parent.to_string();
+        let (addr, _) = serve_recorded(move |target| {
+            if target.contains("block-index") {
+                (200, b"[]".to_vec())
+            } else if target.contains("/block/4") {
+                (404, Vec::new())
+            } else if target.contains(&parent_path) {
+                (200, parent_header.clone())
+            } else if target.contains(&child_path) || target.contains("/block/5") {
+                (200, child_header.clone())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust
+            .canonical_block(child, DataLedger::Submit)
+            .await
+            .expect("parent is available by hash");
+        match got {
+            Some(TrustedCanonicalBlock::Live {
+                header,
+                previous_total_chunks,
+            }) => {
+                assert_eq!(header.height, 5);
+                assert_eq!(header.block_hash(), child);
+                assert_eq!(previous_total_chunks, 9);
+            }
+            other => panic!("expected the live child with parent total 9, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_trusted_block_body_is_missing_data() {
+        let hash = H256::repeat_byte(0x44);
+        let (addr, _) = serve_recorded(|_| (200, b" \n".to_vec()));
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust.canonical_block(hash, DataLedger::Submit).await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
+            "an empty block body is not an absent block: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_receipt_body_is_fetch_not_not_found() {
+        let (receipt, canonical, geometry) = indexed_submit(3);
+        let trust = ScriptedTrust {
+            geometry,
+            block_hash: receipt.block_hash,
+            canonical,
+            trusted_block_hash: Some(receipt.block_hash),
+            trusted_status: TxReceiptStatus::Pending,
+        };
+        let (addr, _) = serve_recorded(|_| (200, b" \n".to_vec()));
+        let got = IrysApiClient::default()
+            .fetch_verified_tx_receipt(addr, &trust, receipt.tx_id, DataLedger::Submit)
+            .await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::Fetch(_))),
+            "an empty receipt body is not NotFound: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn block_index_404_is_missing_data() {
+        // The height is in the index route's failure, not an empty page.
+        // A live header is available so the old client can still verify it.
+        let child = H256::repeat_byte(0x44);
+        let parent = H256::repeat_byte(0x11);
+        let child_header = submit_header(5, child, parent, 10);
+        let parent_header = submit_header(4, parent, H256::repeat_byte(0x10), 9);
+        let child_path = child.to_string();
+        let (addr, _) = serve_recorded(move |target| {
+            if target.contains("block-index") {
+                (404, Vec::new())
+            } else if target.contains("/block/4") {
+                (200, parent_header.clone())
+            } else if target.contains(&child_path) || target.contains("/block/5") {
+                (200, child_header.clone())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust.canonical_block(child, DataLedger::Submit).await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
+            "a block-index 404 is not an empty index: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn block_index_empty_body_is_missing_data() {
+        let child = H256::repeat_byte(0x44);
+        let parent = H256::repeat_byte(0x11);
+        let child_header = submit_header(5, child, parent, 10);
+        let parent_header = submit_header(4, parent, H256::repeat_byte(0x10), 9);
+        let child_path = child.to_string();
+        let (addr, _) = serve_recorded(move |target| {
+            if target.contains("block-index") {
+                (200, b" \n".to_vec())
+            } else if target.contains("/block/4") {
+                (200, parent_header.clone())
+            } else if target.contains(&child_path) || target.contains("/block/5") {
+                (200, child_header.clone())
+            } else {
+                (404, Vec::new())
+            }
+        });
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust.canonical_block(child, DataLedger::Submit).await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
+            "an empty block-index body is not an empty index: {got:?}"
+        );
     }
 }

@@ -55,15 +55,21 @@ pub async fn get_block(
             if let Some(hash) = in_block_tree {
                 break 'outer hash;
             }
-            state
+            let item = state
                 .block_index
                 .read()
-                .get_item(height)
-                .ok_or(ApiError::ErrNoId {
-                    id: path.to_string(),
-                    err: String::from("Invalid block height"),
-                })
-                .map(|b| b.block_hash)?
+                .try_get_item(height)
+                .map_err(|error| {
+                    tracing::error!("block index read failed at height {height}: {error}");
+                    ApiError::Internal {
+                        err: "DB error".to_string(),
+                    }
+                })?;
+            item.ok_or(ApiError::ErrNoId {
+                id: path.to_string(),
+                err: String::from("Invalid block height"),
+            })
+            .map(|block| block.block_hash)?
         }
         BlockParam::Finalized | BlockParam::Pending => {
             return Err(ApiError::NotImplemented {
