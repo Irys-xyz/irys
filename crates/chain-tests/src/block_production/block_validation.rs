@@ -301,7 +301,7 @@ fn reseal_as_version(
         block_hash: header.block_hash,
         ..BlockBody::default()
     };
-    Ok(SealedBlock::new(header, body, chain_id)?)
+    SealedBlock::new(header, body, chain_id)
 }
 
 async fn prevalidate_against(

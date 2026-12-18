@@ -420,7 +420,7 @@ impl IrysBlockHeader {
         ) {
             return false;
         }
-        let mut term_ids = 0u64;
+        let mut term_ids = 0_u64;
         for ledger in &self.data_ledgers[1..] {
             if ledger.proofs.is_some() || ledger.required_proof_count.is_some() {
                 return false;
@@ -448,7 +448,7 @@ impl IrysBlockHeader {
                 if publish.tx_ids.is_empty() || proofs.len() != publish.tx_ids.len() {
                     return false;
                 }
-                let mut total = 0usize;
+                let mut total = 0_usize;
                 for group in proofs.iter() {
                     if group.is_empty() || group.len() > max_per_tx {
                         return false;

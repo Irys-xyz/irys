@@ -3877,12 +3877,12 @@ mod proof_list_admission_order_tests {
     /// The configured caps, on push and on pull. The exact header is admitted.
     /// One proof past either cap hashes nothing and requests no body.
     #[rstest::rstest]
-    #[case::exact_push(Arrival::Push, &[2usize, 2], true)]
-    #[case::exact_pull(Arrival::Pull, &[2usize, 2], true)]
-    #[case::group_over_push(Arrival::Push, &[3usize], false)]
-    #[case::group_over_pull(Arrival::Pull, &[3usize], false)]
-    #[case::total_over_push(Arrival::Push, &[2usize, 2, 2], false)]
-    #[case::total_over_pull(Arrival::Pull, &[2usize, 2, 2], false)]
+    #[case::exact_push(Arrival::Push, &[2_usize, 2], true)]
+    #[case::exact_pull(Arrival::Pull, &[2_usize, 2], true)]
+    #[case::group_over_push(Arrival::Push, &[3_usize], false)]
+    #[case::group_over_pull(Arrival::Pull, &[3_usize], false)]
+    #[case::total_over_push(Arrival::Push, &[2_usize, 2, 2], false)]
+    #[case::total_over_pull(Arrival::Pull, &[2_usize, 2, 2], false)]
     #[tokio::test(flavor = "current_thread")]
     async fn proof_caps_bind_admission_before_any_group_is_hashed(
         #[case] arrival: Arrival,
