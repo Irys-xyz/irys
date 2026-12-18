@@ -1486,9 +1486,10 @@ mod tests {
     fn chunk_range_receipt_rejects_a_different_data_size() {
         let tree = testing_tree(&tree_bytes(3, true));
         let mut verified = verified_for(&tree);
-        // A size that changes the chunk count changes the proof shape. A size
-        // that keeps the count compares the climbed root with the receipt root;
-        // the tx receipt is what binds the exact byte length.
+        // This tree has 3 chunks. One chunk changes the depth, so the proof
+        // does not open. A path alone need not fix the chunk count: chunk 0
+        // has the same right siblings for 3 chunks and for 4. The verified
+        // transaction receipt fixes the exact size.
         verified.data_size = Geometry::TESTING.chunk_size();
         let proof = chunk_proof(&tree, 0, 1);
         assert!(matches!(
