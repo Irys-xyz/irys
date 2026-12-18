@@ -942,7 +942,7 @@ mod tests {
         fn as_ref(&self) -> &[u8] {
             let call = self.calls.get();
             self.calls.set(call + 1);
-            if call % 2 == 0 {
+            if call.is_multiple_of(2) {
                 &self.first
             } else {
                 &self.second
