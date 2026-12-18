@@ -2848,6 +2848,47 @@ mod tests {
         assert!(header.is_signature_and_poa_chunk_valid(consensus));
     }
 
+    /// A failed version 2 sign must not leave the new miner on the old header.
+    /// A successful sign of one publish group hashes that group once.
+    #[test]
+    fn failed_version_2_sign_restores_the_miner_address() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let mut inner = mock_header();
+        inner.data_ledgers[0].tx_ids = ids(1);
+        inner.data_ledgers[0].proofs = proof_groups(&[1]);
+        let mut header = IrysBlockHeader::V2(inner);
+        let before = header.clone();
+
+        let other = crate::irys::IrysSigner::random_signer(&config.consensus);
+        assert_ne!(
+            other.address(),
+            before.miner_address,
+            "the injected signer must differ from the header miner"
+        );
+        crate::irys::fail_next_block_signature();
+        let err = other
+            .sign_block_header(&mut header)
+            .expect_err("the injected signature failure");
+        assert!(
+            err.to_string().contains("injected block signature failure"),
+            "{err}"
+        );
+        assert_eq!(header, before);
+
+        crate::reset_ingress_proof_group_hash_count();
+        config
+            .irys_signer()
+            .sign_block_header(&mut header)
+            .expect("a later sign succeeds");
+        assert_eq!(
+            crate::ingress_proof_group_hash_count(),
+            1,
+            "signing hashes the one publish group once"
+        );
+        assert!(header.is_signature_valid(config.consensus.chain_id));
+        assert_eq!(header.miner_address, config.irys_signer().address());
+    }
+
     /// The high-s form `(r, n - s, !v)` of a valid version 2 block signature
     /// must be rejected. The block hash does not cover the signature.
     #[test]
