@@ -71,21 +71,66 @@ pub enum TrustedCanonicalBlock {
 }
 
 /// Receipt values that passed the trusted check, plus finality from that chain.
+///
+/// The checked values and the status stay private. A caller reads them through
+/// the getters and cannot replace a value the verifier bound.
+///
+/// ```compile_fail
+/// use irys_api_client::VerifiedReceipt;
+/// fn peek(receipt: &VerifiedReceipt) -> irys_types::H256 {
+///     receipt.tx_id
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedReceipt {
-    pub block_hash: H256,
-    pub ledger_id: u32,
-    pub tx_id: H256,
-    pub data_root: irys_types::DataRoot,
-    pub data_size: u64,
-    pub prefix_size: u64,
-    pub metadata_format: u8,
-    pub block_chunk_range: std::ops::Range<u64>,
-    pub ledger_chunk_offset: u64,
+    verified: VerifiedTxReceipt,
     /// Final only when the trusted receipt names this block and says final.
     ///
     /// This is not the `status` field from the serving node.
-    pub status: TxReceiptStatus,
+    status: TxReceiptStatus,
+}
+
+impl VerifiedReceipt {
+    pub fn block_hash(&self) -> H256 {
+        self.verified.block_hash()
+    }
+
+    pub fn ledger_id(&self) -> u32 {
+        self.verified.ledger_id()
+    }
+
+    pub fn tx_id(&self) -> H256 {
+        self.verified.tx_id()
+    }
+
+    pub fn data_root(&self) -> irys_types::DataRoot {
+        self.verified.data_root()
+    }
+
+    pub fn data_size(&self) -> u64 {
+        self.verified.data_size()
+    }
+
+    pub fn prefix_size(&self) -> u64 {
+        self.verified.prefix_size()
+    }
+
+    pub fn metadata_format(&self) -> u8 {
+        self.verified.metadata_format()
+    }
+
+    pub fn block_chunk_range(&self) -> std::ops::Range<u64> {
+        self.verified.block_chunk_range()
+    }
+
+    pub fn ledger_chunk_offset(&self) -> u64 {
+        self.verified.ledger_chunk_offset()
+    }
+
+    /// Finality from the trusted node's receipt, not from the serving node.
+    pub fn status(&self) -> TxReceiptStatus {
+        self.status
+    }
 }
 
 /// The receipt could not be fetched or could not be checked.
@@ -216,18 +261,7 @@ fn status_from_trusted_receipt(
 }
 
 fn verified_receipt(verified: VerifiedTxReceipt, status: TxReceiptStatus) -> VerifiedReceipt {
-    VerifiedReceipt {
-        block_hash: verified.block_hash(),
-        ledger_id: verified.ledger_id(),
-        tx_id: verified.tx_id(),
-        data_root: verified.data_root(),
-        data_size: verified.data_size(),
-        prefix_size: verified.prefix_size(),
-        metadata_format: verified.metadata_format(),
-        block_chunk_range: verified.block_chunk_range(),
-        ledger_chunk_offset: verified.ledger_chunk_offset(),
-        status,
-    }
+    VerifiedReceipt { verified, status }
 }
 
 /// Trust source that reads one node's public HTTP API.
@@ -876,7 +910,7 @@ mod tests {
         let got = fetch_scripted(&receipt, &trust)
             .await
             .expect("the block is still canonical");
-        assert_eq!(got.status, TxReceiptStatus::Pending);
+        assert_eq!(got.status(), TxReceiptStatus::Pending);
     }
 
     #[tokio::test]
@@ -895,7 +929,7 @@ mod tests {
         let got = fetch_scripted(&receipt, &trust)
             .await
             .expect("the block is still canonical");
-        assert_eq!(got.status, TxReceiptStatus::Final);
+        assert_eq!(got.status(), TxReceiptStatus::Final);
     }
 
     /// One trusted node. Headers agree on `header_hash`. The index child may

@@ -133,16 +133,16 @@ fn expected_offset(
 }
 
 fn assert_offset(got: &VerifiedReceipt, expected: &Offset, status: TxReceiptStatus) {
-    assert_eq!(got.block_hash, expected.block_hash);
-    assert_eq!(got.ledger_id, DataLedger::Submit.get_id());
-    assert_eq!(got.tx_id, expected.tx_id);
-    assert_eq!(got.data_root, expected.data_root);
-    assert_eq!(got.data_size, expected.data_size);
-    assert_eq!(got.prefix_size, expected.prefix_size);
-    assert_eq!(got.metadata_format, expected.metadata_format);
-    assert_eq!(got.block_chunk_range, expected.range);
-    assert_eq!(got.ledger_chunk_offset, expected.absolute);
-    assert_eq!(got.status, status);
+    assert_eq!(got.block_hash(), expected.block_hash);
+    assert_eq!(got.ledger_id(), DataLedger::Submit.get_id());
+    assert_eq!(got.tx_id(), expected.tx_id);
+    assert_eq!(got.data_root(), expected.data_root);
+    assert_eq!(got.data_size(), expected.data_size);
+    assert_eq!(got.prefix_size(), expected.prefix_size);
+    assert_eq!(got.metadata_format(), expected.metadata_format);
+    assert_eq!(got.block_chunk_range(), expected.range);
+    assert_eq!(got.ledger_chunk_offset(), expected.absolute);
+    assert_eq!(got.status(), status);
 }
 
 fn verify_error(error: ReceiptClientError) -> TxReceiptError {
@@ -629,7 +629,7 @@ async fn wait_for_final_status(
 ) -> eyre::Result<()> {
     for _ in 0..30 {
         if let Ok(got) = nodes.verified(second.tx_id).await
-            && got.status == TxReceiptStatus::Final
+            && got.status() == TxReceiptStatus::Final
         {
             let final_first = nodes.verified(first.tx_id).await?;
             assert_offset(&final_first, first, TxReceiptStatus::Final);
