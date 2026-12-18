@@ -2932,26 +2932,12 @@ impl ChunkOrchestrator {
         self.ready_offsets.extend(ready);
     }
 
+    /// Drop `peer_addr` from the candidate set. Request rows stay as they are.
+    /// Reconciliation retires a miner's outstanding attempts and releases each
+    /// slot while the row is still `Requested`. Moving those rows to Pending
+    /// here would skip that release when the miner rejoins first.
     pub fn remove_peer(&mut self, peer_addr: IrysAddress) {
         self.current_peers.retain(|&addr| addr != peer_addr);
-
-        let now = Instant::now();
-        let mut ready = Vec::new();
-        for (offset, request) in &mut self.chunk_requests {
-            // A delivered body is already off the network. Its ingress result
-            // still decides the offset; requeuing it here would fetch it twice.
-            if let ChunkRequestState::Requested(addr, _) = request.request_state
-                && addr == peer_addr
-                && !request.body_in_ingress
-            {
-                request.request_state = ChunkRequestState::Pending;
-                request.ready_since = now;
-                request.excluded.insert(addr);
-                ready.push(*offset);
-            }
-        }
-        self.sort_in_scan_order(&mut ready);
-        self.ready_offsets.extend(ready);
     }
 
     pub fn get_metrics(&self) -> OrchestrationMetrics {

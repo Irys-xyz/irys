@@ -1175,7 +1175,7 @@ async fn a_disconnected_peers_offsets_requeue_in_scan_order() {
         insert_requested(&mut orch, PartitionChunkOffset::from(value), gone);
     }
 
-    orch.remove_peer(gone);
+    orch.retire_outstanding_attempts(gone, None);
 
     let queued: Vec<u32> = orch.ready_offsets.iter().map(|offset| offset.0).collect();
     assert_eq!(queued, vec![3, 4, 5, 7, 9, 12], "Publish scans low to high");
@@ -3766,12 +3766,20 @@ async fn body_in_ingress_survives_peer_removal_and_slot_sweep() {
         "only the fetch still on the network is released"
     );
 
-    orch.remove_peer(peer);
+    // The sweep released the network slot and left the row Requested.
+    // Count that slot again so retirement's one release is visible.
+    start_slot(&orch, peer);
+    orch.retire_outstanding_attempts(peer, None);
     assert!(orch.body_awaiting_ingress(delivered, peer, attempt));
     assert!(matches!(
         orch.chunk_requests[&in_flight].request_state,
         ChunkRequestState::Pending
     ));
+    assert_eq!(
+        peer_active(&orch, peer),
+        1,
+        "retirement releases the network fetch and not the body already in ingress"
+    );
 }
 
 // === Assignee interval hints ===

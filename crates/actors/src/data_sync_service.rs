@@ -495,6 +495,11 @@ pub struct DataSyncServiceInner {
     /// slots across a completion turn it off.
     #[cfg(test)]
     refill_on_release: bool,
+    /// Runs after the disconnect path has read the peer list and before
+    /// reconciliation reads it again. A handshake can restore a miner in
+    /// that window.
+    #[cfg(test)]
+    between_peer_list_reads: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Re-arm `Blocked(MissingDataRootIndex)` when the local index looks ready.
@@ -875,6 +880,8 @@ impl DataSyncServiceInner {
             max_delivered_bodies: MAX_DELIVERED_BODIES,
             #[cfg(test)]
             refill_on_release: true,
+            #[cfg(test)]
+            between_peer_list_reads: None,
         };
         data_sync.synchronize_peers_and_orchestrators();
         data_sync
@@ -1894,13 +1901,14 @@ impl DataSyncServiceInner {
     }
 
     fn handle_peer_disconnection(&mut self, peer_addr: IrysAddress) {
-        // Another peer can still serve this mining address. Excluding it
-        // would skip that peer on the next fetch.
-        let still_served = self.peer_list.peer_by_mining_address(&peer_addr).is_some();
-        if !still_served {
-            for orchestrator in self.chunk_orchestrators.values_mut() {
-                orchestrator.remove_peer(peer_addr);
-            }
+        // This read and the one inside reconciliation are not one critical
+        // section. A handshake can restore the miner between them. Rows stay
+        // Requested so reconciliation can release each slot before it requeues.
+        // Moving them to Pending here would skip that release.
+        let _still_served = self.peer_list.peer_by_mining_address(&peer_addr);
+        #[cfg(test)]
+        if let Some(rejoin) = self.between_peer_list_reads.take() {
+            rejoin();
         }
         self.update_orchestrator_peers();
     }
@@ -7883,6 +7891,83 @@ mod assignment_follow_tests {
                 "sibling {offset} changed: {state:?} in_ingress={in_ingress}"
             );
         }
+    }
+
+    /// Breaks if a disconnect moves in-flight rows to Pending before
+    /// reconciliation reads the peer list again. A handshake can restore the
+    /// miner, on a new API, in that window. The allowance is full, so the
+    /// next dispatch starts only when those slots were released while the
+    /// rows were still Requested.
+    #[tokio::test]
+    async fn a_miner_that_rejoins_between_the_peer_list_reads_can_dispatch_at_once() {
+        let mut t = pipelined();
+        t.inner.tick().expect("tick");
+        assert_eq!(
+            t.slots().0,
+            20,
+            "the only miner holds the full fresh allowance"
+        );
+
+        let mut restored = t
+            .inner
+            .peer_list
+            .peer_by_mining_address(&t.assignee)
+            .expect("the miner is connected");
+        t.inner
+            .peer_list
+            .remove_peer_by_api_address(&t.api)
+            .expect("the miner leaves");
+        assert!(
+            t.inner
+                .peer_list
+                .peer_by_mining_address(&t.assignee)
+                .is_none(),
+            "the first lookup must find no owner"
+        );
+
+        let new_api = std::net::SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 9, 0, 9)),
+            19099,
+        );
+        restored.address.api = new_api;
+        restored.address.gossip = new_api;
+        restored.last_seen = restored.last_seen.saturating_add(1);
+        let peer_list = t.inner.peer_list.clone();
+        t.inner.between_peer_list_reads = Some(Box::new(move || {
+            peer_list.add_or_update_peer(restored, true);
+        }));
+        t.inner.handle_peer_disconnection(t.assignee);
+
+        let managers = t.inner.active_peer_bandwidth_managers.read().unwrap();
+        let manager = managers
+            .get(&t.assignee)
+            .expect("the miner that rejoined keeps its manager");
+        assert_eq!(manager.peer_address.api, new_api);
+        assert_eq!(
+            manager.active_requests(),
+            0,
+            "every in-flight slot is released while its row is still Requested"
+        );
+        drop(managers);
+
+        assert!(
+            t.inner
+                .chunk_orchestrators
+                .get_mut(&t.sm_id)
+                .expect("orchestrator")
+                .dispatch_next(),
+            "the next fetch starts on the restored allowance"
+        );
+        assert_eq!(t.slots().0, 1, "the new fetch holds the only slot");
+        let started = t.inner.chunk_orchestrators[&t.sm_id]
+            .chunk_requests
+            .values()
+            .find(|request| {
+                matches!(request.request_state, ChunkRequestState::Requested(..))
+                    && request.fetch_api == Some(new_api)
+            })
+            .expect("the new fetch records the restored API");
+        assert!(started.attempt_id.is_some());
     }
 
     #[test]
