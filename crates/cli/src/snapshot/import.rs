@@ -39,10 +39,11 @@ pub(crate) struct ImportOpts {
 ///    "smuggle `jwt.hex` inside a valid archive" attack).
 /// 5. Sanity-open the staged consensus DB. A bad archive fails here and the
 ///    target is never touched.
-/// 6. Under `--force`, also purge node-local packing state that the snapshot
-///    intentionally omits (`storage_modules/`, `.irys_submodules.toml`) — these
-///    are bound to the previous tenant's mining address and would conflict
-///    with the new consensus DB on boot.
+/// 6. Under `--force`, also purge `storage_modules/`, which the snapshot
+///    omits: its packing is bound to the previous tenant's mining address and
+///    would conflict with the new consensus DB on boot. The drive map
+///    (`.irys_submodules.toml`) is node-local configuration, not chain state:
+///    it is kept, and an archive that declares it is refused.
 /// 7. Place each manifest-declared file into the target.
 pub(crate) fn run_import(opts: ImportOpts) -> eyre::Result<()> {
     let manifest = archive::read_manifest_from_archive(&opts.input)?;
@@ -60,6 +61,7 @@ pub(crate) fn run_import(opts: ImportOpts) -> eyre::Result<()> {
     verify_checksums(staging.path(), &extracted.files)?;
 
     let allowed_roots = manifest_root_entries(&extracted.files);
+    refuse_node_local_roots(&allowed_roots)?;
     verify_no_extra_entries(staging.path(), &extracted.files)?;
     sanity_check_consensus_db(staging.path())?;
     sanity_check_reth_db(staging.path())?;
@@ -343,6 +345,17 @@ fn walk_and_verify(root: &Path, dir: &Path, allowed: &BTreeSet<&str>) -> eyre::R
     Ok(())
 }
 
+/// A snapshot carries shared chain state only. It must not place or replace
+/// the node's own drive layout.
+fn refuse_node_local_roots(roots: &BTreeSet<OsString>) -> eyre::Result<()> {
+    for local in [SUBMODULES_FILE, STORAGE_MODULES_SUBDIR] {
+        if roots.contains(std::ffi::OsStr::new(local)) {
+            eyre::bail!("snapshot declares node-local path {local:?}; refusing to import it");
+        }
+    }
+    Ok(())
+}
+
 /// Under `--force`, remove any pre-existing manifest roots from the target
 /// (so the new files don't merge with stale ones) plus the explicit
 /// non-portable state that the snapshot omits by design.
@@ -351,7 +364,6 @@ fn purge_node_local_state(target: &Path, allowed_roots: &BTreeSet<OsString>) -> 
         remove_if_exists(&target.join(root))?;
     }
     remove_if_exists(&target.join(STORAGE_MODULES_SUBDIR))?;
-    remove_if_exists(&target.join(SUBMODULES_FILE))?;
     if !allowed_roots.contains(std::ffi::OsStr::new(IRYS_CACHE_SUBDIR)) {
         remove_if_exists(&target.join(IRYS_CACHE_SUBDIR))?;
     }
@@ -667,6 +679,20 @@ mod tests {
     /// directory (e.g. `reth/jwt.hex` while the manifest declares `reth/db/mdbx.dat`).
     /// `verify_no_extra_entries` must walk the staging tree and reject any file
     /// not present in the manifest, not just top-level entries.
+    #[test]
+    fn node_local_roots_are_refused() {
+        for local in [SUBMODULES_FILE, STORAGE_MODULES_SUBDIR] {
+            let roots: BTreeSet<OsString> =
+                [OsString::from(IRYS_CONSENSUS_SUBDIR), OsString::from(local)].into();
+            assert!(
+                refuse_node_local_roots(&roots).is_err(),
+                "{local} must be refused"
+            );
+        }
+        let roots: BTreeSet<OsString> = [OsString::from(IRYS_CONSENSUS_SUBDIR)].into();
+        refuse_node_local_roots(&roots).expect("shared roots pass");
+    }
+
     #[test]
     fn verify_no_extra_entries_rejects_nested_undeclared_file() {
         let dir = TempDirBuilder::new().build();

@@ -491,8 +491,11 @@ mod round_trip_tests {
             b"# previous tenant",
         )
         .expect("write stale params");
-        std::fs::write(target_dir.join(SUBMODULES_FILE), b"old = true")
-            .expect("write stale submodules");
+        std::fs::write(
+            target_dir.join(SUBMODULES_FILE),
+            b"submodule_paths = [\"/mnt/drive-a\"]",
+        )
+        .expect("write drive map");
         std::fs::create_dir_all(target_dir.join(IRYS_CACHE_SUBDIR)).expect("mk stale cache");
         std::fs::write(
             target_dir.join(IRYS_CACHE_SUBDIR).join("mdbx.dat"),
@@ -518,9 +521,10 @@ mod round_trip_tests {
             !target_dir.join("storage_modules").exists(),
             "stale storage_modules/ must be purged under --force"
         );
-        assert!(
-            !target_dir.join(SUBMODULES_FILE).exists(),
-            "stale .irys_submodules.toml must be purged under --force"
+        assert_eq!(
+            std::fs::read(target_dir.join(SUBMODULES_FILE)).expect("drive map kept"),
+            b"submodule_paths = [\"/mnt/drive-a\"]",
+            "a forced import must keep the node's drive map"
         );
         assert!(
             target_dir.join("irys_consensus_data/mdbx.dat").is_file(),
