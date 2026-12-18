@@ -167,6 +167,65 @@ fn test_block_body_roundtrip() {
 // None/empty edge case tests
 // =============================================================================
 
+/// Repeated keys are rejected on the raw gossip JSON. A later value must not
+/// hide an earlier one. `version` and a signed field (`termFee`) both count.
+#[test]
+fn duplicate_json_keys_are_rejected() {
+    let wire_type: wire::DataTransactionHeader = canonical_data_tx_header().into();
+    let json = serde_json::to_string(&wire_type).unwrap();
+    serde_json::from_str::<wire::DataTransactionHeader>(&json).expect("base header parses");
+
+    for key in ["version", "termFee"] {
+        let duplicated = duplicate_json_field(&json, key);
+        let err = serde_json::from_str::<wire::DataTransactionHeader>(&duplicated)
+            .expect_err("duplicate key must be an error");
+        assert!(
+            err.to_string().contains("duplicate"),
+            "error should name the duplicate, got {err} from {duplicated}"
+        );
+    }
+}
+
+fn duplicate_json_field(json: &str, key: &str) -> String {
+    let needle = format!("\"{key}\":");
+    let at = json
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing {key} in {json}"));
+    let value_at = at + needle.len();
+    let end = value_at + json_value_len(&json[value_at..]);
+    let mut out = String::with_capacity(json.len() + (end - at) + 1);
+    out.push_str(&json[..end]);
+    out.push(',');
+    out.push_str(&json[at..end]);
+    out.push_str(&json[end..]);
+    out
+}
+
+fn json_value_len(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    match bytes.first().copied() {
+        Some(b'"') => {
+            let mut index = 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index += 2;
+                    continue;
+                }
+                if bytes[index] == b'"' {
+                    return index + 1;
+                }
+                index += 1;
+            }
+            panic!("unterminated string in {input}");
+        }
+        Some(b'-' | b'0'..=b'9') => bytes
+            .iter()
+            .position(|byte| !matches!(byte, b'-' | b'0'..=b'9'))
+            .unwrap_or(bytes.len()),
+        other => panic!("unsupported JSON value {other:?} in {input}"),
+    }
+}
+
 /// Gossip must reject a storage header that omits `metadataFormat`.
 /// An explicit 0 still parses.
 #[test]

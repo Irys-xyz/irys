@@ -1121,6 +1121,26 @@ mod tests {
         assert!(rest.is_empty(), "the whole buffer should be consumed");
     }
 
+    /// Repeated keys are rejected on the raw JSON text. A later value must not
+    /// hide an earlier one. `version` and a signed field (`termFee`) both count.
+    #[test]
+    fn duplicate_json_keys_are_rejected() {
+        let config = ConsensusConfig::testing();
+        let header = mock_header(&config);
+        let json = serde_json::to_string(&header).unwrap();
+        serde_json::from_str::<DataTransactionHeader>(&json).expect("base header parses");
+
+        for key in ["version", "termFee"] {
+            let duplicated = duplicate_json_field(&json, key);
+            let err = serde_json::from_str::<DataTransactionHeader>(&duplicated)
+                .expect_err("duplicate key must be an error");
+            assert!(
+                err.to_string().contains("duplicate"),
+                "error should name the duplicate, got {err} from {duplicated}"
+            );
+        }
+    }
+
     /// `metadataFormat` is a signed byte. Omitting it must not become 0.
     /// An explicit 0 is a real value and still parses.
     #[test]
@@ -1398,6 +1418,47 @@ mod tests {
             header.data_commitment(&Geometry::TESTING),
             crate::data_tree::data_commitment(&Geometry::TESTING, root, 96)
         );
+    }
+
+    /// Repeat the first `key` and its value in compact JSON.
+    fn duplicate_json_field(json: &str, key: &str) -> String {
+        let needle = format!("\"{key}\":");
+        let at = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {key} in {json}"));
+        let value_at = at + needle.len();
+        let end = value_at + json_value_len(&json[value_at..]);
+        let mut out = String::with_capacity(json.len() + (end - at) + 1);
+        out.push_str(&json[..end]);
+        out.push(',');
+        out.push_str(&json[at..end]);
+        out.push_str(&json[end..]);
+        out
+    }
+
+    fn json_value_len(input: &str) -> usize {
+        let bytes = input.as_bytes();
+        match bytes.first().copied() {
+            Some(b'"') => {
+                let mut index = 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        index += 2;
+                        continue;
+                    }
+                    if bytes[index] == b'"' {
+                        return index + 1;
+                    }
+                    index += 1;
+                }
+                panic!("unterminated string in {input}");
+            }
+            Some(b'-' | b'0'..=b'9') => bytes
+                .iter()
+                .position(|byte| !matches!(byte, b'-' | b'0'..=b'9'))
+                .unwrap_or(bytes.len()),
+            other => panic!("unsupported JSON value {other:?} in {input}"),
+        }
     }
 
     fn mock_commitment_tx(config: &ConsensusConfig) -> CommitmentTransaction {
