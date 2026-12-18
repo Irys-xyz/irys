@@ -1084,6 +1084,41 @@ mod tests {
         }
     }
 
+    /// The commitment hashes `signature.as_bytes()`. Parsing stores parity as
+    /// 27 or 28. Byte 2 is not a parity encoding.
+    #[test]
+    fn ingress_proof_hash_canonicalizes_the_recovery_byte() {
+        let mut raw = [0_u8; 65];
+        raw[..32].fill(0x11);
+        raw[32..64].fill(0x22);
+        let proof = |recovery: u8| {
+            let mut bytes = raw;
+            bytes[64] = recovery;
+            let signature = IrysSignature::new(Signature::from_raw_array(&bytes).unwrap());
+            encode_ingress_proof(&BlockIngressProof::V2(BlockIngressProofV2 {
+                signature,
+                chunk_start: 1,
+                chunk_end: 2,
+                ingress_root: crate::IngressRoot(H256::repeat_byte(0x33)),
+                anchor: H256::repeat_byte(0x44),
+            }))
+        };
+        // 0 and 27 are even. 1 and 28 are odd. 35 is the first EIP-155 byte
+        // and is even: 27 + ((v - 35) % 2).
+        for (recovery, canonical) in [(0_u8, 27_u8), (1, 28), (27, 27), (28, 28), (35, 27)] {
+            let encoded = proof(recovery);
+            assert_eq!(encoded, proof(canonical), "recovery {recovery}");
+            assert_eq!(encoded[65], canonical, "recovery {recovery}");
+        }
+
+        raw[64] = 2;
+        let err = Signature::from_raw_array(&raw).unwrap_err();
+        assert!(
+            matches!(err, alloy_primitives::SignatureError::InvalidParity(2)),
+            "{err}"
+        );
+    }
+
     #[test]
     #[should_panic(expected = "recovery byte must be 27 or 28, got 0")]
     fn vector_reader_rejects_recovery_byte_zero() {
