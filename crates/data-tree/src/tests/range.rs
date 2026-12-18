@@ -1230,6 +1230,33 @@ fn one_chunk_paths_reject_unequal_endpoint_bytes() {
 }
 
 #[test]
+fn unequal_endpoint_bytes_fail_before_a_truncated_path() {
+    let geometry = Geometry::TESTING;
+    let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let chunk = chunk_bytes(&geometry, &data, 0);
+    let mut different = chunk.to_vec();
+    different[0] ^= 1;
+    assert_eq!(different.len(), chunk.len());
+    assert_ne!(different.as_slice(), chunk);
+    let mut truncated = tree.chunk_proof(0).unwrap().into_bytes();
+    truncated.pop();
+    assert_eq!(
+        segment_range_proof_from_chunk_proofs(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            1,
+            2,
+            &[DataPath::from_untrusted_bytes(truncated)],
+            chunk,
+            &different,
+        ),
+        Err(VerifyError::ChunkRootMismatch)
+    );
+}
+
+#[test]
 fn one_chunk_range_rejects_different_boundary_slices() {
     let geometry = Geometry::TESTING;
     let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
