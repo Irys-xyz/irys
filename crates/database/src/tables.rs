@@ -942,29 +942,33 @@ mod compact_row_check_tests {
         let mut overwide_ledger = TxLeafBindingFlags::default();
         overwide_ledger.set_ledger_id_len(7);
         let mut row = overwide_ledger.into_bytes().to_vec();
-        row.extend_from_slice(&[0_u8; 16]);
-        assert!(
-            TxLeafBinding::decompress(&row).is_err(),
-            "ledger_id length 7 is above u32"
-        );
+        // Seven ledger bytes plus two hashes is 71. A shorter payload fails the
+        // length check and hides a missing width check.
+        row.extend_from_slice(&[0_u8; 80]);
+        let error =
+            TxLeafBinding::check_compact_row(&row).expect_err("ledger_id length 7 is above u32");
+        assert!(error.contains("ledger_id length 7 exceeds 4"), "{error}");
+        assert!(TxLeafBinding::decompress(&row).is_err());
 
         let mut overwide_size = TxLeafBindingFlags::default();
         overwide_size.set_data_size_len(9);
         let mut row = overwide_size.into_bytes().to_vec();
         row.extend_from_slice(&[0_u8; 80]);
-        assert!(
-            TxLeafBinding::decompress(&row).is_err(),
-            "data_size length 9 is above u64"
-        );
+        let error =
+            TxLeafBinding::check_compact_row(&row).expect_err("data_size length 9 is above u64");
+        assert!(error.contains("data_size length 9 exceeds 8"), "{error}");
+        assert!(TxLeafBinding::decompress(&row).is_err());
 
         let mut overwide_prefix = TxLeafBindingFlags::default();
         overwide_prefix.set_prefix_size_len(9);
         let mut row = overwide_prefix.into_bytes().to_vec();
         row.extend_from_slice(&[0_u8; 80]);
-        assert!(
-            TxLeafBinding::decompress(&row).is_err(),
-            "prefix_size length 9 is above u64"
-        );
+        let error =
+            TxLeafBinding::check_compact_row(&row).expect_err("prefix_size length 9 is above u64");
+        assert!(error.contains("prefix_size length 9 exceeds 8"), "{error}");
+        assert!(TxLeafBinding::decompress(&row).is_err());
+
+        // `metadata_format` length is one flag bit. A stored row cannot carry a length above 1.
 
         // Length 4 fits a u32, but these bytes are taken from the hash region.
         let mut wide_ledger = TxLeafBindingFlags::default();

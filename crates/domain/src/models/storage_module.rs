@@ -12120,8 +12120,17 @@ mod tests {
             assert!(check_stored_tx_path(path_hash, &proof, &corrupt).is_err());
         }
 
-        for malformed in [&[][..], &proof[..proof.len() - 1]] {
-            assert!(check_stored_tx_path(path_hash, malformed, &binding).is_err());
+        // The key is the hash of these bytes. A stale key would reject them
+        // even if the length check were gone. 17 is not 16 plus a multiple of 32.
+        let seventeen = [0_u8; 17];
+        for malformed in [&[][..], seventeen.as_slice()] {
+            let key = tx_path_hash(binding.tx_entry_hash(), malformed);
+            let error = check_stored_tx_path(key, malformed, &binding)
+                .expect_err("path length must be 16 plus a multiple of 32");
+            assert!(
+                error.to_string().contains("16 plus a multiple of 32"),
+                "{error}"
+            );
         }
     }
 
