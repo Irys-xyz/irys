@@ -118,10 +118,17 @@ proofs_hash = tagged("irys/l1/header/v2/ingress-proofs",
   group_hash_0 || group_hash_1 || ...)
 ```
 
-A signature is `be256(r) || be256(s) || u8(v)`, where `v` is 27 or 28. A JSON
-signature recovery byte is normalized to 27 or 28 before hashing; an external
-verifier must do the same. A block proof omits the transaction ID, the data
-root, the data size and the chain ID.
+A signature is `be256(r) || be256(s) || u8(v)`. The hash stores `v` as 27 or
+28. JSON carries the 65 bytes as base58. The decoder maps the last byte to
+that stored byte:
+
+- 0 and 1 become 27 and 28.
+- 27 and 28 stay 27 and 28.
+- 35 to 255 become `27 + ((v - 35) % 2)`, the EIP-155 parity.
+- Any other byte is rejected.
+
+An external verifier must apply the same map before it hashes. A block proof
+omits the transaction ID, the data root, the data size and the chain ID.
 `tx_ids`, `tx_root` and `chain` commit to these values.
 
 ### Fields that the hash does not cover
