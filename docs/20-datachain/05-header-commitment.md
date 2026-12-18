@@ -211,5 +211,7 @@ version 1 header has no opening.
 
 `crates/types/vectors/header-commitment.json` contains headers with each inner
 hash, the block hash and the signature digest.
-`crates/types/tests/python/header_commitment_ref.py` rebuilds these values from
-the JSON header with no node code.
+`crates/types/tests/python/header_commitment_ref.py` is the independent
+generator. Its `main` builds the headers and writes the JSON. It does not read
+that file back. The Rust test reads the JSON. `--check` compares the generator
+to the file and writes nothing.

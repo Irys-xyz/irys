@@ -209,10 +209,12 @@ version 1. Each child of E and each later block uses version 2. Validation gets
 this state from the parent block's epoch snapshot. Block production uses the
 same state.
 
-With version 1, a node that deletes the PoA chunk of a block cannot check that
-block's signature or rebuild its hash. With version 2, the header stays
+With version 1, the block hash is the keccak hash of the signature. A node
+that deletes the PoA chunk can still rebuild that hash from the signature.
+The missing chunk prevents authenticating the signed fields, because the
+version 1 signature covers the chunk. With version 2, the header stays
 verifiable without the chunk. A chunk that is fetched again later is checked
-against `chunk_hash`. Version 1 blocks still need their chunks.
+against `chunk_hash`.
 
 The receipt has these fields:
 
@@ -239,14 +241,14 @@ ones it expects. The header verifier does these steps in this order:
 2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
    `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
    length from the signed header.
-3. Subtract the trusted previous ledger total from the current header's signed
+3. Open `txPath` with the trusted root, position, and count, and with the entry
+   rebuilt from the receipt fields. The path returns the block chunk range and
+   the block total. The block chunk range comes from the bound start and the
+   width `ceil(dataSize / chunk_size)`. It does not come from a receipt field.
+4. Subtract the trusted previous ledger total from the current header's signed
    ledger `total_chunks` with checked subtraction. The result is the trusted
-   block total.
-4. Open `txPath` with the trusted root, position, and count, and with the entry
-   rebuilt from the receipt fields. Require the path's block total to equal the
-   trusted block total. The block chunk range comes from the bound start and
-   the width `ceil(dataSize / chunk_size)`. It does not come from a receipt
-   field.
+   block total. Require the path's block total to equal that trusted block
+   total. A malformed path is reported before this subtraction.
 5. Add the trusted previous ledger total to the range start. The result is the
    absolute ledger chunk offset.
 

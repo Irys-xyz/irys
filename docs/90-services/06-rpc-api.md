@@ -198,9 +198,10 @@ ledgers. Term-ledger receipts are not supported.
 
 The receipt can be verified against a signed block header or against a trusted
 block-index anchor. A version 1 header must contain its signed PoA chunk. A
-version 2 header can have `poa.chunk` set to `null`. The version 2 signing
-preimage contains `chunkHash`, but it does not contain `poa.chunk`. Block
-validation binds the chunk bytes to this hash.
+version 2 header can have `poa.chunk` set to `null`. The version 2 miner signs
+`tagged("irys/l1/header/v2/signature", block_hash)`. `chunk_hash` is inside the
+mining group of that block hash. `poa.chunk` is outside the block hash. Block
+validation binds the chunk bytes to `chunk_hash`.
 
 The response fields are:
 
@@ -228,13 +229,16 @@ Example:
 ```
 
 The header path checks the position and count against the signed transaction
-list and takes the previous ledger total from a trusted chain index. The anchor
-path takes the root and both ledger totals from a trusted block index. In both
-paths, `txPath` is `be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC
-9162 siblings in leaf-to-root order. The verifier requires the authenticated
-block total to equal the trusted current total minus the previous total. The
-proved block chunk range comes from the bound start and transaction width. It
-does not come from a receipt field. The full trust rules are in
+list. It opens `txPath` first, then subtracts a trusted previous ledger total
+from the signed current total. It requires the path's block total to equal
+that difference. The anchor path and the header-opening path do not take a
+previous total. Each opens `txPath`, then sets the previous total to the
+trusted current total minus the proved block total, and rejects the receipt
+when the current total is below that proved total. In every path, `txPath` is
+`be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC 9162 siblings in
+leaf-to-root order. The proved block chunk range comes from the bound start
+and transaction width. It does not come from a receipt field. The full trust
+rules are in
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
 A receipt proves inclusion only. To prove data content, fetch the chunks in a
