@@ -214,28 +214,27 @@ impl IrysApiClient {
         self.make_request_url(url.as_str(), method, body).await
     }
 
+    /// Send `method` to `url`.
+    ///
+    /// Redirects are off. The client does not follow one, including the
+    /// server root redirect from `/` to `/v1/info`. Typed routes already
+    /// request `/v1`.
     pub async fn make_request_url<RESBODY: DeserializeOwned, REQBODY: Serialize>(
         &self,
         url: &str,
         method: Method,
         body: Option<&REQBODY>,
     ) -> Result<Option<RESBODY>> {
-        self.make_request_url_capped(url, method, body, self.max_peer_response_bytes)
-            .await
-    }
-
-    pub(crate) async fn make_request_url_capped<RESBODY: DeserializeOwned, REQBODY: Serialize>(
-        &self,
-        url: &str,
-        method: Method,
-        body: Option<&REQBODY>,
-        cap: u64,
-    ) -> Result<Option<RESBODY>> {
-        Ok(match self.read_json(url, method, body, cap).await? {
-            JsonResponse::Value(value) => Some(value),
-            // POST routes use an empty 200 for success. 404 stays absent here.
-            JsonResponse::Empty | JsonResponse::NotFound => None,
-        })
+        Ok(
+            match self
+                .read_json(url, method, body, self.max_peer_response_bytes)
+                .await?
+            {
+                JsonResponse::Value(value) => Some(value),
+                // POST routes use an empty 200 for success. 404 stays absent here.
+                JsonResponse::Empty | JsonResponse::NotFound => None,
+            },
+        )
     }
 
     /// JSON GET. Only 404 is absence. An empty 200 is an error: it is not a

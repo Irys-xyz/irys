@@ -251,7 +251,7 @@ impl IrysApiClient {
             verified.block_hash(),
             trust.trusted_receipt(tx_id, ledger).await?,
         )?;
-        Ok(verified_receipt(verified, status))
+        Ok(VerifiedReceipt { verified, status })
     }
 }
 
@@ -272,10 +272,6 @@ fn status_from_trusted_receipt(
         Some(trusted) if trusted.status == TxReceiptStatus::Final => Ok(TxReceiptStatus::Final),
         _ => Ok(TxReceiptStatus::Pending),
     }
-}
-
-fn verified_receipt(verified: VerifiedTxReceipt, status: TxReceiptStatus) -> VerifiedReceipt {
-    VerifiedReceipt { verified, status }
 }
 
 /// Trust source that reads one node's public HTTP API.
@@ -480,19 +476,19 @@ impl TrustedChain for HttpTrustedChain {
             }
             full_header
         } else {
-            header.clone()
+            header
         };
-        let previous_total_chunks = if header.height == 0 {
+        let previous_total_chunks = if full_header.height == 0 {
             0
         } else {
             // The height route can miss a block the hash route still has.
             // A different hash from the height route is not replaced by the
             // hash route: that block is the canonical parent, or the data is
             // inconsistent.
-            let parent = match self.header_at_height(header.height - 1).await? {
+            let parent = match self.header_at_height(full_header.height - 1).await? {
                 Some(parent) => parent,
                 None => self
-                    .header_by_hash(header.previous_block_hash, false)
+                    .header_by_hash(full_header.previous_block_hash, false)
                     .await?
                     .ok_or_else(|| {
                         missing(eyre!(
@@ -500,7 +496,7 @@ impl TrustedChain for HttpTrustedChain {
                         ))
                     })?,
             };
-            header_previous_total(&parent, header.previous_block_hash, ledger)?
+            header_previous_total(&parent, full_header.previous_block_hash, ledger)?
         };
         ledger_total(&full_header, ledger)?;
         Ok(Some(TrustedCanonicalBlock::Live {
@@ -572,12 +568,7 @@ fn header_previous_total(
         )));
     }
     // A ledger the predecessor header does not list has not started. Its total is 0.
-    Ok(parent
-        .data_ledgers
-        .iter()
-        .find(|entry| entry.ledger_id == u32::from(ledger))
-        .map(|entry| entry.total_chunks)
-        .unwrap_or(0))
+    Ok(parent.ledger_total_chunks(ledger))
 }
 
 fn index_ledger(
@@ -619,7 +610,7 @@ mod tests {
     use irys_types::CombinedBlockHeader;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -1091,7 +1082,7 @@ mod tests {
         child_total: u64,
     }
 
-    fn serve_index_chain(chain: &IndexChain) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    fn serve_index_chain(chain: &IndexChain) -> RecordedServer {
         let child_header = chain_header_json(chain.height, chain.header_hash, chain.previous_hash);
         let parent_header = chain_header_json(
             chain.height.saturating_sub(1),
@@ -1177,22 +1168,55 @@ mod tests {
         None
     }
 
-    fn serve_recorded(
-        respond: impl Fn(&str) -> (u16, Vec<u8>) + Send + 'static,
-    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    /// Stays up until [`RecordedServer::shutdown`]. Drop stops the thread and joins it.
+    struct RecordedServer {
+        addr: std::net::SocketAddr,
+        paths: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RecordedServer {
+        fn addr(&self) -> std::net::SocketAddr {
+            self.addr
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.paths.lock().expect("paths").clone()
+        }
+
+        fn shutdown(mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("recorded server");
+            }
+        }
+    }
+
+    impl Drop for RecordedServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_recorded(respond: impl Fn(&str) -> (u16, Vec<u8>) + Send + 'static) -> RecordedServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let paths = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&paths);
+        let recorded_paths = Arc::clone(&paths);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
         listener.set_nonblocking(true).expect("nonblocking");
-        std::thread::spawn(move || {
-            let mut last_activity = Instant::now();
-            let mut saw_request = false;
+        let handle = std::thread::spawn(move || {
             loop {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        saw_request = true;
-                        last_activity = Instant::now();
                         stream.set_nonblocking(false).ok();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1224,7 +1248,7 @@ mod tests {
                             .and_then(|line| line.split_whitespace().nth(1))
                             .unwrap_or("")
                             .to_string();
-                        recorded.lock().expect("paths").push(target.clone());
+                        recorded_paths.lock().expect("paths").push(target.clone());
                         let (status, body) = respond(&target);
                         let reason = if status == 200 { "OK" } else { "ERR" };
                         let header = format!(
@@ -1235,10 +1259,7 @@ mod tests {
                         stream.write_all(&body).expect("body");
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if saw_request && last_activity.elapsed() > Duration::from_millis(300) {
-                            break;
-                        }
-                        if last_activity.elapsed() > Duration::from_secs(8) {
+                        if stop_flag.load(Ordering::SeqCst) {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(10));
@@ -1247,7 +1268,12 @@ mod tests {
                 }
             }
         });
-        (addr, paths)
+        RecordedServer {
+            addr,
+            paths,
+            stop,
+            handle: Some(handle),
+        }
     }
 
     #[tokio::test]
@@ -1262,12 +1288,13 @@ mod tests {
             parent_total: 9,
             child_total: 10,
         };
-        let (addr, paths) = serve_index_chain(&chain);
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let recorded = serve_index_chain(&chain);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), recorded.addr());
         let got = trust
             .canonical_block(chain.header_hash, DataLedger::Submit)
             .await;
-        let paths = paths.lock().expect("paths").clone();
+        let paths = recorded.paths();
+        recorded.shutdown();
         assert!(
             matches!(got, Ok(None)),
             "index hash {:#x} is not the header: {got:?} paths {paths:?}",
@@ -1289,12 +1316,13 @@ mod tests {
             parent_total: 0,
             child_total: 1,
         };
-        let (addr, paths) = serve_index_chain(&chain);
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let recorded = serve_index_chain(&chain);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), recorded.addr());
         let got = trust
             .canonical_block(chain.header_hash, DataLedger::Submit)
             .await;
-        let paths = paths.lock().expect("paths").clone();
+        let paths = recorded.paths();
+        recorded.shutdown();
         assert!(
             matches!(got, Ok(None)),
             "genesis index hash differs from the header: {got:?} paths {paths:?}",
@@ -1317,13 +1345,14 @@ mod tests {
             parent_total: 9,
             child_total: 10,
         };
-        let (addr, paths) = serve_index_chain(&chain);
-        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let recorded = serve_index_chain(&chain);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), recorded.addr());
         let got = trust
             .canonical_block(chain.header_hash, DataLedger::Submit)
             .await
             .expect("canonical block");
-        let paths = paths.lock().expect("paths").clone();
+        let paths = recorded.paths();
+        recorded.shutdown();
         let index_paths: Vec<_> = paths
             .iter()
             .filter(|path| path.contains("block-index"))
@@ -1372,15 +1401,17 @@ mod tests {
         let hash = H256::repeat_byte(0x44);
         let header = submit_header(7, hash, H256::repeat_byte(0x11), 1);
         let hash_path = hash.to_string();
-        let (addr, _) = serve_recorded(move |target| {
+        let recorded = serve_recorded(move |target| {
             if target.contains(&hash_path) && !target.contains("/full") {
                 (200, header.clone())
             } else {
                 (404, Vec::new())
             }
         });
+        let addr = recorded.addr();
         let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
         let got = trust.canonical_block(hash, DataLedger::Submit).await;
+        recorded.shutdown();
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
             "a height gap is not an absent block: {got:?}"
@@ -1394,7 +1425,7 @@ mod tests {
         let asked_header = submit_header(5, asked, H256::repeat_byte(0x11), 1);
         let other_header = submit_header(5, other, H256::repeat_byte(0x11), 1);
         let asked_path = asked.to_string();
-        let (addr, paths) = serve_recorded(move |target| {
+        let recorded = serve_recorded(move |target| {
             if target.contains("/full") || target.contains(&asked_path) {
                 (200, asked_header.clone())
             } else if target.contains("/block/5") {
@@ -1403,9 +1434,11 @@ mod tests {
                 (404, Vec::new())
             }
         });
+        let addr = recorded.addr();
         let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
         let got = trust.canonical_block(asked, DataLedger::Submit).await;
-        let paths = paths.lock().expect("paths").clone();
+        let paths = recorded.paths();
+        recorded.shutdown();
         assert!(
             matches!(got, Ok(None)),
             "a different hash at that height is not canonical: {got:?} paths {paths:?}"
@@ -1424,7 +1457,7 @@ mod tests {
         let parent_header = submit_header(4, parent, H256::repeat_byte(0x10), 9);
         let child_path = child.to_string();
         let parent_path = parent.to_string();
-        let (addr, _) = serve_recorded(move |target| {
+        let recorded = serve_recorded(move |target| {
             if target.contains("block-index") {
                 (200, b"[]".to_vec())
             } else if target.contains("/block/4") {
@@ -1437,11 +1470,13 @@ mod tests {
                 (404, Vec::new())
             }
         });
+        let addr = recorded.addr();
         let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
         let got = trust
             .canonical_block(child, DataLedger::Submit)
             .await
             .expect("parent is available by hash");
+        recorded.shutdown();
         match got {
             Some(TrustedCanonicalBlock::Live {
                 header,
@@ -1458,9 +1493,11 @@ mod tests {
     #[tokio::test]
     async fn empty_trusted_block_body_is_missing_data() {
         let hash = H256::repeat_byte(0x44);
-        let (addr, _) = serve_recorded(|_| (200, b" \n".to_vec()));
+        let recorded = serve_recorded(|_| (200, b" \n".to_vec()));
+        let addr = recorded.addr();
         let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
         let got = trust.canonical_block(hash, DataLedger::Submit).await;
+        recorded.shutdown();
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
             "an empty block body is not an absent block: {got:?}"
@@ -1477,10 +1514,12 @@ mod tests {
             trusted_block_hash: Some(receipt.block_hash),
             trusted_status: TxReceiptStatus::Pending,
         };
-        let (addr, _) = serve_recorded(|_| (200, b" \n".to_vec()));
+        let recorded = serve_recorded(|_| (200, b" \n".to_vec()));
+        let addr = recorded.addr();
         let got = IrysApiClient::default()
             .fetch_verified_tx_receipt(addr, &trust, receipt.tx_id, DataLedger::Submit)
             .await;
+        recorded.shutdown();
         assert!(
             matches!(got, Err(ReceiptClientError::Fetch(_))),
             "an empty receipt body is not NotFound: {got:?}"
@@ -1496,7 +1535,7 @@ mod tests {
         let child_header = submit_header(5, child, parent, 10);
         let parent_header = submit_header(4, parent, H256::repeat_byte(0x10), 9);
         let child_path = child.to_string();
-        let (addr, _) = serve_recorded(move |target| {
+        let recorded = serve_recorded(move |target| {
             if target.contains("block-index") {
                 (404, Vec::new())
             } else if target.contains("/block/4") {
@@ -1507,8 +1546,10 @@ mod tests {
                 (404, Vec::new())
             }
         });
+        let addr = recorded.addr();
         let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
         let got = trust.canonical_block(child, DataLedger::Submit).await;
+        recorded.shutdown();
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
             "a block-index 404 is not an empty index: {got:?}"
@@ -1522,7 +1563,7 @@ mod tests {
         let child_header = submit_header(5, child, parent, 10);
         let parent_header = submit_header(4, parent, H256::repeat_byte(0x10), 9);
         let child_path = child.to_string();
-        let (addr, _) = serve_recorded(move |target| {
+        let recorded = serve_recorded(move |target| {
             if target.contains("block-index") {
                 (200, b" \n".to_vec())
             } else if target.contains("/block/4") {
@@ -1533,8 +1574,10 @@ mod tests {
                 (404, Vec::new())
             }
         });
+        let addr = recorded.addr();
         let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
         let got = trust.canonical_block(child, DataLedger::Submit).await;
+        recorded.shutdown();
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
             "an empty block-index body is not an empty index: {got:?}"
@@ -1776,7 +1819,7 @@ mod tests {
         let child_header = versioned_submit_header(true, 5, child, parent, 10);
         let parent_header = versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), 9);
         let child_path = child.to_string();
-        let (addr, paths) = serve_recorded(move |target| {
+        let recorded = serve_recorded(move |target| {
             if target.contains("block-index") {
                 (200, b"[]".to_vec())
             } else if target.contains("/full") {
@@ -1789,9 +1832,11 @@ mod tests {
                 (404, Vec::new())
             }
         });
+        let addr = recorded.addr();
         let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
         let got = trust.canonical_block(child, DataLedger::Submit).await;
-        let paths = paths.lock().expect("paths").clone();
+        let paths = recorded.paths();
+        recorded.shutdown();
         match got {
             Ok(Some(TrustedCanonicalBlock::Live {
                 header,
@@ -1823,7 +1868,7 @@ mod tests {
         let full = versioned_submit_header(false, 5, child, other_parent, 10);
         let parent_header = versioned_submit_header(false, 4, parent, H256::repeat_byte(0x10), 9);
         let child_path = child.to_string();
-        let (addr, _) = serve_recorded(move |target| {
+        let recorded = serve_recorded(move |target| {
             if target.contains("block-index") {
                 (200, b"[]".to_vec())
             } else if target.contains("/full") {
@@ -1836,8 +1881,10 @@ mod tests {
                 (404, Vec::new())
             }
         });
+        let addr = recorded.addr();
         let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
         let got = trust.canonical_block(child, DataLedger::Submit).await;
+        recorded.shutdown();
         assert!(
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
             "a full header with a different parent is missing data: {got:?}"
@@ -1859,7 +1906,7 @@ mod tests {
         let config = serde_json::to_vec(&Canonical(ConsensusConfig::testing())).expect("config");
         let receipt_body = serde_json::to_vec(&receipt).expect("receipt json");
         let hash_path = block_hash.to_string();
-        let (trust_addr, paths) = serve_recorded(move |target| {
+        let recorded = serve_recorded(move |target| {
             if target.contains("/network/config") {
                 (200, config.clone())
             } else if target.contains("block-index") {
@@ -1872,12 +1919,14 @@ mod tests {
                 (404, Vec::new())
             }
         });
+        let trust_addr = recorded.addr();
         let server = serve_json(receipt_body);
         let trust = HttpTrustedChain::new(IrysApiClient::default(), trust_addr);
         let got = IrysApiClient::default()
             .fetch_verified_tx_receipt(server, &trust, receipt.tx_id, DataLedger::Submit)
             .await;
-        let paths = paths.lock().expect("paths").clone();
+        let paths = recorded.paths();
+        recorded.shutdown();
         let config_reads = paths
             .iter()
             .filter(|path| path.contains("/network/config"))
@@ -2007,7 +2056,7 @@ mod tests {
         let hash_path = receipt.block_hash.to_string();
         let config_count = Arc::new(AtomicUsize::new(0));
         let info_count = Arc::new(AtomicUsize::new(0));
-        let (trust_addr, paths) = serve_recorded(move |target| {
+        let recorded = serve_recorded(move |target| {
             let segment = request_segment(target);
             if target.contains("/network/config") {
                 let read = config_count.fetch_add(1, Ordering::SeqCst);
@@ -2039,12 +2088,14 @@ mod tests {
             }
             (404, Vec::new())
         });
+        let trust_addr = recorded.addr();
         let server = serve_json(untrusted);
         let trust = HttpTrustedChain::new(IrysApiClient::default(), trust_addr);
         let got = IrysApiClient::default()
             .fetch_verified_tx_receipt(server, &trust, receipt.tx_id, ledger)
             .await;
-        let paths = paths.lock().expect("paths").clone();
+        let paths = recorded.paths();
+        recorded.shutdown();
         HttpFetch {
             got,
             paths,
