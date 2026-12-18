@@ -317,14 +317,12 @@ impl TrustedChain for HttpTrustedChain {
                         header.height - 1
                     )));
                 };
-                // A clamped index range can repeat the same item. That is not a parent.
-                if parent.block_hash == item.block_hash {
-                    return Err(missing(eyre!(
-                        "trusted block index returned the same block for height {} and its parent",
-                        header.height
-                    )));
-                }
-                index_ledger(&parent, ledger)?.total_chunks
+                indexed_previous_total(
+                    &parent,
+                    header.previous_block_hash,
+                    item.block_hash,
+                    ledger,
+                )?
             };
             return Ok(Some(TrustedCanonicalBlock::Indexed {
                 height: header.height,
@@ -357,7 +355,7 @@ impl TrustedChain for HttpTrustedChain {
                     "trusted chain has no parent of live block {block_hash}"
                 )));
             };
-            ledger_total(&parent, ledger)?
+            header_previous_total(&parent, header.previous_block_hash, ledger)?
         };
         ledger_total(&full_header, ledger)?;
         Ok(Some(TrustedCanonicalBlock::Live {
@@ -384,6 +382,48 @@ impl TrustedChain for HttpTrustedChain {
 /// `confirmed` is the block-index tip. The depth delta is `block_tree_depth - migration_depth`.
 fn derived_finalized_height(confirmed: u64, block_tree_depth: u64, migration_depth: u64) -> u64 {
     confirmed.saturating_sub(block_tree_depth.saturating_sub(migration_depth))
+}
+
+fn indexed_previous_total(
+    parent: &BlockIndexItem,
+    previous_block_hash: H256,
+    inclusion_hash: H256,
+    ledger: DataLedger,
+) -> Result<u64, ReceiptClientError> {
+    // A clamped index range can repeat the inclusion block. That is not its parent.
+    if parent.block_hash != previous_block_hash || parent.block_hash == inclusion_hash {
+        return Err(missing(eyre!(
+            "trusted block index parent {} is not the previous block of {inclusion_hash}",
+            parent.block_hash
+        )));
+    }
+    // A ledger the predecessor does not list has not started. Its total is 0.
+    Ok(parent
+        .ledgers
+        .iter()
+        .find(|entry| entry.ledger == ledger)
+        .map(|entry| entry.total_chunks)
+        .unwrap_or(0))
+}
+
+fn header_previous_total(
+    parent: &IrysBlockHeader,
+    previous_block_hash: H256,
+    ledger: DataLedger,
+) -> Result<u64, ReceiptClientError> {
+    if parent.block_hash() != previous_block_hash {
+        return Err(missing(eyre!(
+            "trusted parent {} is not block {previous_block_hash}",
+            parent.block_hash()
+        )));
+    }
+    // A ledger the predecessor header does not list has not started. Its total is 0.
+    Ok(parent
+        .data_ledgers
+        .iter()
+        .find(|entry| entry.ledger_id == u32::from(ledger))
+        .map(|entry| entry.total_chunks)
+        .unwrap_or(0))
 }
 
 fn index_ledger(
@@ -426,6 +466,91 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::time::Duration;
+
+    #[test]
+    fn missing_predecessor_ledger_entry_has_total_zero() {
+        let parent = BlockIndexItem {
+            block_hash: H256::repeat_byte(0x11),
+            num_ledgers: 1,
+            ledgers: vec![LedgerIndexItem {
+                total_chunks: 9,
+                tx_root: H256::repeat_byte(0x22),
+                ledger: DataLedger::Publish,
+            }],
+        };
+        let total = indexed_previous_total(
+            &parent,
+            H256::repeat_byte(0x11),
+            H256::repeat_byte(0x33),
+            DataLedger::Submit,
+        )
+        .expect("a parent index item with no Submit entry has total 0");
+        assert_eq!(total, 0);
+
+        let present = BlockIndexItem {
+            block_hash: H256::repeat_byte(0x11),
+            num_ledgers: 1,
+            ledgers: vec![LedgerIndexItem {
+                total_chunks: 17,
+                tx_root: H256::repeat_byte(0x22),
+                ledger: DataLedger::Submit,
+            }],
+        };
+        assert_eq!(
+            indexed_previous_total(
+                &present,
+                H256::repeat_byte(0x11),
+                H256::repeat_byte(0x33),
+                DataLedger::Submit,
+            )
+            .expect("present predecessor total"),
+            17
+        );
+
+        let wrong_parent = indexed_previous_total(
+            &parent,
+            H256::repeat_byte(0x44),
+            H256::repeat_byte(0x33),
+            DataLedger::Submit,
+        );
+        assert!(
+            matches!(wrong_parent, Err(ReceiptClientError::MissingTrustedData(_))),
+            "a different parent hash is not total 0: {wrong_parent:?}"
+        );
+    }
+
+    #[test]
+    fn missing_predecessor_header_ledger_has_total_zero() {
+        let mut parent = IrysBlockHeader::new_mock_header();
+        let parent_hash = parent.block_hash();
+        parent
+            .data_ledgers
+            .retain(|entry| entry.ledger_id != u32::from(DataLedger::Submit));
+        let total = header_previous_total(&parent, parent_hash, DataLedger::Submit)
+            .expect("a parent header with no Submit ledger has total 0");
+        assert_eq!(total, 0);
+
+        let mut present = IrysBlockHeader::new_mock_header();
+        let present_hash = present.block_hash();
+        let submit = present
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("mock header has a Submit ledger");
+        submit.total_chunks = 17;
+        assert_eq!(
+            header_previous_total(&present, present_hash, DataLedger::Submit)
+                .expect("present predecessor total"),
+            17
+        );
+
+        let wrong_parent =
+            header_previous_total(&parent, H256::repeat_byte(0x44), DataLedger::Submit);
+        assert!(
+            matches!(wrong_parent, Err(ReceiptClientError::MissingTrustedData(_))),
+            "a different parent hash is not total 0: {wrong_parent:?}"
+        );
+    }
 
     #[test]
     fn derived_finalized_height_uses_the_index_tip_and_depths() {
