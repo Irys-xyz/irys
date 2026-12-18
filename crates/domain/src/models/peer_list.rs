@@ -1564,10 +1564,10 @@ impl PeerListDataInner {
                     .insert(peer_item.address.api, peer_id);
             }
             // Flush only inserts current keys; the old row stays on disk unless
-            // we stage it. Drop the new key from the delete set if a previous
-            // collapse had marked it.
+            // we stage it. A delete already staged for the destination stays
+            // until the row that lands there is persistent. The cache decision
+            // below cancels it then.
             self.pending_db_removals.insert(old_peer_id);
-            self.pending_db_removals.remove(&peer_id);
             // The demotion follows the row, not the id it left behind.
             if self.demoted_until_stake.remove(&old_peer_id) {
                 self.demoted_until_stake.insert(peer_id);
