@@ -1093,4 +1093,71 @@ mod tests {
             wrong
         );
     }
+
+    #[test]
+    fn receipt_rejects_zero_size_a_short_path_and_an_empty_ledger() {
+        let fixture = fixture(32);
+        let mut zero = fixture.receipt.clone();
+        zero.data_size = 0;
+        assert_eq!(
+            verify_tx_receipt(&zero, &fixture.header),
+            Err(TxReceiptError::TransactionPath(TxRootError::DataSizeZero))
+        );
+
+        let mut empty_path = fixture.receipt.clone();
+        empty_path.tx_path = Base64(Vec::new());
+        assert!(matches!(
+            verify_tx_receipt(&empty_path, &fixture.header),
+            Err(TxReceiptError::TransactionPath(
+                TxRootError::InvalidProofLength { .. }
+            ))
+        ));
+
+        let mut short = fixture.receipt.clone();
+        short.tx_path.0.pop();
+        assert!(matches!(
+            verify_tx_receipt(&short, &fixture.header),
+            Err(TxReceiptError::TransactionPath(
+                TxRootError::InvalidProofLength { .. }
+            ))
+        ));
+
+        let mut corrupt = fixture.receipt.clone();
+        let last = corrupt.tx_path.0.len() - 1;
+        corrupt.tx_path.0[last] ^= 1;
+        assert!(verify_tx_receipt(&corrupt, &fixture.header).is_err());
+
+        let mut header = fixture.header.clone();
+        header.data_ledgers[0].tx_ids.0.clear();
+        resign(&fixture, &mut header);
+        let mut missing = fixture.receipt.clone();
+        missing.block_hash = header.block_hash();
+        missing.leaf_count = 0;
+        assert!(matches!(
+            verify_tx_receipt(&missing, &header),
+            Err(TxReceiptError::TransactionNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn receipt_accepts_a_ledger_total_of_u64_max() {
+        let geometry = Geometry::new(1, 1).expect("one-byte chunks");
+        let fixture = fixture_on_ledger_with_geometry(0, &[1], DataLedger::Submit, &geometry);
+        let mut header = fixture.header.clone();
+        header.data_ledgers[0].total_chunks = u64::MAX;
+        resign(&fixture, &mut header);
+        let mut receipt = fixture.receipt.clone();
+        receipt.block_hash = header.block_hash();
+        let verified = super::verify_tx_receipt(
+            receipt.tx_id,
+            DataLedger::Submit,
+            &receipt,
+            &header,
+            u64::MAX - 1,
+            &geometry,
+        )
+        .expect("one chunk at the last u64 offset fits");
+        assert_eq!(verified.ledger_chunk_offset, u64::MAX - 1);
+        assert_eq!(verified.block_chunk_range, 0..1);
+    }
 }

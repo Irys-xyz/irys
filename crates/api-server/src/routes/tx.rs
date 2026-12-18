@@ -1725,4 +1725,56 @@ mod tests {
             "a database row at the oldest resident height is still in the tree"
         );
     }
+
+    #[test]
+    fn unknown_receipt_tx_is_not_found() {
+        let (db, _tmp) = open_db();
+        let tree = tree_at_height(0);
+        let err = super::assemble_tx_receipt(
+            &tree,
+            &db,
+            Geometry::TESTING,
+            DataLedger::Submit,
+            H256::repeat_byte(0x99),
+        )
+        .expect_err("unknown tx");
+        assert!(matches!(err, ApiError::ErrNoId { .. }), "{err}");
+        assert_eq!(
+            actix_web::ResponseError::status_code(&err),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[actix_web::test]
+    async fn receipt_query_rejects_an_unknown_ledger() {
+        use actix_web::dev::Service as _;
+
+        async fn ready(
+            _path: web::Path<H256>,
+            _query: web::Query<super::TxReceiptQuery>,
+        ) -> Result<Json<String>, ApiError> {
+            Ok(Json("ok".to_owned()))
+        }
+
+        let app = actix_web::test::init_service(actix_web::App::new().service(
+            web::scope(crate::API_VERSION).route("/tx/{tx_id}/receipt", web::get().to(ready)),
+        ))
+        .await;
+        let tx_id = serde_json::to_value(H256::repeat_byte(0x11))
+            .expect("tx id")
+            .as_str()
+            .expect("base58 tx id")
+            .to_owned();
+        let bad = actix_web::test::TestRequest::get()
+            .uri(&format!("/v1/tx/{tx_id}/receipt?ledger=nope"))
+            .to_request();
+        let bad = app.call(bad).await.expect("bad ledger request");
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        let good = actix_web::test::TestRequest::get()
+            .uri(&format!("/v1/tx/{tx_id}/receipt?ledger=submit"))
+            .to_request();
+        let good = app.call(good).await.expect("submit request");
+        assert_eq!(good.status(), StatusCode::OK);
+    }
 }

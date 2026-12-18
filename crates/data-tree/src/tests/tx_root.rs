@@ -301,6 +301,27 @@ fn plain_proof_catches_edges_but_not_hidden_middle_boundaries() {
     );
 }
 
+#[test]
+fn verifier_rejects_a_zero_size_and_an_index_past_the_count() {
+    let root = NodeHash::from([0; HASH_SIZE]);
+    let proof = vec![0_u8; size_of::<u64>() * 2];
+    assert_eq!(
+        verify_tx_root_path(&root, 0, 1, &proof, &entry(0, 0, 1)),
+        Err(TxRootError::DataSizeZero)
+    );
+    assert_eq!(
+        verify_tx_root_path(&root, 0, 1, &proof, &entry(0, 1, 0)),
+        Err(TxRootError::ChunkSizeZero)
+    );
+    assert_eq!(
+        verify_tx_root_path(&root, 1, 1, &proof, &entry(0, 1, 1)),
+        Err(TxRootError::LeafIndexOutOfRange {
+            leaf_index: 1,
+            leaf_count: 1,
+        })
+    );
+}
+
 proptest! {
     #[test]
     fn random_sizes_round_trip(sizes in prop::collection::vec(1_u64..=1_000_000, 1..=100), chunk_size in 1_u64..=10_000) {
