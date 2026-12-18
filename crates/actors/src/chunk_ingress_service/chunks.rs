@@ -10016,15 +10016,25 @@ mod tests {
         inner.ingress_proof_readiness_scheduler = IngressProofReadinessScheduler::new();
         let commitment = chunk.data_commitment(&inner.config.data_tree_geometry());
         let offset = PartitionChunkOffset::from(0);
+        let ingested = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
-        inner
-            .handle_chunk_ingress_message(
-                chunk.clone(),
-                ChunkIngressSource::Sent,
-                ChunkBroadcastMode::Push,
-                ModuleWritePolicy::Await,
-            )
+        super::super::metrics::CHUNK_INGESTED_OBSERVER
+            .scope(std::sync::Arc::clone(&ingested), async {
+                inner
+                    .handle_chunk_ingress_message(
+                        chunk.clone(),
+                        ChunkIngressSource::Sent,
+                        ChunkBroadcastMode::Push,
+                        ModuleWritePolicy::Await,
+                    )
+                    .await
+            })
             .await?;
+        assert_eq!(
+            ingested.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the first copy counts one ingest"
+        );
         receivers
             .gossip_broadcast
             .try_recv()
@@ -10042,7 +10052,6 @@ mod tests {
                 .contains(&commitment),
             "the first copy schedules a proof check"
         );
-        let ingested = super::super::metrics::test_chunks_ingested();
         healthy.force_sync_pending_chunks()?;
         assert!(healthy.is_data_chunk_durable_at(offset));
 
@@ -10050,13 +10059,17 @@ mod tests {
             .ingress_proof_readiness_scheduler
             .remove_pending(commitment);
         failed.fail_data_root_index_reads(false);
-        inner
-            .handle_chunk_ingress_message(
-                chunk,
-                ChunkIngressSource::Sent,
-                ChunkBroadcastMode::Push,
-                ModuleWritePolicy::Await,
-            )
+        super::super::metrics::CHUNK_INGESTED_OBSERVER
+            .scope(std::sync::Arc::clone(&ingested), async {
+                inner
+                    .handle_chunk_ingress_message(
+                        chunk,
+                        ChunkIngressSource::Sent,
+                        ChunkBroadcastMode::Push,
+                        ModuleWritePolicy::Await,
+                    )
+                    .await
+            })
             .await?;
 
         assert!(
@@ -10073,8 +10086,8 @@ mod tests {
             "a duplicate cache write must not schedule another proof check"
         );
         assert_eq!(
-            super::super::metrics::test_chunks_ingested(),
-            ingested,
+            ingested.load(std::sync::atomic::Ordering::Relaxed),
+            1,
             "a duplicate cache write must not count another ingest"
         );
         failed.force_sync_pending_chunks()?;
@@ -10271,9 +10284,10 @@ mod tests {
     }
 
     /// The cache row is pruned between the ingress read and the cache write, so
-    /// the module write is the only copy of the body. A failed module lookup
-    /// then returns a retryable error that says the body is not committed, so a
-    /// pending drain puts the chunk back. The retry fills the skipped module.
+    /// the module write is the only copy of the body. A placement key from an
+    /// earlier success is already set. A failed module lookup must drop that
+    /// key, or the resend skips the module write. The retry fills the skipped
+    /// module.
     #[tokio::test]
     async fn pruned_cache_root_uses_the_placement_and_retries_a_skipped_module() -> eyre::Result<()>
     {
@@ -10300,6 +10314,8 @@ mod tests {
 
         let geometry = inner.config.data_tree_geometry();
         let commitment = chunk.data_commitment(&geometry);
+        let chunk_key = chunk.chunk_key(&geometry);
+        inner.recent_placed_chunks.write().await.put(chunk_key, ());
         inner.ingress_proof_readiness_scheduler = IngressProofReadinessScheduler::new();
         let db = inner.irys_db.clone();
         inner.chunk_data_writer =
@@ -10351,6 +10367,10 @@ mod tests {
         );
         healthy.force_sync_pending_chunks()?;
         assert!(healthy.is_data_chunk_durable_at(PartitionChunkOffset::from(0)));
+        assert!(
+            !inner.recent_placed_chunks.read().await.contains(&chunk_key),
+            "a failed placement must drop the replay key"
+        );
 
         failed.fail_data_root_index_reads(false);
         inner

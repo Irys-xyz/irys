@@ -3138,4 +3138,87 @@ mod tests {
             }
         }
     }
+
+    /// One registered miner on the source IP. A body with no peer id is that
+    /// peer. A body that names an id this node does not have is not, even
+    /// though the miner and IP are unique. Both data routes share this
+    /// fixture. Breaks if a missing id is rejected, or if an unknown id is
+    /// accepted because the pair is unique.
+    #[actix_web::test]
+    async fn v2_data_routes_accept_a_unique_pair_and_reject_an_unknown_id() {
+        use crate::tests::util::data_handler_stub;
+        use actix_web::test;
+        use irys_domain::ChainSyncState;
+
+        let mining = IrysAddress::from([0x11; 20]);
+        let ip = Ipv4Addr::new(10, 4, 0, 5);
+        let peer_list = scored_peer_list();
+        peer_list.add_or_update_peer(shared_peer([0xA1; 20], mining, ip, 19011), true);
+
+        let temp_dir = TempDirBuilder::new().build();
+        let cache_dir = TempDirBuilder::new().build();
+        let db = irys_database::DatabaseProvider::for_testing(temp_dir.path(), cache_dir.path())
+            .expect("test database");
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let server = GossipServer::new(handler, peer_list, 4, 1, CancellationToken::new());
+        let app = test::init_service(
+            App::new()
+                .app_data(Data::new(server))
+                .service(GossipServer::<MempoolStub, BlockDiscoveryStub>::routes()),
+        )
+        .await;
+
+        let source = SocketAddr::V4(SocketAddrV4::new(ip, 9));
+        let handshake = serde_json::json!({
+            "Rejected": { "HandshakeRequired": "RequestOriginDoesNotMatchExpected" }
+        });
+        let without_id = wire_types::GossipRequestV1 {
+            miner_address: mining,
+            data: wire_types::GossipDataRequestV2::BlockHeader(irys_types::H256::zero()),
+        };
+        let unknown_id = wire_types::GossipRequestV2 {
+            peer_id: IrysPeerId::from([0xEE; 20]),
+            miner_address: mining,
+            data: wire_types::GossipDataRequestV2::BlockHeader(irys_types::H256::zero()),
+        };
+
+        for path in ["/gossip/v2/pull_data", "/gossip/v2/get_data"] {
+            for (label, body, accept) in [
+                (
+                    "no peer id",
+                    serde_json::to_value(&without_id).expect("id-less json"),
+                    true,
+                ),
+                (
+                    "unknown peer id",
+                    serde_json::to_value(&unknown_id).expect("unknown id json"),
+                    false,
+                ),
+            ] {
+                let request = test::TestRequest::post()
+                    .uri(path)
+                    .peer_addr(source)
+                    .set_json(body)
+                    .to_request();
+                let response = test::call_service(&app, request).await;
+                let status = response.status();
+                let bytes = test::read_body(response).await;
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                    panic!(
+                        "{path} {label}: status {status}, body {}",
+                        String::from_utf8_lossy(&bytes)
+                    )
+                });
+                if accept {
+                    assert!(
+                        json.get("Accepted").is_some(),
+                        "{path} must admit {label}, got {json}"
+                    );
+                } else {
+                    assert_eq!(json, handshake, "{path} must reject {label}");
+                }
+            }
+        }
+    }
 }
