@@ -50,22 +50,28 @@ def hex32(raw: bytes) -> str:
 def encode_proof(proof: dict) -> bytes:
     if proof["version"] != 2:
         raise ValueError(f"unsupported proof version {proof['version']}")
+    version = bytes([proof["version"]])
     signature = bytes.fromhex(proof["signature_hex"])
-    if len(signature) != 65:
-        raise ValueError("signature is 65 bytes")
+    chunk_start = be(proof["chunk_start"], 4)
+    chunk_end = be(proof["chunk_end"], 4)
+    ingress_root = bytes.fromhex(proof["ingress_root_hex"])
+    anchor = bytes.fromhex(proof["anchor_hex"])
+    # A short root and a long anchor can still sum to 138 bytes.
+    fields = (
+        ("version", version, 1),
+        ("signature", signature, 65),
+        ("chunk start", chunk_start, 4),
+        ("chunk end", chunk_end, 4),
+        ("ingress root", ingress_root, 32),
+        ("anchor", anchor, 32),
+    )
+    for name, raw, width in fields:
+        if len(raw) != width:
+            raise ValueError(f"{name} is {width} bytes")
     recovery = signature[64]
     if recovery not in (27, 28):
         raise ValueError(f"recovery byte must be 27 or 28, got {recovery}")
-    encoded = b"".join(
-        [
-            bytes([proof["version"]]),
-            signature,
-            be(proof["chunk_start"], 4),
-            be(proof["chunk_end"], 4),
-            bytes.fromhex(proof["ingress_root_hex"]),
-            bytes.fromhex(proof["anchor_hex"]),
-        ]
-    )
+    encoded = b"".join(raw for _name, raw, _width in fields)
     if len(encoded) != 138:
         raise ValueError(f"proof width {len(encoded)}")
     return encoded
