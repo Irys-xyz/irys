@@ -199,6 +199,21 @@ impl PeerList {
         inner.increase_score(peer_id, reason);
     }
 
+    /// Same as [`Self::increase_peer_score_by_peer_id`] when the write lock is
+    /// free. Returns `false` when this thread already holds that lock, so a
+    /// caller inside the snapshot does not wait on itself.
+    pub fn try_increase_peer_score_by_peer_id(
+        &self,
+        peer_id: &IrysPeerId,
+        reason: ScoreIncreaseReason,
+    ) -> bool {
+        let Ok(mut inner) = self.0.try_write() else {
+            return false;
+        };
+        inner.increase_score(peer_id, reason);
+        true
+    }
+
     /// Decrease peer score by mining address (looks up peer_id via mapping)
     pub fn decrease_peer_score(&self, mining_addr: &IrysAddress, reason: ScoreDecreaseReason) {
         let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
@@ -340,10 +355,13 @@ impl PeerList {
 
     /// Persistent rows and the peer-list deletes for one flush.
     ///
-    /// Both come from the same write lock. Score promotion uses that lock to
-    /// cancel a delete, so it cannot cancel one after these rows were copied.
+    /// Both come from the same write lock. `between_reads` runs after the
+    /// rows are copied and before the deletes are taken, while that lock is
+    /// held. Score promotion uses the lock to cancel a delete, so it cannot
+    /// cancel one that this call is about to take.
     pub fn snapshot_persistable_and_take_removals(
         &self,
+        between_reads: impl FnOnce(),
     ) -> (Vec<(IrysPeerId, PeerListItem)>, HashSet<IrysPeerId>) {
         let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
         let peers = inner
@@ -351,6 +369,7 @@ impl PeerList {
             .iter()
             .map(|(peer_id, peer)| (*peer_id, peer.clone()))
             .collect();
+        between_reads();
         let removals = std::mem::take(&mut inner.pending_db_removals);
         (peers, removals)
     }

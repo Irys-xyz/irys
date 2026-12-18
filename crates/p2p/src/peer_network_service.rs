@@ -86,10 +86,11 @@ struct PeerNetworkServiceInner {
     state: Mutex<PeerNetworkServiceState>,
     sender: PeerNetworkSender,
     runtime_handle: tokio::runtime::Handle,
-    /// Runs after the persistable rows and the peer-list deletes are taken
-    /// together, and before those rows are written.
+    /// Runs after the persistable rows are copied and before the peer-list
+    /// deletes are taken, while that write lock is held. Must not take the
+    /// peer-list write lock: this thread already holds it.
     #[cfg(test)]
-    after_flush_snapshot: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
+    between_flush_reads: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 struct PeerNetworkServiceState {
@@ -269,7 +270,7 @@ impl PeerNetworkServiceInner {
             sender,
             runtime_handle,
             #[cfg(test)]
-            after_flush_snapshot: std::sync::Mutex::new(None),
+            between_flush_reads: std::sync::Mutex::new(None),
         }
     }
 
@@ -294,20 +295,21 @@ impl PeerNetworkServiceInner {
             let mut state = self.state.lock().await;
             let db = state.db.clone();
             let (persistable_peers, peer_list_removals) =
-                self.peer_list.snapshot_persistable_and_take_removals();
+                self.peer_list.snapshot_persistable_and_take_removals(|| {
+                    #[cfg(test)]
+                    if let Some(between) = self
+                        .between_flush_reads
+                        .lock()
+                        .expect("flush snapshot hook")
+                        .take()
+                    {
+                        between();
+                    }
+                });
             let mut removals = std::mem::take(&mut state.pending_db_removals);
             removals.extend(peer_list_removals);
             (db, persistable_peers, removals)
         };
-        #[cfg(test)]
-        if let Some(promote) = self
-            .after_flush_snapshot
-            .lock()
-            .expect("flush snapshot hook")
-            .take()
-        {
-            promote();
-        }
 
         let result = db
             .update_scoped(|tx| {
@@ -1941,8 +1943,9 @@ mod tests {
 
     /// P is on disk. Its socket moves to Q, which stages a delete of P. P
     /// rejoins on another socket and stays in purgatory. Promotion before the
-    /// snapshot stores P's new socket. Promotion after the snapshot must not
-    /// cancel the delete: the disk keeps Q's socket and drops the old P row.
+    /// snapshot stores P's new socket. Promotion between the row copy and the
+    /// delete take must not cancel the delete: the disk keeps Q's socket and
+    /// drops the old P row.
     #[test]
     async fn promotion_on_either_side_of_the_flush_snapshot_keeps_one_socket_row() {
         use irys_database::reth_db::transaction::DbTx as _;
@@ -2026,16 +2029,31 @@ mod tests {
 
         let (after, old_id, new_id, old_gossip, _new_gossip) = stage().await;
         let peer_list = after.peer_list();
+        let lock_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = std::sync::Arc::clone(&lock_held);
         *after
             .inner
-            .after_flush_snapshot
+            .between_flush_reads
             .lock()
-            .expect("flush snapshot hook") = Some(Box::new(move || promote(&peer_list, old_id)));
+            .expect("flush snapshot hook") = Some(Box::new(move || {
+            // A free lock means this is not between the two snapshot reads.
+            // Finish the promotion so a gap there cancels the staged delete.
+            let acquired =
+                peer_list.try_increase_peer_score_by_peer_id(&old_id, ScoreIncreaseReason::Online);
+            observed.store(!acquired, std::sync::atomic::Ordering::SeqCst);
+            if acquired {
+                promote(&peer_list, old_id);
+            }
+        }));
         after
             .inner
             .flush()
             .await
-            .expect("flush with a promotion after the snapshot");
+            .expect("flush with a promotion between the snapshot reads");
+        assert!(
+            lock_held.load(std::sync::atomic::Ordering::SeqCst),
+            "the promotion must run while the snapshot write lock is held"
+        );
         let db = after.inner.state.lock().await.db.clone();
         assert_eq!(
             stored_gossip(&db, old_id),
