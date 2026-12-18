@@ -319,6 +319,44 @@ mod packed_path_checks {
                 .expect_err("the embedded index is not the caller's index");
         assert!(error.contains("before unpack"), "{error}");
     }
+
+    #[test]
+    fn an_oversized_path_fails_before_the_bytes_are_hashed() {
+        let geometry = Geometry::TESTING;
+        let data = vec![7_u8; 32];
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, &data).expect("one chunk");
+        let root = DataRoot(H256(*tree.data_root().as_bytes()));
+        let max_depth =
+            irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).expect("maximum depth");
+        let max_len = irys_data_tree::CHUNK_ROOT_ITEM_SIZE
+            + usize::try_from(max_depth).expect("depth fits") * irys_data_tree::HASH_SIZE;
+        let oversized = vec![0_u8; max_len + irys_data_tree::HASH_SIZE];
+        let error =
+            reject_unopened_packed_path(&geometry, root, 32, TxChunkOffset::from(0), &oversized)
+                .expect_err("a path longer than any chunk path is rejected");
+        assert_eq!(
+            error,
+            format!(
+                "peer chunk data path failed before unpack: proof length {} does not match {max_len}",
+                oversized.len()
+            )
+        );
+        let commitment = irys_types::data_tree::data_commitment(&geometry, root, 32);
+        assert_eq!(
+            irys_types::data_tree::verify_data_chunk(
+                &geometry,
+                commitment,
+                32,
+                TxChunkOffset::from(0),
+                &data,
+                &oversized,
+            ),
+            Err(irys_data_tree::VerifyError::InvalidProofLength {
+                expected: max_len,
+                actual: oversized.len(),
+            })
+        );
+    }
 }
 
 /// The placement a route captured, when it captured one.
