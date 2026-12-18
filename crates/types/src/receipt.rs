@@ -65,17 +65,65 @@ pub struct TxRootAnchor {
 }
 
 /// Receipt values that were bound to trusted header or block-index values.
+///
+/// The fields stay private. A caller reads them through the getters and cannot
+/// replace a value the verifier bound.
+///
+/// ```compile_fail
+/// use irys_types::{H256, VerifiedTxReceipt};
+/// fn peek(receipt: &VerifiedTxReceipt) -> H256 {
+///     receipt.tx_id
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedTxReceipt {
-    pub block_hash: H256,
-    pub ledger_id: u32,
-    pub tx_id: H256,
-    pub data_root: DataRoot,
-    pub data_size: u64,
-    pub prefix_size: u64,
-    pub metadata_format: u8,
-    pub block_chunk_range: Range<u64>,
-    pub ledger_chunk_offset: u64,
+    block_hash: H256,
+    ledger_id: u32,
+    tx_id: H256,
+    data_root: DataRoot,
+    data_size: u64,
+    prefix_size: u64,
+    metadata_format: u8,
+    block_chunk_range: Range<u64>,
+    ledger_chunk_offset: u64,
+}
+
+impl VerifiedTxReceipt {
+    pub fn block_hash(&self) -> H256 {
+        self.block_hash
+    }
+
+    pub fn ledger_id(&self) -> u32 {
+        self.ledger_id
+    }
+
+    pub fn tx_id(&self) -> H256 {
+        self.tx_id
+    }
+
+    pub fn data_root(&self) -> DataRoot {
+        self.data_root
+    }
+
+    pub fn data_size(&self) -> u64 {
+        self.data_size
+    }
+
+    pub fn prefix_size(&self) -> u64 {
+        self.prefix_size
+    }
+
+    pub fn metadata_format(&self) -> u8 {
+        self.metadata_format
+    }
+
+    pub fn block_chunk_range(&self) -> Range<u64> {
+        self.block_chunk_range.clone()
+    }
+
+    pub fn ledger_chunk_offset(&self) -> u64 {
+        self.ledger_chunk_offset
+    }
 }
 
 /// A receipt did not bind to the supplied trusted values.
