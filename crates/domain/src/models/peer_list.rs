@@ -338,6 +338,23 @@ impl PeerList {
         std::mem::take(&mut inner.pending_db_removals)
     }
 
+    /// Persistent rows and the peer-list deletes for one flush.
+    ///
+    /// Both come from the same write lock. Score promotion uses that lock to
+    /// cancel a delete, so it cannot cancel one after these rows were copied.
+    pub fn snapshot_persistable_and_take_removals(
+        &self,
+    ) -> (Vec<(IrysPeerId, PeerListItem)>, HashSet<IrysPeerId>) {
+        let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
+        let peers = inner
+            .persistent_peers_cache
+            .iter()
+            .map(|(peer_id, peer)| (*peer_id, peer.clone()))
+            .collect();
+        let removals = std::mem::take(&mut inner.pending_db_removals);
+        (peers, removals)
+    }
+
     /// Get all peers (persistent + purgatory) for gossip purposes
     pub fn all_peers(&self) -> AllPeersReadGuard<'_> {
         let guard = self.read();

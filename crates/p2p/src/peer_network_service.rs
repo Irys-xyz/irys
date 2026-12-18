@@ -86,6 +86,10 @@ struct PeerNetworkServiceInner {
     state: Mutex<PeerNetworkServiceState>,
     sender: PeerNetworkSender,
     runtime_handle: tokio::runtime::Handle,
+    /// Runs after the persistable rows and the peer-list deletes are taken
+    /// together, and before those rows are written.
+    #[cfg(test)]
+    after_flush_snapshot: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 struct PeerNetworkServiceState {
@@ -264,6 +268,8 @@ impl PeerNetworkServiceInner {
             state: Mutex::new(state),
             sender,
             runtime_handle,
+            #[cfg(test)]
+            after_flush_snapshot: std::sync::Mutex::new(None),
         }
     }
 
@@ -274,21 +280,34 @@ impl PeerNetworkServiceInner {
         // it from racing with the snapshot insert below and resurrecting a peer.
         //
         // Snapshot the peers and drain the staged removals under the *same* state
-        // lock so the two are mutually consistent. Evictions also serialize on
-        // this lock (see the handshake-rejection path), so flush never observes a
-        // half-applied eviction — a peer removed from the cache but whose delete
-        // is not yet staged, or vice versa. The lock is released before the
+        // lock so the two are mutually consistent. Gossip scoring does not take
+        // this lock, so the peer-list copy and its deletes share one peer-list
+        // write lock: a promotion cannot cancel a delete after the rows were
+        // copied. Evictions also serialize on this lock (see the handshake-rejection
+        // path), so flush never observes a half-applied eviction — a peer removed
+        // from the cache but whose delete is not yet staged, or vice versa. The
+        // lock is released before the
         // lock-free DB write; an eviction landing during that write can still
         // re-persist a peer for one flush cycle, which is benign: the in-memory
         // eviction is already in effect and the next flush deletes it.
         let (db, persistable_peers, removals) = {
             let mut state = self.state.lock().await;
             let db = state.db.clone();
-            let persistable_peers = self.peer_list.persistable_peers_with_mining_addr();
+            let (persistable_peers, peer_list_removals) =
+                self.peer_list.snapshot_persistable_and_take_removals();
             let mut removals = std::mem::take(&mut state.pending_db_removals);
-            removals.extend(self.peer_list.take_pending_db_removals());
+            removals.extend(peer_list_removals);
             (db, persistable_peers, removals)
         };
+        #[cfg(test)]
+        if let Some(promote) = self
+            .after_flush_snapshot
+            .lock()
+            .expect("flush snapshot hook")
+            .take()
+        {
+            promote();
+        }
 
         let result = db
             .update_scoped(|tx| {
@@ -1917,6 +1936,126 @@ mod tests {
                 .map(|peer| peer.mining_address),
             Some(mining),
             "a restart must load the promoted peer"
+        );
+    }
+
+    /// P is on disk. Its socket moves to Q, which stages a delete of P. P
+    /// rejoins on another socket and stays in purgatory. Promotion before the
+    /// snapshot stores P's new socket. Promotion after the snapshot must not
+    /// cancel the delete: the disk keeps Q's socket and drops the old P row.
+    #[test]
+    async fn promotion_on_either_side_of_the_flush_snapshot_keeps_one_socket_row() {
+        use irys_database::reth_db::transaction::DbTx as _;
+        use irys_types::PeerListItemInner;
+
+        fn promote(peer_list: &PeerList, peer_id: IrysPeerId) {
+            for _ in 0..40 {
+                if peer_list.persistable_peers().contains_key(&peer_id) {
+                    return;
+                }
+                peer_list.increase_peer_score_by_peer_id(&peer_id, ScoreIncreaseReason::Online);
+            }
+        }
+
+        fn stored_gossip(db: &DatabaseProvider, peer_id: IrysPeerId) -> Option<SocketAddr> {
+            db.view_eyre(|tx| {
+                Ok(tx.get::<PeerListItems>(peer_id)?.map(|item| {
+                    let inner: PeerListItemInner = item.into();
+                    inner.address.gossip
+                }))
+            })
+            .expect("read peer row")
+        }
+
+        async fn stage() -> (TestHarness, IrysPeerId, IrysPeerId, SocketAddr, SocketAddr) {
+            let temp_dir = TempDirBuilder::new().build();
+            let config = Config::new_with_random_peer_id(NodeConfig::testing());
+            let harness = TestHarness::new(temp_dir.path(), config);
+            let peer_list = harness.peer_list();
+            let (_mining, peer) = create_test_peer(
+                "0x3333333333333333333333333333333333333333",
+                8080,
+                true,
+                None,
+            );
+            let old_id = peer.peer_id;
+            let old_gossip = peer.address.gossip;
+            peer_list.add_or_update_peer(peer.clone(), true);
+            harness.inner.flush().await.expect("flush the original row");
+
+            let mut moved = peer.clone();
+            moved.peer_id = IrysPeerId::random();
+            let new_id = moved.peer_id;
+            peer_list.add_or_update_peer(moved, false);
+
+            let mut rejoined = peer;
+            rejoined.address.gossip.set_port(9090);
+            rejoined.address.api.set_port(9091);
+            let new_gossip = rejoined.address.gossip;
+            peer_list.add_or_update_peer(rejoined, false);
+
+            assert!(
+                peer_list.temporary_peers().contains(&old_id),
+                "the returning id stays in purgatory"
+            );
+            assert!(
+                peer_list.persistable_peers().contains_key(&new_id),
+                "the socket's new id is persistent"
+            );
+            assert!(
+                !peer_list.persistable_peers().contains_key(&old_id),
+                "the returning id is not in the snapshot yet"
+            );
+            (harness, old_id, new_id, old_gossip, new_gossip)
+        }
+
+        let (before, old_id, new_id, old_gossip, new_gossip) = stage().await;
+        promote(&before.peer_list(), old_id);
+        before.inner.flush().await.expect("flush after promotion");
+        let db = before.inner.state.lock().await.db.clone();
+        assert_eq!(
+            stored_gossip(&db, old_id),
+            Some(new_gossip),
+            "promotion before the snapshot stores the new socket"
+        );
+        assert_eq!(
+            stored_gossip(&db, new_id),
+            Some(old_gossip),
+            "the id that took the socket stays on that socket"
+        );
+
+        let (after, old_id, new_id, old_gossip, _new_gossip) = stage().await;
+        let peer_list = after.peer_list();
+        *after
+            .inner
+            .after_flush_snapshot
+            .lock()
+            .expect("flush snapshot hook") = Some(Box::new(move || promote(&peer_list, old_id)));
+        after
+            .inner
+            .flush()
+            .await
+            .expect("flush with a promotion after the snapshot");
+        let db = after.inner.state.lock().await.db.clone();
+        assert_eq!(
+            stored_gossip(&db, old_id),
+            None,
+            "promotion after the snapshot must not keep the old socket row"
+        );
+        assert_eq!(
+            stored_gossip(&db, new_id),
+            Some(old_gossip),
+            "the id that took the socket is still stored"
+        );
+        let reloaded = build_peer_list(&after.config, &db);
+        assert!(
+            reloaded.peer_by_id(&old_id).is_none(),
+            "a restart must not load the old socket beside the new id"
+        );
+        assert_eq!(
+            reloaded.peer_by_id(&new_id).map(|peer| peer.address.gossip),
+            Some(old_gossip),
+            "a restart loads one row for that socket"
         );
     }
 
