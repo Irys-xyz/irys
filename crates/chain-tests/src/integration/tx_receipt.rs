@@ -257,8 +257,12 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         let part = with_chunks.chunk_range.as_ref().ok_or_else(|| {
             eyre::eyre!("publish receipt has no chunk range for {start}..{end}: {body}")
         })?;
-        let with_verified =
-            verify_tx_receipt_against_anchor(&with_chunks, &publish_anchor, &geometry)?;
+        let with_verified = verify_tx_receipt_against_anchor(
+            tx.header.id,
+            &with_chunks,
+            &publish_anchor,
+            &geometry,
+        )?;
         assert_eq!(with_verified, publish_verified);
         let roots =
             irys_types::verify_chunk_range_proof(&with_verified, part, start, end, &geometry)?;

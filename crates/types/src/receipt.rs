@@ -409,13 +409,14 @@ pub fn verify_chunk_range_proof(
 /// Build the chunk-range proof for `[chunk_start, chunk_end)`.
 ///
 /// `paths` holds one stored chunk path per chunk in that range, in order. This
-/// function does no I/O. It takes no [`TxReceipt`]: the caller stores the
-/// returned proof. [`irys_data_tree::chunk_root_range_proof`] already verifies
-/// the bytes it returns, so this function does not open them again. A path
-/// count that is not `chunk_end - chunk_start` is rejected before the proof
-/// is built.
+/// function does no I/O. `data_root` and `data_size` are the transaction
+/// commitment. The caller stores the returned proof on the receipt.
+/// [`irys_data_tree::chunk_root_range_proof`] already verifies the bytes it
+/// returns, so this function does not open them again. A path count that is
+/// not `chunk_end - chunk_start` is rejected before the proof is built.
 pub fn build_chunk_range_proof<P: AsRef<[u8]>>(
-    verified: &VerifiedTxReceipt,
+    data_root: DataRoot,
+    data_size: u64,
     chunk_start: u32,
     chunk_end: u32,
     paths: &[P],
@@ -429,12 +430,11 @@ pub fn build_chunk_range_proof<P: AsRef<[u8]>>(
         }
         .into());
     }
-    let commitment =
-        crate::data_tree::data_commitment(geometry, verified.data_root, verified.data_size);
+    let commitment = crate::data_tree::data_commitment(geometry, data_root, data_size);
     let proof = irys_data_tree::chunk_root_range_proof(
         geometry,
         &commitment.into(),
-        verified.data_size,
+        data_size,
         chunk_start,
         paths,
     )?;
@@ -1497,7 +1497,15 @@ mod tests {
         let tree = testing_tree(&tree_bytes(3, true));
         let verified = verified_for(&tree);
         let paths = stored_paths(&tree, 1, 3);
-        let proof = build_chunk_range_proof(&verified, 1, 3, &paths, &Geometry::TESTING).unwrap();
+        let proof = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            1,
+            3,
+            &paths,
+            &Geometry::TESTING,
+        )
+        .unwrap();
         assert_eq!(proof.chunk_start, 1);
         assert_eq!(proof.chunk_end, 3);
         assert_eq!(
@@ -1515,7 +1523,15 @@ mod tests {
         let tree = testing_tree(&tree_bytes(256, false));
         let verified = verified_for(&tree);
         let paths = stored_paths(&tree, 0, 256);
-        let proof = build_chunk_range_proof(&verified, 0, 256, &paths, &Geometry::TESTING).unwrap();
+        let proof = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            0,
+            256,
+            &paths,
+            &Geometry::TESTING,
+        )
+        .unwrap();
         assert_eq!(proof.chunk_end - proof.chunk_start, 256);
         let roots = opened_roots(&verified, &proof, 0, 256, &Geometry::TESTING);
         assert_eq!(roots.len(), 256);
@@ -1529,8 +1545,15 @@ mod tests {
         let verified = verified_for(&tree);
         let mut paths = stored_paths(&tree, 0, 2);
         paths[0][4] ^= 0xff;
-        let error = build_chunk_range_proof(&verified, 0, 2, &paths, &Geometry::TESTING)
-            .expect_err("damaged path");
+        let error = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            0,
+            2,
+            &paths,
+            &Geometry::TESTING,
+        )
+        .expect_err("damaged path");
         assert!(matches!(error, ChunkRangeProofError::InvalidProof(_)));
     }
 
@@ -1624,8 +1647,15 @@ mod tests {
         let tree = testing_tree(&tree_bytes(3, true));
         let verified = verified_for(&tree);
         let paths = stored_paths(&tree, 0, 1);
-        let error = build_chunk_range_proof(&verified, 0, 2, &paths, &Geometry::TESTING)
-            .expect_err("one path is not a two-chunk range");
+        let error = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            0,
+            2,
+            &paths,
+            &Geometry::TESTING,
+        )
+        .expect_err("one path is not a two-chunk range");
         assert_eq!(
             error,
             ChunkRangeProofError::InvalidProof(VerifyError::ChunkPathCountMismatch {

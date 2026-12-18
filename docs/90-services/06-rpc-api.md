@@ -301,7 +301,7 @@ separate read and check them against `dataRoot` with their data paths.
   transaction returns `chunk range is past the end of the transaction`. A range
   whose stored paths are not all on this node returns
   `this node does not store a chunk path for every chunk in the range`.
-- `500`: Receipt construction or self-verification fails, a required
+- `500`: Receipt construction fails, a required
   transaction header is unavailable, a chunk-path read fails, or another
   internal error occurs. A missing path is not a 500.
 - `503`: The canonical chain is empty.
