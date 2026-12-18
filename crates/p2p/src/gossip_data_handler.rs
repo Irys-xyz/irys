@@ -3869,6 +3869,10 @@ mod proof_list_admission_order_tests {
         test_handler_with(|consensus| {
             consensus.hardforks.frontier.max_ingress_proofs_per_tx = 2;
             consensus.hardforks.frontier.max_ingress_proofs_per_block = 4;
+            consensus
+                .hardforks
+                .frontier
+                .max_ingress_proofs_per_signer_per_tx = 2;
             // Above the proof cases, so only the proof caps decide.
             consensus.mempool.max_publish_txs_per_block = 10;
         })
@@ -3881,8 +3885,8 @@ mod proof_list_admission_order_tests {
     #[case::exact_pull(Arrival::Pull, &[2_usize, 2], true)]
     #[case::group_over_push(Arrival::Push, &[3_usize], false)]
     #[case::group_over_pull(Arrival::Pull, &[3_usize], false)]
-    #[case::total_over_push(Arrival::Push, &[2_usize, 2, 2], false)]
-    #[case::total_over_pull(Arrival::Pull, &[2_usize, 2, 2], false)]
+    #[case::total_over_push(Arrival::Push, &[2_usize, 2, 1], false)]
+    #[case::total_over_pull(Arrival::Pull, &[2_usize, 2, 1], false)]
     #[tokio::test(flavor = "current_thread")]
     async fn proof_caps_bind_admission_before_any_group_is_hashed(
         #[case] arrival: Arrival,

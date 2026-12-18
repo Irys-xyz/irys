@@ -2559,7 +2559,12 @@ mod tests {
     #[test]
     fn version_2_admission_uses_the_configured_proof_caps() {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let consensus = consensus_with_caps(&config, 2, 4, 10, 100, 100);
+        let mut consensus = consensus_with_caps(&config, 2, 4, 10, 100, 100);
+        // The per-signer cap cannot exceed the per-transaction cap.
+        consensus
+            .hardforks
+            .frontier
+            .max_ingress_proofs_per_signer_per_tx = 2;
 
         let exact = signed_v2(&config, |inner| {
             inner.data_ledgers[0].tx_ids = ids(2);
@@ -2582,7 +2587,7 @@ mod tests {
 
         let total_over = signed_v2(&config, |inner| {
             inner.data_ledgers[0].tx_ids = ids(3);
-            inner.data_ledgers[0].proofs = proof_groups(&[2, 2, 2]);
+            inner.data_ledgers[0].proofs = proof_groups(&[2, 2, 1]);
         });
         let (admitted, hashed) = groups_hashed_by_admission(&total_over, &consensus);
         assert!(
@@ -2723,6 +2728,47 @@ mod tests {
         assert!(
             admitted,
             "an epoch list under the rollup ceiling must be admitted"
+        );
+    }
+
+    /// Term transaction ids share `max_data_txs_per_block`. One Submit id is the
+    /// exact limit. One Submit id and one OneYear id are one over that shared
+    /// cap, so the header is refused before the publish group is hashed.
+    #[test]
+    fn version_2_admission_sums_term_ids_across_ledgers() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = consensus_with_caps(&config, 80, 2_200, 2, 1, 1);
+
+        let exact = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+            inner.data_ledgers[1].tx_ids = ids(1);
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&exact, &consensus);
+        assert!(admitted, "one term id at the shared cap must be admitted");
+        assert_eq!(hashed, 1, "the exact term header hashes its publish group");
+
+        let split = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].tx_ids = ids(1);
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+            for ledger_id in [DataLedger::OneYear, DataLedger::ThirtyDay] {
+                let mut ledger = inner.data_ledgers[1].clone();
+                ledger.ledger_id = ledger_id.get_id();
+                ledger.proofs = None;
+                ledger.required_proof_count = None;
+                inner.data_ledgers.push(ledger);
+            }
+            inner.data_ledgers[1].tx_ids = ids(1);
+            inner.data_ledgers[2].tx_ids = ids(1);
+        });
+        let (admitted, hashed) = groups_hashed_by_admission(&split, &consensus);
+        assert!(
+            !admitted,
+            "one id on Submit and one on OneYear must be rejected"
+        );
+        assert_eq!(
+            hashed, 0,
+            "a split over the shared term cap must not be hashed"
         );
     }
 
