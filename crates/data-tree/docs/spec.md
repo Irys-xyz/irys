@@ -34,6 +34,7 @@ Data      chunk 0   chunk 1   chunk 2   chunk 3
 
 A segment proof climbs both levels: 6 siblings in its segment subtree, then
 its chunk path (the chunk index, the chunk root, and the chunk-tree siblings).
+```
 
 Read it from the bottom up: each chunk's 64 segments hash into a chunk root; each chunk root is hashed with its chunk index into a chunk leaf; the chunk leaves form the chunk tree, whose root is `data_root`; `data_commitment` joins that root with the size and the geometry. Every change, against v1 as it exists today:
 
@@ -185,6 +186,7 @@ T(L[0..C]):
 data_root  = T(L_0 ..= L_{C−1})
 data_commitment = tagged_hash("irys/l1/data-commitment/v2",
     data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
+```
 
 **Why the commitment has its own name.** A commitment must not have the same hash form as an internal tree node. For an honest upload of `2^k` chunks, a party can name the commitment as a tree root without hash work and can open the chunks under that name. A store or an API that keeps tree roots and commitments together can then use one type as the other type. Separate tagged-hash names make the commitment and internal-node constructions different.
 
