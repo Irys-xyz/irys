@@ -203,22 +203,41 @@ fn receipt_internal(error: eyre::Report) -> ApiError {
     }
 }
 
-/// The live tree is the canonical chain. A database row counts only below that
-/// tree (`root_height - 1`). A tree rooted at genesis does not read the
-/// database. The parent total is the ledger total of `previous_block_hash`.
+/// The live tree is the canonical chain. The depth cache drops older blocks
+/// while migration lags, so this walk follows parent hashes through every
+/// block the tree still holds. A database row counts only below that oldest
+/// resident block. A walk that still holds genesis does not read the
+/// database. The parent total is the ledger total of `previous_block_hash`,
+/// taken from the tree when the parent is still resident.
 fn load_canonical_receipt_source(
     block_tree: &BlockTreeReadGuard,
     db: &DatabaseProvider,
     ledger: DataLedger,
     tx_id: H256,
 ) -> Result<Option<CanonicalReceiptSource>, ApiError> {
-    let (root_height, live) = {
+    let (oldest_height, live) = {
         let tree = block_tree.read();
-        let (chain, _) = tree.get_canonical_chain();
-        let root = chain.first().ok_or(ApiError::EmptyCanonicalChain)?;
-        let root_height = root.height();
-        let live = chain.iter().rev().find_map(|entry| {
-            let header = entry.header();
+        let mut cursor = tree.tip;
+        // Tip first. The parent of a hit is the next block in this walk when
+        // the tree still holds it.
+        let mut resident = Vec::new();
+        loop {
+            let Some(sealed) = tree.get_sealed_block(&cursor) else {
+                break;
+            };
+            let header = sealed.header();
+            let next = header.previous_block_hash;
+            let height = header.height;
+            resident.push(sealed);
+            if height == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        let oldest = resident.last().ok_or(ApiError::EmptyCanonicalChain)?;
+        let oldest_height = oldest.header().height;
+        let live = resident.iter().find_map(|sealed| {
+            let header = sealed.header();
             let listed = header
                 .get_data_ledger_tx_ids_ordered(ledger)
                 .is_some_and(|tx_ids| tx_ids.contains(&tx_id));
@@ -227,26 +246,26 @@ fn load_canonical_receipt_source(
             }
             let previous = if header.height == 0 {
                 Ok(PreviousTotal::Known(0))
-            } else if let Some(parent) = chain
+            } else if let Some(parent) = resident
                 .iter()
-                .find(|candidate| candidate.block_hash() == header.previous_block_hash)
+                .find(|candidate| candidate.header().block_hash() == header.previous_block_hash)
             {
                 required_ledger_total(parent.header(), ledger).map(PreviousTotal::Known)
             } else {
                 Ok(PreviousTotal::Load(header.previous_block_hash))
             };
-            Some((Arc::clone(entry.sealed_block()), previous))
+            Some((Arc::clone(sealed), previous))
         });
-        (root_height, live)
+        (oldest_height, live)
     };
 
     if let Some((sealed, previous)) = live {
         return live_receipt_source(db, ledger, tx_id, &sealed, previous);
     }
-    if root_height == 0 {
+    if oldest_height == 0 {
         return Ok(None);
     }
-    migrated_receipt_source(db, ledger, tx_id, root_height - 1)
+    migrated_receipt_source(db, ledger, tx_id, oldest_height - 1)
 }
 
 fn live_receipt_source(
@@ -1403,5 +1422,216 @@ mod tests {
         assert_eq!(receipt.data_size, 32);
         assert_eq!(receipt.tx_id, tx_id);
         assert!(!receipt.tx_path.0.is_empty());
+    }
+
+    use irys_domain::{CommitmentSnapshot, EmaSnapshot};
+    use irys_types::{BlockTransactions, SealedBlock};
+
+    /// Chain 0..=5 with `block_tree_depth = 2`. The depth cache holds 3..=5.
+    /// Prune drops 0 and 1, so the tree still holds unmigrated block 2 while
+    /// the database holds only its parent. That is migration paused between
+    /// the index tip and the canonical tip.
+    struct LaggingReceiptChain {
+        tree: BlockTreeReadGuard,
+        db: irys_database::DatabaseProvider,
+        _tmp: irys_testing_utils::tempfile::TempDir,
+        below_cache: H256,
+        cache_root: H256,
+        parent_total: u64,
+        below_cache_total: u64,
+    }
+
+    fn lagging_receipt_chain() -> LaggingReceiptChain {
+        let (db, tmp) = open_db();
+        let below_cache = H256::repeat_byte(0xB2);
+        let cache_root_tx = H256::repeat_byte(0xB3);
+        const PARENT_TOTAL: u64 = 17;
+        const BELOW_CACHE_TOTAL: u64 = 21;
+
+        let mut config = ConsensusConfig::testing();
+        config.block_tree_depth = 2;
+        let genesis = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut tree = BlockTree::new(&genesis, config);
+
+        let parent = chain_header(&genesis, 1, PARENT_TOTAL, Vec::new());
+        let below = chain_header(&parent, 2, BELOW_CACHE_TOTAL, vec![below_cache]);
+        let at_cache_root = chain_header(&below, 3, 25, vec![cache_root_tx]);
+        let height_4 = chain_header(&at_cache_root, 4, 25, Vec::new());
+        let tip = chain_header(&height_4, 5, 25, Vec::new());
+
+        for (header, tx_id) in [
+            (&parent, None),
+            (&below, Some(below_cache)),
+            (&at_cache_root, Some(cache_root_tx)),
+            (&height_4, None),
+            (&tip, None),
+        ] {
+            push_sealed(&mut tree, header, tx_id);
+        }
+        assert!(
+            tree.mark_tip(&tip.block_hash()).expect("mark tip"),
+            "the tip moves to height 5"
+        );
+        let cached_heights: Vec<u64> = tree
+            .get_canonical_chain()
+            .0
+            .iter()
+            .map(|entry| entry.height())
+            .collect();
+        assert_eq!(
+            cached_heights,
+            vec![3, 4, 5],
+            "the depth cache drops block 2 while the tree still holds it"
+        );
+        assert!(tree.get_sealed_block(&below.block_hash()).is_some());
+
+        store_header(&db, &parent);
+        // Keep every block above the migrated parent. `prune` keeps
+        // `tip_height - depth`, so depth 3 leaves height 2 resident.
+        tree.prune(3);
+        assert!(
+            tree.get_sealed_block(&parent.block_hash()).is_none(),
+            "the migrated parent is no longer in the tree"
+        );
+        assert!(tree.get_sealed_block(&below.block_hash()).is_some());
+        let cached_after_prune: Vec<u64> = tree
+            .get_canonical_chain()
+            .0
+            .iter()
+            .map(|entry| entry.height())
+            .collect();
+        assert_eq!(cached_after_prune, vec![3, 4, 5]);
+        let parent_in_db = db
+            .view_eyre(|tx| block_header_by_hash(tx, &below.block_hash(), false))
+            .expect("parent read");
+        assert!(
+            parent_in_db.is_none(),
+            "the unmigrated block is not in the database"
+        );
+
+        LaggingReceiptChain {
+            tree: BlockTreeReadGuard::new(Arc::new(RwLock::new(tree))),
+            db,
+            _tmp: tmp,
+            below_cache,
+            cache_root: cache_root_tx,
+            parent_total: PARENT_TOTAL,
+            below_cache_total: BELOW_CACHE_TOTAL,
+        }
+    }
+
+    fn chain_header(
+        previous: &IrysBlockHeader,
+        height: u64,
+        total_chunks: u64,
+        tx_ids: Vec<H256>,
+    ) -> IrysBlockHeader {
+        let mut header = signed_block(
+            height,
+            previous.block_hash(),
+            DataLedger::Submit,
+            total_chunks,
+            tx_ids,
+        );
+        header.solution_hash = H256::from_low_u64_be(height.saturating_add(1));
+        header.previous_cumulative_diff = previous.cumulative_diff;
+        header.test_sign();
+        header
+    }
+
+    fn push_sealed(tree: &mut BlockTree, block: &IrysBlockHeader, tx_id: Option<H256>) {
+        let mut data_txs = std::collections::HashMap::new();
+        if let Some(tx_id) = tx_id {
+            data_txs.insert(
+                DataLedger::Submit,
+                vec![header(tx_id, H256::repeat_byte(0x22))],
+            );
+        }
+        let sealed = Arc::new(SealedBlock::new_unchecked(
+            Arc::new(block.clone()),
+            BlockTransactions {
+                data_txs,
+                ..Default::default()
+            },
+        ));
+        tree.add_block(
+            &sealed,
+            Arc::new(CommitmentSnapshot::default()),
+            Arc::new(EpochSnapshot::default()),
+            EmaSnapshot::genesis(block),
+        )
+        .expect("add block");
+        tree.mark_block_as_validation_scheduled(&block.block_hash)
+            .expect("schedule validation");
+        tree.mark_block_as_valid(&block.block_hash)
+            .expect("mark valid");
+    }
+
+    #[test]
+    fn unmigrated_block_below_the_cache_is_a_receipt_source() {
+        let chain = lagging_receipt_chain();
+        let found = super::load_canonical_receipt_source(
+            &chain.tree,
+            &chain.db,
+            DataLedger::Submit,
+            chain.below_cache,
+        )
+        .expect("receipt source")
+        .expect("the block below the cache is still canonical");
+        assert_eq!(found.previous_total_chunks, chain.parent_total);
+        assert_eq!(found.ledger_txs[0].id, chain.below_cache);
+    }
+
+    #[test]
+    fn cache_root_parent_still_in_the_tree_supplies_the_previous_total() {
+        let chain = lagging_receipt_chain();
+        let found = super::load_canonical_receipt_source(
+            &chain.tree,
+            &chain.db,
+            DataLedger::Submit,
+            chain.cache_root,
+        )
+        .expect("the parent is in the tree, so a missing database row is not an error")
+        .expect("the cache-root block is canonical");
+        assert_eq!(found.previous_total_chunks, chain.below_cache_total);
+        assert_eq!(found.ledger_txs[0].id, chain.cache_root);
+    }
+
+    #[test]
+    fn database_row_at_the_oldest_resident_height_is_above_the_receipt_cap() {
+        let chain = lagging_receipt_chain();
+        let stale_tx = H256::repeat_byte(0xB4);
+        let stale_parent = signed_block(1, H256::zero(), DataLedger::Submit, 4, Vec::new());
+        let stale = signed_block(
+            2,
+            stale_parent.block_hash(),
+            DataLedger::Submit,
+            9,
+            vec![stale_tx],
+        );
+        store_header(&chain.db, &stale_parent);
+        store_canonical(&chain.db, &stale);
+        store_submit_tx(&chain.db, stale_tx, 2);
+        let visible = chain
+            .db
+            .view_eyre(|tx| canonical_submit_height(tx, &stale_tx, 2))
+            .expect("height read");
+        assert_eq!(
+            visible,
+            Some(2),
+            "the row is canonical at the cap used today"
+        );
+
+        let found = super::load_canonical_receipt_source(
+            &chain.tree,
+            &chain.db,
+            DataLedger::Submit,
+            stale_tx,
+        )
+        .expect("receipt source");
+        assert!(
+            found.is_none(),
+            "a database row at the oldest resident height is still in the tree"
+        );
     }
 }
