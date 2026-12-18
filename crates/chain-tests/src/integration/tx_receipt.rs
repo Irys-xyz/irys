@@ -142,19 +142,26 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
 
     let submit_anchor = anchor_from_block_index(&peer, &submit_header, DataLedger::Submit)?;
     let publish_anchor = anchor_from_block_index(&peer, &publish_header, DataLedger::Publish)?;
-    let submit_verified =
-        verify_tx_receipt(&submit, &submit_header, submit_anchor.previous_total_chunks)?;
+    let submit_verified = verify_tx_receipt(
+        tx.header.id,
+        DataLedger::Submit,
+        &submit,
+        &submit_header,
+        submit_anchor.previous_total_chunks,
+    )?;
     let publish_verified = verify_tx_receipt(
+        tx.header.id,
+        DataLedger::Publish,
         &publish,
         &publish_header,
         publish_anchor.previous_total_chunks,
     )?;
     assert_eq!(
-        verify_tx_receipt_against_anchor(&submit, &submit_anchor)?,
+        verify_tx_receipt_against_anchor(tx.header.id, &submit, &submit_anchor)?,
         submit_verified
     );
     assert_eq!(
-        verify_tx_receipt_against_anchor(&publish, &publish_anchor)?,
+        verify_tx_receipt_against_anchor(tx.header.id, &publish, &publish_anchor)?,
         publish_verified
     );
     assert_eq!(submit_verified.data_root, tx.header.data_root);

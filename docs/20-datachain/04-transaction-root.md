@@ -229,9 +229,12 @@ The receipt has these fields:
 
 The header verifier does these steps in this order:
 
-1. Check the block-header signature. Check that `blockHash` equals the header
-   block hash. The caller must also check that the header is on a chain that
-   the caller trusts. Receipt verification does not check chain membership.
+1. Require `txId` to equal the transaction id the caller requested. A mismatch
+   is `TxIdMismatch`. Require `ledgerId` to equal the ledger the caller
+   requested. A mismatch is `LedgerIdMismatch`. Then check the block-header
+   signature. Check that `blockHash` equals the header block hash. The caller
+   must also check that the header is on a chain that the caller trusts.
+   Receipt verification does not check chain membership.
 2. Find the header data-ledger entry with `ledgerId`. Find `txId` in its
    `txIds`. Require `leafIndex` and `leafCount` to equal the position and list
    length from the signed header.
@@ -246,11 +249,13 @@ The header verifier does these steps in this order:
 5. Add the trusted previous ledger total to the range start. The result is the
    absolute ledger chunk offset.
 
-The anchor verifier takes a `TxRootAnchor` with `block_hash`, `ledger_id`,
-`tx_root`, `total_chunks`, and `previous_total_chunks`. Every field must come
-from the caller's trusted block index. It checks that the block hash and ledger
-ID match the receipt. It then runs steps 3 to 5 with
-the anchor root and totals and with the receipt's `leafIndex` and `leafCount`.
+The anchor verifier takes the transaction id the caller requested and a
+`TxRootAnchor` with `block_hash`, `ledger_id`, `tx_root`, `total_chunks`, and
+`previous_total_chunks`. Every anchor field must come from the caller's trusted
+block index. It first requires `txId` to equal the requested transaction id.
+The anchor fixes the ledger. It then checks that the block hash and ledger ID
+match the receipt. It then runs steps 3 to 5 with the anchor root and totals
+and with the receipt's `leafIndex` and `leafCount`.
 It requires `leafIndex < leafCount`; both values are in the `u32` range.
 
 The receipt position and count are safe hints. The count root binds

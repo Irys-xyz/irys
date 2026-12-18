@@ -220,10 +220,14 @@ Example:
 }
 ```
 
-The header path checks the position and count against the signed transaction
-list and takes the previous ledger total from a trusted chain index. The anchor
-path takes the root and both ledger totals from a trusted block index. In both
-paths, `txPath` is `be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC
+Pass the transaction id from the request URL and the ledger from the query
+into the verifier. A receipt for another transaction in the same block, or for
+the other ledger, does not verify. The header path checks the position and
+count against the signed transaction list and takes the previous ledger total
+from a trusted chain index. The anchor path takes the root and both ledger
+totals from a trusted block index. The anchor fixes the ledger, so that path
+takes only the requested transaction id. In both paths, `txPath` is
+`be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC
 9162 siblings in leaf-to-root order. The verifier requires the authenticated
 block total to equal the trusted current total minus the previous total. The
 proved block chunk range comes from the bound start and transaction width. It

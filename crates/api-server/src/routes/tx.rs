@@ -155,6 +155,7 @@ async fn build_tx_receipt(
         tx_path: Base64(tx_proof.proof),
     };
     verify_tx_receipt_against_anchor(
+        tx.id,
         &receipt,
         &TxRootAnchor {
             block_hash: block.block_hash(),
