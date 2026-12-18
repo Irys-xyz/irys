@@ -41,9 +41,10 @@ use irys_types::{
     AdjustmentStats, Base64, BlockBody, CommitmentTransaction, Config, DataLedger,
     DataTransactionHeader, DataTransactionLedger, H256, H256List, IrysAddress, IrysBlockHeader,
     IrysTokenPrice, PoaData, SealedBlock as IrysSealedBlock, SendTraced as _, Signature,
-    SystemTransactionLedger, TokioServiceHandle, Traced, U256, UnixTimestamp, UnixTimestampMs,
-    VDFLimiterInfo, block_production::SolutionContext, checked_tx_chunk_count,
-    compute_solution_hash, storage_pricing::Amount, u256_from_le_bytes as hash_to_number,
+    SystemTransactionLedger, TokioServiceHandle, Traced, TxRootError, U256, UnixTimestamp,
+    UnixTimestampMs, VDFLimiterInfo, block_production::SolutionContext,
+    checked_ledger_total_chunks, compute_solution_hash, storage_pricing::Amount,
+    u256_from_le_bytes as hash_to_number,
 };
 use irys_vdf::state::VdfStateReadonly;
 use ledger_expiry::LedgerExpiryBalanceDelta;
@@ -357,6 +358,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::TimestampOlderThanParent { .. }
         | PreValidationError::TotalChunksMismatch { .. }
         | PreValidationError::TotalChunksOverflow { .. }
+        | PreValidationError::LedgerChunkTotalOverflow { .. }
         | PreValidationError::TransactionIdMismatch { .. }
         | PreValidationError::TxRootMismatch { .. }
         | PreValidationError::VDFPreviousOutputMismatch { .. } => {
@@ -1707,16 +1709,12 @@ pub trait BlockProdStrategy {
         let evm_block_hash = eth_built_payload.hash();
 
         // Publish Ledger Transactions
-        let publish_chunks_added = calculate_chunks_added(
+        let chunk_size = self.inner().config.consensus.chunk_size;
+        let publish_total_chunks = ledger_total_chunks(
+            prev_block_header.data_ledgers[DataLedger::Publish].total_chunks,
             &mempool_bundle.publish_txs.txs,
-            self.inner().config.consensus.chunk_size,
-        );
-        let publish_total_chunks = prev_block_header.data_ledgers[DataLedger::Publish]
-            .total_chunks
-            .checked_add(publish_chunks_added)
-            .ok_or_else(|| {
-                BlockProductionError::irrecoverable(eyre!("publish total_chunks overflow"))
-            })?;
+            chunk_size,
+        )?;
         let opt_proofs = mempool_bundle.publish_txs.proofs.clone();
 
         // Difficulty adjustment logic
@@ -1794,14 +1792,11 @@ pub trait BlockProdStrategy {
             // Record the hash of the epoch block (previous block) as our epoch reference
             last_epoch_hash = prev_block_hash;
         }
-        let chunk_size = self.inner().config.consensus.chunk_size;
-        let submit_chunks_added = calculate_chunks_added(&mempool_bundle.submit_txs, chunk_size);
-        let submit_total_chunks = prev_block_header.data_ledgers[DataLedger::Submit]
-            .total_chunks
-            .checked_add(submit_chunks_added)
-            .ok_or_else(|| {
-                BlockProductionError::irrecoverable(eyre!("submit total_chunks overflow"))
-            })?;
+        let submit_total_chunks = ledger_total_chunks(
+            prev_block_header.data_ledgers[DataLedger::Submit].total_chunks,
+            &mempool_bundle.submit_txs,
+            chunk_size,
+        )?;
 
         let cascade_for_epoch = self
             .inner()
@@ -1912,35 +1907,26 @@ pub trait BlockProdStrategy {
                     },
                 ];
                 if let Some(cascade) = &cascade {
-                    let one_year_chunks_added =
-                        calculate_chunks_added(&mempool_bundle.one_year_txs, chunk_size);
-                    let one_year_total_chunks = prev_block_header
-                        .data_ledgers
-                        .iter()
-                        .find(|l| l.ledger_id == DataLedger::OneYear as u32)
-                        .map(|l| l.total_chunks)
-                        .unwrap_or(0)
-                        .checked_add(one_year_chunks_added)
-                        .ok_or_else(|| {
-                            BlockProductionError::irrecoverable(eyre!(
-                                "one-year total_chunks overflow"
-                            ))
-                        })?;
-
-                    let thirty_day_chunks_added =
-                        calculate_chunks_added(&mempool_bundle.thirty_day_txs, chunk_size);
-                    let thirty_day_total_chunks = prev_block_header
-                        .data_ledgers
-                        .iter()
-                        .find(|l| l.ledger_id == DataLedger::ThirtyDay as u32)
-                        .map(|l| l.total_chunks)
-                        .unwrap_or(0)
-                        .checked_add(thirty_day_chunks_added)
-                        .ok_or_else(|| {
-                            BlockProductionError::irrecoverable(eyre!(
-                                "thirty-day total_chunks overflow"
-                            ))
-                        })?;
+                    let one_year_total_chunks = ledger_total_chunks(
+                        prev_block_header
+                            .data_ledgers
+                            .iter()
+                            .find(|l| l.ledger_id == DataLedger::OneYear as u32)
+                            .map(|l| l.total_chunks)
+                            .unwrap_or(0),
+                        &mempool_bundle.one_year_txs,
+                        chunk_size,
+                    )?;
+                    let thirty_day_total_chunks = ledger_total_chunks(
+                        prev_block_header
+                            .data_ledgers
+                            .iter()
+                            .find(|l| l.ledger_id == DataLedger::ThirtyDay as u32)
+                            .map(|l| l.total_chunks)
+                            .unwrap_or(0),
+                        &mempool_bundle.thirty_day_txs,
+                        chunk_size,
+                    )?;
 
                     ledgers.push(DataTransactionLedger {
                         ledger_id: DataLedger::OneYear.into(),
@@ -2553,20 +2539,41 @@ pub trait BlockProdStrategy {
         // chunks added by this block's selected txs. This is the exact value that
         // lands in the block header (see produce_block_*), so the validator — which
         // reads it from that header — settles the identical expiring set.
-        // Checked here, before the fee walk: the same parent total overflows again
-        // on a retry, and the closure itself has no fallible add.
-        let expiry_total = |ledger, txs: &[DataTransactionHeader]| {
+        // Overflow fails the attempt. The parent total does not change, so a
+        // retry overflows again and the selector treats that error as
+        // irrecoverable. A saturated total would settle the wrong slots. Term
+        // ledgers are settled only while Cascade is active for the epoch.
+        // Their txs are not in the block otherwise, so a bad term tx must not
+        // drop the attempt here.
+        let chunk_total = |ledger: DataLedger, txs: &[DataTransactionHeader]| {
+            let added = calculate_chunks_added(txs, chunk_size).map_err(|error| match error {
+                TxRootError::ChunkRangeOverflow { .. } => {
+                    ledger_expiry::LedgerExpiryError::TotalChunksOverflow { ledger }
+                }
+                other => ledger_expiry::LedgerExpiryError::Other(eyre!(
+                    "{ledger:?} chunk total does not fit in u64: {other}"
+                )),
+            })?;
             checked_expiry_ledger_total(
                 prev_block_header.ledger_total_chunks(ledger),
-                calculate_chunks_added(txs, chunk_size),
+                added,
                 ledger,
             )
         };
-        let submit_total = expiry_total(DataLedger::Submit, &mempool_txs.submit_tx)?;
-        let one_year_total = expiry_total(DataLedger::OneYear, &mempool_txs.one_year_tx)?;
-        let thirty_day_total = expiry_total(DataLedger::ThirtyDay, &mempool_txs.thirty_day_tx)?;
-        // The fee walk does not settle Publish. The arm keeps the match exhaustive.
-        let publish_total = expiry_total(DataLedger::Publish, &[])?;
+        let submit_total = chunk_total(DataLedger::Submit, &mempool_txs.submit_tx)?;
+        let (one_year_total, thirty_day_total) = if cascade_for_epoch.is_active() {
+            (
+                chunk_total(DataLedger::OneYear, &mempool_txs.one_year_tx)?,
+                chunk_total(DataLedger::ThirtyDay, &mempool_txs.thirty_day_tx)?,
+            )
+        } else {
+            (
+                prev_block_header.ledger_total_chunks(DataLedger::OneYear),
+                prev_block_header.ledger_total_chunks(DataLedger::ThirtyDay),
+            )
+        };
+        // The fee walk does not settle Publish.
+        let publish_total = prev_block_header.ledger_total_chunks(DataLedger::Publish);
         ledger_expiry::calculate_all_expired_ledger_fees(
             parent_epoch_snapshot,
             prev_block_header,
@@ -2705,6 +2712,8 @@ pub async fn current_timestamp(
     }
 }
 
+pub use irys_types::calculate_chunks_added;
+
 /// Parent ledger total plus the chunks this block adds.
 ///
 /// Overflow is an error. A retry sees the same parent total, so it overflows
@@ -2719,22 +2728,21 @@ fn checked_expiry_ledger_total(
         .ok_or(ledger_expiry::LedgerExpiryError::TotalChunksOverflow { ledger })
 }
 
-/// Calculates the total number of full chunks needed to store a list of transactions,
-/// taking into account padding for partial chunks. Each transaction's data is padded
-/// to the next full chunk boundary if it doesn't align perfectly with the chunk size.
+/// Parent total plus the chunks in `txs`, or a recoverable production failure.
 ///
-/// # Arguments
-/// * `txs` - Vector of transaction headers containing data size information
-/// * `chunk_size` - Size of each chunk in bytes
-///
-/// # Returns
-/// Total number of chunks needed, including padding for partial chunks
-pub fn calculate_chunks_added(txs: &[DataTransactionHeader], chunk_size: u64) -> u64 {
-    txs.iter().fold(0_u64, |total, tx| {
-        total.saturating_add(
-            checked_tx_chunk_count(tx.data_size, chunk_size)
-                .expect("consensus chunk_size must be positive"),
-        )
+/// Overflow and a zero size both drop the attempt. The same sum is what the
+/// validator requires in the header.
+fn ledger_total_chunks(
+    parent_total: u64,
+    txs: &[DataTransactionHeader],
+    chunk_size: u64,
+) -> Result<u64, BlockProductionError> {
+    checked_ledger_total_chunks(parent_total, txs, chunk_size).map_err(|error| {
+        let reason = match error {
+            TxRootError::ChunkRangeOverflow { .. } => "ledger_chunk_total_overflow",
+            _ => "invalid_tx_entry",
+        };
+        BlockProductionError::recoverable(reason)(error)
     })
 }
 

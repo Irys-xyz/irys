@@ -2,6 +2,7 @@ use crate::db_cache::{GlobalChunkOffset, PartitionHashes};
 use crate::metadata::MetadataKey;
 use crate::submodule::tables::{
     DataRootInfo, DataRootInfoFlags, DataRootInfos, PendingBodyMigration, TxLeafBinding,
+    TxLeafBindingFlags,
 };
 use crate::{
     db_cache::{
@@ -22,7 +23,8 @@ use irys_types::{
 use irys_types::{
     CommitmentTransaction, CommitmentTransactionMetadata, CommitmentTransactionV1,
     CommitmentTransactionV2, DataTransactionHeader, DataTransactionHeaderV1,
-    DataTransactionMetadata, IrysBlockHeader, IrysBlockHeaderV1, Versioned as _,
+    DataTransactionMetadata, IrysBlockHeader, IrysBlockHeaderV1, PoaData, VDFLimiterInfo,
+    Versioned as _,
 };
 use reth_codecs::Compact;
 use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
@@ -205,10 +207,44 @@ impl_compression_for_compact!(
     CompactDataTxMetadata
 );
 
+/// Shortest well-formed compact row of either block-header version.
+///
+/// `from_compact` reads the version byte, the flag header, and then the fixed
+/// fields of a zero header before any list element. `U256` always occupies 32
+/// bytes. The signature always occupies 65. A shorter buffer panics. Both
+/// versions use this length: version 2 stores the same body.
+fn block_header_min_compact_len() -> usize {
+    const HASH: usize = 32;
+    const SIGNATURE: usize = 65;
+    const ADDRESS: usize = 20;
+    const WORD: usize = 32;
+    // An empty list is a single zero varint.
+    const EMPTY_LIST: usize = 1;
+    1 + IrysBlockHeaderV1::bitflag_encoded_bytes()
+        + HASH
+        + SIGNATURE
+        + WORD
+        + WORD
+        + HASH * 5
+        + WORD
+        + PoaData::bitflag_encoded_bytes()
+        + HASH
+        + ADDRESS
+        + WORD
+        + ADDRESS
+        + EMPTY_LIST * 2
+        + HASH
+        + VDFLimiterInfo::bitflag_encoded_bytes()
+        + HASH * 4
+        + EMPTY_LIST * 2
+        + WORD * 2
+        + WORD
+}
+
 impl CompactRowCheck for CompactIrysBlockHeader {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
         check_versioned_compact_row(buf, &[IrysBlockHeaderV1::VERSION, 2], |_| {
-            1 + IrysBlockHeaderV1::bitflag_encoded_bytes()
+            block_header_min_compact_len()
         })
     }
 }
@@ -333,8 +369,6 @@ impl_compact_row_check_for_min_len!(
     CompactDataTxMetadata => DataTransactionMetadata::bitflag_encoded_bytes(),
     // `end` (its own flag header) and `tx_path_hash`
     TxPathInterval => PartitionChunkOffset::bitflag_encoded_bytes() + size_of::<H256>(),
-    // Two hashes. The four integers are varints and can be empty.
-    TxLeafBinding => TxLeafBinding::bitflag_encoded_bytes() + 2 * size_of::<H256>(),
     // flag header, `data_commitment` and `tx_offset` (fixed 4 bytes, read unconditionally)
     CachedChunk => CachedChunk::bitflag_encoded_bytes() + size_of::<DataCommitment>() + size_of::<TxChunkOffset>(),
 );
@@ -355,6 +389,52 @@ impl CompactRowCheck for PartitionHashes {
 impl CompactRowCheck for DataRootInfos {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
         check_compact_vec_row(buf, DataRootInfo::check_compact_row)
+    }
+}
+
+/// Layout: flag header, `ledger_id`, two 32-byte hashes, `data_size`, `prefix_size`,
+/// `metadata_format`. Each integer length lives in the flag header. A length above the
+/// integer width makes `from_compact` subtract through zero.
+impl CompactRowCheck for TxLeafBinding {
+    fn check_compact_row(buf: &[u8]) -> Result<(), String> {
+        const LEDGER_ID_MAX_LEN: usize = size_of::<u32>();
+        const DATA_SIZE_MAX_LEN: usize = size_of::<u64>();
+        const PREFIX_SIZE_MAX_LEN: usize = size_of::<u64>();
+        const METADATA_FORMAT_MAX_LEN: usize = size_of::<u8>();
+        require_min_compact_row_len(buf, Self::bitflag_encoded_bytes())?;
+        let (flags, rest) = TxLeafBindingFlags::from(buf);
+        let ledger_id_len = usize::from(flags.ledger_id_len());
+        if ledger_id_len > LEDGER_ID_MAX_LEN {
+            return Err(format!(
+                "ledger_id length {ledger_id_len} exceeds {LEDGER_ID_MAX_LEN}"
+            ));
+        }
+        let data_size_len = usize::from(flags.data_size_len());
+        if data_size_len > DATA_SIZE_MAX_LEN {
+            return Err(format!(
+                "data_size length {data_size_len} exceeds {DATA_SIZE_MAX_LEN}"
+            ));
+        }
+        let prefix_size_len = usize::from(flags.prefix_size_len());
+        if prefix_size_len > PREFIX_SIZE_MAX_LEN {
+            return Err(format!(
+                "prefix_size length {prefix_size_len} exceeds {PREFIX_SIZE_MAX_LEN}"
+            ));
+        }
+        let metadata_format_len = usize::from(flags.metadata_format_len());
+        if metadata_format_len > METADATA_FORMAT_MAX_LEN {
+            return Err(format!(
+                "metadata_format length {metadata_format_len} exceeds {METADATA_FORMAT_MAX_LEN}"
+            ));
+        }
+        require_min_compact_row_len(
+            rest,
+            ledger_id_len
+                + 2 * size_of::<H256>()
+                + data_size_len
+                + prefix_size_len
+                + metadata_format_len,
+        )
     }
 }
 
@@ -739,7 +819,11 @@ mod compact_row_check_tests {
     }
 
     #[rstest]
-    #[case::block_header(row_case(CompactIrysBlockHeader::default(), 7, Some(0)))]
+    #[case::block_header(row_case(
+        CompactIrysBlockHeader::default(),
+        block_header_min_compact_len(),
+        Some(0)
+    ))]
     #[case::data_tx_header(row_case(CompactTxHeader::default(), 4, Some(0)))]
     #[case::commitment_v2(row_case(CompactCommitment::default(), 3, Some(0)))]
     #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 27, Some(24)))]
@@ -886,6 +970,76 @@ mod compact_row_check_tests {
         assert!(PartitionHashes::decompress(&[1, 5, 1, 1, 1, 1, 1]).is_err());
         // element cut inside the hash
         assert!(PartitionHashes::decompress(&one[..one.len() - 1]).is_err());
+    }
+
+    /// A flag length above the integer width panics inside `from_compact`.
+    /// The row check must turn that into a decode error.
+    #[test]
+    fn tx_leaf_binding_overwide_flag_is_a_decode_error() {
+        use crate::submodule::tables::TxLeafBindingFlags;
+
+        let mut overwide_ledger = TxLeafBindingFlags::default();
+        overwide_ledger.set_ledger_id_len(7);
+        let mut row = overwide_ledger.into_bytes().to_vec();
+        // Seven ledger bytes plus two hashes is 71. A shorter payload fails the
+        // length check and hides a missing width check.
+        row.extend_from_slice(&[0_u8; 80]);
+        let error =
+            TxLeafBinding::check_compact_row(&row).expect_err("ledger_id length 7 is above u32");
+        assert!(error.contains("ledger_id length 7 exceeds 4"), "{error}");
+        assert!(TxLeafBinding::decompress(&row).is_err());
+
+        let mut overwide_size = TxLeafBindingFlags::default();
+        overwide_size.set_data_size_len(9);
+        let mut row = overwide_size.into_bytes().to_vec();
+        row.extend_from_slice(&[0_u8; 80]);
+        let error =
+            TxLeafBinding::check_compact_row(&row).expect_err("data_size length 9 is above u64");
+        assert!(error.contains("data_size length 9 exceeds 8"), "{error}");
+        assert!(TxLeafBinding::decompress(&row).is_err());
+
+        let mut overwide_prefix = TxLeafBindingFlags::default();
+        overwide_prefix.set_prefix_size_len(9);
+        let mut row = overwide_prefix.into_bytes().to_vec();
+        row.extend_from_slice(&[0_u8; 80]);
+        let error =
+            TxLeafBinding::check_compact_row(&row).expect_err("prefix_size length 9 is above u64");
+        assert!(error.contains("prefix_size length 9 exceeds 8"), "{error}");
+        assert!(TxLeafBinding::decompress(&row).is_err());
+
+        // `metadata_format` length is one flag bit. A stored row cannot carry a length above 1.
+
+        // Length 4 fits a u32, but these bytes are taken from the hash region.
+        let mut wide_ledger = TxLeafBindingFlags::default();
+        wide_ledger.set_ledger_id_len(4);
+        let mut short = wide_ledger.into_bytes().to_vec();
+        short.extend_from_slice(&[0_u8; 64]);
+        assert!(
+            TxLeafBinding::decompress(&short).is_err(),
+            "a u32 length still needs its own bytes plus both hashes"
+        );
+    }
+
+    /// A version 2 row shorter than the fixed fields is a decode error.
+    /// The flag header alone used to pass the length check and panic in the signature read.
+    #[test]
+    fn version_two_header_shorter_than_the_fixed_fields_is_a_decode_error() {
+        let row =
+            CompactIrysBlockHeader(IrysBlockHeader::V2(IrysBlockHeaderV1::default())).compress();
+        let min_len = block_header_min_compact_len();
+        assert_eq!(row.len(), min_len, "the minimum is a well-formed header");
+        assert!(CompactIrysBlockHeader::decompress(&row).is_ok());
+
+        let flag_min = 1 + IrysBlockHeaderV1::bitflag_encoded_bytes();
+        assert!(flag_min < min_len);
+        assert!(
+            CompactIrysBlockHeader::decompress(&row[..flag_min]).is_err(),
+            "the flag header is not a header"
+        );
+        assert!(
+            CompactIrysBlockHeader::decompress(&row[..min_len - 1]).is_err(),
+            "one byte under the fixed fields is a decode error"
+        );
     }
 
     #[test]

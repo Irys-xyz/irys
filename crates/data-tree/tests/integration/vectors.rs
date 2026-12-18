@@ -15,9 +15,9 @@ use irys_data_tree::{
     CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, DataTree, Geometry, HASH_SIZE,
     IngressTreeBuilder, MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree,
     NotedTreeDomain, NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TxRootEntry,
-    TxRootTree, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth, empty,
-    ingress_chunk_leaf, ingress_node, leaf, node, signer_chunk_root, verify_noted_path,
-    verify_tx_root_path,
+    TxRootError, TxRootTree, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment,
+    depth, empty, ingress_chunk_leaf, ingress_node, leaf, node, signer_chunk_root,
+    verify_noted_path, verify_tx_root_path, verify_tx_root_path_at_offset,
 };
 use serde::Deserialize;
 
@@ -79,10 +79,11 @@ const MULTI_SEGMENT_CASES: usize = 6;
 /// plus the spec §5 verifier-rule cases.
 const FIXED_NEGATIVE_CASES: usize = 27;
 
-/// Six positive shapes, including the empty tree, and nine negative cases (spec §10).
+/// Six positive shapes, including the empty tree, and eleven negative cases (spec §10).
 const NOTED_TREE_CASES: usize = 17;
-/// Plain transaction-tree shapes in the shared corpus.
-const TX_ROOT_CASES: usize = 7;
+/// Plain transaction-tree shapes in the shared corpus, plus the Publish tree,
+/// the 32-sibling max-count path, and its two rejected paths.
+const TX_ROOT_CASES: usize = 19;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -314,14 +315,142 @@ fn shared_vectors_match_the_crate_and_spec() {
     check_tx_root(&tx_root);
 }
 
+#[test]
+fn tx_root_vectors_keep_full_integers() {
+    let file: VectorFile<TxRootCase> = read_json("tx_root.json");
+    check_tx_root(&file);
+}
+
 fn check_tx_root(file: &VectorFile<TxRootCase>) {
     assert_eq!(
         file.description,
-        "Plain RFC 9162 transaction roots and leaf-to-root paths (spec §10, §13.5). Trees have 0, 1, 2, 3, 5, 8, and 100 entries. The empty root is 32 zero bytes and has no path. Each non-empty tree has paths for its first, middle, and last entries. Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. The chunk size is 4 for every entry."
+        concat!(
+            "Plain RFC 9162 transaction roots and leaf-to-root paths (spec §10, §13.5). ",
+            "Trees have 0, 1, 2, 3, 5, 8, and 100 entries. ",
+            "The empty root is 32 zero bytes and has no path. ",
+            "Each non-empty tree has paths for its first, middle, and last entries. ",
+            "Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. ",
+            "The chunk size is 4 for every entry. ",
+            "One more tree uses Publish, distinct hash bytes, data sizes with a nonzero high byte, ",
+            "and prefixes within the data size. ",
+            "One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. ",
+            "Its proof is 1040 bytes. ",
+            "Two cases change that path: one sibling byte is flipped, and the path is one sibling short. ",
+            "One tree uses a prefix above 2^32. Its low bits do not survive a binary64 parse. ",
+            "One honest tree gives its second entry a different chunk size. ",
+            "Rejected paths use a zero chunk size, a zero data size, a nonzero index-0 start, ",
+            "a last end that is not the block total, an end past the block total, ",
+            "and a trusted offset that is not the path start."
+        )
     );
-    for case in &file.cases {
+    let expected_indexes: &[(&str, &[usize])] = &[
+        ("0_entries", &[]),
+        ("1_entries", &[0]),
+        ("2_entries", &[0, 1]),
+        ("3_entries", &[0, 1, 2]),
+        ("5_entries", &[0, 2, 4]),
+        ("8_entries", &[0, 4, 7]),
+        ("100_entries", &[0, 50, 99]),
+        ("publish_in_bounds", &[0, 1, 2]),
+        ("index_0_of_u32_max", &[0]),
+        ("index_0_of_u32_max_flipped_sibling", &[0]),
+        ("index_0_of_u32_max_short_path", &[0]),
+        ("prefix_above_u32", &[0]),
+        ("second_chunk_size", &[0, 1]),
+        ("chunk_size_zero", &[0]),
+        ("data_size_zero", &[0]),
+        ("nonzero_index_0_start", &[0]),
+        ("last_end_not_total", &[0]),
+        ("end_past_total", &[0]),
+        ("trusted_offset_mismatch", &[0]),
+    ];
+    assert_eq!(file.cases.len(), expected_indexes.len());
+    for (case, (name, indexes)) in file.cases.iter().zip(expected_indexes) {
+        assert_eq!(case.name, *name);
+        assert_eq!(
+            case.proofs.len(),
+            indexes.len(),
+            "{} must keep its proof list",
+            case.name
+        );
+        let got: Vec<usize> = case.proofs.iter().map(|proof| proof.entry_index).collect();
+        assert_eq!(got, *indexes, "{}", case.name);
         let entries: Vec<TxRootEntry> =
             case.entries.iter().map(TxRootEntryVector::decode).collect();
+        if case.name == "publish_in_bounds" {
+            assert!(entries.iter().enumerate().all(|(index, entry)| {
+                let index = u64::try_from(index).expect("index fits");
+                let data_size = (1_u64 << 56) + (1_u64 << (40 + 8 * index)) + 4;
+                entry.ledger_id == 0
+                    && entry.data_size == data_size
+                    && entry.data_size != (entry.data_size as f64 as u64)
+                    && entry.prefix_size <= entry.data_size
+                    && entry.data_size.to_be_bytes()[0] != 0
+                    && entry.tx_id.iter().any(|byte| *byte != entry.tx_id[0])
+            }));
+        }
+        if case.name == "prefix_above_u32" {
+            let prefix = entries[0].prefix_size;
+            assert!(prefix > u64::from(u32::MAX));
+            assert_eq!(prefix, (1_u64 << 56) + 4);
+            assert_ne!(prefix, prefix as f64 as u64);
+        }
+        if case.name == "second_chunk_size" {
+            assert_eq!(entries[0].chunk_size, 4);
+            assert_eq!(entries[1].chunk_size, 8);
+            assert_eq!(entries[1].data_size, 8);
+        }
+        if let Some(expected_error) = &case.expected_error {
+            let leaf_count = case
+                .leaf_count
+                .map(|count| usize::try_from(count).expect("N fits usize"))
+                .unwrap_or(entries.len());
+            let proof = decode_hex(&case.proofs[0].proof, &case.name);
+            let root = NodeHash::from(decode_hash(&case.root));
+            let error = if let Some(trusted_start) = case.trusted_start {
+                verify_tx_root_path_at_offset(
+                    &root,
+                    case.proofs[0].entry_index,
+                    leaf_count,
+                    &proof,
+                    &entries[0],
+                    trusted_start,
+                )
+                .expect_err(&case.name)
+            } else {
+                verify_tx_root_path(
+                    &root,
+                    case.proofs[0].entry_index,
+                    leaf_count,
+                    &proof,
+                    &entries[0],
+                )
+                .expect_err(&case.name)
+            };
+            assert_eq!(tx_root_error_kind(&error), expected_error, "{}", case.name);
+            continue;
+        }
+        if let Some(leaf_count) = case.leaf_count {
+            let leaf_count = usize::try_from(leaf_count).expect("N fits usize");
+            let proof = decode_hex(&case.proofs[0].proof, &case.name);
+            assert_eq!(proof.len(), 1040, "{}", case.name);
+            assert_eq!(
+                verify_tx_root_path(
+                    &NodeHash::from(decode_hash(&case.root)),
+                    0,
+                    leaf_count,
+                    &proof,
+                    &entries[0],
+                ),
+                Ok((
+                    case.proofs[0].start..case.proofs[0].end,
+                    case.proofs[0].block_total_chunks
+                )),
+                "{}",
+                case.name
+            );
+            continue;
+        }
         let tree = TxRootTree::from_entries(&entries).unwrap();
         assert_eq!(hex_of(tree.root()), case.root, "{}", case.name);
         for vector in &case.proofs {
@@ -347,6 +476,22 @@ fn check_tx_root(file: &VectorFile<TxRootCase>) {
                 vector.entry_index
             );
         }
+    }
+}
+
+fn tx_root_error_kind(error: &TxRootError) -> &'static str {
+    match error {
+        TxRootError::RootMismatch => "root_mismatch",
+        TxRootError::InvalidProofLength { .. } => "invalid_proof_length",
+        TxRootError::ChunkSizeZero => "chunk_size_zero",
+        TxRootError::DataSizeZero => "data_size_zero",
+        TxRootError::FirstLeafStartMismatch { .. } => "first_leaf_start_mismatch",
+        TxRootError::LastLeafEndMismatch { .. } => "last_leaf_end_mismatch",
+        TxRootError::EndPastBlockTotal { .. } => "end_past_block_total",
+        TxRootError::TrustedOffsetMismatch { .. } => "trusted_offset_mismatch",
+        TxRootError::LeafCountOutOfRange { .. } => "leaf_count_out_of_range",
+        TxRootError::LeafIndexOutOfRange { .. } => "leaf_index_out_of_range",
+        TxRootError::ChunkRangeOverflow { .. } => "chunk_range_overflow",
     }
 }
 
@@ -455,7 +600,6 @@ fn decode_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<([u8; HASH_SIZE], u64)
 
 fn noted_error_kind(error: &NotedError) -> &'static str {
     match error {
-        NotedError::ChunkSizeZero => "ChunkSizeZero",
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
         NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
@@ -1117,7 +1261,7 @@ fn check_ingress(file: &VectorFile<IngressCase>) {
         let chunk_roots: Vec<NodeHash> = (case.chunk_start..case.chunk_end)
             .map(|chunk_index| {
                 let chunk = chunk_slice(&geometry, &data, case.data_size, chunk_index);
-                signer_chunk_root(&geometry, &signer, chunk)
+                signer_chunk_root(&geometry, &signer, chunk).expect("vector chunk fits one chunk")
             })
             .collect();
         assert_eq!(
@@ -2175,6 +2319,12 @@ struct TxRootCase {
     entries: Vec<TxRootEntryVector>,
     root: String,
     proofs: Vec<TxRootProofVector>,
+    #[serde(default)]
+    leaf_count: Option<u64>,
+    #[serde(default)]
+    expected_error: Option<String>,
+    #[serde(default)]
+    trusted_start: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]

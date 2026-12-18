@@ -210,6 +210,11 @@ The response fields are:
   The leaf fields are in the `u32` range.
 - `dataSize` and `prefixSize`: Decimal JSON strings.
 - `txPath`: A Base64url, unpadded (no `=`), string.
+- `status`: `final` or `pending`. This is the serving node's view of whether
+  the inclusion height was at or below its stored finalized height when it
+  started the request. A block that becomes final during the request stays
+  `pending`. The verifiers do not read `status`. It is not part of the proof.
+  To decide finality, check the block against your own trusted chain.
 
 Example:
 
@@ -224,17 +229,25 @@ Example:
   "dataSize": "524289",
   "prefixSize": "32",
   "metadataFormat": 1,
-  "txPath": "base64url-plain-proof"
+  "txPath": "base64url-plain-proof",
+  "status": "pending"
 }
 ```
 
-The header path checks the position and count against the signed transaction
-list. It opens `txPath` first, then subtracts a trusted previous ledger total
-from the signed current total. It requires the path's block total to equal
-that difference. The anchor path and the header-opening path do not take a
-previous total. Each opens `txPath`, then sets the previous total to the
-trusted current total minus the proved block total, and rejects the receipt
-when the current total is below that proved total. In every path, `txPath` is
+Pass the transaction id from the request URL and the ledger from the query
+into the header verifier. A receipt for another transaction in the same block,
+or for the other ledger, does not verify. The anchor path takes the root and
+both ledger totals from a trusted block index. The anchor fixes the ledger, so
+that path takes only the requested transaction id. A missing predecessor ledger
+entry has cumulative total 0. The header-opening path takes no previous total.
+It opens `txPath`, then sets the previous total to the trusted current total
+minus the proved block total, and rejects the receipt when the current total
+is below that proved total. The header path and the anchor path open `txPath`
+first, then subtract a trusted previous ledger total from the current total.
+Each requires the path's block total to equal that difference. The node builds
+`txPath` with its own consensus geometry. A verifier passes the geometry of
+the chain it trusts. That geometry must not come from the receipt or from the
+serving node. The receipt has no geometry field. In every path, `txPath` is
 `be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC 9162 siblings in
 leaf-to-root order. The proved block chunk range comes from the bound start
 and transaction width. It does not come from a receipt field. The full trust
@@ -246,7 +259,7 @@ separate read and check them against `dataRoot` with their data paths.
 
 - `200`: The receipt was built and verified.
 - `400`: The ledger is invalid.
-- `404`: The transaction is unknown, is not in the requested ledger, its
+- `404`: The transaction is unknown, is not in the requested ledger, or its
   canonical inclusion block is unavailable.
 - `500`: Receipt construction or self-verification fails, a required
   transaction header is unavailable, or another internal error occurs.

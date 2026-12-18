@@ -7,7 +7,7 @@ use crate::ingress_proof_coverage::{
 };
 use crate::{
     block_ancestry::walk_ancestors_tree_then_db,
-    block_producer::{calculate_chunks_added, ledger_expiry},
+    block_producer::ledger_expiry,
     mempool_guard::MempoolReadGuard,
     services::ServiceSenders,
     shadow_tx_generator::{PublishLedgerWithTxs, ShadowMetadata, ShadowTxGenerator},
@@ -481,6 +481,17 @@ pub enum PreValidationError {
     #[error("total_chunks overflow for ledger {ledger_id}")]
     TotalChunksOverflow { ledger_id: u32 },
 
+    /// Parent `total_chunks` plus this block's chunk counts does not fit in `u64`.
+    /// A saturated header would disagree with the transaction root and with the
+    /// block index, so the block is invalid. An exact fit at `u64::MAX` is not
+    /// this error.
+    #[error("ledger {ledger_id} chunk total overflows u64: {start} + {added} does not fit")]
+    LedgerChunkTotalOverflow {
+        ledger_id: u32,
+        start: u64,
+        added: u64,
+    },
+
     /// A data transaction with `data_size == 0` was included in a ledger. A zero-size
     /// tx stores no data and would inject a zero-width leaf into the ledger `tx_root`
     /// tree, colliding start offsets with the following transaction and breaking PoA
@@ -749,6 +760,7 @@ impl PreValidationError {
             | Self::TxRootMismatch { .. }
             | Self::TotalChunksMismatch { .. }
             | Self::TotalChunksOverflow { .. }
+            | Self::LedgerChunkTotalOverflow { .. }
             | Self::ZeroSizeDataTx { .. }
             | Self::PrefixSizeExceedsDataSize { .. }
             | Self::DataTxChainIdMismatch { .. }
@@ -878,6 +890,7 @@ impl PreValidationError {
             Self::TxRootMismatch { .. } => "tx_root_mismatch",
             Self::TotalChunksMismatch { .. } => "total_chunks_mismatch",
             Self::TotalChunksOverflow { .. } => "total_chunks_overflow",
+            Self::LedgerChunkTotalOverflow { .. } => "ledger_chunk_total_overflow",
             Self::DataLedgersNotEmptyWhilePendingResize { .. } => {
                 "data_ledgers_not_empty_while_pending_resize"
             }
@@ -1786,20 +1799,25 @@ fn vdf_step_count_is_consistent(
 /// Expected cumulative `total_chunks` for a ledger at the candidate block:
 /// parent frontier + chunks contributed by this block's included txs.
 ///
-/// Must stay identical to the producer formula
-/// (`parent.total_chunks.checked_add(calculate_chunks_added(...))`) so honest
-/// blocks pass and adversarial frontier inflation/deflation is rejected.
+/// The producer writes the same checked sum. Overflow is a consensus rejection.
+/// An exact fit at `u64::MAX` is accepted. The sum must stay identical to the
+/// producer formula so an honest block passes and a changed frontier is rejected.
 fn expected_ledger_total_chunks(
     parent: &IrysBlockHeader,
     ledger: DataLedger,
     txs: &[DataTransactionHeader],
     chunk_size: u64,
 ) -> Result<u64, PreValidationError> {
-    parent
-        .ledger_total_chunks(ledger)
-        .checked_add(calculate_chunks_added(txs, chunk_size))
-        .ok_or(PreValidationError::TotalChunksOverflow {
-            ledger_id: u32::from(ledger),
+    irys_types::checked_ledger_total_chunks(parent.ledger_total_chunks(ledger), txs, chunk_size)
+        .map_err(|error| match error {
+            irys_types::TxRootError::ChunkRangeOverflow { start, width } => {
+                PreValidationError::LedgerChunkTotalOverflow {
+                    ledger_id: ledger.get_id(),
+                    start,
+                    added: width,
+                }
+            }
+            other => PreValidationError::MerkleProofInvalid(other.to_string()),
         })
 }
 
@@ -3108,15 +3126,30 @@ mod prevalidation_error_classification_tests {
         }
 
         #[test]
-        fn overflow_returns_total_chunks_overflow() {
-            let parent = parent_with_submit_total(u64::MAX);
+        fn exact_fit_at_u64_max_is_accepted() {
+            let parent = parent_with_submit_total(u64::MAX - 1);
             let txs = vec![tx_with_data_size(32)];
+            let expected =
+                expected_ledger_total_chunks(&parent, DataLedger::Submit, &txs, 32).unwrap();
+            assert_eq!(expected, u64::MAX);
+        }
+
+        #[test]
+        fn overflow_is_rejected() {
+            let parent = parent_with_submit_total(u64::MAX - 1);
+            let txs = vec![tx_with_data_size(64)];
+            let error =
+                expected_ledger_total_chunks(&parent, DataLedger::Submit, &txs, 32).unwrap_err();
             assert_eq!(
-                expected_ledger_total_chunks(&parent, DataLedger::Submit, &txs, 32),
-                Err(PreValidationError::TotalChunksOverflow {
-                    ledger_id: u32::from(DataLedger::Submit),
-                })
+                error,
+                PreValidationError::LedgerChunkTotalOverflow {
+                    ledger_id: DataLedger::Submit.get_id(),
+                    start: u64::MAX - 1,
+                    added: 2,
+                }
             );
+            assert!(!error.is_internal_failure());
+            assert_eq!(error.metric_reason(), "ledger_chunk_total_overflow");
         }
     }
 
