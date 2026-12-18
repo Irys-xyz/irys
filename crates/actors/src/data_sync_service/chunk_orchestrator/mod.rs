@@ -448,6 +448,12 @@ impl ChunkOrchestrator {
         self.enqueue_pending(offset, Instant::now(), false);
     }
 
+    /// Offsets waiting to be dispatched, in queue order.
+    #[cfg(test)]
+    pub(crate) fn ready_offsets_for_test(&self) -> Vec<PartitionChunkOffset> {
+        self.ready_offsets.iter().copied().collect()
+    }
+
     /// Put a pending offset at the front of the ready queue so the next
     /// dispatch selects it. An offset that is not pending is left alone.
     #[cfg(test)]

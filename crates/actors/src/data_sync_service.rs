@@ -5791,6 +5791,62 @@ mod bandwidth_manager_reconcile_tests {
                 tokio::task::yield_now().await;
             }
         }
+
+        /// Ready queue after retirement, as partition offsets.
+        fn queued_partition_offsets(&self) -> Vec<u32> {
+            self.inner.chunk_orchestrators[&self.sm_id]
+                .ready_offsets_for_test()
+                .into_iter()
+                .map(|offset| *offset)
+                .collect()
+        }
+
+        /// Track `partition_offset` as a ledger fetch. Does not move it ahead
+        /// of offsets retirement already queued.
+        fn queue_untracked(&mut self, partition_offset: u32) {
+            let offset = PartitionChunkOffset::from(partition_offset);
+            let orchestrator = self
+                .inner
+                .chunk_orchestrators
+                .get_mut(&self.sm_id)
+                .expect("orchestrator");
+            orchestrator.queue_pending_for_test(offset);
+            orchestrator
+                .chunk_requests
+                .get_mut(&offset)
+                .expect("queued offset")
+                .local_cache_miss = true;
+        }
+
+        /// `dispatch_next` with no promote. The logged ledger offset and API
+        /// are what the peer was asked for.
+        async fn dispatch_logged(&mut self) -> Option<(u32, SocketAddr)> {
+            let before = self.request_log.read().unwrap().len();
+            let started = self
+                .inner
+                .chunk_orchestrators
+                .get_mut(&self.sm_id)
+                .expect("orchestrator")
+                .dispatch_next();
+            if !started {
+                return None;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let observed = {
+                    let log = self.request_log.read().unwrap();
+                    (log.len() > before).then(|| log[before])
+                };
+                if let Some((ledger_offset, api)) = observed {
+                    let partition = u32::try_from(*ledger_offset).expect("partition offset");
+                    return Some((partition, api));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
     }
 
     fn peer_item(
@@ -5859,6 +5915,7 @@ mod bandwidth_manager_reconcile_tests {
     async fn retired_endpoint_timeout_does_not_penalize_the_new_api() {
         let mut shared = SharedMining::open();
         assert_eq!(shared.fetch(0).await, Some(shared.api_b));
+        let first_attempt = attempt_of(&shared, 0);
         {
             let mut managers = shared.inner.active_peer_bandwidth_managers.write().unwrap();
             let manager = managers.get_mut(&shared.mining).expect("manager");
@@ -5919,12 +5976,27 @@ mod bandwidth_manager_reconcile_tests {
             matches!(request.request_state, ChunkRequestState::Pending),
             "the offset must be fetched again from the new endpoint"
         );
-
         assert_eq!(
-            shared.fetch(0).await,
-            Some(shared.api_a),
-            "the retry must use the new endpoint"
+            shared.queued_partition_offsets(),
+            vec![0],
+            "retirement queues that offset once"
         );
+
+        let (offset, api) = shared
+            .dispatch_logged()
+            .await
+            .expect("the retired offset is dispatched from the queue");
+        assert_eq!(offset, 0, "the logged offset is the retired one");
+        assert_eq!(api, shared.api_a, "the retry uses the new endpoint");
+        let retried = attempt_of(&shared, 0);
+        assert_ne!(retried, first_attempt, "the retry is a new attempt");
+        shared.queue_untracked(1);
+        let (sibling, sibling_api) = shared
+            .dispatch_logged()
+            .await
+            .expect("a second offset stays in flight for the stale reply");
+        assert_eq!((sibling, sibling_api), (1, shared.api_a));
+
         shared
             .inner
             .handle_message(super::DataSyncServiceMessage::ChunkFailed {
@@ -5932,7 +6004,7 @@ mod bandwidth_manager_reconcile_tests {
                 chunk_offset: PartitionChunkOffset::from(0),
                 peer_addr: shared.mining,
                 api: shared.api_b,
-                attempt: 0,
+                attempt: first_attempt,
                 failure_kind: crate::chunk_fetcher::ChunkFetchFailureKind::Timeout,
             })
             .await
@@ -5943,17 +6015,20 @@ mod bandwidth_manager_reconcile_tests {
         assert_eq!(manager.consecutive_failures(), 0);
         assert_eq!(
             manager.active_requests(),
-            1,
-            "a retired timeout must not release the new endpoint's slot"
+            2,
+            "a retired timeout must not release the new endpoint's slots"
         );
         drop(managers);
-        let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
-            [&PartitionChunkOffset::from(0)];
-        assert!(!request.excluded.contains(&shared.mining));
-        assert!(matches!(
-            request.request_state,
-            ChunkRequestState::Requested(..)
-        ));
+        for offset in [0_u32, 1] {
+            let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
+                [&PartitionChunkOffset::from(offset)];
+            assert!(!request.excluded.contains(&shared.mining));
+            assert!(
+                matches!(request.request_state, ChunkRequestState::Requested(..)),
+                "offset {offset} stays in flight: {:?}",
+                request.request_state
+            );
+        }
     }
 
     /// Breaks if a mining-key change only refreshes managers that already
@@ -6253,10 +6328,34 @@ mod bandwidth_manager_reconcile_tests {
         assert_eq!(shared.fetch(0).await, Some(shared.api_b));
         assert_eq!(shared.fetch(1).await, Some(shared.api_b));
         let first_attempt = attempt_of(&shared, 0);
+        let sibling_attempt = attempt_of(&shared, 1);
         give_lookup_to_a(&mut shared);
+        assert_eq!(
+            shared.queued_partition_offsets(),
+            vec![1, 0],
+            "Submit retirement queues one entry per offset, high to low"
+        );
         give_lookup_back_to_b(&mut shared);
-        assert_eq!(shared.fetch(0).await, Some(shared.api_b));
-        assert_eq!(shared.fetch(1).await, Some(shared.api_b));
+        assert_eq!(
+            shared.queued_partition_offsets(),
+            vec![1, 0],
+            "giving the lookup back does not rebuild the queue"
+        );
+        let (first_offset, first_api) = shared
+            .dispatch_logged()
+            .await
+            .expect("the first retired offset is dispatched");
+        let (second_offset, second_api) = shared
+            .dispatch_logged()
+            .await
+            .expect("the second retired offset is dispatched");
+        assert_eq!(
+            (first_offset, first_api, second_offset, second_api),
+            (1, shared.api_b, 0, shared.api_b),
+            "dispatch follows the queue and the current API"
+        );
+        assert_ne!(attempt_of(&shared, 0), first_attempt);
+        assert_ne!(attempt_of(&shared, 1), sibling_attempt);
         {
             let managers = manager(&shared);
             let peer = managers.get(&shared.mining).expect("manager");
@@ -6336,6 +6435,11 @@ mod bandwidth_manager_reconcile_tests {
             ),
             "removing the manager requeues its fetch"
         );
+        assert_eq!(
+            shared.queued_partition_offsets(),
+            vec![0],
+            "retirement queues that offset once"
+        );
 
         let mut peer_a = shared.peer_list.peer_by_id(&shared.peer_a).expect("peer a");
         peer_a.mining_address = shared.mining;
@@ -6347,15 +6451,26 @@ mod bandwidth_manager_reconcile_tests {
                 mining_addr: shared.mining,
                 peer: peer_a,
             });
+        let (offset, api) = shared
+            .dispatch_logged()
+            .await
+            .expect("the retired offset is dispatched from the queue");
         assert_eq!(
-            shared.fetch(1).await,
-            Some(shared.api_a),
-            "the returning peer fetches on its own API"
+            (offset, api),
+            (0, shared.api_a),
+            "the returning peer fetches the retired offset on its own API"
         );
+        assert_ne!(attempt_of(&shared, 0), first_attempt);
+        shared.queue_untracked(1);
+        let (sibling, sibling_api) = shared
+            .dispatch_logged()
+            .await
+            .expect("a second offset stays in flight for the stale reply");
+        assert_eq!((sibling, sibling_api), (1, shared.api_a));
         {
             let managers = manager(&shared);
             let peer = managers.get(&shared.mining).expect("replacement manager");
-            assert_eq!(peer.active_requests(), 1);
+            assert_eq!(peer.active_requests(), 2);
         }
 
         shared
@@ -6375,25 +6490,21 @@ mod bandwidth_manager_reconcile_tests {
         let peer = managers.get(&shared.mining).expect("replacement manager");
         assert_eq!(
             peer.active_requests(),
-            1,
-            "the removed manager's timeout must not free the new peer's slot"
+            2,
+            "the removed manager's timeout must not free the new peer's slots"
         );
         assert_eq!(peer.consecutive_failures(), 0);
         drop(managers);
-        let old = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
-            [&PartitionChunkOffset::from(0)];
-        assert!(
-            matches!(old.request_state, ChunkRequestState::Pending),
-            "the abandoned offset is fetched again: {:?}",
-            old.request_state
-        );
-        assert!(!old.excluded.contains(&shared.mining));
-        let live = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
-            [&PartitionChunkOffset::from(1)];
-        assert!(matches!(
-            live.request_state,
-            ChunkRequestState::Requested(..)
-        ));
+        for offset in [0_u32, 1] {
+            let request = &shared.inner.chunk_orchestrators[&shared.sm_id].chunk_requests
+                [&PartitionChunkOffset::from(offset)];
+            assert!(
+                matches!(request.request_state, ChunkRequestState::Requested(..)),
+                "offset {offset} stays in flight: {:?}",
+                request.request_state
+            );
+            assert!(!request.excluded.contains(&shared.mining));
+        }
     }
 
     /// Breaks if a body is dropped because the offset's current API belongs
