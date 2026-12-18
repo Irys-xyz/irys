@@ -188,6 +188,10 @@ block. It has two verification paths:
 
 Neither path needs a transaction header or checks a transaction signature.
 
+Both paths take a geometry. The caller takes it from the consensus config of a
+chain that the caller trusts. The receipt has no geometry field. The node that
+served the receipt is not a source for the geometry.
+
 The block signature covers the RLP signing preimage of the header. The header
 version selects this preimage. A version 1 preimage contains `PoaData.chunk`
 and `chunk_hash`. A version 2 preimage does not contain `PoaData.chunk`. It
@@ -245,10 +249,10 @@ The header verifier does these steps in this order:
    ledger `total_chunks` with checked subtraction. The result is the trusted
    block total.
 4. Open `txPath` with the trusted root, position, and count, and with the entry
-   rebuilt from the receipt fields. Require the path's block total to equal the
-   trusted block total. The block chunk range comes from the bound start and
-   the width `ceil(dataSize / chunk_size)`. It does not come from a receipt
-   field.
+   rebuilt from the receipt fields and the trusted geometry's chunk size.
+   Require the path's block total to equal the trusted block total. The block
+   chunk range comes from the bound start and the width
+   `ceil(dataSize / chunk_size)`. It does not come from a receipt field.
 5. Add the trusted previous ledger total to the range start. The result is the
    absolute ledger chunk offset.
 

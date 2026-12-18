@@ -6,8 +6,8 @@ use irys_chain::IrysNodeCtx;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, NodeConfig, TX_RECEIPT_GEOMETRY, TxRootAnchor, irys::IrysSigner, verify_tx_receipt,
-    verify_tx_receipt_against_anchor,
+    DataLedger, NodeConfig, TxReceiptError, TxRootAnchor, TxRootError, data_tree::Geometry,
+    irys::IrysSigner, verify_tx_receipt, verify_tx_receipt_against_anchor,
 };
 use std::time::Duration;
 
@@ -16,12 +16,9 @@ const WAIT_SECONDS: usize = 30;
 fn receipt_config() -> NodeConfig {
     NodeConfig::testing()
         .with_consensus(|consensus| {
-            consensus.chunk_size = TX_RECEIPT_GEOMETRY.chunk_size();
-            consensus.segments_per_chunk = TX_RECEIPT_GEOMETRY.segments_per_chunk();
             consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
             consensus.num_chunks_in_partition = 8;
             consensus.num_chunks_in_recall_range = 2;
-            consensus.entropy_packing_iterations = 1;
             consensus.block_migration_depth = 1;
             consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
             consensus.hardforks.cascade = None;
@@ -83,6 +80,8 @@ fn anchor_from_block_index(
 async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     initialize_tracing();
     let mut config = receipt_config();
+    let geometry = config.consensus_config().data_tree_geometry()?;
+    assert_eq!(geometry, Geometry::TESTING);
     let user = IrysSigner::random_signer(&config.consensus_config());
     config.fund_genesis_accounts(vec![&user]);
 
@@ -94,7 +93,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         .start_with_name("PEER")
         .await;
 
-    let chunk_size = usize::try_from(TX_RECEIPT_GEOMETRY.chunk_size())?;
+    let chunk_size = usize::try_from(geometry.chunk_size())?;
     let data: Vec<u8> = (0..(2 * chunk_size + 13))
         .map(|index| (index % 251) as u8)
         .collect();
@@ -149,6 +148,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         &submit,
         &submit_header,
         submit_anchor.previous_total_chunks,
+        &geometry,
     )?;
     let publish_verified = verify_tx_receipt(
         tx.header.id,
@@ -156,23 +156,49 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         &publish,
         &publish_header,
         publish_anchor.previous_total_chunks,
+        &geometry,
     )?;
     assert_eq!(
-        verify_tx_receipt_against_anchor(tx.header.id, &submit, &submit_anchor)?,
+        verify_tx_receipt_against_anchor(tx.header.id, &submit, &submit_anchor, &geometry)?,
         submit_verified
     );
     assert_eq!(
-        verify_tx_receipt_against_anchor(tx.header.id, &publish, &publish_anchor)?,
+        verify_tx_receipt_against_anchor(tx.header.id, &publish, &publish_anchor, &geometry)?,
         publish_verified
+    );
+    // Mainnet's chunk is larger, so this receipt's width shrinks and the last
+    // leaf no longer ends at the block total.
+    let wrong_geometry = Err(TxReceiptError::TransactionPath(
+        TxRootError::LastLeafEndMismatch {
+            expected: tx.header.data_size.div_ceil(geometry.chunk_size()),
+            actual: tx.header.data_size.div_ceil(Geometry::MAINNET.chunk_size()),
+        },
+    ));
+    assert_eq!(
+        verify_tx_receipt(
+            tx.header.id,
+            DataLedger::Submit,
+            &submit,
+            &submit_header,
+            submit_anchor.previous_total_chunks,
+            &Geometry::MAINNET,
+        ),
+        wrong_geometry
+    );
+    assert_eq!(
+        verify_tx_receipt_against_anchor(
+            tx.header.id,
+            &publish,
+            &publish_anchor,
+            &Geometry::MAINNET,
+        ),
+        wrong_geometry
     );
     assert_eq!(submit_verified.data_root, tx.header.data_root);
     assert_eq!(publish_verified.data_root, tx.header.data_root);
     assert_eq!(submit_verified.prefix_size, 32);
     assert_eq!(publish_verified.prefix_size, 32);
-    let expected_block_range = 0..tx
-        .header
-        .data_size
-        .div_ceil(TX_RECEIPT_GEOMETRY.chunk_size());
+    let expected_block_range = 0..tx.header.data_size.div_ceil(geometry.chunk_size());
     assert_eq!(submit_verified.block_chunk_range, expected_block_range);
     assert_eq!(
         publish_verified.block_chunk_range,
@@ -194,9 +220,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
     );
     assert_eq!(
         u64::from_be_bytes(submit.tx_path.as_ref()[8..16].try_into()?),
-        tx.header
-            .data_size
-            .div_ceil(TX_RECEIPT_GEOMETRY.chunk_size())
+        tx.header.data_size.div_ceil(geometry.chunk_size())
     );
     assert_ne!(
         submit_anchor.tx_root, publish_anchor.tx_root,
@@ -211,12 +235,9 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
 fn unmigrated_receipt_config() -> NodeConfig {
     NodeConfig::testing()
         .with_consensus(|consensus| {
-            consensus.chunk_size = TX_RECEIPT_GEOMETRY.chunk_size();
-            consensus.segments_per_chunk = TX_RECEIPT_GEOMETRY.segments_per_chunk();
             consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
             consensus.num_chunks_in_partition = 8;
             consensus.num_chunks_in_recall_range = 2;
-            consensus.entropy_packing_iterations = 1;
             consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
             consensus.hardforks.cascade = None;
             consensus.match_fission_geometry();
@@ -300,12 +321,15 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
         let parent = node.get_block_by_hash(&submit_block.previous_block_hash)?;
         ledger_total(&parent, DataLedger::Submit)?
     };
+    let geometry = node.node_ctx.config.data_tree_geometry();
+    assert_eq!(geometry, Geometry::TESTING);
     let verified = verify_tx_receipt(
         tx.header.id,
         DataLedger::Submit,
         &receipt,
         &submit_block,
         previous_total,
+        &geometry,
     )?;
     let ledger_entry = submit_block
         .data_ledgers
@@ -323,6 +347,7 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
                 total_chunks: ledger_entry.total_chunks,
                 previous_total_chunks: previous_total,
             },
+            &geometry,
         )?,
         verified
     );
@@ -392,12 +417,15 @@ async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
     assert_eq!(final_receipt.block_hash, pending.block_hash);
     assert_eq!(final_receipt.tx_path, pending.tx_path);
 
+    let geometry = node.node_ctx.config.data_tree_geometry();
+    assert_eq!(geometry, Geometry::TESTING);
     verify_tx_receipt(
         tx.header.id,
         DataLedger::Submit,
         &final_receipt,
         &submit_block,
         previous_total,
+        &geometry,
     )?;
 
     node.stop().await;

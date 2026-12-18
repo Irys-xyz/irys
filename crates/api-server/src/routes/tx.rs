@@ -21,8 +21,8 @@ use irys_database::{
 use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_finalized_height};
 use irys_types::{
     Base64, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
-    IrysBlockHeader, IrysTransactionResponse, SealedBlock, TX_RECEIPT_GEOMETRY, TxReceipt,
-    TxReceiptStatus, TxRootAnchor, UnixTimestamp, option_u64_stringify, u64_stringify,
+    IrysBlockHeader, IrysTransactionResponse, SealedBlock, TxReceipt, TxReceiptStatus,
+    TxRootAnchor, UnixTimestamp, option_u64_stringify, u64_stringify,
     verify_tx_receipt_against_anchor,
 };
 use serde::{Deserialize, Serialize};
@@ -86,11 +86,8 @@ fn build_tx_receipt(
     source: &CanonicalReceiptSource,
     status: TxReceiptStatus,
 ) -> Result<TxReceipt, ApiError> {
-    if state.config.data_tree_geometry() != TX_RECEIPT_GEOMETRY {
-        return Err(ApiError::Internal {
-            err: String::from("the node does not use the receipt protocol geometry"),
-        });
-    }
+    // The node builds the path with its own consensus geometry.
+    let geometry = state.config.data_tree_geometry();
 
     let leaf_index = source
         .ledger_txs
@@ -119,7 +116,7 @@ fn build_tx_receipt(
         ledger_entry.ledger_id,
         &source.ledger_txs,
         leaf_index,
-        TX_RECEIPT_GEOMETRY.chunk_size(),
+        geometry.chunk_size(),
     )
     .map_err(|error| ApiError::Internal {
         err: format!("cannot build transaction path: {error}"),
@@ -153,6 +150,7 @@ fn build_tx_receipt(
             total_chunks: ledger_entry.total_chunks,
             previous_total_chunks: source.previous_total_chunks,
         },
+        &geometry,
     )
     .map_err(|error| ApiError::Internal {
         err: format!("built receipt failed verification: {error}"),

@@ -232,7 +232,10 @@ the other ledger, does not verify. The header path checks the position and
 count against the signed transaction list and takes the previous ledger total
 from a trusted chain index. The anchor path takes the root and both ledger
 totals from a trusted block index. The anchor fixes the ledger, so that path
-takes only the requested transaction id. In both paths, `txPath` is
+takes only the requested transaction id. The node builds `txPath` with its own
+consensus geometry. A verifier passes the geometry of the chain it trusts.
+That geometry must not come from the receipt or from the serving node. The
+receipt has no geometry field. In both paths, `txPath` is
 `be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC
 9162 siblings in leaf-to-root order. The verifier requires the authenticated
 block total to equal the trusted current total minus the previous total. The
@@ -247,9 +250,8 @@ separate read and check them against `dataRoot` with their data paths.
 - `400`: The ledger is invalid.
 - `404`: The transaction is unknown, is not in the requested ledger, its
   canonical inclusion block is unavailable.
-- `500`: The chain does not use mainnet receipt geometry, receipt construction
-  or self-verification fails, a required transaction header is unavailable, or
-  another internal error occurs.
+- `500`: Receipt construction or self-verification fails, a required
+  transaction header is unavailable, or another internal error occurs.
 - `503`: The canonical chain is empty.
 
 ## Error and probe conventions
