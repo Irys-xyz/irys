@@ -1,5 +1,5 @@
 //! Scaled partition-resize transition on actual node services. No data transaction spans slots.
-use crate::utils::IrysNodeTest;
+use crate::utils::{IrysNodeTest, TimeMode};
 use actix_web::body::MessageBody;
 use actix_web::dev::{Service, ServiceResponse};
 use actix_web::http::StatusCode;
@@ -1188,6 +1188,92 @@ async fn heavy_partition_resize_from_genesis_peer_syncs_and_mines(
         genesis_epoch.epoch_block.block_hash
     );
     assert_same_partition_state(&genesis_epoch, &peer_epoch);
+    peer.stop().await;
+    genesis.stop().await;
+    Ok(())
+}
+
+/// An epoch block mined before `activation_timestamp` does not activate.
+/// Its child stays version 1. A sibling mined at or after that timestamp
+/// activates, and that sibling's child is version 2. Both epoch blocks are
+/// version 1.
+///
+/// Each sibling is canonical on its own node. Production builds only on the
+/// canonical tip, and the later sibling cannot outweigh the earlier branch.
+#[test_log::test(tokio::test)]
+async fn epoch_sibling_before_activation_keeps_version_1_children() -> eyre::Result<()> {
+    let mut config = NodeConfig::testing_with_epochs(2);
+    let signer = config.new_random_signer();
+    config.fund_genesis_accounts(vec![&signer]);
+    let activation = {
+        let consensus = config.consensus.get_mut();
+        consensus.entropy_packing_iterations = 1;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after UNIX epoch")
+            .as_secs();
+        consensus.genesis.timestamp_millis = u128::from(now.saturating_sub(60)) * 1000;
+        let activation = UnixTimestamp::from_secs(now.saturating_add(24 * 60 * 60));
+        let fission = consensus
+            .hardforks
+            .fission
+            .as_mut()
+            .expect("testing schedules fission");
+        fission.activation_timestamp = activation;
+        fission.entropy_packing_iterations = 1;
+        activation
+    };
+    let genesis = IrysNodeTest::new_genesis(config)
+        .with_time_mode(TimeMode::Accelerated)
+        .start_and_wait_for_packing("SIBLING", 60)
+        .await;
+    // The assignment epoch is before activation. Share one more block, then
+    // split so the next block on each node is an epoch sibling.
+    let peer = genesis.testing_peer_with_assignments(&signer).await?;
+    let shared = genesis.mine_block().await?;
+    peer.wait_until_height(shared.height, 60).await?;
+    assert_eq!(shared.height % 2, 1, "the next block is an epoch");
+    genesis.gossip_disable();
+    peer.gossip_disable();
+
+    let early = genesis.mine_block().await?;
+    assert_eq!(early.height, shared.height + 1);
+    assert_eq!(early.previous_block_hash, shared.block_hash);
+    assert_eq!(early.version(), 1);
+    assert!(early.timestamp_secs() < activation);
+    assert!(
+        genesis
+            .node_ctx
+            .block_tree_guard
+            .read()
+            .get_epoch_snapshot(&early.block_hash)
+            .expect("early epoch snapshot")
+            .partition_resize
+            .is_none()
+    );
+    let early_child = genesis.mine_block().await?;
+    assert_eq!(early_child.previous_block_hash, early.block_hash);
+    assert_eq!(early_child.version(), 1);
+
+    genesis.advance_time(Duration::from_secs(24 * 60 * 60 + 120));
+    let late = peer.mine_block().await?;
+    assert_eq!(late.height, shared.height + 1);
+    assert_eq!(late.previous_block_hash, shared.block_hash);
+    assert_eq!(late.version(), 1);
+    assert!(late.timestamp_secs() >= activation);
+    assert!(
+        peer.node_ctx
+            .block_tree_guard
+            .read()
+            .get_epoch_snapshot(&late.block_hash)
+            .expect("late epoch snapshot")
+            .partition_resize
+            .is_some()
+    );
+    let late_child = peer.mine_block().await?;
+    assert_eq!(late_child.previous_block_hash, late.block_hash);
+    assert_eq!(late_child.version(), 2);
+
     peer.stop().await;
     genesis.stop().await;
     Ok(())
