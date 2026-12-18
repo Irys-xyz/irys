@@ -2122,6 +2122,40 @@ mod tests {
         Ok(())
     }
 
+    /// A RocksDB page cursor must start with the key prefix of the same data
+    /// commitment. A foreign or short cursor fails before the seek.
+    #[test]
+    fn rocks_data_root_page_rejects_a_foreign_or_short_cursor() -> eyre::Result<()> {
+        let dir = TempDirBuilder::new()
+            .prefix("data_root_page_cursor")
+            .build();
+        let store = SubmoduleIndex::open_rocks(dir.path().join("index"))?;
+        let commitment_a = test_commitment(H256::repeat_byte(3), 32);
+        let commitment_b = test_commitment(H256::repeat_byte(9), 32);
+        let cursor_in = |commitment: DataCommitment| {
+            let mut key = commitment.0.0.to_vec();
+            key.extend_from_slice(&7_u32.to_be_bytes());
+            key
+        };
+        let cursor_a = cursor_in(commitment_a);
+        assert!(
+            store
+                .data_root_info_page(commitment_a, Some(&cursor_a), 1)
+                .is_ok()
+        );
+        assert!(
+            store
+                .data_root_info_page(commitment_b, Some(&cursor_a), 1)
+                .is_err()
+        );
+        assert!(
+            store
+                .data_root_info_page(commitment_a, Some(&cursor_a[..4]), 1)
+                .is_err()
+        );
+        Ok(())
+    }
+
     // MDBX-SUBMODULE-INDEX: delete the MDBX open in this helper. Keep the RocksDB call.
     fn each_engine(
         prefix: &str,

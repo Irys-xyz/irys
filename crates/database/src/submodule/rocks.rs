@@ -1324,6 +1324,12 @@ impl RocksSubmoduleStore {
         opts.set_prefix_same_as_start(true);
         let prefix = commitment.0.0;
         let start: &[u8] = after.unwrap_or(&prefix);
+        // A cursor from another commitment, or one shorter than the prefix,
+        // would seek outside this commitment's rows and end the scan early.
+        eyre::ensure!(
+            start.starts_with(&prefix),
+            "data root page cursor is not a key of this data commitment"
+        );
         let snap = self.db.snapshot();
         let mut iter = snap.raw_iterator_cf_opt(&handle, opts);
         iter.seek(start);
