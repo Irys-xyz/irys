@@ -1797,7 +1797,7 @@ mod tests {
     unsafe impl std::alloc::GlobalAlloc for BigAllocCounter {
         unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
             let counting = COUNT_BIG_ALLOCS
-                .try_with(|cell| cell.get())
+                .try_with(std::cell::Cell::get)
                 .unwrap_or(false);
             if counting && layout.size() >= 1_048_576 {
                 let _ = BIG_ALLOCS.try_with(|cell| cell.set(cell.get().saturating_add(1)));
@@ -1827,7 +1827,7 @@ mod tests {
         let error = verify_chunk_range_proof(&verified, &proof, 0, 1, &Geometry::TESTING);
         COUNT_BIG_ALLOCS.with(|cell| cell.set(false));
         assert_eq!(
-            BIG_ALLOCS.with(|cell| cell.get()),
+            BIG_ALLOCS.with(std::cell::Cell::get),
             0,
             "the oversized proof was copied"
         );
