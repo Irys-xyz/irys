@@ -123,7 +123,7 @@ The tagged-hash construction is BIP-340:
 tagged_hash(name, msg) = SHA-256(SHA-256(name) ‖ SHA-256(name) ‖ msg)
 ```
 
-Each `SHA-256(name)` hashes only the ASCII bytes of `name`, with no terminator, length, or other prefix. `name` is lowercase ASCII with `/`-separated segments that each match `[a-z0-9-]+`. Segment 1 is `irys`. Segment 2 is the owner prefix: `l1` for the node or `bundle` for the Bundle V2 codec. The product follows the owner. The next segment is `v` plus decimal digits. One optional part name can follow the version. Thus, the form is `irys/<owner>/<product>/v<N>[/<part>]`. The node owns `irys/l1/`. The Bundle V2 codec owns `irys/bundle/`. A name is never reused. If any part of a product changes, every part of that product gets a new version. Unchanged products keep their versions.
+Each `SHA-256(name)` hashes only the ASCII bytes of `name`, with no terminator, length, or other prefix. `name` is lowercase ASCII with `/`-separated segments that each match `[a-z0-9-]+`. Segment 1 is `irys`. Segment 2 is the owner prefix: `l1` for the node or `bundle` for the Bundle V2 codec. The product follows the owner. The next segment is `v` plus decimal digits. One optional part name can follow the version. Thus, the form is `irys/<owner>/<product>/v<N>[/<part>]`. The node owns `irys/l1/`. The Bundle V2 codec owns `irys/bundle/`. A name is never reused. A tag's version changes only when the bytes hashed under it change. Unchanged products keep their versions.
 
 This table is the L1 name registry. `msg` excludes the 64-byte tagged-hash prefix.
 
@@ -134,9 +134,9 @@ This table is the L1 name registry. `msg` excludes the 64-byte tagged-hash prefi
 | `irys/l1/data-root/v1/chunk-leaf` | `be32(c) ‖ R_c` (36 B) | chunk-level leaf |
 | `irys/l1/data-commitment/v2` | `data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)` (50 B) | identity of a v2 upload; not an internal tree node |
 | `irys/l1/chunk-key/v1` | `data_commitment ‖ be32(c)` (36 B) | chunk identity key; not part of the tree |
-| `irys/l1/ingress-root/v2/segment` | `signer[20] ‖ segment_bytes` (20 to `20 + segment_size` B) | signer-bound segment leaf |
-| `irys/l1/ingress-root/v2/leaf` | `be32(c) ‖ R_c^(S)` (36 B) | absolute chunk index and signer-bound chunk root |
-| `irys/l1/ingress-root/v2/node` | `left ‖ right` (64 B) | every internal ingress-tree node |
+| `irys/l1/ingress-root/v1/segment-leaf` | `signer[20] ‖ segment_bytes` (20 to `20 + segment_size` B) | signer-bound segment leaf |
+| `irys/l1/ingress-root/v1/chunk-leaf` | `be32(c) ‖ R_c^(S)` (36 B) | absolute chunk index and signer-bound chunk root |
+| `irys/l1/ingress-root/v1/node` | `left ‖ right` (64 B) | every internal ingress-tree node |
 | `irys/l1/ingress-root/v2` | `range_root ‖ D ‖ signer[20] ‖ be32(chunk_start) ‖ be32(chunk_count)` (92 B) | final ingress root: range tree, commitment, signer and range |
 | `irys/l1/tx-root/v2/tx-entry` | `be32(ledger_id) ‖ tx.id[32] ‖ data_root[32] ‖ be64(data_size) ‖ be64(prefix_size) ‖ u8(metadata_format)` (85 B) | node ledger transaction entry |
 | `irys/l1/tx-root/v2/leaf` | `entry ‖ be64(start) ‖ be64(end)` (48 B) | node `tx_root` leaf (§13.5) |
@@ -150,9 +150,9 @@ empty(0) = leaf("")
 empty(k) = node(empty(k−1), empty(k−1))
 chunk_key(D, c) = tagged_hash("irys/l1/chunk-key/v1", D ‖ be32(c))
 chunk_leaf(c, R) = tagged_hash("irys/l1/data-root/v1/chunk-leaf", be32(c) ‖ R)
-ingress_segment_leaf(S, bytes) = tagged_hash("irys/l1/ingress-root/v2/segment", S ‖ bytes)
-ingress_chunk_leaf(c, R) = tagged_hash("irys/l1/ingress-root/v2/leaf", be32(c) ‖ R)
-ingress_node(l, r) = tagged_hash("irys/l1/ingress-root/v2/node", l ‖ r)
+ingress_segment_leaf(S, bytes) = tagged_hash("irys/l1/ingress-root/v1/segment-leaf", S ‖ bytes)
+ingress_chunk_leaf(c, R) = tagged_hash("irys/l1/ingress-root/v1/chunk-leaf", be32(c) ‖ R)
+ingress_node(l, r) = tagged_hash("irys/l1/ingress-root/v1/node", l ‖ r)
 data_commitment(G, T, n) = tagged_hash("irys/l1/data-commitment/v2",
     T ‖ be64(n) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
 ingress_root(range_root, D, S, chunk_start, chunk_count) = tagged_hash("irys/l1/ingress-root/v2",
@@ -615,14 +615,14 @@ n        C  data_root                                                    data_co
 
 | Geometry | `ingress_empty(S, h)` | final signer chunk root | range root | ingress root |
 | --- | --- | --- | --- | --- |
-| testing (`chunk_size = 32`, SPC 4) | `5f40360cd3431c0ba40634c47d4ec1cc47a2162d9b8e440c9ab62a966f8b38b0` | `6e9e3f444de28fbb7be324383b9ace013d66d0764964ea7b9297b683e206becd` | `a3c0584f494efb630fdab0303f4568153d638b9ed7bb16f5bc3a2423af19838e` | `7bd85dd4531b2d5eb81740a5bbb64ea92312d3c4e5dd1e6e0f84a719a46cfa6d` |
-| mainnet (`chunk_size = 262144`, SPC 64) | `289ea41644a5810c85a5b439163441376c68b3bf9a04135f35ae03a4518043a7` | `b3b6e29c0bb2cbcd0d456a3d9f5af16d8932b87e8355fa6d19e44891600dd04c` | `96f1926be4f187eaf5093107ebe573513d436e7013091e5c993a4defea968c71` | `50353e2442d130c8c6709c0f71917d5fa3c6a5e37d97bdb7b029a3564dd79d63` |
+| testing (`chunk_size = 32`, SPC 4) | `c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981` | `6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc` | `681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c` | `91ef60becb06eabb99d301aaad2a92a8cb8a2ac829841cd82df0c7f29ccd25a6` |
+| mainnet (`chunk_size = 262144`, SPC 64) | `91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a` | `c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004` | `62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de` | `c7c327380d38f0a4016786b51bb72830382ca89f1dc5561b10b7006fe953ef40` |
 
 For both geometries:
 
 ```
-ingress_segment_leaf(S, "segment") = 81cdfa25874d8a371e7feba55449384558d9183fb6fbe330ad129973b2d1c380
-ingress_empty(S, 0)                 = d5f0b6ed01ddf2be8e2d2757d65f5db686892d26da13d3688094072da572100c
+ingress_segment_leaf(S, "segment") = d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002
+ingress_empty(S, 0)                 = e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d
 ```
 
 **Full shared set.** The shared vector files under `crates/data-tree/vectors/` are generated by `examples/gen_vectors.rs` (`cargo run -p irys-data-tree --example gen_vectors -- <out_dir>`). `tests/integration/vectors.rs` checks them. These generated files are `chunk_proofs.json`, `ingress.json`, `multi_segment.json`, `negative.json`, `noted_tree.json`, `primitives.json`, `roots_mainnet.json`, `roots_testing.json`, `segment_proofs.json`, `segment_range_negative.json`, `segment_range_proofs.json`, and `tx_root.json`. `ingress-independent.json` is a separate implementation's signer-bound set. `tests/python/ingress_ref.py` writes all its output fields. That script uses the Python standard library only and is written from this spec only (§2–§5, §12). With `--check-data` it also checks `chunk_proofs.json`, `segment_proofs.json` and `segment_range_proofs.json` against its own data tree. It reads no crate source. CI does not run it. Run it again after a change to those hashes. `tests/integration/ingress_independent.rs` checks all 39 cases and both paired verifiers against the file. Do not regenerate the file with the crate.
@@ -677,7 +677,7 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-12-11 | The node and gateway codec use separate one-byte domain spaces. This row superseded the shared registry row. superseded 2026-12-14: product-owned tagged names replace both spaces. |
 | 2026-12-14 | Noted-tree sizes are unit-agnostic. A node ledger `tx_root` leaf has size `ceil(data_size / chunk_size)`, so its notes are cumulative chunk counts within the block ledger entry. The gateway bundle root continues to use byte sizes. A node proof now gives the transaction's block chunk range directly. Adding the previous block's ledger `total_chunks` to the proved start gives the absolute ledger chunk offset. This row supersedes the 2026-12-08 noted-tree row where it makes the node `tx_root` notes raw byte sizes. superseded 2026-12-15 for the node `tx_root`. |
 | 2026-12-14 | The node replaces every one-byte domain registry with BIP-340 tagged hashes. Names are self-describing, need no numeric allocation, avoid cross-team registry collisions through the `irys/l1/` and `irys/bundle/` ownership prefixes, and carry message-layout versions. The construction is widely known. A cached 64-byte name prefix keeps the same SHA-256 block count as the former byte prefix. This row supersedes every one-byte registry row. |
-| 2026-12-14 | A hash name states the exact value it produces. Per-root tree names separate the node `tx_root` and Bundle V2 roots at the tree level. The product version follows the product name. All parts of one product share that version and change together. A change bumps only that product. This keeps one product's parts in step and does not re-key unchanged products. This matters for long-lived identities such as data commitments and chunk keys. |
+| 2026-12-14 | A hash name states the exact value it produces. Per-root tree names separate the node `tx_root` and Bundle V2 roots at the tree level. The product version follows the product name. All parts of one product share that version and change together. A change bumps only that product. This keeps one product's parts in step and does not re-key unchanged products. This matters for long-lived identities such as data commitments and chunk keys. superseded 2026-12-18: a tag's version changes only when the bytes hashed under it change. |
 | 2026-12-14 | The ingress tree uses `irys/l1/ingress-root/v1/node` for every internal node, every empty subtree, and the final range-root/witness node. Offset-annotated roots and proofs carry their tree domain in their Rust types, and each domain derives its entry value and width. Transaction entry is the name for the 85-byte value; leaf names refer only to tree leaves. superseded 2026-12-17: the ingress names are v2 and the final root has its own name. |
 | 2026-12-14 | A transaction receipt carries `leaf_index` and `leaf_count`. Header verification requires both hints to equal the signed transaction-list position and count. A verifier that trusts its block index may instead use the receipt hints with the indexed `tx_root`, current ledger total, and previous ledger total. The count root binds `leaf_count`. Another `leaf_index` cannot authenticate this transaction because the transaction entry binds `tx_id`, and consensus rejects a repeated transaction ID in one ledger. This row supersedes the 2026-12-08 receipt-hint row where that row requires the block transaction list for every verification. |
 | 2026-12-15 | The node ledger `tx_root` uses a plain RFC 9162 tree (§13.5), not the noted tree. Pivots let a verifier check that ranges do not overlap under a root that nobody validated. A node rebuilds `tx_root` and `total_chunks` from the transaction list, so pivots add nothing for a root from a validated block. A leaf binds the entry, `start` and `end`. The `end` value makes a wrong geometry fail when it changes the chunk count. The count root binds `N` and the block total, so each proof gives the total. Given up: non-overlap of two accepted proofs under a root from an unvalidated block, and a walk to a leaf by offset. The gateway bundle root keeps the noted tree. |
@@ -686,6 +686,7 @@ The log is append-only. Each table keeps the order in which its rows were added.
 | 2026-12-17 | A chunk path is `be32(c) ‖ R_c ‖ siblings`. It opens the chunk root with no chunk bytes, as a v1 path opened the leaf hash, and it lets a verifier reject a bad path before it hashes 256 KiB. The index in the path must equal the caller's index and is never a source for it. Given up: the exact size from a path with no bytes. A chunk length inside the chunk leaf would restore it, but it changes every data root, and the bytes of the rightmost segment already give the size |
 | 2026-12-17 | A range proof is `b(a) ‖ b(z) ‖ chunk-range part`. The part is one block of bytes that a node can serve without unpacking. A holder of the two end chunks puts the in-chunk hashes in front. A verifier checks the part before it hashes data. One segment still gives the segment proof bytes, and one chunk gives the chunk path bytes |
 | 2026-12-17 | The ingress root is one tagged hash over `range_root ‖ D ‖ S ‖ be32(chunk_start) ‖ be32(chunk_count)`. The range witness and its name are retired. `D` already binds `n` and the geometry, and the range byte size follows from them. An ingress path carries `be32(c) ‖ R_c^(S)`, so it opens the signer chunk root with no bytes |
+| 2026-12-18 | A tag's version changes only when the bytes hashed under it change. The ingress segment leaf, chunk leaf and node keep `irys/l1/ingress-root/v1/segment-leaf`, `irys/l1/ingress-root/v1/chunk-leaf` and `irys/l1/ingress-root/v1/node`. Their messages stay `signer ‖ bytes`, `be32(c) ‖ R` and `left ‖ right`. The final ingress root stays `irys/l1/ingress-root/v2` and the data commitment stays `irys/l1/data-commitment/v2`, because those messages changed. This row supersedes the 2026-12-14 name row where that row requires every part of one product to take a new version together. |
 
 Status: binding. The last chunk is a perfect subtree with empty leaves, and the chunk level keeps today's RFC 6962 shape over chunk leaves. Those shape rules are part of the confirmed data tree. They are not a separate log row.
 
@@ -719,13 +720,13 @@ Present segment bytes have length `segment_len(n, c, j)` from §2, hash at that 
 
 ```
 S_(c,j) = ingress_segment_leaf(S, exact_segment_bytes)
-        = tagged_hash("irys/l1/ingress-root/v2/segment", S ‖ exact_segment_bytes)
+        = tagged_hash("irys/l1/ingress-root/v1/segment-leaf", S ‖ exact_segment_bytes)
 ```
 
 Unused trailing positions in a short final chunk use signer-bound empty subtrees:
 
 ```
-ingress_empty(S, 0) = tagged_hash("irys/l1/ingress-root/v2/segment", S)
+ingress_empty(S, 0) = tagged_hash("irys/l1/ingress-root/v1/segment-leaf", S)
 ingress_empty(S, k) = ingress_node(ingress_empty(S, k - 1),
                                    ingress_empty(S, k - 1))
 ```
@@ -734,7 +735,7 @@ An implementation precomputes heights `0..=h` in `h + 1` hashes for one signer. 
 
 ```
 L_c = ingress_chunk_leaf(c, R_c^(S))
-    = tagged_hash("irys/l1/ingress-root/v2/leaf", be32(c) ‖ R_c^(S))
+    = tagged_hash("irys/l1/ingress-root/v1/chunk-leaf", be32(c) ‖ R_c^(S))
 ```
 
 No rule uses the literal values 64 or 6. It uses `SPC` and `h = geometry.height()`.
