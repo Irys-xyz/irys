@@ -365,26 +365,16 @@ impl PartialOrd for DataTransactionHeaderV1 {
 }
 
 impl DataTransactionHeaderV1 {
-    /// RLP Encoding of Transactions for Signing
+    /// Versioned RLP preimage. The first list item is version 1, the same bytes
+    /// [`DataTransactionHeader`] encodes for its signature. `id` and `signature`
+    /// are omitted. A `perm_fee` of `None` is omitted.
     ///
-    /// When RLP encoding a transaction for signing, an extra byte is included
-    /// for the transaction type. This serves to simplify future parsing and
-    /// decoding of RLP-encoded headers.
-    ///
-    /// When signing a transaction, the prehash is formed by RLP encoding the
-    /// transaction's header fields. It's important to note that the prehash
-    ///
-    /// **excludes** certain fields:
-    ///
-    /// - **Transaction ID**: This is excluded from the prehash.
-    /// - **Signature fields**: These are not part of the prehash.
-    /// - **Optional fields**: Any optional fields that are `Option::None` are
-    ///                        also excluded from the prehash.
-    ///
-    /// This method ensures that the transaction signature reflects only the
-    /// essential data needed for validation and security purposes.
+    /// Callers that do not have [`Signable`] in scope still reach this method
+    /// through [`Deref`]. It must not return the unversioned inner list.
     pub fn encode_for_signing(&self, out: &mut dyn alloy_rlp::BufMut) {
-        self.encode(out)
+        let mut inner = Vec::new();
+        self.encode(&mut inner);
+        encode_rlp_version(inner, Self::VERSION, out);
     }
 }
 
@@ -884,6 +874,23 @@ mod test_helpers {
     }
 }
 
+/// `Signable` is not imported. Calls here must still return the versioned
+/// preimage. A deref to the inner helper must not drop the version item.
+#[cfg(test)]
+mod signing_preimage_without_signable_trait {
+    pub(super) fn header_bytes(header: &super::DataTransactionHeader) -> Vec<u8> {
+        let mut buf = Vec::new();
+        header.encode_for_signing(&mut buf);
+        buf
+    }
+
+    pub(super) fn inner_bytes(header: &super::DataTransactionHeaderV1) -> Vec<u8> {
+        let mut buf = Vec::new();
+        header.encode_for_signing(&mut buf);
+        buf
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1154,6 +1161,44 @@ mod tests {
 
         // Ensure the deserialized tx matches the original
         assert_eq!(original_tx, deserialized);
+    }
+
+    /// Every public way to read the signing preimage returns the same bytes.
+    /// The first RLP list item is version 1. That is the preimage the node signs.
+    #[test]
+    fn public_signing_paths_share_versioned_bytes() {
+        let config = ConsensusConfig::testing();
+        let header = mock_header(&config);
+        let inner = header.try_as_header_v1().expect("v1 header");
+
+        let mut inner_rlp = Vec::new();
+        alloy_rlp::Encodable::encode(inner, &mut inner_rlp);
+        let mut expected = Vec::new();
+        encode_rlp_version(inner_rlp, 1, &mut expected);
+
+        let mut signable = Vec::new();
+        Signable::encode_for_signing(&header, &mut signable);
+        let mut rlp = Vec::new();
+        alloy_rlp::Encodable::encode(&header, &mut rlp);
+
+        assert_eq!(signable, expected);
+        assert_eq!(rlp, expected);
+        assert_eq!(
+            super::signing_preimage_without_signable_trait::header_bytes(&header),
+            expected
+        );
+        assert_eq!(
+            super::signing_preimage_without_signable_trait::inner_bytes(inner),
+            expected
+        );
+
+        let tx = DataTransaction {
+            header: header.clone(),
+            ..Default::default()
+        };
+        let hash = keccak256(&expected).0;
+        assert_eq!(Signable::signature_hash(&header), hash);
+        assert_eq!(tx.signature_hash(), hash);
     }
 
     #[test]
