@@ -152,7 +152,7 @@ fn read_data_root_placements(
 }
 
 fn read_snapshot_ledger_range(
-    #[cfg_attr(not(test), allow(unused_variables))] module: &crate::StorageModule,
+    #[cfg_attr(not(test), expect(unused_variables))] module: &crate::StorageModule,
     snapshot: &crate::AssignmentSnapshot,
 ) -> eyre::Result<LedgerChunkRange> {
     #[cfg(test)]

@@ -1579,13 +1579,12 @@ impl PeerListDataInner {
         // persistent cache only when the new key is staked, on the same path
         // as a new staked peer. A same-key update keeps the cache it is in.
         if mining_address_changed && was_persistent {
-            if let Some(existing) = self.persistent_peers_cache.remove(&peer_id) {
-                if let Some((evicted_id, evicted)) =
+            if let Some(existing) = self.persistent_peers_cache.remove(&peer_id)
+                && let Some((evicted_id, evicted)) =
                     self.unstaked_peer_purgatory.push(peer_id, existing)
-                    && evicted_id != peer_id
-                {
-                    self.unlink_peer_lookups(evicted_id, &evicted);
-                }
+                && evicted_id != peer_id
+            {
+                self.unlink_peer_lookups(evicted_id, &evicted);
             }
             in_persistent = false;
             in_purgatory = self.unstaked_peer_purgatory.contains(&peer_id);
