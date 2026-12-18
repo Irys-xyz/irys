@@ -1,5 +1,6 @@
 use crate::chunked::ChunkedIterator;
 use crate::data_tree::Geometry;
+use crate::header_commitment::{HeaderCommitment, block_signature_digest};
 use crate::{
     Base64, BoundedFee, CommitmentTransaction, DataLedger, DataTransaction, DataTransactionHeader,
     H256, HandshakeRequest, HandshakeRequestV2, IngressProof, IrysAddress, IrysBlockHeader,
@@ -155,11 +156,26 @@ impl IrysSigner {
         // Store the signer address
         block_header.miner_address = IrysAddress::from_public_key(self.signer.verifying_key());
 
+        // Version 2 hashes the header once. The signature covers that hash, and
+        // the stored id is the same hash. A failed sign stores neither.
+        // Version 1 signs first: its id is the hash of the signature.
+        let v2_hash = match &*block_header {
+            IrysBlockHeader::V2(inner) => {
+                Some(HeaderCommitment::new(inner, self.chain_id).block_hash())
+            }
+            IrysBlockHeader::V1(_) => None,
+        };
+        if let Some(block_hash) = v2_hash {
+            let digest = block_signature_digest(&block_hash);
+            let signature: Signature = self.signer.sign_prehash_recoverable(&digest)?.into();
+            block_header.signature = IrysSignature::new(signature);
+            block_header.block_hash = block_hash;
+            return Ok(());
+        }
+
         let digest = block_header.signing_digest(self.chain_id);
         let signature: Signature = self.signer.sign_prehash_recoverable(&digest)?.into();
         block_header.signature = IrysSignature::new(signature);
-
-        // After the signature, because a version 1 block hash is its hash.
         block_header.block_hash = block_header.compute_block_hash(self.chain_id);
         Ok(())
     }
