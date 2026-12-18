@@ -66,12 +66,9 @@ fn main() -> eyre::Result<()> {
     println!("== db_path: {} ==\n", db_path.display());
 
     // 1. IrysDataTxHeaders[tx_id]
-    let header = tx
-        .get::<IrysDataTxHeaders>(tx_id)
-        .context("read IrysDataTxHeaders")?;
-    match &header {
-        Some(_) => println!("[IrysDataTxHeaders] tx header EXISTS"),
-        None => println!("[IrysDataTxHeaders] tx header MISSING"),
+    match tx_header_row_present(&tx, tx_id)? {
+        true => println!("[IrysDataTxHeaders] tx header EXISTS"),
+        false => println!("[IrysDataTxHeaders] tx header MISSING"),
     }
 
     // 2. IrysDataTxMetadata[tx_id]
@@ -146,4 +143,66 @@ fn main() -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+/// Existence of one `IrysDataTxHeaders` row. The value is not decoded: a V6
+/// header is not the current layout, and this tool only reports the key.
+fn tx_header_row_present(
+    tx: &impl irys_database::reth_db::transaction::DbTx,
+    tx_id: H256,
+) -> eyre::Result<bool> {
+    use irys_database::reth_db::tables::{RawKey, RawTable};
+
+    Ok(tx
+        .get::<RawTable<IrysDataTxHeaders>>(RawKey::new(tx_id))
+        .context("read IrysDataTxHeaders")?
+        .is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tx_header_row_present;
+    use irys_database::reth_db::Database as _;
+    use irys_database::reth_db::mdbx::DatabaseArguments;
+    use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+    use irys_database::reth_db::transaction::{DbTx as _, DbTxMut as _};
+    use irys_database::tables::{ConsensusTables, IrysDataTxHeaders};
+    use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::H256;
+
+    #[test]
+    fn header_existence_does_not_decode_the_stored_bytes() {
+        let dir = TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            dir.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open db");
+        let tx_id = H256::repeat_byte(9);
+        db.update(|tx| {
+            tx.put::<RawTable<IrysDataTxHeaders>>(
+                RawKey::new(tx_id),
+                RawValue::from_vec(vec![0xFF]),
+            )
+        })
+        .expect("raw put outer")
+        .expect("raw put inner");
+
+        let read = db.tx().expect("ro tx");
+        let typed = read.get::<IrysDataTxHeaders>(tx_id);
+        assert!(
+            typed.is_err(),
+            "the fixture bytes must not decode as a current header: {typed:?}"
+        );
+        assert_eq!(
+            tx_header_row_present(&read, tx_id).expect("existence does not decode"),
+            true
+        );
+        assert_eq!(
+            tx_header_row_present(&read, H256::repeat_byte(1)).expect("missing row"),
+            false
+        );
+    }
 }

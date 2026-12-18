@@ -267,7 +267,10 @@ fn derive_tx_path_at_offset_timed(
     let (bounds, header) = load_bounds_and_header(db, ledger, chunk_offset)?;
     require_index_end(&bounds, &header, ledger)?;
     let headers = match pool {
-        None => db.view_eyre(|tx| block_ledger_tx_headers(tx, &header, ledger))?,
+        None => db.view_eyre(|tx| {
+            refuse_non_current_header_rows(tx)?;
+            block_ledger_tx_headers(tx, &header, ledger)
+        })?,
         Some(pool) => {
             let ids = header
                 .data_ledgers
@@ -414,7 +417,10 @@ fn load_block(
 ) -> eyre::Result<LoadedBlock> {
     let (bounds, header) = load_bounds_and_header(db, ledger, chunk_offset)?;
     require_index_end(&bounds, &header, ledger)?;
-    let headers = db.view_eyre(|tx| block_ledger_tx_headers(tx, &header, ledger))?;
+    let headers = db.view_eyre(|tx| {
+        refuse_non_current_header_rows(tx)?;
+        block_ledger_tx_headers(tx, &header, ledger)
+    })?;
     let root = tree_for_headers(ledger.get_id(), &headers, chunk_size)?;
     let tx_root = H256(*root.root().as_bytes());
     let committed = committed_tx_root(&header, ledger)?;
@@ -492,6 +498,32 @@ pub(crate) fn ledger_frontier(db: &DatabaseEnv, ledger: DataLedger) -> eyre::Res
     })
 }
 
+/// A non-current stamp in this transaction must not be typed-decoded when the
+/// table holds a row. An empty older store has no header bytes. An absent stamp
+/// is an unstamped database whose rows use the current layout.
+fn refuse_non_current_header_rows<TX: DbTx>(tx: &TX) -> eyre::Result<()> {
+    use crate::metadata::MetadataKey;
+    use crate::tables::{IrysDataTxHeaders, Metadata};
+
+    let Some(bytes) = tx.get::<Metadata>(MetadataKey::DBSchemaVersion)? else {
+        return Ok(());
+    };
+    let arr: [u8; 4] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| eyre!("Db schema version metadata does not have exactly 4 bytes"))?;
+    let stamp = u32::from_le_bytes(arr);
+    if stamp == u32::from(irys_types::DatabaseVersion::CURRENT) {
+        return Ok(());
+    }
+    if tx.entries::<IrysDataTxHeaders>()? == 0 {
+        return Ok(());
+    }
+    eyre::bail!(
+        "schema V{stamp} contains data transactions. This binary does not read those header bytes. A read-only tool does not migrate."
+    )
+}
+
 /// Tx headers for `ids`, in order. With a pool the ids are cut into one
 /// contiguous share per pool thread; each share is one read transaction.
 pub fn fetch_tx_headers(
@@ -501,6 +533,9 @@ pub fn fetch_tx_headers(
 ) -> eyre::Result<Vec<DataTransactionHeader>> {
     let read_share = |share: &[H256]| -> eyre::Result<Vec<DataTransactionHeader>> {
         db.view_eyre(|tx| {
+            // Same transaction as the typed reads, so a row committed after an
+            // earlier check cannot be decoded under the old stamp.
+            refuse_non_current_header_rows(tx)?;
             share
                 .iter()
                 .map(|tx_id| {
@@ -2159,6 +2194,43 @@ mod tests {
         assert!(
             ancient_err.to_string().contains("metadata_format"),
             "{ancient_err}"
+        );
+    }
+
+    #[test]
+    fn typed_header_reads_refuse_populated_v6_in_the_same_transaction() {
+        let dir = TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            dir.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open db");
+        let header = tx_at(7, 32);
+        let genesis = block_with(0, &[], 0, &[], 0);
+        let block = block_with(1, std::slice::from_ref(&header), 1, &[], 0);
+        db.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V6)?;
+            insert_tx_header(tx, &header)?;
+            for block in [&genesis, &block] {
+                insert_block_header(tx, block)?;
+                insert_block_index_items_for_block(tx, block)?;
+            }
+            Ok(())
+        })
+        .expect("stamp populated V6");
+
+        let fetched = super::fetch_tx_headers(&db, &[header.id], None)
+            .expect_err("a typed header read must refuse a V6 store that holds a data transaction");
+        assert!(
+            fetched.to_string().contains("data transaction"),
+            "{fetched}"
+        );
+        let derived = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, TEST_CHUNK_SIZE)
+            .expect_err("derive must refuse the same V6 store inside its header read");
+        assert!(
+            derived.to_string().contains("data transaction"),
+            "{derived}"
         );
     }
 

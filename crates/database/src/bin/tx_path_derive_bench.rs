@@ -913,8 +913,37 @@ fn choose_ids(all: &[H256], width: usize) -> (Vec<H256>, bool) {
     (chosen, all.len() < width)
 }
 
+/// A non-current stamp with a data transaction row is not decoded. This cursor
+/// is its own read transaction, so the stamp is read here.
+fn refuse_non_current_header_rows_in_tx(
+    tx: &impl irys_database::reth_db::transaction::DbTx,
+) -> eyre::Result<()> {
+    use irys_database::tables::Metadata;
+
+    let Some(bytes) = tx.get::<Metadata>(MetadataKey::DBSchemaVersion)? else {
+        return Ok(());
+    };
+    let arr: [u8; 4] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| eyre!("Db schema version metadata does not have exactly 4 bytes"))?;
+    let stamp = u32::from_le_bytes(arr);
+    if stamp == u32::from(DatabaseVersion::CURRENT) {
+        return Ok(());
+    }
+    if tx.entries::<IrysDataTxHeaders>()? == 0 {
+        return Ok(());
+    }
+    eyre::bail!(
+        "schema V{stamp} contains data transactions. This binary does not read those header bytes. A read-only tool does not migrate."
+    )
+}
+
 fn load_tx_ids(db: &DatabaseEnv) -> eyre::Result<Vec<H256>> {
     db.view_eyre(|tx| {
+        // Same transaction as the typed cursor. A row committed after an
+        // earlier check must not be decoded under the old stamp.
+        refuse_non_current_header_rows_in_tx(tx)?;
         let mut cursor = tx.cursor_read::<IrysDataTxHeaders>()?;
         let mut ids = Vec::new();
         for row in cursor.walk(None)? {
@@ -2464,5 +2493,73 @@ mod tests {
         assert_eq!(next.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(stats.attempted, 8);
         assert_eq!(stats.succeeded, 0);
+    }
+
+    #[test]
+    fn load_tx_ids_refuses_populated_v6_in_the_read_transaction() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::tables::ConsensusTables;
+        use irys_database::{
+            IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
+        };
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion, H256};
+
+        let populated = TempDirBuilder::new().build();
+        let populated_db = open_or_create_db(
+            populated.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open populated");
+        let header = DataTransactionHeader::new(&ConsensusConfig::testing());
+        populated_db
+            .update_eyre(|tx| {
+                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                insert_tx_header(tx, &header)?;
+                Ok(())
+            })
+            .expect("seed populated V6");
+        let err = super::load_tx_ids(&populated_db)
+            .expect_err("a V6 store with a data transaction must be refused in this read");
+        assert!(err.to_string().contains("data transaction"), "{err}");
+
+        let current = TempDirBuilder::new().build();
+        let current_db = open_or_create_db(
+            current.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open current");
+        current_db
+            .update_eyre(|tx| {
+                set_database_schema_version(tx, DatabaseVersion::V7)?;
+                insert_tx_header(tx, &header)?;
+                Ok(())
+            })
+            .expect("seed V7");
+        assert_eq!(
+            super::load_tx_ids(&current_db).expect("V7 ids"),
+            vec![header.id]
+        );
+
+        let empty = TempDirBuilder::new().build();
+        let empty_db = open_or_create_db(
+            empty.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open empty");
+        empty_db
+            .update_eyre(|tx| {
+                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                Ok(())
+            })
+            .expect("stamp empty V6");
+        assert_eq!(
+            super::load_tx_ids(&empty_db).expect("empty V6 has no header bytes"),
+            Vec::<H256>::new()
+        );
     }
 }
