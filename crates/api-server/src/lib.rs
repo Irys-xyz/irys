@@ -55,6 +55,7 @@ pub struct ApiState {
     pub tx_ingress_admission: Arc<Semaphore>,
     pub persisted_query_admission: Arc<Semaphore>,
     pub receipt_query_admission: Arc<Semaphore>,
+    pub chunk_path_admission: Arc<Semaphore>,
     pub mempool_guard: MempoolReadGuard,
     pub chunk_provider: Arc<ChunkProvider>,
     pub peer_list: PeerList,

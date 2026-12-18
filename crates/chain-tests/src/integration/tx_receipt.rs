@@ -436,7 +436,7 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
         .await;
 
     let data = vec![7_u8; 64];
-    let tx = node.create_signed_data_tx(&user, data).await?;
+    let tx = node.create_signed_data_tx(&user, data.clone()).await?;
     node.post_data_tx_raw(&tx.header).await;
     let submit_block = wait_for_ledger_block(&node, tx.header.id, DataLedger::Submit).await?;
     eyre::ensure!(
@@ -448,6 +448,8 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
         "inclusion block {} is already in the block index",
         submit_block.height
     );
+    // The cache holds the path. The header is still only in the mempool.
+    node.upload_chunks(&tx).await?;
 
     node.node_ctx
         .mempool_guard
@@ -518,6 +520,74 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
         verified
     );
     assert_eq!(verified.data_root(), tx.header.data_root);
+
+    let (status, body) = receipt_http(
+        node.get_peer_addr(),
+        tx.header.id,
+        "submit",
+        &[("chunk_start", "0"), ("chunk_end", "1")],
+    )
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let with_chunks: irys_types::TxReceipt = serde_json::from_str(&body)?;
+    let part = with_chunks
+        .chunk_range
+        .as_ref()
+        .ok_or_else(|| eyre::eyre!("unmigrated submit receipt has no chunk range: {body}"))?;
+    let range_verified = verify_tx_receipt(
+        tx.header.id,
+        DataLedger::Submit,
+        &with_chunks,
+        &submit_block,
+        previous_total,
+        &geometry,
+    )?;
+    assert_eq!(range_verified, verified);
+    let roots = irys_types::verify_chunk_range_proof(&range_verified, part, 0, 1, &geometry)?;
+    assert_eq!(roots.roots().len(), 1);
+    let tree = irys_data_tree::DataTree::from_bytes(geometry, &data)?;
+    assert_eq!(roots.roots()[0].0, *tree.chunk_root(0)?.as_bytes());
+
+    node.stop().await;
+    Ok(())
+}
+
+/// A transaction that is only in the mempool is not in the Submit ledger.
+/// A range past its last chunk must say that, not that the range is past the end.
+#[test_log::test(tokio::test)]
+async fn slow_heavy_mempool_only_past_end_range_is_not_included() -> eyre::Result<()> {
+    initialize_tracing();
+    let mut config = unmigrated_receipt_config();
+    let user = IrysSigner::random_signer(&config.consensus_config());
+    config.fund_genesis_accounts(vec![&user]);
+
+    let node = IrysNodeTest::new_genesis(config)
+        .with_time_mode(TimeMode::Accelerated)
+        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
+        .await;
+
+    let tx = node.create_signed_data_tx(&user, vec![9_u8; 32]).await?;
+    node.post_data_tx_raw(&tx.header).await;
+    node.wait_for_mempool(tx.header.id, WAIT_SECONDS).await?;
+    let height = node.get_canonical_chain_height().await;
+    eyre::ensure!(
+        height == 0,
+        "a block at height {height} may already include the transaction"
+    );
+
+    let (status, body) = receipt_http(
+        node.get_peer_addr(),
+        tx.header.id,
+        "submit",
+        &[("chunk_start", "1"), ("chunk_end", "2")],
+    )
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("not included in the Submit ledger"), "{body}");
+    assert!(
+        !body.contains("past the end"),
+        "a mempool-only transaction must not be checked as included: {body}"
+    );
 
     node.stop().await;
     Ok(())
