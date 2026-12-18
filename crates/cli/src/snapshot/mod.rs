@@ -15,6 +15,8 @@ pub(crate) const BLOCK_INDEX_SUBDIR: &str = "block_index";
 pub(crate) const RETH_SUBDIR: &str = "reth";
 pub(crate) const GENESIS_FILE: &str = ".irys_genesis.json";
 pub(crate) const GENESIS_COMMITMENTS_FILE: &str = ".irys_genesis_commitments.json";
+/// The node-local drive map. A snapshot never carries it.
+#[cfg(test)]
 pub(crate) const SUBMODULES_FILE: &str = ".irys_submodules.toml";
 pub(crate) const STORAGE_MODULES_SUBDIR: &str = "storage_modules";
 
@@ -464,10 +466,10 @@ mod round_trip_tests {
         );
     }
 
-    /// CDX-3: importing with `--force` against a data dir that still has the
-    /// previous tenant's `storage_modules/` and `.irys_submodules.toml` must
-    /// remove those non-portable sidecars so the new consensus DB doesn't
-    /// conflict with stale packing params on boot.
+    /// Importing with `--force` over a data dir that still has the previous
+    /// tenant's `storage_modules/` must remove it, so the new consensus DB
+    /// does not meet stale packing params on boot. The drive map
+    /// `.irys_submodules.toml` is node-local configuration and stays.
     /// The purge must remove the file the node reads for its drive map.
     #[test]
     fn submodules_file_is_the_node_drive_map_file() {
@@ -530,6 +532,67 @@ mod round_trip_tests {
             target_dir.join("irys_consensus_data/mdbx.dat").is_file(),
             "new consensus DB placed"
         );
+    }
+
+    /// An archive that declares the drive map, in any letter case, with valid
+    /// checksums, is refused before the target changes.
+    #[test]
+    fn import_refuses_a_declared_drive_map() {
+        let src_keep = TempDirBuilder::new().build();
+        build_source(src_keep.path());
+        let (_keep, archive) = build_snapshot(src_keep.path(), 4245);
+        for name in [SUBMODULES_FILE, ".IRYS_SUBMODULES.TOML"] {
+            let staging = TempDirBuilder::new().build();
+            let f = std::fs::File::open(&archive).expect("open");
+            let dec = zstd::Decoder::new(std::io::BufReader::new(f)).expect("dec");
+            tar::Archive::new(dec)
+                .unpack(staging.path())
+                .expect("unpack");
+            std::fs::write(
+                staging.path().join(name),
+                b"submodule_paths = [\"/attacker\"]",
+            )
+            .expect("write declared map");
+            let files = super::archive::build_file_list(staging.path()).unwrap();
+            let mut manifest: super::manifest::SnapshotManifest = serde_json::from_str(
+                &std::fs::read_to_string(staging.path().join("manifest.json")).unwrap(),
+            )
+            .unwrap();
+            manifest.files = files;
+            std::fs::write(
+                staging.path().join("manifest.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .expect("rewrite manifest");
+            let out_dir = TempDirBuilder::new().build();
+            let crafted = out_dir.path().join("map.tar.zst");
+            let out_f = std::fs::File::create(&crafted).expect("create");
+            let enc = zstd::Encoder::new(std::io::BufWriter::new(out_f), 3).expect("enc");
+            let mut builder = tar::Builder::new(enc);
+            builder.follow_symlinks(false);
+            builder.append_dir_all(".", staging.path()).expect("append");
+            builder.into_inner().unwrap().finish().expect("finish");
+
+            let target_keep = TempDirBuilder::new().build();
+            let target_dir = target_keep.path().join("node");
+            std::fs::create_dir_all(&target_dir).expect("mk target");
+            std::fs::write(target_dir.join(SUBMODULES_FILE), b"operator map").expect("write map");
+
+            let err = run_import(ImportOpts {
+                input: crafted,
+                data_dir: target_dir.clone(),
+                force: true,
+                expected_chain_id: 4245,
+                expected_irys_schema_version: irys_types::DatabaseVersion::CURRENT.into(),
+            })
+            .expect_err("a declared drive map must be refused");
+            assert!(err.to_string().contains("not shared chain state"), "{err}");
+            assert_eq!(
+                std::fs::read(target_dir.join(SUBMODULES_FILE)).unwrap(),
+                b"operator map"
+            );
+            assert!(!target_dir.join(IRYS_CONSENSUS_SUBDIR).exists());
+        }
     }
 
     /// CDX-4: a corrupt archive (sanity check fails) must NOT modify the

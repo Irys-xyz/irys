@@ -13,7 +13,8 @@ use std::path::{Component, Path, PathBuf};
 use super::archive;
 use super::manifest::{MANIFEST_FILENAME, ManifestFile, SNAPSHOT_FORMAT_VERSION, SnapshotManifest};
 use super::{
-    IRYS_CACHE_SUBDIR, IRYS_CONSENSUS_SUBDIR, RETH_SUBDIR, STORAGE_MODULES_SUBDIR, SUBMODULES_FILE,
+    BLOCK_INDEX_SUBDIR, GENESIS_COMMITMENTS_FILE, GENESIS_FILE, IRYS_CACHE_SUBDIR,
+    IRYS_CONSENSUS_SUBDIR, RETH_SUBDIR, STORAGE_MODULES_SUBDIR,
 };
 
 #[derive(Debug, Clone)]
@@ -61,7 +62,7 @@ pub(crate) fn run_import(opts: ImportOpts) -> eyre::Result<()> {
     verify_checksums(staging.path(), &extracted.files)?;
 
     let allowed_roots = manifest_root_entries(&extracted.files);
-    refuse_node_local_roots(&allowed_roots)?;
+    require_shared_roots(&allowed_roots)?;
     verify_no_extra_entries(staging.path(), &extracted.files)?;
     sanity_check_consensus_db(staging.path())?;
     sanity_check_reth_db(staging.path())?;
@@ -345,12 +346,28 @@ fn walk_and_verify(root: &Path, dir: &Path, allowed: &BTreeSet<&str>) -> eyre::R
     Ok(())
 }
 
-/// A snapshot carries shared chain state only. It must not place or replace
-/// the node's own drive layout.
-fn refuse_node_local_roots(roots: &BTreeSet<OsString>) -> eyre::Result<()> {
-    for local in [SUBMODULES_FILE, STORAGE_MODULES_SUBDIR] {
-        if roots.contains(std::ffi::OsStr::new(local)) {
-            eyre::bail!("snapshot declares node-local path {local:?}; refusing to import it");
+/// A snapshot carries shared chain state only. Every top-level entry must be
+/// one of the shared roots, spelled exactly. Anything else, such as the
+/// node's drive map or `storage_modules/` in any letter case, is refused
+/// before the target changes: on a case-insensitive volume another spelling
+/// would name the node's own file.
+fn require_shared_roots(roots: &BTreeSet<OsString>) -> eyre::Result<()> {
+    const SHARED_ROOTS: [&str; 6] = [
+        IRYS_CONSENSUS_SUBDIR,
+        IRYS_CACHE_SUBDIR,
+        BLOCK_INDEX_SUBDIR,
+        RETH_SUBDIR,
+        GENESIS_FILE,
+        GENESIS_COMMITMENTS_FILE,
+    ];
+    for root in roots {
+        if !SHARED_ROOTS
+            .iter()
+            .any(|shared| root.as_os_str() == *shared)
+        {
+            eyre::bail!(
+                "snapshot declares {root:?}, which is not shared chain state; refusing to import it"
+            );
         }
     }
     Ok(())
@@ -680,17 +697,32 @@ mod tests {
     /// `verify_no_extra_entries` must walk the staging tree and reject any file
     /// not present in the manifest, not just top-level entries.
     #[test]
-    fn node_local_roots_are_refused() {
-        for local in [SUBMODULES_FILE, STORAGE_MODULES_SUBDIR] {
+    fn only_shared_roots_are_accepted() {
+        for local in [
+            crate::snapshot::SUBMODULES_FILE,
+            ".IRYS_SUBMODULES.TOML",
+            STORAGE_MODULES_SUBDIR,
+            "Storage_Modules",
+            "Irys_Consensus_Data",
+        ] {
             let roots: BTreeSet<OsString> =
                 [OsString::from(IRYS_CONSENSUS_SUBDIR), OsString::from(local)].into();
             assert!(
-                refuse_node_local_roots(&roots).is_err(),
+                require_shared_roots(&roots).is_err(),
                 "{local} must be refused"
             );
         }
-        let roots: BTreeSet<OsString> = [OsString::from(IRYS_CONSENSUS_SUBDIR)].into();
-        refuse_node_local_roots(&roots).expect("shared roots pass");
+        let roots: BTreeSet<OsString> = [
+            IRYS_CONSENSUS_SUBDIR,
+            IRYS_CACHE_SUBDIR,
+            BLOCK_INDEX_SUBDIR,
+            RETH_SUBDIR,
+            GENESIS_FILE,
+            GENESIS_COMMITMENTS_FILE,
+        ]
+        .map(OsString::from)
+        .into();
+        require_shared_roots(&roots).expect("shared roots pass");
     }
 
     #[test]
