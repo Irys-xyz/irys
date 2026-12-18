@@ -1464,7 +1464,8 @@ mod tests {
     /// Counts allocations of at least 1 MiB while `COUNT_BIG_ALLOCS` is set.
     struct BigAllocCounter;
 
-    static COUNT_BIG_ALLOCS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static COUNT_BIG_ALLOCS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     static BIG_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     unsafe impl std::alloc::GlobalAlloc for BigAllocCounter {
