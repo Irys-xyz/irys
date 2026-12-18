@@ -275,10 +275,9 @@ impl Versioned for DataTransactionHeaderV1 {
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
-/// Stores deserialized fields from a JSON formatted Irys transaction header.
-/// will decode from strings or numeric literals for u64 fields, due to JS's max safe int being 2^53-1 instead of 2^64
-/// We include the Irys prefix to differentiate from EVM transactions.
-/// NOTE: be CAREFUL with using serde(default) it should ONLY be for `Option`al fields.
+/// JSON form of a data transaction header.
+/// `u64` fields decode from a string or a number, because JS cannot hold every `u64`.
+/// `serde(default)` is only for optional fields.
 #[serde(rename_all = "camelCase")]
 pub struct DataTransactionHeaderV1 {
     /// A 256-bit hash of the transaction signature.
@@ -287,48 +286,40 @@ pub struct DataTransactionHeaderV1 {
     // NOTE: both rlp skip AND rlp default must be present in order for field skipping to work
     pub id: H256,
 
-    /// block_hash of a recent (last 50) blocks or the a recent transaction id
-    /// from the signer. Multiple transactions can share the same anchor.
+    /// Hash of a recent canonical block. A transaction id is not an anchor.
+    /// The block must fall inside `tx_anchor_expiry_depth`. Several transactions
+    /// may share one anchor.
     pub anchor: H256,
 
-    /// The ecdsa/secp256k1 public key of the transaction signer
-    // #[serde(with = "address_base58_stringify")]
+    /// Signer address, 20 bytes.
     pub signer: IrysAddress,
 
-    /// The merkle root of the transactions data chunks
-    // #[serde(default, with = "address_base58_stringify")]
+    /// Merkle root of the transaction data chunks.
     pub data_root: DataRoot,
 
     /// Size of the transaction data in bytes
     #[serde(with = "string_u64")]
     pub data_size: u64,
 
-    /// Size of the prefix (tags/schema section) in bytes — the number of leading data
-    /// bytes that `prefix_hash` commits to.
-    ///
-    /// NOTE: the network does NOT validate `prefix_size` (or `prefix_hash`) against the
-    /// transaction's data; both are committed into the ledger `tx_root` for an off-chain
-    /// indexer that holds the data to validate. See `prefix_hash` below.
+    /// How many leading data bytes the signer claims `prefix_hash` covers.
+    /// Signed. The node rejects `prefix_size > data_size`. It does not check the
+    /// hash against the bytes. This field is not a `tx_root` input: changing only
+    /// `prefix_size` leaves that root unchanged.
     #[serde(with = "string_u64")]
     pub prefix_size: u64,
 
-    /// `SHA-256(first prefix_size bytes of the transaction data)` (bare SHA-256,
-    /// no length suffix). Signed and folded into the ledger `tx_root` so that an indexer
-    /// holding only the block-signature-sealed `tx_root` can reconstruct the
-    /// `(data_root, prefix_hash)` pair without verifying each tx's signature.
-    /// Signed automatically as a normal (non-`#[rlp(skip)]`) field.
-    ///
-    /// NOTE: the network does NOT validate `prefix_hash` (or `prefix_size`) against the
-    /// transaction's data — the protocol never checks
-    /// `prefix_hash == SHA-256(data[..prefix_size])`. The committed value is signer-asserted;
-    /// validating it against the actual prefix bytes is the responsibility of an off-chain
-    /// indexer that holds the data.
+    /// Signer-asserted SHA-256 of the first `prefix_size` data bytes. Signed, and
+    /// folded into the ledger `tx_root` with `data_root`. The node does not check
+    /// the digest against the data. The transaction builder leaves the zero hash
+    /// when it sets no prefix. Rebuilding `tx_root` needs each pair and each
+    /// `data_size`.
     pub prefix_hash: H256,
 
     /// Funds the storage of the transaction data during the storage term (protocol-enforced cost)
     pub term_fee: BoundedFee,
 
-    /// Destination ledger for the transaction, default is 0 - Permanent Ledger
+    /// Destination ledger id. JSON requires this field. The constructor default
+    /// is the Publish ledger (`0`).
     pub ledger_id: u32,
 
     /// EVM chain ID - used to prevent cross-chain replays
@@ -340,12 +331,14 @@ pub struct DataTransactionHeaderV1 {
     #[rlp(default)]
     pub signature: IrysSignature,
 
-    /// WARNING: None == Some(0) for RLP!!
-    /// TODO: make an enum
-    /// 0 = no/custom format (ignored by normal indexers)
+    /// Signed format byte. `0` means indexers ignore the metadata.
+    /// JSON requires this field. `0` is a value, not an omitted field.
     pub metadata_format: u8,
 
-    /// Funds the storage of the transaction for the next 200+ years (protocol-enforced cost)
+    /// Publish permanent-storage fee: base cost for `safe_minimum_number_of_years`
+    /// at the configured Publish replica count, with the annual `decay_rate`, plus
+    /// the ingress-proof reward pool. Absent on a term-only ledger. A present fee
+    /// there is rejected.
     #[serde(default)]
     pub perm_fee: Option<BoundedFee>,
 }

@@ -199,10 +199,9 @@ mod tests {
 
     // spellchecker:on
 
-    /// `prefix_size` and `prefix_hash` are normal (non-`#[rlp(skip)]`) header fields,
-    /// so they join the signed RLP preimage. Mutating either after signing must
-    /// invalidate the signature — this is what lets the signature (and, transitively,
-    /// the block's `tx_root`) authenticate them.
+    /// Both prefix fields are in the signed preimage. Changing either after signing
+    /// makes the signature fail. The ledger `tx_root` folds `prefix_hash` with
+    /// `data_root`. It does not fold `prefix_size`.
     #[test]
     fn prefix_fields_are_covered_by_signature() -> eyre::Result<()> {
         let testing_config = ConsensusConfig::testing();
