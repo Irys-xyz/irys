@@ -10268,6 +10268,27 @@ impl StorageModule {
         None
     }
 
+    /// One page of data-commitment rows from submodule `index`.
+    ///
+    /// `None` when `index` is past the last submodule. The inner `Option<u32>`
+    /// is that page's last partition start.
+    pub(crate) fn data_root_info_page_at(
+        &self,
+        index: usize,
+        data_commitment: DataCommitment,
+        after: Option<u32>,
+        limit: usize,
+    ) -> eyre::Result<Option<(Vec<DataRootInfo>, Option<u32>, bool)>> {
+        let Some((_, submodule)) = self.submodules.iter().nth(index) else {
+            return Ok(None);
+        };
+        index_read_metrics::note("data_commitment");
+        submodule
+            .db
+            .data_root_info_page(data_commitment, after, limit)
+            .map(Some)
+    }
+
     /// Aggregates `DataRootInfo` entries for a data commitment across all submodules.
     ///
     /// Returns the start offsets and data sizes for this commitment.

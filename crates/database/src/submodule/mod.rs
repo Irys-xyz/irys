@@ -30,6 +30,8 @@ pub use packing::{
     PACKING_RECORD_LEN, PACKING_RECORD_VERSION, PackingRecord, packing_params_valid_for_module,
 };
 pub use records::{decode_offset_meta, encode_offset_meta};
+#[cfg(any(test, feature = "test-utils"))]
+pub use rocks::take_data_root_rows_read;
 pub use rocks::{
     BLOB_MIN_BYTES, BLOCK_CACHE_BYTES, ColumnFileUsage, DELETE_SUBRANGE_OFFSETS, RocksBackground,
     RocksIngestStats, RocksResourceLimits, RocksResources, RocksSubmoduleStore, RocksTuning,

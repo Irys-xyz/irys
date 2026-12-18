@@ -1293,6 +1293,109 @@ impl RocksSubmoduleStore {
         Ok(())
     }
 
+    /// One page of data-commitment rows, in partition-start order.
+    ///
+    /// `after` is the last start already returned. `None` starts at the first row.
+    /// At most `limit` rows are returned. One further row is decoded when it exists
+    /// so `more` is exact, and that row is left for the next page.
+    pub(crate) fn data_root_info_page(
+        &self,
+        commitment: &DataCommitment,
+        after: Option<u32>,
+        limit: usize,
+    ) -> eyre::Result<(Vec<DataRootInfo>, Option<u32>, bool)> {
+        let limit = limit.max(1);
+        let handle = cf_handle(&self.db, Cf::DataRoots)?;
+        let mut opts = ReadOptions::default();
+        opts.set_prefix_same_as_start(true);
+        let prefix = commitment.0.0;
+        let start_key;
+        let start: &[u8] = match after {
+            None => &prefix,
+            Some(start) => {
+                let Some(next) = start.checked_add(1) else {
+                    return Ok((Vec::new(), None, false));
+                };
+                start_key = records::data_root_key(commitment, next);
+                &start_key
+            }
+        };
+        let snap = self.db.snapshot();
+        let iter =
+            snap.iterator_cf_opt(&handle, opts, IteratorMode::From(start, Direction::Forward));
+        let mut rows = Vec::new();
+        let mut last_start = None;
+        for item in iter {
+            let (key, value) = item.wrap_err("scan data-root placements")?;
+            if key.len() < 32 || key[..32] != prefix {
+                break;
+            }
+            let (found, start) = records::decode_data_root_key(&key)?;
+            if found != *commitment {
+                break;
+            }
+            if after.is_some_and(|prev| start <= prev) {
+                continue;
+            }
+            let point = records::decode_data_root(value.as_ref())?;
+            #[cfg(any(test, feature = "test-utils"))]
+            note_data_root_row_read();
+            if rows.len() == limit {
+                return Ok((rows, last_start, true));
+            }
+            rows.push(DataRootInfo {
+                start_offset: irys_types::RelativeChunkOffset(point.tx_start),
+                data_size: point.data_size,
+                data_root: DataRoot(H256(point.data_root)),
+            });
+            last_start = Some(start);
+        }
+        Ok((rows, last_start, false))
+    }
+
+    /// Extra data-commitment rows for one upload. The interval and the path are not written.
+    ///
+    /// A receipt test uses these rows to count a prefix scan. `starts` are partition starts.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_data_root_copies(
+        &self,
+        commitment: &DataCommitment,
+        data_root: &DataRoot,
+        data_size: u64,
+        starts: std::ops::Range<u32>,
+    ) -> eyre::Result<()> {
+        let _guard = self.lock_write();
+        let handle = cf_handle(&self.db, Cf::DataRoots)?;
+        let mut batch = WriteBatch::default();
+        let mut pending = 0_u32;
+        for start in starts {
+            let value = records::DataRootPlacement {
+                end: start,
+                tx_start: i32::try_from(start).unwrap_or(i32::MAX),
+                data_size,
+                data_root: data_root.0.0,
+            };
+            batch.put_cf(
+                &handle,
+                records::data_root_key(commitment, start),
+                records::encode_data_root(&value),
+            );
+            pending += 1;
+            if pending == 4_096 {
+                self.db
+                    .write_opt(std::mem::take(&mut batch), &write_opts(false, false))
+                    .wrap_err("write data-root copies")?;
+                pending = 0;
+            }
+        }
+        if pending > 0 {
+            self.db
+                .write_opt(batch, &write_opts(false, false))
+                .wrap_err("write data-root copies")?;
+        }
+        Ok(())
+    }
+
     /// Flush and compact the offset family, rewriting the bottom level.
     pub fn compact_data_paths(&self) -> eyre::Result<()> {
         let _guard = self.lock_write();
@@ -5123,6 +5226,20 @@ impl<'a> Batch<'a> {
     }
 }
 
+/// Placement rows decoded for one commitment. Tests use this to see a full prefix scan.
+#[cfg(any(test, feature = "test-utils"))]
+static DATA_ROOT_ROWS_READ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn take_data_root_rows_read() -> u64 {
+    DATA_ROOT_ROWS_READ.swap(0, Ordering::Relaxed)
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn note_data_root_row_read() {
+    DATA_ROOT_ROWS_READ.fetch_add(1, Ordering::Relaxed);
+}
+
 impl Rows<'_> {
     fn get_raw(&self, cf: Cf, key: &[u8]) -> eyre::Result<Option<Vec<u8>>> {
         if let Some(overlay) = self.overlay {
@@ -5768,6 +5885,8 @@ impl Rows<'_> {
                 break;
             }
             rows.push((start, records::decode_data_root(&value)?));
+            #[cfg(any(test, feature = "test-utils"))]
+            note_data_root_row_read();
         }
         Ok(rows)
     }

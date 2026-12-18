@@ -1406,6 +1406,36 @@ macro_rules! dispatch_index {
     }};
 }
 
+fn mdbx_data_root_info_page(
+    store: &MdbxSubmoduleStore,
+    commitment: irys_types::DataCommitment,
+    after: Option<u32>,
+    limit: usize,
+) -> eyre::Result<(Vec<DataRootInfo>, Option<u32>, bool)> {
+    let limit = limit.max(1);
+    let infos = store.view(|tx| tx.get_data_root_infos_for_commitment(commitment))?;
+    let mut rows = infos.unwrap_or_default().0;
+    if let Some(start) = after {
+        let start = i32::try_from(start).unwrap_or(i32::MAX);
+        rows.retain(|info| info.start_offset.0 > start);
+    }
+    if rows.len() <= limit {
+        let last_start = rows
+            .last()
+            .and_then(|info| u32::try_from(info.start_offset.0).ok());
+        return Ok((rows, last_start, false));
+    }
+    // A negative tx start has no u32 cursor. Return the rest of the blob.
+    let cursor = rows[..limit]
+        .last()
+        .and_then(|info| u32::try_from(info.start_offset.0).ok());
+    let Some(cursor) = cursor else {
+        return Ok((rows, None, false));
+    };
+    rows.truncate(limit);
+    Ok((rows, Some(cursor), true))
+}
+
 impl SubmoduleIndex {
     // MDBX-SUBMODULE-INDEX: delete this constructor with the MDBX engine.
     pub fn open_mdbx(path: impl AsRef<Path>, args: DatabaseArguments) -> eyre::Result<Self> {
@@ -1510,6 +1540,41 @@ impl SubmoduleIndex {
         match self {
             Self::Mdbx(_) => eyre::bail!("raw offset rows are rocks only"),
             Self::Rocks(store) => store.write_raw_data_paths(rows),
+        }
+    }
+
+    /// One page of data-commitment rows for `commitment`.
+    ///
+    /// RocksDB v1 reads the prefix in partition-start order and stops after
+    /// `limit` rows. `after` is the previous page's last start. The bool is
+    /// `true` when another row remains. MDBX stores one blob: this slices that
+    /// list. A blob whose cursor cannot advance is returned whole.
+    pub fn data_root_info_page(
+        &self,
+        commitment: irys_types::DataCommitment,
+        after: Option<u32>,
+        limit: usize,
+    ) -> eyre::Result<(Vec<DataRootInfo>, Option<u32>, bool)> {
+        match self {
+            Self::Rocks(store) => store.data_root_info_page(&commitment, after, limit),
+            Self::Mdbx(store) => mdbx_data_root_info_page(store, commitment, after, limit),
+        }
+    }
+
+    /// Extra data-commitment rows. See [`RocksSubmoduleStore::insert_data_root_copies`].
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_data_root_copies(
+        &self,
+        commitment: &irys_types::DataCommitment,
+        data_root: &irys_types::DataRoot,
+        data_size: u64,
+        starts: std::ops::Range<u32>,
+    ) -> eyre::Result<()> {
+        match self {
+            Self::Mdbx(_) => eyre::bail!("data-root copies are a rocks prefix"),
+            Self::Rocks(store) => {
+                store.insert_data_root_copies(commitment, data_root, data_size, starts)
+            }
         }
     }
 

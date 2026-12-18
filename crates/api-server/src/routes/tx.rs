@@ -199,12 +199,19 @@ async fn stored_chunk_paths(
 }
 
 fn map_chunk_path_lookup_error(error: eyre::Report) -> ApiError {
-    // The cache cap is a client limit. Other lookup failures stay internal.
+    // The cache cap is a client limit. A stopped placement search can be retried.
+    // Other lookup failures stay internal.
     if error
         .downcast_ref::<irys_domain::CachedChunkReceiptLimit>()
         .is_some()
     {
         return ApiError::Custom(error.to_string());
+    }
+    if error
+        .downcast_ref::<irys_domain::PlacementSearchIncomplete>()
+        .is_some()
+    {
+        return ApiError::CustomWithStatus(error.to_string(), StatusCode::SERVICE_UNAVAILABLE);
     }
     ApiError::Internal {
         err: format!("chunk path lookup failed: {error:#}"),
@@ -1307,6 +1314,13 @@ mod tests {
             &error,
             StatusCode::BAD_REQUEST,
             "this node holds this range in its chunk cache and serves at most 16 such chunks per request, so ask for a shorter range",
+        );
+        let retry =
+            map_chunk_path_lookup_error(eyre::Report::from(irys_domain::PlacementSearchIncomplete));
+        assert_api_error(
+            &retry,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the placement search stopped before it finished; retry the request",
         );
         let other = map_chunk_path_lookup_error(eyre::eyre!("disk failed"));
         assert_eq!(other.status_code(), StatusCode::INTERNAL_SERVER_ERROR);

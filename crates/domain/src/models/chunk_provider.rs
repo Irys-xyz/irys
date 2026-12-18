@@ -183,9 +183,16 @@ fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<Unpacked
 /// Most chunks one receipt request may prove.
 ///
 /// At the mainnet chunk size of 256 KiB this is 64 MiB of data. The lookup
-/// stops when every requested chunk has a path. Placements examined before
-/// that are not capped.
+/// stops when every requested chunk has a path. Placement rows are read in
+/// pages, and a search that still has a hole after
+/// [`MAX_PLACEMENT_ROWS_PER_RECEIPT`] rows stops.
 pub const MAX_CHUNK_RECEIPT_CHUNKS: u32 = 256;
+
+/// Placement rows read before a receipt search gives up and asks for a retry.
+const MAX_PLACEMENT_ROWS_PER_RECEIPT: u32 = 64;
+
+/// Rows in one placement page. The search stops inside a page once every slot is found.
+const PLACEMENT_ROW_PAGE: usize = 32;
 
 /// Most chunks one receipt request may read from the chunk cache.
 ///
@@ -202,6 +209,16 @@ pub const MAX_CACHED_CHUNK_RECEIPT_CHUNKS: u32 = 16;
     "this node holds this range in its chunk cache and serves at most {MAX_CACHED_CHUNK_RECEIPT_CHUNKS} such chunks per request, so ask for a shorter range"
 )]
 pub struct CachedChunkReceiptLimit;
+
+/// The placement search hit its row bound before every copy was examined.
+#[derive(Debug, thiserror::Error)]
+#[error("the placement search stopped before it finished; retry the request")]
+pub struct PlacementSearchIncomplete;
+
+struct PlacementScan {
+    decoded: u32,
+    stopped_early: bool,
+}
 
 /// Provides chunks to `actix::web` front end (mostly)
 #[derive(Debug, Clone)]
@@ -808,7 +825,8 @@ impl ChunkProvider {
     /// had a failed source, when the range is empty or longer than
     /// [`MAX_CHUNK_RECEIPT_CHUNKS`], or when more than
     /// [`MAX_CACHED_CHUNK_RECEIPT_CHUNKS`] chunks are still missing after the
-    /// modules are read ([`CachedChunkReceiptLimit`]).
+    /// modules are read ([`CachedChunkReceiptLimit`]), or when the placement
+    /// search stops early and a hole remains ([`PlacementSearchIncomplete`]).
     pub fn get_stored_chunk_paths(
         &self,
         data_commitment: DataCommitment,
@@ -838,9 +856,13 @@ impl ChunkProvider {
         slots.resize_with(count as usize, || PathSlot::Missing);
         // Clone the module list and drop the guard before any index read.
         let modules: Vec<_> = self.storage_modules_guard.read().iter().cloned().collect();
+        let mut scan = PlacementScan {
+            decoded: 0,
+            stopped_early: false,
+        };
         index_read_metrics::with_caller(SERVE_CHUNK_PATH, || {
             for sm in &modules {
-                if path_slots_full(&slots) {
+                if path_slots_full(&slots) || scan.stopped_early {
                     break;
                 }
                 self.fill_stored_paths_from_module(
@@ -850,6 +872,7 @@ impl ChunkProvider {
                     chunk_start,
                     &geometry,
                     &mut slots,
+                    &mut scan,
                 );
             }
         });
@@ -867,10 +890,13 @@ impl ChunkProvider {
                 &mut slots,
             );
         }
+        if scan.stopped_early && slots.iter().any(|slot| matches!(slot, PathSlot::Missing)) {
+            return Err(PlacementSearchIncomplete.into());
+        }
         paths_from_slots(slots)
     }
 
-    /// Fill `slots` from one module. One placement at a time. Stop when every slot is found.
+    /// Fill `slots` from one module. Pages of placements. Stop when every slot is found.
     fn fill_stored_paths_from_module(
         &self,
         sm: &crate::StorageModule,
@@ -879,68 +905,125 @@ impl ChunkProvider {
         chunk_start: u32,
         geometry: &irys_types::data_tree::Geometry,
         slots: &mut [PathSlot],
+        scan: &mut PlacementScan,
     ) {
-        let infos = match read_data_root_placements(sm, data_commitment) {
-            Ok(infos) => infos,
-            Err(error) => {
-                debug!(error = %error, "data_commitment index read failed");
-                block_missing_slots(slots, error.to_string());
-                return;
-            }
-        };
+        #[cfg(test)]
+        if take_data_root_index_fault() {
+            block_missing_slots(slots, "injected data root index error".to_string());
+            return;
+        }
         let partition_chunks = sm.partition_chunks();
         let mut seen_starts = BTreeSet::new();
-        for info in infos {
-            if path_slots_full(slots) {
+        for submodule in 0..sm.submodule_count() {
+            if path_slots_full(slots) || scan.stopped_early {
                 return;
             }
-            if info.data_size != data_size || !seen_starts.insert(info.start_offset.0) {
-                continue;
+            if scan.decoded >= MAX_PLACEMENT_ROWS_PER_RECEIPT {
+                scan.stopped_early = true;
+                return;
             }
-            let mut wanted: Vec<(usize, TxChunkOffset, PartitionChunkOffset)> = Vec::new();
-            for (index, slot) in slots.iter().enumerate() {
-                if matches!(slot, PathSlot::Found(_)) {
-                    continue;
+            let mut after = None;
+            loop {
+                if path_slots_full(slots) || scan.stopped_early {
+                    return;
                 }
-                let Some(tx_offset) = tx_offset_at(chunk_start, index) else {
-                    continue;
-                };
-                let Some(partition_offset) =
-                    partition_offset_for_placement(info.start_offset, tx_offset, partition_chunks)
-                else {
-                    continue;
-                };
-                wanted.push((index, tx_offset, partition_offset));
-            }
-            if wanted.is_empty() {
-                continue;
-            }
-            let offsets: Vec<PartitionChunkOffset> =
-                wanted.iter().map(|(_, _, offset)| *offset).collect();
-            let read = sm.read_data_paths_at(&offsets);
-            let index_of: BTreeMap<PartitionChunkOffset, usize> = wanted
-                .iter()
-                .map(|(index, _, offset)| (*offset, *index))
-                .collect();
-            for (offset, path) in read.paths {
-                let Some(index) = index_of.get(&offset).copied() else {
-                    continue;
-                };
-                let Some(tx_offset) = tx_offset_at(chunk_start, index) else {
-                    continue;
-                };
-                if verify_data_chunk_path(geometry, data_commitment, data_size, tx_offset, &path)
-                    .is_err()
+                let room = MAX_PLACEMENT_ROWS_PER_RECEIPT.saturating_sub(scan.decoded);
+                if room == 0 {
+                    scan.stopped_early = true;
+                    return;
+                }
+                let limit = usize::try_from(room)
+                    .unwrap_or(usize::MAX)
+                    .min(PLACEMENT_ROW_PAGE);
+                let page = match sm.data_root_info_page_at(submodule, data_commitment, after, limit)
                 {
-                    continue;
-                }
-                slots[index] = PathSlot::Found(path);
-            }
-            for (offset, error) in read.errors {
-                let Some(index) = index_of.get(&offset).copied() else {
-                    continue;
+                    Ok(page) => page,
+                    Err(error) => {
+                        debug!(error = %error, "data_commitment index read failed");
+                        block_missing_slots(slots, error.to_string());
+                        return;
+                    }
                 };
-                block_slot(&mut slots[index], error);
+                let Some((rows, last_start, more)) = page else {
+                    break;
+                };
+                let row_count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+                for info in rows {
+                    if path_slots_full(slots) {
+                        return;
+                    }
+                    if info.data_size != data_size || !seen_starts.insert(info.start_offset.0) {
+                        continue;
+                    }
+                    let mut wanted: Vec<(usize, TxChunkOffset, PartitionChunkOffset)> = Vec::new();
+                    for (index, slot) in slots.iter().enumerate() {
+                        if matches!(slot, PathSlot::Found(_)) {
+                            continue;
+                        }
+                        let Some(tx_offset) = tx_offset_at(chunk_start, index) else {
+                            continue;
+                        };
+                        let Some(partition_offset) = partition_offset_for_placement(
+                            info.start_offset,
+                            tx_offset,
+                            partition_chunks,
+                        ) else {
+                            continue;
+                        };
+                        wanted.push((index, tx_offset, partition_offset));
+                    }
+                    if wanted.is_empty() {
+                        continue;
+                    }
+                    let offsets: Vec<PartitionChunkOffset> =
+                        wanted.iter().map(|(_, _, offset)| *offset).collect();
+                    let read = sm.read_data_paths_at(&offsets);
+                    let index_of: BTreeMap<PartitionChunkOffset, usize> = wanted
+                        .iter()
+                        .map(|(index, _, offset)| (*offset, *index))
+                        .collect();
+                    for (offset, path) in read.paths {
+                        let Some(index) = index_of.get(&offset).copied() else {
+                            continue;
+                        };
+                        let Some(tx_offset) = tx_offset_at(chunk_start, index) else {
+                            continue;
+                        };
+                        if verify_data_chunk_path(
+                            geometry,
+                            data_commitment,
+                            data_size,
+                            tx_offset,
+                            &path,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                        slots[index] = PathSlot::Found(path);
+                    }
+                    for (offset, error) in read.errors {
+                        let Some(index) = index_of.get(&offset).copied() else {
+                            continue;
+                        };
+                        block_slot(&mut slots[index], error);
+                    }
+                }
+                scan.decoded = scan.decoded.saturating_add(row_count + u32::from(more));
+                if path_slots_full(slots) {
+                    return;
+                }
+                if !more {
+                    break;
+                }
+                if scan.decoded >= MAX_PLACEMENT_ROWS_PER_RECEIPT {
+                    scan.stopped_early = true;
+                    return;
+                }
+                let Some(last_start) = last_start else {
+                    break;
+                };
+                after = Some(last_start);
             }
         }
     }
@@ -3390,6 +3473,102 @@ mod tests {
             sm.index_view_count() - before,
             1,
             "a full range stops before the other placements"
+        );
+        Ok(())
+    }
+
+    /// Ten thousand copies share one commitment. The first holds the path.
+    ///
+    /// A full prefix scan decodes every later row. One page, plus the row that
+    /// shows the page is not the last, is 33.
+    #[test]
+    fn slow_stored_chunk_paths_read_few_placement_rows_when_the_first_of_ten_thousand_copies_is_enough()
+    -> eyre::Result<()> {
+        const COPIES: u32 = 10_000;
+        let (tmp, config) = opened_span("stored-paths-many-copies", u64::from(COPIES));
+        let sm = assigned(&config, 0, 0, "hdd0", COPIES);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 0);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            1..COPIES,
+        )?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("the first copy has the path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        assert!(
+            rows <= 33,
+            "the first copy fills the range, but {rows} placement rows were read"
+        );
+        Ok(())
+    }
+
+    /// Copies with no path. The search must stop and ask for a retry, not scan them all.
+    ///
+    /// One pathless copy is a finished search: the chunk is missing.
+    #[test]
+    fn stored_chunk_paths_stop_when_placement_rows_exceed_the_search_bound() -> eyre::Result<()> {
+        const COPIES: u32 = 200;
+        let (tmp, config) = opened_span("stored-paths-unbounded-miss", u64::from(COPIES));
+        let sm = assigned(&config, 0, 0, "hdd0", COPIES);
+        let tx = tx_of_chunks(&config, 1);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..COPIES,
+        )?;
+        let provider = make_provider(
+            config.clone(),
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        assert!(
+            rows <= 80,
+            "a miss must not read every copy, but {rows} placement rows were read"
+        );
+        let error = result.expect_err("a stopped search can be retried");
+        assert!(error.to_string().contains("retry the request"), "{error}");
+
+        let one = assigned(&config, 1, 1, "hdd1", COPIES);
+        let (_, one_sub) = one.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        one_sub.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..1,
+        )?;
+        let one_provider = make_provider(
+            config,
+            vec![Arc::new(one)],
+            create_test_db(&tmp.path().join("one")),
+        );
+        assert!(
+            one_provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+                .is_none(),
+            "one pathless copy is a finished search"
         );
         Ok(())
     }
