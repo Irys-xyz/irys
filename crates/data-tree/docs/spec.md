@@ -276,7 +276,7 @@ rightmost_segment(n) = (C − 1, s_last − 1),  s_last = ceil(chunk_len(n, C �
 
 A size proof is the bytes of `rightmost_chunk(n)` with their chunk path, or the bytes of `rightmost_segment(n)` with their segment proof, where `n` is the size the verifier is checking. The verifier computes those indexes from `n`. It does not take them from the prover. A proof of any other chunk or segment is not a size proof (§9).
 
-A path with no bytes is never a size proof. `verify_chunk_root` of the rightmost chunk fixes the chunk count `C`, and not the exact `n`: every `n` with the same `C` gives the same path. Only the byte length of the last chunk or segment separates those sizes. Example in mainnet geometry: the data is 300,000 bytes and the claimed size is 400,000. Both give `C = 2`, so the path of chunk 1 passes under the commitment derived from the false size. `verify_chunk` with the real bytes fails, because chunk 1 must then hold 137,856 bytes.
+A path with no bytes is never a size proof. `verify_chunk_root` of the rightmost chunk fixes the chunk count `C`, and not the exact `n`: every `n` with the same `C` gives the same path. Only the byte length of the last chunk or segment separates those sizes. Example in mainnet geometry: the data is 300,000 bytes and the claimed size is 400,000. Both give `C = 2`, so the path of chunk 1 passes under the commitment derived from the false size. `verify_chunk` with the real bytes fails, because chunk 1 must then hold 137,856 bytes. v1 had the same limit: a v1 path carries the uploader's offset notes, so it shows the claimed size, but only the bytes of the last chunk prove it. v2 takes `n` from the header instead of from the path.
 
 | Proof | Content | Bytes |
 | --- | --- | --- |
