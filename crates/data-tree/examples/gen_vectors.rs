@@ -1039,7 +1039,7 @@ fn path_mutation_cases() -> Vec<TxRootCase> {
     let root_hex = hex_of(root);
     let mut cases = Vec::new();
 
-    let mut zero_chunk = entry.clone();
+    let mut zero_chunk = entry;
     zero_chunk.chunk_size = 0;
     cases.push(rejected_path_case(
         "chunk_size_zero",
@@ -1053,7 +1053,7 @@ fn path_mutation_cases() -> Vec<TxRootCase> {
         TxRootError::ChunkSizeZero,
     ));
 
-    let mut zero_data = entry.clone();
+    let mut zero_data = entry;
     zero_data.data_size = 0;
     cases.push(rejected_path_case(
         "data_size_zero",
@@ -1071,7 +1071,7 @@ fn path_mutation_cases() -> Vec<TxRootCase> {
     set_path_header(&mut nonzero_start, 1, 2);
     cases.push(rejected_path_case(
         "nonzero_index_0_start",
-        entry.clone(),
+        entry,
         &nonzero_start,
         &root_hex,
         1,
@@ -1085,7 +1085,7 @@ fn path_mutation_cases() -> Vec<TxRootCase> {
     set_path_header(&mut last_end, 0, 2);
     cases.push(rejected_path_case(
         "last_end_not_total",
-        entry.clone(),
+        entry,
         &last_end,
         &root_hex,
         0,
@@ -1102,7 +1102,7 @@ fn path_mutation_cases() -> Vec<TxRootCase> {
     set_path_header(&mut past_total, 0, 0);
     cases.push(rejected_path_case(
         "end_past_total",
-        entry.clone(),
+        entry,
         &past_total,
         &root_hex,
         0,
