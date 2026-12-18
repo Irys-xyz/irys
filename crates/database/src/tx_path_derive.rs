@@ -222,6 +222,7 @@ fn derive_tx_path_at_offset_timed(
     let started = Instant::now();
     let cpu_nanos;
     let (bounds, header) = load_bounds_and_header(db, ledger, chunk_offset)?;
+    require_index_end(&bounds, &header, ledger)?;
     let headers = match pool {
         None => db.view_eyre(|tx| block_ledger_tx_headers(tx, &header, ledger))?,
         Some(pool) => {
@@ -245,6 +246,7 @@ fn derive_tx_path_at_offset_timed(
             tx_root == committed,
             "derived tx_root {tx_root} != header tx_root {committed}"
         );
+        require_span_matches_total(&bounds, authenticated_proof_total(&proof.proof)?)?;
         cpu_nanos = fit_nanos(cpu_at.elapsed())?;
         let chosen = &headers[tx_index];
         BuiltPath {
@@ -324,7 +326,7 @@ pub fn derive_tx_path_at_offset_cached(
     let (last_chunk_index, proof) = proof_at(&block.root, &block.headers, tx_index, chunk_size)?;
     let chosen = &block.headers[tx_index];
     let block_chunk_start = tx_chunk_start(&block.headers, tx_index, chunk_size)?;
-    verify_database_tx_root_proof(
+    let (_opened, proved_total) = verify_database_tx_root_proof(
         &block.tx_root,
         tx_index,
         block.headers.len(),
@@ -332,6 +334,7 @@ pub fn derive_tx_path_at_offset_cached(
         DataTransactionLedger::tx_root_entry(ledger.get_id(), chosen, chunk_size),
         block_chunk_start,
     )?;
+    require_span_matches_total(&block.bounds, proved_total)?;
     let proof = TxRootProof {
         last_chunk_index,
         proof,
@@ -367,6 +370,7 @@ fn load_block(
     chunk_size: u64,
 ) -> eyre::Result<LoadedBlock> {
     let (bounds, header) = load_bounds_and_header(db, ledger, chunk_offset)?;
+    require_index_end(&bounds, &header, ledger)?;
     let headers = db.view_eyre(|tx| block_ledger_tx_headers(tx, &header, ledger))?;
     let root = tree_for_headers(ledger.get_id(), &headers, chunk_size)?;
     let tx_root = H256(*root.root().as_bytes());
@@ -760,16 +764,21 @@ fn assign_tx_index(
     chunk_offset: u64,
     chunk_size: u64,
 ) -> eyre::Result<(usize, u64)> {
-    // Migration walks each tx's chunk count and does not require the sum to
-    // equal the ledger span. A tail inside the span but past the last tx fails
-    // below. An offset inside a tx resolves even when the two differ.
-    bounds
-        .end
-        .checked_sub(bounds.start)
-        .ok_or_else(|| eyre!("ledger span underflow at height {}", bounds.height))?;
-    let mut cursor = bounds.start;
-    for (index, header) in headers.iter().enumerate() {
+    // The proof verifies at a block-relative start. A stale previous index
+    // still produces that start, and assigns the absolute offset to the wrong
+    // tx. The span has to equal the tree's chunk total before any tx is chosen.
+    let mut added = 0_u64;
+    let mut widths = Vec::with_capacity(headers.len());
+    for header in headers {
         let chunks = checked_tx_chunk_count(header.data_size, chunk_size)?;
+        added = added
+            .checked_add(chunks)
+            .ok_or_else(|| eyre!("chunk cursor overflow"))?;
+        widths.push(chunks);
+    }
+    require_span_matches_total(bounds, added)?;
+    let mut cursor = bounds.start;
+    for (index, chunks) in widths.into_iter().enumerate() {
         let next = cursor
             .checked_add(chunks)
             .ok_or_else(|| eyre!("chunk cursor overflow"))?;
@@ -782,6 +791,48 @@ fn assign_tx_index(
         "offset {chunk_offset} is inside height {} but not inside a tx",
         bounds.height
     )
+}
+
+fn require_span_matches_total(bounds: &BlockBounds, total: u64) -> eyre::Result<()> {
+    let span = bounds
+        .end
+        .checked_sub(bounds.start)
+        .ok_or_else(|| eyre!("ledger span underflow at height {}", bounds.height))?;
+    eyre::ensure!(
+        span == total,
+        "index span {span} != tree total {total} at height {}",
+        bounds.height
+    );
+    Ok(())
+}
+
+fn require_index_end(
+    bounds: &BlockBounds,
+    header: &irys_types::IrysBlockHeader,
+    ledger: DataLedger,
+) -> eyre::Result<()> {
+    let header_total = header
+        .data_ledgers
+        .iter()
+        .find(|item| item.ledger_id == ledger.get_id())
+        .map(|item| item.total_chunks)
+        .ok_or_else(|| eyre!("ledger {ledger} absent on the block header"))?;
+    eyre::ensure!(
+        bounds.end == header_total,
+        "index end {} != header total {header_total} for {ledger} at height {}",
+        bounds.end,
+        bounds.height
+    );
+    Ok(())
+}
+
+fn authenticated_proof_total(proof: &[u8]) -> eyre::Result<u64> {
+    let bytes = proof
+        .get(8..16)
+        .ok_or_else(|| eyre!("tx path is shorter than its block total"))?;
+    let mut total = [0_u8; 8];
+    total.copy_from_slice(bytes);
+    Ok(u64::from_be_bytes(total))
 }
 
 fn spans_from_index(
@@ -999,8 +1050,9 @@ pub fn tx_path_hash(tx_entry_hash: H256, proof: &[u8]) -> H256 {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_tx_root_proof, consensus_is_behind, derive_tx_path_at_offset,
-        derive_tx_path_synthetic, read_stored_tx_data_path, tx_header_schema, tx_path_hash,
+        TxPathBlockCache, build_tx_root_proof, consensus_is_behind, derive_tx_path_at_offset,
+        derive_tx_path_at_offset_cached, derive_tx_path_synthetic, read_stored_tx_data_path,
+        tx_header_schema, tx_path_hash,
     };
     use crate::db::IrysDatabaseExt as _;
     use crate::submodule::{SubmoduleIndex, SubmoduleStore as _};
@@ -1035,41 +1087,147 @@ mod tests {
     }
 
     #[test]
-    fn assign_tx_index_allows_a_chunk_sum_that_differs_from_the_span() {
+    fn assign_tx_index_rejects_a_span_that_differs_from_the_tree_total() {
         let chunk_size = 32;
         let headers = vec![tx_at(1, 32), tx_at(2, 32)];
-        let bounds = super::BlockBounds {
+        // Two chunks end at ledger total 12. A previous index of 9 makes the
+        // span 3. Offset 10 is inside that overlap: the stale walk would give
+        // it to the second tx.
+        let shifted = super::BlockBounds {
+            height: 1,
+            block_hash: hid(1),
+            start: 9,
+            end: 12,
+        };
+        let overlap = super::assign_tx_index(&headers, &shifted, 10, chunk_size)
+            .expect_err("span 3 is not the tree total 2");
+        assert!(overlap.to_string().contains("index span"), "{overlap}");
+        assert!(!consensus_is_behind(&overlap), "{overlap}");
+
+        let wide = super::BlockBounds {
             height: 1,
             block_hash: hid(1),
             start: 10,
             end: 14,
         };
-        assert_eq!(
-            super::assign_tx_index(&headers, &bounds, 10, chunk_size).expect("first"),
-            (0, 10)
-        );
-        assert_eq!(
-            super::assign_tx_index(&headers, &bounds, 11, chunk_size).expect("second"),
-            (1, 11)
-        );
-        let gap = super::assign_tx_index(&headers, &bounds, 12, chunk_size)
-            .expect_err("tail past the txs");
-        assert!(gap.to_string().contains("not inside a tx"), "{gap}");
-        assert!(
-            !consensus_is_behind(&gap),
-            "a span tail is a hard error: {gap}"
-        );
+        let wide_err = super::assign_tx_index(&headers, &wide, 10, chunk_size)
+            .expect_err("span 4 is not the tree total 2");
+        assert!(wide_err.to_string().contains("index span"), "{wide_err}");
 
-        let short = super::BlockBounds {
+        let exact = super::BlockBounds {
             height: 1,
             block_hash: hid(1),
             start: 10,
-            end: 11,
+            end: 12,
         };
         assert_eq!(
-            super::assign_tx_index(&headers, &short, 10, chunk_size).expect("inside the span"),
+            super::assign_tx_index(&headers, &exact, 10, chunk_size).expect("first"),
             (0, 10)
         );
+        assert_eq!(
+            super::assign_tx_index(&headers, &exact, 11, chunk_size).expect("second"),
+            (1, 11)
+        );
+    }
+
+    fn publish_chain(previous: u64, total: u64) -> (tempfile::TempDir, reth_db::DatabaseEnv) {
+        let dir = TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            dir.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open db");
+        let txs = [tx_at(1, 32), tx_at(2, 32)];
+        let blocks = [
+            block_with(0, &[], previous, &[], 0),
+            block_with(1, &txs, total, &[], 0),
+        ];
+        db.update_eyre(|tx| {
+            for header in &txs {
+                insert_tx_header(tx, header)?;
+            }
+            for block in &blocks {
+                insert_block_header(tx, block)?;
+                insert_block_index_items_for_block(tx, block)?;
+            }
+            Ok(())
+        })
+        .expect("write chain");
+        (dir, db)
+    }
+
+    #[test]
+    fn shifted_index_start_is_rejected_cached_and_uncached() {
+        let (_dir, shifted) = publish_chain(9, 12);
+        let uncached = derive_tx_path_at_offset(&shifted, DataLedger::Publish, 10, 32)
+            .expect_err("uncached stale start");
+        assert!(uncached.to_string().contains("index span"), "{uncached}");
+        assert!(!consensus_is_behind(&uncached), "{uncached}");
+        let mut cache = TxPathBlockCache::new();
+        let cached =
+            derive_tx_path_at_offset_cached(&shifted, &mut cache, DataLedger::Publish, 10, 32)
+                .expect_err("cached stale start");
+        assert!(cached.to_string().contains("index span"), "{cached}");
+
+        let (_honest_dir, honest) = publish_chain(10, 12);
+        for (offset, tx_index) in [(10_u64, 0_usize), (11, 1)] {
+            let derived =
+                derive_tx_path_at_offset(&honest, DataLedger::Publish, offset, 32).expect("derive");
+            assert_eq!(derived.tx_index, tx_index, "offset {offset}");
+            let mut cache = TxPathBlockCache::new();
+            let derived = derive_tx_path_at_offset_cached(
+                &honest,
+                &mut cache,
+                DataLedger::Publish,
+                offset,
+                32,
+            )
+            .expect("cached derive");
+            assert_eq!(derived.tx_index, tx_index, "cached offset {offset}");
+        }
+    }
+
+    #[test]
+    fn index_end_must_match_the_header_total() {
+        let dir = TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            dir.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open db");
+        let txs = [tx_at(1, 32), tx_at(2, 32)];
+        // Index end 13 and start 11 keep a span of 2, equal to the tree.
+        // The stored header total is 12.
+        let mut indexed = block_with(1, &txs, 13, &[], 0);
+        let genesis = block_with(0, &[], 11, &[], 0);
+        db.update_eyre(|tx| {
+            for header in &txs {
+                insert_tx_header(tx, header)?;
+            }
+            insert_block_header(tx, &genesis)?;
+            insert_block_index_items_for_block(tx, &genesis)?;
+            insert_block_header(tx, &indexed)?;
+            insert_block_index_items_for_block(tx, &indexed)?;
+            indexed
+                .data_ledgers
+                .iter_mut()
+                .find(|item| item.ledger_id == DataLedger::Publish.get_id())
+                .expect("publish ledger")
+                .total_chunks = 12;
+            insert_block_header(tx, &indexed)?;
+            Ok(())
+        })
+        .expect("write mismatched end");
+
+        let uncached = derive_tx_path_at_offset(&db, DataLedger::Publish, 11, 32)
+            .expect_err("index end differs");
+        assert!(uncached.to_string().contains("index end"), "{uncached}");
+        let mut cache = TxPathBlockCache::new();
+        let cached = derive_tx_path_at_offset_cached(&db, &mut cache, DataLedger::Publish, 11, 32)
+            .expect_err("cached index end differs");
+        assert!(cached.to_string().contains("index end"), "{cached}");
     }
 
     /// Frontier skip is a typed error. The same words in another report are not.
@@ -1661,11 +1819,14 @@ mod tests {
 
         let past = derive_tx_path_at_offset(&db, DataLedger::Publish, 5, 32);
         assert!(past.is_err());
-        // The chain chunk size is part of the root construction. A different
-        // size produces another root even when it selects the same first tx.
+        // The index span counts chunks at the chain chunk size. A larger size
+        // changes those counts, so the span is no longer the tree total.
         let wrong_geometry = derive_tx_path_at_offset(&db, DataLedger::Publish, 0, 64)
-            .expect_err("a different chunk size changes the root");
-        assert!(wrong_geometry.to_string().contains("derived tx_root"));
+            .expect_err("a different chunk size changes the tree total");
+        assert!(
+            wrong_geometry.to_string().contains("index span"),
+            "{wrong_geometry}"
+        );
     }
 
     fn proofs_root(ledger: DataLedger, txs: &[DataTransactionHeader]) -> H256 {
