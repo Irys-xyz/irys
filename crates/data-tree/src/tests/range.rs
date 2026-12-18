@@ -795,6 +795,32 @@ fn chunk_range_part_segment_proof_rejects_a_wrong_end_chunk_and_a_changed_part()
     );
 }
 
+/// A one-chunk range hashes its chunk once. Equal but wrong slices still fail.
+#[test]
+fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
+    let geometry = Geometry::TESTING;
+    let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let (first, count) = (0_u64, 4_u64);
+    let (first_bytes, _) = range_chunk_bytes(&geometry, &data, first, count);
+    let part = tree.chunk_root_range_proof(0, 1).unwrap();
+    let mut wrong = first_bytes.to_vec();
+    wrong[0] ^= 1;
+    assert_eq!(
+        segment_range_proof_from_chunk_range_part(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            first,
+            count,
+            &part,
+            &wrong,
+            &wrong,
+        ),
+        Err(VerifyError::ChunkRootMismatch)
+    );
+}
+
 /// A one-chunk range takes that chunk's bytes twice. Equal length is not enough.
 #[test]
 fn chunk_range_part_rejects_unequal_end_slices_of_one_chunk() {

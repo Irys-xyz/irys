@@ -381,7 +381,7 @@ pub fn segment_range_proof_from_chunk_range_part(
         first_chunk_bytes,
         last_chunk_bytes,
         roots[0].as_bytes(),
-        roots[roots.len() - 1].as_bytes(),
+        (roots.len() > 1).then(|| roots[roots.len() - 1].as_bytes().as_slice()),
     )?;
     Ok(assemble_segment_range_proof(
         geometry,
@@ -417,12 +417,12 @@ fn require_end_chunk_roots(
     first_chunk_bytes: &[u8],
     last_chunk_bytes: &[u8],
     first_root: &[u8],
-    last_root: &[u8],
+    // `None` for a one-chunk range: its two slices are already equal, so the
+    // chunk is hashed once.
+    last_root: Option<&[u8]>,
 ) -> Result<(), VerifyError> {
-    for (bytes, root) in [
-        (first_chunk_bytes, first_root),
-        (last_chunk_bytes, last_root),
-    ] {
+    let last = last_root.map(|root| (last_chunk_bytes, root));
+    for (bytes, root) in std::iter::once((first_chunk_bytes, first_root)).chain(last) {
         let hashed = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
         if hashed.as_bytes() != root {
             return Err(VerifyError::ChunkRootMismatch);
