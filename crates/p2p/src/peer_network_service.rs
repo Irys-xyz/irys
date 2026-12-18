@@ -86,11 +86,6 @@ struct PeerNetworkServiceInner {
     state: Mutex<PeerNetworkServiceState>,
     sender: PeerNetworkSender,
     runtime_handle: tokio::runtime::Handle,
-    /// Runs after the persistable rows are copied and before the peer-list
-    /// deletes are taken, while that write lock is held. Must not take the
-    /// peer-list write lock: this thread already holds it.
-    #[cfg(test)]
-    between_flush_reads: std::sync::Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 struct PeerNetworkServiceState {
@@ -269,8 +264,6 @@ impl PeerNetworkServiceInner {
             state: Mutex::new(state),
             sender,
             runtime_handle,
-            #[cfg(test)]
-            between_flush_reads: std::sync::Mutex::new(None),
         }
     }
 
@@ -295,17 +288,7 @@ impl PeerNetworkServiceInner {
             let mut state = self.state.lock().await;
             let db = state.db.clone();
             let (persistable_peers, peer_list_removals) =
-                self.peer_list.snapshot_persistable_and_take_removals(|| {
-                    #[cfg(test)]
-                    if let Some(between) = self
-                        .between_flush_reads
-                        .lock()
-                        .expect("flush snapshot hook")
-                        .take()
-                    {
-                        between();
-                    }
-                });
+                self.peer_list.snapshot_persistable_and_take_removals();
             let mut removals = std::mem::take(&mut state.pending_db_removals);
             removals.extend(peer_list_removals);
             (db, persistable_peers, removals)
@@ -2031,20 +2014,16 @@ mod tests {
         let peer_list = after.peer_list();
         let lock_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed = std::sync::Arc::clone(&lock_held);
-        *after
-            .inner
-            .between_flush_reads
-            .lock()
-            .expect("flush snapshot hook") = Some(Box::new(move || {
+        let probe = peer_list.clone();
+        peer_list.test_set_between_snapshot_reads(move || {
             // A free lock means this is not between the two snapshot reads.
             // Finish the promotion so a gap there cancels the staged delete.
-            let acquired =
-                peer_list.try_increase_peer_score_by_peer_id(&old_id, ScoreIncreaseReason::Online);
-            observed.store(!acquired, std::sync::atomic::Ordering::SeqCst);
-            if acquired {
-                promote(&peer_list, old_id);
+            let blocked = probe.test_try_write_would_block();
+            observed.store(blocked, std::sync::atomic::Ordering::SeqCst);
+            if !blocked {
+                promote(&probe, old_id);
             }
-        }));
+        });
         after
             .inner
             .flush()

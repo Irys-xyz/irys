@@ -22,6 +22,26 @@ use tracing::{debug, error, info, warn};
 const UNSTAKED_PEER_PURGATORY_CAPACITY: usize = 500;
 const PENDING_HANDSHAKE_CAPACITY: usize = 1024;
 
+/// One-shot hook. A cloned peer-list value does not keep it, so a copy
+/// cannot run the same hook again.
+#[cfg(feature = "test-utils")]
+#[derive(Default)]
+struct BetweenSnapshotReads(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(feature = "test-utils")]
+impl Clone for BetweenSnapshotReads {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+}
+
+#[cfg(feature = "test-utils")]
+impl std::fmt::Debug for BetweenSnapshotReads {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("BetweenSnapshotReads")
+    }
+}
+
 pub(crate) const MILLISECONDS_IN_SECOND: u64 = 1000;
 pub(crate) const HANDSHAKE_COOLDOWN: u64 = MILLISECONDS_IN_SECOND * 5;
 
@@ -76,6 +96,10 @@ pub struct PeerListDataInner {
     /// Broadcast channel for peer lifecycle/activity events
     peer_events: broadcast::Sender<PeerEvent>,
     config: Config,
+    /// Runs after the persistable rows are copied and before the deletes
+    /// are taken, while that write lock is held.
+    #[cfg(feature = "test-utils")]
+    between_snapshot_reads: BetweenSnapshotReads,
 }
 
 /// Iterator for all peers (persistent + purgatory) for gossip purposes
@@ -197,21 +221,6 @@ impl PeerList {
     ) {
         let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
         inner.increase_score(peer_id, reason);
-    }
-
-    /// Same as [`Self::increase_peer_score_by_peer_id`] when the write lock is
-    /// free. Returns `false` when this thread already holds that lock, so a
-    /// caller inside the snapshot does not wait on itself.
-    pub fn try_increase_peer_score_by_peer_id(
-        &self,
-        peer_id: &IrysPeerId,
-        reason: ScoreIncreaseReason,
-    ) -> bool {
-        let Ok(mut inner) = self.0.try_write() else {
-            return false;
-        };
-        inner.increase_score(peer_id, reason);
-        true
     }
 
     /// Decrease peer score by mining address (looks up peer_id via mapping)
@@ -355,13 +364,10 @@ impl PeerList {
 
     /// Persistent rows and the peer-list deletes for one flush.
     ///
-    /// Both come from the same write lock. `between_reads` runs after the
-    /// rows are copied and before the deletes are taken, while that lock is
-    /// held. Score promotion uses the lock to cancel a delete, so it cannot
-    /// cancel one that this call is about to take.
+    /// Both come from the same write lock. Score promotion uses that lock
+    /// to cancel a delete, so it cannot cancel one this call is about to take.
     pub fn snapshot_persistable_and_take_removals(
         &self,
-        between_reads: impl FnOnce(),
     ) -> (Vec<(IrysPeerId, PeerListItem)>, HashSet<IrysPeerId>) {
         let mut inner = self.0.write().expect("PeerListDataInner lock poisoned");
         let peers = inner
@@ -369,9 +375,46 @@ impl PeerList {
             .iter()
             .map(|(peer_id, peer)| (*peer_id, peer.clone()))
             .collect();
-        between_reads();
+        // The hook sits between the two reads and runs while this write
+        // lock is held. A promotion from the hook cannot take the lock.
+        #[cfg(feature = "test-utils")]
+        {
+            let hook = inner
+                .between_snapshot_reads
+                .0
+                .lock()
+                .expect("between-snapshot hook")
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let removals = std::mem::take(&mut inner.pending_db_removals);
         (peers, removals)
+    }
+
+    /// Install the hook [`Self::snapshot_persistable_and_take_removals`] runs
+    /// between its two reads. The hook must not wait on the peer-list write
+    /// lock: this thread already holds it.
+    #[cfg(feature = "test-utils")]
+    pub fn test_set_between_snapshot_reads(&self, hook: impl FnOnce() + Send + 'static) {
+        let inner = self.0.write().expect("PeerListDataInner lock poisoned");
+        *inner
+            .between_snapshot_reads
+            .0
+            .lock()
+            .expect("between-snapshot hook") = Some(Box::new(hook));
+    }
+
+    /// `true` when `try_write` is [`std::sync::TryLockError::WouldBlock`].
+    /// A poisoned lock panics. A free lock drops the guard and returns `false`.
+    #[cfg(feature = "test-utils")]
+    pub fn test_try_write_would_block(&self) -> bool {
+        match self.0.try_write() {
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Ok(_guard) => false,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("peer list lock poisoned"),
+        }
     }
 
     /// Get all peers (persistent + purgatory) for gossip purposes
@@ -845,6 +888,8 @@ impl PeerListDataInner {
             peer_network_service_sender: peer_network_sender,
             peer_events,
             config: config.clone(),
+            #[cfg(feature = "test-utils")]
+            between_snapshot_reads: BetweenSnapshotReads::default(),
         };
 
         // One row per process: the generated `peer_id` is the identity, and the
@@ -1889,8 +1934,63 @@ mod tests {
             peer_network_service_sender: create_mock_sender(),
             peer_events,
             config,
+            #[cfg(feature = "test-utils")]
+            between_snapshot_reads: BetweenSnapshotReads::default(),
         };
         PeerList(Arc::new(RwLock::new(peer_list_data)))
+    }
+
+    /// The row copy and the delete take share one write lock. `try_write`
+    /// between them is `WouldBlock`. A free lock lets promotion cancel the
+    /// delete, so splitting the two reads fails this test.
+    #[test]
+    fn snapshot_holds_the_write_lock_between_the_row_copy_and_the_delete_take() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (_mining, peer_id, peer) = create_test_peer(7);
+        peer_list.add_or_update_peer(peer, false);
+        assert!(peer_list.temporary_peers().contains(&peer_id));
+        assert!(!peer_list.persistable_peers().contains_key(&peer_id));
+        peer_list
+            .0
+            .write()
+            .expect("peer list lock")
+            .pending_db_removals
+            .insert(peer_id);
+
+        let saw_block = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&saw_block);
+        let list = peer_list.clone();
+        peer_list.test_set_between_snapshot_reads(move || match list.0.try_write() {
+            Err(std::sync::TryLockError::WouldBlock) => {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("peer list lock poisoned"),
+            Ok(mut inner) => {
+                for _ in 0..40 {
+                    if inner.persistent_peers_cache.contains_key(&peer_id) {
+                        break;
+                    }
+                    inner.increase_score(&peer_id, ScoreIncreaseReason::Online);
+                }
+            }
+        });
+
+        let (peers, removals) = peer_list.snapshot_persistable_and_take_removals();
+        assert!(
+            saw_block.load(std::sync::atomic::Ordering::SeqCst),
+            "try_write between the row copy and the delete take must return WouldBlock"
+        );
+        assert!(
+            removals.contains(&peer_id),
+            "a free lock lets promotion cancel the delete: {removals:?}"
+        );
+        assert!(
+            peers.iter().all(|(id, _)| *id != peer_id),
+            "the copied rows must not include the purgatory peer"
+        );
+        assert!(peer_list.temporary_peers().contains(&peer_id));
+        assert!(!peer_list.persistable_peers().contains_key(&peer_id));
     }
 
     /// A row that does not decode is a corrupted cache entry, not a startup
