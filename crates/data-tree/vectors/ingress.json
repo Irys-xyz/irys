@@ -13,11 +13,11 @@
       "chunk_end": 2,
       "data_commitment": "0e32792f72d73cfa263ab6c5dfdec20018f994c1bd439f486c4cb9c128465912",
       "signer_chunk_roots": [
-        "26c92b0293dace5a47172042d0594b502a0c6264c1eef98f79e9953fd9e3670b",
-        "6e9e3f444de28fbb7be324383b9ace013d66d0764964ea7b9297b683e206becd"
+        "374e99fb9bf2191c93b8a3d2694da40542a1a694ed885fed97059ef15941639d",
+        "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc"
       ],
-      "range_root": "a3c0584f494efb630fdab0303f4568153d638b9ed7bb16f5bc3a2423af19838e",
-      "ingress_root": "7bd85dd4531b2d5eb81740a5bbb64ea92312d3c4e5dd1e6e0f84a719a46cfa6d"
+      "range_root": "681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c",
+      "ingress_root": "91ef60becb06eabb99d301aaad2a92a8cb8a2ac829841cd82df0c7f29ccd25a6"
     },
     {
       "geometry": {
@@ -31,11 +31,11 @@
       "chunk_end": 2,
       "data_commitment": "3a089acbceda165f29756272929c07c80cb098af61aaa895ae9b9cab4e753534",
       "signer_chunk_roots": [
-        "65a208a4b586737c989058386e18788c8926bfde6cef17d0659defe9ab8ae1f7",
-        "b3b6e29c0bb2cbcd0d456a3d9f5af16d8932b87e8355fa6d19e44891600dd04c"
+        "367d08c067882f305aeea3720d34b32bd4e14935e270f053dca126ab238c8c58",
+        "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004"
       ],
-      "range_root": "96f1926be4f187eaf5093107ebe573513d436e7013091e5c993a4defea968c71",
-      "ingress_root": "50353e2442d130c8c6709c0f71917d5fa3c6a5e37d97bdb7b029a3564dd79d63"
+      "range_root": "62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de",
+      "ingress_root": "c7c327380d38f0a4016786b51bb72830382ca89f1dc5561b10b7006fe953ef40"
     }
   ]
 }

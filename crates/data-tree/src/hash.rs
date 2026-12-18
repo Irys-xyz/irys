@@ -54,9 +54,9 @@ impl TreeDomainTag {
             Self::DataChunkLeaf => "irys/l1/data-root/v1/chunk-leaf",
             Self::DataCommitment => "irys/l1/data-commitment/v2",
             Self::ChunkKey => "irys/l1/chunk-key/v1",
-            Self::IngressSegmentLeaf => "irys/l1/ingress-root/v2/segment",
-            Self::IngressChunkLeaf => "irys/l1/ingress-root/v2/leaf",
-            Self::IngressNode => "irys/l1/ingress-root/v2/node",
+            Self::IngressSegmentLeaf => "irys/l1/ingress-root/v1/segment-leaf",
+            Self::IngressChunkLeaf => "irys/l1/ingress-root/v1/chunk-leaf",
+            Self::IngressNode => "irys/l1/ingress-root/v1/node",
             Self::IngressRoot => "irys/l1/ingress-root/v2",
             Self::TxEntry => "irys/l1/tx-root/v2/tx-entry",
             Self::TxRootLeaf => "irys/l1/tx-root/v2/leaf",
@@ -577,15 +577,15 @@ mod tagged_hash_tests {
             ),
             (
                 TreeDomainTag::IngressSegmentLeaf.name(),
-                "facc46fc8f4508b065d44317093ff7eb00c802676a027cf8ea75052d0c2cb018",
+                "f37a882c79e1a28a2b6c82612e541a60bf06c53d633d3e349835ab8e88cc8eeb",
             ),
             (
                 TreeDomainTag::IngressChunkLeaf.name(),
-                "d413922018d8b4bf79537142e47f790b4255e41d9a3293faf3774184b61dc3bc",
+                "fb9ee7f4d4bc2c3b8dab38db2126c601cd4c5b0ee37ac379dcf33d80e91f4584",
             ),
             (
                 TreeDomainTag::IngressNode.name(),
-                "3c2af6e2c102cfb6ca9377b6ea20cb2ff7246ab0542010f7011750f16ff0bc82",
+                "f526ff136dad2041b062900b03947066793351db9a1f1fcb04ba52cf0318cdf7",
             ),
             (
                 TreeDomainTag::IngressRoot.name(),
