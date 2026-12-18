@@ -86,6 +86,12 @@ impl PeerBandwidthManager {
         self.peer_stats.release_abandoned_request();
     }
 
+    /// The miner now answers on a different API. Drop the previous endpoint's
+    /// failure streak and latency. Live slots are unchanged.
+    pub fn reset_endpoint_health(&mut self) {
+        self.peer_stats.reset_endpoint_health();
+    }
+
     /// Get max concurrency (upper bound)
     pub fn max_concurrency(&self) -> usize {
         self.peer_stats.max_concurrency as usize

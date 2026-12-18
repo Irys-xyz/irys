@@ -197,6 +197,9 @@ pub struct ChunkRequest {
     /// A response is checked against this snapshot, while the live placement
     /// is read only to decide whether a reorg moved it.
     pub(super) expected_placement: Option<(DataRoot, TxChunkOffset, u64)>,
+    /// API this `Requested` attempt was sent to. A result from another API
+    /// belongs to a retired endpoint.
+    pub(super) fetch_api: Option<std::net::SocketAddr>,
 }
 
 /// Result of one local-cache attempt for the offset `dispatch_next` popped.
@@ -1304,6 +1307,7 @@ impl ChunkOrchestrator {
             local_cache_miss: false,
             body_in_ingress: false,
             expected_placement: None,
+            fetch_api: None,
         });
         if at_front {
             self.ready_offsets.push_front(chunk_offset);
@@ -2277,6 +2281,7 @@ impl ChunkOrchestrator {
         request.request_state = ChunkRequestState::Requested(peer_addr, start_instant);
         request.body_in_ingress = false;
         request.expected_placement = expected_placement;
+        request.fetch_api = Some(api_addr);
 
         let chunk_fetcher = self.chunk_fetcher.clone();
         let tx = self.service_senders.data_sync.clone();
@@ -2318,6 +2323,7 @@ impl ChunkOrchestrator {
                             storage_module_id,
                             chunk_offset,
                             peer_address: peer_addr,
+                            api: api_addr,
                             chunk,
                         }
                     }
@@ -2336,6 +2342,7 @@ impl ChunkOrchestrator {
                             storage_module_id,
                             chunk_offset,
                             peer_addr,
+                            api: api_addr,
                             failure_kind,
                         }
                     }
@@ -2834,6 +2841,56 @@ impl ChunkOrchestrator {
                 manager.release_abandoned_request();
             }
         }
+    }
+
+    /// True when this offset's in-flight fetch was sent to a different API.
+    /// The result must not change slots, exclusions, or peer health.
+    pub(super) fn fetch_is_retired(
+        &self,
+        chunk_offset: PartitionChunkOffset,
+        api: std::net::SocketAddr,
+    ) -> bool {
+        self.chunk_requests
+            .get(&chunk_offset)
+            .is_some_and(|request| request.fetch_api.is_some_and(|fetched| fetched != api))
+    }
+
+    /// The miner's API changed. Drop its exclusions, release fetches that were
+    /// still aimed at the previous API, and put those offsets back on the queue.
+    /// A fetch already sent to `new_api`, and a body already in ingress, stay.
+    pub(super) fn retire_fetch_endpoint(
+        &mut self,
+        miner: IrysAddress,
+        new_api: std::net::SocketAddr,
+    ) {
+        let now = Instant::now();
+        let mut release = 0_usize;
+        let mut ready = Vec::new();
+        for (offset, request) in &mut self.chunk_requests {
+            request.excluded.remove(&miner);
+            let retired = matches!(
+                request.request_state,
+                ChunkRequestState::Requested(addr, _) if addr == miner
+            ) && !request.body_in_ingress
+                && request.fetch_api != Some(new_api);
+            if retired {
+                request.request_state = ChunkRequestState::Pending;
+                request.ready_since = now;
+                request.fetch_api = None;
+                release += 1;
+                ready.push(*offset);
+            }
+        }
+        if release > 0
+            && let Ok(mut managers) = self.active_sync_peers.write()
+            && let Some(manager) = managers.get_mut(&miner)
+        {
+            for _ in 0..release {
+                manager.release_abandoned_request();
+            }
+        }
+        self.sort_in_scan_order(&mut ready);
+        self.ready_offsets.extend(ready);
     }
 
     pub fn remove_peer(&mut self, peer_addr: IrysAddress) {
