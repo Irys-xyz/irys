@@ -3007,14 +3007,17 @@ mod ingress_proof_peer_tests {
         let irys = IrysSigner::random_signer(&config.consensus);
         let tx = irys.create_transaction(data_bytes, H256::zero()).unwrap();
         let tx = irys.sign_transaction(tx).unwrap();
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(DataLedger::Submit);
         let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            header.ledger_id,
+            std::slice::from_ref(&header),
             config.consensus.chunk_size,
         )
         .unwrap();
         sm.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             0,
@@ -3933,6 +3936,8 @@ mod peer_chunk_validation_tests {
             .expect("sign delivered");
         let mut placed_header = delivered_tx.header.clone();
         placed_header.data_size = 3 * chunk_size;
+        // The path leaf must name Submit, not the header default.
+        placed_header.ledger_id = u32::from(DataLedger::Submit);
         let (_root, placed_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             placed_header.ledger_id,
             std::slice::from_ref(&placed_header),
@@ -4081,14 +4086,17 @@ mod peer_chunk_validation_tests {
         let tx = signer.sign_transaction(tx).expect("sign");
         let chunk = tx.data_chunks().expect("chunk").remove(0);
         if index {
+            // The path leaf must name this module's ledger, not the header default.
+            let mut header = tx.header;
+            header.ledger_id = u32::from(ledger);
             let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-                tx.header.ledger_id,
-                std::slice::from_ref(&tx.header),
+                header.ledger_id,
+                std::slice::from_ref(&header),
                 config.consensus.chunk_size,
             )
             .unwrap();
             sm.index_transaction_data(
-                &tx.header,
+                &header,
                 &proofs[0].proof,
                 LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
                 0,

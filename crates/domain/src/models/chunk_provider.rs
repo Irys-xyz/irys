@@ -1452,18 +1452,23 @@ mod tests {
     }
 
     fn index_one(sm: &StorageModule, tx: &DataTransaction, ledger_offset: u64) {
+        // The path leaf must name the module ledger, not the header default.
+        let ledger =
+            DataLedger::try_from(sm.partition_assignment().unwrap().ledger_id.unwrap()).unwrap();
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(ledger);
         let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
-            tx.header.ledger_id,
-            std::slice::from_ref(&tx.header),
+            header.ledger_id,
+            std::slice::from_ref(&header),
             sm.config.consensus.chunk_size,
         )
         .expect("positive test tx size");
         sm.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
             0,
-            DataLedger::try_from(sm.partition_assignment().unwrap().ledger_id.unwrap()).unwrap(),
+            ledger,
         )
         .unwrap();
     }
