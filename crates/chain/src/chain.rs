@@ -3779,12 +3779,8 @@ mod tests {
             let marker_at = body_len - marker.len();
             body_bytes[marker_at..].copy_from_slice(marker.as_bytes());
             let body = String::from_utf8(body_bytes).expect("the marker body is ascii");
-            let (addr, _guard, partial_reads) = serve(
-                String::new(),
-                body.to_string(),
-                Arc::new(AtomicUsize::new(0)),
-                true,
-            );
+            let (addr, _guard, partial_reads) =
+                serve(String::new(), body, Arc::new(AtomicUsize::new(0)), true);
             let mut stream = std::net::TcpStream::connect(addr).expect("connect");
             stream.set_nodelay(true).expect("nodelay");
             stream.write_all(b"GET /v1/bl").expect("partial line");
