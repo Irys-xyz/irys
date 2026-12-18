@@ -2856,13 +2856,16 @@ mod tests {
         range: LedgerChunkRange,
         block_height: u64,
     ) -> eyre::Result<()> {
+        // The binding below is Submit. The path leaf must name Submit, not the header default.
+        let mut header = header.clone();
+        header.ledger_id = u32::from(DataLedger::Submit);
         let (_, paths) = DataTransactionLedger::merklize_tx_root(
             header.ledger_id,
-            std::slice::from_ref(header),
+            std::slice::from_ref(&header),
             storage.config.consensus.chunk_size,
         )?;
         storage.index_transaction_data(
-            header,
+            &header,
             &paths[0].proof,
             range,
             block_height,
