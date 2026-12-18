@@ -2587,7 +2587,7 @@ mod tests {
         let chunks = tx.data_chunks().expect("one chunk");
         assert_eq!(chunks.len(), 1);
 
-        let (tx_root, _) = build_tx_root_proof(
+        let (tx_root, _, _) = build_tx_root_proof(
             u32::from(DataLedger::Submit),
             std::slice::from_ref(&tx.header),
             0,
