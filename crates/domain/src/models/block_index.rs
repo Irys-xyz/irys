@@ -11,8 +11,8 @@ use irys_database::{
     db::IrysDatabaseExt as _, delete_block_index_range, insert_block_index_item,
 };
 use irys_types::{
-    BlockIndexItem, DataLedger, DataTransactionHeader, H256, LedgerChunkOffset, LedgerIndexItem,
-    NodeConfig, SealedBlock,
+    BlockIndexItem, DataLedger, H256, LedgerChunkOffset, LedgerIndexItem, NodeConfig, SealedBlock,
+    checked_ledger_total_chunks,
 };
 use reth_db::transaction::{DbTx, DbTxMut};
 use std::fs::OpenOptions;
@@ -180,13 +180,6 @@ impl BlockIndex {
         let block = sealed_block.header();
         let transactions = sealed_block.transactions();
 
-        fn calculate_chunks_added(txs: &[DataTransactionHeader], chunk_size: u64) -> u64 {
-            let bytes_added = txs.iter().fold(0, |acc, tx| {
-                acc + tx.data_size.div_ceil(chunk_size) * chunk_size
-            });
-            bytes_added / chunk_size
-        }
-
         let num_blocks = block_index_num_blocks(tx)?;
         let is_genesis = num_blocks == 0 && block.height == 0;
 
@@ -213,32 +206,32 @@ impl BlockIndex {
                 .map_err(|_| eyre::eyre!("Unknown ledger_id {} in block header", dl.ledger_id))?;
 
             let ledger_txs = transactions.get_ledger_txs(ledger);
-            let chunks_added = calculate_chunks_added(ledger_txs, chunk_size);
 
-            // Genesis block has no transactions — start all ledgers at 0 chunks.
-            // For all other cases, accumulate from the previous block's total.
+            // Genesis Publish starts at 0. Every other ledger adds this block's
+            // chunk counts to the parent total with the same checked sum the
+            // header uses. A padded-byte sum can wrap when the chunk count does
+            // not, so the index counts chunks, not padded bytes.
             let total_chunks = if is_genesis && ledger == DataLedger::Publish {
                 0
-            } else if let Some(prev) = &prev_block {
-                let prev_total = prev
-                    .ledgers
-                    .iter()
-                    .find(|item| item.ledger == ledger)
-                    .map(|item| item.total_chunks)
-                    .unwrap_or(0);
-                // A saturating add would silently clamp and corrupt the persisted
-                // ledger boundary; reject the block instead so callers see the overflow.
-                prev_total.checked_add(chunks_added).ok_or_else(|| {
-                    eyre::eyre!(
-                        "ledger {:?} total_chunks overflow at height {}: prev_total {} + chunks_added {}",
-                        ledger,
-                        block.height,
-                        prev_total,
-                        chunks_added
-                    )
-                })?
             } else {
-                chunks_added
+                let parent_total = prev_block
+                    .as_ref()
+                    .and_then(|prev| {
+                        prev.ledgers
+                            .iter()
+                            .find(|item| item.ledger == ledger)
+                            .map(|item| item.total_chunks)
+                    })
+                    .unwrap_or(0);
+                checked_ledger_total_chunks(parent_total, ledger_txs, chunk_size).map_err(
+                    |error| {
+                        eyre::eyre!(
+                            "ledger {:?} chunk total overflow at height {}: {error}",
+                            ledger,
+                            block.height
+                        )
+                    },
+                )?
             };
 
             ledgers.push(LedgerIndexItem {

@@ -383,7 +383,47 @@ impl IrysBlockHeader {
             .map(|dl| dl.total_chunks)
             .unwrap_or(0)
     }
+}
 
+/// Sum the chunk counts of `txs`.
+///
+/// Each count is `data_size` rounded up to `chunk_size`. A zero size, a zero
+/// chunk size, or a sum that does not fit in `u64` is an error. The sum does
+/// not saturate.
+pub fn calculate_chunks_added(
+    txs: &[DataTransactionHeader],
+    chunk_size: u64,
+) -> Result<u64, TxRootError> {
+    txs.iter().try_fold(0_u64, |total, tx| {
+        let count = checked_tx_chunk_count(tx.data_size, chunk_size)?;
+        total
+            .checked_add(count)
+            .ok_or(TxRootError::ChunkRangeOverflow {
+                start: total,
+                width: count,
+            })
+    })
+}
+
+/// Parent ledger total plus the chunks in `txs`.
+///
+/// This is the consensus `total_chunks` of the child block. Overflow rejects
+/// the block. A sum that lands on `u64::MAX` is a valid exact fit.
+pub fn checked_ledger_total_chunks(
+    parent_total: u64,
+    txs: &[DataTransactionHeader],
+    chunk_size: u64,
+) -> Result<u64, TxRootError> {
+    let added = calculate_chunks_added(txs, chunk_size)?;
+    parent_total
+        .checked_add(added)
+        .ok_or(TxRootError::ChunkRangeOverflow {
+            start: parent_total,
+            width: added,
+        })
+}
+
+impl IrysBlockHeader {
     /// Append commitment transactions to this block's commitment system ledger.
     ///
     /// Creates the `Commitment` ledger if it doesn't already exist, appends each
@@ -1871,6 +1911,55 @@ mod tests {
     use zerocopy::IntoBytes as _;
 
     const TX_ROOT_TEST_CHUNK_SIZE: u64 = 4;
+
+    fn tx_with_data_size(data_size: u64) -> DataTransactionHeader {
+        let mut tx = DataTransactionHeader::default();
+        tx.data_size = data_size;
+        tx
+    }
+
+    #[test]
+    fn chunk_total_accepts_an_exact_fit() {
+        let one_chunk = tx_with_data_size(1);
+        let exact = checked_ledger_total_chunks(u64::MAX - 1, &[one_chunk], 1).unwrap();
+        assert_eq!(exact, u64::MAX);
+
+        let full_width = tx_with_data_size(u64::MAX);
+        let from_zero = checked_ledger_total_chunks(0, &[full_width], 1).unwrap();
+        assert_eq!(from_zero, u64::MAX);
+
+        let unchanged = checked_ledger_total_chunks(u64::MAX, &[], 1).unwrap();
+        assert_eq!(unchanged, u64::MAX);
+    }
+
+    #[test]
+    fn chunk_total_rejects_overflow_and_a_zero_size() {
+        let two_chunks = tx_with_data_size(2);
+        let overflow = checked_ledger_total_chunks(u64::MAX - 1, &[two_chunks], 1).unwrap_err();
+        assert_eq!(
+            overflow,
+            TxRootError::ChunkRangeOverflow {
+                start: u64::MAX - 1,
+                width: 2,
+            }
+        );
+
+        let max_tx = tx_with_data_size(u64::MAX);
+        let sum_overflow = calculate_chunks_added(&[max_tx.clone(), max_tx], 1).unwrap_err();
+        assert_eq!(
+            sum_overflow,
+            TxRootError::ChunkRangeOverflow {
+                start: u64::MAX,
+                width: u64::MAX,
+            }
+        );
+
+        let zero = tx_with_data_size(0);
+        assert_eq!(
+            calculate_chunks_added(&[zero], 32).unwrap_err(),
+            TxRootError::DataSizeZero
+        );
+    }
 
     #[test]
     fn poa_data_rlp_round_trip_includes_chunk() {
