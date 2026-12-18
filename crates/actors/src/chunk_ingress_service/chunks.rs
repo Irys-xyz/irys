@@ -216,9 +216,16 @@ impl From<&ChunkIngressServiceInner> for IngressProofReadinessContext {
 }
 
 #[cfg(test)]
+type ModuleWriteAfterOffsets = Box<dyn FnMut(&Arc<StorageModule>)>;
+
+#[cfg(test)]
 thread_local! {
     /// Optional barrier reached before each storage-module write attempt.
     static MODULE_WRITE_BARRIER: std::cell::RefCell<Option<Arc<tokio::sync::Barrier>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs after writable offsets are known and before the queued write.
+    /// A test occupies the placement in that gap.
+    static MODULE_WRITE_AFTER_OFFSETS: std::cell::RefCell<Option<ModuleWriteAfterOffsets>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -358,6 +365,12 @@ async fn write_chunk_to_assigned_modules(
             }
             continue;
         }
+        #[cfg(test)]
+        MODULE_WRITE_AFTER_OFFSETS.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(sm);
+            }
+        });
         info!(
             target: "irys::mempool::chunk_ingress",
             "Writing chunk with offset {} for data_root {} to sm {}",
@@ -368,9 +381,9 @@ async fn write_chunk_to_assigned_modules(
         match sm.write_data_chunk_queued(chunk).await {
             Ok(()) => wrote_any = true,
             Err(WriteDataChunkError::WritesPaused) => paused = true,
-            Err(WriteDataChunkError::Backpressure) => {
-                return Err(AdvisoryChunkIngressError::Overloaded.into());
-            }
+            // Another writer took the placement after the offset check.
+            // Continue. This module can still fail, so the caller retries.
+            Err(WriteDataChunkError::Backpressure) => in_flight = true,
             Err(error) => {
                 error!(
                     "Failed to write chunk data_root {:?} tx_offset {} to storage_module {}: {:?}",
@@ -9837,6 +9850,116 @@ mod tests {
             module.get_chunk_type(&PartitionChunkOffset::from(0)),
             Some(ChunkType::Data)
         );
+    }
+
+    /// One module returns backpressure after its offset check. The next
+    /// module still receives the chunk, and the outcome stays in flight.
+    #[tokio::test]
+    async fn backpressure_on_one_module_does_not_skip_the_next() -> eyre::Result<()> {
+        use irys_domain::ChunkType;
+        use irys_types::PartitionChunkOffset;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let busy_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress_backpressure_busy")
+            .build();
+        let next_tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress_backpressure_next")
+            .build();
+        let chunk = five_byte_chunk(1);
+        let busy = indexed_module(&five_byte_config(busy_tmp.path(), None), &[&chunk]);
+        let next = indexed_module(&five_byte_config(next_tmp.path(), None), &[&chunk]);
+        let offset = PartitionChunkOffset::from(0);
+
+        struct BusyWriter {
+            module: Arc<StorageModule>,
+            writer: Option<std::thread::JoinHandle<Result<(), WriteDataChunkError>>>,
+        }
+        impl Drop for BusyWriter {
+            fn drop(&mut self) {
+                self.module.release_ingress_occupy_hold_for_test();
+                if let Some(handle) = self.writer.take() {
+                    drop(handle.join());
+                }
+            }
+        }
+        impl BusyWriter {
+            fn finish(mut self) -> Result<(), WriteDataChunkError> {
+                self.module.release_ingress_occupy_hold_for_test();
+                let handle = self.writer.take().expect("occupying writer");
+                handle.join().expect("occupying writer thread")
+            }
+        }
+
+        struct ClearHooks;
+        impl Drop for ClearHooks {
+            fn drop(&mut self) {
+                MODULE_WRITE_AFTER_OFFSETS.with(|hook| *hook.borrow_mut() = None);
+                MODULE_WRITE_OBSERVER.with(|observer| *observer.borrow_mut() = None);
+            }
+        }
+        let _clear_hooks = ClearHooks;
+
+        let visits = Arc::new(AtomicUsize::new(0));
+        MODULE_WRITE_OBSERVER.with(|observer| {
+            *observer.borrow_mut() = Some(Arc::clone(&visits));
+        });
+
+        let writer_slot: Arc<Mutex<Option<BusyWriter>>> = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&writer_slot);
+        let queued_chunk = chunk.clone();
+        MODULE_WRITE_AFTER_OFFSETS.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |module: &Arc<StorageModule>| {
+                if slot.lock().expect("writer slot").is_some() {
+                    return;
+                }
+                module.hold_ingress_after_occupy_for_test();
+                let writing = Arc::clone(module);
+                let body = queued_chunk.clone();
+                let handle = std::thread::spawn(move || writing.write_data_chunk(&body));
+                *slot.lock().expect("writer slot") = Some(BusyWriter {
+                    module: Arc::clone(module),
+                    writer: Some(handle),
+                });
+                assert!(
+                    module.ingress_occupy_hold_arrived_for_test(Duration::from_secs(5)),
+                    "the first module did not stop after occupying the offset"
+                );
+            }));
+        });
+
+        let outcome =
+            write_chunk_to_assigned_modules(&[Arc::clone(&busy), Arc::clone(&next)], &chunk, true)
+                .await;
+
+        assert!(
+            matches!(outcome, Ok(ModuleWriteOutcome::InFlight)),
+            "expected InFlight, got {outcome:?}"
+        );
+        assert_eq!(
+            visits.load(Ordering::Relaxed),
+            2,
+            "backpressure must not stop the loop before the next module"
+        );
+        assert_eq!(next.get_chunk_type(&offset), Some(ChunkType::Data));
+        assert!(
+            busy.has_in_flight_index_for(&chunk),
+            "the first module's placement stays with the occupying writer"
+        );
+        assert_eq!(
+            busy.get_chunk_type(&offset),
+            Some(ChunkType::Entropy),
+            "the rejected write must not pack the busy module"
+        );
+
+        let writer = writer_slot
+            .lock()
+            .expect("writer slot")
+            .take()
+            .expect("the hook occupied the first module");
+        writer.finish()?;
+        Ok(())
     }
 
     #[tokio::test]
