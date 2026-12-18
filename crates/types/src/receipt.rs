@@ -99,6 +99,9 @@ pub enum ChunkRangeProofError {
         requested_start: u32,
         requested_end: u32,
     },
+    /// The requested range has no chunks. `end` is less than or equal to `start`.
+    #[error("chunk range {start}..{end} is empty")]
+    EmptyRange { start: u32, end: u32 },
     /// The proof does not open under the verified transaction and geometry.
     #[error("chunk range proof failed to open: {0}")]
     InvalidProof(#[from] VerifyError),
@@ -378,8 +381,15 @@ pub fn verify_chunk_range_proof(
     chunk_end: u32,
     geometry: &Geometry,
 ) -> Result<VerifiedChunkRoots, ChunkRangeProofError> {
-    if chunk_end <= chunk_start || proof.chunk_start != chunk_start || proof.chunk_end != chunk_end
-    {
+    // An empty request is its own error. Equal inverted bounds would otherwise
+    // subtract and panic in a debug build.
+    if chunk_end <= chunk_start {
+        return Err(ChunkRangeProofError::EmptyRange {
+            start: chunk_start,
+            end: chunk_end,
+        });
+    }
+    if proof.chunk_start != chunk_start || proof.chunk_end != chunk_end {
         return Err(ChunkRangeProofError::RangeMismatch {
             start: proof.chunk_start,
             end: proof.chunk_end,
@@ -1437,6 +1447,42 @@ mod tests {
     }
 
     #[test]
+    fn chunk_range_receipt_rejects_a_proof_whose_start_differs() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let mut proof = chunk_proof(&tree, 0, 2);
+        proof.chunk_start = 1;
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &proof, 0, 2, &Geometry::TESTING)
+                .expect_err("proof start differs"),
+            ChunkRangeProofError::RangeMismatch {
+                start: 1,
+                end: 2,
+                requested_start: 0,
+                requested_end: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn chunk_range_receipt_rejects_a_proof_whose_end_differs() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let mut proof = chunk_proof(&tree, 0, 2);
+        proof.chunk_end = 1;
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &proof, 0, 2, &Geometry::TESTING)
+                .expect_err("proof end differs"),
+            ChunkRangeProofError::RangeMismatch {
+                start: 0,
+                end: 1,
+                requested_start: 0,
+                requested_end: 2,
+            }
+        );
+    }
+
+    #[test]
     fn chunk_range_receipt_rejects_a_different_data_size() {
         let tree = testing_tree(&tree_bytes(3, true));
         let mut verified = verified_for(&tree);
@@ -1633,12 +1679,41 @@ mod tests {
         assert_eq!(
             verify_chunk_range_proof(&verified, &proof, 2, 1, &Geometry::TESTING)
                 .expect_err("inverted request"),
-            ChunkRangeProofError::RangeMismatch {
-                start: 0,
-                end: 1,
-                requested_start: 2,
-                requested_end: 1,
-            }
+            ChunkRangeProofError::EmptyRange { start: 2, end: 1 }
+        );
+    }
+
+    #[test]
+    fn chunk_range_proof_rejects_an_empty_range_with_matching_bounds() {
+        let tree = testing_tree(&tree_bytes(1, false));
+        let verified = verified_for(&tree);
+        let bytes = chunk_proof(&tree, 0, 1).proof;
+        let proof = ChunkRangeProof {
+            chunk_start: 5,
+            chunk_end: 5,
+            proof: bytes,
+        };
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &proof, 5, 5, &Geometry::TESTING)
+                .expect_err("empty range"),
+            ChunkRangeProofError::EmptyRange { start: 5, end: 5 }
+        );
+    }
+
+    #[test]
+    fn chunk_range_proof_rejects_equal_inverted_bounds() {
+        let tree = testing_tree(&tree_bytes(1, false));
+        let verified = verified_for(&tree);
+        let bytes = chunk_proof(&tree, 0, 1).proof;
+        let proof = ChunkRangeProof {
+            chunk_start: 2,
+            chunk_end: 1,
+            proof: bytes,
+        };
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &proof, 2, 1, &Geometry::TESTING)
+                .expect_err("equal inverted bounds"),
+            ChunkRangeProofError::EmptyRange { start: 2, end: 1 }
         );
     }
 
