@@ -878,6 +878,20 @@ impl ChunkProvider {
                 );
             }
         });
+        // A stopped search that still has more holes than the cache cap cannot
+        // be finished by the cache. Say so before the cache cap, and do not
+        // read the cache. A finished search with that many holes stays a
+        // shorter-range refusal.
+        let missing_slots = slots
+            .iter()
+            .filter(|slot| matches!(slot, PathSlot::Missing))
+            .count();
+        if scan.stopped_early
+            && missing_slots
+                > usize::try_from(MAX_CACHED_CHUNK_RECEIPT_CHUNKS).unwrap_or(usize::MAX)
+        {
+            return Err(PlacementSearchIncomplete.into());
+        }
         // The cache row decodes the chunk body. Every slot without a path is
         // read, including one a module failed to read.
         if cache_read_slots(&slots) > MAX_CACHED_CHUNK_RECEIPT_CHUNKS {
@@ -909,11 +923,6 @@ impl ChunkProvider {
         slots: &mut [PathSlot],
         scan: &mut PlacementScan,
     ) {
-        #[cfg(test)]
-        if take_data_root_index_fault() {
-            block_missing_slots(slots, "injected data root index error".to_string());
-            return;
-        }
         let partition_chunks = sm.partition_chunks();
         let mut seen_starts = BTreeSet::new();
         for submodule in 0..sm.submodule_count() {
@@ -923,6 +932,11 @@ impl ChunkProvider {
             if scan.decoded >= MAX_PLACEMENT_ROWS_PER_RECEIPT {
                 scan.stopped_early = true;
                 return;
+            }
+            #[cfg(test)]
+            if take_data_root_index_fault() {
+                block_missing_slots(slots, "injected data root index error".to_string());
+                continue;
             }
             let mut after = None;
             loop {
@@ -943,14 +957,16 @@ impl ChunkProvider {
                     Err(error) => {
                         debug!(error = %error, "data_commitment index read failed");
                         block_missing_slots(slots, error.to_string());
-                        return;
+                        break;
                     }
                 };
-                let Some((rows, last_start, more)) = page else {
+                let Some(page) = page else {
                     break;
                 };
-                let row_count = u32::try_from(rows.len()).unwrap_or(u32::MAX);
-                for info in rows {
+                let row_count = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
+                let last_start = page.last_start;
+                let more = page.more;
+                for info in page.rows {
                     if path_slots_full(slots) {
                         return;
                     }
@@ -1011,7 +1027,15 @@ impl ChunkProvider {
                         block_slot(&mut slots[index], error);
                     }
                 }
-                scan.decoded = scan.decoded.saturating_add(row_count + u32::from(more));
+                // The look-ahead row is not decoded. The next page charges it
+                // when that page returns it. A page error still charges the
+                // rows this page decoded.
+                scan.decoded = scan.decoded.saturating_add(row_count);
+                if let Some(error) = page.error {
+                    debug!(error = %error, "data_commitment index read failed");
+                    block_missing_slots(slots, error.to_string());
+                    break;
+                }
                 if path_slots_full(slots) {
                     return;
                 }
@@ -3511,8 +3535,8 @@ mod tests {
 
     /// Ten thousand copies share one commitment. The first holds the path.
     ///
-    /// A full prefix scan decodes every later row. One page, plus the row that
-    /// shows the page is not the last, is 33.
+    /// A full prefix scan decodes every later row. One page is 32. The extra
+    /// key that shows the page is not the last is not decoded.
     #[test]
     fn slow_stored_chunk_paths_read_few_placement_rows_when_the_first_of_ten_thousand_copies_is_enough()
     -> eyre::Result<()> {
@@ -3542,8 +3566,9 @@ mod tests {
             .expect("the first copy has the path");
         assert_eq!(paths, paths_of(&tx, 0, 1));
         let rows = irys_database::submodule::take_data_root_rows_read();
-        assert!(
-            rows <= 33,
+        assert_eq!(
+            rows,
+            u64::try_from(super::PLACEMENT_ROW_PAGE).expect("page size"),
             "the first copy fills the range, but {rows} placement rows were read"
         );
         Ok(())
@@ -3576,9 +3601,10 @@ mod tests {
 
         let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
         let rows = irys_database::submodule::take_data_root_rows_read();
-        assert!(
-            rows <= 80,
-            "a miss must not read every copy, but {rows} placement rows were read"
+        assert_eq!(
+            rows,
+            u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT),
+            "a stopped search reads the row cap, but {rows} placement rows were read"
         );
         let error = result.expect_err("a stopped search can be retried");
         assert!(error.to_string().contains("retry the request"), "{error}");
@@ -3601,6 +3627,176 @@ mod tests {
                 .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
                 .is_none(),
             "one pathless copy is a finished search"
+        );
+        Ok(())
+    }
+
+    /// The cap is 64 decoded rows. The path on row 64 is in that cap. The path
+    /// on row 65 is past it, so the search stops and can be retried.
+    #[test]
+    fn stored_chunk_paths_include_the_path_on_the_last_row_of_the_cap() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-row-64", 64);
+        let sm = assigned(&config, 0, 0, "hdd0", 64);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 63);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..63,
+        )?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("row 64 is inside the placement cap");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// Row 65 is the first row past the cap. The search stops before it.
+    #[test]
+    fn stored_chunk_paths_stop_before_the_path_on_row_65() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-row-65", 65);
+        let sm = assigned(&config, 0, 0, "hdd0", 65);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 64);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..64,
+        )?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let error = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)
+            .expect_err("row 65 is past the placement cap");
+        assert!(error.to_string().contains("retry the request"), "{error}");
+        Ok(())
+    }
+
+    /// A bad placement value does not drop the good row already read.
+    #[test]
+    fn stored_chunk_paths_keep_a_good_row_when_the_next_value_is_malformed() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-bad-value", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 0);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule
+            .db
+            .insert_raw_data_root_value(&commitment, 1, &[0_u8; 4])?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("the good placement still has the path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// One submodule index error does not hide a path in the next submodule.
+    #[test]
+    fn stored_chunk_paths_read_the_next_submodule_after_an_index_error() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-submodule-fault", 8);
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                slot_index: Some(0),
+                partition_hash: H256::repeat_byte(1),
+                ..PartitionAssignment::default()
+            }),
+            submodules: vec![
+                (partition_chunk_offset_ie!(0, 4), "sub0".into()),
+                (partition_chunk_offset_ie!(4, 8), "sub1".into()),
+            ],
+        };
+        let sm = StorageModule::new(&info, &config)?;
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 4);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        super::set_data_root_index_faults(1);
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("submodule 1 has the path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// A stopped search with more holes than the cache cap is a retry, and it
+    /// does not read the cache. A finished search with that many holes stays a
+    /// shorter-range refusal.
+    #[test]
+    fn stored_chunk_paths_report_a_stopped_search_before_the_cache_cap() -> eyre::Result<()> {
+        const CHUNKS: usize = 17;
+        let (tmp, config) = opened_span("stored-paths-stopped-before-cache", 200);
+        let sm = assigned(&config, 0, 0, "hdd0", 200);
+        let tx = tx_of_chunks(&config, CHUNKS);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..200,
+        )?;
+        let provider = make_provider(
+            config.clone(),
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = super::take_cache_path_rows_read();
+
+        let error = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, CHUNKS as u32)
+            .expect_err("the search stopped with holes");
+        assert!(error.to_string().contains("retry the request"), "{error}");
+        assert!(!error.to_string().contains("shorter range"), "{error}");
+        assert_eq!(super::take_cache_path_rows_read(), 0);
+
+        let finished = assigned(&config, 1, 1, "hdd1", 200);
+        let (_, finished_sub) = finished.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        finished_sub.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..1,
+        )?;
+        let finished_provider = make_provider(
+            config,
+            vec![Arc::new(finished)],
+            create_test_db(&tmp.path().join("finished")),
+        );
+        let finished_error = finished_provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, CHUNKS as u32)
+            .expect_err("a finished search still refuses the cache cap");
+        assert!(
+            finished_error.to_string().contains("shorter range"),
+            "{finished_error}"
         );
         Ok(())
     }

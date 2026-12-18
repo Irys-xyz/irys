@@ -1296,14 +1296,15 @@ impl RocksSubmoduleStore {
     /// One page of data-commitment rows, in partition-start order.
     ///
     /// `after` is the last start already returned. `None` starts at the first row.
-    /// At most `limit` rows are returned. One further row is decoded when it exists
-    /// so `more` is exact, and that row is left for the next page.
+    /// At most `limit` rows are decoded. A further key sets `more` and is left
+    /// for the next page. It is not decoded. A value that does not decode is
+    /// skipped. An iterator error returns the rows already decoded.
     pub(crate) fn data_root_info_page(
         &self,
         commitment: &DataCommitment,
         after: Option<u32>,
         limit: usize,
-    ) -> eyre::Result<(Vec<DataRootInfo>, Option<u32>, bool)> {
+    ) -> eyre::Result<super::store::DataRootInfoPage> {
         let limit = limit.max(1);
         let handle = cf_handle(&self.db, Cf::DataRoots)?;
         let mut opts = ReadOptions::default();
@@ -1314,7 +1315,12 @@ impl RocksSubmoduleStore {
             None => &prefix,
             Some(start) => {
                 let Some(next) = start.checked_add(1) else {
-                    return Ok((Vec::new(), None, false));
+                    return Ok(super::store::DataRootInfoPage {
+                        rows: Vec::new(),
+                        last_start: None,
+                        more: false,
+                        error: None,
+                    });
                 };
                 start_key = records::data_root_key(commitment, next);
                 &start_key
@@ -1325,32 +1331,60 @@ impl RocksSubmoduleStore {
             snap.iterator_cf_opt(&handle, opts, IteratorMode::From(start, Direction::Forward));
         let mut rows = Vec::new();
         let mut last_start = None;
+        let mut examined = 0_usize;
         for item in iter {
-            let (key, value) = item.wrap_err("scan data-root placements")?;
+            let (key, value) = match item {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return Ok(super::store::DataRootInfoPage {
+                        rows,
+                        last_start,
+                        more: false,
+                        error: Some(eyre::eyre!("scan data-root placements: {error}")),
+                    });
+                }
+            };
             if key.len() < 32 || key[..32] != prefix {
                 break;
             }
-            let (found, start) = records::decode_data_root_key(&key)?;
+            let (found, start) = match records::decode_data_root_key(&key) {
+                Ok(decoded) => decoded,
+                Err(_) => continue,
+            };
             if found != *commitment {
                 break;
             }
             if after.is_some_and(|prev| start <= prev) {
                 continue;
             }
-            let point = records::decode_data_root(value.as_ref())?;
+            if examined == limit {
+                return Ok(super::store::DataRootInfoPage {
+                    rows,
+                    last_start,
+                    more: true,
+                    error: None,
+                });
+            }
+            examined += 1;
+            // Count the row before the value decode. A bad value still costs a read.
             #[cfg(any(test, feature = "test-utils"))]
             note_data_root_row_read();
-            if rows.len() == limit {
-                return Ok((rows, last_start, true));
-            }
+            last_start = Some(start);
+            let Ok(point) = records::decode_data_root(value.as_ref()) else {
+                continue;
+            };
             rows.push(DataRootInfo {
                 start_offset: irys_types::RelativeChunkOffset(point.tx_start),
                 data_size: point.data_size,
                 data_root: DataRoot(H256(point.data_root)),
             });
-            last_start = Some(start);
         }
-        Ok((rows, last_start, false))
+        Ok(super::store::DataRootInfoPage {
+            rows,
+            last_start,
+            more: false,
+            error: None,
+        })
     }
 
     /// Extra data-commitment rows for one upload. The interval and the path are not written.
@@ -1393,6 +1427,24 @@ impl RocksSubmoduleStore {
                 .write_opt(batch, &write_opts(false, false))
                 .wrap_err("write data-root copies")?;
         }
+        Ok(())
+    }
+
+    /// One data-commitment value, including a value the decoder rejects.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_raw_data_root_value(
+        &self,
+        commitment: &DataCommitment,
+        start: u32,
+        value: &[u8],
+    ) -> eyre::Result<()> {
+        let _guard = self.lock_write();
+        let handle = cf_handle(&self.db, Cf::DataRoots)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&handle, records::data_root_key(commitment, start), value);
+        self.db
+            .write_opt(batch, &write_opts(false, false))
+            .wrap_err("write raw data-root value")?;
         Ok(())
     }
 

@@ -1407,12 +1407,24 @@ macro_rules! dispatch_index {
     }};
 }
 
+/// One page of data-commitment rows.
+///
+/// `more` is true when another row remains after `rows`. `error` is set when
+/// the iterator failed after those rows were decoded. The rows stay usable.
+#[derive(Debug)]
+pub struct DataRootInfoPage {
+    pub rows: Vec<DataRootInfo>,
+    pub last_start: Option<u32>,
+    pub more: bool,
+    pub error: Option<eyre::Report>,
+}
+
 fn mdbx_data_root_info_page(
     store: &MdbxSubmoduleStore,
     commitment: irys_types::DataCommitment,
     after: Option<u32>,
     limit: usize,
-) -> eyre::Result<(Vec<DataRootInfo>, Option<u32>, bool)> {
+) -> eyre::Result<DataRootInfoPage> {
     let limit = limit.max(1);
     let infos = store.view(|tx| tx.get_data_root_infos_for_commitment(commitment))?;
     let mut rows = infos.unwrap_or_default().0;
@@ -1424,17 +1436,32 @@ fn mdbx_data_root_info_page(
         let last_start = rows
             .last()
             .and_then(|info| u32::try_from(info.start_offset.0).ok());
-        return Ok((rows, last_start, false));
+        return Ok(DataRootInfoPage {
+            rows,
+            last_start,
+            more: false,
+            error: None,
+        });
     }
     // A negative tx start has no u32 cursor. Return the rest of the blob.
     let cursor = rows[..limit]
         .last()
         .and_then(|info| u32::try_from(info.start_offset.0).ok());
     let Some(cursor) = cursor else {
-        return Ok((rows, None, false));
+        return Ok(DataRootInfoPage {
+            rows,
+            last_start: None,
+            more: false,
+            error: None,
+        });
     };
     rows.truncate(limit);
-    Ok((rows, Some(cursor), true))
+    Ok(DataRootInfoPage {
+        rows,
+        last_start: Some(cursor),
+        more: true,
+        error: None,
+    })
 }
 
 impl SubmoduleIndex {
@@ -1547,15 +1574,15 @@ impl SubmoduleIndex {
     /// One page of data-commitment rows for `commitment`.
     ///
     /// RocksDB v1 reads the prefix in partition-start order and stops after
-    /// `limit` rows. `after` is the previous page's last start. The bool is
-    /// `true` when another row remains. MDBX stores one blob: this slices that
+    /// `limit` rows. `after` is the previous page's last start. `more` is
+    /// true when another row remains. MDBX stores one blob: this slices that
     /// list. A blob whose cursor cannot advance is returned whole.
     pub fn data_root_info_page(
         &self,
         commitment: irys_types::DataCommitment,
         after: Option<u32>,
         limit: usize,
-    ) -> eyre::Result<(Vec<DataRootInfo>, Option<u32>, bool)> {
+    ) -> eyre::Result<DataRootInfoPage> {
         match self {
             Self::Rocks(store) => store.data_root_info_page(&commitment, after, limit),
             Self::Mdbx(store) => mdbx_data_root_info_page(store, commitment, after, limit),
@@ -1576,6 +1603,20 @@ impl SubmoduleIndex {
             Self::Rocks(store) => {
                 store.insert_data_root_copies(commitment, data_root, data_size, starts)
             }
+        }
+    }
+
+    /// One data-commitment value, including a value the decoder rejects.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_raw_data_root_value(
+        &self,
+        commitment: &irys_types::DataCommitment,
+        start: u32,
+        value: &[u8],
+    ) -> eyre::Result<()> {
+        match self {
+            Self::Mdbx(_) => eyre::bail!("raw data-root values are a rocks prefix"),
+            Self::Rocks(store) => store.insert_raw_data_root_value(commitment, start, value),
         }
     }
 
