@@ -3514,11 +3514,12 @@ mod tests {
             Base64, BlockIndexItem, CombinedBlockHeader, ExecutionHeader, H256, IrysBlockHeader,
             NodeMode, PeerAddress, RethPeerInfo, hash_sha256,
         };
-        use std::io::{Read as _, Write as _};
+        use std::io::{ErrorKind, Read as _, Write as _};
         use std::net::TcpListener;
         use std::panic::AssertUnwindSafe;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::{self, TryRecvError};
         use std::time::Duration;
 
         #[derive(Clone, Copy, Debug)]
@@ -3607,43 +3608,91 @@ mod tests {
             }
         }
 
+        const REQUEST_LINE_LIMIT: usize = 8192;
+
+        /// Stops the accept loop when dropped.
+        struct ServeGuard(Option<mpsc::Sender<()>>);
+
+        impl Drop for ServeGuard {
+            fn drop(&mut self) {
+                if let Some(shutdown) = self.0.take() {
+                    let _ = shutdown.send(());
+                }
+            }
+        }
+
+        /// Read until the request line ends, the size bound, EOF, or the 2 s
+        /// read timeout. `partial_reads` counts reads that have not reached
+        /// the terminator yet.
+        fn read_request(stream: &mut std::net::TcpStream, partial_reads: &AtomicUsize) -> String {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 512];
+            while buf.len() < REQUEST_LINE_LIMIT && !buf.windows(2).any(|window| window == b"\r\n")
+            {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = REQUEST_LINE_LIMIT - buf.len();
+                        buf.extend_from_slice(&tmp[..n.min(room)]);
+                        if !buf.windows(2).any(|window| window == b"\r\n") {
+                            partial_reads.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
         /// Serves the block index and the header. A transaction route returns
-        /// 404 and counts the request.
+        /// 404 and counts the request. The listener stops when the guard drops.
         fn serve(
             index_json: String,
             block_json: String,
             tx_requests: Arc<AtomicUsize>,
-        ) -> std::net::SocketAddr {
+        ) -> (std::net::SocketAddr, ServeGuard, Arc<AtomicUsize>) {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind the mock peer");
+            listener.set_nonblocking(true).expect("nonblocking accept");
             let addr = listener.local_addr().expect("mock peer address");
+            let (shutdown_tx, shutdown_rx) = mpsc::channel();
+            let partial_reads = Arc::new(AtomicUsize::new(0));
+            let partial = Arc::clone(&partial_reads);
             std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else {
-                        continue;
-                    };
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = [0_u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let request = String::from_utf8_lossy(&buf[..n]);
-                    let line = request.lines().next().unwrap_or("");
-                    let (status, body) = if line.contains("/v1/tx/") {
-                        tx_requests.fetch_add(1, Ordering::SeqCst);
-                        ("404 Not Found", String::new())
-                    } else if line.contains("block-index") {
-                        ("200 OK", index_json.clone())
-                    } else if line.contains("/v1/block/") {
-                        ("200 OK", block_json.clone())
-                    } else {
-                        ("404 Not Found", String::new())
-                    };
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(response.as_bytes());
+                loop {
+                    match shutdown_rx.try_recv() {
+                        Ok(()) | Err(TryRecvError::Disconnected) => break,
+                        Err(TryRecvError::Empty) => {}
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let request = read_request(&mut stream, &partial);
+                            let line = request.lines().next().unwrap_or("");
+                            let (status, body) = if line.contains("/v1/tx/") {
+                                tx_requests.fetch_add(1, Ordering::SeqCst);
+                                ("404 Not Found", String::new())
+                            } else if line.contains("block-index") {
+                                ("200 OK", index_json.clone())
+                            } else if line.contains("/v1/block/") {
+                                ("200 OK", block_json.clone())
+                            } else {
+                                ("404 Not Found", String::new())
+                            };
+                            let response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
                 }
             });
-            addr
+            (addr, ServeGuard(Some(shutdown_tx)), partial_reads)
         }
 
         #[rstest::rstest]
@@ -3664,7 +3713,8 @@ mod tests {
             })
             .expect("block json");
             let tx_requests = Arc::new(AtomicUsize::new(0));
-            let peer = serve(index_json, block_json, Arc::clone(&tx_requests));
+            let (peer, _guard, _partial_reads) =
+                serve(index_json, block_json, Arc::clone(&tx_requests));
 
             let dir = TempDirBuilder::new().build();
             let mut node_config = NodeConfig::testing();
@@ -3696,6 +3746,43 @@ mod tests {
                 0,
                 "a rejected header must not request its transactions"
             );
+        }
+
+        /// A read that ends inside `/v1/block/` must wait for the rest of the
+        /// request line. Routing the first fragment returns 404.
+        #[test]
+        fn split_request_line_reaches_the_block_route() {
+            let body = r#"{"block":true}"#;
+            let (addr, _guard, partial_reads) = serve(
+                String::new(),
+                body.to_string(),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+            stream.set_nodelay(true).expect("nodelay");
+            stream.write_all(b"GET /v1/bl").expect("partial line");
+            let started = std::time::Instant::now();
+            while partial_reads.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "the server did not observe the partial line"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stream
+                .write_all(b"ock/abc HTTP/1.1\r\nHost: peer\r\n\r\n")
+                .expect("rest of the request line");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("read timeout");
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let response = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "a split request line still selects the block route, got {response}"
+            );
+            assert!(response.contains(body), "{response}");
         }
     }
 }
