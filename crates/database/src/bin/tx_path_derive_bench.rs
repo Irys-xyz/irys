@@ -77,10 +77,10 @@ baseline-stored offsets are partition offsets. derive-real offsets are ledger
 offsets. They name the same chunk only when the submodule stores that ledger
 from offset 0. Compare one stored read with one derive.
 
-A V6 stamp is the current stamp. It does not prove the tx-header bytes: an
-earlier V6 store can still contain prefix_hash before the fees. Read headers
-only when the store already uses the current layout. Populated schema V3, V4,
-or V5 is refused. A V5 store can also hold ingress proofs this binary rejects.
+A V7 stamp is the current stamp. It does not prove the tx-header bytes.
+Read headers only when the store already uses the current layout. Populated
+schema V3, V4, V5, or V6 is refused. A V6 store can still contain prefix_hash
+before the fees. A V5 store can also hold ingress proofs this binary rejects.
 A stamp older than V3 is refused. A read-only open does not migrate. On a copy:
   cp -a irys_consensus_data /tmp/irys_consensus_data.copy
   tx-path-derive-bench --db /tmp/irys_consensus_data.copy --migrate-copy --samples 1000
@@ -193,7 +193,7 @@ fn entry() -> eyre::Result<i32> {
 
 /// Text printed for a schema stamp once the offline header guard has decided.
 ///
-/// An accepted V3, V4, or V5 store has no header bytes this binary rejects.
+/// An accepted V3, V4, V5, or V6 store has no header bytes this binary rejects.
 /// The classifier still calls that stamp unreadable, so that text is not printed.
 fn schema_notice(version: Option<u32>, accepted: bool) -> Option<String> {
     let schema = tx_header_schema(version);
@@ -1443,7 +1443,7 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
     println!("prepared consensus {}", consensus.display());
     println!("prepared submodule {}", index_dir.display());
     println!(
-        "schema V6, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
+        "schema V7, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
     );
     println!(
         "stored tx paths for the 100-tx and 1000-tx publish blocks (partition offset = ledger offset)."
@@ -2011,7 +2011,12 @@ mod tests {
         }
         let refused = schema_notice(Some(3), false).expect("a refusal still names the stamp");
         assert!(refused.contains("not the current"), "{refused}");
-        let current = schema_notice(Some(6), true).expect("V6 still describes the stamp");
+        let empty_v6 = schema_notice(Some(6), true);
+        assert!(
+            empty_v6.is_none(),
+            "an accepted V6 store must not print a refusal: {empty_v6:?}"
+        );
+        let current = schema_notice(Some(7), true).expect("V7 still describes the stamp");
         assert!(current.contains("current stamp"), "{current}");
     }
 

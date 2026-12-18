@@ -89,13 +89,22 @@ pub enum DatabaseVersion {
     /// Transaction-bound ingress proofs and signer-bound chunk-root cache.
     ///
     /// Clears the incompatible cache-only ingress proof and compact-root rows.
-    /// Data roots and cached chunk bodies remain valid.
+    /// Data roots and cached chunk bodies remain valid. The data transaction
+    /// header at this version still stores `prefix_hash` before the fees.
     V6 = 6,
+
+    /// Data transaction header without `prefix_hash`.
+    ///
+    /// The header bytes change in JSON, the signing preimage, and Compact.
+    /// This binary does not rewrite a V6 header. A V6 database with any data
+    /// transaction is rejected. A V6 database with no data transaction is
+    /// stamped V7 only.
+    V7 = 7,
 }
 
 impl DatabaseVersion {
     /// The current schema version that this binary expects.
-    pub const CURRENT: Self = Self::V6;
+    pub const CURRENT: Self = Self::V7;
 
     /// Returns `Some(version)` if the raw value corresponds to a known variant,
     /// or `None` if the value was written by a newer binary.
@@ -108,6 +117,7 @@ impl DatabaseVersion {
             4 => Some(Self::V4),
             5 => Some(Self::V5),
             6 => Some(Self::V6),
+            7 => Some(Self::V7),
             _ => None,
         }
     }
