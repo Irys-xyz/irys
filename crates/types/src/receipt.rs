@@ -9,7 +9,7 @@
 use crate::{
     Base64, DataRoot, H256, IrysBlockHeader, TxRootError, string_u64, verify_tx_root_proof,
 };
-use irys_data_tree::{DataPath, Geometry, TxRootEntry, VerifyError};
+use irys_data_tree::{Geometry, TxRootEntry, VerifyError};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use thiserror::Error;
@@ -294,7 +294,7 @@ pub fn verify_chunk_range_proof(
         verified.data_size,
         chunk_start,
         count,
-        &DataPath::from_untrusted_bytes(proof.proof.0.clone()),
+        &proof.proof.0,
     )?;
     Ok(VerifiedChunkRoots {
         roots: roots
@@ -1459,5 +1459,58 @@ mod tests {
             "the path did not consume every sibling"
         );
         running
+    }
+
+    /// Counts allocations of at least 1 MiB while `COUNT_BIG_ALLOCS` is set.
+    struct BigAllocCounter;
+
+    static COUNT_BIG_ALLOCS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static BIG_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    unsafe impl std::alloc::GlobalAlloc for BigAllocCounter {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            if COUNT_BIG_ALLOCS.load(std::sync::atomic::Ordering::Relaxed)
+                && layout.size() >= 1_048_576
+            {
+                BIG_ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static BIG_ALLOC_COUNTER: BigAllocCounter = BigAllocCounter;
+
+    /// A one-chunk proof is 36 bytes (`be32` plus one chunk root). A 1 MiB proof
+    /// is rejected for that length, and the verifier does not copy it first.
+    #[test]
+    fn chunk_range_receipt_rejects_an_oversized_proof_without_copying_it() {
+        let tree = testing_tree(&tree_bytes(1, false));
+        let verified = verified_for(&tree);
+        let mut proof = chunk_proof(&tree, 0, 1);
+        assert_eq!(proof.proof.0.len(), 36);
+        proof.proof.0 = vec![0_u8; 1_048_576];
+        BIG_ALLOCS.store(0, std::sync::atomic::Ordering::Relaxed);
+        COUNT_BIG_ALLOCS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = verify_chunk_range_proof(&verified, &proof, 0, 1, &Geometry::TESTING);
+        COUNT_BIG_ALLOCS.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            BIG_ALLOCS.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the oversized proof was copied"
+        );
+        assert_eq!(
+            error,
+            Err(ChunkRangeProofError::InvalidProof(
+                VerifyError::InvalidProofLength {
+                    expected: 36,
+                    actual: 1_048_576,
+                }
+            ))
+        );
     }
 }

@@ -386,10 +386,11 @@ pub fn verify_chunk_root_range(
     data_size: u64,
     first_chunk: u32,
     chunk_count: u32,
-    part: &DataPath,
+    part: impl AsRef<[u8]>,
 ) -> Result<Vec<NodeHash>, VerifyError> {
     let range = ChunkRange::new(geometry, data_size, first_chunk, chunk_count)?;
-    open_chunk_root_range(geometry, commitment, data_size, range, part)
+    // Length is checked on the borrowed bytes before any root allocation.
+    open_chunk_root_range(geometry, commitment, data_size, range, part.as_ref())
 }
 
 pub(crate) fn open_chunk_root_range(
