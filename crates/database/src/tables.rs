@@ -23,7 +23,8 @@ use irys_types::{
 use irys_types::{
     CommitmentTransaction, CommitmentTransactionMetadata, CommitmentTransactionV1,
     CommitmentTransactionV2, DataTransactionHeader, DataTransactionHeaderV1,
-    DataTransactionMetadata, IrysBlockHeader, IrysBlockHeaderV1, Versioned as _,
+    DataTransactionMetadata, IrysBlockHeader, IrysBlockHeaderV1, PoaData, VDFLimiterInfo,
+    Versioned as _,
 };
 use reth_codecs::Compact;
 use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
@@ -206,10 +207,44 @@ impl_compression_for_compact!(
     CompactDataTxMetadata
 );
 
+/// Shortest well-formed compact row of either block-header version.
+///
+/// `from_compact` reads the version byte, the flag header, and then the fixed
+/// fields of a zero header before any list element. `U256` always occupies 32
+/// bytes. The signature always occupies 65. A shorter buffer panics. Both
+/// versions use this length: version 2 stores the same body.
+fn block_header_min_compact_len() -> usize {
+    const HASH: usize = 32;
+    const SIGNATURE: usize = 65;
+    const ADDRESS: usize = 20;
+    const WORD: usize = 32;
+    // An empty list is a single zero varint.
+    const EMPTY_LIST: usize = 1;
+    1 + IrysBlockHeaderV1::bitflag_encoded_bytes()
+        + HASH
+        + SIGNATURE
+        + WORD
+        + WORD
+        + HASH * 5
+        + WORD
+        + PoaData::bitflag_encoded_bytes()
+        + HASH
+        + ADDRESS
+        + WORD
+        + ADDRESS
+        + EMPTY_LIST * 2
+        + HASH
+        + VDFLimiterInfo::bitflag_encoded_bytes()
+        + HASH * 4
+        + EMPTY_LIST * 2
+        + WORD * 2
+        + WORD
+}
+
 impl CompactRowCheck for CompactIrysBlockHeader {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
         check_versioned_compact_row(buf, &[IrysBlockHeaderV1::VERSION, 2], |_| {
-            1 + IrysBlockHeaderV1::bitflag_encoded_bytes()
+            block_header_min_compact_len()
         })
     }
 }
@@ -784,7 +819,11 @@ mod compact_row_check_tests {
     }
 
     #[rstest]
-    #[case::block_header(row_case(CompactIrysBlockHeader::default(), 7, Some(0)))]
+    #[case::block_header(row_case(
+        CompactIrysBlockHeader::default(),
+        block_header_min_compact_len(),
+        Some(0)
+    ))]
     #[case::data_tx_header(row_case(CompactTxHeader::default(), 4, Some(0)))]
     #[case::commitment_v2(row_case(CompactCommitment::default(), 3, Some(0)))]
     #[case::cached_ingress_proof(row_case(CompactCachedIngressProof::default(), 27, Some(24)))]
@@ -978,6 +1017,28 @@ mod compact_row_check_tests {
         assert!(
             TxLeafBinding::decompress(&short).is_err(),
             "a u32 length still needs its own bytes plus both hashes"
+        );
+    }
+
+    /// A version 2 row shorter than the fixed fields is a decode error.
+    /// The flag header alone used to pass the length check and panic in the signature read.
+    #[test]
+    fn version_two_header_shorter_than_the_fixed_fields_is_a_decode_error() {
+        let row =
+            CompactIrysBlockHeader(IrysBlockHeader::V2(IrysBlockHeaderV1::default())).compress();
+        let min_len = block_header_min_compact_len();
+        assert_eq!(row.len(), min_len, "the minimum is a well-formed header");
+        assert!(CompactIrysBlockHeader::decompress(&row).is_ok());
+
+        let flag_min = 1 + IrysBlockHeaderV1::bitflag_encoded_bytes();
+        assert!(flag_min < min_len);
+        assert!(
+            CompactIrysBlockHeader::decompress(&row[..flag_min]).is_err(),
+            "the flag header is not a header"
+        );
+        assert!(
+            CompactIrysBlockHeader::decompress(&row[..min_len - 1]).is_err(),
+            "one byte under the fixed fields is a decode error"
         );
     }
 
