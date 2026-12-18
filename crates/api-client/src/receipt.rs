@@ -62,9 +62,10 @@ pub enum TrustedCanonicalBlock {
     Indexed { height: u64, anchor: TxRootAnchor },
     /// The block is canonical and not yet in the block index.
     ///
-    /// The header is boxed because a full block carries the PoA chunk.
+    /// Height is `header.height`. A second height field could disagree with
+    /// the header the signature check binds. The header is boxed because a
+    /// full block carries the PoA chunk.
     Live {
-        height: u64,
         header: Box<IrysBlockHeader>,
         previous_total_chunks: u64,
     },
@@ -218,6 +219,12 @@ impl IrysApiClient {
         let geometry = trust.geometry().await?;
         let verified = match canonical {
             TrustedCanonicalBlock::Indexed { anchor, .. } => {
+                if anchor.ledger_id != u32::from(ledger) {
+                    return Err(missing(eyre!(
+                        "trusted anchor ledger {} is not the requested {ledger} ledger",
+                        anchor.ledger_id
+                    )));
+                }
                 verify_tx_receipt_against_anchor(tx_id, &receipt, &anchor, &geometry)?
             }
             TrustedCanonicalBlock::Live {
@@ -465,7 +472,6 @@ impl TrustedChain for HttpTrustedChain {
         };
         ledger_total(&full_header, ledger)?;
         Ok(Some(TrustedCanonicalBlock::Live {
-            height: header.height,
             header: Box::new(full_header),
             previous_total_chunks,
         }))
@@ -739,6 +745,13 @@ mod tests {
     /// One indexed Submit inclusion. The anchor matches the receipt. Height is
     /// not final by itself; the scripted trust decides what finality it reports.
     fn indexed_submit(height: u64) -> (irys_types::TxReceipt, TrustedCanonicalBlock, Geometry) {
+        indexed_inclusion(DataLedger::Submit, height)
+    }
+
+    fn indexed_inclusion(
+        ledger: DataLedger,
+        height: u64,
+    ) -> (irys_types::TxReceipt, TrustedCanonicalBlock, Geometry) {
         let geometry = Geometry::MAINNET;
         let mut tx = irys_types::DataTransactionHeader::default();
         tx.id = H256::repeat_byte(0x01);
@@ -746,7 +759,7 @@ mod tests {
         tx.data_size = geometry.chunk_size();
         tx.prefix_size = 32;
         tx.metadata_format = 1;
-        let ledger_id = u32::from(DataLedger::Submit);
+        let ledger_id = u32::from(ledger);
         let (tx_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
             ledger_id,
             std::slice::from_ref(&tx),
@@ -930,6 +943,29 @@ mod tests {
             .await
             .expect("the block is still canonical");
         assert_eq!(got.status(), TxReceiptStatus::Final);
+    }
+
+    #[tokio::test]
+    async fn publish_anchor_does_not_satisfy_a_submit_request() {
+        // The anchor proof checks the receipt against the anchor ledger only.
+        // A Publish anchor must not pass a Submit request.
+        let (receipt, canonical, geometry) = indexed_inclusion(DataLedger::Publish, 8);
+        let trust = ScriptedTrust {
+            geometry,
+            block_hash: receipt.block_hash,
+            canonical,
+            trusted_block_hash: Some(receipt.block_hash),
+            trusted_status: TxReceiptStatus::Final,
+        };
+        let body = serde_json::to_vec(&receipt).expect("receipt json");
+        let addr = serve_json(body);
+        let result = IrysApiClient::default()
+            .fetch_verified_tx_receipt(addr, &trust, receipt.tx_id, DataLedger::Submit)
+            .await;
+        assert!(
+            matches!(result, Err(ReceiptClientError::MissingTrustedData(_))),
+            "Publish anchor used for Submit: {result:?}"
+        );
     }
 
     /// One trusted node. Headers agree on `header_hash`. The index child may
