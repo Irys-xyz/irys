@@ -1428,6 +1428,8 @@ fn mdbx_data_root_info_page(
     let limit = limit.max(1);
     let infos = store.view(|tx| tx.get_data_root_infos_for_commitment(commitment))?;
     let mut rows = infos.unwrap_or_default().0;
+    // The blob is insert order. The page cursor assumes start order.
+    rows.sort_by_key(|info| info.start_offset.0);
     if let Some(start) = after {
         let start = i32::try_from(start).unwrap_or(i32::MAX);
         rows.retain(|info| info.start_offset.0 > start);
@@ -2049,6 +2051,37 @@ mod tests {
             );
             Ok(())
         })
+    }
+
+    /// MDBX keeps the blob in insert order. A page still walks start order.
+    #[test]
+    fn mdbx_data_root_page_returns_the_smaller_start_first() -> eyre::Result<()> {
+        let dir = TempDirBuilder::new().prefix("data_root_page_order").build();
+        let store =
+            SubmoduleIndex::open_mdbx(dir.path().join("db"), DatabaseArguments::irys_testing()?)?;
+        let root = H256::repeat_byte(3);
+        let size = 32_u64;
+        let commitment = test_commitment(root, size);
+        let info = |start: i32| DataRootInfo {
+            start_offset: RelativeChunkOffset(start),
+            data_size: size,
+            data_root: DataRoot(root),
+        };
+        store.update(|tx| {
+            tx.set_data_root_infos_for_commitment(commitment, DataRootInfos(vec![info(7), info(2)]))
+        })?;
+
+        let first = store.data_root_info_page(commitment, None, 1)?;
+        assert_eq!(first.rows.len(), 1, "{first:?}");
+        assert_eq!(first.rows[0].start_offset.0, 2);
+        assert!(first.more);
+        assert!(first.error.is_none());
+        let cursor = first.last_start.expect("first page has a cursor");
+        let second = store.data_root_info_page(commitment, Some(cursor), 1)?;
+        assert_eq!(second.rows.len(), 1, "{second:?}");
+        assert_eq!(second.rows[0].start_offset.0, 7);
+        assert!(!second.more);
+        Ok(())
     }
 
     // MDBX-SUBMODULE-INDEX: delete the MDBX open in this helper. Keep the RocksDB call.
