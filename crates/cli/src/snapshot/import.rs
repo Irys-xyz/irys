@@ -3,7 +3,7 @@ use irys_database::reth_db::cursor::DbCursorRO as _;
 use irys_database::reth_db::mdbx::DatabaseArguments;
 use irys_database::reth_db::transaction::DbTx as _;
 use irys_database::reth_db::{Database as _, DatabaseEnv, DatabaseEnvKind};
-use irys_database::tables::IrysBlockHeaders;
+use irys_database::tables::{IrysBlockHeaders, IrysDataTxHeaders};
 use irys_reth_node_bridge::snapshot::RETH_DB_DIR;
 use reth_node_core::version::default_client_version;
 use std::collections::BTreeSet;
@@ -64,6 +64,10 @@ pub(crate) fn run_import(opts: ImportOpts) -> eyre::Result<()> {
     sanity_check_consensus_db(staging.path())?;
     sanity_check_reth_db(staging.path())?;
     sanity_check_cache_db(staging.path(), &extracted)?;
+    // Boot refuses a V5 or V6 store that holds data transaction headers. Check
+    // the staged stamp before purge or placement, including under --force. An
+    // older stamp with no such row still imports; startup can migrate it.
+    refuse_unbootable_staged_consensus(staging.path())?;
 
     std::fs::create_dir_all(&opts.data_dir)
         .with_context(|| format!("creating data dir {}", opts.data_dir.display()))?;
@@ -123,6 +127,73 @@ fn sanity_check_consensus_db(root: &Path) -> eyre::Result<()> {
     }
     drop(tx);
     drop(env);
+    Ok(())
+}
+
+/// Read-only consensus checks boot runs, against the staged snapshot.
+///
+/// The stamp is read first. A V5 or V6 stamp is refused when `IrysDataTxHeaders`
+/// holds any row, because those header bytes are not rewritten and a later boot
+/// would reject the store. A stamp the migration can still upgrade, such as a
+/// blocks-only V6 store, is left for startup.
+fn refuse_unbootable_staged_consensus(root: &Path) -> eyre::Result<()> {
+    let consensus_dir = root.join(IRYS_CONSENSUS_SUBDIR);
+    let env = DatabaseEnv::open(
+        &consensus_dir,
+        DatabaseEnvKind::RO,
+        DatabaseArguments::new(default_client_version())
+            .with_log_level(None)
+            .with_exclusive(Some(false)),
+    )
+    .with_context(|| {
+        format!(
+            "reading the staged consensus stamp at {}",
+            consensus_dir.display()
+        )
+    })?;
+    let mut tx = env
+        .tx()
+        .context("starting RO tx for the staged consensus stamp")?;
+    let raw = irys_database::database_schema_version(&mut tx)
+        .context("reading the staged consensus schema version")?;
+    let stored = match raw {
+        Some(raw) => Some(irys_types::DatabaseVersion::from_u32(raw).ok_or_else(|| {
+            eyre::eyre!(
+                "Consensus database schema version {} is newer than this binary supports \
+                 (version {}). Use the newer binary or restore from backup.",
+                raw,
+                irys_types::DatabaseVersion::CURRENT
+            )
+        })?),
+        None => None,
+    };
+    let has_data_transactions = tx.entries::<IrysDataTxHeaders>().with_context(|| {
+        format!(
+            "counting staged data transaction headers at {}",
+            consensus_dir.display()
+        )
+    })? != 0;
+    drop(tx);
+    drop(env);
+
+    if stored.is_none_or(|version| version < irys_types::DatabaseVersion::V5)
+        && has_data_transactions
+    {
+        return Err(
+            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeDataTreeV2
+                .into(),
+        );
+    }
+    if matches!(
+        stored,
+        Some(irys_types::DatabaseVersion::V5 | irys_types::DatabaseVersion::V6)
+    ) && has_data_transactions
+    {
+        return Err(
+            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+                .into(),
+        );
+    }
     Ok(())
 }
 

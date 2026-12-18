@@ -30,13 +30,17 @@ mod round_trip_tests {
     use irys_database::tables::{
         CacheTables, CachedDataRoots, ConsensusTables, IrysBlockHeaders, PeerListItems,
     };
-    use irys_database::{IrysDatabaseArgs as _, insert_peer_list_item, open_or_create_db};
+    use irys_database::{
+        IrysDatabaseArgs as _, insert_peer_list_item, insert_tx_header, open_or_create_db,
+        set_database_schema_version,
+    };
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::{
-        DataCommitment, IrysAddress, IrysBlockHeader, IrysPeerId, PeerAddress, PeerListItem,
-        PeerScore,
+        ConsensusConfig, DataCommitment, DataTransactionHeader, DatabaseVersion, IrysAddress,
+        IrysBlockHeader, IrysPeerId, PeerAddress, PeerListItem, PeerScore,
     };
     use reth_node_core::version::default_client_version;
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
     fn make_peer(byte: u8) -> (IrysPeerId, PeerListItem) {
@@ -133,6 +137,84 @@ mod round_trip_tests {
         std::fs::write(data_dir.join("reth/jwt.hex"), b"secret").expect("write jwt");
 
         block.block_hash
+    }
+
+    /// A V6 store. `with_data_tx` inserts one data transaction header row.
+    fn build_v6_source(data_dir: &Path, with_data_tx: bool) -> irys_types::H256 {
+        let irys_path = data_dir.join(IRYS_CONSENSUS_SUBDIR);
+        let irys_db = open_or_create_db(
+            &irys_path,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open irys db");
+        let mut block = IrysBlockHeader::new_mock_header();
+        block.block_hash.0[0] = 0x6E;
+        irys_db
+            .update(|tx| irys_database::insert_block_header(tx, &block))
+            .expect("insert outer")
+            .expect("insert inner");
+        irys_db
+            .update(|tx| {
+                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                if with_data_tx {
+                    insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
+                }
+                Ok::<(), eyre::Report>(())
+            })
+            .expect("stamp outer")
+            .expect("stamp inner");
+        drop(irys_db);
+
+        std::fs::write(data_dir.join(".irys_genesis.json"), b"{}").expect("write genesis");
+        let reth_db = data_dir.join("reth/db");
+        std::fs::create_dir_all(&reth_db).expect("mk reth db");
+        let env = DatabaseEnv::open(
+            &reth_db,
+            DatabaseEnvKind::RW,
+            DatabaseArguments::new(default_client_version())
+                .with_log_level(None)
+                .with_exclusive(Some(false)),
+        )
+        .expect("open reth rw");
+        env.update(|_tx| Ok::<(), eyre::Report>(()))
+            .expect("rw outer")
+            .expect("rw inner");
+        drop(env);
+        block.block_hash
+    }
+
+    fn file_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read dir") {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let rel = path.strip_prefix(root).expect("under root").to_path_buf();
+                    files.insert(rel, std::fs::read(&path).expect("read file"));
+                }
+            }
+        }
+        files
+    }
+
+    fn populated_target() -> (tempfile::TempDir, PathBuf) {
+        let keep = TempDirBuilder::new().build();
+        let target = keep.path().join("node");
+        std::fs::create_dir_all(target.join("storage_modules")).expect("mk storage");
+        std::fs::create_dir_all(target.join(IRYS_CONSENSUS_SUBDIR)).expect("mk consensus");
+        std::fs::write(target.join("storage_modules/keep_me"), b"untouched").expect("witness");
+        std::fs::write(target.join("notes.txt"), b"keep").expect("notes");
+        std::fs::write(
+            target.join(IRYS_CONSENSUS_SUBDIR).join("mdbx.dat"),
+            b"original-consensus",
+        )
+        .expect("original consensus");
+        (keep, target)
     }
 
     fn count_table<T: irys_database::reth_db::table::Table>(env: &DatabaseEnv) -> usize {
@@ -492,5 +574,68 @@ mod round_trip_tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("not empty"), "got: {err}");
+    }
+
+    #[test]
+    fn forced_import_of_v6_with_a_data_transaction_leaves_the_target_unchanged() {
+        let src_keep = TempDirBuilder::new().build();
+        let src_dir = src_keep.path().to_path_buf();
+        build_v6_source(&src_dir, true);
+        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
+
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(ImportOpts {
+            input: archive_path,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4242,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect_err("a V6 snapshot with a data transaction must be refused");
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+        assert_eq!(file_bytes(&target_dir), before);
+    }
+
+    #[test]
+    fn forced_import_of_blocks_only_v6_succeeds() {
+        let src_keep = TempDirBuilder::new().build();
+        let src_dir = src_keep.path().to_path_buf();
+        let block_hash = build_v6_source(&src_dir, false);
+        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
+
+        let (_target_keep, target_dir) = populated_target();
+        run_import(ImportOpts {
+            input: archive_path,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4242,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect("a blocks-only V6 snapshot can still be imported");
+
+        let imported = open_or_create_db(
+            target_dir.join(IRYS_CONSENSUS_SUBDIR),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open imported db");
+        assert_eq!(count_table::<IrysBlockHeaders>(&imported), 1);
+        let tx = imported.tx().expect("ro tx");
+        assert!(
+            tx.get::<IrysBlockHeaders>(block_hash)
+                .expect("read block")
+                .is_some()
+        );
+        let mut schema_tx = imported.tx().expect("schema tx");
+        assert_eq!(
+            irys_database::database_schema_version(&mut schema_tx).expect("schema"),
+            Some(u32::from(DatabaseVersion::V6))
+        );
     }
 }
