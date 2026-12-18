@@ -3,6 +3,7 @@
 use crate::utils::{IrysNodeTest, TimeMode};
 use irys_api_client::{ApiClient as _, ApiClientExt as _, IrysApiClient};
 use irys_chain::IrysNodeCtx;
+use irys_database::db::IrysDatabaseExt as _;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
     DataLedger, NodeConfig, TX_RECEIPT_GEOMETRY, TxRootAnchor, irys::IrysSigner, verify_tx_receipt,
@@ -204,5 +205,129 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
 
     peer.stop().await;
     genesis.stop().await;
+    Ok(())
+}
+
+fn unmigrated_receipt_config() -> NodeConfig {
+    NodeConfig::testing()
+        .with_consensus(|consensus| {
+            consensus.chunk_size = TX_RECEIPT_GEOMETRY.chunk_size();
+            consensus.segments_per_chunk = TX_RECEIPT_GEOMETRY.segments_per_chunk();
+            consensus.num_partitions_per_slot = irys_types::ReplicaCount::new(1);
+            consensus.num_chunks_in_partition = 8;
+            consensus.num_chunks_in_recall_range = 2;
+            consensus.entropy_packing_iterations = 1;
+            consensus.hardforks.frontier.number_of_ingress_proofs_total = 1;
+            consensus.hardforks.cascade = None;
+            consensus.match_fission_geometry();
+        })
+        .with_genesis_peer_discovery_timeout(1000)
+}
+
+fn ledger_total(header: &irys_types::IrysBlockHeader, ledger: DataLedger) -> eyre::Result<u64> {
+    header
+        .data_ledgers
+        .iter()
+        .find(|entry| entry.ledger_id == u32::from(ledger))
+        .map(|entry| entry.total_chunks)
+        .ok_or_else(|| eyre::eyre!("block {} has no {ledger:?} ledger", header.block_hash()))
+}
+
+/// A Submit receipt for a canonical block that has not migrated still verifies
+/// after the mempool copy of the header is gone.
+#[test_log::test(tokio::test)]
+async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() -> eyre::Result<()>
+{
+    initialize_tracing();
+    let mut config = unmigrated_receipt_config();
+    let user = IrysSigner::random_signer(&config.consensus_config());
+    config.fund_genesis_accounts(vec![&user]);
+
+    let node = IrysNodeTest::new_genesis(config)
+        .with_time_mode(TimeMode::Accelerated)
+        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
+        .await;
+
+    let data = vec![7_u8; 64];
+    let tx = node.create_signed_data_tx(&user, data).await?;
+    node.post_data_tx_raw(&tx.header).await;
+    let submit_block = wait_for_ledger_block(&node, tx.header.id, DataLedger::Submit).await?;
+    eyre::ensure!(
+        node.node_ctx
+            .block_index_guard
+            .read()
+            .get_item(submit_block.height)
+            .is_none(),
+        "inclusion block {} is already in the block index",
+        submit_block.height
+    );
+
+    node.node_ctx
+        .mempool_guard
+        .atomic_state()
+        .remove_valid_submit_ledger_tx(&tx.header.id)
+        .await;
+    let remaining = node
+        .node_ctx
+        .mempool_guard
+        .get_data_txs(&[tx.header.id])
+        .await?;
+    eyre::ensure!(
+        !remaining.contains_key(&tx.header.id),
+        "mempool still has the transaction header"
+    );
+    let stored = node
+        .node_ctx
+        .db
+        .view_eyre(|db_tx| irys_database::tx_header_by_txid(db_tx, &tx.header.id))?;
+    eyre::ensure!(
+        stored.is_none(),
+        "tx header is in the database before the block migrates"
+    );
+
+    let client = IrysApiClient::default();
+    let receipt = client
+        .get_tx_receipt(node.get_peer_addr(), tx.header.id, DataLedger::Submit)
+        .await?
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "Submit receipt is missing for an included transaction whose header is not in the mempool"
+            )
+        })?;
+    let previous_total = if submit_block.height == 0 {
+        0
+    } else {
+        let parent = node.get_block_by_hash(&submit_block.previous_block_hash)?;
+        ledger_total(&parent, DataLedger::Submit)?
+    };
+    let verified = verify_tx_receipt(
+        tx.header.id,
+        DataLedger::Submit,
+        &receipt,
+        &submit_block,
+        previous_total,
+    )?;
+    let ledger_entry = submit_block
+        .data_ledgers
+        .iter()
+        .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+        .ok_or_else(|| eyre::eyre!("inclusion block has no Submit ledger"))?;
+    assert_eq!(
+        verify_tx_receipt_against_anchor(
+            tx.header.id,
+            &receipt,
+            &TxRootAnchor {
+                block_hash: submit_block.block_hash(),
+                ledger_id: u32::from(DataLedger::Submit),
+                tx_root: ledger_entry.tx_root,
+                total_chunks: ledger_entry.total_chunks,
+                previous_total_chunks: previous_total,
+            },
+        )?,
+        verified
+    );
+    assert_eq!(verified.data_root, tx.header.data_root);
+
+    node.stop().await;
     Ok(())
 }
