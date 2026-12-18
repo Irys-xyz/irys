@@ -1585,12 +1585,12 @@ impl PeerListDataInner {
             .or_else(|| self.unstaked_peer_purgatory.peek(&peer_id))
             .is_some_and(|existing| existing.mining_address != mining_addr);
 
-        // The handshake does not prove the peer id, so a mining-key change
-        // does not keep this row's persistent status. The row returns to the
-        // persistent cache only when the new key is staked, on the same path
-        // as a new staked peer. Score promotion does not restore it. A
-        // same-key update keeps the cache it is in.
-        if mining_address_changed && was_persistent {
+        // The handshake does not prove the peer id. An unstaked mining-key
+        // change drops persistent status. A staked key stays in this cache:
+        // a push through purgatory would evict another row and then pop this
+        // one back. The demoted row returns only through a later stake.
+        // Score promotion does not restore it. A same-key update keeps its cache.
+        if mining_address_changed && was_persistent && !is_staked {
             if let Some(existing) = self.persistent_peers_cache.remove(&peer_id)
                 && let Some((evicted_id, evicted)) =
                     self.unstaked_peer_purgatory.push(peer_id, existing)
@@ -2921,6 +2921,79 @@ mod tests {
             !peer_list.read().pending_db_removals.contains(&peer_id),
             "the stake cancels the staged delete so flush keeps the row"
         );
+    }
+
+    /// A staked mining-key change updates the persistent row in place.
+    /// It must not push the row through a full purgatory and drop the
+    /// least recently used peer. An unstaked key change still takes that slot.
+    #[test]
+    fn staked_key_change_does_not_evict_a_purgatory_peer() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let oldest = filler_unstaked_peer(0);
+        let oldest_id = oldest.peer_id;
+        let oldest_mining = oldest.mining_address;
+        let oldest_api = oldest.address.api;
+        peer_list.add_or_update_peer(oldest, false);
+        for index in 1..UNSTAKED_PEER_PURGATORY_CAPACITY {
+            peer_list.add_or_update_peer(filler_unstaked_peer(index as u16), false);
+        }
+        assert_eq!(
+            peer_list
+                .read()
+                .unstaked_peer_purgatory
+                .peek_lru()
+                .map(|(id, _)| *id),
+            Some(oldest_id),
+            "the first filler is the least recently used purgatory row"
+        );
+
+        let (_old_mining, rotating_id, rotating) = create_test_peer(1);
+        peer_list.add_or_update_peer(rotating.clone(), true);
+        let new_mining = IrysAddress::from([9_u8; 20]);
+        let mut staked_update = rotating;
+        staked_update.mining_address = new_mining;
+        peer_list.add_or_update_peer(staked_update, true);
+
+        assert!(
+            peer_list.peer_by_id(&oldest_id).is_some(),
+            "a staked key change must not evict the least recently used purgatory peer"
+        );
+        assert_eq!(
+            peer_list
+                .peer_by_mining_address(&oldest_mining)
+                .map(|peer| peer.peer_id),
+            Some(oldest_id),
+            "the evicted peer's mining lookup must stay"
+        );
+        assert_eq!(
+            peer_list
+                .peer_by_api_address(oldest_api)
+                .map(|peer| peer.peer_id),
+            Some(oldest_id),
+            "the evicted peer's API lookup must stay"
+        );
+        assert!(peer_list.persistable_peers().contains_key(&rotating_id));
+        assert_eq!(
+            peer_list.peer_by_id(&rotating_id).unwrap().mining_address,
+            new_mining
+        );
+        assert_eq!(
+            peer_list.read().unstaked_peer_purgatory.len(),
+            UNSTAKED_PEER_PURGATORY_CAPACITY
+        );
+
+        let (_old_mining, demoted_id, demoted) = create_test_peer(2);
+        peer_list.add_or_update_peer(demoted.clone(), true);
+        let mut unstaked_update = demoted;
+        unstaked_update.mining_address = IrysAddress::from([8_u8; 20]);
+        peer_list.add_or_update_peer(unstaked_update, false);
+
+        assert!(
+            peer_list.peer_by_id(&oldest_id).is_none(),
+            "an unstaked key change still evicts the least recently used purgatory peer"
+        );
+        assert!(peer_list.temporary_peers().contains(&demoted_id));
     }
 
     /// An existing persistent row receives a handshake for a mining key that
