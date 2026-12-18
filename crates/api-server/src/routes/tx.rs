@@ -277,6 +277,22 @@ impl PathReadBarrier {
     }
 }
 
+/// Releases every waiter when dropped, including when a test unwinds.
+#[cfg(test)]
+struct ReleasePathReads(Arc<PathReadBarrier>);
+
+#[cfg(test)]
+impl Drop for ReleasePathReads {
+    fn drop(&mut self) {
+        self.0.release_all();
+    }
+}
+
+#[cfg(test)]
+fn release_path_reads_on_drop(barrier: &Arc<PathReadBarrier>) -> ReleasePathReads {
+    ReleasePathReads(Arc::clone(barrier))
+}
+
 #[cfg(test)]
 thread_local! {
     static RECEIPT_SOURCE_LOADS: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
@@ -2651,6 +2667,38 @@ mod tests {
         (status, body)
     }
 
+    #[test]
+    fn path_read_barrier_drop_guard_releases_a_waiter() {
+        let barrier = Arc::new(super::PathReadBarrier::new());
+        let waiting = Arc::clone(&barrier);
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let thread = std::thread::spawn(move || {
+            waiting.wait();
+            flag.store(true, Ordering::Release);
+        });
+        let entered = std::time::Instant::now();
+        while barrier.entered() == 0 {
+            if entered.elapsed() > std::time::Duration::from_secs(2) {
+                barrier.release_all();
+                let _ = thread.join();
+                panic!("waiter did not enter the barrier");
+            }
+            std::thread::yield_now();
+        }
+        drop(super::release_path_reads_on_drop(&barrier));
+        let released = std::time::Instant::now();
+        while !done.load(Ordering::Acquire) {
+            if released.elapsed() > std::time::Duration::from_secs(2) {
+                barrier.release_all();
+                let _ = thread.join();
+                panic!("drop guard did not release the waiter");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        thread.join().expect("waiter");
+    }
+
     async fn drive_until_path_reads_hold<F>(
         calls: &mut [std::pin::Pin<Box<F>>],
         barrier: &super::PathReadBarrier,
@@ -2709,6 +2757,7 @@ mod tests {
         let admission = Arc::clone(&stored.route.admission);
         let path_admission = Arc::clone(&stored.route.path_admission);
         let barrier = Arc::new(super::PathReadBarrier::new());
+        let _release = super::release_path_reads_on_drop(&barrier);
         let mut route = stored.route;
         route.path_hold = Some(Arc::clone(&barrier));
         let app = mount_receipt!(route);
@@ -2792,6 +2841,7 @@ mod tests {
 
         let stored = stored_range_tx(false);
         let barrier = Arc::new(super::PathReadBarrier::new());
+        let _release = super::release_path_reads_on_drop(&barrier);
         let finished = finished_flag();
         let mut route = stored.route;
         route.admission = one_receipt_permit();
@@ -2886,6 +2936,7 @@ mod tests {
         let stored = stored_range_tx(true);
         let db = stored.route.db.clone();
         let barrier = Arc::new(super::PathReadBarrier::new());
+        let _release = super::release_path_reads_on_drop(&barrier);
         let mut route = stored.route;
         route.path_hold = Some(Arc::clone(&barrier));
         let app = mount_receipt!(route);
