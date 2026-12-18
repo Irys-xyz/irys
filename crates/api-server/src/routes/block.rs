@@ -5,6 +5,7 @@ use actix_web::{
     web::{self, Json},
 };
 use irys_actors::block_tree_service;
+use irys_database::db::IrysDatabaseExt as _;
 use irys_types::ToBase58 as _;
 use irys_types::{CombinedBlockHeader, ExecutionHeader, H256};
 use reth::{providers::BlockReader as _, revm::primitives::alloy_primitives::TxHash};
@@ -55,21 +56,21 @@ pub async fn get_block(
             if let Some(hash) = in_block_tree {
                 break 'outer hash;
             }
-            let item = state
-                .block_index
-                .read()
-                .try_get_item(height)
+            // The height route needs the hash only. None is a missing row.
+            // A database error is not absence.
+            let hash = state
+                .db
+                .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, height))
                 .map_err(|error| {
                     tracing::error!("block index read failed at height {height}: {error}");
                     ApiError::Internal {
                         err: "DB error".to_string(),
                     }
                 })?;
-            item.ok_or(ApiError::ErrNoId {
+            hash.ok_or(ApiError::ErrNoId {
                 id: path.to_string(),
                 err: String::from("Invalid block height"),
-            })
-            .map(|block| block.block_hash)?
+            })?
         }
         BlockParam::Finalized | BlockParam::Pending => {
             return Err(ApiError::NotImplemented {

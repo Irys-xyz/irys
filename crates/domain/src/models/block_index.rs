@@ -113,19 +113,6 @@ impl BlockIndex {
             .ok()
     }
 
-    /// Fallible read of one height. `Ok(None)` means that height has no row.
-    /// A database error stays an error. [`Self::get_item`] hides both as `None`.
-    pub fn try_get_item(&self, block_height: u64) -> eyre::Result<Option<BlockIndexItem>> {
-        match self
-            .db
-            .view_eyre(|tx| block_index_item_by_height(tx, &block_height))
-        {
-            Ok(item) => Ok(Some(item)),
-            Err(error) if absent_index_height(&error) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Fallible variant of [`Self::get_latest_item`] that also returns the
     /// item's height. Both rows come from one read transaction. `Ok(None)`
     /// means the index is empty; a read error propagates.
@@ -669,15 +656,6 @@ fn load_index_from_file(file_path: &Path) -> eyre::Result<Vec<BlockIndexItem>> {
     Ok(block_index_items)
 }
 
-/// A missing migrated-hash row is absence. Any other read error is not.
-fn absent_index_height(error: &eyre::Report) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .to_string()
-            .starts_with("No block hash found at height ")
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::BlockIndex;
@@ -929,17 +907,32 @@ mod tests {
     }
 
     #[test]
-    fn try_get_item_reports_a_missing_height_as_absent() {
-        let missing = eyre::eyre!("No block hash found at height 4");
-        let db_error = eyre::eyre!("mdbx read failed");
-        assert!(super::absent_index_height(&missing));
-        assert!(!super::absent_index_height(&db_error));
-
+    fn block_index_hash_by_height_reports_a_missing_height_as_absent() {
+        // A missing migrated-hash row is None. A database error stays Err.
+        // Absence does not depend on the wording of the error.
         let (_empty_tmp, empty) = build_uniform_index(0);
-        assert_eq!(empty.try_get_item(0).expect("empty index read"), None);
+        assert_eq!(
+            empty
+                .db()
+                .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, 0))
+                .expect("empty index read"),
+            None
+        );
         let (_tmp, populated) = build_uniform_index(1);
-        assert!(populated.try_get_item(0).expect("height 0").is_some());
-        assert_eq!(populated.try_get_item(5).expect("missing height"), None);
+        assert!(
+            populated
+                .db()
+                .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, 0))
+                .expect("height 0")
+                .is_some()
+        );
+        assert_eq!(
+            populated
+                .db()
+                .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, 5))
+                .expect("missing height"),
+            None
+        );
     }
 
     /// Builds a `BlockIndex` where the Publish ledger is introduced at
