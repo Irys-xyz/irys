@@ -2837,7 +2837,10 @@ mod tests {
             admitted,
             "height 0 is genesis and keeps an uncapped commitment list"
         );
-        assert_eq!(hashed, 1, "a height 0 header still hashes its publish group");
+        assert_eq!(
+            hashed, 1,
+            "a height 0 header still hashes its publish group"
+        );
 
         let mut version_1 = mock_header();
         version_1.height = 0;
