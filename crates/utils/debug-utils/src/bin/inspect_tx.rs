@@ -66,9 +66,10 @@ fn main() -> eyre::Result<()> {
     println!("== db_path: {} ==\n", db_path.display());
 
     // 1. IrysDataTxHeaders[tx_id]
-    match tx_header_row_present(&tx, tx_id)? {
-        true => println!("[IrysDataTxHeaders] tx header EXISTS"),
-        false => println!("[IrysDataTxHeaders] tx header MISSING"),
+    if tx_header_row_present(&tx, tx_id)? {
+        println!("[IrysDataTxHeaders] tx header EXISTS");
+    } else {
+        println!("[IrysDataTxHeaders] tx header MISSING");
     }
 
     // 2. IrysDataTxMetadata[tx_id]
@@ -196,13 +197,13 @@ mod tests {
             typed.is_err(),
             "the fixture bytes must not decode as a current header: {typed:?}"
         );
-        assert_eq!(
+        assert!(
             tx_header_row_present(&read, tx_id).expect("existence does not decode"),
-            true
+            "the raw key is present"
         );
-        assert_eq!(
-            tx_header_row_present(&read, H256::repeat_byte(1)).expect("missing row"),
-            false
+        assert!(
+            !tx_header_row_present(&read, H256::repeat_byte(1)).expect("missing row"),
+            "an absent key is missing"
         );
     }
 }
