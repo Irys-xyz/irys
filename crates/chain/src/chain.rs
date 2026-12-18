@@ -3502,4 +3502,192 @@ mod tests {
             );
         }
     }
+
+    /// `fetch_genesis_from_trusted_peer` checks the header, then requests
+    /// commitment transactions. Moving that fetch above the checks requests a
+    /// transaction for a header the node is about to reject.
+    mod genesis_header_before_commitments {
+        use super::*;
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_testing_utils::{TempDirBuilder, mock_header_with_commitments};
+        use irys_types::{
+            Base64, BlockIndexItem, CombinedBlockHeader, ExecutionHeader, H256, IrysBlockHeader,
+            IrysSignature, NodeMode, PeerAddress, RethPeerInfo, hash_sha256,
+        };
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::panic::AssertUnwindSafe;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        #[derive(Clone, Copy, Debug)]
+        enum HeaderFault {
+            Version2,
+            BadV1Signature,
+            WrongPin,
+        }
+
+        fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+            if let Some(message) = payload.downcast_ref::<String>() {
+                return message.clone();
+            }
+            if let Some(message) = payload.downcast_ref::<&str>() {
+                return (*message).to_string();
+            }
+            "panic payload was not text".to_string()
+        }
+
+        fn system_tx_id() -> H256 {
+            H256::repeat_byte(0x11)
+        }
+
+        /// A signed header with one commitment id, and the pin the node expects.
+        fn header_and_pin(fault: HeaderFault) -> (IrysBlockHeader, H256) {
+            let mut header = mock_header_with_commitments(0, vec![system_tx_id()]);
+            match fault {
+                HeaderFault::Version2 => {
+                    header = match header {
+                        IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+                        IrysBlockHeader::V2(inner) => IrysBlockHeader::V2(inner),
+                    };
+                    let chunk = vec![0xA5; 32];
+                    header.chunk_hash = H256::from(hash_sha256(&chunk));
+                    header.poa.chunk = Some(Base64(chunk));
+                    header.test_sign();
+                    let pin = H256::repeat_byte(0xAB);
+                    assert_ne!(pin, header.block_hash, "the pin must miss this header");
+                    assert!(
+                        header.is_signature_and_poa_chunk_valid(
+                            &irys_types::ConsensusConfig::testing()
+                        ),
+                        "a later version check would still pass the signature"
+                    );
+                    (header, pin)
+                }
+                HeaderFault::BadV1Signature => {
+                    header.test_sign();
+                    let pin = header.block_hash;
+                    header.signature = IrysSignature::default();
+                    assert_eq!(header.block_hash, pin, "the pin still matches the hash");
+                    assert!(
+                        !header.is_signature_and_poa_chunk_valid(
+                            &irys_types::ConsensusConfig::testing()
+                        ),
+                        "the signature no longer recovers"
+                    );
+                    (header, pin)
+                }
+                HeaderFault::WrongPin => {
+                    header.test_sign();
+                    let pin = H256::repeat_byte(0xAB);
+                    assert_ne!(pin, header.block_hash);
+                    assert!(
+                        header.is_signature_valid(irys_types::ConsensusConfig::testing().chain_id),
+                        "the signature is valid, so only the pin rejects this header"
+                    );
+                    (header, pin)
+                }
+            }
+        }
+
+        fn expected_panic(fault: HeaderFault) -> &'static str {
+            match fault {
+                HeaderFault::Version2 => "genesis header must be version 1",
+                HeaderFault::BadV1Signature => "Invalid genesis block signature",
+                HeaderFault::WrongPin => "Genesis block hash mismatch",
+            }
+        }
+
+        /// Serves the block index and the header. A transaction route returns
+        /// 404 and counts the request.
+        fn serve(
+            index_json: String,
+            block_json: String,
+            tx_requests: Arc<AtomicUsize>,
+        ) -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind the mock peer");
+            let addr = listener.local_addr().expect("mock peer address");
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else {
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0_u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let line = request.lines().next().unwrap_or("");
+                    let (status, body) = if line.contains("/v1/tx/") {
+                        tx_requests.fetch_add(1, Ordering::SeqCst);
+                        ("404 Not Found", String::new())
+                    } else if line.contains("block-index") {
+                        ("200 OK", index_json.clone())
+                    } else if line.contains("/v1/block/") {
+                        ("200 OK", block_json.clone())
+                    } else {
+                        ("404 Not Found", String::new())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            addr
+        }
+
+        #[rstest::rstest]
+        #[case::version_2(HeaderFault::Version2)]
+        #[case::bad_v1_signature(HeaderFault::BadV1Signature)]
+        #[case::wrong_pin(HeaderFault::WrongPin)]
+        #[tokio::test]
+        async fn genesis_header_is_rejected_before_commitment_requests(#[case] fault: HeaderFault) {
+            let (header, pin) = header_and_pin(fault);
+            let index_json = serde_json::to_string(&vec![BlockIndexItem {
+                block_hash: header.block_hash,
+                ..BlockIndexItem::default()
+            }])
+            .expect("index json");
+            let block_json = serde_json::to_string(&CombinedBlockHeader {
+                irys: header,
+                execution: ExecutionHeader::default(),
+            })
+            .expect("block json");
+            let tx_requests = Arc::new(AtomicUsize::new(0));
+            let peer = serve(index_json, block_json, Arc::clone(&tx_requests));
+
+            let dir = TempDirBuilder::new().build();
+            let mut node_config = NodeConfig::testing();
+            node_config.base_directory = dir.path().to_path_buf();
+            node_config.node_mode = NodeMode::Miner;
+            node_config.trusted_peers = vec![PeerAddress {
+                api: peer,
+                gossip: peer,
+                execution: RethPeerInfo::default(),
+            }];
+            node_config.consensus.get_mut().expected_genesis_hash = Some(pin);
+            let (node_config, http_listener, gossip_listener) =
+                IrysNode::bind_listeners(node_config).expect("bind node listeners");
+            let node = IrysNode::new_with_listeners(node_config, http_listener, gossip_listener)
+                .expect("open the joining node");
+
+            let result = futures::FutureExt::catch_unwind(AssertUnwindSafe(
+                node.fetch_genesis_from_trusted_peer(pin),
+            ))
+            .await;
+            let text = panic_text(result.expect_err("a bad genesis header panics"));
+            assert!(
+                text.contains(expected_panic(fault)),
+                "expected {}, got {text}",
+                expected_panic(fault)
+            );
+            assert_eq!(
+                tx_requests.load(Ordering::SeqCst),
+                0,
+                "a rejected header must not request its transactions"
+            );
+        }
+    }
 }
