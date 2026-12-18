@@ -146,12 +146,23 @@ omits the transaction ID, the data root, the data size and the chain ID.
 signature = sign_prehash(tagged("irys/l1/header/v2/signature", block_hash))
 ```
 
+The signature is secp256k1 over that prehash. `r` and `s` are integers. `n`
+is the secp256k1 group order. A valid signature has `1 <= r < n` and
+`1 <= s <= floor(n/2)`.
+
 A reader does these steps:
 
 1. Calculate `block_hash` again from the header fields and the configured chain
    ID. Require it to equal the `block_hash` field.
-2. Recover the signer from `tagged("irys/l1/header/v2/signature", block_hash)`.
-   Require it to equal `miner_address`.
+2. Reject the signature when `r` or `s` is outside the range above. Leave a
+   high `s` unchanged. Do not replace it with `n - s` and do not flip the
+   parity bit. A recovery function that normalizes `s` before recovery accepts
+   a signature this rule rejects.
+3. Recover the signer from the prehash. Reject the header when recovery fails,
+   or when the recovered address differs from `miner_address`.
+
+The recovery-byte map under Ingress proofs selects the stored parity byte. It
+leaves `r` and `s` unchanged.
 
 ## Canonical form
 
