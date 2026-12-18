@@ -1143,6 +1143,80 @@ mod tests {
         );
     }
 
+    /// JSON decoding is the node path. Equivalent recovery bytes of a real
+    /// signature must recover the same signer and the same group hash. The
+    /// other parity's equivalents must agree with each other. Byte 2 is refused
+    /// by that same decoder.
+    #[test]
+    fn ingress_proof_json_keeps_equivalent_recovery_bytes() {
+        use crate::ToBase58 as _;
+
+        let consensus = crate::ConsensusConfig::testing();
+        let signer = crate::irys::IrysSigner::random_signer(&consensus);
+        let mut proof = crate::IngressProof::V2(crate::ingress::IngressProofV2 {
+            signature: Default::default(),
+            tx_id: H256::repeat_byte(1),
+            data_root: crate::DataRoot(H256::repeat_byte(2)),
+            data_size: 32,
+            chunk_start: 0,
+            chunk_end: 1,
+            ingress_root: IngressRoot(H256::repeat_byte(3)),
+            chain_id: consensus.chain_id,
+            anchor: H256::repeat_byte(4),
+        });
+        signer.sign_ingress_proof(&mut proof).unwrap();
+        let expected_signer = proof.recover_signer().unwrap();
+        assert_eq!(expected_signer, signer.address());
+        let expected_hash =
+            ingress_proofs_hash(&IngressProofsList(vec![vec![proof.to_block_proof()]]));
+
+        let json = serde_json::to_value(&proof).unwrap();
+        assert_eq!(json["version"], 2);
+        assert!(json["signature"].is_string());
+
+        let canonical = proof.signature.as_bytes();
+        let decode = |recovery: u8| -> crate::IngressProof {
+            let mut bytes = canonical;
+            bytes[64] = recovery;
+            let mut value = json.clone();
+            value["signature"] = serde_json::Value::String(bytes.as_slice().to_base58());
+            serde_json::from_value(value).unwrap_or_else(|err| panic!("recovery {recovery}: {err}"))
+        };
+        let signer_and_hash = |decoded: &crate::IngressProof| {
+            let signer = decoded.recover_signer().unwrap();
+            let hash =
+                ingress_proofs_hash(&IngressProofsList(vec![vec![decoded.to_block_proof()]]));
+            (signer, hash)
+        };
+
+        // 0 and 27 are even. 1 and 28 are odd. 35 is even and 36 is odd:
+        // 27 + ((v - 35) % 2).
+        let (same, other) = if canonical[64] == 27 {
+            ([0_u8, 27, 35], [1_u8, 28, 36])
+        } else {
+            assert_eq!(canonical[64], 28);
+            ([1_u8, 28, 36], [0_u8, 27, 35])
+        };
+        for recovery in same {
+            let (recovered, hash) = signer_and_hash(&decode(recovery));
+            assert_eq!(recovered, expected_signer, "recovery {recovery}");
+            assert_eq!(hash, expected_hash, "recovery {recovery}");
+        }
+        let other_decoded: Vec<_> = other.into_iter().map(decode).collect();
+        let first = signer_and_hash(&other_decoded[0]);
+        assert_ne!(first.0, expected_signer);
+        for decoded in &other_decoded[1..] {
+            assert_eq!(signer_and_hash(decoded), first);
+        }
+
+        let mut bytes = canonical;
+        bytes[64] = 2;
+        let mut rejected = json;
+        rejected["signature"] = serde_json::Value::String(bytes.as_slice().to_base58());
+        let err = serde_json::from_value::<crate::IngressProof>(rejected).unwrap_err();
+        assert!(err.to_string().contains("invalid parity: 2"), "{err}");
+    }
+
     #[test]
     #[should_panic(expected = "recovery byte must be 27 or 28, got 0")]
     fn vector_reader_rejects_recovery_byte_zero() {
