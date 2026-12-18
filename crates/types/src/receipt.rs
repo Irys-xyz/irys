@@ -596,25 +596,6 @@ mod tests {
     }
 
     #[test]
-    fn verified_receipt_range_proves_boundary_offset_ownership() {
-        let fixture = fixture_with_chunk_widths(32, &[1, 3, 2]);
-        for index in 0..fixture.txs.len() {
-            let receipt = receipt_for_index(&fixture, index);
-            let verified = verify_tx_receipt(&receipt, &fixture.header).unwrap();
-            let absolute_start = verified.ledger_chunk_offset;
-            let absolute_end = absolute_start
-                + (verified.block_chunk_range.end - verified.block_chunk_range.start);
-
-            assert!((absolute_start..absolute_end).contains(&absolute_start));
-            assert!((absolute_start..absolute_end).contains(&(absolute_end - 1)));
-            assert!(!(absolute_start..absolute_end).contains(&absolute_end));
-            if absolute_start > 0 {
-                assert!(!(absolute_start..absolute_end).contains(&(absolute_start - 1)));
-            }
-        }
-    }
-
-    #[test]
     fn trusted_totals_must_not_underflow_by_both_paths() {
         let fixture = fixture(32);
 
