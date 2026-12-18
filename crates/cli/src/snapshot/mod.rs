@@ -15,14 +15,14 @@ pub(crate) const BLOCK_INDEX_SUBDIR: &str = "block_index";
 pub(crate) const RETH_SUBDIR: &str = "reth";
 pub(crate) const GENESIS_FILE: &str = ".irys_genesis.json";
 pub(crate) const GENESIS_COMMITMENTS_FILE: &str = ".irys_genesis_commitments.json";
-pub(crate) const SUBMODULES_FILE: &str = "irys_submodules.toml";
+pub(crate) const SUBMODULES_FILE: &str = ".irys_submodules.toml";
 pub(crate) const STORAGE_MODULES_SUBDIR: &str = "storage_modules";
 
 #[cfg(test)]
 mod round_trip_tests {
     use super::export::{ExportOpts, run_export};
     use super::import::{ImportOpts, run_import};
-    use super::{IRYS_CACHE_SUBDIR, IRYS_CONSENSUS_SUBDIR};
+    use super::{IRYS_CACHE_SUBDIR, IRYS_CONSENSUS_SUBDIR, SUBMODULES_FILE};
     use irys_database::reth_db::cursor::DbCursorRO as _;
     use irys_database::reth_db::mdbx::DatabaseArguments;
     use irys_database::reth_db::transaction::{DbTx as _, DbTxMut as _};
@@ -415,9 +415,18 @@ mod round_trip_tests {
     }
 
     /// CDX-3: importing with `--force` against a data dir that still has the
-    /// previous tenant's `storage_modules/` and `irys_submodules.toml` must
+    /// previous tenant's `storage_modules/` and `.irys_submodules.toml` must
     /// remove those non-portable sidecars so the new consensus DB doesn't
     /// conflict with stale packing params on boot.
+    /// The purge must remove the file the node reads for its drive map.
+    #[test]
+    fn submodules_file_is_the_node_drive_map_file() {
+        assert_eq!(
+            SUBMODULES_FILE,
+            irys_config::submodules::SUBMODULES_CONFIG_FILE_NAME
+        );
+    }
+
     #[test]
     fn import_with_force_purges_stale_storage_modules() {
         let src_keep = TempDirBuilder::new().build();
@@ -432,7 +441,7 @@ mod round_trip_tests {
             b"# previous tenant",
         )
         .expect("write stale params");
-        std::fs::write(target_dir.join("irys_submodules.toml"), b"old = true")
+        std::fs::write(target_dir.join(SUBMODULES_FILE), b"old = true")
             .expect("write stale submodules");
         std::fs::create_dir_all(target_dir.join(IRYS_CACHE_SUBDIR)).expect("mk stale cache");
         std::fs::write(
@@ -460,8 +469,8 @@ mod round_trip_tests {
             "stale storage_modules/ must be purged under --force"
         );
         assert!(
-            !target_dir.join("irys_submodules.toml").exists(),
-            "stale irys_submodules.toml must be purged under --force"
+            !target_dir.join(SUBMODULES_FILE).exists(),
+            "stale .irys_submodules.toml must be purged under --force"
         );
         assert!(
             target_dir.join("irys_consensus_data/mdbx.dat").is_file(),

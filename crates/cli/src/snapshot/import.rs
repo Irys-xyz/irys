@@ -40,7 +40,7 @@ pub(crate) struct ImportOpts {
 /// 5. Sanity-open the staged consensus DB. A bad archive fails here and the
 ///    target is never touched.
 /// 6. Under `--force`, also purge node-local packing state that the snapshot
-///    intentionally omits (`storage_modules/`, `irys_submodules.toml`) — these
+///    intentionally omits (`storage_modules/`, `.irys_submodules.toml`) — these
 ///    are bound to the previous tenant's mining address and would conflict
 ///    with the new consensus DB on boot.
 /// 7. Place each manifest-declared file into the target.
