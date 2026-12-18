@@ -643,7 +643,7 @@ ingress_empty(S, 0)                 = d5f0b6ed01ddf2be8e2d2757d65f5db686892d26da
 | Multi-segment | option B. In one chunk, `m` = 1, 2, 4 and 64: each case is `m` segment proofs (the `h` in-chunk siblings each) and one shared chunk path. The full segment proof is those siblings concatenated with the chunk path, including when `C = 1`. An adjacent pair in one chunk. A pair in two chunks, which is two chunk proofs |
 | Negative | wrong `data_size` with the same `C` and with another `C`; `c ≥ C`; proof one hash too long and too short; empty proof for `C > 1`; chunk length ±1; one flipped bit per sibling; a zero-padded segment; `data_size = 0`; a valid proof shown at another index with different bytes; a 64 B segment equal to `l ‖ r`; a commitment re-derived from an unauthenticated pair (§6); a pinned sibling that is not `empty(ℓ)`, one at level 0 and one at a higher level, each under its malicious commitment; test geometry, `n = 20`, a hash other than `empty(0)` at leaf 3: segments 0 and 1 verify and segments 2 and 3 fail (§5); a chunk path and a segment proof with another chunk index, another chunk root, or a length that is a multiple of 32; `n = 96` chunk 2 shown as chunk 1 of `n' = 64` against the re-derived commitment (§6); `size_proof_wrong_size`: for `n` in {1, 8, 9, 32, 33, 112, 157}, test geometry, the honest rightmost chunk proof and rightmost segment proof of the `n'`-byte upload against the re-derived commitment for `n'`, for `n' = n − 1`, `n + 1`, the nearest size with another `C`, and the nearest segment boundary with the same `C`; `chunk_root_as_leaf`: a one-chunk proof against a commitment built from `R_0` instead of `chunk_leaf(0, R_0)`; `rightmost_segment_padding_slot`: `n = 20`, claimed `n' = 25` (`s' = 4`, `j = 3`, one byte), the honest siblings of position 3 and the re-derived commitment for 25, which fails because the honest leaf 3 is `leaf("")` |
 | Noted tree | positive trees with 0, 1, 2, 3, 5, and 8 leaves; first, middle, and last proofs for each applicable non-empty shape. The empty tree root is 32 zero bytes and has no proof. Negative cases use a wrong leaf index, a wrong leaf count that changes the path length, a wrong count with the same path shape (`N = 3` against `N = 4`), one bad note for each of rules a, b, and c in §13 (each against the count root of that mutated proof), one extra step, one missing step, `leaf_index >= leaf_count`, a non-zero root when the leaf count is 0, and a leaf count of `2^32` |
-| Transaction root | plain RFC 9162 trees with 0, 1, 2, 3, 5, 8, and 100 entries; first, middle, and last paths for each non-empty shape. The empty root is 32 zero bytes and has no path. Each path has its block-relative start, authenticated block total, and 32-byte siblings |
+| Transaction root | plain RFC 9162 trees with 0, 1, 2, 3, 5, 8, and 100 entries; first, middle, and last paths for each non-empty shape. The empty root is 32 zero bytes and has no path. Each path has its block-relative start, authenticated block total, and 32-byte siblings. Publish sizes sit above 2^32 and are not exact in binary64. One entry has a prefix above 2^32. One path is index 0 of `N = u32::MAX`, plus a flipped sibling and a short path. One honest tree gives its second entry another chunk size. Rejected paths: zero chunk size, zero data size, nonzero index-0 start, last end not equal to the block total, end past the block total, and a trusted offset that is not the path start. The reference decodes the 16-byte path header itself |
 
 ## 11. Decision log
 
@@ -950,7 +950,9 @@ The node ledger `tx_root` uses a plain RFC 9162 tree. It does not use the generi
 Let `N` be the transaction count. For entry `i`, let `width_i = ceil(data_size_i / chunk_size)`, `start_i` be the sum of earlier widths, and `end_i = start_i + width_i`. Geometry comes from trusted consensus configuration.
 
 ```
-entry_i = tagged_hash("irys/l1/tx-root/v2/tx-entry", current 85-byte message)
+entry_i = tagged_hash("irys/l1/tx-root/v2/tx-entry",
+    be32(ledger_id) ‖ tx_id ‖ data_root ‖ be64(data_size)
+      ‖ be64(prefix_size) ‖ u8(metadata_format))
 leaf_i = tagged_hash("irys/l1/tx-root/v2/leaf",
     entry_i ‖ be64(start_i) ‖ be64(end_i))
 tx_node(left, right) = tagged_hash("irys/l1/tx-root/v2/node", left ‖ right)
@@ -959,7 +961,7 @@ tx_root = tagged_hash("irys/l1/tx-root/v2/count",
         = 32 zero bytes                                 when N = 0
 ```
 
-The inner tree uses the RFC 9162 split rule from §13.1, with `tx_node` and no pivots. The count root binds both `N` and the sum of widths. The builder rejects `N > u32::MAX`, zero `chunk_size`, zero `data_size`, and arithmetic overflow.
+The inner tree uses the RFC 9162 split rule from §13.1, with `tx_node` and no pivots. The count root binds both `N` and the sum of widths. The builder rejects `N > u32::MAX`. On each entry it rejects zero `chunk_size`, zero `data_size`, and arithmetic overflow. An empty entry list has no geometry to check, so `chunk_size` 0 is accepted and the root is 32 zero bytes.
 
 A path is leaf to root:
 
@@ -971,11 +973,11 @@ Its exact length is `16 + 32 × depth(index, N)`. The verifier checks this lengt
 
 Receipt verification also requires the authenticated block total to equal `total_chunks - previous_total_chunks`, with checked subtraction. PoA validation applies the same rule with the trusted block ledger totals already available to it. Block validation still recomputes `total_chunks`, because the zero root does not bind a total.
 
-A plain proof does not prove that ranges in a root from an unvalidated block are ordered and non-overlapping. Internal offset boundaries are not committed in the path. Under a validated root, transaction ownership of ledger offset `X` is proved by checking `start <= X < end` in the returned range.
+A plain proof does not prove that ranges in a root from an unvalidated block are ordered and non-overlapping. Internal offset boundaries are not committed in the path. `[start, end)` is block-relative. Under a validated root, a transaction owns absolute ledger offset `X` when `X.checked_sub(previous_total)` succeeds and the result lies in `[start, end)`. Previous total 17 and range `[1, 4)` own ledger offsets `[18, 21)`.
 
 No fraud proof is defined for a malformed range layout. One can be added without a format change because each leaf binds `start` and `end`, and the count root binds `N` and `block_total_chunks`.
 
-`tx_root.json` contains the plain roots and paths. The spec-only reference in `tests/integration/spec_reference` derives them from this section and does not import the implementation.
+`tx_root.json` contains the plain roots and paths. The spec-only reference in `tests/integration/spec_reference` derives them from this section and does not import the implementation. It reads `be64(start)` and `be64(block_total_chunks)` from the path header. It does not take those integers from the JSON fields.
 
 ## 14. Capabilities against the v1 tree
 

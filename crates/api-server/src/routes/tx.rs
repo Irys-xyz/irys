@@ -11,22 +11,27 @@ use irys_actors::ingress_status::{
 };
 use irys_actors::{
     block_discovery::{get_commitment_tx_in_parallel, get_data_tx_in_parallel},
-    block_tree_service,
     mempool_service::{MempoolServiceMessage, TxIngressError},
 };
 use irys_database::{
-    canonical_header_at_height, canonical_submit_height, database, db::IrysDatabaseExt as _,
+    DatabaseProvider, block_header_by_hash, block_ledger_tx_headers, canonical_header_at_height,
+    canonical_promoted_height, canonical_submit_height, database, db::IrysDatabaseExt as _,
     tx_path_derive::build_tx_root_proof,
 };
-use irys_domain::EpochSnapshot;
+use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_finalized_height};
 use irys_types::{
     Base64, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
-    IrysBlockHeader, IrysTransactionResponse, TxReceipt, TxRootAnchor, UnixTimestamp,
-    option_u64_stringify, u64_stringify, verify_tx_receipt_against_anchor,
+    IrysBlockHeader, IrysTransactionResponse, SealedBlock, TxReceipt, TxReceiptStatus,
+    UnixTimestamp, data_tree::Geometry, option_u64_stringify, u64_stringify,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
+
+/// Receipt builds running at once. Each one walks the resident canonical
+/// chain and rebuilds a transaction tree on the blocking pool.
+pub const MAX_IN_FLIGHT_RECEIPT_QUERIES: usize = 8;
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,74 +61,87 @@ pub async fn get_tx_receipt(
     query: web::Query<TxReceiptQuery>,
 ) -> Result<Json<TxReceipt>, ApiError> {
     let tx_id = path.into_inner();
-    let query = query.into_inner();
-    let ledger = DataLedger::from(query.ledger);
-    let tx = lookup_data_tx_header(&state, tx_id).await?;
-    let receipt = build_tx_receipt(&state, ledger, &tx).await?;
+    let ledger = DataLedger::from(query.into_inner().ledger);
+    // Acquire before spawn. A full gate must not put another tree rebuild on
+    // the shared blocking pool.
+    let permit = admit_receipt_query(&state.receipt_query_admission)?;
+    let block_tree = state.block_tree.clone();
+    let db = state.db.clone();
+    let geometry = state.config.data_tree_geometry();
+    // MDBX reads and the tx-root rebuild block the thread. The Actix worker stays free.
+    let receipt = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        assemble_tx_receipt(&block_tree, &db, geometry, ledger, tx_id)
+    })
+    .await
+    .map_err(|error| ApiError::Internal {
+        err: format!("receipt build task failed: {error}"),
+    })??;
     Ok(Json(receipt))
 }
 
-async fn build_tx_receipt(
-    state: &web::Data<ApiState>,
+fn assemble_tx_receipt(
+    block_tree: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
+    geometry: Geometry,
     ledger: DataLedger,
-    tx: &DataTransactionHeader,
+    tx_id: H256,
 ) -> Result<TxReceipt, ApiError> {
-    let geometry = state.config.data_tree_geometry();
-    let inclusion =
-        canonical_receipt_block(state, ledger, tx.id)?.ok_or_else(|| ApiError::ErrNoId {
-            id: tx.id.to_string(),
-            err: format!("transaction is not included in the {ledger:?} ledger"),
-        })?;
-    let block = block_tree_service::get_block_header(
-        &state.block_tree,
-        &state.db,
-        inclusion.block_hash,
-        false,
-    )
-    .map_err(|error| ApiError::Internal {
-        err: format!("cannot load canonical inclusion block by hash: {error:#}"),
-    })?
-    .ok_or_else(|| ApiError::ErrNoId {
-        id: tx.id.to_string(),
-        err: format!(
-            "canonical inclusion block {} at height {} is not available",
-            inclusion.block_hash, inclusion.height
-        ),
+    // Captured before the inclusion lookup, so a block that becomes final
+    // during this request stays pending.
+    let finalized_height = stored_finalized_height(db).map_err(|error| ApiError::Internal {
+        err: format!("cannot read finalized height: {error:#}"),
     })?;
-    let ledger_entry = block
+    let source =
+        load_canonical_receipt_source(block_tree, db, ledger, tx_id)?.ok_or_else(|| {
+            ApiError::ErrNoId {
+                id: tx_id.to_string(),
+                err: format!("transaction is not included in the {ledger:?} ledger"),
+            }
+        })?;
+    let status = if source.header.height <= finalized_height {
+        TxReceiptStatus::Final
+    } else {
+        TxReceiptStatus::Pending
+    };
+    build_tx_receipt(geometry, ledger, tx_id, &source, status)
+}
+
+fn build_tx_receipt(
+    geometry: Geometry,
+    ledger: DataLedger,
+    tx_id: H256,
+    source: &CanonicalReceiptSource,
+    status: TxReceiptStatus,
+) -> Result<TxReceipt, ApiError> {
+    // The node builds the path with its own consensus geometry.
+
+    let leaf_index = source
+        .ledger_txs
+        .iter()
+        .position(|candidate| candidate.id == tx_id)
+        .ok_or_else(|| ApiError::Internal {
+            err: format!("transaction {tx_id} is not in the {ledger:?} receipt body"),
+        })?;
+    let tx = &source.ledger_txs[leaf_index];
+    let receipt_leaf_index = u32::try_from(leaf_index).map_err(|_| ApiError::Internal {
+        err: String::from("transaction position does not fit in a receipt"),
+    })?;
+    let receipt_leaf_count =
+        u32::try_from(source.ledger_txs.len()).map_err(|_| ApiError::Internal {
+            err: String::from("transaction count does not fit in a receipt"),
+        })?;
+    let ledger_entry = source
+        .header
         .data_ledgers
         .iter()
         .find(|entry| entry.ledger_id == u32::from(ledger))
         .ok_or_else(|| ApiError::Internal {
             err: format!("inclusion block has no {ledger:?} ledger"),
         })?;
-    let leaf_index = ledger_entry
-        .tx_ids
-        .iter()
-        .position(|tx_id| *tx_id == tx.id)
-        .ok_or_else(|| ApiError::ErrNoId {
-            id: tx.id.to_string(),
-            err: format!("transaction is not in the {ledger:?} inclusion block"),
-        })?;
-    let receipt_leaf_index = u32::try_from(leaf_index).map_err(|_| ApiError::Internal {
-        err: String::from("transaction position does not fit in a receipt"),
-    })?;
-    let receipt_leaf_count =
-        u32::try_from(ledger_entry.tx_ids.len()).map_err(|_| ApiError::Internal {
-            err: String::from("transaction count does not fit in a receipt"),
-        })?;
-    let headers = get_data_tx_in_parallel(
-        ledger_entry.tx_ids.iter().copied().collect(),
-        &state.mempool_guard,
-        &state.db,
-    )
-    .await
-    .map_err(|error| ApiError::Internal {
-        err: format!("cannot load inclusion block transaction headers: {error:#}"),
-    })?;
     let (tx_root, tx_proof) = build_tx_root_proof(
         ledger_entry.ledger_id,
-        &headers,
+        &source.ledger_txs,
         leaf_index,
         geometry.chunk_size(),
     )
@@ -135,12 +153,30 @@ async fn build_tx_receipt(
             err: String::from("rebuilt transaction root does not match the block header"),
         });
     }
-    let previous_total_chunks = receipt_previous_total_chunks(state, &block, ledger)?;
+    // `build_tx_root_proof` already checked this path. Bind its block total to
+    // the header's chunk growth without walking the path again.
+    let proved_block_total = proved_block_total(&tx_proof.proof)?;
+    let trusted_block_total = ledger_entry
+        .total_chunks
+        .checked_sub(source.previous_total_chunks)
+        .ok_or_else(|| ApiError::Internal {
+            err: format!(
+                "previous total {} exceeds ledger total {}",
+                source.previous_total_chunks, ledger_entry.total_chunks
+            ),
+        })?;
+    if proved_block_total != trusted_block_total {
+        return Err(ApiError::Internal {
+            err: format!(
+                "transaction path total {proved_block_total} does not match the block's chunk growth {trusted_block_total}"
+            ),
+        });
+    }
 
     let receipt = TxReceipt {
-        block_hash: block.block_hash(),
+        block_hash: source.header.block_hash(),
         ledger_id: u32::from(ledger),
-        tx_id: tx.id,
+        tx_id,
         leaf_index: receipt_leaf_index,
         leaf_count: receipt_leaf_count,
         data_root: tx.data_root,
@@ -148,149 +184,202 @@ async fn build_tx_receipt(
         prefix_size: tx.prefix_size,
         metadata_format: tx.metadata_format,
         tx_path: Base64(tx_proof.proof),
+        status,
     };
-    verify_tx_receipt_against_anchor(
-        &receipt,
-        &TxRootAnchor {
-            block_hash: block.block_hash(),
-            ledger_id: ledger_entry.ledger_id,
-            tx_root: ledger_entry.tx_root,
-            total_chunks: ledger_entry.total_chunks,
-            previous_total_chunks,
-        },
-        &geometry,
-    )
-    .map_err(|error| ApiError::Internal {
-        err: format!("built receipt failed verification: {error}"),
-    })?;
     Ok(receipt)
 }
 
-fn receipt_previous_total_chunks(
-    state: &ApiState,
-    block: &IrysBlockHeader,
-    ledger: DataLedger,
-) -> Result<u64, ApiError> {
-    if block.height == 0 {
-        return Ok(0);
-    }
-
-    let index = state.block_index.read();
-    let is_migrated = index
-        .get_item(block.height)
-        .is_some_and(|item| item.block_hash == block.block_hash());
-    if is_migrated {
-        let previous = index
-            .get_item(block.height - 1)
-            .ok_or_else(|| ApiError::Internal {
-                err: format!(
-                    "block index has no previous item at height {}",
-                    block.height - 1
-                ),
-            })?;
-        return previous
-            .ledgers
-            .iter()
-            .find(|entry| entry.ledger == ledger)
-            .map(|entry| entry.total_chunks)
-            .ok_or_else(|| ApiError::Internal {
-                err: format!("previous block index item has no {ledger:?} ledger"),
-            });
-    }
-
-    let previous = block_tree_service::get_block_header(
-        &state.block_tree,
-        &state.db,
-        block.previous_block_hash,
-        false,
-    )
-    .map_err(|error| ApiError::Internal {
-        err: format!("cannot load receipt parent by hash: {error:#}"),
-    })?
-    .ok_or_else(|| ApiError::Internal {
-        err: format!(
-            "parent block {} is not available",
-            block.previous_block_hash
-        ),
+/// The path header is `be64(start) || be64(block_total)`. The caller has
+/// already authenticated the path, so this only reads the total.
+fn proved_block_total(proof: &[u8]) -> Result<u64, ApiError> {
+    let bytes = proof.get(8..16).ok_or_else(|| ApiError::Internal {
+        err: String::from("transaction path is shorter than its block total"),
     })?;
-    previous
+    let mut total = [0_u8; 8];
+    total.copy_from_slice(bytes);
+    Ok(u64::from_be_bytes(total))
+}
+
+struct CanonicalReceiptSource {
+    header: Arc<IrysBlockHeader>,
+    ledger_txs: Vec<DataTransactionHeader>,
+    previous_total_chunks: u64,
+}
+
+enum PreviousTotal {
+    Known(u64),
+    Load(H256),
+}
+
+fn required_ledger_total(header: &IrysBlockHeader, ledger: DataLedger) -> eyre::Result<u64> {
+    header
         .data_ledgers
         .iter()
         .find(|entry| entry.ledger_id == u32::from(ledger))
         .map(|entry| entry.total_chunks)
-        .ok_or_else(|| ApiError::Internal {
-            err: format!("receipt parent has no {ledger:?} ledger"),
-        })
+        .ok_or_else(|| eyre::eyre!("block {} has no {ledger:?} ledger", header.block_hash()))
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CanonicalReceiptBlock {
-    height: u64,
-    block_hash: H256,
+fn admit_receipt_query(admission: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    Arc::clone(admission).try_acquire_owned().map_err(|_| {
+        ApiError::from((
+            "Too many receipt lookups in flight. Please try again later.",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ))
+    })
 }
 
-fn canonical_receipt_block(
-    state: &ApiState,
+fn receipt_internal(error: eyre::Report) -> ApiError {
+    ApiError::Internal {
+        err: format!("{error:#}"),
+    }
+}
+
+/// The live tree is the canonical chain. The depth cache drops older blocks
+/// while migration lags, so this walk follows parent hashes through every
+/// block the tree still holds. A database row counts only below that oldest
+/// resident block. A walk that still holds genesis does not read the
+/// database. The parent total is the ledger total of `previous_block_hash`,
+/// taken from the tree when the parent is still resident.
+fn load_canonical_receipt_source(
+    block_tree: &BlockTreeReadGuard,
+    db: &DatabaseProvider,
     ledger: DataLedger,
     tx_id: H256,
-) -> Result<Option<CanonicalReceiptBlock>, ApiError> {
-    let (tip_hash, tip_height, live_inclusion) = {
-        let tree = state.block_tree.read();
-        let (chain, _) = tree.get_canonical_chain();
-        let tip = chain.last().ok_or(ApiError::EmptyCanonicalChain)?;
-        let inclusion = chain.iter().rev().find_map(|entry| {
-            entry
-                .header()
+) -> Result<Option<CanonicalReceiptSource>, ApiError> {
+    let (oldest_height, live) = {
+        let tree = block_tree.read();
+        let mut cursor = tree.tip;
+        // Tip first. The parent of a hit is the next block in this walk when
+        // the tree still holds it.
+        let mut resident = Vec::new();
+        while let Some(sealed) = tree.get_sealed_block(&cursor) {
+            let header = sealed.header();
+            let next = header.previous_block_hash;
+            let height = header.height;
+            resident.push(sealed);
+            if height == 0 {
+                break;
+            }
+            cursor = next;
+        }
+        let oldest = resident.last().ok_or(ApiError::EmptyCanonicalChain)?;
+        let oldest_height = oldest.header().height;
+        let live = resident.iter().find_map(|sealed| {
+            let header = sealed.header();
+            let listed = header
                 .get_data_ledger_tx_ids_ordered(ledger)
-                .is_some_and(|tx_ids| tx_ids.contains(&tx_id))
-                .then_some(CanonicalReceiptBlock {
-                    height: entry.height(),
-                    block_hash: entry.block_hash(),
-                })
+                .is_some_and(|tx_ids| tx_ids.contains(&tx_id));
+            if !listed {
+                return None;
+            }
+            let previous = if header.height == 0 {
+                Ok(PreviousTotal::Known(0))
+            } else if let Some(parent) = resident
+                .iter()
+                .find(|candidate| candidate.header().block_hash() == header.previous_block_hash)
+            {
+                required_ledger_total(parent.header(), ledger).map(PreviousTotal::Known)
+            } else {
+                Ok(PreviousTotal::Load(header.previous_block_hash))
+            };
+            Some((Arc::clone(sealed), previous))
         });
-        (tip.block_hash(), tip.height(), inclusion)
+        (oldest_height, live)
     };
 
-    if live_inclusion.is_some() {
-        return Ok(live_inclusion);
+    if let Some((sealed, previous)) = live {
+        return live_receipt_source(db, ledger, tx_id, &sealed, previous);
     }
-
-    let migrated_height = match ledger {
-        DataLedger::Publish => ingress_status::canonical_promotion_height(
-            tx_id,
-            tip_hash,
-            tip_height,
-            &state.config,
-            &state.block_tree,
-            &state.db,
-        )
-        .map_err(|error| ApiError::Internal {
-            err: format!("canonical Publish lookup failed: {error:#}"),
-        })?,
-        DataLedger::Submit => state
-            .db
-            .view_eyre(|db_tx| canonical_submit_height(db_tx, &tx_id, tip_height))
-            .map_err(|error| ApiError::Internal {
-                err: format!("canonical Submit lookup failed: {error:#}"),
-            })?,
-        _ => None,
-    };
-    let Some(height) = migrated_height else {
+    if oldest_height == 0 {
         return Ok(None);
+    }
+    migrated_receipt_source(db, ledger, tx_id, oldest_height - 1)
+}
+
+fn live_receipt_source(
+    db: &DatabaseProvider,
+    ledger: DataLedger,
+    tx_id: H256,
+    sealed: &Arc<SealedBlock>,
+    previous: eyre::Result<PreviousTotal>,
+) -> Result<Option<CanonicalReceiptSource>, ApiError> {
+    let body = sealed.transactions().get_ledger_txs(ledger);
+    if !body.iter().any(|candidate| candidate.id == tx_id) {
+        return Err(ApiError::Internal {
+            err: format!(
+                "inclusion block {} lists {tx_id} in the {ledger:?} ledger but the block body does not",
+                sealed.header().block_hash()
+            ),
+        });
+    }
+    let previous_total_chunks = match previous.map_err(receipt_internal)? {
+        PreviousTotal::Known(total) => total,
+        PreviousTotal::Load(parent_hash) => {
+            let block_hash = sealed.header().block_hash();
+            db.view_eyre(|tx| {
+                let parent = block_header_by_hash(tx, &parent_hash, false)?.ok_or_else(|| {
+                    eyre::eyre!("parent {parent_hash} of block {block_hash} is missing")
+                })?;
+                required_ledger_total(&parent, ledger)
+            })
+            .map_err(receipt_internal)?
+        }
     };
-    let header = state
-        .db
-        .view_eyre(|db_tx| canonical_header_at_height(db_tx, height))
-        .map_err(|error| ApiError::Internal {
-            err: format!("cannot read canonical block at height {height}: {error:#}"),
-        })?
-        .ok_or_else(|| ApiError::Internal {
-            err: format!("canonical receipt lookup found height {height} without a block"),
-        })?;
-    Ok(Some(CanonicalReceiptBlock {
-        height,
-        block_hash: header.block_hash(),
+    Ok(Some(CanonicalReceiptSource {
+        header: Arc::clone(sealed.header()),
+        ledger_txs: body.to_vec(),
+        previous_total_chunks,
     }))
+}
+
+fn migrated_receipt_source(
+    db: &DatabaseProvider,
+    ledger: DataLedger,
+    tx_id: H256,
+    max_height: u64,
+) -> Result<Option<CanonicalReceiptSource>, ApiError> {
+    db.view_eyre(|tx| {
+        let height = match ledger {
+            DataLedger::Publish => canonical_promoted_height(tx, &tx_id, max_height)?,
+            DataLedger::Submit => canonical_submit_height(tx, &tx_id, max_height)?,
+            _ => return Ok(None),
+        };
+        let Some(height) = height else {
+            return Ok(None);
+        };
+        let header = canonical_header_at_height(tx, height)?.ok_or_else(|| {
+            eyre::eyre!("canonical receipt lookup found height {height} without a block")
+        })?;
+        let ledger_txs = block_ledger_tx_headers(tx, &header, ledger)?;
+        if !ledger_txs.iter().any(|candidate| candidate.id == tx_id) {
+            eyre::bail!(
+                "canonical {ledger:?} block {} lists {tx_id} but its ordered headers do not",
+                header.block_hash()
+            );
+        }
+        let previous_total_chunks = if header.height == 0 {
+            0
+        } else {
+            let parent =
+                block_header_by_hash(tx, &header.previous_block_hash, false)?.ok_or_else(|| {
+                    eyre::eyre!(
+                        "parent {} of block {} is missing",
+                        header.previous_block_hash,
+                        header.block_hash()
+                    )
+                })?;
+            required_ledger_total(&parent, ledger)?
+        };
+        Ok(Some(CanonicalReceiptSource {
+            header: Arc::new(header),
+            ledger_txs,
+            previous_total_chunks,
+        }))
+    })
+    .map_err(|error| ApiError::Internal {
+        err: format!("cannot read canonical receipt block: {error:#}"),
+    })
 }
 
 /// Handles the HTTP POST request for adding a transaction to the mempool.
@@ -1111,5 +1200,578 @@ mod tests {
         let past = UnixTimestamp::from_secs(now.as_secs().saturating_sub(10_000));
         let after_past = child_requirement_timestamp(past).expect("system clock");
         assert!(after_past.as_secs() > past.as_secs());
+    }
+
+    use irys_database::{
+        DatabaseProviderTestExt as _, insert_block_header, insert_block_index_items_for_block,
+        insert_tx_header, set_data_tx_included_height, set_data_tx_promoted_height,
+    };
+    use irys_domain::BlockTree;
+    use irys_testing_utils::IrysBlockHeaderTestExt as _;
+    use irys_testing_utils::TempDirBuilder;
+    use irys_types::{ConsensusConfig, H256List, U256};
+    use std::sync::RwLock;
+
+    fn open_db() -> (
+        irys_database::DatabaseProvider,
+        irys_testing_utils::tempfile::TempDir,
+    ) {
+        let tmp = TempDirBuilder::new().build();
+        let db =
+            irys_database::DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
+                .expect("test database");
+        (db, tmp)
+    }
+
+    fn signed_block(
+        height: u64,
+        previous_block_hash: H256,
+        ledger: DataLedger,
+        total_chunks: u64,
+        tx_ids: Vec<H256>,
+    ) -> IrysBlockHeader {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = height;
+        header.previous_block_hash = previous_block_hash;
+        header.cumulative_diff = U256::from(height.saturating_add(1));
+        let entry = header
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(ledger))
+            .expect("mock header has the ledger");
+        entry.total_chunks = total_chunks;
+        entry.tx_ids = H256List(tx_ids);
+        header.test_sign();
+        header
+    }
+
+    fn tree_at_height(height: u64) -> BlockTreeReadGuard {
+        let header = signed_block(height, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let tree = BlockTree::new(&header, ConsensusConfig::testing());
+        BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)))
+    }
+
+    fn store_canonical(db: &irys_database::DatabaseProvider, header: &IrysBlockHeader) {
+        db.update_eyre(|tx| {
+            insert_block_header(tx, header)?;
+            insert_block_index_items_for_block(tx, header)?;
+            Ok(())
+        })
+        .expect("canonical block write");
+    }
+
+    fn store_header(db: &irys_database::DatabaseProvider, header: &IrysBlockHeader) {
+        db.update_eyre(|tx| {
+            insert_block_header(tx, header)?;
+            Ok(())
+        })
+        .expect("header write");
+    }
+
+    fn store_submit_tx(db: &irys_database::DatabaseProvider, tx_id: H256, included_height: u64) {
+        let header = header(tx_id, H256::repeat_byte(0x22));
+        db.update_eyre(|tx| {
+            insert_tx_header(tx, &header)?;
+            set_data_tx_included_height(tx, &tx_id, included_height)?;
+            Ok(())
+        })
+        .expect("submit tx write");
+    }
+
+    fn store_publish_tx(db: &irys_database::DatabaseProvider, tx_id: H256, height: u64) {
+        let tx_header = header(tx_id, H256::repeat_byte(0x33));
+        db.update_eyre(|tx| {
+            insert_tx_header(tx, &tx_header)?;
+            set_data_tx_included_height(tx, &tx_id, height)?;
+            set_data_tx_promoted_height(tx, &tx_id, height)?;
+            Ok(())
+        })
+        .expect("publish tx write");
+    }
+
+    #[test]
+    fn stale_submit_row_at_the_live_tree_root_is_not_a_receipt_source() {
+        let (db, _tmp) = open_db();
+        let tx_id = H256::repeat_byte(0x11);
+        let parent = signed_block(9, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let inclusion = signed_block(10, parent.block_hash(), DataLedger::Submit, 4, vec![tx_id]);
+        store_canonical(&db, &parent);
+        store_canonical(&db, &inclusion);
+        store_submit_tx(&db, tx_id, 10);
+
+        let visible = db
+            .view_eyre(|tx| canonical_submit_height(tx, &tx_id, 10))
+            .expect("height read");
+        assert_eq!(
+            visible,
+            Some(10),
+            "the row is a real inclusion at the tip cap"
+        );
+
+        let tree = tree_at_height(10);
+        let found = super::load_canonical_receipt_source(&tree, &db, DataLedger::Submit, tx_id)
+            .expect("receipt source");
+        assert!(
+            found.is_none(),
+            "a database row at the live tree root is above the cap"
+        );
+    }
+
+    #[test]
+    fn genesis_tree_skips_a_database_row_at_height_zero() {
+        let (db, _tmp) = open_db();
+        let tx_id = H256::repeat_byte(0x44);
+        let inclusion = signed_block(0, H256::zero(), DataLedger::Submit, 4, vec![tx_id]);
+        store_canonical(&db, &inclusion);
+        store_submit_tx(&db, tx_id, 0);
+
+        let visible = db
+            .view_eyre(|tx| canonical_submit_height(tx, &tx_id, 0))
+            .expect("height read");
+        assert_eq!(visible, Some(0), "max_height 0 would accept the row");
+
+        let tree = tree_at_height(0);
+        let found = super::load_canonical_receipt_source(&tree, &db, DataLedger::Submit, tx_id)
+            .expect("receipt source");
+        assert!(
+            found.is_none(),
+            "a tree rooted at genesis does not read the database"
+        );
+    }
+
+    #[test]
+    fn stale_publish_row_at_the_live_tree_root_is_not_a_receipt_source() {
+        let (db, _tmp) = open_db();
+        let tx_id = H256::repeat_byte(0x55);
+        let parent = signed_block(9, H256::zero(), DataLedger::Publish, 0, Vec::new());
+        let inclusion = signed_block(10, parent.block_hash(), DataLedger::Publish, 4, vec![tx_id]);
+        store_canonical(&db, &parent);
+        store_canonical(&db, &inclusion);
+        store_publish_tx(&db, tx_id, 10);
+
+        let visible = db
+            .view_eyre(|tx| canonical_promoted_height(tx, &tx_id, 10))
+            .expect("height read");
+        assert_eq!(
+            visible,
+            Some(10),
+            "the row is a real promotion at the tip cap"
+        );
+
+        let tree = tree_at_height(10);
+        let found = super::load_canonical_receipt_source(&tree, &db, DataLedger::Publish, tx_id)
+            .expect("receipt source");
+        assert!(
+            found.is_none(),
+            "a Publish database row at the live tree root is above the cap"
+        );
+    }
+
+    #[test]
+    fn migrated_receipt_parent_total_comes_from_the_previous_block_hash() {
+        let (db, _tmp) = open_db();
+        let tx_id = H256::repeat_byte(0x66);
+        let parent = signed_block(8, H256::zero(), DataLedger::Submit, 17, Vec::new());
+        let decoy = signed_block(8, H256::zero(), DataLedger::Submit, 99, Vec::new());
+        let inclusion = signed_block(9, parent.block_hash(), DataLedger::Submit, 21, vec![tx_id]);
+        assert_ne!(parent.block_hash(), decoy.block_hash());
+        store_header(&db, &parent);
+        store_canonical(&db, &decoy);
+        store_canonical(&db, &inclusion);
+        store_submit_tx(&db, tx_id, 9);
+
+        let decoy_total = db
+            .view_eyre(|tx| {
+                let header = canonical_header_at_height(tx, 8)?
+                    .ok_or_else(|| eyre::eyre!("decoy missing"))?;
+                header
+                    .data_ledgers
+                    .iter()
+                    .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+                    .map(|entry| entry.total_chunks)
+                    .ok_or_else(|| eyre::eyre!("decoy has no Submit ledger"))
+            })
+            .expect("decoy read");
+        assert_eq!(decoy_total, 99);
+
+        let tree = tree_at_height(10);
+        let found = super::load_canonical_receipt_source(&tree, &db, DataLedger::Submit, tx_id)
+            .expect("receipt source")
+            .expect("inclusion at height 9 is inside the cap");
+        assert_eq!(found.header.block_hash(), inclusion.block_hash());
+        assert_eq!(found.previous_total_chunks, 17);
+        assert_eq!(found.ledger_txs.len(), 1);
+        assert_eq!(found.ledger_txs[0].id, tx_id);
+    }
+
+    #[test]
+    fn migrated_receipt_builds_from_the_blocking_path() {
+        let (db, _tmp) = open_db();
+        let tx_id = H256::repeat_byte(0x77);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_root: DataRoot(H256::repeat_byte(0x22)),
+                ledger_id: u32::from(DataLedger::Submit),
+                data_size: 32,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (tx_root, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut inclusion =
+            signed_block(1, parent.block_hash(), DataLedger::Submit, 1, vec![tx_id]);
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("submit ledger")
+            .tx_root = tx_root;
+        store_canonical(&db, &parent);
+        store_canonical(&db, &inclusion);
+        db.update_eyre(|tx| {
+            insert_tx_header(tx, &tx_header)?;
+            set_data_tx_included_height(tx, &tx_id, 1)?;
+            Ok(())
+        })
+        .expect("submit tx write");
+
+        let tree = tree_at_height(2);
+        let receipt =
+            super::assemble_tx_receipt(&tree, &db, Geometry::TESTING, DataLedger::Submit, tx_id)
+                .expect("receipt");
+        assert_eq!(receipt.status, TxReceiptStatus::Pending);
+        assert_eq!(receipt.data_size, 32);
+        assert_eq!(receipt.tx_id, tx_id);
+        assert!(!receipt.tx_path.0.is_empty());
+    }
+
+    #[test]
+    fn receipt_rejects_a_header_total_that_disagrees_with_the_path() {
+        let (db, _tmp) = open_db();
+        let tx_id = H256::repeat_byte(0x78);
+        let tx_header = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: tx_id,
+                data_root: DataRoot(H256::repeat_byte(0x22)),
+                ledger_id: u32::from(DataLedger::Submit),
+                data_size: 32,
+                ..Default::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let (tx_root, _) = build_tx_root_proof(
+            u32::from(DataLedger::Submit),
+            std::slice::from_ref(&tx_header),
+            0,
+            32,
+        )
+        .expect("one-chunk root");
+        let parent = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut inclusion =
+            signed_block(1, parent.block_hash(), DataLedger::Submit, 4, vec![tx_id]);
+        inclusion
+            .data_ledgers
+            .iter_mut()
+            .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
+            .expect("submit ledger")
+            .tx_root = tx_root;
+        store_canonical(&db, &parent);
+        store_canonical(&db, &inclusion);
+        db.update_eyre(|tx| {
+            insert_tx_header(tx, &tx_header)?;
+            set_data_tx_included_height(tx, &tx_id, 1)?;
+            Ok(())
+        })
+        .expect("submit tx write");
+
+        let tree = tree_at_height(2);
+        let error =
+            super::assemble_tx_receipt(&tree, &db, Geometry::TESTING, DataLedger::Submit, tx_id)
+                .expect_err("a header total of 4 is not the one-chunk path");
+        assert!(error.to_string().contains("chunk growth"), "got: {error}");
+    }
+
+    use irys_domain::{CommitmentSnapshot, EmaSnapshot};
+    use irys_types::{BlockTransactions, SealedBlock};
+
+    /// Chain 0..=5 with `block_tree_depth = 2`. The depth cache holds 3..=5.
+    /// Prune drops 0 and 1, so the tree still holds unmigrated block 2 while
+    /// the database holds only its parent. That is migration paused between
+    /// the index tip and the canonical tip.
+    struct LaggingReceiptChain {
+        tree: BlockTreeReadGuard,
+        db: irys_database::DatabaseProvider,
+        _tmp: irys_testing_utils::tempfile::TempDir,
+        below_cache: H256,
+        cache_root: H256,
+        parent_total: u64,
+        below_cache_total: u64,
+    }
+
+    fn lagging_receipt_chain() -> LaggingReceiptChain {
+        let (db, tmp) = open_db();
+        let below_cache = H256::repeat_byte(0xB2);
+        let cache_root_tx = H256::repeat_byte(0xB3);
+        const PARENT_TOTAL: u64 = 17;
+        const BELOW_CACHE_TOTAL: u64 = 21;
+
+        let mut config = ConsensusConfig::testing();
+        config.block_tree_depth = 2;
+        let genesis = signed_block(0, H256::zero(), DataLedger::Submit, 0, Vec::new());
+        let mut tree = BlockTree::new(&genesis, config);
+
+        let parent = chain_header(&genesis, 1, PARENT_TOTAL, Vec::new());
+        let below = chain_header(&parent, 2, BELOW_CACHE_TOTAL, vec![below_cache]);
+        let at_cache_root = chain_header(&below, 3, 25, vec![cache_root_tx]);
+        let height_4 = chain_header(&at_cache_root, 4, 25, Vec::new());
+        let tip = chain_header(&height_4, 5, 25, Vec::new());
+
+        for (header, tx_id) in [
+            (&parent, None),
+            (&below, Some(below_cache)),
+            (&at_cache_root, Some(cache_root_tx)),
+            (&height_4, None),
+            (&tip, None),
+        ] {
+            push_sealed(&mut tree, header, tx_id);
+        }
+        assert!(
+            tree.mark_tip(&tip.block_hash()).expect("mark tip"),
+            "the tip moves to height 5"
+        );
+        let cached_heights: Vec<u64> = tree
+            .get_canonical_chain()
+            .0
+            .iter()
+            .map(irys_domain::BlockTreeEntry::height)
+            .collect();
+        assert_eq!(
+            cached_heights,
+            vec![3, 4, 5],
+            "the depth cache drops block 2 while the tree still holds it"
+        );
+        assert!(tree.get_sealed_block(&below.block_hash()).is_some());
+
+        store_header(&db, &parent);
+        // Keep every block above the migrated parent. `prune` keeps
+        // `tip_height - depth`, so depth 3 leaves height 2 resident.
+        tree.prune(3);
+        assert!(
+            tree.get_sealed_block(&parent.block_hash()).is_none(),
+            "the migrated parent is no longer in the tree"
+        );
+        assert!(tree.get_sealed_block(&below.block_hash()).is_some());
+        let cached_after_prune: Vec<u64> = tree
+            .get_canonical_chain()
+            .0
+            .iter()
+            .map(irys_domain::BlockTreeEntry::height)
+            .collect();
+        assert_eq!(cached_after_prune, vec![3, 4, 5]);
+        let parent_in_db = db
+            .view_eyre(|tx| block_header_by_hash(tx, &below.block_hash(), false))
+            .expect("parent read");
+        assert!(
+            parent_in_db.is_none(),
+            "the unmigrated block is not in the database"
+        );
+
+        LaggingReceiptChain {
+            tree: BlockTreeReadGuard::new(Arc::new(RwLock::new(tree))),
+            db,
+            _tmp: tmp,
+            below_cache,
+            cache_root: cache_root_tx,
+            parent_total: PARENT_TOTAL,
+            below_cache_total: BELOW_CACHE_TOTAL,
+        }
+    }
+
+    fn chain_header(
+        previous: &IrysBlockHeader,
+        height: u64,
+        total_chunks: u64,
+        tx_ids: Vec<H256>,
+    ) -> IrysBlockHeader {
+        let mut header = signed_block(
+            height,
+            previous.block_hash(),
+            DataLedger::Submit,
+            total_chunks,
+            tx_ids,
+        );
+        header.solution_hash = H256::from_low_u64_be(height.saturating_add(1));
+        header.previous_cumulative_diff = previous.cumulative_diff;
+        header.test_sign();
+        header
+    }
+
+    fn push_sealed(tree: &mut BlockTree, block: &IrysBlockHeader, tx_id: Option<H256>) {
+        let mut data_txs = std::collections::HashMap::new();
+        if let Some(tx_id) = tx_id {
+            data_txs.insert(
+                DataLedger::Submit,
+                vec![header(tx_id, H256::repeat_byte(0x22))],
+            );
+        }
+        let sealed = Arc::new(SealedBlock::new_unchecked(
+            Arc::new(block.clone()),
+            BlockTransactions {
+                data_txs,
+                ..Default::default()
+            },
+        ));
+        tree.add_block(
+            &sealed,
+            Arc::new(CommitmentSnapshot::default()),
+            Arc::new(EpochSnapshot::default()),
+            EmaSnapshot::genesis(block),
+        )
+        .expect("add block");
+        tree.mark_block_as_validation_scheduled(&block.block_hash)
+            .expect("schedule validation");
+        tree.mark_block_as_valid(&block.block_hash)
+            .expect("mark valid");
+    }
+
+    #[test]
+    fn receipt_admission_sheds_when_full_and_recovers_on_release() {
+        let admission = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = super::admit_receipt_query(&admission).expect("first receipt is admitted");
+        let err = super::admit_receipt_query(&admission).expect_err("a full gate sheds");
+        assert_eq!(
+            actix_web::ResponseError::status_code(&err),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(held);
+        assert!(super::admit_receipt_query(&admission).is_ok());
+    }
+
+    #[test]
+    fn unmigrated_block_below_the_cache_is_a_receipt_source() {
+        let chain = lagging_receipt_chain();
+        let found = super::load_canonical_receipt_source(
+            &chain.tree,
+            &chain.db,
+            DataLedger::Submit,
+            chain.below_cache,
+        )
+        .expect("receipt source")
+        .expect("the block below the cache is still canonical");
+        assert_eq!(found.previous_total_chunks, chain.parent_total);
+        assert_eq!(found.ledger_txs[0].id, chain.below_cache);
+    }
+
+    #[test]
+    fn cache_root_parent_still_in_the_tree_supplies_the_previous_total() {
+        let chain = lagging_receipt_chain();
+        let found = super::load_canonical_receipt_source(
+            &chain.tree,
+            &chain.db,
+            DataLedger::Submit,
+            chain.cache_root,
+        )
+        .expect("the parent is in the tree, so a missing database row is not an error")
+        .expect("the cache-root block is canonical");
+        assert_eq!(found.previous_total_chunks, chain.below_cache_total);
+        assert_eq!(found.ledger_txs[0].id, chain.cache_root);
+    }
+
+    #[test]
+    fn database_row_at_the_oldest_resident_height_is_above_the_receipt_cap() {
+        let chain = lagging_receipt_chain();
+        let stale_tx = H256::repeat_byte(0xB4);
+        let stale_parent = signed_block(1, H256::zero(), DataLedger::Submit, 4, Vec::new());
+        let stale = signed_block(
+            2,
+            stale_parent.block_hash(),
+            DataLedger::Submit,
+            9,
+            vec![stale_tx],
+        );
+        store_header(&chain.db, &stale_parent);
+        store_canonical(&chain.db, &stale);
+        store_submit_tx(&chain.db, stale_tx, 2);
+        let visible = chain
+            .db
+            .view_eyre(|tx| canonical_submit_height(tx, &stale_tx, 2))
+            .expect("height read");
+        assert_eq!(
+            visible,
+            Some(2),
+            "the row is canonical at the cap used today"
+        );
+
+        let found = super::load_canonical_receipt_source(
+            &chain.tree,
+            &chain.db,
+            DataLedger::Submit,
+            stale_tx,
+        )
+        .expect("receipt source");
+        assert!(
+            found.is_none(),
+            "a database row at the oldest resident height is still in the tree"
+        );
+    }
+
+    #[test]
+    fn unknown_receipt_tx_is_not_found() {
+        let (db, _tmp) = open_db();
+        let tree = tree_at_height(0);
+        let err = super::assemble_tx_receipt(
+            &tree,
+            &db,
+            Geometry::TESTING,
+            DataLedger::Submit,
+            H256::repeat_byte(0x99),
+        )
+        .expect_err("unknown tx");
+        assert!(matches!(err, ApiError::ErrNoId { .. }), "{err}");
+        assert_eq!(
+            actix_web::ResponseError::status_code(&err),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[actix_web::test]
+    async fn receipt_query_rejects_an_unknown_ledger() {
+        use actix_web::dev::Service as _;
+
+        async fn ready(
+            _path: web::Path<H256>,
+            _query: web::Query<super::TxReceiptQuery>,
+        ) -> Result<Json<String>, ApiError> {
+            Ok(Json("ok".to_owned()))
+        }
+
+        let app = actix_web::test::init_service(actix_web::App::new().service(
+            web::scope(crate::API_VERSION).route("/tx/{tx_id}/receipt", web::get().to(ready)),
+        ))
+        .await;
+        let tx_id = serde_json::to_value(H256::repeat_byte(0x11))
+            .expect("tx id")
+            .as_str()
+            .expect("base58 tx id")
+            .to_owned();
+        let bad = actix_web::test::TestRequest::get()
+            .uri(&format!("/v1/tx/{tx_id}/receipt?ledger=nope"))
+            .to_request();
+        let bad = app.call(bad).await.expect("bad ledger request");
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        let good = actix_web::test::TestRequest::get()
+            .uri(&format!("/v1/tx/{tx_id}/receipt?ledger=submit"))
+            .to_request();
+        let good = app.call(good).await.expect("submit request");
+        assert_eq!(good.status(), StatusCode::OK);
     }
 }

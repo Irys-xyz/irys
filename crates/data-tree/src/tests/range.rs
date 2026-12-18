@@ -7,6 +7,9 @@ use super::{chunk_root_item, verify_chunk_root_range, verify_segment, verify_seg
 use crate::error::{ProofError, SizeError, VerifyError};
 use crate::geometry::SubtreeHeight;
 use crate::hash::{chunk_leaf, data_commitment, empty, leaf, node};
+use crate::range::{
+    boundary_hash_count, chunk_range_part_len, in_chunk_boundary_len, validate_segment_range,
+};
 use crate::shape::climb;
 use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, NodeHash};
 use crate::{
@@ -571,6 +574,49 @@ fn stored_chunk_paths_make_the_full_tree_proof_for_every_range() {
             }
         }
     }
+}
+
+#[test]
+fn a_full_interior_chunk_adds_no_boundary_sibling() {
+    assert_eq!(boundary_hash_count(0, 64, 64), 0);
+    assert_eq!(boundary_hash_count(0, 4, 4), 0);
+}
+
+#[test]
+fn large_range_hash_count_uses_the_endpoints_only() {
+    let geometry = Geometry::MAINNET;
+    // 5 TiB at the mainnet chunk size. Counting boundary siblings by walking
+    // every chunk would visit 20,971,520 interiors that add nothing. The v2
+    // part also carries one chunk-root item per covered chunk. That item list
+    // is the format. The boundary walk stays on the two ends.
+    let chunk_count: u32 = 20_971_520;
+    let data_size = u64::from(chunk_count) * geometry.chunk_size();
+    let segment_count = data_size / geometry.segment_size();
+    let first = 1_u64;
+    let count = segment_count - 2;
+    let range = validate_segment_range(&geometry, data_size, first, count).unwrap();
+    let width = geometry.segments_per_chunk();
+    let first_chunk = range.first_chunk(&geometry);
+    let last_chunk = range.last_chunk(&geometry);
+    let (first_start, first_end) = range.in_chunk(&geometry, first_chunk);
+    let (last_start, last_end) = range.in_chunk(&geometry, last_chunk);
+    let in_chunk_hashes = boundary_hash_count(first_start, first_end, width)
+        + boundary_hash_count(last_start, last_end, width);
+    assert_eq!(
+        in_chunk_boundary_len(&geometry, range),
+        in_chunk_hashes * HASH_SIZE
+    );
+    let chunk_boundary = boundary_hash_count(first_chunk, last_chunk + 1, chunk_count);
+    let chunks = range.chunks(&geometry);
+    let part = chunk_range_part_len(chunk_count, chunks).unwrap();
+    let items = usize::try_from(chunks.end - chunks.start).unwrap() * CHUNK_ROOT_ITEM_SIZE;
+    assert_eq!(part, items + chunk_boundary * HASH_SIZE);
+    assert!(last_chunk - first_chunk > 1_000_000);
+    assert!(
+        in_chunk_hashes + chunk_boundary < 128,
+        "a span of {chunk_count} chunks counted {} boundary siblings",
+        in_chunk_hashes + chunk_boundary
+    );
 }
 
 #[test]
