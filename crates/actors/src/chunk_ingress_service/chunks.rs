@@ -569,9 +569,9 @@ fn module_write_is_incomplete(result: &Result<ModuleWriteOutcome, ChunkIngressEr
 
 /// An in-flight, paused or partial module write is not remembered. A later
 /// send must still reach the module that did not take the chunk. A paused or
-/// partial write returns success: gossip and ingress proofs for copies that
-/// landed still run. A broken module index fails for every chunk, so an error
-/// here would stop that work for all data.
+/// partial write returns success. A broken index on every module returns an
+/// error and also drops the replay key. The caller still gossips a fresh
+/// cache commit: the body is already durable in the cache.
 async fn remember_after_module_writes(
     recent_valid_chunks: &RwLock<LruCache<ChunkKey, ()>>,
     recent_chunk: ChunkKey,
@@ -1264,42 +1264,48 @@ impl ChunkIngressServiceInner {
         if module_write_is_incomplete(&write_result) {
             self.recent_placed_chunks.write().await.pop(&chunk_key);
         }
-        remember_after_module_writes(&self.recent_valid_chunks, chunk_key, write_result)
-            .await
-            .map_err(|error| IngressFailure {
+        // A failed lookup drops the replay key and returns the error. A fresh
+        // cache commit still broadcasts and schedules once: the retry is a
+        // duplicate and must stay quiet.
+        let module_error =
+            remember_after_module_writes(&self.recent_valid_chunks, chunk_key, write_result)
+                .await
+                .err();
+
+        if fresh_cache_write {
+            // Gossip the chunk before moving onto ingress proof checks
+            let chunk_data_root = chunk.data_root;
+            let chunk_tx_offset = chunk.tx_offset;
+            let gossip_broadcast_message =
+                GossipBroadcastMessageV2::chunk(chunk, &geometry).with_chunk_mode(mode);
+
+            if let Err(error) = self
+                .service_senders
+                .gossip_broadcast
+                .send_traced(gossip_broadcast_message)
+            {
+                tracing::error!(
+                    "Failed to send gossip data for chunk data_root {:?} tx_offset {}: {:?}",
+                    chunk_data_root,
+                    chunk_tx_offset,
+                    error
+                );
+            }
+
+            // Leaf persistence is assignment-independent: any staked node that
+            // validates every chunk can produce the same proof it could before the
+            // compact-leaf refactor. Storage-module durability separately authorizes
+            // body reclamation; leaf presence alone is never an eviction fence.
+            self.schedule_ingress_proof_readiness_check(data_commitment)
+                .await;
+        }
+
+        if let Some(error) = module_error {
+            return Err(IngressFailure {
                 error,
                 body_committed: true,
-            })?;
-
-        if !fresh_cache_write {
-            return Ok(());
+            });
         }
-
-        // Gossip the chunk before moving onto ingress proof checks
-        let chunk_data_root = chunk.data_root;
-        let chunk_tx_offset = chunk.tx_offset;
-        let gossip_broadcast_message =
-            GossipBroadcastMessageV2::chunk(chunk, &geometry).with_chunk_mode(mode);
-
-        if let Err(error) = self
-            .service_senders
-            .gossip_broadcast
-            .send_traced(gossip_broadcast_message)
-        {
-            tracing::error!(
-                "Failed to send gossip data for chunk data_root {:?} tx_offset {}: {:?}",
-                chunk_data_root,
-                chunk_tx_offset,
-                error
-            );
-        }
-
-        // Leaf persistence is assignment-independent: any staked node that
-        // validates every chunk can produce the same proof it could before the
-        // compact-leaf refactor. Storage-module durability separately authorizes
-        // body reclamation; leaf presence alone is never an eviction fence.
-        self.schedule_ingress_proof_readiness_check(data_commitment)
-            .await;
 
         // Storage-module writes retain their normal batching/striping policy.
         Ok(())
@@ -10075,6 +10081,105 @@ mod tests {
         assert!(
             failed.is_data_chunk_durable_at(offset),
             "the duplicate still writes the module that missed the chunk"
+        );
+        inner.ingress_proof_readiness_scheduler.shutdown();
+        Ok(())
+    }
+
+    /// The only module's index read fails after the cache commits. That fresh
+    /// commit still broadcasts and schedules one proof check, then returns the
+    /// error with replay enabled. The resend is a duplicate: it fills the
+    /// recovered module and does not broadcast or schedule again.
+    #[tokio::test]
+    async fn fresh_cache_commit_broadcasts_once_when_its_only_module_lookup_fails(
+    ) -> eyre::Result<()> {
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-only-module-lookup-fails")
+            .build();
+        let chunk = valid_single_chunk(vec![9_u8; 32]);
+        let (mut inner, mut receivers, module) = ingress_inner_with_module(&tmp, &[&chunk]);
+        module.fail_data_root_index_reads(true);
+        inner.ingress_proof_readiness_scheduler = IngressProofReadinessScheduler::new();
+
+        let geometry = inner.config.data_tree_geometry();
+        let chunk_key = chunk.chunk_key(&geometry);
+        let commitment = chunk.data_commitment(&geometry);
+        let offset = PartitionChunkOffset::from(0);
+
+        let failure = inner
+            .ingest_chunk(
+                Arc::new(chunk.clone()),
+                PendingDrainRole::External,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect_err("the only module lookup fails");
+        assert!(matches!(
+            failure.error,
+            ChunkIngressError::Critical(CriticalChunkIngressError::DatabaseError)
+        ));
+        assert!(
+            failure.body_committed,
+            "the cache commit stands when the module lookup fails"
+        );
+        assert!(
+            !inner.recent_valid_chunks.read().await.contains(&chunk_key),
+            "replay stays enabled after the failed module lookup"
+        );
+        receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("the fresh cache commit is broadcast once");
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_err(),
+            "the fresh cache commit is broadcast once"
+        );
+        assert!(
+            inner
+                .ingress_proof_readiness_scheduler
+                .pending
+                .lock()
+                .expect("readiness pending set lock poisoned")
+                .contains(&commitment),
+            "the fresh cache commit schedules one proof check"
+        );
+
+        // Drop the first check so a second schedule is visible.
+        inner
+            .ingress_proof_readiness_scheduler
+            .remove_pending(commitment);
+        module.fail_data_root_index_reads(false);
+        inner
+            .ingest_chunk(
+                Arc::new(chunk),
+                PendingDrainRole::External,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .map_err(|failure| failure.error)?;
+        assert!(
+            receivers.gossip_broadcast.try_recv().is_err(),
+            "the duplicate stays quiet"
+        );
+        assert!(
+            !inner
+                .ingress_proof_readiness_scheduler
+                .pending
+                .lock()
+                .expect("readiness pending set lock poisoned")
+                .contains(&commitment),
+            "the duplicate does not schedule another proof check"
+        );
+        module.force_sync_pending_chunks()?;
+        assert!(
+            module.is_data_chunk_durable_at(offset),
+            "the resend fills the recovered module"
         );
         inner.ingress_proof_readiness_scheduler.shutdown();
         Ok(())
