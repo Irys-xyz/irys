@@ -282,25 +282,93 @@ impl HttpTrustedChain {
             .map(|block| block.irys))
     }
 
-    async fn index_item(&self, height: u64) -> Result<Option<BlockIndexItem>, ReceiptClientError> {
+    async fn index_range(
+        &self,
+        height: u64,
+        limit: usize,
+    ) -> Result<Vec<BlockIndexItem>, ReceiptClientError> {
         let query_height = usize::try_from(height).map_err(|_| {
             missing(eyre!(
                 "block height {height} does not fit in a block-index query"
             ))
         })?;
-        let items = self
-            .client
+        self.client
             .get_block_index(
                 self.peer,
                 BlockIndexQuery {
                     height: query_height,
-                    limit: 1,
+                    limit,
                 },
             )
             .await
-            .map_err(missing)?;
-        Ok(items.into_iter().next())
+            .map_err(missing)
     }
+
+    /// Parent and child are one index page, so a reorg cannot land between them.
+    ///
+    /// Height 0 has no parent, so it stays a single-item read. Fewer rows than
+    /// the page means this height is not indexed yet.
+    async fn index_lookup(
+        &self,
+        header: &IrysBlockHeader,
+        block_hash: H256,
+        ledger: DataLedger,
+    ) -> Result<IndexLookup, ReceiptClientError> {
+        if header.height == 0 {
+            let items = self.index_range(0, 1).await?;
+            let Some(item) = items.first() else {
+                return Ok(IndexLookup::Absent);
+            };
+            if item.block_hash != block_hash {
+                return Ok(IndexLookup::Conflict);
+            }
+            let entry = index_ledger(item, ledger)?;
+            return Ok(IndexLookup::Hit(TrustedCanonicalBlock::Indexed {
+                height: 0,
+                anchor: TxRootAnchor {
+                    block_hash: item.block_hash,
+                    ledger_id: u32::from(ledger),
+                    tx_root: entry.tx_root,
+                    total_chunks: entry.total_chunks,
+                    previous_total_chunks: 0,
+                },
+            }));
+        }
+
+        let items = self.index_range(header.height - 1, 2).await?;
+        if items.len() < 2 {
+            return Ok(IndexLookup::Absent);
+        }
+        let parent = &items[0];
+        let child = &items[1];
+        if child.block_hash != block_hash {
+            return Ok(IndexLookup::Conflict);
+        }
+        let entry = index_ledger(child, ledger)?;
+        let tx_root = entry.tx_root;
+        let total_chunks = entry.total_chunks;
+        let previous_total_chunks =
+            indexed_previous_total(parent, header.previous_block_hash, child.block_hash, ledger)?;
+        Ok(IndexLookup::Hit(TrustedCanonicalBlock::Indexed {
+            height: header.height,
+            anchor: TxRootAnchor {
+                block_hash: child.block_hash,
+                ledger_id: u32::from(ledger),
+                tx_root,
+                total_chunks,
+                previous_total_chunks,
+            },
+        }))
+    }
+}
+
+/// What the block index says about the header we already read.
+enum IndexLookup {
+    /// This height is not in the index yet. The live header path can run.
+    Absent,
+    /// The index has a row at this height, and it names another block.
+    Conflict,
+    Hit(TrustedCanonicalBlock),
 }
 
 #[async_trait::async_trait]
@@ -332,40 +400,12 @@ impl TrustedChain for HttpTrustedChain {
             return Ok(None);
         }
 
-        if let Some(item) = self.index_item(header.height).await?
-            && item.block_hash == block_hash
-        {
-            // Copy the anchor fields before the parent read. The index item
-            // borrow cannot cross that await.
-            let entry = index_ledger(&item, ledger)?;
-            let tx_root = entry.tx_root;
-            let total_chunks = entry.total_chunks;
-            let previous_total_chunks = if header.height == 0 {
-                0
-            } else {
-                let Some(parent) = self.index_item(header.height - 1).await? else {
-                    return Err(missing(eyre!(
-                        "trusted block index has no parent at height {}",
-                        header.height - 1
-                    )));
-                };
-                indexed_previous_total(
-                    &parent,
-                    header.previous_block_hash,
-                    item.block_hash,
-                    ledger,
-                )?
-            };
-            return Ok(Some(TrustedCanonicalBlock::Indexed {
-                height: header.height,
-                anchor: TxRootAnchor {
-                    block_hash: item.block_hash,
-                    ledger_id: u32::from(ledger),
-                    tx_root,
-                    total_chunks,
-                    previous_total_chunks,
-                },
-            }));
+        match self.index_lookup(&header, block_hash, ledger).await? {
+            IndexLookup::Hit(indexed) => return Ok(Some(indexed)),
+            // A different block already occupies this height. Do not verify
+            // the replaced header as if it were still live.
+            IndexLookup::Conflict => return Ok(None),
+            IndexLookup::Absent => {}
         }
 
         // A version 1 header signs the PoA chunk. The anchor path does not need it.
@@ -420,7 +460,7 @@ fn indexed_previous_total(
     inclusion_hash: H256,
     ledger: DataLedger,
 ) -> Result<u64, ReceiptClientError> {
-    // A clamped index range can repeat the inclusion block. That is not its parent.
+    // The parent row has to be the header's previous block, not the inclusion.
     if parent.block_hash != previous_block_hash || parent.block_hash == inclusion_hash {
         return Err(missing(eyre!(
             "trusted block index parent {} is not the previous block of {inclusion_hash}",
@@ -492,9 +532,11 @@ fn missing(error: eyre::Report) -> ReceiptClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use irys_types::CombinedBlockHeader;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn missing_predecessor_ledger_entry_has_total_zero() {
@@ -854,5 +896,272 @@ mod tests {
             .await
             .expect("the block is still canonical");
         assert_eq!(got.status, TxReceiptStatus::Final);
+    }
+
+    /// One trusted node. Headers agree on `header_hash`. The index child may
+    /// name a different hash: that is a conflict, not a live block.
+    struct IndexChain {
+        height: u64,
+        header_hash: H256,
+        previous_hash: H256,
+        index_child_hash: H256,
+        parent_total: u64,
+        child_total: u64,
+    }
+
+    fn serve_index_chain(chain: &IndexChain) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let child_header = chain_header_json(chain.height, chain.header_hash, chain.previous_hash);
+        let parent_header = chain_header_json(
+            chain.height.saturating_sub(1),
+            chain.previous_hash,
+            H256::repeat_byte(0x10),
+        );
+        let parent_item = chain_index_item(chain.previous_hash, chain.parent_total);
+        let child_item = chain_index_item(chain.index_child_hash, chain.child_total);
+        let height = chain.height;
+        let header_hash = chain.header_hash.to_string();
+        let previous_hash = chain.previous_hash.to_string();
+        serve_recorded(move |target| {
+            if target.contains("block-index") {
+                let asked_height = query_usize(target, "height");
+                let limit = query_usize(target, "limit");
+                let child_height = usize::try_from(height).expect("height fits");
+                let items: Vec<&BlockIndexItem> = match (asked_height, limit) {
+                    (Some(h), Some(1)) if h == child_height => vec![&child_item],
+                    (Some(h), Some(1)) if height > 0 && h + 1 == child_height => {
+                        vec![&parent_item]
+                    }
+                    (Some(h), Some(2)) if height > 0 && h + 1 == child_height => {
+                        vec![&parent_item, &child_item]
+                    }
+                    _ => vec![],
+                };
+                return (200, serde_json::to_vec(&items).expect("index json"));
+            }
+            if target.contains("/full") {
+                return (200, child_header.clone());
+            }
+            let segment = target
+                .split('?')
+                .next()
+                .unwrap_or(target)
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("");
+            if segment == height.to_string() || segment == header_hash {
+                return (200, child_header.clone());
+            }
+            if height > 0 && (segment == (height - 1).to_string() || segment == previous_hash) {
+                return (200, parent_header.clone());
+            }
+            (404, Vec::new())
+        })
+    }
+
+    fn chain_header_json(height: u64, block_hash: H256, previous: H256) -> Vec<u8> {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.height = height;
+        header.block_hash = block_hash;
+        header.previous_block_hash = previous;
+        serde_json::to_vec(&CombinedBlockHeader {
+            irys: header,
+            execution: Default::default(),
+        })
+        .expect("header json")
+    }
+
+    fn chain_index_item(block_hash: H256, total_chunks: u64) -> BlockIndexItem {
+        BlockIndexItem {
+            block_hash,
+            num_ledgers: 1,
+            ledgers: vec![LedgerIndexItem {
+                total_chunks,
+                tx_root: H256::repeat_byte(0x22),
+                ledger: DataLedger::Submit,
+            }],
+        }
+    }
+
+    fn query_usize(target: &str, key: &str) -> Option<usize> {
+        let (_, query) = target.split_once('?')?;
+        for pair in query.split('&') {
+            if let Some((name, value)) = pair.split_once('=')
+                && name == key
+            {
+                return value.parse().ok();
+            }
+        }
+        None
+    }
+
+    fn serve_recorded(
+        respond: impl Fn(&str) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&paths);
+        listener.set_nonblocking(true).expect("nonblocking");
+        std::thread::spawn(move || {
+            let mut last_activity = Instant::now();
+            let mut saw_request = false;
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        saw_request = true;
+                        last_activity = Instant::now();
+                        stream.set_nonblocking(false).ok();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .expect("timeout");
+                        let mut buf = Vec::new();
+                        let mut tmp = [0_u8; 2048];
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(count) => {
+                                    buf.extend_from_slice(&tmp[..count]);
+                                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(error)
+                                    if error.kind() == std::io::ErrorKind::WouldBlock
+                                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    break;
+                                }
+                                Err(error) => panic!("read request: {error}"),
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf);
+                        let target = text
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("")
+                            .to_string();
+                        recorded.lock().expect("paths").push(target.clone());
+                        let (status, body) = respond(&target);
+                        let reason = if status == 200 { "OK" } else { "ERR" };
+                        let header = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        stream.write_all(header.as_bytes()).expect("headers");
+                        stream.write_all(&body).expect("body");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if saw_request && last_activity.elapsed() > Duration::from_millis(300) {
+                            break;
+                        }
+                        if last_activity.elapsed() > Duration::from_secs(8) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                }
+            }
+        });
+        (addr, paths)
+    }
+
+    #[tokio::test]
+    async fn conflicting_index_row_is_not_a_live_block() {
+        // A different hash in the index row must not fall through to the live
+        // header. The old client requests /full and returns that header.
+        let chain = IndexChain {
+            height: 5,
+            header_hash: H256::repeat_byte(0x44),
+            previous_hash: H256::repeat_byte(0x11),
+            index_child_hash: H256::repeat_byte(0x55),
+            parent_total: 9,
+            child_total: 10,
+        };
+        let (addr, paths) = serve_index_chain(&chain);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust
+            .canonical_block(chain.header_hash, DataLedger::Submit)
+            .await;
+        let paths = paths.lock().expect("paths").clone();
+        assert!(
+            matches!(got, Ok(None)),
+            "index hash {:#x} is not the header: {got:?} paths {paths:?}",
+            chain.index_child_hash,
+        );
+        assert!(
+            paths.iter().all(|path| !path.contains("/full")),
+            "a conflicting index row must not fetch the live header: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_index_row_at_height_zero_is_not_a_live_block() {
+        let chain = IndexChain {
+            height: 0,
+            header_hash: H256::repeat_byte(0x44),
+            previous_hash: H256::repeat_byte(0x11),
+            index_child_hash: H256::repeat_byte(0x55),
+            parent_total: 0,
+            child_total: 1,
+        };
+        let (addr, paths) = serve_index_chain(&chain);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust
+            .canonical_block(chain.header_hash, DataLedger::Submit)
+            .await;
+        let paths = paths.lock().expect("paths").clone();
+        assert!(
+            matches!(got, Ok(None)),
+            "genesis index hash differs from the header: {got:?} paths {paths:?}",
+        );
+        assert!(
+            paths.iter().all(|path| !path.contains("/full")),
+            "a conflicting genesis index row must not fetch the live header: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_and_child_index_items_share_one_request() {
+        // Parent and child come from one window: height h-1, limit 2.
+        // Two limit=1 reads can observe different forks.
+        let chain = IndexChain {
+            height: 5,
+            header_hash: H256::repeat_byte(0x44),
+            previous_hash: H256::repeat_byte(0x11),
+            index_child_hash: H256::repeat_byte(0x44),
+            parent_total: 9,
+            child_total: 10,
+        };
+        let (addr, paths) = serve_index_chain(&chain);
+        let trust = HttpTrustedChain::new(IrysApiClient::default(), addr);
+        let got = trust
+            .canonical_block(chain.header_hash, DataLedger::Submit)
+            .await
+            .expect("canonical block");
+        let paths = paths.lock().expect("paths").clone();
+        let index_paths: Vec<_> = paths
+            .iter()
+            .filter(|path| path.contains("block-index"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            index_paths,
+            vec![format!("/v1/block-index?height=4&limit=2")],
+            "parent and child must share one index read, saw {paths:?}"
+        );
+        match got {
+            Some(TrustedCanonicalBlock::Indexed { height, anchor }) => {
+                assert_eq!(height, 5);
+                assert_eq!(anchor.block_hash, chain.header_hash);
+                assert_eq!(anchor.ledger_id, u32::from(DataLedger::Submit));
+                assert_eq!(anchor.tx_root, H256::repeat_byte(0x22));
+                assert_eq!(anchor.total_chunks, 10);
+                assert_eq!(anchor.previous_total_chunks, 9);
+            }
+            other => panic!("expected the indexed anchor, got {other:?}"),
+        }
     }
 }
