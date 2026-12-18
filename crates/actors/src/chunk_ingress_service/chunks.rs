@@ -478,8 +478,8 @@ fn enqueue_chunk_to_assigned_modules(
             });
         match enqueued {
             Ok(Some(BatchEnqueueItem::Queued(_))) => queued_any = true,
-            // Another writer took the placement after the offset check.
-            // `enqueue_ingress_batch` reports that as `NotQueued`, not as
+            // `NotQueued`: another writer took the placement after the offset
+            // check, or the chunk is already stored there. Neither case is
             // `Backpressure`.
             Ok(_) => in_flight = true,
             Err(WriteDataChunkError::WritesPaused) => paused = true,
