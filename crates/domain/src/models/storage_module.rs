@@ -181,7 +181,7 @@ fn refuse_old_placement(index: &SubmoduleIndex, geometry: &Geometry) -> eyre::Re
     };
     let recomputed = irys_types::data_tree::data_commitment(geometry, data_root, data_size);
     if recomputed != stored {
-        eyre::bail!("stored placement uses the old data-path format; reset the data");
+        eyre::bail!("stored placement uses the old data commitment format; reset the data");
     }
     Ok(())
 }
@@ -13678,7 +13678,7 @@ mod tests {
         fn expect_reset(result: Result<StorageModule, String>, case: &str) {
             let message = result.unwrap_err();
             assert!(
-                message.contains("old data-path format; reset the data"),
+                message.contains("old data commitment format; reset the data"),
                 "{case}: {message}"
             );
         }
