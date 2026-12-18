@@ -18,11 +18,11 @@ use irys_database::{
     canonical_promoted_height, canonical_submit_height, database, db::IrysDatabaseExt as _,
     tx_path_derive::build_tx_root_proof,
 };
-use irys_domain::{BlockTreeReadGuard, EpochSnapshot};
+use irys_domain::{BlockTreeReadGuard, EpochSnapshot, forkchoice_markers::stored_finalized_height};
 use irys_types::{
     Base64, CommitmentTransaction, DataLedger, DataRoot, DataTransactionHeader, H256,
     IrysBlockHeader, IrysTransactionResponse, SealedBlock, TX_RECEIPT_GEOMETRY, TxReceipt,
-    TxRootAnchor, UnixTimestamp, option_u64_stringify, u64_stringify,
+    TxReceiptStatus, TxRootAnchor, UnixTimestamp, option_u64_stringify, u64_stringify,
     verify_tx_receipt_against_anchor,
 };
 use serde::{Deserialize, Serialize};
@@ -58,12 +58,25 @@ pub async fn get_tx_receipt(
 ) -> Result<Json<TxReceipt>, ApiError> {
     let tx_id = path.into_inner();
     let ledger = DataLedger::from(query.into_inner().ledger);
+    // Captured before the inclusion lookup, so a block that becomes final
+    // during this request stays pending.
+    let finalized_height =
+        stored_finalized_height(&state.db).map_err(|error| ApiError::Internal {
+            err: format!("cannot read finalized height: {error:#}"),
+        })?;
     let source = load_canonical_receipt_source(&state.block_tree, &state.db, ledger, tx_id)?
         .ok_or_else(|| ApiError::ErrNoId {
             id: tx_id.to_string(),
             err: format!("transaction is not included in the {ledger:?} ledger"),
         })?;
-    Ok(Json(build_tx_receipt(&state, ledger, tx_id, &source)?))
+    let status = if source.header.height <= finalized_height {
+        TxReceiptStatus::Final
+    } else {
+        TxReceiptStatus::Pending
+    };
+    Ok(Json(build_tx_receipt(
+        &state, ledger, tx_id, &source, status,
+    )?))
 }
 
 fn build_tx_receipt(
@@ -71,6 +84,7 @@ fn build_tx_receipt(
     ledger: DataLedger,
     tx_id: H256,
     source: &CanonicalReceiptSource,
+    status: TxReceiptStatus,
 ) -> Result<TxReceipt, ApiError> {
     if state.config.data_tree_geometry() != TX_RECEIPT_GEOMETRY {
         return Err(ApiError::Internal {
@@ -127,6 +141,7 @@ fn build_tx_receipt(
         prefix_size: tx.prefix_size,
         metadata_format: tx.metadata_format,
         tx_path: Base64(tx_proof.proof),
+        status,
     };
     verify_tx_receipt_against_anchor(
         tx_id,
@@ -1304,12 +1319,12 @@ mod tests {
             .view_eyre(|tx| {
                 let header = canonical_header_at_height(tx, 8)?
                     .ok_or_else(|| eyre::eyre!("decoy missing"))?;
-                Ok(header
+                header
                     .data_ledgers
                     .iter()
                     .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
                     .map(|entry| entry.total_chunks)
-                    .ok_or_else(|| eyre::eyre!("decoy has no Submit ledger"))?)
+                    .ok_or_else(|| eyre::eyre!("decoy has no Submit ledger"))
             })
             .expect("decoy read");
         assert_eq!(decoy_total, 99);

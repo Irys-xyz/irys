@@ -226,6 +226,9 @@ The receipt has these fields:
 - `prefixSize`: The prefix size as a decimal JSON string.
 - `metadataFormat`: The metadata format as a JSON number.
 - `txPath`: The base64url, unpadded (no `=`) path bytes described above.
+- `status`: `final` or `pending`. The verifiers do not read this field. It is
+  the serving node's view, not part of the proof. To decide finality, check
+  the block against a chain that you trust.
 
 The header verifier does these steps in this order:
 

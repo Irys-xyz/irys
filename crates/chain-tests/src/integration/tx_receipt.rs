@@ -331,3 +331,75 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
     node.stop().await;
     Ok(())
 }
+
+/// A fresh inclusion is pending. The same receipt is final once the stored
+/// finalized height reaches that block. The proof does not depend on status.
+#[test_log::test(tokio::test)]
+async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
+    initialize_tracing();
+    let mut config = receipt_config();
+    config.consensus.get_mut().block_tree_depth = 3;
+    let user = IrysSigner::random_signer(&config.consensus_config());
+    config.fund_genesis_accounts(vec![&user]);
+
+    let node = IrysNodeTest::new_genesis(config)
+        .with_time_mode(TimeMode::Accelerated)
+        .start_and_wait_for_packing("GENESIS", WAIT_SECONDS)
+        .await;
+
+    let tx = node.create_signed_data_tx(&user, vec![7_u8; 64]).await?;
+    node.post_data_tx_raw(&tx.header).await;
+    let submit_block = wait_for_ledger_block(&node, tx.header.id, DataLedger::Submit).await?;
+    eyre::ensure!(
+        submit_block.height > 0,
+        "a genesis inclusion is already at the stored finalized height"
+    );
+
+    let client = IrysApiClient::default();
+    let pending = client
+        .get_tx_receipt(node.get_peer_addr(), tx.header.id, DataLedger::Submit)
+        .await?
+        .ok_or_else(|| eyre::eyre!("Submit receipt is missing for a fresh inclusion"))?;
+    assert_eq!(pending.status, irys_types::TxReceiptStatus::Pending);
+    // The parent leaves the block tree once finality prunes it. Read the total first.
+    let previous_total = if submit_block.height == 0 {
+        0
+    } else {
+        let parent = node.get_block_by_hash(&submit_block.previous_block_hash)?;
+        ledger_total(&parent, DataLedger::Submit)?
+    };
+
+    let mut finalized =
+        irys_domain::forkchoice_markers::stored_finalized_height(&node.node_ctx.db)?;
+    for _ in 0..20 {
+        if finalized >= submit_block.height {
+            break;
+        }
+        node.mine_blocks(1).await?;
+        finalized = irys_domain::forkchoice_markers::stored_finalized_height(&node.node_ctx.db)?;
+    }
+    eyre::ensure!(
+        finalized >= submit_block.height,
+        "stored finalized height {finalized} did not reach inclusion height {}",
+        submit_block.height
+    );
+
+    let final_receipt = client
+        .get_tx_receipt(node.get_peer_addr(), tx.header.id, DataLedger::Submit)
+        .await?
+        .ok_or_else(|| eyre::eyre!("Submit receipt is missing after finality"))?;
+    assert_eq!(final_receipt.status, irys_types::TxReceiptStatus::Final);
+    assert_eq!(final_receipt.block_hash, pending.block_hash);
+    assert_eq!(final_receipt.tx_path, pending.tx_path);
+
+    verify_tx_receipt(
+        tx.header.id,
+        DataLedger::Submit,
+        &final_receipt,
+        &submit_block,
+        previous_total,
+    )?;
+
+    node.stop().await;
+    Ok(())
+}

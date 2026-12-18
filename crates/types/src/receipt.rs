@@ -21,6 +21,16 @@ use thiserror::Error;
 /// protocol geometries.
 pub const TX_RECEIPT_GEOMETRY: Geometry = Geometry::MAINNET;
 
+/// The serving node's view of whether the inclusion block is final.
+///
+/// This value is not part of the proof. The verifiers do not read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TxReceiptStatus {
+    Final,
+    Pending,
+}
+
 /// Proof that one data transaction is in one block data ledger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +50,8 @@ pub struct TxReceipt {
     pub prefix_size: u64,
     pub metadata_format: u8,
     pub tx_path: Base64,
+    /// The serving node's view. Not part of the proof.
+    pub status: TxReceiptStatus,
 }
 
 /// Trusted block-index values for one block data ledger.
@@ -118,12 +130,14 @@ pub enum TxReceiptError {
 /// Verify a transaction receipt against a signed block header.
 ///
 /// `expected_tx_id` and `expected_ledger` are the transaction and ledger the
-/// caller asked for. This function does no I/O. The caller must make sure that
-/// `block_header` is on a chain that the caller trusts. Signature verification
-/// does not prove chain membership. A version 1 header must contain its signed
-/// PoA chunk. A version 2 header can have `poa.chunk = None` because its
-/// signing preimage does not contain the chunk. `trusted_previous_total_chunks`
-/// must come from the previous block's ledger entry in a trusted chain index.
+/// caller asked for. This function does no I/O and does not read
+/// `receipt.status`. Status is the serving node's view of finality. It is not
+/// part of the proof. The caller must make sure that `block_header` is on a
+/// chain that the caller trusts. Signature verification does not prove chain
+/// membership. A version 1 header must contain its signed PoA chunk. A version
+/// 2 header can have `poa.chunk = None` because its signing preimage does not
+/// contain the chunk. `trusted_previous_total_chunks` must come from the
+/// previous block's ledger entry in a trusted chain index.
 pub fn verify_tx_receipt(
     expected_tx_id: H256,
     expected_ledger: DataLedger,
@@ -196,9 +210,11 @@ pub fn verify_tx_receipt(
 /// Verify a transaction receipt against a trusted block-index anchor.
 ///
 /// `expected_tx_id` is the transaction the caller asked for. The anchor fixes
-/// the ledger. This function does no I/O. Every anchor field must come from a
-/// block index that the caller trusts, for example the caller's own synced
-/// node. No anchor field may come from the receipt.
+/// the ledger. This function does no I/O and does not read `receipt.status`.
+/// Status is the serving node's view of finality. It is not part of the proof.
+/// Every anchor field must come from a block index that the caller trusts, for
+/// example the caller's own synced node. No anchor field may come from the
+/// receipt.
 pub fn verify_tx_receipt_against_anchor(
     expected_tx_id: H256,
     receipt: &TxReceipt,
@@ -381,6 +397,7 @@ mod tests {
             prefix_size: txs[0].prefix_size,
             metadata_format: txs[0].metadata_format,
             tx_path: Base64(paths[0].clone()),
+            status: TxReceiptStatus::Pending,
         };
         Fixture {
             receipt,
@@ -931,7 +948,8 @@ mod tests {
     fn receipt_json_has_only_the_minimal_fields_and_encodings() {
         let fixture = fixture(32);
         let json = serde_json::to_value(&fixture.receipt).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 10);
+        assert_eq!(json.as_object().unwrap().len(), 11);
+        assert_eq!(json["status"], "pending");
         assert!(json["blockHash"].is_string());
         assert!(json["dataRoot"].is_string());
         assert!(json["txPath"].is_string());
@@ -941,6 +959,27 @@ mod tests {
         assert_eq!(json["leafCount"], 2);
         assert_eq!(json["dataSize"], fixture.receipt.data_size.to_string());
         assert_eq!(json["prefixSize"], "32");
+    }
+
+    #[test]
+    fn verifiers_ignore_receipt_status() {
+        let fixture = fixture(32);
+        let mut final_receipt = fixture.receipt.clone();
+        final_receipt.status = TxReceiptStatus::Final;
+        assert_eq!(
+            serde_json::to_value(&final_receipt).unwrap()["status"],
+            "final"
+        );
+        assert_ne!(fixture.receipt.status, final_receipt.status);
+        assert_eq!(
+            verify_tx_receipt(&fixture.receipt, &fixture.header).unwrap(),
+            verify_tx_receipt(&final_receipt, &fixture.header).unwrap()
+        );
+        let trusted = anchor(&fixture);
+        assert_eq!(
+            verify_against_anchor(&fixture.receipt, &trusted).unwrap(),
+            verify_against_anchor(&final_receipt, &trusted).unwrap()
+        );
     }
 
     #[test]

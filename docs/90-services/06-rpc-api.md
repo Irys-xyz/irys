@@ -202,6 +202,11 @@ The response fields are:
   The leaf fields are in the `u32` range.
 - `dataSize` and `prefixSize`: Decimal JSON strings.
 - `txPath`: A Base64url, unpadded (no `=`), string.
+- `status`: `final` or `pending`. This is the serving node's view of whether
+  the inclusion height was at or below its stored finalized height when it
+  started the request. A block that becomes final during the request stays
+  `pending`. The verifiers do not read `status`. It is not part of the proof.
+  To decide finality, check the block against your own trusted chain.
 
 Example:
 
@@ -216,7 +221,8 @@ Example:
   "dataSize": "524289",
   "prefixSize": "32",
   "metadataFormat": 1,
-  "txPath": "base64url-plain-proof"
+  "txPath": "base64url-plain-proof",
+  "status": "pending"
 }
 ```
 
