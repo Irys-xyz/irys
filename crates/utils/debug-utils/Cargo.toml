@@ -4,8 +4,8 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
-# None of these targets has tests: without `test = false`, `cargo test` would build and link a
-# test binary for each that runs nothing.
+# The library and inspect_db_state have no tests. Without `test = false`, `cargo test` would
+# build a test binary for each that runs nothing. inspect_tx keeps its tests.
 [lib]
 test = false
 
@@ -17,7 +17,6 @@ test = false
 [[bin]]
 name = "inspect_tx"
 path = "src/bin/inspect_tx.rs"
-test = false
 
 [dependencies]
 irys-database.workspace = true
@@ -34,6 +33,7 @@ hex.workspace = true
 workspace-hack.workspace = true
 irys-database = { workspace = true, features = ["test-utils"] }
 irys-config = { workspace = true, features = ["test-utils"] }
+irys-testing-utils.workspace = true
 
 [lints]
 workspace = true
