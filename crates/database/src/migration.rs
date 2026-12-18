@@ -1444,8 +1444,9 @@ mod tests {
     use alloy_primitives::B256;
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::{
-        Compact, DataCommitment, H256, H256List, IrysAddress, IrysBlockHeader, IrysSignature,
-        IrysTokenPrice, PoaData, SystemTransactionLedger, U256, UnixTimestampMs, VDFLimiterInfo,
+        BoundedFee, Compact, DataCommitment, H256, H256List, IrysAddress, IrysBlockHeader,
+        IrysSignature, IrysTokenPrice, PoaData, SystemTransactionLedger, U256, UnixTimestampMs,
+        VDFLimiterInfo,
     };
     use reth_db::mdbx::DatabaseArguments;
     use reth_db_api::transaction::{DbTx as _, DbTxMut as _};
@@ -1546,6 +1547,77 @@ mod tests {
             RawKey::new(block_hash),
             RawValue::from_vec(v5_header_bytes_with_proofs(ledger, proof_count)),
         )
+    }
+
+    /// Header bytes still stored under V5 and V6: `prefix_hash` sits before the fees.
+    #[derive(Clone, Debug, Default, Compact)]
+    struct LegacyPrefixHashHeader {
+        id: H256,
+        anchor: H256,
+        signer: IrysAddress,
+        data_tree_root: H256,
+        data_size: u64,
+        prefix_size: u64,
+        prefix_hash: H256,
+        term_fee: BoundedFee,
+        ledger_id: u32,
+        chain_id: u64,
+        signature: IrysSignature,
+        metadata_format: u8,
+        perm_fee: Option<BoundedFee>,
+    }
+
+    fn legacy_prefix_hash_header_row() -> (H256, Vec<u8>) {
+        let header = LegacyPrefixHashHeader {
+            id: H256::repeat_byte(9),
+            data_tree_root: H256::repeat_byte(3),
+            prefix_hash: H256::repeat_byte(4),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        irys_types::compact_with_discriminant(1, &header, &mut bytes);
+        (header.id, bytes)
+    }
+
+    fn assert_legacy_header_does_not_round_trip(bytes: &[u8]) {
+        let mut current = Vec::new();
+        irys_types::DataTransactionHeader::default().to_compact(&mut current);
+        assert_ne!(
+            bytes.len(),
+            current.len(),
+            "the legacy row must include prefix_hash"
+        );
+        let round_trip = std::panic::catch_unwind(|| {
+            let (decoded, _) = irys_types::DataTransactionHeader::from_compact(bytes, bytes.len());
+            let mut out = Vec::new();
+            decoded.to_compact(&mut out);
+            out
+        });
+        if let Ok(out) = round_trip {
+            assert_ne!(out, bytes, "legacy header bytes must not round-trip");
+        }
+    }
+
+    fn insert_legacy_header_row<TX: reth_db_api::transaction::DbTxMut>(
+        tx: &TX,
+        id: H256,
+        bytes: Vec<u8>,
+    ) -> Result<(), DatabaseError> {
+        use reth_db_api::tables::{RawKey, RawTable, RawValue};
+
+        tx.put::<RawTable<IrysDataTxHeaders>>(RawKey::new(id), RawValue::from_vec(bytes))
+    }
+
+    fn raw_header_bytes(db: &DatabaseEnv, id: H256) -> eyre::Result<Vec<u8>> {
+        use reth_db_api::tables::{RawKey, RawTable};
+
+        let bytes = db.view(|tx| -> Result<Vec<u8>, DatabaseError> {
+            Ok(tx
+                .get::<RawTable<IrysDataTxHeaders>>(RawKey::new(id))?
+                .expect("legacy header row")
+                .into_value())
+        })??;
+        Ok(bytes)
     }
 
     /// Open a fresh cache DB for use alongside a consensus DB in migration tests.
@@ -2801,7 +2873,8 @@ mod tests {
 
     #[test]
     fn version_five_database_with_data_transactions_keeps_both_stamps() -> eyre::Result<()> {
-        use irys_types::{ConsensusConfig, DataTransactionHeader};
+        use crate::db_cache::CachedDataRoot;
+        use crate::tables::CachedDataRoots;
 
         let consensus_path = TempDirBuilder::new().build();
         let consensus = open_or_create_db(
@@ -2809,24 +2882,31 @@ mod tests {
             ConsensusTables::ALL,
             DatabaseArguments::irys_testing()?,
         )?;
-        let (cache, _cache_dir) = open_test_cache_db();
-        let header = DataTransactionHeader::new(&ConsensusConfig::testing());
+        let (cache, cache_dir) = open_test_cache_db();
+        let (tx_id, header_bytes) = legacy_prefix_hash_header_row();
+        assert_legacy_header_does_not_round_trip(&header_bytes);
+        let cache_key = DataCommitment(H256::repeat_byte(5));
 
         {
             let write_tx = consensus.tx_mut()?;
             crate::set_database_schema_version(&write_tx, DatabaseVersion::V5)?;
-            crate::insert_tx_header(&write_tx, &header)?;
+            insert_legacy_header_row(&write_tx, tx_id, header_bytes.clone())?;
             write_tx.commit()?;
         }
         {
             let write_tx = cache.tx_mut()?;
             crate::set_cache_database_schema_version(&write_tx, DatabaseVersion::V5)?;
+            write_tx.put::<CachedDataRoots>(cache_key, CachedDataRoot::default())?;
             write_tx.commit()?;
         }
 
-        // No ingress proofs. The header row alone must stop the stamp change:
-        // V5 bytes are not rewritten, and a newer stamp would make a reader use
-        // the current decoder on them.
+        // No ingress proofs. The legacy header row alone must stop the stamp
+        // change: those bytes are not rewritten.
+        let consensus_stamp_before = crate::database_schema_version(&mut consensus.tx()?)?;
+        let cache_stamp_before = crate::cache_database_schema_version(&mut cache.tx()?)?;
+        let consensus_transaction_id_before = consensus.view(|tx| tx.inner().id())??;
+        let cache_transaction_id_before = cache.view(|tx| tx.inner().id())??;
+
         let error = crate::migration::ensure_db_version_compatible(&consensus, &cache).unwrap_err();
         assert_eq!(
             error.downcast_ref::<super::DatabaseMigrationError>(),
@@ -2839,16 +2919,49 @@ mod tests {
         assert!(error.to_string().contains("empty data directory"));
         assert_eq!(
             crate::database_schema_version(&mut consensus.tx()?)?,
+            consensus_stamp_before
+        );
+        assert_eq!(consensus_stamp_before, Some(DatabaseVersion::V5 as u32));
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            cache_stamp_before
+        );
+        assert_eq!(cache_stamp_before, Some(DatabaseVersion::V5 as u32));
+        assert_eq!(cache.tx()?.entries::<CachedDataRoots>()?, 1);
+        assert_eq!(raw_header_bytes(&consensus, tx_id)?, header_bytes);
+        assert_eq!(
+            consensus.view(|tx| tx.inner().id())??,
+            consensus_transaction_id_before
+        );
+        assert_eq!(
+            cache.view(|tx| tx.inner().id())??,
+            cache_transaction_id_before
+        );
+
+        let consensus_dir = consensus_path.path().to_path_buf();
+        let cache_path = cache_dir.path().to_path_buf();
+        drop(consensus);
+        drop(cache);
+        let consensus = open_or_create_db(
+            &consensus_dir,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let cache = open_or_create_db(
+            &cache_path,
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
             Some(DatabaseVersion::V5 as u32)
         );
         assert_eq!(
             crate::cache_database_schema_version(&mut cache.tx()?)?,
             Some(DatabaseVersion::V5 as u32)
         );
-        assert!(
-            crate::tx_header_by_txid(&consensus.tx()?, &header.id)?
-                .is_some_and(|stored| stored.eq(&header))
-        );
+        assert_eq!(cache.tx()?.entries::<CachedDataRoots>()?, 1);
+        assert_eq!(raw_header_bytes(&consensus, tx_id)?, header_bytes);
         Ok(())
     }
 
@@ -2859,7 +2972,7 @@ mod tests {
     fn version_six_database_with_data_transactions_keeps_both_stamps() -> eyre::Result<()> {
         use crate::db_cache::CachedDataRoot;
         use crate::tables::CachedDataRoots;
-        use irys_types::{ConsensusConfig, DataCommitment, DataTransactionHeader};
+        use irys_types::DataCommitment;
 
         let consensus_path = TempDirBuilder::new().build();
         let consensus = open_or_create_db(
@@ -2867,14 +2980,15 @@ mod tests {
             ConsensusTables::ALL,
             DatabaseArguments::irys_testing()?,
         )?;
-        let (cache, _cache_dir) = open_test_cache_db();
-        let header = DataTransactionHeader::new(&ConsensusConfig::testing());
+        let (cache, cache_dir) = open_test_cache_db();
+        let (tx_id, header_bytes) = legacy_prefix_hash_header_row();
+        assert_legacy_header_does_not_round_trip(&header_bytes);
         let cache_key = DataCommitment(H256::from([5_u8; 32]));
 
         {
             let write_tx = consensus.tx_mut()?;
             crate::set_database_schema_version(&write_tx, DatabaseVersion::V6)?;
-            crate::insert_tx_header(&write_tx, &header)?;
+            insert_legacy_header_row(&write_tx, tx_id, header_bytes.clone())?;
             write_tx.commit()?;
         }
         {
@@ -2884,6 +2998,8 @@ mod tests {
             write_tx.commit()?;
         }
 
+        let consensus_stamp_before = crate::database_schema_version(&mut consensus.tx()?)?;
+        let cache_stamp_before = crate::cache_database_schema_version(&mut cache.tx()?)?;
         let consensus_transaction_id_before = consensus.view(|tx| tx.inner().id())??;
         let cache_transaction_id_before = cache.view(|tx| tx.inner().id())??;
 
@@ -2900,13 +3016,16 @@ mod tests {
         assert!(error.to_string().contains("empty data directory"));
         assert_eq!(
             crate::database_schema_version(&mut consensus.tx()?)?,
-            Some(DatabaseVersion::V6 as u32)
+            consensus_stamp_before
         );
+        assert_eq!(consensus_stamp_before, Some(DatabaseVersion::V6 as u32));
         assert_eq!(
             crate::cache_database_schema_version(&mut cache.tx()?)?,
-            Some(DatabaseVersion::V6 as u32)
+            cache_stamp_before
         );
+        assert_eq!(cache_stamp_before, Some(DatabaseVersion::V6 as u32));
         assert_eq!(cache.tx()?.entries::<CachedDataRoots>()?, 1);
+        assert_eq!(raw_header_bytes(&consensus, tx_id)?, header_bytes);
         assert_eq!(
             consensus.view(|tx| tx.inner().id())??,
             consensus_transaction_id_before
@@ -2915,10 +3034,31 @@ mod tests {
             cache.view(|tx| tx.inner().id())??,
             cache_transaction_id_before
         );
-        assert!(
-            crate::tx_header_by_txid(&consensus.tx()?, &header.id)?
-                .is_some_and(|stored| stored.eq(&header))
+
+        let consensus_dir = consensus_path.path().to_path_buf();
+        let cache_path = cache_dir.path().to_path_buf();
+        drop(consensus);
+        drop(cache);
+        let consensus = open_or_create_db(
+            &consensus_dir,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let cache = open_or_create_db(
+            &cache_path,
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            Some(DatabaseVersion::V6 as u32)
         );
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(DatabaseVersion::V6 as u32)
+        );
+        assert_eq!(cache.tx()?.entries::<CachedDataRoots>()?, 1);
+        assert_eq!(raw_header_bytes(&consensus, tx_id)?, header_bytes);
         Ok(())
     }
 
