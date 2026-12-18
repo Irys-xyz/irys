@@ -1052,6 +1052,11 @@ pub fn ensure_db_version_compatible(
                 cache.update_eyre(|tx| {
                     v4_to_v5::clear_data_cache_tables(tx)?;
                     v5_to_v6::clear_ingress_cache_tables(tx)?;
+                    // The cursor names rows this clear removes.
+                    tx.delete::<crate::tables::CacheMetadata>(
+                        crate::metadata::MetadataKey::IngressProofSweepCursor,
+                        None,
+                    )?;
                     crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
                     Ok(())
                 })?;
@@ -1065,6 +1070,11 @@ pub fn ensure_db_version_compatible(
                 cache.update_eyre(|tx| {
                     v4_to_v5::clear_data_cache_tables(tx)?;
                     v5_to_v6::clear_ingress_cache_tables(tx)?;
+                    // The cursor names rows this clear removes.
+                    tx.delete::<crate::tables::CacheMetadata>(
+                        crate::metadata::MetadataKey::IngressProofSweepCursor,
+                        None,
+                    )?;
                     crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
                     Ok(())
                 })?;
@@ -3308,6 +3318,53 @@ mod tests {
             Some(DatabaseVersion::V7 as u32)
         );
         assert_cache_chunk_and_data_root_empty(&cache, data_commitment, chunk_key)?;
+        Ok(())
+    }
+
+    /// The sweep cursor lives in the cache metadata. Clearing the cache must
+    /// drop it in the same transaction, or a later sweep resumes at a stale key.
+    #[test]
+    fn cache_stamp_to_v7_clears_the_ingress_proof_sweep_cursor() -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+        use crate::metadata::MetadataKey;
+        use crate::tables::CacheMetadata;
+
+        let cursor = vec![0x11_u8; 64];
+        for version in [DatabaseVersion::V5, DatabaseVersion::V6] {
+            let consensus_path = TempDirBuilder::new().build();
+            let consensus = open_or_create_db(
+                consensus_path.path(),
+                ConsensusTables::ALL,
+                DatabaseArguments::irys_testing()?,
+            )?;
+            let (cache, _cache_dir) = open_test_cache_db();
+            consensus.update_eyre(|tx| {
+                crate::set_database_schema_version(tx, DatabaseVersion::V7)?;
+                Ok(())
+            })?;
+            let (data_commitment, chunk_key) = seed_v6_cache_chunk_and_data_root(&cache)?;
+            cache.update_eyre(|tx| {
+                crate::set_cache_database_schema_version(tx, version)?;
+                tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, cursor.clone())?;
+                Ok(())
+            })?;
+
+            crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
+
+            assert_eq!(
+                crate::cache_database_schema_version(&mut cache.tx()?)?,
+                Some(DatabaseVersion::V7 as u32),
+                "{version:?}"
+            );
+            assert_eq!(
+                cache
+                    .tx()?
+                    .get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?,
+                None,
+                "{version:?}"
+            );
+            assert_cache_chunk_and_data_root_empty(&cache, data_commitment, chunk_key)?;
+        }
         Ok(())
     }
 
