@@ -33,6 +33,8 @@ pub enum TreeDomainTag {
     IngressNode,
     /// Range root, commitment, signer, and chunk range (spec §12).
     IngressRoot,
+    /// Signing digest of one ingress proof (spec §12.9). Not a tree node.
+    IngressProofSignature,
     /// Data-tree root, size, and geometry (spec §3).
     DataCommitment,
     /// A transaction entry used as a `tx_root` leaf value (spec §13.5).
@@ -58,6 +60,7 @@ impl TreeDomainTag {
             Self::IngressChunkLeaf => "irys/l1/ingress-root/v1/chunk-leaf",
             Self::IngressNode => "irys/l1/ingress-root/v1/node",
             Self::IngressRoot => "irys/l1/ingress-root/v2",
+            Self::IngressProofSignature => "irys/l1/ingress-proof/v2/signature",
             Self::TxEntry => "irys/l1/tx-root/v2/tx-entry",
             Self::TxRootLeaf => "irys/l1/tx-root/v2/leaf",
             Self::TxRootNode => "irys/l1/tx-root/v2/node",
@@ -82,6 +85,8 @@ impl TreeDomainTag {
             TaggedHashDomain::new(TreeDomainTag::IngressNode.name());
         static INGRESS_ROOT: TaggedHashDomain =
             TaggedHashDomain::new(TreeDomainTag::IngressRoot.name());
+        static INGRESS_PROOF_SIGNATURE: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::IngressProofSignature.name());
         static TX_ENTRY: TaggedHashDomain = TaggedHashDomain::new(TreeDomainTag::TxEntry.name());
         static TX_ROOT_LEAF: TaggedHashDomain =
             TaggedHashDomain::new(TreeDomainTag::TxRootLeaf.name());
@@ -100,6 +105,7 @@ impl TreeDomainTag {
             Self::IngressChunkLeaf => &INGRESS_CHUNK_LEAF,
             Self::IngressNode => &INGRESS_NODE,
             Self::IngressRoot => &INGRESS_ROOT,
+            Self::IngressProofSignature => &INGRESS_PROOF_SIGNATURE,
             Self::TxEntry => &TX_ENTRY,
             Self::TxRootLeaf => &TX_ROOT_LEAF,
             Self::TxRootNode => &TX_ROOT_NODE,
@@ -457,11 +463,44 @@ pub fn data_commitment(geometry: &Geometry, root: &DataRoot, data_size: u64) -> 
     ))
 }
 
+/// Signing digest of one ingress proof (spec §3, §12.9).
+///
+/// The message is 144 bytes:
+/// `be64(chain_id) ‖ tx_id ‖ D ‖ be32(chunk_start) ‖ be32(chunk_end) ‖ ingress_root ‖ anchor`.
+/// `D` is [`data_commitment`] of `data_root` and `data_size` under `geometry`.
+/// The caller does not pass `D`. Any `data_size` is accepted: this function
+/// does not range-check it.
+pub fn ingress_proof_signing_digest(
+    geometry: &Geometry,
+    chain_id: u64,
+    tx_id: &[u8; HASH_SIZE],
+    data_root: &DataRoot,
+    data_size: u64,
+    chunk_start: u32,
+    chunk_end: u32,
+    ingress_root: &IngressRoot,
+    anchor: &[u8; HASH_SIZE],
+) -> [u8; HASH_SIZE] {
+    let commitment = data_commitment(geometry, data_root, data_size);
+    digest(
+        TreeDomainTag::IngressProofSignature,
+        &[
+            &chain_id.to_be_bytes(),
+            tx_id,
+            commitment.as_bytes(),
+            &chunk_start.to_be_bytes(),
+            &chunk_end.to_be_bytes(),
+            ingress_root.as_bytes(),
+            anchor,
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tagged_hash_tests {
     use super::*;
 
-    const TAGS: [TreeDomainTag; 13] = [
+    const TAGS: [TreeDomainTag; 14] = [
         TreeDomainTag::DataSegmentLeaf,
         TreeDomainTag::DataNode,
         TreeDomainTag::DataChunkLeaf,
@@ -471,6 +510,7 @@ mod tagged_hash_tests {
         TreeDomainTag::IngressChunkLeaf,
         TreeDomainTag::IngressNode,
         TreeDomainTag::IngressRoot,
+        TreeDomainTag::IngressProofSignature,
         TreeDomainTag::TxEntry,
         TreeDomainTag::TxRootLeaf,
         TreeDomainTag::TxRootNode,
@@ -589,6 +629,10 @@ mod tagged_hash_tests {
             (
                 TreeDomainTag::IngressRoot.name(),
                 "fbd657be04a47022b2341e941b9e7f2d4c2430d048dbbcdff2a1274bb5d547ad",
+            ),
+            (
+                TreeDomainTag::IngressProofSignature.name(),
+                "7a52050520e235265d14e5ae3e09a54d69d3ff99a847a358d9437826add16796",
             ),
             (
                 TreeDomainTag::TxEntry.name(),

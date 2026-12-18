@@ -553,7 +553,7 @@ impl ChunkIngressServiceInner {
             return Err(IngressProofError::InvalidSignature);
         }
         let address = ingress_proof
-            .recover_signer()
+            .recover_signer(&geometry)
             .map_err(|_| IngressProofError::InvalidSignature)?;
 
         // Reject proofs from addresses not staked or pending stake (spam protection)
@@ -611,7 +611,7 @@ impl ChunkIngressServiceInner {
             .is_none_or(|cached| !cached.txid_set.contains(&ingress_proof.tx_id))
         {
             let tx_id = ingress_proof.tx_id;
-            let proof_id = ingress_proof.id();
+            let proof_id = ingress_proof.id(&geometry);
             let proof_data_root = ingress_proof.data_root;
             let proof_data_size = ingress_proof.data_size;
             before_park();
@@ -625,6 +625,7 @@ impl ChunkIngressServiceInner {
                     signer_cap,
                     anchor_height,
                     parked_at_height,
+                    &geometry,
                 );
             if !queued {
                 return Ok(false);
@@ -660,7 +661,7 @@ impl ChunkIngressServiceInner {
         .map_err(|error| IngressProofError::DatabaseError(error.to_string()))?;
         let Some(new_anchor_height) = canonical_anchor_height else {
             let anchor = ingress_proof.anchor;
-            let proof_id = ingress_proof.id();
+            let proof_id = ingress_proof.id(&geometry);
             debug!(
                 ingress_proof.data_root = ?ingress_proof.data_root,
                 ingress_proof.anchor = ?anchor,
@@ -678,6 +679,7 @@ impl ChunkIngressServiceInner {
                         signer_cap,
                         anchor_height,
                         parked_at_height,
+                        &geometry,
                     )
             };
             if !queued {
@@ -763,7 +765,8 @@ impl ChunkIngressServiceInner {
         }
 
         let gossip_sender = &self.service_senders.gossip_broadcast;
-        let gossip_broadcast_message = GossipBroadcastMessageV2::from(ingress_proof);
+        let gossip_broadcast_message =
+            GossipBroadcastMessageV2::ingress_proof(ingress_proof, &geometry);
 
         if let Err(error) = gossip_sender.send_traced(gossip_broadcast_message) {
             tracing::error!(
@@ -823,17 +826,19 @@ impl ChunkIngressServiceInner {
             .lock()
             .expect("pending ingress proofs lock poisoned")
             .take_for_anchor(anchor, latest_height, anchor_expiry_depth);
+        let geometry = self.config.data_tree_geometry();
         let mut requested_result = None;
         for pending in pending {
+            let proof_id_matches =
+                result_for.is_some_and(|wanted| pending.proof.id(&geometry) == wanted);
             let proof = pending.proof;
-            let proof_id = proof.id();
             let proof_anchor = proof.anchor;
             let result = self.handle_ingest_ingress_proof_with_before_park(
                 proof,
                 Some(pending.parked_at_height),
                 || {},
             );
-            if result_for == Some(proof_id) {
+            if proof_id_matches {
                 requested_result = Some(result);
             } else if let Err(error) = result {
                 warn!(
@@ -866,15 +871,17 @@ impl ChunkIngressServiceInner {
             .lock()
             .expect("pending ingress proofs lock poisoned")
             .take_for_tx(tx_id, latest_height, anchor_expiry_depth);
+        let geometry = self.config.data_tree_geometry();
         let mut requested_result = None;
         for pending in pending {
-            let proof_id = pending.proof.id();
+            let proof_id_matches =
+                result_for.is_some_and(|wanted| pending.proof.id(&geometry) == wanted);
             let result = self.handle_ingest_ingress_proof_with_before_park(
                 pending.proof,
                 Some(pending.parked_at_height),
                 || {},
             );
-            if result_for == Some(proof_id) {
+            if proof_id_matches {
                 requested_result = Some(result);
             } else if let Err(error) = result {
                 warn!(
@@ -1556,7 +1563,10 @@ pub fn gossip_ingress_proof(
                 );
                 return;
             }
-            let msg = GossipBroadcastMessageV2::from(ingress_proof.clone());
+            let msg = GossipBroadcastMessageV2::ingress_proof(
+                ingress_proof.clone(),
+                &config.data_tree_geometry(),
+            );
             if let Err(e) = gossip_sender.send_traced(msg) {
                 tracing::error!(proof.data_root = ?ingress_proof.data_root, "Failed to gossip regenerated ingress proof: {e}");
             }
@@ -2003,6 +2013,116 @@ mod unknown_anchor_tests {
             .gossip_broadcast
             .try_recv()
             .expect("same-chain proof is gossiped");
+    }
+
+    #[test]
+    fn ingest_rejects_old_rlp_signature_before_storage_or_gossip() {
+        use irys_database::{cache_data_root, ingress_proofs_by_tx};
+        use irys_domain::{BlockTreeReadGuard, StorageModulesReadGuard};
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new().build();
+        let mut node_config = NodeConfig::testing();
+        node_config.base_directory = tmp.path().to_path_buf();
+        let config = Config::new_with_random_peer_id(node_config);
+        let signer = IrysSigner::random_signer(&config.consensus);
+        let genesis = signed_genesis();
+        let mut tree = BlockTree::new(&genesis, config.consensus.clone());
+        let genesis_entry = tree.blocks.get_mut(&genesis.block_hash()).unwrap();
+        let epoch_snapshot = Arc::make_mut(&mut genesis_entry.epoch_snapshot);
+        epoch_snapshot.commitment_state.stake_commitments.insert(
+            signer.address(),
+            irys_domain::StakeEntry {
+                id: H256::random(),
+                commitment_status: CommitmentStatus::Active,
+                signer: signer.address(),
+                amount: U256::from(1),
+                reward_address: signer.address(),
+            },
+        );
+        let block_tree_read_guard = BlockTreeReadGuard::new(Arc::new(StdRwLock::new(tree)));
+        let db =
+            DatabaseProvider::for_testing(&tmp.path().join("db"), &tmp.path().join("db/cache"))
+                .unwrap();
+        let geometry = config.data_tree_geometry();
+        let root = H256::repeat_byte(3);
+        db.update_cache_eyre(|tx| {
+            let mut header = DataTransactionHeader::new(&config.consensus);
+            header.id = root;
+            header.data_root = DataRoot(root);
+            header.data_size = 1;
+            cache_data_root(tx, &header, None, &geometry)?;
+            Ok(())
+        })
+        .unwrap();
+        let (service_senders, mut receivers) = crate::test_helpers::build_test_service_senders();
+        let inner = ChunkIngressServiceInner {
+            block_tree_read_guard,
+            block_index_guard: BlockIndexReadGuard::new(irys_domain::BlockIndex::new_for_testing(
+                db.clone(),
+            )),
+            config: config.clone(),
+            exec: TaskExecutor::test(),
+            irys_db: db.clone(),
+            message_handler_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            control_plane_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            max_concurrent_tasks: 1,
+            max_control_plane_tasks: 1,
+            service_senders,
+            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(StdRwLock::new(vec![]))),
+            recent_valid_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
+                NonZeroUsize::new(8).unwrap(),
+            )),
+            recent_placed_chunks: tokio::sync::RwLock::new(lru::LruCache::new(
+                NonZeroUsize::new(8).unwrap(),
+            )),
+            pending_chunks: Arc::new(tokio::sync::RwLock::new(
+                super::super::PriorityPendingChunks::new(8, 8),
+            )),
+            pending_ingress_proofs: std::sync::Mutex::new(
+                super::super::pending_ingress_proofs::PendingIngressProofs::new(
+                    config.mempool.max_pending_ingress_proofs,
+                ),
+            ),
+            chunk_data_writer: super::super::chunk_data_writer::ChunkDataWriter::closed_for_test(),
+            ingress_proof_generation_state: IngressProofGenerationState::default(),
+            ingress_proof_readiness_scheduler:
+                super::super::chunks::IngressProofReadinessScheduler::closed_for_test(),
+            http_ingress_open: Arc::new(std::sync::Mutex::new(true)),
+            ingress_address: config.irys_signer().address(),
+        };
+
+        let valid = signed_proof(
+            &signer,
+            DataRoot(root),
+            1,
+            genesis.block_hash(),
+            config.consensus.chain_id,
+        );
+        inner
+            .handle_ingest_ingress_proof(valid.clone())
+            .expect("staked same-chain proof is accepted");
+        let stored = db
+            .view_cache_eyre(|tx| ingress_proofs_by_tx(tx, root))
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].1.proof, valid);
+        receivers
+            .gossip_broadcast
+            .try_recv()
+            .expect("accepted proof is gossiped");
+
+        let mut old = valid.clone();
+        crate::test_helpers::replace_ingress_signature_with_old_rlp(&signer, &mut old);
+        assert_eq!(
+            inner.handle_ingest_ingress_proof(old),
+            Err(IngressProofError::UnstakedAddress)
+        );
+        let stored_after = db
+            .view_cache_eyre(|tx| ingress_proofs_by_tx(tx, root))
+            .unwrap();
+        assert_eq!(stored_after.len(), 1);
+        assert_eq!(stored_after[0].1.proof, valid);
+        assert!(receivers.gossip_broadcast.try_recv().is_err());
     }
 }
 
@@ -2463,7 +2583,7 @@ mod ingest_tests {
             inner.config.consensus.chain_id,
             side_chain_block.block_hash,
         );
-        let proof_id = proof.id();
+        let proof_id = proof.id(&inner.config.data_tree_geometry());
         let data_commitment = cache_data_root(&inner, &proof);
 
         assert_eq!(inner.handle_ingest_ingress_proof(proof.clone()), Ok(false));
