@@ -871,6 +871,39 @@ mod tests {
         Ok(())
     }
 
+    /// The high-s form `(r, n - s, !v)` must not recover. Its id is different.
+    #[test]
+    fn high_s_ingress_proof_is_rejected() -> eyre::Result<()> {
+        use alloy_primitives::U256;
+
+        const SECP256K1N: U256 = alloy_primitives::uint!(
+            0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141_U256
+        );
+
+        let config = ConsensusConfig::testing();
+        let signer = IrysSigner::random_signer(&config);
+        let geometry = signer.data_tree_geometry;
+        let chunks = [vec![1_u8; config.chunk_size as usize]];
+        let proof = proof_for_range(
+            &signer,
+            DataRoot(H256::repeat_byte(7)),
+            config.chunk_size,
+            0,
+            1,
+            &chunks,
+        )?;
+        assert_eq!(proof.recover_signer(&geometry)?, signer.address());
+
+        let low_s = proof.signature.reth_signature();
+        let high_s = crate::Signature::new(low_s.r(), SECP256K1N - low_s.s(), !low_s.v());
+        let mut twin = proof.clone();
+        twin.signature = IrysSignature::new(high_s);
+
+        assert!(twin.recover_signer(&geometry).is_err());
+        assert_ne!(twin.id(&geometry), proof.id(&geometry));
+        Ok(())
+    }
+
     #[test]
     fn each_signed_field_breaks_the_signature() -> eyre::Result<()> {
         let config = ConsensusConfig::testing();
