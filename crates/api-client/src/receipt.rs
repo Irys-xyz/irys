@@ -884,7 +884,7 @@ mod tests {
     #[async_trait::async_trait]
     impl TrustedChain for ScriptedTrust {
         async fn geometry(&self) -> Result<Geometry, ReceiptClientError> {
-            Ok(self.geometry.clone())
+            Ok(self.geometry)
         }
 
         async fn canonical_block(
@@ -1302,8 +1302,6 @@ mod tests {
         let (addr, _) = serve_recorded(move |target| {
             if target.contains(&hash_path) && !target.contains("/full") {
                 (200, header.clone())
-            } else if target.contains("/block/7") {
-                (404, Vec::new())
             } else {
                 (404, Vec::new())
             }
@@ -1324,9 +1322,7 @@ mod tests {
         let other_header = submit_header(5, other, H256::repeat_byte(0x11), 1);
         let asked_path = asked.to_string();
         let (addr, paths) = serve_recorded(move |target| {
-            if target.contains("/full") {
-                (200, asked_header.clone())
-            } else if target.contains(&asked_path) {
+            if target.contains("/full") || target.contains(&asked_path) {
                 (200, asked_header.clone())
             } else if target.contains("/block/5") {
                 (200, other_header.clone())
