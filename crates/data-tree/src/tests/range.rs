@@ -7,6 +7,7 @@ use super::{verify_segment, verify_segment_range};
 use crate::error::{ProofError, SizeError, VerifyError};
 use crate::geometry::SubtreeHeight;
 use crate::hash::{chunk_leaf, data_commitment, empty, leaf, node, size_witness};
+use crate::range::{boundary_hash_count, range_proof_hash_count, validate_segment_range};
 use crate::shape::climb;
 use crate::types::{DataCommitment, DataRoot, NodeHash};
 use crate::{
@@ -571,6 +572,42 @@ fn endpoint_chunk_proofs_make_the_full_tree_proof_for_every_range() {
             }
         }
     }
+}
+
+#[test]
+fn a_full_interior_chunk_adds_no_boundary_sibling() {
+    assert_eq!(boundary_hash_count(0, 64, 64), 0);
+    assert_eq!(boundary_hash_count(0, 4, 4), 0);
+}
+
+#[test]
+fn large_range_hash_count_uses_the_endpoints_only() {
+    let geometry = Geometry::MAINNET;
+    // 5 TiB at the mainnet chunk size. Counting this by walking every chunk
+    // would visit 20,971,520 interiors that add nothing.
+    let chunk_count: u32 = 20_971_520;
+    let data_size = u64::from(chunk_count) * geometry.chunk_size();
+    let segment_count = data_size / geometry.segment_size();
+    let first = 1_u64;
+    let count = segment_count - 2;
+    let range = validate_segment_range(&geometry, data_size, first, count).unwrap();
+    let actual = range_proof_hash_count(&geometry, chunk_count, range).unwrap();
+
+    let width = geometry.segments_per_chunk();
+    let first_chunk = range.first_chunk(&geometry);
+    let last_chunk = range.last_chunk(&geometry);
+    let (first_start, first_end) = range.in_chunk(&geometry, first_chunk);
+    let (last_start, last_end) = range.in_chunk(&geometry, last_chunk);
+    let expected = 1
+        + boundary_hash_count(first_start, first_end, width)
+        + boundary_hash_count(last_start, last_end, width)
+        + boundary_hash_count(first_chunk, last_chunk + 1, chunk_count);
+    assert_eq!(actual, expected);
+    assert!(last_chunk - first_chunk > 1_000_000);
+    assert!(
+        actual < 128,
+        "a span of {chunk_count} chunks counted {actual} siblings"
+    );
 }
 
 #[test]

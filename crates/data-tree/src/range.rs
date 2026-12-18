@@ -110,17 +110,19 @@ pub(crate) fn range_proof_hash_count(
     chunk_count: u32,
     range: SegmentRange,
 ) -> Option<usize> {
+    // A full interior chunk is `[0, segments_per_chunk)` and contributes no
+    // boundary sibling. Only the two endpoints do, plus the chunk-tree boundary.
     let mut count = 1_usize; // size witness
-    for chunk_index in range.first_chunk(geometry)..=range.last_chunk(geometry) {
-        let (start, end) = range.in_chunk(geometry, chunk_index);
-        count = count.checked_add(boundary_hash_count(
-            start,
-            end,
-            geometry.segments_per_chunk(),
-        ))?;
-    }
     let first_chunk = range.first_chunk(geometry);
-    let chunk_end = range.last_chunk(geometry).checked_add(1)?;
+    let last_chunk = range.last_chunk(geometry);
+    let width = geometry.segments_per_chunk();
+    let (first_start, first_end) = range.in_chunk(geometry, first_chunk);
+    count = count.checked_add(boundary_hash_count(first_start, first_end, width))?;
+    if last_chunk != first_chunk {
+        let (last_start, last_end) = range.in_chunk(geometry, last_chunk);
+        count = count.checked_add(boundary_hash_count(last_start, last_end, width))?;
+    }
+    let chunk_end = last_chunk.checked_add(1)?;
     count.checked_add(boundary_hash_count(first_chunk, chunk_end, chunk_count))
 }
 
@@ -203,7 +205,7 @@ pub fn segment_range_proof_from_chunk_proofs(
     Ok(DataPath::from_generated(proof))
 }
 
-fn append_in_chunk_boundaries(
+pub(crate) fn append_in_chunk_boundaries(
     geometry: &Geometry,
     chunk_bytes: &[u8],
     mut start: u32,
