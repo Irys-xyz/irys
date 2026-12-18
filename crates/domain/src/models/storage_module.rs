@@ -2646,6 +2646,37 @@ fn submodule_open_order() -> Vec<&'static str> {
     SUBMODULE_OPEN_ORDER.with(|order| order.borrow().clone())
 }
 
+/// A test failure of one data-commitment page read.
+///
+/// The scan's own error arm must run. The fault does not skip to the next submodule.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum DataRootPageFault {
+    /// The page read fails and returns no rows.
+    Fail,
+    /// Keep the rows from the read and attach an error.
+    ErrorAfterRows,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DATA_ROOT_PAGE_FAULTS: std::cell::RefCell<std::collections::VecDeque<DataRootPageFault>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Queue page-read failures. An empty iterator clears the queue.
+#[cfg(test)]
+pub(crate) fn set_data_root_page_faults(faults: impl IntoIterator<Item = DataRootPageFault>) {
+    DATA_ROOT_PAGE_FAULTS.with(|slot| {
+        *slot.borrow_mut() = faults.into_iter().collect();
+    });
+}
+
+#[cfg(test)]
+fn take_data_root_page_fault() -> Option<DataRootPageFault> {
+    DATA_ROOT_PAGE_FAULTS.with(|slot| slot.borrow_mut().pop_front())
+}
+
 /// A leftover sidecar is not the checksum. RocksDB v1 stores it in the offset row.
 fn forget_chunks_crc(dir: &Path) {
     let path = dir.join("chunks.crc");
@@ -10295,6 +10326,22 @@ impl StorageModule {
             return Ok(None);
         };
         index_read_metrics::note("data_commitment");
+        #[cfg(test)]
+        if let Some(fault) = take_data_root_page_fault() {
+            match fault {
+                DataRootPageFault::Fail => {
+                    return Err(eyre::eyre!("injected data root index error"));
+                }
+                DataRootPageFault::ErrorAfterRows => {
+                    let mut page =
+                        submodule
+                            .db
+                            .data_root_info_page(data_commitment, after, limit)?;
+                    page.error = Some(eyre::eyre!("injected data root index error"));
+                    return Ok(Some(page));
+                }
+            }
+        }
         submodule
             .db
             .data_root_info_page(data_commitment, after, limit)

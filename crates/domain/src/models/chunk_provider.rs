@@ -936,11 +936,6 @@ impl ChunkProvider {
                 scan.stopped_early = true;
                 return;
             }
-            #[cfg(test)]
-            if take_data_root_index_fault() {
-                block_missing_slots(slots, "injected data root index error".to_string());
-                continue;
-            }
             let mut after = None;
             loop {
                 if path_slots_full(slots) || scan.stopped_early {
@@ -3552,6 +3547,7 @@ mod tests {
     fn stored_chunk_paths_return_an_index_error_only_when_no_source_has_the_chunk()
     -> eyre::Result<()> {
         let _clear = ClearIndexFault;
+        let _clear_page = ClearPageFaults;
         let (tmp, config) = opened_span("stored-paths-index-error", 4);
         let tx = tx_of_chunks(&config, 1);
         let broken = Arc::new(assigned(&config, 0, 0, "hdd0", 4));
@@ -3560,7 +3556,9 @@ mod tests {
         let good = Arc::new(good);
         let commitment = tx.header.data_commitment(&config.data_tree_geometry());
 
-        set_data_root_index_faults(1);
+        crate::models::storage_module::set_data_root_page_faults([
+            crate::models::storage_module::DataRootPageFault::Fail,
+        ]);
         let only = make_provider(
             config.clone(),
             vec![Arc::clone(&broken)],
@@ -3574,7 +3572,9 @@ mod tests {
             "{error}"
         );
 
-        set_data_root_index_faults(1);
+        crate::models::storage_module::set_data_root_page_faults([
+            crate::models::storage_module::DataRootPageFault::Fail,
+        ]);
         let both = make_provider(
             config,
             vec![broken, good],
@@ -3901,10 +3901,20 @@ mod tests {
         Ok(())
     }
 
-    /// One submodule index error does not hide a path in the next submodule.
+    struct ClearPageFaults;
+    impl Drop for ClearPageFaults {
+        fn drop(&mut self) {
+            crate::models::storage_module::set_data_root_page_faults([]);
+        }
+    }
+
+    /// The first page read fails. The next page keeps its rows and then fails.
+    /// The submodule after that fills the range. Either error must not return
+    /// from the module scan: the path is only on the last submodule.
     #[test]
     fn stored_chunk_paths_read_the_next_submodule_after_an_index_error() -> eyre::Result<()> {
-        let (tmp, config) = opened_span("stored-paths-submodule-fault", 8);
+        let _clear = ClearPageFaults;
+        let (tmp, config) = opened_span("stored-paths-submodule-fault", 12);
         let info = StorageModuleInfo {
             id: 0,
             partition_assignment: Some(PartitionAssignment {
@@ -3915,23 +3925,45 @@ mod tests {
             submodules: vec![
                 (partition_chunk_offset_ie!(0, 4), "sub0".into()),
                 (partition_chunk_offset_ie!(4, 8), "sub1".into()),
+                (partition_chunk_offset_ie!(8, 12), "sub2".into()),
             ],
         };
         let sm = StorageModule::new(&info, &config)?;
         let tx = tx_of_chunks(&config, 1);
-        store_slot_paths(&sm, &tx, 4);
+        let (_, earlier) = sm.get_submodule_for_offset(PartitionChunkOffset::from(4))?;
         let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        earlier.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..3,
+        )?;
+        store_slot_paths(&sm, &tx, 8);
         let provider = make_provider(
             config,
             vec![Arc::new(sm)],
             create_test_db(&tmp.path().join("db")),
         );
-        super::set_data_root_index_faults(1);
+        crate::models::storage_module::set_data_root_page_faults([
+            crate::models::storage_module::DataRootPageFault::Fail,
+            crate::models::storage_module::DataRootPageFault::ErrorAfterRows,
+        ]);
+        let _ = irys_database::submodule::take_data_root_rows_read();
 
-        let paths = provider
-            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
-            .expect("submodule 1 has the path");
-        assert_eq!(paths, paths_of(&tx, 0, 1));
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        let paths = result.as_ref().ok().and_then(|paths| paths.as_ref());
+        assert!(
+            paths.is_some() && rows == 4,
+            "the partial page's 3 rows are kept and the next submodule fills the gap; rows={rows}, served={}, err={}",
+            paths.is_some(),
+            result
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        );
+        assert_eq!(paths.unwrap(), &paths_of(&tx, 0, 1));
         Ok(())
     }
 
@@ -4213,6 +4245,7 @@ mod tests {
     fn stored_chunk_paths_refuse_seventeen_blocked_slots_without_reading_the_cache()
     -> eyre::Result<()> {
         let _clear = ClearIndexFault;
+        let _clear_page = ClearPageFaults;
         let (tmp, config) = opened_span("stored-paths-blocked-cap", 32);
         let tx = tx_of_chunks(&config, 17);
         let sm = assigned(&config, 0, 0, "hdd0", 32);
@@ -4220,7 +4253,9 @@ mod tests {
         cache_bodies(&db, &config, &tx);
         let commitment = tx.header.data_commitment(&config.data_tree_geometry());
         let provider = make_provider(config, vec![Arc::new(sm)], db);
-        set_data_root_index_faults(1);
+        crate::models::storage_module::set_data_root_page_faults([
+            crate::models::storage_module::DataRootPageFault::Fail,
+        ]);
         let _ = take_cache_path_rows_read();
 
         let error = match provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 17) {
