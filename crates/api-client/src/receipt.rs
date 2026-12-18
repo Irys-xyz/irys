@@ -129,6 +129,11 @@ impl VerifiedReceipt {
     }
 
     /// Finality from the trusted node's receipt, not from the serving node.
+    ///
+    /// `Pending` means the proof was valid against the trusted chain when it
+    /// was read, and that node has not confirmed the transaction as final in
+    /// that block. The gap can be temporary: the inclusion is not seen yet,
+    /// or a reorg is in progress.
     pub fn status(&self) -> TxReceiptStatus {
         self.status
     }
@@ -253,7 +258,9 @@ impl IrysApiClient {
 /// Final only when the trusted receipt names `block_hash` and says final.
 ///
 /// A different block hash is not canonical. No trusted receipt, or a pending
-/// one for this block, stays pending.
+/// one for this block, stays pending. The proof was already valid against the
+/// chain that was read. Absence can be temporary: the trusted node has not
+/// seen the transaction in that block yet, or a reorg is in progress.
 fn status_from_trusted_receipt(
     block_hash: H256,
     trusted: Option<TrustedReceipt>,
@@ -1008,6 +1015,27 @@ mod tests {
             .await
             .expect("the block is still canonical");
         assert_eq!(got.status(), TxReceiptStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn missing_trusted_receipt_stays_pending() {
+        // Break: mapping no trusted receipt to MissingTrustedData. The trusted
+        // status is final and must still be ignored when that node has no row.
+        let height = 8;
+        let (receipt, canonical, geometry) = indexed_submit(height);
+        let trust = ScriptedTrust {
+            geometry,
+            block_hash: receipt.block_hash,
+            canonical,
+            trusted_block_hash: None,
+            trusted_status: TxReceiptStatus::Final,
+        };
+        let got = fetch_scripted(&receipt, &trust)
+            .await
+            .expect("no trusted receipt stays pending");
+        assert_eq!(got.status(), TxReceiptStatus::Pending);
+        assert_eq!(got.block_hash(), receipt.block_hash);
+        assert_eq!(got.tx_id(), receipt.tx_id);
     }
 
     #[tokio::test]
