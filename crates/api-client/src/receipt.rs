@@ -695,12 +695,30 @@ mod tests {
         assert_eq!(trusted.status, TxReceiptStatus::Pending);
     }
 
-    fn serve(config_body: &'static [u8], info_body: &'static [u8]) -> u16 {
+    /// One response per body, then the thread exits. The caller joins it.
+    /// A short count fails the accept wait instead of blocking until process exit.
+    fn serve(bodies: Vec<Vec<u8>>) -> (u16, std::thread::JoinHandle<usize>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        std::thread::spawn(move || {
-            for _ in 0..4 {
-                let (mut stream, _) = listener.accept().expect("accept");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let handle = std::thread::spawn(move || {
+            let mut served = 0_usize;
+            for body in bodies {
+                let started = Instant::now();
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                started.elapsed() < Duration::from_secs(2),
+                                "timed out waiting for request {served}"
+                            );
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("accept: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).expect("blocking");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .expect("timeout");
@@ -724,30 +742,25 @@ mod tests {
                         Err(error) => panic!("read request: {error}"),
                     }
                 }
-                let request = String::from_utf8_lossy(&buf);
-                let body: &[u8] = if request.contains("/network/config") {
-                    config_body
-                } else {
-                    info_body
-                };
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(header.as_bytes()).expect("headers");
-                stream.write_all(body).expect("body");
+                stream.write_all(&body).expect("body");
+                served += 1;
             }
+            served
         });
-        port
+        (port, handle)
     }
 
     #[tokio::test]
     async fn http_trust_reads_geometry() {
         let config = ConsensusConfig::testing();
         let config_body = serde_json::to_vec(&Canonical(config.clone())).expect("config json");
-        // Leak the body for the 'static server thread. The test process ends with it.
-        let config_body: &'static [u8] = Box::leak(config_body.into_boxed_slice());
-        let port = serve(config_body, b"{}");
+        // One config read. Join so a spare accept cannot outlive the test.
+        let (port, server) = serve(vec![config_body]);
         let trust = HttpTrustedChain::new(
             IrysApiClient::default(),
             format!("127.0.0.1:{port}").parse().expect("addr"),
@@ -755,6 +768,7 @@ mod tests {
 
         let geometry = trust.geometry().await.expect("geometry");
         assert_eq!(geometry, config.data_tree_geometry().expect("geometry"));
+        assert_eq!(server.join().expect("geometry server"), 1);
     }
 
     /// One indexed Submit inclusion. The anchor matches the receipt. Height is
@@ -1446,5 +1460,201 @@ mod tests {
             matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
             "an empty block-index body is not an empty index: {got:?}"
         );
+    }
+
+    fn serve_status(status: u16, body: &'static [u8]) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 1024];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        buf.extend_from_slice(&tmp[..count]);
+                        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(error) => panic!("read request: {error}"),
+                }
+            }
+            let reason = if status == 200 { "OK" } else { "ERR" };
+            let header = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).expect("headers");
+            stream.write_all(body).expect("body");
+        });
+        addr
+    }
+
+    /// A receipt transport failure must not be reclassified by the trust source.
+    struct TrustMustNotBeCalled;
+
+    #[async_trait::async_trait]
+    impl TrustedChain for TrustMustNotBeCalled {
+        async fn geometry(&self) -> Result<Geometry, ReceiptClientError> {
+            panic!("a receipt transport error must not read trusted geometry");
+        }
+
+        async fn canonical_block(
+            &self,
+            _block_hash: H256,
+            _ledger: DataLedger,
+        ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError> {
+            panic!("a receipt transport error must not read the trusted chain");
+        }
+
+        async fn trusted_receipt(
+            &self,
+            _tx_id: H256,
+            _ledger: DataLedger,
+        ) -> Result<Option<TrustedReceipt>, ReceiptClientError> {
+            panic!("a receipt transport error must not read the trusted receipt");
+        }
+    }
+
+    struct FailingTrust;
+
+    #[async_trait::async_trait]
+    impl TrustedChain for FailingTrust {
+        async fn geometry(&self) -> Result<Geometry, ReceiptClientError> {
+            Ok(Geometry::MAINNET)
+        }
+
+        async fn canonical_block(
+            &self,
+            _block_hash: H256,
+            _ledger: DataLedger,
+        ) -> Result<Option<TrustedCanonicalBlock>, ReceiptClientError> {
+            Err(missing(eyre!("trusted block route returned 500")))
+        }
+
+        async fn trusted_receipt(
+            &self,
+            _tx_id: H256,
+            _ledger: DataLedger,
+        ) -> Result<Option<TrustedReceipt>, ReceiptClientError> {
+            Err(missing(eyre!("trusted receipt route returned 500")))
+        }
+    }
+
+    async fn fetch_untrusted(
+        addr: std::net::SocketAddr,
+        trust: &impl TrustedChain,
+        ledger: DataLedger,
+    ) -> Result<VerifiedReceipt, ReceiptClientError> {
+        let (receipt, _, _) = indexed_inclusion(ledger, 3);
+        IrysApiClient::default()
+            .fetch_verified_tx_receipt(addr, trust, receipt.tx_id, ledger)
+            .await
+    }
+
+    #[tokio::test]
+    async fn missing_receipt_is_not_found() {
+        // Break: mapping HTTP 404 to Fetch, or asking the trusted node first.
+        let addr = serve_status(404, b"no such tx");
+        let got = fetch_untrusted(addr, &TrustMustNotBeCalled, DataLedger::Submit).await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::NotFound)),
+            "404 is NotFound: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_server_error_is_fetch() {
+        // Break: mapping HTTP 500 to NotFound or MissingTrustedData.
+        let addr = serve_status(500, b"db down");
+        let got = fetch_untrusted(addr, &TrustMustNotBeCalled, DataLedger::Submit).await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::Fetch(_))),
+            "500 is Fetch: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_bad_json_is_fetch() {
+        // Break: treating a 200 with unparseable JSON as NotFound.
+        let addr = serve_status(200, b"{");
+        let got = fetch_untrusted(addr, &TrustMustNotBeCalled, DataLedger::Submit).await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::Fetch(_))),
+            "bad JSON is Fetch: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_chain_failure_is_missing_data() {
+        // Break: turning a trusted-node error into BlockNotCanonical or Fetch.
+        let (receipt, _, _) = indexed_submit(3);
+        let body = serde_json::to_vec(&receipt).expect("receipt json");
+        let addr = serve_json(body);
+        let got = IrysApiClient::default()
+            .fetch_verified_tx_receipt(addr, &FailingTrust, receipt.tx_id, DataLedger::Submit)
+            .await;
+        assert!(
+            matches!(got, Err(ReceiptClientError::MissingTrustedData(_))),
+            "trusted failure is MissingTrustedData: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn block_the_trusted_node_has_not_seen_is_not_canonical() {
+        // The server has a receipt. The trusted node has no header for that
+        // block. That is not a verified receipt.
+        let (receipt, canonical, geometry) = indexed_submit(8);
+        let trust = ScriptedTrust {
+            geometry,
+            block_hash: H256::repeat_byte(0x11),
+            canonical,
+            trusted_block_hash: Some(receipt.block_hash),
+            trusted_status: TxReceiptStatus::Final,
+        };
+        let result = fetch_scripted(&receipt, &trust).await;
+        assert!(
+            matches!(
+                result,
+                Err(ReceiptClientError::BlockNotCanonical { block_hash })
+                    if block_hash == receipt.block_hash
+            ),
+            "a block the trusted node has not seen is not canonical: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_receipt_verifies_against_a_publish_anchor() {
+        // Break: ignoring the requested ledger and checking a Publish receipt
+        // as Submit.
+        let (receipt, canonical, geometry) = indexed_inclusion(DataLedger::Publish, 8);
+        let trust = ScriptedTrust {
+            geometry,
+            block_hash: receipt.block_hash,
+            canonical,
+            trusted_block_hash: Some(receipt.block_hash),
+            trusted_status: TxReceiptStatus::Final,
+        };
+        let body = serde_json::to_vec(&receipt).expect("receipt json");
+        let addr = serve_json(body);
+        let got = IrysApiClient::default()
+            .fetch_verified_tx_receipt(addr, &trust, receipt.tx_id, DataLedger::Publish)
+            .await
+            .expect("publish receipt");
+        assert_eq!(got.ledger_id(), u32::from(DataLedger::Publish));
+        assert_eq!(got.tx_id(), receipt.tx_id);
+        assert_eq!(got.block_hash(), receipt.block_hash);
+        assert_eq!(got.status(), TxReceiptStatus::Final);
     }
 }
