@@ -4804,7 +4804,8 @@ mod tests {
     /// A key can outlive the cache row and leaf from an earlier upload. Once
     /// a new row exists, the first copy clears that key before processing, so
     /// a concurrent copy cannot use the first copy's new leaf as a duplicate
-    /// shortcut while both module writes are held.
+    /// shortcut while both module writes are held. The copy whose cache commit
+    /// is a duplicate does not broadcast again.
     #[tokio::test]
     async fn stale_recent_key_does_not_ack_a_concurrent_copy_before_module_writes()
     -> eyre::Result<()> {
@@ -4884,11 +4885,11 @@ mod tests {
         second.await.expect("second ingress task")?;
         assert!(
             receivers.gossip_broadcast.try_recv().is_ok(),
-            "the first copy completes the post-write path"
+            "the fresh cache write completes the post-write path"
         );
         assert!(
-            receivers.gossip_broadcast.try_recv().is_ok(),
-            "the concurrent copy also completes the post-write path"
+            receivers.gossip_broadcast.try_recv().is_err(),
+            "the cache duplicate does not broadcast again"
         );
         Ok(())
     }
