@@ -298,11 +298,19 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
             return Err(VerifyError::InvalidChunkLength { expected, actual });
         }
     }
+    // One chunk is supplied twice. The slices must match, and that chunk is
+    // hashed once. Spec §5.
+    let one_chunk = chunks.start + 1 == chunks.end;
+    if one_chunk && first_chunk_bytes != last_chunk_bytes {
+        return Err(VerifyError::ChunkRootMismatch);
+    }
     let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, &paths)?;
-    for (path, bytes) in [
+    let both = [
         (paths[0], first_chunk_bytes),
         (paths[paths.len() - 1], last_chunk_bytes),
-    ] {
+    ];
+    let endpoints = if one_chunk { &both[..1] } else { &both[..] };
+    for (path, bytes) in endpoints {
         let root = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
         // The part was verified, so this copy of `R_k` is the committed root.
         if root.as_bytes() != &path[size_of::<u32>()..CHUNK_ROOT_ITEM_SIZE] {

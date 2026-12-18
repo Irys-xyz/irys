@@ -1206,6 +1206,30 @@ fn boundary_chunk_bytes_are_checked_before_proof_generation() {
 }
 
 #[test]
+fn one_chunk_paths_reject_unequal_endpoint_bytes() {
+    let geometry = Geometry::TESTING;
+    let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let chunk = chunk_bytes(&geometry, &data, 0);
+    let mut different = chunk.to_vec();
+    different[0] ^= 1;
+    let path = tree.chunk_proof(0).unwrap();
+    assert_eq!(
+        segment_range_proof_from_chunk_proofs(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            1,
+            2,
+            &[path],
+            chunk,
+            &different,
+        ),
+        Err(VerifyError::ChunkRootMismatch)
+    );
+}
+
+#[test]
 fn one_chunk_range_rejects_different_boundary_slices() {
     let geometry = Geometry::TESTING;
     let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
