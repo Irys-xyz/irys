@@ -7336,6 +7336,11 @@ mod bandwidth_manager_reconcile_tests {
             !request.excluded.contains(&replacement),
             "the replacement stays eligible"
         );
+        assert_eq!(
+            shared.queued_partition_offsets(),
+            [0],
+            "the offset stays on the ready queue"
+        );
     }
 }
 
