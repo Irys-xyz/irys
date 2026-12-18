@@ -517,12 +517,14 @@ async fn slow_heavy_later_block_receipt_adds_the_previous_ledger_total() -> eyre
         .ok_or_else(|| eyre::eyre!("Submit receipt is missing for the later inclusion"))?;
     let geometry = node.node_ctx.config.data_tree_geometry();
     assert_eq!(geometry, Geometry::TESTING);
+    let chain_id = node.node_ctx.config.consensus.chain_id;
     let verified = verify_tx_receipt(
         later_tx.header.id,
         DataLedger::Submit,
         &receipt,
         &later_block,
         previous_total,
+        chain_id,
         &geometry,
     )?;
     let path = receipt.tx_path.as_ref();
