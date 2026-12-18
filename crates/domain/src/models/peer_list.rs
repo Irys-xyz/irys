@@ -2854,7 +2854,7 @@ mod tests {
         peer_list.add_or_update_peer(peer.clone(), true);
 
         let new_mining_addr = IrysAddress::from([9_u8; 20]);
-        let mut updated = peer.clone();
+        let mut updated = peer;
         updated.mining_address = new_mining_addr;
         peer_list.add_or_update_peer(updated.clone(), false);
 
