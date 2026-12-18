@@ -797,6 +797,7 @@ mod tests {
                 &sibling,
                 &fixture.header,
                 TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+                ConsensusConfig::testing().chain_id,
                 &Geometry::MAINNET,
             ),
             Err(mismatch.clone())
@@ -821,6 +822,7 @@ mod tests {
             &fixture.receipt,
             &fixture.header,
             TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+            ConsensusConfig::testing().chain_id,
             &Geometry::MAINNET,
         )
         .expect("the Publish receipt is valid for Publish");
@@ -831,6 +833,7 @@ mod tests {
                 &fixture.receipt,
                 &fixture.header,
                 TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+                ConsensusConfig::testing().chain_id,
                 &Geometry::MAINNET,
             ),
             Err(TxReceiptError::LedgerIdMismatch {
@@ -1254,6 +1257,7 @@ mod tests {
                 prefix_size: tx.prefix_size,
                 metadata_format: tx.metadata_format,
                 tx_path: Base64(path),
+                status: TxReceiptStatus::Pending,
             })
             .collect();
         MultiLedger { header, receipts }
@@ -1667,6 +1671,7 @@ mod tests {
             &fixture.receipt,
             &fixture.header,
             TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+            ConsensusConfig::testing().chain_id,
             &geometry,
         )
         .expect("a receipt verifies under the geometry that built it");
@@ -1694,6 +1699,7 @@ mod tests {
                 &fixture.receipt,
                 &fixture.header,
                 TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+                ConsensusConfig::testing().chain_id,
                 &Geometry::MAINNET,
             ),
             wrong
@@ -1769,6 +1775,7 @@ mod tests {
             &receipt,
             &header,
             u64::MAX - 1,
+            ConsensusConfig::testing().chain_id,
             &geometry,
         )
         .expect("one chunk at the last u64 offset fits");

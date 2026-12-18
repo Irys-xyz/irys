@@ -62,6 +62,7 @@ fn anchor_from_block_index(
         ledger_id: u32::from(ledger),
         tx_root: ledger_item.tx_root,
         total_chunks: ledger_item.total_chunks,
+        previous_total_chunks: previous_total_chunks(node, header, ledger),
     })
 }
 
@@ -362,12 +363,14 @@ async fn slow_heavy_unmigrated_submit_receipt_verifies_without_mempool_header() 
     };
     let geometry = node.node_ctx.config.data_tree_geometry();
     assert_eq!(geometry, Geometry::TESTING);
+    let chain_id = node.node_ctx.config.consensus.chain_id;
     let verified = verify_tx_receipt(
         tx.header.id,
         DataLedger::Submit,
         &receipt,
         &submit_block,
         previous_total,
+        chain_id,
         &geometry,
     )?;
     let ledger_entry = submit_block
@@ -458,12 +461,14 @@ async fn slow_heavy_receipt_status_is_pending_then_final() -> eyre::Result<()> {
 
     let geometry = node.node_ctx.config.data_tree_geometry();
     assert_eq!(geometry, Geometry::TESTING);
+    let chain_id = node.node_ctx.config.consensus.chain_id;
     verify_tx_receipt(
         tx.header.id,
         DataLedger::Submit,
         &final_receipt,
         &submit_block,
         previous_total,
+        chain_id,
         &geometry,
     )?;
 
