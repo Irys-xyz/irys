@@ -679,7 +679,7 @@ fn is_consensus_db_empty(consensus: &DatabaseEnv) -> eyre::Result<bool> {
 
 /// Checks for confirmed data transactions without decoding headers whose layout
 /// depends on the database schema version.
-fn database_contains_data_transactions(consensus: &DatabaseEnv) -> eyre::Result<bool> {
+pub(crate) fn database_contains_data_transactions(consensus: &DatabaseEnv) -> eyre::Result<bool> {
     use crate::tables::IrysDataTxHeaders;
     use reth_db::Database as _;
 
@@ -788,7 +788,7 @@ mod v5_header_scan {
     }
 }
 
-fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Result<bool> {
+pub(crate) fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Result<bool> {
     use crate::tables::IrysBlockHeaders;
     use reth_db::cursor::DbCursorRO as _;
     use reth_db_api::tables::RawTable;
@@ -2265,6 +2265,39 @@ mod tests {
         let cache_tx = cache.tx()?;
         assert_eq!(cache_tx.entries::<CachedIngressChunkRoots>()?, 1);
         assert_eq!(cache_tx.entries::<IngressProofs>()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn offline_tool_refuses_v5_ingress_proofs() -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V5)?;
+            insert_v5_header_raw(tx, H256::repeat_byte(1), irys_types::DataLedger::Publish, 1)?;
+            Ok(())
+        })?;
+        let err = crate::tx_path_derive::ensure_offline_consensus_headers(&consensus)
+            .expect_err("populated V5 proofs");
+        assert!(err.to_string().contains("ingress proofs"), "{err}");
+
+        let empty_path = TempDirBuilder::new().build();
+        let empty = open_or_create_db(
+            empty_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        empty.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V5)?;
+            Ok(())
+        })?;
+        crate::tx_path_derive::ensure_offline_consensus_headers(&empty)?;
         Ok(())
     }
 

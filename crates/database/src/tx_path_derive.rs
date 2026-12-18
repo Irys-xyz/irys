@@ -28,10 +28,10 @@ use crate::{
     block_ledger_tx_headers, tx_header_by_txid,
 };
 
-/// Whether this binary can decode `IrysDataTxHeaders` for a schema stamp.
+/// Whether a schema stamp is one this binary may read tx headers from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxHeaderSchema {
-    /// `true` for schemas V3, V4, V5 and V6, which share the tx-header layout this binary decodes.
+    /// `true` only for V6. The stamp still does not prove the header bytes.
     pub readable: bool,
     /// Why the stamp is accepted or refused.
     pub message: String,
@@ -109,16 +109,20 @@ pub struct LedgerSpan {
 
 /// Classify a consensus schema stamp without reading a tx header.
 ///
-/// V3, V4, V5 and V6 share the readable tx-header layout: V4 moves the data cache
-/// tables to the cache environment and V5 re-keys them, but neither changes the
-/// tx header bytes. Older stamps still use `bundle_format` or an inline
-/// `promoted_height`. Decoding those bytes with this binary panics.
+/// The stamp is not a layout proof. V3 and V4 can hold data transactions from
+/// the old data tree. V5 can hold ingress proofs this binary rejects. V6 is
+/// the current stamp, and an earlier V6 can still store `prefix_hash` before
+/// the fees. A read-only tool refuses those populated inputs. It does not migrate.
 pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
     match version {
-        Some(version @ (3..=6)) => TxHeaderSchema {
+        Some(6) => TxHeaderSchema {
             readable: true,
+            message: "schema V6 is the current stamp. The stamp does not prove the tx-header bytes. An earlier V6 store can still contain prefix_hash before the fees. Read headers only when the store already uses the current layout.".to_owned(),
+        },
+        Some(version @ (3..=5)) => TxHeaderSchema {
+            readable: false,
             message: format!(
-                "schema V{version}: tx headers use metadata_format and decode with this binary"
+                "schema V{version} is not the current tx-header layout. A populated pre-V5 store has data transactions this binary does not read. A V5 store can hold ingress proofs this binary rejects. A read-only open does not migrate."
             ),
         },
         Some(version) if version > 6 => TxHeaderSchema {
@@ -135,11 +139,43 @@ pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
             TxHeaderSchema {
                 readable: false,
                 message: format!(
-                    "schema {stamp} is older than V3. Tx header bytes use bundle_format: Option<u64> or an inline promoted_height, not metadata_format: u8. Decoding them with this binary panics or reads garbage. V2 to V3 rewrites every tx header. A read-only open does not migrate. Release 4.0.8 uses the same V3 layout and stamps it on startup, so a database last opened by 4.0.8 should already read. An older stamp was not opened by 4.0.8. Pass --migrate-copy only when the directory name contains \"copy\"; that opens read-write and runs ensure_db_version_compatible."
+                    "schema {stamp} is older than V3. Tx header bytes use bundle_format: Option<u64> or an inline promoted_height, not metadata_format: u8. Decoding them with this binary panics or reads garbage. V2 to V3 rewrites every tx header. A read-only open does not migrate. Pass --migrate-copy only when the directory name contains \"copy\"; that opens read-write and runs ensure_db_version_compatible."
                 ),
             }
         }
     }
+}
+
+/// Refuse a consensus database this binary cannot read tx headers from.
+///
+/// V3, V4 and V5 with no data transactions and no V5 ingress proofs have no
+/// incompatible header bytes, so they pass. A V6 stamp passes only as the
+/// current stamp: the caller must already know the headers are the current layout.
+pub fn ensure_offline_consensus_headers(db: &DatabaseEnv) -> eyre::Result<()> {
+    use reth_db::Database as _;
+
+    let version = db
+        .view(crate::database_schema_version)
+        .map_err(|err| eyre!("schema txn failed: {err}"))?
+        .map_err(|err| eyre!("read consensus schema stamp: {err}"))?;
+    if let Some(found @ 3..=5) = version {
+        if crate::migration::database_contains_data_transactions(db)? {
+            eyre::bail!(
+                "schema V{found} contains data transactions. This binary does not read those header bytes. A read-only tool does not migrate."
+            );
+        }
+        if found == 5 && crate::migration::database_contains_v5_ingress_proofs(db)? {
+            eyre::bail!(
+                "schema V5 contains ingress proofs this binary rejects. A read-only tool does not migrate."
+            );
+        }
+        return Ok(());
+    }
+    let schema = tx_header_schema(version);
+    if !schema.readable {
+        eyre::bail!("{}", schema.message);
+    }
+    Ok(())
 }
 
 /// Rebuild the tx path for the tx that owns `chunk_offset` in `ledger`.
@@ -1992,7 +2028,7 @@ mod tests {
     }
 
     #[test]
-    fn tx_header_schema_accepts_v3_to_v6() {
+    fn tx_header_schema_does_not_treat_v3_to_v6_as_one_layout() {
         for version in [None, Some(0), Some(1), Some(2)] {
             let schema = tx_header_schema(version);
             assert!(!schema.readable);
@@ -2006,14 +2042,90 @@ mod tests {
                 "{}",
                 schema.message
             );
+            assert!(
+                !schema.message.contains("should already read"),
+                "{}",
+                schema.message
+            );
         }
-        for version in [3, 4, 5, 6] {
+        for version in [3, 4, 5] {
             let schema = tx_header_schema(Some(version));
-            assert!(schema.readable);
+            assert!(!schema.readable, "V{version}");
+            assert!(
+                schema.message.contains("not the current"),
+                "{}",
+                schema.message
+            );
         }
+        let current = tx_header_schema(Some(6));
+        assert!(current.readable);
+        assert!(
+            current.message.contains("prefix_hash"),
+            "{}",
+            current.message
+        );
         let newer = tx_header_schema(Some(7));
         assert!(!newer.readable);
         assert!(newer.message.contains("newer"));
+    }
+
+    #[test]
+    fn offline_tool_refuses_populated_old_headers_and_reads_current_ones() {
+        fn open() -> (
+            irys_testing_utils::utils::tempfile::TempDir,
+            reth_db::DatabaseEnv,
+        ) {
+            let dir = TempDirBuilder::new().build();
+            let db = open_or_create_db(
+                dir.path(),
+                ConsensusTables::ALL,
+                DatabaseArguments::irys_testing().expect("testing args"),
+            )
+            .expect("open db");
+            (dir, db)
+        }
+
+        let (_empty_dir, empty) = open();
+        empty
+            .update_eyre(|tx| {
+                crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V3)?;
+                Ok(())
+            })
+            .expect("stamp empty V3");
+        super::ensure_offline_consensus_headers(&empty).expect("empty V3 has no header bytes");
+
+        let (_old_dir, old) = open();
+        old.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V3)?;
+            insert_tx_header(tx, &tx_at(1, 32))?;
+            Ok(())
+        })
+        .expect("stamp populated V3");
+        let err = super::ensure_offline_consensus_headers(&old).expect_err("populated V3");
+        assert!(err.to_string().contains("data transactions"), "{err}");
+
+        let (_current_dir, current) = open();
+        current
+            .update_eyre(|tx| {
+                crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
+                insert_tx_header(tx, &tx_at(2, 32))?;
+                Ok(())
+            })
+            .expect("stamp current");
+        super::ensure_offline_consensus_headers(&current).expect("current layout");
+
+        let (_ancient_dir, ancient) = open();
+        ancient
+            .update_eyre(|tx| {
+                crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V2)?;
+                Ok(())
+            })
+            .expect("stamp V2");
+        let ancient_err = super::ensure_offline_consensus_headers(&ancient).expect_err("V2");
+        assert!(
+            ancient_err.to_string().contains("metadata_format"),
+            "{ancient_err}"
+        );
     }
 
     #[test]
