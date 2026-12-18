@@ -20,7 +20,7 @@ use irys_data_tree::{
     NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TreeDomainTag, TxRootEntry,
     TxRootError, TxRootTree, VerifyError, checked_tx_chunk_count, chunk_key, chunk_leaf,
     chunk_root, data_commitment, depth, empty, ingress_range_witness, leaf, node, size_witness,
-    tx_entry_hash, verify_noted_path, verify_tx_root_path,
+    tx_entry_hash, verify_noted_path, verify_tx_root_path, verify_tx_root_path_at_offset,
 };
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -303,7 +303,11 @@ const TX_ROOT_DESCRIPTION: &str = concat!(
     "One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. ",
     "Its proof is 1040 bytes. ",
     "Two cases change that path: one sibling byte is flipped, and the path is one sibling short. ",
-    "One tree uses a prefix above 2^32. Its low bits do not survive a binary64 parse."
+    "One tree uses a prefix above 2^32. Its low bits do not survive a binary64 parse. ",
+    "One honest tree gives its second entry a different chunk size. ",
+    "Rejected paths use a zero chunk size, a zero data size, a nonzero index-0 start, ",
+    "a last end that is not the block total, an end past the block total, ",
+    "and a trusted offset that is not the path start."
 );
 
 fn main() -> ExitCode {
@@ -781,6 +785,11 @@ fn tx_root_cases() -> Vec<TxRootCase> {
         "prefix_above_u32",
         vec![prefix_above_u32_entry()],
     ));
+    cases.push(tx_root_tree_case(
+        "second_chunk_size",
+        second_chunk_size_entries(),
+    ));
+    cases.extend(path_mutation_cases());
     cases
 }
 
@@ -821,6 +830,7 @@ fn tx_root_tree_case(name: &str, entries: Vec<TxRootEntry>) -> TxRootCase {
         proofs,
         leaf_count: None,
         expected_error: None,
+        trusted_start: None,
     }
 }
 
@@ -915,6 +925,7 @@ fn index_zero_max_count_path() -> MaxCountPath {
         }],
         leaf_count: Some(u64::from(u32::MAX)),
         expected_error: expected_error.map(str::to_owned),
+        trusted_start: None,
     };
     MaxCountPath {
         honest: case("index_0_of_u32_max", proof, None),
@@ -980,6 +991,208 @@ fn lossless_integer(value: u64) -> u64 {
         "parse this integer from its decimal text; binary64 drops low bits"
     );
     value
+}
+
+fn second_chunk_size_entries() -> Vec<TxRootEntry> {
+    vec![
+        TxRootEntry {
+            ledger_id: 1,
+            tx_id: varied_hash(20),
+            data_root: varied_hash(21),
+            data_size: 4,
+            prefix_size: 0,
+            metadata_format: 1,
+            chunk_size: 4,
+        },
+        TxRootEntry {
+            ledger_id: 1,
+            tx_id: varied_hash(22),
+            data_root: varied_hash(23),
+            data_size: 8,
+            prefix_size: 1,
+            metadata_format: 2,
+            chunk_size: 8,
+        },
+    ]
+}
+
+/// Honest one-entry path with the header or the entry changed.
+///
+/// These are not new trees. Each one keeps the path shape and fails one check.
+fn path_mutation_cases() -> Vec<TxRootCase> {
+    let entry = TxRootEntry {
+        ledger_id: 1,
+        tx_id: varied_hash(30),
+        data_root: varied_hash(31),
+        data_size: 4,
+        prefix_size: 0,
+        metadata_format: 1,
+        chunk_size: 4,
+    };
+    let tree = TxRootTree::from_entries(std::slice::from_ref(&entry)).expect("one entry fits");
+    let proof = tree.proof(0).expect("the only entry has a path");
+    let root = tree.root();
+    let root_hex = hex_of(root);
+    let mut cases = Vec::new();
+
+    let mut zero_chunk = entry.clone();
+    zero_chunk.chunk_size = 0;
+    cases.push(rejected_path_case(
+        "chunk_size_zero",
+        zero_chunk,
+        &proof,
+        &root_hex,
+        0,
+        0,
+        1,
+        None,
+        TxRootError::ChunkSizeZero,
+    ));
+
+    let mut zero_data = entry.clone();
+    zero_data.data_size = 0;
+    cases.push(rejected_path_case(
+        "data_size_zero",
+        zero_data,
+        &proof,
+        &root_hex,
+        0,
+        0,
+        1,
+        None,
+        TxRootError::DataSizeZero,
+    ));
+
+    let mut nonzero_start = proof.clone();
+    set_path_header(&mut nonzero_start, 1, 2);
+    cases.push(rejected_path_case(
+        "nonzero_index_0_start",
+        entry.clone(),
+        &nonzero_start,
+        &root_hex,
+        1,
+        2,
+        2,
+        None,
+        TxRootError::FirstLeafStartMismatch { actual: 1 },
+    ));
+
+    let mut last_end = proof.clone();
+    set_path_header(&mut last_end, 0, 2);
+    cases.push(rejected_path_case(
+        "last_end_not_total",
+        entry.clone(),
+        &last_end,
+        &root_hex,
+        0,
+        1,
+        2,
+        None,
+        TxRootError::LastLeafEndMismatch {
+            expected: 2,
+            actual: 1,
+        },
+    ));
+
+    let mut past_total = proof.clone();
+    set_path_header(&mut past_total, 0, 0);
+    cases.push(rejected_path_case(
+        "end_past_total",
+        entry.clone(),
+        &past_total,
+        &root_hex,
+        0,
+        1,
+        0,
+        None,
+        TxRootError::EndPastBlockTotal {
+            end: 1,
+            block_total: 0,
+        },
+    ));
+
+    cases.push(rejected_path_case(
+        "trusted_offset_mismatch",
+        entry,
+        &proof,
+        &root_hex,
+        0,
+        1,
+        1,
+        Some(1),
+        TxRootError::TrustedOffsetMismatch {
+            expected: 1,
+            actual: 0,
+        },
+    ));
+    cases
+}
+
+fn set_path_header(proof: &mut [u8], start: u64, block_total: u64) {
+    proof[..8].copy_from_slice(&start.to_be_bytes());
+    proof[8..16].copy_from_slice(&block_total.to_be_bytes());
+}
+
+fn rejected_path_case(
+    name: &str,
+    entry: TxRootEntry,
+    proof: &[u8],
+    root_hex: &str,
+    start: u64,
+    end: u64,
+    block_total: u64,
+    trusted_start: Option<u64>,
+    expected: TxRootError,
+) -> TxRootCase {
+    let root = NodeHash::from(hash_bytes(root_hex));
+    let error = match trusted_start {
+        Some(trusted_start) => {
+            verify_tx_root_path_at_offset(&root, 0, 1, proof, &entry, trusted_start)
+                .expect_err(name)
+        }
+        None => verify_tx_root_path(&root, 0, 1, proof, &entry).expect_err(name),
+    };
+    assert_eq!(
+        std::mem::discriminant(&error),
+        std::mem::discriminant(&expected),
+        "{name}: {error}"
+    );
+    TxRootCase {
+        name: name.to_owned(),
+        entries: vec![entry.into()],
+        root: root_hex.to_owned(),
+        proofs: vec![TxRootProofVector {
+            entry_index: 0,
+            start,
+            end,
+            block_total_chunks: block_total,
+            proof: hex_of(proof),
+        }],
+        leaf_count: None,
+        expected_error: Some(tx_root_error_name(&expected).to_owned()),
+        trusted_start,
+    }
+}
+
+fn tx_root_error_name(error: &TxRootError) -> &'static str {
+    match error {
+        TxRootError::RootMismatch => "root_mismatch",
+        TxRootError::InvalidProofLength { .. } => "invalid_proof_length",
+        TxRootError::ChunkSizeZero => "chunk_size_zero",
+        TxRootError::DataSizeZero => "data_size_zero",
+        TxRootError::FirstLeafStartMismatch { .. } => "first_leaf_start_mismatch",
+        TxRootError::LastLeafEndMismatch { .. } => "last_leaf_end_mismatch",
+        TxRootError::EndPastBlockTotal { .. } => "end_past_block_total",
+        TxRootError::TrustedOffsetMismatch { .. } => "trusted_offset_mismatch",
+        TxRootError::LeafCountOutOfRange { .. } => "leaf_count_out_of_range",
+        TxRootError::LeafIndexOutOfRange { .. } => "leaf_index_out_of_range",
+        TxRootError::ChunkRangeOverflow { .. } => "chunk_range_overflow",
+    }
+}
+
+fn hash_bytes(hex_text: &str) -> [u8; HASH_SIZE] {
+    let bytes = hex::decode(hex_text).expect("root hex");
+    bytes.as_slice().try_into().expect("root is 32 bytes")
 }
 
 fn prefix_above_u32_entry() -> TxRootEntry {
@@ -3766,6 +3979,8 @@ struct TxRootCase {
     leaf_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expected_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trusted_start: Option<u64>,
 }
 
 #[derive(Serialize)]

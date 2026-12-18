@@ -1,5 +1,5 @@
 {
-  "description": "Plain RFC 9162 transaction roots and leaf-to-root paths (spec §10, §13.5). Trees have 0, 1, 2, 3, 5, 8, and 100 entries. The empty root is 32 zero bytes and has no path. Each non-empty tree has paths for its first, middle, and last entries. Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. The chunk size is 4 for every entry. One more tree uses Publish, distinct hash bytes, data sizes with a nonzero high byte, and prefixes within the data size. One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. Its proof is 1040 bytes. Two cases change that path: one sibling byte is flipped, and the path is one sibling short. One tree uses a prefix above 2^32. Its low bits do not survive a binary64 parse.",
+  "description": "Plain RFC 9162 transaction roots and leaf-to-root paths (spec §10, §13.5). Trees have 0, 1, 2, 3, 5, 8, and 100 entries. The empty root is 32 zero bytes and has no path. Each non-empty tree has paths for its first, middle, and last entries. Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. The chunk size is 4 for every entry. One more tree uses Publish, distinct hash bytes, data sizes with a nonzero high byte, and prefixes within the data size. One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. Its proof is 1040 bytes. Two cases change that path: one sibling byte is flipped, and the path is one sibling short. One tree uses a prefix above 2^32. Its low bits do not survive a binary64 parse. One honest tree gives its second entry a different chunk size. Rejected paths use a zero chunk size, a zero data size, a nonzero index-0 start, a last end that is not the block total, an end past the block total, and a trusted offset that is not the path start.",
   "cases": [
     {
       "name": "0_entries",
@@ -1387,6 +1387,197 @@
           "proof": "00000000000000000000000000000001"
         }
       ]
+    },
+    {
+      "name": "second_chunk_size",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "5768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566",
+          "data_root": "68798a9bacbdcedff00112233445566778899aabbccddeef0011223344556677",
+          "data_size": 4,
+          "prefix_size": 0,
+          "metadata_format": 1,
+          "chunk_size": 4
+        },
+        {
+          "ledger_id": 1,
+          "tx_id": "798a9bacbdcedff00112233445566778899aabbccddeef001122334455667788",
+          "data_root": "8a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899",
+          "data_size": 8,
+          "prefix_size": 1,
+          "metadata_format": 2,
+          "chunk_size": 8
+        }
+      ],
+      "root": "f0b076f1af5d8c1a872c0cc88263a8ef8f2d0298523e024b0d14b634b65551d4",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 2,
+          "proof": "00000000000000000000000000000002a8c1a557a5dbad455d846c3b38b0f83a1ee47af54c76acf62e22e565fdec490a"
+        },
+        {
+          "entry_index": 1,
+          "start": 1,
+          "end": 2,
+          "block_total_chunks": 2,
+          "proof": "00000000000000010000000000000002773a18ac685d993ae4e9b011f9c7f3ba44af2e37d9d763c459f6cad7672bbd7b"
+        }
+      ]
+    },
+    {
+      "name": "chunk_size_zero",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0112233445566778899aabbccddeef00112233445566778899aabbccddeeff10",
+          "data_root": "12233445566778899aabbccddeef00112233445566778899aabbccddeeff1021",
+          "data_size": 4,
+          "prefix_size": 0,
+          "metadata_format": 1,
+          "chunk_size": 0
+        }
+      ],
+      "root": "b5b973627199feaf6e55c1864ce071a51cf201548f0e1bfd0a9275e513663fe4",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 0,
+          "block_total_chunks": 1,
+          "proof": "00000000000000000000000000000001"
+        }
+      ],
+      "expected_error": "chunk_size_zero"
+    },
+    {
+      "name": "data_size_zero",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0112233445566778899aabbccddeef00112233445566778899aabbccddeeff10",
+          "data_root": "12233445566778899aabbccddeef00112233445566778899aabbccddeeff1021",
+          "data_size": 0,
+          "prefix_size": 0,
+          "metadata_format": 1,
+          "chunk_size": 4
+        }
+      ],
+      "root": "b5b973627199feaf6e55c1864ce071a51cf201548f0e1bfd0a9275e513663fe4",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 0,
+          "block_total_chunks": 1,
+          "proof": "00000000000000000000000000000001"
+        }
+      ],
+      "expected_error": "data_size_zero"
+    },
+    {
+      "name": "nonzero_index_0_start",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0112233445566778899aabbccddeef00112233445566778899aabbccddeeff10",
+          "data_root": "12233445566778899aabbccddeef00112233445566778899aabbccddeeff1021",
+          "data_size": 4,
+          "prefix_size": 0,
+          "metadata_format": 1,
+          "chunk_size": 4
+        }
+      ],
+      "root": "b5b973627199feaf6e55c1864ce071a51cf201548f0e1bfd0a9275e513663fe4",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 1,
+          "end": 2,
+          "block_total_chunks": 2,
+          "proof": "00000000000000010000000000000002"
+        }
+      ],
+      "expected_error": "first_leaf_start_mismatch"
+    },
+    {
+      "name": "last_end_not_total",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0112233445566778899aabbccddeef00112233445566778899aabbccddeeff10",
+          "data_root": "12233445566778899aabbccddeef00112233445566778899aabbccddeeff1021",
+          "data_size": 4,
+          "prefix_size": 0,
+          "metadata_format": 1,
+          "chunk_size": 4
+        }
+      ],
+      "root": "b5b973627199feaf6e55c1864ce071a51cf201548f0e1bfd0a9275e513663fe4",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 2,
+          "proof": "00000000000000000000000000000002"
+        }
+      ],
+      "expected_error": "last_leaf_end_mismatch"
+    },
+    {
+      "name": "end_past_total",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0112233445566778899aabbccddeef00112233445566778899aabbccddeeff10",
+          "data_root": "12233445566778899aabbccddeef00112233445566778899aabbccddeeff1021",
+          "data_size": 4,
+          "prefix_size": 0,
+          "metadata_format": 1,
+          "chunk_size": 4
+        }
+      ],
+      "root": "b5b973627199feaf6e55c1864ce071a51cf201548f0e1bfd0a9275e513663fe4",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 0,
+          "proof": "00000000000000000000000000000000"
+        }
+      ],
+      "expected_error": "end_past_block_total"
+    },
+    {
+      "name": "trusted_offset_mismatch",
+      "entries": [
+        {
+          "ledger_id": 1,
+          "tx_id": "0112233445566778899aabbccddeef00112233445566778899aabbccddeeff10",
+          "data_root": "12233445566778899aabbccddeef00112233445566778899aabbccddeeff1021",
+          "data_size": 4,
+          "prefix_size": 0,
+          "metadata_format": 1,
+          "chunk_size": 4
+        }
+      ],
+      "root": "b5b973627199feaf6e55c1864ce071a51cf201548f0e1bfd0a9275e513663fe4",
+      "proofs": [
+        {
+          "entry_index": 0,
+          "start": 0,
+          "end": 1,
+          "block_total_chunks": 1,
+          "proof": "00000000000000000000000000000001"
+        }
+      ],
+      "expected_error": "trusted_offset_mismatch",
+      "trusted_start": 1
     }
   ]
 }

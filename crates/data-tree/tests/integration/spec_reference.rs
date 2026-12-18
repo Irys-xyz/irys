@@ -148,6 +148,8 @@ struct TxRootCase {
     leaf_count: Option<u64>,
     #[serde(default)]
     expected_error: Option<String>,
+    #[serde(default)]
+    trusted_start: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -731,7 +733,7 @@ fn reference_matches_tx_root_vectors() {
             .leaf_count
             .map(|count| usize::try_from(count).expect("N fits usize"))
             .unwrap_or(entries.len());
-        if !declared_count {
+        if case.expected_error.is_none() && !declared_count {
             assert_eq!(
                 hex_of(&reference::tx_root(&entries)),
                 case.root,
@@ -758,13 +760,19 @@ fn reference_matches_tx_root_vectors() {
         let root = hash_of(&case.root);
         for vector in &case.proofs {
             let proof = hex::decode(&vector.proof).expect("proof hex");
-            let result = reference::verify_tx_root_path(
-                &root,
-                vector.entry_index,
-                leaf_count,
-                &proof,
-                &entries[vector.entry_index],
-            );
+            let entry = &entries[vector.entry_index];
+            let result = if let Some(trusted_start) = case.trusted_start {
+                reference::verify_tx_root_path_at_offset(
+                    &root,
+                    vector.entry_index,
+                    leaf_count,
+                    &proof,
+                    entry,
+                    trusted_start,
+                )
+            } else {
+                reference::verify_tx_root_path(&root, vector.entry_index, leaf_count, &proof, entry)
+            };
             match case.expected_error.as_deref() {
                 None => {
                     let (start, end, block_total) = result.expect(&case.name);
