@@ -3640,7 +3640,7 @@ mod tests {
     /// Ten thousand copies share one commitment. The first holds the path.
     ///
     /// The scan reads the next key and defers its value. One page is 32 rows.
-    /// This page does not read the deferred key.
+    /// The first page reads 32 values. It reads key 33 but does not count that row.
     #[test]
     fn slow_stored_chunk_paths_read_few_placement_rows_when_the_first_of_ten_thousand_copies_is_enough()
     -> eyre::Result<()> {

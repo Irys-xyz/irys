@@ -245,7 +245,8 @@ node does not read it. A chunk a storage module failed to read counts. When
 the storage-module search finished, the request is refused with 400 and the
 message
 `a request can read at most 16 chunks from the chunk cache; ask for a shorter range`.
-A range of 16 or fewer of those chunks is served when that search finished.
+If 1 to 16 paths are missing, the node checks the cache. It can serve the
+range only if it finds and verifies every path.
 A range whose paths are in storage modules can still be 256 chunks.
 A shorter request can still fail.
 
