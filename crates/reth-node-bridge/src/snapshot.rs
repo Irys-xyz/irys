@@ -9,7 +9,9 @@
 //! (`RocksDBProvider` is a zero-sized stub — see `crates/cli/src/db_utils.rs`).
 //! Only `db/` (mdbx) and `static_files/` are required for bootstrap.
 //!
-//! Excluded as node-local:
+//! A snapshot carries `db/mdbx.dat` and the files under `static_files/`.
+//! The importer allows those paths and no others. These entries stay on the
+//! node:
 //! * `blobstore/` — mempool blob cache, re-downloaded on sync
 //! * `discovery-secret`, `jwt.hex`, `known-peers.json` — node network identity
 //! * `reth.toml` — node-specific config
@@ -27,27 +29,20 @@ use std::path::Path;
 
 pub const RETH_DB_DIR: &str = "db";
 pub const RETH_STATIC_FILES_DIR: &str = "static_files";
-/// Paths under `reth/` that a snapshot does not carry. The importer refuses
-/// the same names.
-pub const RETH_NODE_LOCAL_PATHS: &[&str] = &[
-    "blobstore",
-    "discovery-secret",
-    "jwt.hex",
-    "known-peers.json",
-    "reth.toml",
-    "invalid_block_hooks",
-    "logs",
-    "rocksdb",
-];
 
 /// `rel` is relative to the `reth/` directory, with `/` separators.
-pub fn is_reth_node_local_path(rel: &str) -> bool {
-    RETH_NODE_LOCAL_PATHS.iter().any(|name| {
-        rel == *name
-            || rel
-                .strip_prefix(name)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+///
+/// Export writes `db/mdbx.dat` and files below `static_files/`. The importer
+/// allows the same paths.
+pub fn is_exported_reth_path(rel: &str) -> bool {
+    let Some((head, tail)) = rel.split_once('/') else {
+        return false;
+    };
+    match head {
+        RETH_DB_DIR => tail == "mdbx.dat",
+        RETH_STATIC_FILES_DIR => !tail.is_empty(),
+        _ => false,
+    }
 }
 /// Stage ID whose checkpoint marks the highest fully-processed Reth block.
 /// Mirrors `reth_stages_types::StageId::Finish.as_ref()`, hard-coded here to
@@ -106,9 +101,11 @@ pub fn snapshot_reth_state(
             .with_context(|| format!("creating dest {}", dest_reth_dir.display()))?;
     }
 
-    // `db` and `static_files` are chain state. The names below are not.
-    if is_reth_node_local_path(RETH_DB_DIR) || is_reth_node_local_path(RETH_STATIC_FILES_DIR) {
-        eyre::bail!("reth chain-state directories are marked node-local");
+    // The importer allows only these paths. Keep the copy on the same list.
+    let db_rel = format!("{RETH_DB_DIR}/mdbx.dat");
+    let static_rel = format!("{RETH_STATIC_FILES_DIR}/segment");
+    if !is_exported_reth_path(&db_rel) || !is_exported_reth_path(&static_rel) {
+        eyre::bail!("reth snapshot paths are not on the export allowlist");
     }
 
     let db = open_reth_db_read_only(&src_db)?;

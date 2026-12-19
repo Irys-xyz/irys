@@ -362,11 +362,9 @@ fn refuse_disallowed_declared_paths(files: &[ManifestFile]) -> eyre::Result<()> 
                     );
                 };
                 if root == RETH_SUBDIR
-                    && irys_reth_node_bridge::snapshot::is_reth_node_local_path(under)
+                    && !irys_reth_node_bridge::snapshot::is_exported_reth_path(under)
                 {
-                    eyre::bail!(
-                        "snapshot declares {path}, which is node-local and is not part of a snapshot"
-                    );
+                    eyre::bail!("snapshot declares {path}, which is not an exported Reth path");
                 }
             }
             _ => {}

@@ -858,6 +858,32 @@ mod round_trip_tests {
         assert_eq!(file_bytes(&target_dir), before);
     }
 
+    /// Export writes `reth/db/mdbx.dat` and files under `reth/static_files/`.
+    /// `reth/JWT.HEX` is neither. Forced import must refuse it.
+    #[test]
+    fn forced_import_refuses_a_mixed_case_reth_jwt() {
+        let src_keep = TempDirBuilder::new().build();
+        build_source(src_keep.path());
+        let (_archive_keep, archive_path) = build_snapshot(src_keep.path(), 4252);
+        let (_crafted_keep, crafted) =
+            repack_with_rebuilt_manifest(&archive_path, &|staging: &Path| {
+                std::fs::write(staging.join("reth/JWT.HEX"), b"secret").expect("write jwt");
+            });
+
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(ImportOpts {
+            input: crafted,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4252,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect_err("a mixed-case reth jwt path must be refused");
+        assert!(err.to_string().contains("JWT.HEX"), "{err}");
+        assert_eq!(file_bytes(&target_dir), before);
+    }
+
     fn repack_with_rebuilt_manifest(
         original: &Path,
         edit: &dyn Fn(&Path),
