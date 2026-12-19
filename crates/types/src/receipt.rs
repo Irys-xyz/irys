@@ -423,7 +423,8 @@ pub fn verify_chunk_range_proof(
 /// function does no I/O. `data_root` and `data_size` are the transaction
 /// commitment. The caller stores the returned proof on the receipt.
 /// [`irys_data_tree::chunk_root_range_proof`] already verifies the bytes it
-/// returns, so this function does not open them again. A path count that is
+/// returns, so this function does not open them again. An empty or inverted
+/// range is rejected before the path count is checked. A path count that is
 /// not `chunk_end - chunk_start` is rejected before the proof is built.
 pub fn build_chunk_range_proof<P: AsRef<[u8]>>(
     data_root: DataRoot,
@@ -433,7 +434,13 @@ pub fn build_chunk_range_proof<P: AsRef<[u8]>>(
     paths: &[P],
     geometry: &Geometry,
 ) -> Result<ChunkRangeProof, ChunkRangeProofError> {
-    let expected = chunk_end.saturating_sub(chunk_start);
+    if chunk_end <= chunk_start {
+        return Err(ChunkRangeProofError::EmptyRange {
+            start: chunk_start,
+            end: chunk_end,
+        });
+    }
+    let expected = chunk_end - chunk_start;
     if usize::try_from(expected) != Ok(paths.len()) {
         return Err(VerifyError::ChunkPathCountMismatch {
             expected,
@@ -1746,6 +1753,40 @@ mod tests {
                 expected: 2,
                 actual: 1
             })
+        );
+    }
+
+    /// An inverted range is empty. The builder reports the caller's bounds.
+    #[test]
+    fn build_chunk_range_proof_rejects_an_inverted_range() {
+        let tree = testing_tree(&tree_bytes(1, false));
+        let verified = verified_for(&tree);
+        let paths = stored_paths(&tree, 0, 1);
+        let with_paths = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            5,
+            2,
+            &paths,
+            &Geometry::TESTING,
+        )
+        .expect_err("inverted range");
+        assert_eq!(
+            with_paths,
+            ChunkRangeProofError::EmptyRange { start: 5, end: 2 }
+        );
+        let with_no_paths = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            5,
+            5,
+            &[] as &[Vec<u8>],
+            &Geometry::TESTING,
+        )
+        .expect_err("empty range");
+        assert_eq!(
+            with_no_paths,
+            ChunkRangeProofError::EmptyRange { start: 5, end: 5 }
         );
     }
 
