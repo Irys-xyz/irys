@@ -192,8 +192,12 @@ impl ApiClientExt for IrysApiClient {
             .pop_if_empty()
             .extend(["tx", &tx_id.to_string(), "receipt"]);
         url.query_pairs_mut().append_pair("ledger", ledger);
-        self.make_request_url(url.as_str(), Method::GET, None::<&()>)
-            .await
+        // The same cap covers the untrusted server and the trusted node.
+        // A configured limit below the receipt cap still applies.
+        let cap = self
+            .max_peer_response_bytes
+            .min(crate::TX_RECEIPT_RESPONSE_CAP);
+        self.get_json_capped(url.as_str(), cap).await
     }
 
     async fn get_data_price(

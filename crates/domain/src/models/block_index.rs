@@ -906,6 +906,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn block_index_hash_by_height_reports_a_missing_height_as_absent() {
+        // A missing migrated-hash row is None. A database error stays Err.
+        // Absence does not depend on the wording of the error.
+        let (_empty_tmp, empty) = build_uniform_index(0);
+        assert_eq!(
+            empty
+                .db()
+                .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, 0))
+                .expect("empty index read"),
+            None
+        );
+        let (_tmp, populated) = build_uniform_index(1);
+        assert!(
+            populated
+                .db()
+                .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, 0))
+                .expect("height 0")
+                .is_some()
+        );
+        assert_eq!(
+            populated
+                .db()
+                .view_eyre(|tx| irys_database::block_index_hash_by_height(tx, 5))
+                .expect("missing height"),
+            None
+        );
+    }
+
     /// Builds a `BlockIndex` where the Publish ledger is introduced at
     /// `publish_introduction_height`. Blocks below that height carry only the
     /// Submit ledger; blocks at and above carry both.
