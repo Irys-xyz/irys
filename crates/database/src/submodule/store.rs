@@ -1414,14 +1414,14 @@ macro_rules! dispatch_index {
 /// `data_root_rows_read` counts every data-root index row read for this page,
 /// decodable or not. The look-ahead key is not included.
 ///
-/// `last_start`, when `more` is set, is the cursor for the next page. Pass it
-/// back as `after` with nothing added. RocksDB stores the first unread key.
-/// A page of only undecodable keys leaves it empty. MDBX stores the last
-/// returned start, big-endian.
+/// `resume_key`, when `more` is set, is the cursor for the next page. Pass it
+/// back as `after` with nothing added. RocksDB stores the first unread key,
+/// including when no row on the page decoded. MDBX stores the last returned
+/// start, big-endian.
 #[derive(Debug)]
 pub struct DataRootInfoPage {
     pub rows: Vec<DataRootInfo>,
-    pub last_start: Option<Vec<u8>>,
+    pub resume_key: Option<Vec<u8>>,
     pub more: bool,
     pub error: Option<eyre::Report>,
     pub data_root_rows_read: u32,
@@ -1464,7 +1464,7 @@ fn mdbx_data_root_info_page(
         return Ok(DataRootInfoPage {
             data_root_rows_read: data_root_rows_read_count(rows.len()),
             rows,
-            last_start: last_start.map(|start| start.to_be_bytes().to_vec()),
+            resume_key: last_start.map(|start| start.to_be_bytes().to_vec()),
             more: false,
             error: None,
         });
@@ -1477,7 +1477,7 @@ fn mdbx_data_root_info_page(
         return Ok(DataRootInfoPage {
             data_root_rows_read: data_root_rows_read_count(rows.len()),
             rows,
-            last_start: None,
+            resume_key: None,
             more: false,
             error: None,
         });
@@ -1486,7 +1486,7 @@ fn mdbx_data_root_info_page(
     Ok(DataRootInfoPage {
         data_root_rows_read: data_root_rows_read_count(rows.len()),
         rows,
-        last_start: Some(cursor.to_be_bytes().to_vec()),
+        resume_key: Some(cursor.to_be_bytes().to_vec()),
         more: true,
         error: None,
     })
@@ -1602,12 +1602,13 @@ impl SubmoduleIndex {
     /// One page of data-commitment rows for `commitment`.
     ///
     /// RocksDB v1 reads the prefix in key order and stops after `limit`
-    /// values. A value that does not decode still counts. `after` is the
-    /// previous page's cursor: the first unread key, not one past a decoded
-    /// start. `more` is true when another row remains, and that look-ahead
-    /// key is not included in `data_root_rows_read`. MDBX stores one blob:
-    /// this slices that list. Its cursor is the last returned start. A blob
-    /// whose cursor cannot advance is returned whole.
+    /// rows. A key that does not decode still counts, and its value is not
+    /// read. A value that does not decode still counts. `after` is the
+    /// previous page's resume key: the first unread key. `more` is true when
+    /// another row remains, and that look-ahead key is not included in
+    /// `data_root_rows_read`. MDBX stores one blob: this slices that list.
+    /// Its resume key is the last returned start, big-endian. A blob whose
+    /// cursor cannot advance is returned whole.
     pub fn data_root_info_page(
         &self,
         commitment: irys_types::DataCommitment,
@@ -2114,7 +2115,7 @@ mod tests {
         assert_eq!(first.rows[0].start_offset.0, 2);
         assert!(first.more);
         assert!(first.error.is_none());
-        let cursor = first.last_start.expect("first page has a cursor");
+        let cursor = first.resume_key.expect("first page has a cursor");
         let second = store.data_root_info_page(commitment, Some(&cursor), 1)?;
         assert_eq!(second.rows.len(), 1, "{second:?}");
         assert_eq!(second.rows[0].start_offset.0, 7);

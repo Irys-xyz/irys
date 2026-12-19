@@ -99,6 +99,8 @@ thread_local! {
     /// `CachedChunks` rows read while collecting receipt paths. The row decode
     /// includes the chunk body, so this counts that cost.
     static CACHE_PATH_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Placement index rows charged by `get_stored_chunk_paths` on this thread.
+    static PLACEMENT_ROWS_CHARGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -145,6 +147,18 @@ fn note_cache_path_row_read() {
     CACHE_PATH_ROWS_READ.with(|cell| cell.set(cell.get().saturating_add(1)));
 }
 
+#[cfg(test)]
+fn note_placement_rows_charged(count: u32) {
+    PLACEMENT_ROWS_CHARGED.with(|cell| {
+        cell.set(cell.get().saturating_add(u64::from(count)));
+    });
+}
+
+#[cfg(test)]
+fn take_placement_rows_charged() -> u64 {
+    PLACEMENT_ROWS_CHARGED.with(|cell| cell.replace(0))
+}
+
 /// `true` when `error` is a storage hole: the index names a body this file does not hold.
 pub fn missing_on_disk(error: &eyre::Report) -> bool {
     error
@@ -188,8 +202,8 @@ fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<Unpacked
 /// [`MAX_PLACEMENT_ROWS_PER_RECEIPT`] rows stops.
 pub const MAX_CHUNK_RECEIPT_CHUNKS: u32 = 256;
 
-/// Placement values read before a receipt search stops on this node.
-/// A value that does not decode still counts.
+/// Data-root index rows charged before a receipt search stops on this node.
+/// A key or a value that does not decode still counts. The look-ahead key does not.
 const MAX_PLACEMENT_ROWS_PER_RECEIPT: u32 = 64;
 
 /// Rows in one placement page. The search stops inside a page once every slot is found.
@@ -220,7 +234,7 @@ pub struct CachedChunkReceiptLimit;
 pub struct PlacementSearchIncomplete;
 
 struct PlacementScan {
-    decoded: u32,
+    rows: u32,
     stopped_early: bool,
 }
 
@@ -862,7 +876,7 @@ impl ChunkProvider {
         // Clone the module list and drop the guard before any index read.
         let modules: Vec<_> = self.storage_modules_guard.read().iter().cloned().collect();
         let mut scan = PlacementScan {
-            decoded: 0,
+            rows: 0,
             stopped_early: false,
         };
         index_read_metrics::with_caller(SERVE_CHUNK_PATH, || {
@@ -932,7 +946,7 @@ impl ChunkProvider {
             if path_slots_full(slots) || scan.stopped_early {
                 return;
             }
-            if scan.decoded >= MAX_PLACEMENT_ROWS_PER_RECEIPT {
+            if scan.rows >= MAX_PLACEMENT_ROWS_PER_RECEIPT {
                 scan.stopped_early = true;
                 return;
             }
@@ -941,7 +955,7 @@ impl ChunkProvider {
                 if path_slots_full(slots) || scan.stopped_early {
                     return;
                 }
-                let room = MAX_PLACEMENT_ROWS_PER_RECEIPT.saturating_sub(scan.decoded);
+                let room = MAX_PLACEMENT_ROWS_PER_RECEIPT.saturating_sub(scan.rows);
                 if room == 0 {
                     scan.stopped_early = true;
                     return;
@@ -966,7 +980,7 @@ impl ChunkProvider {
                     break;
                 };
                 let data_root_rows_read = page.data_root_rows_read;
-                let last_start = page.last_start;
+                let resume_key = page.resume_key;
                 let more = page.more;
                 for info in page.rows {
                     if path_slots_full(slots) {
@@ -1029,11 +1043,13 @@ impl ChunkProvider {
                         block_slot(&mut slots[index], error);
                     }
                 }
-                // The look-ahead key is not read and is not charged. The next
-                // page charges it when that page reads it. A value that does
-                // not decode is still charged. A page error charges the
-                // values read before it.
-                scan.decoded = scan.decoded.saturating_add(data_root_rows_read);
+                // The look-ahead key is not charged. The next page charges it
+                // when that page reads it. A key or a value that does not
+                // decode is still charged. A page error charges the rows
+                // read before it.
+                scan.rows = scan.rows.saturating_add(data_root_rows_read);
+                #[cfg(test)]
+                note_placement_rows_charged(data_root_rows_read);
                 if let Some(error) = page.error {
                     debug!(error = %error, "data_commitment index read failed");
                     block_missing_slots(slots, error.to_string());
@@ -1045,18 +1061,18 @@ impl ChunkProvider {
                 if !more {
                     break;
                 }
-                if scan.decoded >= MAX_PLACEMENT_ROWS_PER_RECEIPT {
+                if scan.rows >= MAX_PLACEMENT_ROWS_PER_RECEIPT {
                     scan.stopped_early = true;
                     return;
                 }
-                // A page of only undecodable keys has no resume key. `more`
-                // means a further key was left unread, so the search did not
-                // finish. A mixed page resumes at that key.
-                let Some(last_start) = last_start else {
+                // RocksDB sets the resume key whenever more rows exist,
+                // including a page of only undecodable keys. An engine that
+                // cannot name the next row stops here.
+                let Some(resume_key) = resume_key else {
                     scan.stopped_early = true;
                     break;
                 };
-                after = Some(last_start);
+                after = Some(resume_key);
             }
         }
     }
@@ -3426,7 +3442,8 @@ mod tests {
         Ok(())
     }
 
-    /// One module path is damaged. Its sibling on the same module still opens.
+    /// One module path is damaged. The cache has only chunk 0. One lookup
+    /// returns both paths. A stop on the damaged path would drop chunk 1.
     #[test]
     fn stored_chunk_paths_keep_a_good_sibling_when_one_module_path_is_damaged() -> eyre::Result<()>
     {
@@ -3632,8 +3649,8 @@ mod tests {
 
     /// Ten thousand copies share one commitment. The first holds the path.
     ///
-    /// A full prefix scan decodes every later row. One page is 32. The extra
-    /// key that shows the page is not the last is not decoded.
+    /// A full prefix scan reads every later row. One page is 32. The extra
+    /// key that shows the page is not the last is not read.
     #[test]
     fn slow_stored_chunk_paths_read_few_placement_rows_when_the_first_of_ten_thousand_copies_is_enough()
     -> eyre::Result<()> {
@@ -3891,7 +3908,91 @@ mod tests {
         );
         let _ = irys_database::submodule::take_data_root_rows_read();
 
+        let _ = super::take_placement_rows_charged();
         let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        let charged = super::take_placement_rows_charged();
+        let stopped = result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some()
+        });
+        assert!(
+            stopped && rows == 0 && charged == u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT),
+            "a malformed key counts against the cap and its value is not read; rows={rows}, charged={charged}, served={}",
+            result.is_ok()
+        );
+        Ok(())
+    }
+
+    /// 32 malformed keys, then one valid placement. The path is inside the cap.
+    #[test]
+    fn stored_chunk_paths_serve_a_path_after_thirty_two_malformed_keys() -> eyre::Result<()> {
+        const BAD_KEYS: u32 = 32;
+        let (tmp, config) = opened_span("stored-paths-32-bad-keys", u64::from(BAD_KEYS) + 1);
+        let sm = assigned(&config, 0, 0, "hdd0", BAD_KEYS + 1);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, u64::from(BAD_KEYS));
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        for index in 0..BAD_KEYS {
+            submodule.db.insert_raw_data_root_key(
+                &malformed_placement_key(&commitment, index),
+                &[0_u8; 4],
+            )?;
+        }
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = super::take_placement_rows_charged();
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let charged = super::take_placement_rows_charged();
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        assert_eq!(
+            charged,
+            u64::from(BAD_KEYS) + 1,
+            "32 malformed keys and the valid row are charged; charged={charged}"
+        );
+        assert_eq!(rows, 1, "only the valid value is read; rows={rows}");
+        assert_eq!(
+            result
+                .expect("the path after 32 malformed keys is served")
+                .as_deref(),
+            Some(paths_of(&tx, 0, 1).as_slice())
+        );
+        Ok(())
+    }
+
+    /// 64 malformed keys, then one valid placement. The cap stops before that row.
+    #[test]
+    fn stored_chunk_paths_stop_after_sixty_four_malformed_keys() -> eyre::Result<()> {
+        const BAD_KEYS: u32 = 64;
+        let (tmp, config) = opened_span("stored-paths-64-bad-keys", u64::from(BAD_KEYS) + 1);
+        let sm = assigned(&config, 0, 0, "hdd0", BAD_KEYS + 1);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, u64::from(BAD_KEYS));
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        for index in 0..BAD_KEYS {
+            submodule.db.insert_raw_data_root_key(
+                &malformed_placement_key(&commitment, index),
+                &[0_u8; 4],
+            )?;
+        }
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = super::take_placement_rows_charged();
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let charged = super::take_placement_rows_charged();
         let rows = irys_database::submodule::take_data_root_rows_read();
         let stopped = result.as_ref().is_err_and(|error| {
             error
@@ -3899,8 +4000,8 @@ mod tests {
                 .is_some()
         });
         assert!(
-            stopped && rows == 0,
-            "a malformed key counts against the cap and its value is not read; rows={rows}, served={}",
+            stopped && charged == u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT) && rows == 0,
+            "64 malformed keys stop the search before the valid row; charged={charged}, rows={rows}, served={}",
             result.is_ok()
         );
         Ok(())
@@ -3924,10 +4025,10 @@ mod tests {
             if !more {
                 return pages;
             }
-            after = page.last_start;
+            after = page.resume_key;
             assert!(
                 after.is_some(),
-                "a page that decoded a row resumes at the first unread key; pages={pages:?}"
+                "a page with more rows resumes at the first unread key; pages={pages:?}"
             );
         }
         panic!("placement pages did not end: {pages:?}");

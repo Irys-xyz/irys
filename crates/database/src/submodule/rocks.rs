@@ -1306,12 +1306,11 @@ impl RocksSubmoduleStore {
     /// `after` is the first key this page reads. `None` starts at the first
     /// row for `commitment`. At most `limit` rows are charged. The key is
     /// checked before the value is read. A further key sets `more` and its
-    /// value is left for the next page. When this page read a decodable key,
-    /// `last_start` is the first unread key and the next page seeks it. A page
-    /// of only undecodable keys leaves `last_start` empty. A key or a value
-    /// that does not decode still counts toward
-    /// `limit` and `data_root_rows_read`. An iterator error returns the rows
-    /// already decoded.
+    /// value is left for the next page. `resume_key` is that first unread
+    /// key whenever more rows exist, including a page of only undecodable
+    /// keys. A key or a value that does not decode still counts toward
+    /// `limit` and `data_root_rows_read`. A value is decoded from the
+    /// borrowed slice. An iterator error returns the rows already decoded.
     pub(crate) fn data_root_info_page(
         &self,
         commitment: &DataCommitment,
@@ -1334,25 +1333,15 @@ impl RocksSubmoduleStore {
         let mut iter = snap.raw_iterator_cf_opt(&handle, opts);
         iter.seek(start);
         let mut rows = Vec::new();
-        let mut saw_valid = false;
         let mut data_root_rows_read = 0_usize;
-        // Resume at the look-ahead key only after a decodable row. A page of
-        // undecodable keys has no cursor the caller can trust to mean "continue".
-        let resume_at = |saw_valid: bool, key: Option<&[u8]>| -> Option<Vec<u8>> {
-            if saw_valid {
-                key.map(<[u8]>::to_vec)
-            } else {
-                None
-            }
-        };
         let finish = |rows: Vec<DataRootInfo>,
-                      last_start: Option<Vec<u8>>,
+                      resume_key: Option<Vec<u8>>,
                       more: bool,
                       error: Option<eyre::Report>,
                       data_root_rows_read: usize| {
             super::store::DataRootInfoPage {
                 rows,
-                last_start,
+                resume_key,
                 more,
                 error,
                 data_root_rows_read: super::store::data_root_rows_read_count(data_root_rows_read),
@@ -1369,7 +1358,7 @@ impl RocksSubmoduleStore {
                 ));
             }
             // Key shape and the budget are decided before `value()`, so a
-            // look-ahead key and a malformed key do not copy a value.
+            // look-ahead key and a malformed key do not read a value.
             let step = if let Some(key) = iter.key() {
                 if key.len() < 32 || key[..32] != prefix {
                     PageStep::Stop
@@ -1388,31 +1377,32 @@ impl RocksSubmoduleStore {
                 PageStep::Stop => break,
                 PageStep::Malformed => {
                     if data_root_rows_read == limit {
-                        let cursor = resume_at(saw_valid, iter.key());
-                        return Ok(finish(rows, cursor, true, None, data_root_rows_read));
+                        let resume_key = iter.key().map(<[u8]>::to_vec);
+                        return Ok(finish(rows, resume_key, true, None, data_root_rows_read));
                     }
                     data_root_rows_read += 1;
                     iter.next();
                 }
                 PageStep::Full => {
-                    let cursor = resume_at(saw_valid, iter.key());
-                    return Ok(finish(rows, cursor, true, None, data_root_rows_read));
+                    let resume_key = iter.key().map(<[u8]>::to_vec);
+                    return Ok(finish(rows, resume_key, true, None, data_root_rows_read));
                 }
                 PageStep::Read => {
-                    let Some(value) = iter.value() else {
-                        let error = match iter.status() {
-                            Err(error) => eyre::eyre!("scan data-root placements: {error}"),
-                            Ok(()) => eyre::eyre!("scan data-root placements: missing value"),
+                    let decoded = {
+                        let Some(value) = iter.value() else {
+                            let error = match iter.status() {
+                                Err(error) => eyre::eyre!("scan data-root placements: {error}"),
+                                Ok(()) => eyre::eyre!("scan data-root placements: missing value"),
+                            };
+                            return Ok(finish(rows, None, false, Some(error), data_root_rows_read));
                         };
-                        return Ok(finish(rows, None, false, Some(error), data_root_rows_read));
+                        // Count the read, not the decode. A bad value still costs a read.
+                        #[cfg(any(test, feature = "test-utils"))]
+                        note_data_root_row_read();
+                        records::decode_data_root(value).ok()
                     };
-                    let value = value.to_vec();
-                    // Count the copy, not the decode. A bad value still costs a read.
-                    #[cfg(any(test, feature = "test-utils"))]
-                    note_data_root_row_read();
                     data_root_rows_read += 1;
-                    saw_valid = true;
-                    if let Ok(point) = records::decode_data_root(&value) {
+                    if let Some(point) = decoded {
                         rows.push(DataRootInfo {
                             start_offset: irys_types::RelativeChunkOffset(point.tx_start),
                             data_size: point.data_size,
@@ -5341,7 +5331,8 @@ impl<'a> Batch<'a> {
 
 #[cfg(any(test, feature = "test-utils"))]
 thread_local! {
-    /// Data-root index values copied on this thread. A parallel test does not add to it.
+    /// Data-root index values read on this thread. A malformed key does not
+    /// count. A parallel test does not add to it.
     static DATA_ROOT_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
