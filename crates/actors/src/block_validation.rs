@@ -477,10 +477,6 @@ pub enum PreValidationError {
         expected: u64,
         recomputed: u64,
     },
-    /// `parent.total_chunks + chunks added` does not fit in `u64`.
-    #[error("total_chunks overflow for ledger {ledger_id}")]
-    TotalChunksOverflow { ledger_id: u32 },
-
     /// Parent `total_chunks` plus this block's chunk counts does not fit in `u64`.
     /// A saturated header would disagree with the transaction root and with the
     /// block index, so the block is invalid. An exact fit at `u64::MAX` is not
@@ -759,7 +755,6 @@ impl PreValidationError {
             | Self::TooManyPublishTxs { .. }
             | Self::TxRootMismatch { .. }
             | Self::TotalChunksMismatch { .. }
-            | Self::TotalChunksOverflow { .. }
             | Self::LedgerChunkTotalOverflow { .. }
             | Self::ZeroSizeDataTx { .. }
             | Self::PrefixSizeExceedsDataSize { .. }
@@ -889,7 +884,6 @@ impl PreValidationError {
             Self::TooManyPublishTxs { .. } => "too_many_publish_txs",
             Self::TxRootMismatch { .. } => "tx_root_mismatch",
             Self::TotalChunksMismatch { .. } => "total_chunks_mismatch",
-            Self::TotalChunksOverflow { .. } => "total_chunks_overflow",
             Self::LedgerChunkTotalOverflow { .. } => "ledger_chunk_total_overflow",
             Self::DataLedgersNotEmptyWhilePendingResize { .. } => {
                 "data_ledgers_not_empty_while_pending_resize"

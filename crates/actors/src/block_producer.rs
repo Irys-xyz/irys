@@ -357,7 +357,6 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::TermLedgerExpiryMismatch { .. }
         | PreValidationError::TimestampOlderThanParent { .. }
         | PreValidationError::TotalChunksMismatch { .. }
-        | PreValidationError::TotalChunksOverflow { .. }
         | PreValidationError::LedgerChunkTotalOverflow { .. }
         | PreValidationError::TransactionIdMismatch { .. }
         | PreValidationError::TxRootMismatch { .. }
