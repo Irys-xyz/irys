@@ -321,15 +321,16 @@ pub fn segment_range_proof_from_chunk_proofs<P: AsRef<[u8]>>(
     let part = chunk_root_range_proof(geometry, commitment, data_size, chunks.start, chunk_paths)?;
     // The part was verified, so each `R_k` in it is the committed root.
     // Compare the endpoint slices with that copy. Do not borrow the paths again.
+    // A one-chunk range passes no last root, so that chunk is hashed once.
+    let part_bytes = part.as_bytes();
     let last_index = usize::try_from(covered - 1).expect("a covered chunk index fits usize");
-    let both = [(0, first_chunk_bytes), (last_index, last_chunk_bytes)];
-    let endpoints = if one_chunk { &both[..1] } else { &both[..] };
-    for (index, bytes) in endpoints {
-        let root = chunk_root(geometry, bytes).expect("chunk length is in 1..=chunk_size");
-        if root.as_bytes() != verified_chunk_root(part.as_bytes(), *index) {
-            return Err(VerifyError::ChunkRootMismatch);
-        }
-    }
+    require_end_chunk_roots(
+        geometry,
+        first_chunk_bytes,
+        last_chunk_bytes,
+        verified_chunk_root(part_bytes, 0),
+        (!one_chunk).then(|| verified_chunk_root(part_bytes, last_index)),
+    )?;
     Ok(assemble_segment_range_proof(
         geometry,
         range,

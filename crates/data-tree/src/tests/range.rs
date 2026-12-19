@@ -806,6 +806,7 @@ fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
     let part = tree.chunk_root_range_proof(0, 1).unwrap();
     let mut wrong = first_bytes.to_vec();
     wrong[0] ^= 1;
+    let _ = crate::chunk::take_chunk_root_calls();
     assert_eq!(
         segment_range_proof_from_chunk_range_part(
             &geometry,
@@ -818,6 +819,11 @@ fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
             &wrong,
         ),
         Err(VerifyError::ChunkRootMismatch)
+    );
+    assert_eq!(
+        crate::chunk::take_chunk_root_calls(),
+        1,
+        "a one-chunk range hashes that chunk once"
     );
 }
 

@@ -9,8 +9,21 @@ use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
 use crate::hash::{empty, leaf, node};
 use crate::types::{DataPath, NodeHash};
 
+#[cfg(test)]
+thread_local! {
+    static CHUNK_ROOT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls since the last take. A parallel test does not add to this count.
+#[cfg(test)]
+pub(crate) fn take_chunk_root_calls() -> u64 {
+    CHUNK_ROOT_CALLS.with(|cell| cell.replace(0))
+}
+
 /// Chunk root of `bytes`. The length must be in `1..=chunk_size` (spec §4).
 pub fn chunk_root(geometry: &Geometry, bytes: &[u8]) -> Result<NodeHash, ChunkLengthError> {
+    #[cfg(test)]
+    CHUNK_ROOT_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     // A slice length fits `u64` on every supported target.
     let chunk_length = u64::try_from(bytes.len()).expect("byte length fits u64");
     if chunk_length == 0 {
