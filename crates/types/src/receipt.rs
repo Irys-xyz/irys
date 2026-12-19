@@ -1210,6 +1210,46 @@ mod tests {
         );
     }
 
+    /// The signed header and the opening both use the chain id the caller supplies.
+    /// The trusted block hash stays the hash of the testing chain id.
+    #[test]
+    fn receipt_rejects_a_different_chain_id() {
+        let fixture = version_2_fixture();
+        let testing_id = ConsensusConfig::testing().chain_id;
+        let other_id = testing_id.saturating_add(1);
+        assert_ne!(other_id, testing_id);
+        assert_eq!(
+            super::verify_tx_receipt(
+                fixture.receipt.tx_id,
+                DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id"),
+                &fixture.receipt,
+                &fixture.header,
+                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+                other_id,
+                &GEOMETRY,
+            ),
+            Err(TxReceiptError::InvalidBlockSignature)
+        );
+
+        let opening = ReceiptHeaderOpening::from_header(
+            &fixture.header,
+            DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id"),
+            other_id,
+        )
+        .expect("a version 2 header still opens");
+        assert_eq!(
+            verify_tx_receipt_with_header_opening(
+                fixture.receipt.tx_id,
+                DataLedger::try_from(fixture.receipt.ledger_id).expect("fixture ledger id"),
+                &fixture.receipt,
+                &opening,
+                fixture.receipt.block_hash,
+                &GEOMETRY,
+            ),
+            Err(TxReceiptError::BlockHashMismatch)
+        );
+    }
+
     /// One ledger past the protocol count is refused before any proof group is hashed.
     #[test]
     fn header_opening_rejects_too_many_ledgers_before_the_commitment_hash() {

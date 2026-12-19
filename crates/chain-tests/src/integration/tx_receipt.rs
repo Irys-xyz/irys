@@ -189,7 +189,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
             DataLedger::Publish,
             &publish,
             &publish_opening,
-            publish.block_hash,
+            publish_anchor.block_hash,
             &geometry,
         )?,
         publish_verified
@@ -202,7 +202,7 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
             DataLedger::Submit,
             &submit,
             &submit_opening,
-            submit.block_hash,
+            submit_anchor.block_hash,
             &geometry,
         )?,
         submit_verified
