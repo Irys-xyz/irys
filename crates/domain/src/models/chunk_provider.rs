@@ -3450,24 +3450,16 @@ mod tests {
         remember_data_path(&sm, PartitionChunkOffset::from(0), &bad);
         let good = tx.chunk_proof(TxChunkOffset::from(1)).unwrap();
         remember_data_path(&sm, PartitionChunkOffset::from(1), &good.0);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_paths_without_bodies(&db, &config, &tx, &[0]);
         let commitment = tx.header.data_commitment(&config.data_tree_geometry());
-        let provider = make_provider(
-            config,
-            vec![Arc::new(sm)],
-            create_test_db(&tmp.path().join("db")),
-        );
+        let provider = make_provider(config, vec![Arc::new(sm)], db);
 
-        assert!(
-            provider
-                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
-                .is_none(),
-            "the damaged chunk makes the range a miss"
-        );
         assert_eq!(
             provider
-                .get_stored_chunk_paths(commitment, tx.header.data_size, 1, 2)?
-                .expect("the sibling path opens"),
-            paths_of(&tx, 1, 2)
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
+                .expect("chunk 0 comes from the cache and chunk 1 from the module"),
+            paths_of(&tx, 0, 2)
         );
         Ok(())
     }
