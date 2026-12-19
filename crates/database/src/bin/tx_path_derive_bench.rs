@@ -914,31 +914,37 @@ fn choose_ids(all: &[H256], width: usize) -> (Vec<H256>, bool) {
     (chosen, all.len() < width)
 }
 
-/// A non-current stamp with a data transaction row is not decoded. This cursor
-/// is its own read transaction, so the stamp is read here.
+/// Stamp check for this read transaction. The walk below reads keys only.
+///
+/// An unknown stamp is refused before the table is counted. Data with no
+/// stamp is refused. V7 and V8 are read. An older known stamp is read only
+/// when the data-transaction table is empty.
 fn refuse_non_current_header_rows_in_tx(
     tx: &impl irys_database::reth_db::transaction::DbTx,
 ) -> eyre::Result<()> {
     use irys_database::tables::Metadata;
 
     let Some(bytes) = tx.get::<Metadata>(MetadataKey::DBSchemaVersion)? else {
-        return Ok(());
+        if tx.entries::<IrysDataTxHeaders>()? == 0 {
+            return Ok(());
+        }
+        eyre::bail!(
+            "unstamped consensus database contains data transactions. A read-only tool does not migrate."
+        );
     };
     let arr: [u8; 4] = bytes
         .as_slice()
         .try_into()
         .map_err(|_| eyre!("Db schema version metadata does not have exactly 4 bytes"))?;
     let stamp = u32::from_le_bytes(arr);
-    // V7 rows use the previous layout. This binary reads them. V8 is current.
-    // A later stamp, and a populated older stamp, stay refused.
-    if stamp == u32::from(DatabaseVersion::CURRENT) || stamp == u32::from(DatabaseVersion::V7) {
-        return Ok(());
-    }
-    if stamp > u32::from(DatabaseVersion::CURRENT) {
+    if DatabaseVersion::from_u32(stamp).is_none() {
         eyre::bail!(
             "schema {stamp} is newer than V{}. This binary refuses it. A read-only tool does not migrate.",
             u32::from(DatabaseVersion::CURRENT)
         );
+    }
+    if stamp == u32::from(DatabaseVersion::CURRENT) || stamp == u32::from(DatabaseVersion::V7) {
+        return Ok(());
     }
     if tx.entries::<IrysDataTxHeaders>()? == 0 {
         return Ok(());
@@ -953,11 +959,12 @@ fn load_tx_ids(db: &DatabaseEnv) -> eyre::Result<Vec<H256>> {
         // Same transaction as the typed cursor. A row committed after an
         // earlier check must not be decoded under the old stamp.
         refuse_non_current_header_rows_in_tx(tx)?;
-        let mut cursor = tx.cursor_read::<IrysDataTxHeaders>()?;
+        let mut cursor =
+            tx.cursor_read::<irys_database::reth_db::tables::RawTable<IrysDataTxHeaders>>()?;
         let mut ids = Vec::new();
         for row in cursor.walk(None)? {
             let (id, _) = row?;
-            ids.push(id);
+            ids.push(id.key()?);
             if ids.len().is_multiple_of(100_000) {
                 println!("tx headers scanned {}", ids.len());
             }

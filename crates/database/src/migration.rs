@@ -836,6 +836,14 @@ pub fn validate_v7_consensus_rows(consensus: &DatabaseEnv) -> eyre::Result<()> {
 }
 
 fn validate_consensus_rows(consensus: &DatabaseEnv, check_data: bool) -> eyre::Result<()> {
+    consensus.view_eyre(|tx| validate_consensus_rows_in_tx(tx, check_data))
+}
+
+/// Same row check as [`validate_v7_consensus_rows`], on the caller's transaction.
+pub(crate) fn validate_consensus_rows_in_tx<TX>(tx: &TX, check_data: bool) -> eyre::Result<()>
+where
+    TX: reth_db::transaction::DbTx,
+{
     use crate::compact_row::{
         bind_block, bind_commitment, bind_data_tx, decode_block, decode_commitment, decode_data_tx,
     };
@@ -855,49 +863,47 @@ fn validate_consensus_rows(consensus: &DatabaseEnv, check_data: bool) -> eyre::R
         decode_and_bind(bytes, key).map_err(|reason| reject_stored_row(table, key, reason))
     }
 
-    consensus.view_eyre(|tx| {
-        let mut headers = tx.cursor_read::<RawTable<IrysBlockHeaders>>()?;
-        for row in headers.walk(None)? {
-            let (key, value) = row?;
-            let hash = key.key()?;
-            check_row(
-                "IrysBlockHeaders",
-                hash,
-                value.raw_value(),
-                |bytes, hash| {
-                    let decoded = decode_block(bytes).map_err(|error| error.reason)?;
-                    bind_block(decoded, hash).map_err(|error| error.reason)?;
-                    Ok(())
-                },
-            )?;
-        }
-        drop(headers);
+    let mut headers = tx.cursor_read::<RawTable<IrysBlockHeaders>>()?;
+    for row in headers.walk(None)? {
+        let (key, value) = row?;
+        let hash = key.key()?;
+        check_row(
+            "IrysBlockHeaders",
+            hash,
+            value.raw_value(),
+            |bytes, hash| {
+                let decoded = decode_block(bytes).map_err(|error| error.reason)?;
+                bind_block(decoded, hash).map_err(|error| error.reason)?;
+                Ok(())
+            },
+        )?;
+    }
+    drop(headers);
 
-        if check_data {
-            let mut data_txs = tx.cursor_read::<RawTable<IrysDataTxHeaders>>()?;
-            for row in data_txs.walk(None)? {
-                let (key, value) = row?;
-                let id = key.key()?;
-                check_row("IrysDataTxHeaders", id, value.raw_value(), |bytes, id| {
-                    let decoded = decode_data_tx(bytes).map_err(|error| error.reason)?;
-                    bind_data_tx(decoded, id).map_err(|error| error.reason)?;
-                    Ok(())
-                })?;
-            }
-        }
-
-        let mut commitments = tx.cursor_read::<RawTable<IrysCommitments>>()?;
-        for row in commitments.walk(None)? {
+    if check_data {
+        let mut data_txs = tx.cursor_read::<RawTable<IrysDataTxHeaders>>()?;
+        for row in data_txs.walk(None)? {
             let (key, value) = row?;
             let id = key.key()?;
-            check_row("IrysCommitments", id, value.raw_value(), |bytes, id| {
-                let decoded = decode_commitment(bytes).map_err(|error| error.reason)?;
-                bind_commitment(decoded, id).map_err(|error| error.reason)?;
+            check_row("IrysDataTxHeaders", id, value.raw_value(), |bytes, id| {
+                let decoded = decode_data_tx(bytes).map_err(|error| error.reason)?;
+                bind_data_tx(decoded, id).map_err(|error| error.reason)?;
                 Ok(())
             })?;
         }
-        Ok(())
-    })
+    }
+
+    let mut commitments = tx.cursor_read::<RawTable<IrysCommitments>>()?;
+    for row in commitments.walk(None)? {
+        let (key, value) = row?;
+        let id = key.key()?;
+        check_row("IrysCommitments", id, value.raw_value(), |bytes, id| {
+            let decoded = decode_commitment(bytes).map_err(|error| error.reason)?;
+            bind_commitment(decoded, id).map_err(|error| error.reason)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// A V7 cache keeps its rows. A new cache tag, or a row that does not decode,
