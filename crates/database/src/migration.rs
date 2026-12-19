@@ -902,7 +902,7 @@ fn validate_consensus_rows(consensus: &DatabaseEnv, check_data: bool) -> eyre::R
 
 /// A V7 cache keeps its rows. A new cache tag, or a row that does not decode,
 /// is refused before the stamp write.
-pub(crate) fn validate_v7_cache_rows<TX: reth_db::transaction::DbTx>(tx: &TX) -> eyre::Result<()> {
+pub fn validate_v7_cache_rows<TX: reth_db::transaction::DbTx>(tx: &TX) -> eyre::Result<()> {
     use crate::compact_row::decode_cache;
     use crate::tables::CachedDataRoots;
     use reth_db::cursor::DbCursorRO as _;
@@ -1082,6 +1082,11 @@ pub fn ensure_db_version_compatible(
             cache_v,
             DatabaseVersion::CURRENT as u32
         );
+    }
+    // A V7 cache is checked before the consensus stamp moves. The same check
+    // runs again in the cache stamp transaction.
+    if stored_cache_version == Some(u32::from(DatabaseVersion::V7)) {
+        cache.view_eyre(|tx| validate_v7_cache_rows(tx))?;
     }
 
     // No version stamp → brand-new empty DB can be stamped CURRENT directly;
@@ -3500,6 +3505,93 @@ mod tests {
         );
         assert_eq!(consensus.view(|tx| tx.inner().id())??, consensus_txn);
         assert_eq!(cache.view(|tx| tx.inner().id())??, cache_txn);
+        Ok(())
+    }
+
+    /// A tagged or truncated V7 cache root is refused before the consensus stamp moves.
+    #[test]
+    fn v7_bad_cache_root_keeps_both_stamps() -> eyre::Result<()> {
+        use crate::compact_row::encode_cache;
+        use crate::db_cache::CachedDataRoot;
+        use crate::tables::CachedDataRoots;
+        use irys_types::DataCommitment;
+        use reth_db_api::tables::{RawKey, RawTable, RawValue};
+
+        let good = crate::legacy_row_fixtures::frozen_rows()
+            .remove("header_v1_default")
+            .expect("frozen header");
+        let legacy_cache = crate::legacy_row_fixtures::frozen_rows()
+            .remove("cache_default")
+            .expect("frozen cache");
+        let tagged = encode_cache(&CachedDataRoot::default()).expect("tagged cache");
+        assert_ne!(tagged.get(1).copied().unwrap_or(0) & 0x80, 0);
+        let truncated = legacy_cache[..1].to_vec();
+        let cases = [("tagged", tagged), ("truncated", truncated)];
+
+        for (name, cache_bytes) in cases {
+            let consensus_path = TempDirBuilder::new().build();
+            let consensus = open_or_create_db(
+                consensus_path.path(),
+                ConsensusTables::ALL,
+                DatabaseArguments::irys_testing()?,
+            )?;
+            let (cache, _cache_dir) = open_test_cache_db();
+            let cache_key = DataCommitment(H256::repeat_byte(0x61));
+            consensus.update_eyre(|tx| {
+                crate::set_database_schema_version(tx, DatabaseVersion::V7)?;
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(H256::zero()),
+                    RawValue::from_vec(good.clone()),
+                )?;
+                Ok(())
+            })?;
+            cache.update_eyre(|tx| {
+                crate::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                tx.put::<RawTable<CachedDataRoots>>(
+                    RawKey::new(cache_key),
+                    RawValue::from_vec(cache_bytes.clone()),
+                )?;
+                Ok(())
+            })?;
+            let headers_before = raw_keyed_rows::<IrysBlockHeaders>(&consensus);
+            let consensus_txn = consensus.view(|tx| tx.inner().id())??;
+            let cache_txn = cache.view(|tx| tx.inner().id())??;
+
+            let error = crate::migration::ensure_db_version_compatible(&consensus, &cache)
+                .expect_err("a bad V7 cache root must be refused");
+            assert!(
+                error.to_string().contains("CachedDataRoots"),
+                "{name}: {error}"
+            );
+            assert_eq!(
+                crate::database_schema_version(&mut consensus.tx()?)?,
+                Some(u32::from(DatabaseVersion::V7)),
+                "{name}"
+            );
+            assert_eq!(
+                crate::cache_database_schema_version(&mut cache.tx()?)?,
+                Some(u32::from(DatabaseVersion::V7)),
+                "{name}"
+            );
+            assert_eq!(
+                raw_keyed_rows::<IrysBlockHeaders>(&consensus),
+                headers_before,
+                "{name}"
+            );
+            let stored = cache.view_eyre(|tx| {
+                Ok(tx
+                    .get::<RawTable<CachedDataRoots>>(RawKey::new(cache_key))?
+                    .expect("cache row")
+                    .into_value())
+            })?;
+            assert_eq!(stored, cache_bytes, "{name}");
+            assert_eq!(
+                consensus.view(|tx| tx.inner().id())??,
+                consensus_txn,
+                "{name}"
+            );
+            assert_eq!(cache.view(|tx| tx.inner().id())??, cache_txn, "{name}");
+        }
         Ok(())
     }
 

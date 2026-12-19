@@ -886,4 +886,122 @@ mod round_trip_tests {
         assert!(text.contains("IrysBlockHeaders"), "{text}");
         assert_eq!(file_bytes(&target_dir), before);
     }
+
+    /// A V7 cache with a tagged or truncated root must not replace the target.
+    #[test]
+    fn v7_bad_cache_root_import_leaves_the_target_and_stamps() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_types::H256;
+
+        for (name, cache_bytes) in [("tagged", vec![0x00, 0x80]), ("truncated", vec![0x01])] {
+            let src_keep = TempDirBuilder::new().build();
+            let src_dir = src_keep.path().to_path_buf();
+            let consensus = open_or_create_db(
+                src_dir.join(IRYS_CONSENSUS_SUBDIR),
+                ConsensusTables::ALL,
+                DatabaseArguments::irys_testing().expect("testing args"),
+            )
+            .expect("consensus");
+            let header = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1::default());
+            consensus
+                .update_eyre(|tx| {
+                    let mut bytes = Vec::new();
+                    Compact::to_compact(&header, &mut bytes);
+                    tx.put::<RawTable<IrysBlockHeaders>>(
+                        RawKey::new(header.block_hash),
+                        RawValue::from_vec(bytes),
+                    )?;
+                    set_database_schema_version(tx, DatabaseVersion::V7)?;
+                    Ok(())
+                })
+                .expect("seed consensus");
+            drop(consensus);
+            let cache = open_or_create_db(
+                src_dir.join(IRYS_CACHE_SUBDIR),
+                CacheTables::ALL,
+                DatabaseArguments::irys_testing().expect("testing args"),
+            )
+            .expect("cache");
+            cache
+                .update_eyre(|tx| {
+                    irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                    tx.put::<RawTable<CachedDataRoots>>(
+                        RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
+                        RawValue::from_vec(cache_bytes),
+                    )?;
+                    Ok(())
+                })
+                .expect("seed cache");
+            drop(cache);
+            std::fs::write(src_dir.join(".irys_genesis.json"), b"{}").expect("genesis");
+            let reth_db = src_dir.join("reth/db");
+            std::fs::create_dir_all(&reth_db).expect("mk reth");
+            let reth = DatabaseEnv::open(
+                &reth_db,
+                DatabaseEnvKind::RW,
+                DatabaseArguments::new(default_client_version())
+                    .with_log_level(None)
+                    .with_exclusive(Some(false)),
+            )
+            .expect("reth");
+            reth.update(|_tx| Ok::<(), eyre::Report>(()))
+                .expect("reth outer")
+                .expect("reth inner");
+            drop(reth);
+
+            let out = TempDirBuilder::new().build();
+            let archive_path = out.path().join("snap.tar.zst");
+            run_export(ExportOpts {
+                data_dir: src_dir.clone(),
+                output: archive_path.clone(),
+                include_caches: true,
+                chain_id: 4242,
+                copy_flags: irys_database::snapshot::CopyFlags {
+                    compact: true,
+                    throttle_mvcc: true,
+                },
+            })
+            .expect("export");
+
+            let (_target_keep, target_dir) = populated_target();
+            let before = file_bytes(&target_dir);
+            let err = run_import(ImportOpts {
+                input: archive_path,
+                data_dir: target_dir.clone(),
+                force: true,
+                expected_chain_id: 4242,
+                expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+            })
+            .expect_err("a bad V7 cache root must be refused");
+            assert!(err.to_string().contains("CachedDataRoots"), "{name}: {err}");
+            assert_eq!(file_bytes(&target_dir), before, "{name}");
+
+            let consensus = open_or_create_db(
+                src_dir.join(IRYS_CONSENSUS_SUBDIR),
+                ConsensusTables::ALL,
+                DatabaseArguments::irys_testing().expect("reopen consensus"),
+            )
+            .expect("reopen consensus");
+            let cache = open_or_create_db(
+                src_dir.join(IRYS_CACHE_SUBDIR),
+                CacheTables::ALL,
+                DatabaseArguments::irys_testing().expect("reopen cache"),
+            )
+            .expect("reopen cache");
+            let mut consensus_tx = consensus.tx().expect("consensus tx");
+            let mut cache_tx = cache.tx().expect("cache tx");
+            assert_eq!(
+                irys_database::database_schema_version(&mut consensus_tx).expect("stamp"),
+                Some(u32::from(DatabaseVersion::V7)),
+                "{name}"
+            );
+            assert_eq!(
+                irys_database::cache_database_schema_version(&mut cache_tx).expect("cache stamp"),
+                Some(u32::from(DatabaseVersion::V7)),
+                "{name}"
+            );
+        }
+    }
 }
