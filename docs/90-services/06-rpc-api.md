@@ -196,8 +196,9 @@ required. Use `submit` for the first inclusion block. Use `publish` for the
 promotion block. Receipts are available only for the Submit and Publish
 ledgers. Term-ledger receipts are not supported.
 
-The receipt can be verified against a signed block header or against a trusted
-block-index anchor. A version 1 header must contain its signed PoA chunk. A
+The receipt can be verified against a signed block header, against a version 2
+header opening, or against a trusted block-index anchor. A version 1 header
+must contain its signed PoA chunk. A
 version 2 header can have `poa.chunk` set to `null`. The version 2 miner signs
 `tagged("irys/l1/header/v2/signature", block_hash)`. `chunk_hash` is inside the
 mining group of that block hash. `poa.chunk` is outside the block hash. Block

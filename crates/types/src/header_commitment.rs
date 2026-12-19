@@ -291,7 +291,10 @@ fn ingress_proofs_hash(proofs: &IngressProofsList) -> [u8; 32] {
         // Admission tests read this count. A malformed list must stay at zero.
         #[cfg(feature = "test-utils")]
         note_ingress_proof_group_hash();
-        let encoded: Vec<u8> = group.iter().flat_map(encode_ingress_proof).collect();
+        let mut encoded = Vec::with_capacity(group.len().saturating_mul(INGRESS_PROOF_ENCODED_LEN));
+        for proof in group {
+            encoded.extend_from_slice(&encode_ingress_proof(proof));
+        }
         INGRESS_PROOF_GROUP.digest(&[&encoded])
     }))
 }
@@ -338,8 +341,13 @@ pub fn mining_hash_count() -> u64 {
     MINING_HASHES.with(Cell::get)
 }
 
+/// One proof is 138 bytes: version, signature, two `u32` bounds, root, anchor.
+const INGRESS_PROOF_ENCODED_LEN: usize = 1 + 65 + 4 + 4 + 32 + 32;
+
 /// The version byte comes first because it fixes the width of the rest.
-fn encode_ingress_proof(proof: &BlockIngressProof) -> Vec<u8> {
+fn encode_ingress_proof(proof: &BlockIngressProof) -> [u8; INGRESS_PROOF_ENCODED_LEN] {
+    let mut encoded = [0_u8; INGRESS_PROOF_ENCODED_LEN];
+    let mut offset = 0;
     let version = proof.version();
     match proof {
         BlockIngressProof::V2(BlockIngressProofV2 {
@@ -348,16 +356,23 @@ fn encode_ingress_proof(proof: &BlockIngressProof) -> Vec<u8> {
             chunk_end,
             ingress_root,
             anchor,
-        }) => [
-            &[version][..],
-            &signature_bytes(signature),
-            &chunk_start.to_be_bytes(),
-            &chunk_end.to_be_bytes(),
-            &ingress_root.0.0,
-            &anchor.0,
-        ]
-        .concat(),
+        }) => {
+            copy_at(&mut encoded, &mut offset, &[version]);
+            copy_at(&mut encoded, &mut offset, &signature_bytes(signature));
+            copy_at(&mut encoded, &mut offset, &chunk_start.to_be_bytes());
+            copy_at(&mut encoded, &mut offset, &chunk_end.to_be_bytes());
+            copy_at(&mut encoded, &mut offset, &ingress_root.0.0);
+            copy_at(&mut encoded, &mut offset, &anchor.0);
+        }
     }
+    debug_assert_eq!(offset, INGRESS_PROOF_ENCODED_LEN);
+    encoded
+}
+
+fn copy_at(buf: &mut [u8], offset: &mut usize, bytes: &[u8]) {
+    let end = *offset + bytes.len();
+    buf[*offset..end].copy_from_slice(bytes);
+    *offset = end;
 }
 
 /// `be256(r) || be256(s) || u8(27 or 28)`.
