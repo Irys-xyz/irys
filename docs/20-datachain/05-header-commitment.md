@@ -83,6 +83,10 @@ system_ledgers = tagged("irys/l1/header/v2/system-ledgers",
   system_ledger_0 || system_ledger_1 || ...)
 ```
 
+The hash reads the system ledgers in header order. This document reserves
+ascending `ledger_id` order for a later rule. Validation does not require
+that order.
+
 ### Data ledgers
 
 ```text
@@ -117,6 +121,10 @@ group_hash = tagged("irys/l1/header/v2/ingress-proof-group",
 proofs_hash = tagged("irys/l1/header/v2/ingress-proofs",
   group_hash_0 || group_hash_1 || ...)
 ```
+
+The version byte selects the length of one proof. Version 2 is 138 bytes.
+A group is those proofs in order and has no length before each proof. A later
+version must select its length from the version byte.
 
 A signature is `be256(r) || be256(s) || u8(v)`. The hash stores `v` as 27 or
 28. JSON carries the 65 bytes as base58. A version 2 header, and each ingress
@@ -190,6 +198,18 @@ and `proofs`.
 Every version rejects a block with no VDF steps and a ledger total that
 overflows `u64`.
 
+A valid block uses one data-ledger list, in this order:
+
+- Before the cascade hardfork: Publish (0), then Submit (1).
+- After the cascade hardfork: Publish (0), Submit (1), OneYear (10), then
+  ThirtyDay (20).
+
+The parent epoch selects the list. The Publish ledger has `expires` unset.
+Each system ledger id appears at most once.
+
+Two version 2 headers with the same `block_hash` are the same block. A reader
+uses the signature only to check the signer.
+
 ## Receipt header opening
 
 `ReceiptHeaderOpening` has the parts of the header that bind one data ledger to
@@ -203,6 +223,10 @@ the block hash:
 [Ledger transaction root](04-transaction-root.md) gives the steps of the
 receipt verifier. A version 1 block hash is the hash of a signature, so a
 version 1 header has no opening.
+
+The opening binds the ledger to a block hash that consensus already trusts.
+It does not bind the ledger to a standalone signature. A miner signature does
+not prove the PoA, the VDF, or membership in the canonical chain.
 
 ## Shared vectors
 
