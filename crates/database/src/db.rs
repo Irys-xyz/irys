@@ -499,7 +499,15 @@ impl DatabaseProviderTestExt for crate::DatabaseProvider {
                     .with_log_level(None)
                     .with_exclusive(Some(false)),
             )?;
-            crate::migration::refuse_unbootable_consensus(&existing)?;
+            if let Err(err) = crate::migration::refuse_unbootable_consensus(&existing) {
+                // A missing named table is an interrupted init. Continue only
+                // when every table has zero rows. A row keeps the refusal.
+                let empty_without_tables = is_missing_named_table(&err)
+                    && crate::migration::is_consensus_db_empty(&existing)?;
+                if !empty_without_tables {
+                    return Err(err);
+                }
+            }
         }
         let consensus = crate::open_or_create_db(consensus_path, ConsensusTables::ALL, args)?;
         // Refuse before the cache file is created.
@@ -515,6 +523,22 @@ impl DatabaseProviderTestExt for crate::DatabaseProvider {
             std::sync::Arc::new(cache),
         ))
     }
+}
+
+/// `true` when `err` is MDBX "named table was never created".
+/// A missing key in an existing table is not this error.
+fn is_missing_named_table(err: &eyre::Report) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<DatabaseError>()
+            .is_some_and(|database_error| {
+                matches!(
+                    database_error,
+                    DatabaseError::Open(info)
+                        if info.code == reth_db::mdbx::Error::NotFound.to_err_code()
+                )
+            })
+    })
 }
 
 use reth_db::cursor::DbCursorRO as _;
@@ -600,6 +624,110 @@ mod tests {
             !consensus_path.join("database.version").exists(),
             "refusing the consensus store must not write database.version"
         );
+    }
+
+    #[test]
+    fn for_testing_opens_an_empty_store_with_no_named_tables() {
+        let root = irys_testing_utils::TempDirBuilder::new().build();
+        let consensus_path = root.path().join("consensus");
+        let cache_path = root.path().join("cache");
+        open_env_with_no_named_tables(&consensus_path);
+
+        crate::DatabaseProvider::for_testing(&consensus_path, &cache_path)
+            .expect("an empty store with no named tables must open");
+    }
+
+    #[test]
+    fn for_testing_refuses_a_populated_v3_store() {
+        use crate::{insert_tx_header, set_database_schema_version};
+        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion};
+
+        let root = irys_testing_utils::TempDirBuilder::new().build();
+        let consensus_path = root.path().join("consensus");
+        let cache_path = root.path().join("cache");
+        let consensus = open_or_create_db(
+            &consensus_path,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        consensus
+            .update_eyre(|tx| {
+                set_database_schema_version(tx, DatabaseVersion::V3)?;
+                insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
+                Ok(())
+            })
+            .expect("seed V3 data transaction");
+        drop(consensus);
+
+        let err = crate::DatabaseProvider::for_testing(&consensus_path, &cache_path)
+            .expect_err("a populated V3 store must be refused");
+        assert_eq!(
+            err.downcast_ref::<crate::migration::DatabaseMigrationError>(),
+            Some(&crate::migration::DatabaseMigrationError::DataTransactionsBeforeDataTreeV2)
+        );
+        assert!(!cache_path.exists(), "refusal must not create the cache");
+    }
+
+    #[test]
+    fn for_testing_refuses_rows_when_the_metadata_table_is_missing() {
+        use reth_db::Database as _;
+
+        let root = irys_testing_utils::TempDirBuilder::new().build();
+        let consensus_path = root.path().join("consensus");
+        let cache_path = root.path().join("cache");
+        std::fs::create_dir_all(&consensus_path).expect("consensus dir");
+        let env = reth_db::DatabaseEnv::open(
+            &consensus_path,
+            reth_db::DatabaseEnvKind::RW,
+            DatabaseArguments::new(reth_db::ClientVersion::default())
+                .with_log_level(None)
+                .with_exclusive(Some(false))
+                .with_geometry_max_size(Some(irys_types::TEST_DB_GEOMETRY_MAX_SIZE)),
+        )
+        .expect("create an env with no named tables");
+        env.update(|tx| {
+            let db = tx
+                .inner()
+                .create_db(
+                    Some("IrysBlockHeaders"),
+                    reth_db::mdbx::DatabaseFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("create table: {err}"))?;
+            tx.inner()
+                .put(db.dbi(), b"k", b"v", reth_db::mdbx::WriteFlags::empty())
+                .map_err(|err| eyre::eyre!("put row: {err}"))?;
+            Ok::<(), eyre::Report>(())
+        })
+        .expect("write txn")
+        .expect("seed one block-header row");
+        drop(env);
+
+        let err = crate::DatabaseProvider::for_testing(&consensus_path, &cache_path)
+            .expect_err("a named table with a row and no metadata table must be refused");
+        assert!(
+            err.downcast_ref::<reth_db::DatabaseError>().is_some()
+                || err
+                    .chain()
+                    .any(|cause| cause.downcast_ref::<reth_db::DatabaseError>().is_some()),
+            "got: {err}"
+        );
+        assert!(!cache_path.exists(), "refusal must not create the cache");
+    }
+
+    fn open_env_with_no_named_tables(path: &std::path::Path) {
+        std::fs::create_dir_all(path).expect("dir");
+        let env = reth_db::DatabaseEnv::open(
+            path,
+            reth_db::DatabaseEnvKind::RW,
+            DatabaseArguments::new(reth_db::ClientVersion::default())
+                .with_log_level(None)
+                .with_exclusive(Some(false))
+                .with_geometry_max_size(Some(irys_types::TEST_DB_GEOMETRY_MAX_SIZE)),
+        )
+        .expect("create an env with no named tables");
+        drop(env);
+        assert!(path.join("mdbx.dat").is_file());
     }
 
     #[rstest::rstest]
