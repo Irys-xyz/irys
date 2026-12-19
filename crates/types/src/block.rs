@@ -3273,7 +3273,7 @@ mod tests {
             );
         }
 
-        let mut proof_json = json.clone();
+        let mut proof_json = json;
         let proof_signature = header.data_ledgers[0].proofs.as_ref().unwrap().0[0][0]
             .signature
             .as_bytes();

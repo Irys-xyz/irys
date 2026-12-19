@@ -1191,7 +1191,7 @@ mod tests {
             })
         );
 
-        let mut other_block = fixture.receipt.clone();
+        let mut other_block = fixture.receipt;
         other_block.block_hash = H256::repeat_byte(9);
         assert_eq!(
             verify_tx_receipt_with_header_opening(
