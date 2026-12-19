@@ -238,7 +238,7 @@ pub fn verify_data_chunk_path(
 /// bound as [`irys_data_tree::is_chunk_path_length`]. A shorter path still goes
 /// to the exact check, so its expected length stays the one for this size and index.
 fn reject_chunk_path_over_maximum(proof: &[u8]) -> Result<(), VerifyError> {
-    let max_length = max_chunk_path_len();
+    let max_length = irys_data_tree::max_chunk_path_len();
     if proof.len() > max_length {
         Err(VerifyError::InvalidProofLength {
             expected: max_length,
@@ -247,13 +247,6 @@ fn reject_chunk_path_over_maximum(proof: &[u8]) -> Result<(), VerifyError> {
     } else {
         Ok(())
     }
-}
-
-fn max_chunk_path_len() -> usize {
-    let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT)
-        .expect("chunk 0 of the maximum chunk count has a depth");
-    irys_data_tree::CHUNK_ROOT_ITEM_SIZE
-        + usize::try_from(max_depth).expect("depth fits usize") * irys_data_tree::HASH_SIZE
 }
 
 #[cfg(test)]

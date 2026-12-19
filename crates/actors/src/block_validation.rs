@@ -53,6 +53,7 @@ use irys_types::{
     consensus_context::EpochConsensusContext,
     data_tree::{verify_data_chunk, verify_data_chunk_path},
     hardfork_config::{Activation, Cascade, ForEpoch, IrysHardforkConfig},
+    max_tx_path_len,
     partition_packing::PartitionPacking,
     partition_resize::PartitionGeometry,
     transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
@@ -5617,10 +5618,8 @@ fn reject_malformed_data_path(data_path: &[u8]) -> Result<(), PreValidationError
     if irys_data_tree::is_chunk_path_length(data_path.len()) {
         return Ok(());
     }
-    let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT)
-        .expect("MAX_CHUNK_COUNT is non-zero");
     let min_length = irys_data_tree::CHUNK_ROOT_ITEM_SIZE;
-    let max_length = min_length + max_depth as usize * irys_data_tree::HASH_SIZE;
+    let max_length = irys_data_tree::max_chunk_path_len();
     Err(PreValidationError::MerkleProofInvalid(format!(
         "data path is {} bytes, not {min_length} plus a multiple of {} up to {max_length}",
         data_path.len(),
@@ -5748,7 +5747,8 @@ pub fn poa_is_valid(
         // is invalid for every target. Reject it first, or a missing header
         // turns an empty path into a node fault. The same holds for the data path.
         // The tx count is a u32, so a path has at most 32 siblings.
-        if !(16..=16 + 32 * 32).contains(&tx_path.len()) || !(tx_path.len() - 16).is_multiple_of(32)
+        if !(16..=max_tx_path_len()).contains(&tx_path.len())
+            || !(tx_path.len() - 16).is_multiple_of(32)
         {
             return Err(PreValidationError::MerkleProofInvalid(
                 "tx_path length is not 16 plus at most 32 siblings of 32 bytes".to_owned(),

@@ -280,20 +280,19 @@ fn vdf_steps_are_within_global_step(global_step_number: u64, step_count: usize) 
 }
 
 /// A transaction path is 16 bytes plus at most 32 siblings of 32 bytes.
-/// Validation rejects a longer buffer before it reads the path.
-fn tx_path_exceeds_validation_max(path: &Base64) -> bool {
-    path.len() > 16 + 32 * 32
+pub fn max_tx_path_len() -> usize {
+    16 + 32 * 32
 }
 
-/// The longest data path is the chunk path of chunk 0 at `MAX_CHUNK_COUNT`.
-/// Validation rejects a longer buffer before it reads the path.
+/// Validation rejects a longer transaction path before it reads the path.
+fn tx_path_exceeds_validation_max(path: &Base64) -> bool {
+    path.len() > max_tx_path_len()
+}
+
+/// Validation rejects a longer data path before it reads the path.
+/// The maximum is the chunk path of chunk 0 at `MAX_CHUNK_COUNT`.
 fn data_path_exceeds_validation_max(path: &Base64) -> bool {
-    let Some(max_depth) = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT) else {
-        return true;
-    };
-    let max_len = irys_data_tree::CHUNK_ROOT_ITEM_SIZE
-        + usize::try_from(max_depth).expect("depth fits usize") * irys_data_tree::HASH_SIZE;
-    path.len() > max_len
+    path.len() > irys_data_tree::max_chunk_path_len()
 }
 
 impl IrysBlockHeader {
@@ -2571,12 +2570,9 @@ mod tests {
     fn version_2_admission_bounds_paths_and_last_step_checkpoints() {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
         let consensus = &config.consensus;
-        let max_tx_path = 16 + 32 * 32;
+        let max_tx_path = max_tx_path_len();
         assert_eq!(max_tx_path, 1_040);
-        let max_depth =
-            irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).expect("chunk count");
-        let max_data_path = irys_data_tree::CHUNK_ROOT_ITEM_SIZE
-            + usize::try_from(max_depth).expect("depth fits") * irys_data_tree::HASH_SIZE;
+        let max_data_path = irys_data_tree::max_chunk_path_len();
         let checkpoints = consensus.vdf.num_checkpoints_in_vdf_step;
 
         let tx_exact = signed_v2(&config, |inner| {
@@ -2613,15 +2609,12 @@ mod tests {
         assert_eq!(hashed, 1);
 
         let data_over = signed_v2(&config, |inner| {
-            inner.poa.data_path = Some(Base64(vec![
-                0_u8;
-                max_data_path + irys_data_tree::HASH_SIZE
-            ]));
+            inner.poa.data_path = Some(Base64(vec![0_u8; max_data_path + 1]));
         });
         let (admitted, hashed) = mining_hashes_by_admission(&data_over, consensus);
         assert!(
             !admitted,
-            "one hash over the data path maximum must be rejected"
+            "one byte over the data path maximum must be rejected"
         );
         assert_eq!(hashed, 0, "an oversized data path must not be hashed");
 
