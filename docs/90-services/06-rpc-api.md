@@ -241,11 +241,17 @@ cache row may include a chunk body. That body is decoded with the row and is
 not used.
 
 If more than 16 chunks in the range would be read from the chunk cache, the
-node does not read it. A chunk a storage module failed to read counts. The
-request is refused with 400 and the message
+node does not read it. A chunk a storage module failed to read counts. When
+the storage-module search finished, the request is refused with 400 and the
+message
 `a request can read at most 16 chunks from the chunk cache; ask for a shorter range`.
 Ask for a shorter range. A range of 16 or fewer of those chunks is served. A
 range whose paths are in storage modules can still be 256 chunks.
+
+A search that stops before it has examined every placement is not that 400.
+When the search stops and more than 16 chunks still have no path, including a
+chunk a module failed to read, the node returns 503 and does not read the
+cache. A finished search with that many holes stays the 400 above.
 
 When both bounds are set, the response adds `chunkRange`:
 
@@ -295,7 +301,8 @@ separate read and check them against `dataRoot` with their data paths.
   from the chunk cache
   (`a request can read at most 16 chunks from the chunk cache; ask for a shorter range`).
   The node checks the range length before it builds the transaction part. The
-  cache limit is checked after the storage-module reads.
+  cache limit is checked after a finished storage-module search. A stopped
+  search that still has more than 16 chunks without a path is 503, not this 400.
 - `404`: The transaction is unknown, is not in the requested ledger, or its
   canonical inclusion block is unavailable. A chunk range past the end of the
   transaction returns `chunk range is past the end of the transaction`. A range

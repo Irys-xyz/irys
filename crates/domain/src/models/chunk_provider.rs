@@ -896,17 +896,10 @@ impl ChunkProvider {
             }
         });
         // A stopped search that still has more holes than the cache cap cannot
-        // be finished by the cache. Say so before the cache cap, and do not
-        // read the cache. A finished search with that many holes stays a
-        // shorter-range refusal.
-        let missing_slots = slots
-            .iter()
-            .filter(|slot| matches!(slot, PathSlot::Missing))
-            .count();
-        if scan.stopped_early
-            && missing_slots
-                > usize::try_from(MAX_CACHED_CHUNK_RECEIPT_CHUNKS).unwrap_or(usize::MAX)
-        {
+        // be finished by the cache. A blocked slot is a hole: the cache would
+        // read it. Say so before the cache cap, and do not read the cache. A
+        // finished search with that many holes stays a shorter-range refusal.
+        if scan.stopped_early && cache_read_slots(&slots) > MAX_CACHED_CHUNK_RECEIPT_CHUNKS {
             return Err(PlacementSearchIncomplete.into());
         }
         // The cache row decodes the chunk body. Every slot without a path is
@@ -4318,6 +4311,47 @@ mod tests {
             finished_error.to_string().contains("shorter range"),
             "{finished_error}"
         );
+        Ok(())
+    }
+
+    /// One blocked slot and 16 missing slots, and the placement search stopped.
+    /// The result is the stopped search. The cache is not read.
+    #[test]
+    fn stored_chunk_paths_report_a_stopped_search_with_one_blocked_slot() -> eyre::Result<()> {
+        const CHUNKS: u32 = 17;
+        let (tmp, config) = opened_span("stored-paths-stopped-blocked", 200);
+        let tx = tx_of_chunks(&config, usize::try_from(CHUNKS).expect("chunk count"));
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let blocked = assigned(&config, 0, 0, "hdd0", 200);
+        index_tx_on(&blocked, &tx, 0);
+        let (_, blocked_sub) = blocked.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        blocked_sub
+            .db
+            .write_raw_data_paths([(PartitionChunkOffset::from(0), vec![1, 0])])?;
+        let heavy = assigned(&config, 1, 1, "hdd1", 200);
+        let (_, heavy_sub) = heavy.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        heavy_sub.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..80,
+        )?;
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_bodies(&db, &config, &tx);
+        let provider = make_provider(config, vec![Arc::new(blocked), Arc::new(heavy)], db);
+        let _ = super::take_cache_path_rows_read();
+
+        let error = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, CHUNKS)
+            .expect_err("the search stopped with one blocked slot and 16 holes");
+        assert!(
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some(),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("shorter range"), "{error}");
+        assert_eq!(super::take_cache_path_rows_read(), 0);
         Ok(())
     }
 
