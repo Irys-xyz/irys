@@ -1981,6 +1981,10 @@ pub struct SealedBlock {
 impl SealedBlock {
     /// `chain_id` comes from the consensus config. See
     /// [`IrysBlockHeader::is_signature_valid`].
+    ///
+    /// A version 2 header that carries `poa.chunk` must have
+    /// `sha256(chunk) == chunk_hash`. Version 1 signs those bytes in its RLP
+    /// preimage. A version 2 header with no chunk is not checked here.
     pub fn new(
         header: impl Into<Arc<IrysBlockHeader>>,
         body: BlockBody,
@@ -1992,6 +1996,16 @@ impl SealedBlock {
             "Invalid block signature for block hash {:?}",
             header.block_hash
         );
+        if let IrysBlockHeader::V2(_) = header.as_ref()
+            && let Some(chunk) = header.poa.chunk.as_ref()
+        {
+            let got = H256(crate::hash_sha256(chunk.as_ref()));
+            eyre::ensure!(
+                got == header.chunk_hash,
+                "version 2 PoA chunk hash {got:?} does not match chunk_hash {:?}",
+                header.chunk_hash
+            );
+        }
         eyre::ensure!(
             header.block_hash == body.block_hash,
             "Header block hash does not match body block hash. Header: {:?}, Body: {:?}",
@@ -3532,6 +3546,63 @@ mod tests {
             .signature = IrysSignature::default();
 
         assert!(!header.is_signature_valid(CHAIN_ID));
+    }
+
+    /// A version 2 seal requires `sha256(poa.chunk) == chunk_hash` when the
+    /// header carries a chunk. Version 1 signs the chunk bytes. A version 2
+    /// header with no chunk stays valid.
+    #[test]
+    fn version_2_seal_binds_a_carried_chunk_to_chunk_hash() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let chain_id = config.consensus.chain_id;
+
+        let mut matched = IrysBlockHeader::V2(mock_header());
+        let chunk = b"chunk-bytes".to_vec();
+        matched.chunk_hash = H256(crate::hash_sha256(&chunk));
+        matched.poa.chunk = Some(Base64(chunk));
+        config
+            .irys_signer()
+            .sign_block_header(&mut matched)
+            .unwrap();
+        let matched_body = BlockBody {
+            block_hash: matched.block_hash,
+            ..BlockBody::default()
+        };
+        SealedBlock::new(matched.clone(), matched_body, chain_id).expect("a matching chunk seals");
+
+        let mut mismatched = matched.clone();
+        mismatched.poa.chunk = Some(Base64(b"other-bytes".to_vec()));
+        assert!(mismatched.is_signature_valid(chain_id));
+        let mismatched_body = BlockBody {
+            block_hash: mismatched.block_hash,
+            ..BlockBody::default()
+        };
+        let err = SealedBlock::new(mismatched, mismatched_body, chain_id).unwrap_err();
+        assert!(err.to_string().contains("chunk hash"), "{err}");
+
+        let mut absent = matched;
+        absent.poa.chunk = None;
+        assert!(absent.is_signature_valid(chain_id));
+        let absent_body = BlockBody {
+            block_hash: absent.block_hash,
+            ..BlockBody::default()
+        };
+        SealedBlock::new(absent, absent_body, chain_id).expect("no chunk still seals");
+
+        let mut version_1 = IrysBlockHeader::V1(mock_header());
+        version_1.poa.chunk = Some(Base64(b"v1-chunk".to_vec()));
+        version_1.chunk_hash = H256::repeat_byte(0x44);
+        config
+            .irys_signer()
+            .sign_block_header(&mut version_1)
+            .unwrap();
+        assert!(version_1.is_signature_valid(chain_id));
+        let version_1_body = BlockBody {
+            block_hash: version_1.block_hash,
+            ..BlockBody::default()
+        };
+        SealedBlock::new(version_1, version_1_body, chain_id)
+            .expect("version 1 does not bind the chunk to chunk_hash");
     }
 
     /// The stored id and the signer are checked on their own. The body id stays
