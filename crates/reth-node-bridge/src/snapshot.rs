@@ -101,13 +101,6 @@ pub fn snapshot_reth_state(
             .with_context(|| format!("creating dest {}", dest_reth_dir.display()))?;
     }
 
-    // The importer allows only these paths. Keep the copy on the same list.
-    let db_rel = format!("{RETH_DB_DIR}/mdbx.dat");
-    let static_rel = format!("{RETH_STATIC_FILES_DIR}/segment");
-    if !is_exported_reth_path(&db_rel) || !is_exported_reth_path(&static_rel) {
-        eyre::bail!("reth snapshot paths are not on the export allowlist");
-    }
-
     let db = open_reth_db_read_only(&src_db)?;
     let tip = read_finish_checkpoint(&db).context("reading Reth Finish stage checkpoint")?;
     let dest_db = dest_reth_dir.join(RETH_DB_DIR);
@@ -126,7 +119,45 @@ pub fn snapshot_reth_state(
         })?;
     }
 
+    // Check the files this copy wrote. A sample path can stay allowed while a
+    // new sidecar is not.
+    refuse_unexported_reth_files(dest_reth_dir)?;
+
     Ok(tip)
+}
+
+/// Every regular file under `dest_reth_dir` must be an exported Reth path.
+fn refuse_unexported_reth_files(dest_reth_dir: &Path) -> eyre::Result<()> {
+    let mut pending = vec![dest_reth_dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in
+            std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !file_type.is_file() {
+                eyre::bail!(
+                    "reth snapshot wrote a non-regular file at {}",
+                    path.display()
+                );
+            }
+            let rel = path
+                .strip_prefix(dest_reth_dir)
+                .expect("path is under the snapshot");
+            let Some(rel) = rel.to_str() else {
+                eyre::bail!("reth snapshot path is not UTF-8: {}", path.display());
+            };
+            if !is_exported_reth_path(rel) {
+                eyre::bail!("reth snapshot wrote {rel}, which is not an exported Reth path");
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn read_finish_checkpoint(db: &DatabaseEnv) -> eyre::Result<Option<u64>> {
@@ -305,5 +336,28 @@ mod tests {
         let err =
             snapshot_reth_state(src_dir.path(), dest_dir.path(), CopyFlags::default()).unwrap_err();
         assert!(err.to_string().contains("not empty"), "got: {err}");
+    }
+
+    #[test]
+    fn snapshot_refuses_a_db_sidecar_and_a_mixed_case_db_name() {
+        let other = TempDirBuilder::new().build();
+        std::fs::create_dir_all(other.path().join("db")).expect("db dir");
+        std::fs::write(other.path().join("db/other"), b"x").expect("write other");
+        let err = refuse_unexported_reth_files(other.path()).unwrap_err();
+        assert!(err.to_string().contains("db/other"), "{err}");
+
+        let mixed = TempDirBuilder::new().build();
+        std::fs::create_dir_all(mixed.path().join("db")).expect("db dir");
+        std::fs::write(mixed.path().join("db/MDBX.DAT"), b"x").expect("write mixed");
+        let err = refuse_unexported_reth_files(mixed.path()).unwrap_err();
+        assert!(err.to_string().contains("MDBX.DAT"), "{err}");
+
+        let allowed = TempDirBuilder::new().build();
+        std::fs::create_dir_all(allowed.path().join("db")).expect("db dir");
+        std::fs::create_dir_all(allowed.path().join("static_files/sub")).expect("static dir");
+        std::fs::write(allowed.path().join("db/mdbx.dat"), b"db").expect("write db");
+        std::fs::write(allowed.path().join("static_files/sub/deep.dat"), b"s")
+            .expect("write static");
+        refuse_unexported_reth_files(allowed.path()).expect("exported paths");
     }
 }
