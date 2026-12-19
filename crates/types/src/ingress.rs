@@ -182,6 +182,18 @@ impl VersionDiscriminant for IngressProof {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static INGRESS_COMMITMENT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls of [`IngressProof::data_commitment`] since the last take.
+/// Each test thread has its own count.
+#[cfg(test)]
+fn take_ingress_commitment_calls() -> u64 {
+    INGRESS_COMMITMENT_CALLS.with(|cell| cell.replace(0))
+}
+
 impl IngressProof {
     pub fn to_block_proof(&self) -> BlockIngressProof {
         match self {
@@ -201,6 +213,8 @@ impl IngressProof {
     }
 
     pub fn data_commitment(&self, geometry: &Geometry) -> eyre::Result<DataCommitment> {
+        #[cfg(test)]
+        INGRESS_COMMITMENT_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
         geometry.chunk_count(self.data_size)?;
         Ok(crate::data_tree::data_commitment(
             geometry,
@@ -487,6 +501,22 @@ pub fn verify_ingress_proof_range<C: AsRef<[u8]>>(
         "Ingress proof chunk count does not match its range"
     );
     let commitment = proof.data_commitment(geometry)?;
+    check_ingress_root(proof, chunks_in_range, geometry, signer, commitment)?;
+    Ok(signer)
+}
+
+/// Build the ingress root from chunk bytes that the caller already accepted.
+///
+/// `commitment` is the value [`IngressProof::data_commitment`] returned for
+/// this proof. This function does not check the chain, the count, or the
+/// commitment again.
+fn check_ingress_root<C: AsRef<[u8]>>(
+    proof: &IngressProof,
+    chunks_in_range: &[C],
+    geometry: &Geometry,
+    signer: IrysAddress,
+    commitment: DataCommitment,
+) -> eyre::Result<()> {
     let mut builder = IngressTreeBuilder::new(
         *geometry,
         commitment.into(),
@@ -502,7 +532,7 @@ pub fn verify_ingress_proof_range<C: AsRef<[u8]>>(
         IngressRoot::from(builder.finish()?) == proof.ingress_root,
         "Ingress proof root mismatch"
     );
-    Ok(signer)
+    Ok(())
 }
 
 /// Opens what the signer of `proof` committed for chunk `chunk_index`, with no
@@ -592,7 +622,7 @@ pub fn verify_ingress_proof<C: AsRef<[u8]>>(
 
     // One view of each chunk. A later `as_ref` could return different bytes.
     let chunks: Vec<&[u8]> = chunks_in_range.iter().map(AsRef::as_ref).collect();
-    verify_ingress_proof_range(proof, &chunks, chain_id, geometry, signer)?;
+    check_ingress_root(proof, &chunks, geometry, signer, commitment)?;
 
     if let Some(chunk_roots) = opened_chunk_roots {
         for (chunk, chunk_root) in chunks.iter().zip(&chunk_roots) {
@@ -1010,6 +1040,32 @@ mod tests {
             adapters.iter().all(|adapter| adapter.calls.get() == 0),
             "a wrong count reads no chunk"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_ingress_proof_hashes_the_commitment_once() -> eyre::Result<()> {
+        let config = ConsensusConfig::testing();
+        let geometry = config.data_tree_geometry()?;
+        let signer = IrysSigner::random_signer(&config);
+        let (chunks, tree) = uploaded_chunks(&config)?;
+        let data_root = tree.data_root().into();
+        let full = proof_for_range(&signer, data_root, tree.data_size(), 0, 3, &chunks)?;
+
+        let _ = super::take_ingress_commitment_calls();
+        super::verify_ingress_proof(&full, &chunks, None, 17, &geometry)?;
+        assert_eq!(super::take_ingress_commitment_calls(), 1);
+
+        let range = &chunks[1..];
+        let proof = proof_for_range(&signer, data_root, tree.data_size(), 1, 3, range)?;
+        let part = tree.chunk_root_range_proof(1, 2)?;
+        let _ = super::take_ingress_commitment_calls();
+        super::verify_ingress_proof(&proof, range, Some(&part), 17, &geometry)?;
+        assert_eq!(super::take_ingress_commitment_calls(), 1);
+
+        let _ = super::take_ingress_commitment_calls();
+        super::verify_ingress_proof_range(&full, &chunks, 17, &geometry, signer.address())?;
+        assert_eq!(super::take_ingress_commitment_calls(), 1);
         Ok(())
     }
 
