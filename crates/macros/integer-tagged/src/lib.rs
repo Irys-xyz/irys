@@ -36,6 +36,11 @@ pub fn derive_integer_tagged(input: TokenStream) -> TokenStream {
             Fields::Unnamed(fields) if fields.unnamed.len() == 1 => &fields.unnamed[0].ty,
             _ => panic!("IntegerTagged only supports variants with a single unnamed field"),
         };
+        let recovery_check = extract_check(&variant.attrs).map(|check| {
+            quote! {
+                #check(&__fields).map_err(::serde::de::Error::custom)?;
+            }
+        });
 
         // Serialization arm
         serialize_arms.push(quote! {
@@ -78,6 +83,7 @@ pub fn derive_integer_tagged(input: TokenStream) -> TokenStream {
         // JSON deserialization arm
         deserialize_json_arms.push(quote! {
             Some(#version) => {
+                #recovery_check
                 // Convert collected fields back to the inner type
                 let inner_value = ::serde_json::Value::Object(__fields);
                 let inner = ::serde_json::from_value(inner_value)
@@ -211,6 +217,37 @@ fn extract_tag_name(attrs: &[syn::Attribute]) -> Option<String> {
 
             if let Ok(Some(tag_name)) = result {
                 return Some(tag_name);
+            }
+        }
+    }
+    None
+}
+
+fn extract_check(attrs: &[syn::Attribute]) -> Option<syn::Path> {
+    for attr in attrs {
+        if attr.path().is_ident("integer_tagged") {
+            let result = attr.parse_args_with(|input: syn::parse::ParseStream| {
+                let mut check = None;
+                while !input.is_empty() {
+                    let key: syn::Ident = input.parse()?;
+                    input.parse::<syn::Token![=]>()?;
+
+                    if key == "check" {
+                        let value: syn::LitStr = input.parse()?;
+                        check = Some(syn::parse_str::<syn::Path>(&value.value())?);
+                    } else {
+                        let _: syn::Lit = input.parse()?;
+                    }
+
+                    if !input.is_empty() {
+                        input.parse::<syn::Token![,]>()?;
+                    }
+                }
+                Ok(check)
+            });
+
+            if let Ok(Some(check)) = result {
+                return Some(check);
             }
         }
     }

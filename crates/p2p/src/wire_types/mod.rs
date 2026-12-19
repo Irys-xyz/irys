@@ -64,7 +64,7 @@ pub(crate) use crate::types::{
 /// These types must only be used with JSON serialization — other formats
 /// (bincode, msgpack, etc.) will produce incorrect output.
 macro_rules! impl_json_version_tagged_serde {
-    ($enum_name:ident { $($version:literal => $variant:ident($inner:ty)),+ $(,)? }) => {
+    ($enum_name:ident { $($version:literal => $variant:ident($inner:ty) $(check $check:path)?),+ $(,)? }) => {
         impl serde::Serialize for $enum_name {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 use serde::ser::SerializeMap as _;
@@ -105,12 +105,16 @@ macro_rules! impl_json_version_tagged_serde {
                             fields.insert(key, val);
                         }
                     }
-                    let inner_value = serde_json::Value::Object(fields);
                     match version {
                         $(
                             Some($version) => {
-                                let inner: $inner = serde_json::from_value(inner_value)
-                                    .map_err(serde::de::Error::custom)?;
+                                $(
+                                    $check(&fields).map_err(serde::de::Error::custom)?;
+                                )?
+                                let inner: $inner = serde_json::from_value(
+                                    serde_json::Value::Object(fields),
+                                )
+                                .map_err(serde::de::Error::custom)?;
                                 Ok(Self::$variant(inner))
                             }
                         )+

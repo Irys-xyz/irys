@@ -191,7 +191,7 @@ impl VDFLimiterInfo {
 pub enum IrysBlockHeader {
     #[integer_tagged(version = 1)]
     V1(IrysBlockHeaderV1),
-    #[integer_tagged(version = 2)]
+    #[integer_tagged(version = 2, check = "v2_header_json_recovery_is_strict")]
     V2(IrysBlockHeaderV1),
 }
 
@@ -228,6 +228,203 @@ impl DerefMut for IrysBlockHeader {
     }
 }
 
+/// Version 2 JSON stores a recovery byte of 27 or 28 on the header signature
+/// and on every ingress proof inside the header.
+pub fn v2_header_json_recovery_is_strict(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    if let Some(signature) = fields.get("signature") {
+        require_json_recovery_byte(signature)?;
+    }
+    let Some(serde_json::Value::Array(ledgers)) = fields.get("dataLedgers") else {
+        return Ok(());
+    };
+    for ledger in ledgers {
+        let Some(proofs) = ledger.get("proofs") else {
+            continue;
+        };
+        let serde_json::Value::Array(groups) = proofs else {
+            continue;
+        };
+        for group in groups {
+            let serde_json::Value::Array(proofs) = group else {
+                continue;
+            };
+            for proof in proofs {
+                if let Some(signature) = proof.get("signature") {
+                    require_json_recovery_byte(signature)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_json_recovery_byte(value: &serde_json::Value) -> Result<(), String> {
+    let Some(text) = value.as_str() else {
+        return Ok(());
+    };
+    let bytes = crate::decode_base58_exact::<65>(text).map_err(|err| err.to_string())?;
+    if bytes[64] == 27 || bytes[64] == 28 {
+        Ok(())
+    } else {
+        Err(format!(
+            "version 2 recovery byte must be 27 or 28, got {}",
+            bytes[64]
+        ))
+    }
+}
+
+/// Version 2 compact stores a recovery byte of 0 or 1 on the header signature
+/// and on every ingress proof inside the header. `body` is the compact header
+/// after the version byte.
+pub fn v2_compact_recovery_is_strict(body: &[u8]) -> Result<(), String> {
+    let flag_len = IrysBlockHeaderV1::bitflag_encoded_bytes();
+    if body.len() < flag_len {
+        return Err("version 2 header flags are short".to_owned());
+    }
+    let (flags, mut buf) = IrysBlockHeaderV1Flags::from(body);
+    buf = take_hash(buf)?;
+    require_compact_recovery_byte(buf)?;
+    buf = take::<IrysSignature>(buf, buf.len())?;
+    buf = take::<u64>(buf, flags.height_len() as usize)?;
+    buf = take::<U256>(buf, flags.diff_len() as usize)?;
+    buf = take::<U256>(buf, flags.cumulative_diff_len() as usize)?;
+    buf = take_hash(buf)?;
+    buf = take::<UnixTimestampMs>(buf, flags.last_diff_timestamp_len() as usize)?;
+    buf = take_hash(buf)?;
+    buf = take_hash(buf)?;
+    buf = take_hash(buf)?;
+    buf = take_hash(buf)?;
+    buf = take::<U256>(buf, flags.previous_cumulative_diff_len() as usize)?;
+    buf = take::<PoaData>(buf, buf.len())?;
+    buf = take::<IrysAddress>(buf, buf.len())?;
+    buf = take::<U256>(buf, flags.reward_amount_len() as usize)?;
+    buf = take::<IrysAddress>(buf, buf.len())?;
+    buf = take::<UnixTimestampMs>(buf, flags.timestamp_len() as usize)?;
+    buf = take::<Vec<SystemTransactionLedger>>(buf, buf.len())?;
+    reject_data_ledger_recovery_bytes(buf)
+}
+
+fn take<T: Compact>(buf: &[u8], len: usize) -> Result<&[u8], String> {
+    if len > buf.len() {
+        return Err("version 2 compact field is short".to_owned());
+    }
+    let (_, next) = T::from_compact(buf, len);
+    Ok(next)
+}
+
+fn take_hash(buf: &[u8]) -> Result<&[u8], String> {
+    if buf.len() < 32 {
+        return Err("version 2 compact hash is short".to_owned());
+    }
+    let (_, next) = H256::from_compact(buf, buf.len());
+    Ok(next)
+}
+
+fn require_compact_recovery_byte(buf: &[u8]) -> Result<(), String> {
+    if buf.len() < 65 {
+        return Err("version 2 signature is shorter than 65 bytes".to_owned());
+    }
+    if buf[64] > 1 {
+        return Err(format!(
+            "version 2 compact recovery byte must be 0 or 1, got {}",
+            buf[64]
+        ));
+    }
+    Ok(())
+}
+
+fn reject_data_ledger_recovery_bytes(mut buf: &[u8]) -> Result<(), String> {
+    let (count, rest) = decode_varuint_checked(buf)?;
+    buf = rest;
+    for _ in 0..count {
+        let (len, rest) = decode_varuint_checked(buf)?;
+        if rest.len() < len {
+            return Err("version 2 data ledger is short".to_owned());
+        }
+        reject_ledger_proof_recovery(&rest[..len])?;
+        buf = &rest[len..];
+    }
+    Ok(())
+}
+
+fn reject_ledger_proof_recovery(element: &[u8]) -> Result<(), String> {
+    let flag_len = DataTransactionLedger::bitflag_encoded_bytes();
+    if element.len() < flag_len {
+        return Err("version 2 data ledger flags are short".to_owned());
+    }
+    let (flags, mut buf) = DataTransactionLedgerFlags::from(element);
+    buf = take::<u32>(buf, flags.ledger_id_len() as usize)?;
+    buf = take_hash(buf)?;
+    buf = take::<H256List>(buf, buf.len())?;
+    buf = take::<u64>(buf, flags.total_chunks_len() as usize)?;
+    buf = take::<Option<u64>>(buf, flags.expires_len() as usize)?;
+    if flags.proofs_len() == 0 {
+        return Ok(());
+    }
+    let (payload_len, rest) = decode_varuint_checked(buf)?;
+    if rest.len() < payload_len {
+        return Err("version 2 proof list is short".to_owned());
+    }
+    reject_proof_list_recovery(&rest[..payload_len])
+}
+
+fn reject_proof_list_recovery(mut buf: &[u8]) -> Result<(), String> {
+    let (groups, rest) = decode_varuint_checked(buf)?;
+    buf = rest;
+    for _ in 0..groups {
+        let (len, rest) = decode_varuint_checked(buf)?;
+        if rest.len() < len {
+            return Err("version 2 proof group is short".to_owned());
+        }
+        reject_proof_group_recovery(&rest[..len])?;
+        buf = &rest[len..];
+    }
+    Ok(())
+}
+
+fn reject_proof_group_recovery(mut buf: &[u8]) -> Result<(), String> {
+    let (count, rest) = decode_varuint_checked(buf)?;
+    buf = rest;
+    for _ in 0..count {
+        let (len, rest) = decode_varuint_checked(buf)?;
+        if rest.len() < len {
+            return Err("version 2 ingress proof is short".to_owned());
+        }
+        reject_one_proof_recovery(&rest[..len])?;
+        buf = &rest[len..];
+    }
+    Ok(())
+}
+
+fn reject_one_proof_recovery(buf: &[u8]) -> Result<(), String> {
+    let offset = 1 + crate::ingress::BlockIngressProofV2::bitflag_encoded_bytes() + 64;
+    let Some(&recovery) = buf.get(offset) else {
+        return Err("version 2 ingress proof signature is short".to_owned());
+    };
+    if recovery > 1 {
+        return Err(format!(
+            "version 2 compact recovery byte must be 0 or 1, got {recovery}"
+        ));
+    }
+    Ok(())
+}
+
+fn decode_varuint_checked(buf: &[u8]) -> Result<(usize, &[u8]), String> {
+    let mut value = 0_usize;
+    for i in 0..10 {
+        let Some(&byte) = buf.get(i) else {
+            return Err("version 2 compact list length is short".to_owned());
+        };
+        value |= usize::from(byte & 0x7F) << (i * 7);
+        if byte < 0x80 {
+            return Ok((value, &buf[i + 1..]));
+        }
+    }
+    Err("version 2 compact list length is too wide".to_owned())
+}
+
 impl Compact for IrysBlockHeader {
     fn to_compact<B>(&self, buf: &mut B) -> usize
     where
@@ -247,6 +444,9 @@ impl Compact for IrysBlockHeader {
                 (Self::V1(inner), rest2)
             }
             2 => {
+                if let Err(error) = v2_compact_recovery_is_strict(rest) {
+                    panic!("{error}");
+                }
                 let (inner, rest2) = IrysBlockHeaderV1::from_compact(rest, rest.len());
                 (Self::V2(inner), rest2)
             }
@@ -2658,6 +2858,129 @@ mod tests {
             "version 1 admission does not use the version 2 bounds"
         );
         assert_eq!(hashed, 0, "a version 1 id is the hash of the signature");
+    }
+
+    /// Version 2 JSON stores recovery byte 27 or 28. Bytes 0, 1 and 35 are
+    /// refused on the header signature and on an ingress proof inside the header.
+    /// Version 1 still accepts byte 0.
+    #[test]
+    fn version_2_json_accepts_only_recovery_bytes_27_and_28() {
+        use crate::ToBase58 as _;
+
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let header = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+        });
+        let canonical = header.signature.as_bytes();
+        let json = serde_json::to_value(&header).unwrap();
+
+        let with_recovery = |value: &serde_json::Value, recovery: u8| {
+            let mut bytes = canonical;
+            bytes[64] = recovery;
+            let mut updated = value.clone();
+            updated["signature"] = serde_json::Value::String(bytes.as_slice().to_base58());
+            updated
+        };
+        for recovery in [27_u8, 28] {
+            serde_json::from_value::<IrysBlockHeader>(with_recovery(&json, recovery))
+                .unwrap_or_else(|err| panic!("recovery {recovery} must decode: {err}"));
+        }
+        for recovery in [0_u8, 1, 35] {
+            let err = serde_json::from_value::<IrysBlockHeader>(with_recovery(&json, recovery))
+                .expect_err("a version 2 header must refuse this recovery byte");
+            assert!(
+                err.to_string().contains("27 or 28"),
+                "recovery {recovery}: {err}"
+            );
+        }
+
+        let mut proof_json = json.clone();
+        let proof_signature = header.data_ledgers[0].proofs.as_ref().unwrap().0[0][0]
+            .signature
+            .as_bytes();
+        let mut proof_bytes = proof_signature;
+        proof_bytes[64] = 0;
+        proof_json["dataLedgers"][0]["proofs"][0][0]["signature"] =
+            serde_json::Value::String(proof_bytes.as_slice().to_base58());
+        let err = serde_json::from_value::<IrysBlockHeader>(proof_json)
+            .expect_err("a version 2 ingress proof must refuse recovery byte 0");
+        assert!(err.to_string().contains("27 or 28"), "{err}");
+
+        let mut version_1 = IrysBlockHeader::V1((*header).clone());
+        config
+            .irys_signer()
+            .sign_block_header(&mut version_1)
+            .unwrap();
+        let mut version_1_json = serde_json::to_value(&version_1).unwrap();
+        let mut version_1_bytes = version_1.signature.as_bytes();
+        version_1_bytes[64] = 0;
+        version_1_json["signature"] =
+            serde_json::Value::String(version_1_bytes.as_slice().to_base58());
+        serde_json::from_value::<IrysBlockHeader>(version_1_json)
+            .expect("version 1 still accepts recovery byte 0");
+    }
+
+    /// Version 2 compact stores parity as 0 or 1. A larger byte is refused on
+    /// the header signature and on an ingress proof. Version 1 still decodes it.
+    #[test]
+    fn version_2_compact_accepts_only_recovery_byte_0_or_1() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let mut header = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+        });
+        header.data_ledgers[0].proofs.as_mut().unwrap().0[0][0].signature =
+            IrysSignature::new(Signature::new(
+                U256::from_be_bytes([0x11; 32]).into(),
+                U256::from_be_bytes([0x22; 32]).into(),
+                false,
+            ));
+        let mut buf = Vec::new();
+        let _ = header.to_compact(&mut buf);
+        v2_compact_recovery_is_strict(&buf[1..]).expect("a produced version 2 header is strict");
+
+        let header_r = header.signature.reth_signature().r().to_le_bytes::<32>();
+        let header_at = find_compact_r(&buf, header_r);
+        let mut bad_header = buf.clone();
+        bad_header[header_at + 64] = 2;
+        assert!(
+            v2_compact_recovery_is_strict(&bad_header[1..]).is_err(),
+            "compact recovery byte 2 must be refused"
+        );
+
+        let proof_r = header.data_ledgers[0].proofs.as_ref().unwrap().0[0][0]
+            .signature
+            .reth_signature()
+            .r()
+            .to_le_bytes::<32>();
+        let proof_at = find_compact_r(&buf, proof_r);
+        let mut bad_proof = buf.clone();
+        bad_proof[proof_at + 64] = 27;
+        assert!(
+            v2_compact_recovery_is_strict(&bad_proof[1..]).is_err(),
+            "compact recovery byte 27 must be refused"
+        );
+        bad_proof[proof_at + 64] = 1;
+        v2_compact_recovery_is_strict(&bad_proof[1..])
+            .expect("compact parity 1 stays inside the accepted set");
+
+        let mut version_1 = IrysBlockHeader::V1((*header).clone());
+        config
+            .irys_signer()
+            .sign_block_header(&mut version_1)
+            .unwrap();
+        let mut version_1_buf = Vec::new();
+        let _ = version_1.to_compact(&mut version_1_buf);
+        let version_1_r = version_1.signature.reth_signature().r().to_le_bytes::<32>();
+        let version_1_at = find_compact_r(&version_1_buf, version_1_r);
+        version_1_buf[version_1_at + 64] = 35;
+        let _ = IrysBlockHeader::from_compact(&version_1_buf, version_1_buf.len());
+    }
+
+    fn find_compact_r(buf: &[u8], r: impl AsRef<[u8]>) -> usize {
+        let r = r.as_ref();
+        buf.windows(r.len())
+            .position(|window| window == r)
+            .expect("signature r is present in the compact bytes")
     }
 
     /// A step list as long as `global_step_number` is admitted and hashed once.

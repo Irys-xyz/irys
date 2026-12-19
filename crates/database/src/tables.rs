@@ -245,7 +245,11 @@ impl CompactRowCheck for CompactIrysBlockHeader {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
         check_versioned_compact_row(buf, &[IrysBlockHeaderV1::VERSION, 2], |_| {
             block_header_min_compact_len()
-        })
+        })?;
+        if buf.first() == Some(&2) {
+            irys_types::v2_compact_recovery_is_strict(&buf[1..])?;
+        }
+        Ok(())
     }
 }
 
