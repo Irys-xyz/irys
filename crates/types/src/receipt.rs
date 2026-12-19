@@ -105,6 +105,13 @@ impl ReceiptHeaderOpening {
         let IrysBlockHeader::V2(inner) = header else {
             return Err(TxReceiptError::Version2HeaderRequired);
         };
+        let limit = DataLedger::VARIANTS.len();
+        if inner.data_ledgers.len() > limit {
+            return Err(TxReceiptError::DataLedgerCountExceeded {
+                count: inner.data_ledgers.len(),
+                limit,
+            });
+        }
         let ledger_id = u32::from(ledger);
         let position = inner
             .data_ledgers
@@ -1200,6 +1207,48 @@ mod tests {
                 expected: wrong_tx,
                 actual: other_block.tx_id,
             })
+        );
+    }
+
+    /// One ledger past the protocol count is refused before any proof group is hashed.
+    #[test]
+    fn header_opening_rejects_too_many_ledgers_before_the_commitment_hash() {
+        use crate::IngressProofsList;
+        use crate::ingress::IngressProof;
+
+        let mut fixture = version_2_fixture();
+        let IrysBlockHeader::V2(inner) = &mut fixture.header else {
+            panic!("the version 2 fixture changed");
+        };
+        let mut publish = inner.data_ledgers[0].clone();
+        publish.ledger_id = u32::from(DataLedger::Publish);
+        publish.proofs = Some(IngressProofsList(vec![vec![
+            IngressProof::default().to_block_proof(),
+        ]]));
+        inner.data_ledgers.insert(0, publish);
+        let limit = DataLedger::VARIANTS.len();
+        while inner.data_ledgers.len() <= limit {
+            let mut extra = inner.data_ledgers[0].clone();
+            extra.ledger_id = 100 + u32::try_from(inner.data_ledgers.len()).unwrap();
+            extra.proofs = None;
+            inner.data_ledgers.push(extra);
+        }
+        let count = inner.data_ledgers.len();
+        assert!(count > limit);
+
+        crate::reset_ingress_proof_group_hash_count();
+        assert_eq!(
+            ReceiptHeaderOpening::from_header(
+                &fixture.header,
+                DataLedger::Publish,
+                ConsensusConfig::testing().chain_id,
+            ),
+            Err(TxReceiptError::DataLedgerCountExceeded { count, limit })
+        );
+        assert_eq!(
+            crate::ingress_proof_group_hash_count(),
+            0,
+            "a ledger list past the protocol count must not be hashed"
         );
     }
 
