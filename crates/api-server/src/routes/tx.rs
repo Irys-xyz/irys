@@ -125,19 +125,15 @@ impl ReceiptBuildHold {
     }
 }
 
-/// Drops the permit, then signals. The signal is after the drop so a waiter
-/// can tell that the gate is free.
+/// Set after the worker drops its permit. Declared before the permit so the
+/// permit is released first, including when the build unwinds.
 #[cfg(test)]
-struct ReceiptPermitHold {
-    permit: Option<OwnedSemaphorePermit>,
-    finished: Option<Arc<AtomicBool>>,
-}
+struct ReceiptFinished(Option<Arc<AtomicBool>>);
 
 #[cfg(test)]
-impl Drop for ReceiptPermitHold {
+impl Drop for ReceiptFinished {
     fn drop(&mut self) {
-        self.permit.take();
-        if let Some(finished) = self.finished.take() {
+        if let Some(finished) = self.0.take() {
             finished.store(true, Ordering::Release);
         }
     }
@@ -165,12 +161,9 @@ pub async fn get_tx_receipt(
     let finished = route.finished.clone();
     // MDBX reads and the tx-root rebuild block the thread. The Actix worker stays free.
     let receipt = tokio::task::spawn_blocking(move || {
+        // The flag is declared first, so the permit drops before the flag.
         #[cfg(test)]
-        let _permit = ReceiptPermitHold {
-            permit: Some(permit),
-            finished,
-        };
-        #[cfg(not(test))]
+        let _finished = ReceiptFinished(finished);
         let _permit = permit;
         #[cfg(test)]
         if let Some(hold) = hold {
