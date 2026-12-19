@@ -2836,8 +2836,10 @@ mod tests {
         );
     }
 
-    /// Four path slots are held. Five more range requests return 503 at once.
-    /// They do not take a receipt permit. A plain receipt is still served.
+    /// Four path slots are held, and the other receipt permits are held too.
+    /// Five more range requests return the path 503. They do not take a
+    /// receipt permit. After those extra permits are released, a plain
+    /// receipt is served.
     #[actix_web::test]
     async fn five_range_reads_stop_before_a_receipt_permit() {
         use actix_web::dev::Service as _;
@@ -2869,6 +2871,15 @@ mod tests {
             receipt_permits_while_held,
             super::MAX_IN_FLIGHT_RECEIPT_QUERIES - super::MAX_IN_FLIGHT_CHUNK_PATH_READS
         );
+        let mut held_receipts = Vec::new();
+        for _ in 0..receipt_permits_while_held {
+            held_receipts.push(
+                Arc::clone(&admission)
+                    .try_acquire_owned()
+                    .expect("remaining receipt permit"),
+            );
+        }
+        assert_eq!(admission.available_permits(), 0);
 
         let mut extras = Vec::new();
         for _ in 0..5 {
@@ -2904,8 +2915,8 @@ mod tests {
         );
         assert_eq!(
             admission.available_permits(),
-            receipt_permits_while_held,
-            "a shed range request must leave the receipt permits free"
+            0,
+            "a shed range request must not take a receipt permit"
         );
         for response in done {
             let (status, body) = response_text(response).await;
@@ -2913,6 +2924,9 @@ mod tests {
             assert!(body.contains("chunk path reads"), "{body}");
             assert!(!body.contains("receipt lookups"), "{body}");
         }
+
+        drop(held_receipts);
+        assert_eq!(admission.available_permits(), receipt_permits_while_held);
 
         let plain = actix_web::test::call_service(
             &app,
