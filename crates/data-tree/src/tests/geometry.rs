@@ -209,9 +209,24 @@ fn verify_segment_does_not_panic_on_the_extreme_geometries() {
             + CHUNK_ROOT_ITEM_SIZE
             + usize::try_from(chunk_depth).unwrap() * HASH_SIZE
     ];
-    // The path names the opened chunk, so the climb runs and the dummy commitment fails.
+    // The path names the opened chunk. Compute the commitment that matches the
+    // outer path so verification reaches the in-chunk segment climb and fails
+    // on the mismatched zero chunk root instead of failing early on the commitment.
     proof[in_chunk_bytes..in_chunk_bytes + size_of::<u32>()]
         .copy_from_slice(&chunk_index.to_be_bytes());
+    let outer_path = &proof[in_chunk_bytes..];
+    let outer_root = crate::shape::climb(
+        crate::hash::chunk_leaf(chunk_index, &crate::NodeHash::from([0_u8; 32])),
+        chunk_index,
+        chunk_count,
+        &outer_path[CHUNK_ROOT_ITEM_SIZE..],
+    )
+    .expect("chunk path matches depth");
+    let commitment = crate::data_commitment(
+        &geometry,
+        &crate::DataRoot::from(*outer_root.as_bytes()),
+        data_size,
+    );
     assert_eq!(
         verify_segment(
             &geometry,
@@ -222,6 +237,6 @@ fn verify_segment_does_not_panic_on_the_extreme_geometries() {
             &bytes,
             &proof,
         ),
-        Err(VerifyError::CommitmentMismatch)
+        Err(VerifyError::ChunkRootMismatch)
     );
 }
