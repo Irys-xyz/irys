@@ -1849,12 +1849,23 @@ fn signed_tx(config: &Config, num_chunks: u64) -> (DataTransaction, Vec<u8>) {
 
 /// Index the tx onto slot 0. Leaves the body-migration row the index write creates.
 fn index_tx(sm: &StorageModule, tx: &DataTransaction, last_inclusive: u64) {
-    let (_root, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+    // The header default names Publish. The path leaf must name the module ledger.
+    let ledger =
+        DataLedger::try_from(sm.partition_assignment().unwrap().ledger_id.unwrap()).unwrap();
+    let mut header = tx.header.clone();
+    header.ledger_id = u32::from(ledger);
+    let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
+        header.ledger_id,
+        std::slice::from_ref(&header),
+        sm.config.consensus.chunk_size,
+    )
+    .unwrap();
     sm.index_transaction_data(
-        &tx.header,
+        &header,
         &proofs[0].proof,
         LedgerChunkRange(ledger_chunk_offset_ii!(0, last_inclusive)),
         0,
+        ledger,
     )
     .expect("index tx");
 }

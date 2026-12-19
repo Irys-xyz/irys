@@ -13,13 +13,15 @@ use crate::chunk::chunk_root;
 use crate::error::{SizeError, VerifyError};
 use crate::geometry::{Geometry, SubtreeHeight};
 use crate::hash::{
-    self, chunk_leaf, empty, ingress_chunk_leaf, ingress_range_witness, ingress_segment_leaf, leaf,
-    node, size_witness,
+    self, chunk_leaf, empty, ingress_chunk_leaf, ingress_node, ingress_range_witness,
+    ingress_segment_leaf, leaf, node, size_witness,
 };
 use crate::ingress::{signer_chunk_root, signer_empty_table};
 use crate::range::{range_proof_hash_count, segment_range_byte_len, validate_segment_range};
-use crate::shape::{climb, depth};
-use crate::types::{DataCommitment, DataRoot, HASH_SIZE, IngressRoot, NodeHash};
+use crate::shape::{SiblingSide, climb, depth, path_steps};
+use crate::types::{
+    DataCommitment, DataPath, DataRoot, HASH_SIZE, IngressPath, IngressRoot, NodeHash,
+};
 
 /// Check one chunk against an anchored commitment (spec §5, §6).
 ///
@@ -30,7 +32,7 @@ pub fn verify_chunk(
     data_size: u64,
     chunk_index: u32,
     bytes: &[u8],
-    proof: &[u8],
+    proof: &DataPath,
 ) -> Result<(), VerifyError> {
     // `chunk_len` checks `1 <= n <= max` and `c < C`, then returns the length (spec §5).
     let chunk_length = geometry.chunk_len(data_size, chunk_index)?;
@@ -86,7 +88,7 @@ pub fn verify_segment(
     chunk_index: u32,
     segment_index: u32,
     bytes: &[u8],
-    proof: &[u8],
+    proof: &DataPath,
 ) -> Result<(), VerifyError> {
     // `segment_len` checks `1 <= n <= max`, `c < C`, and `j < SPC` (spec §5).
     let segment_length = geometry.segment_len(data_size, chunk_index, segment_index)?;
@@ -176,8 +178,8 @@ pub fn verify_ingress_chunk(
     chunk_end: u32,
     chunk_index: u32,
     bytes: &[u8],
-    data_path: &[u8],
-    ingress_path: &[u8],
+    data_path: &DataPath,
+    ingress_path: &IngressPath,
 ) -> Result<(), VerifyError> {
     let (chunk_count, range_chunk_count, relative_index) =
         ingress_indexes(geometry, data_size, chunk_start, chunk_end, chunk_index)?;
@@ -212,9 +214,18 @@ pub fn verify_ingress_chunk(
         signer,
         chunk_start,
         chunk_end,
-        ingress_path,
+        ingress_path.as_bytes(),
     )?;
-    let signer_chunk_root = signer_chunk_root(geometry, signer, bytes);
+    let signer_chunk_root = signer_chunk_root(geometry, signer, bytes).map_err(|error| {
+        let actual = match error {
+            crate::error::ChunkLengthError::Empty => 0,
+            crate::error::ChunkLengthError::TooLong { chunk_length, .. } => chunk_length,
+        };
+        VerifyError::InvalidChunkLength {
+            expected: chunk_length,
+            actual,
+        }
+    })?;
     let leaf = ingress_chunk_leaf(chunk_index, &signer_chunk_root);
     verify_ingress_climb(
         ingress_root,
@@ -242,8 +253,8 @@ pub fn verify_ingress_segment(
     chunk_index: u32,
     segment_index: u32,
     bytes: &[u8],
-    data_path: &[u8],
-    ingress_path: &[u8],
+    data_path: &DataPath,
+    ingress_path: &IngressPath,
 ) -> Result<(), VerifyError> {
     let (chunk_count, range_chunk_count, relative_index) =
         ingress_indexes(geometry, data_size, chunk_start, chunk_end, chunk_index)?;
@@ -313,9 +324,9 @@ pub fn verify_ingress_segment(
             return Err(VerifyError::CommitmentMismatch);
         }
         signer_chunk_root = if node_index & 1 == 0 {
-            node(&signer_chunk_root, &sibling)
+            ingress_node(&signer_chunk_root, &sibling)
         } else {
-            node(&sibling, &signer_chunk_root)
+            ingress_node(&sibling, &signer_chunk_root)
         };
         node_index >>= 1;
     }
@@ -353,7 +364,7 @@ pub fn verify_segment_range(
     data_size: u64,
     first_segment: u64,
     bytes: &[u8],
-    proof: &[u8],
+    proof: &DataPath,
 ) -> Result<(), VerifyError> {
     let actual = u64::try_from(bytes.len()).expect("byte length fits u64");
     let segment_count = if actual == 0 {
@@ -435,7 +446,7 @@ pub fn verify_segment_range(
     commitment_matches(geometry, commitment, root, data_size)
 }
 
-/// `node(data_root, size_witness(G, n)) == commitment` (spec §5).
+/// The data-commitment tagged hash must equal `commitment` (spec §5).
 ///
 /// `n` is `data_size`. The geometry is the one the caller is checking under.
 /// Any `u64` `data_size` is accepted: this check does not range-check it.
@@ -579,13 +590,36 @@ fn verify_ingress_climb(
     range_siblings: &[u8],
     witness: NodeHash,
 ) -> Result<(), VerifyError> {
-    let range_root = climb(leaf, relative_index, range_chunk_count, range_siblings)
+    let range_root = ingress_climb(leaf, relative_index, range_chunk_count, range_siblings)
         .ok_or(VerifyError::CommitmentMismatch)?;
-    if IngressRoot::from(*node(&range_root, &witness).as_bytes()) == *expected_root {
+    if IngressRoot::from(*ingress_node(&range_root, &witness).as_bytes()) == *expected_root {
         Ok(())
     } else {
         Err(VerifyError::CommitmentMismatch)
     }
+}
+
+fn ingress_climb(
+    mut running_hash: NodeHash,
+    chunk_index: u32,
+    chunk_count: u32,
+    proof: &[u8],
+) -> Option<NodeHash> {
+    if !proof.len().is_multiple_of(HASH_SIZE) {
+        return None;
+    }
+    let mut steps = path_steps(chunk_index as usize, chunk_count as usize)?;
+    for sibling in proof.chunks_exact(HASH_SIZE) {
+        let sibling = NodeHash::from(<[u8; HASH_SIZE]>::try_from(sibling).ok()?);
+        running_hash = match steps.next()? {
+            SiblingSide::Left => ingress_node(&sibling, &running_hash),
+            SiblingSide::Right => ingress_node(&running_hash, &sibling),
+        };
+    }
+    if steps.next().is_some() {
+        return None;
+    }
+    Some(running_hash)
 }
 
 fn proof_byte_length(hash_count: u32) -> usize {

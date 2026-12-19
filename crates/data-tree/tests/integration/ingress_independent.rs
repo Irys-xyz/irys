@@ -1,11 +1,15 @@
 //! Independently generated signer-bound ingress vectors.
+//!
+//! `tests/python/ingress_ref.py` writes every output field of
+//! `vectors/ingress-independent.json` from the spec text alone. It reads no
+//! crate source. Do not regenerate the file with the crate.
 
 use std::fs;
 use std::path::PathBuf;
 
+use super::{verify_ingress_chunk, verify_ingress_segment};
 use irys_data_tree::{
     DataCommitment, DataTree, Geometry, HASH_SIZE, IngressRoot, IngressTreeBuilder,
-    verify_ingress_chunk, verify_ingress_segment,
 };
 use serde::Deserialize;
 

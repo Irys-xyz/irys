@@ -195,9 +195,8 @@ pub async fn submit_data_tx(
         tx.header.metadata_format = 1;
     }
     if !tx_build.keep_default.iter().any(|f| f == "prefix_size") {
-        // Clamp to data_size: consensus rejects prefix_size > data_size
-        // (prefix_hash commits to the first prefix_size data bytes), and the
-        // test payloads here are all smaller than this 64-byte sentinel.
+        // Clamp to data_size. Consensus rejects a prefix that is longer than
+        // the data. The test payloads are smaller than this 64-byte sentinel.
         tx.header.prefix_size = data_size.min(64);
     }
     let tx = signer
@@ -483,6 +482,8 @@ pub async fn assert_tx_matches_original(
             ))
         })?;
 
+    reject_prefix_hash(header)?;
+
     let expected_json =
         serde_json::to_value(&expected.header).map_err(|e| DataTxError::TxBuild(e.to_string()))?;
 
@@ -506,6 +507,17 @@ pub async fn assert_tx_matches_original(
 /// merely configured to tolerate. All non-aliased fields must be present on
 /// both sides with equivalent values (modulo `string-vs-number` u64 wire
 /// drift).
+/// `prefixHash` is not a field of the current data-transaction header.
+/// A response that still carries it is not this header.
+fn reject_prefix_hash(header: &serde_json::Value) -> Result<(), DataTxError> {
+    if header.get("prefixHash").is_some() {
+        return Err(DataTxError::TxBuild(
+            "data transaction JSON must not contain prefixHash".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn compare_full_object(
     context: &str,
     expected: &serde_json::Value,
@@ -814,6 +826,18 @@ mod compare_full_object_tests {
             aliases: vec![],
             skip: vec![field.to_owned()],
         }
+    }
+
+    #[test]
+    fn data_tx_json_rejects_prefix_hash() {
+        let with_field = json!({"dataRoot": "aa", "prefixHash": "bb"});
+        let err = reject_prefix_hash(&with_field).expect_err("prefixHash must fail");
+        assert!(
+            err.to_string().contains("prefixHash"),
+            "error must name the field: {err}"
+        );
+        reject_prefix_hash(&json!({"dataRoot": "aa"}))
+            .expect("a header without prefixHash is accepted");
     }
 
     #[test]

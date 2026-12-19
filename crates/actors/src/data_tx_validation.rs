@@ -19,8 +19,7 @@ pub enum DataTxStructuralDefect {
     /// `tx_root` tree, breaking the unique-start-offset invariant PoA owning-tx recovery
     /// relies on.
     ZeroDataSize,
-    /// `prefix_size > data_size`: `prefix_hash` commits to the first `prefix_size` data
-    /// bytes, so a prefix longer than the data is a structurally impossible claim.
+    /// `prefix_size > data_size`: a prefix cannot be longer than the data.
     PrefixSizeExceedsDataSize { prefix_size: u64, data_size: u64 },
     /// The tx's signed `chain_id` differs from this node's — it was signed for another chain.
     ChainIdMismatch { expected: u64, actual: u64 },

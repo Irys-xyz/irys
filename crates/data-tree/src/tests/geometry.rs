@@ -1,9 +1,9 @@
+use super::verify_segment;
 use crate::error::{GeometryError, SizeError, VerifyError};
 use crate::geometry::{Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK};
 use crate::shape::depth;
 use crate::size_witness;
 use crate::types::{DataCommitment, HASH_SIZE};
-use crate::verify_segment;
 use rstest::rstest;
 
 #[test]

@@ -894,7 +894,7 @@ async fn heavy_shared_data_proof_promotes_only_later_placement() -> eyre::Result
     let mut candidates = Vec::with_capacity(candidate_count);
     for marker in 1..=candidate_count {
         let mut candidate = template.clone();
-        candidate.header.prefix_hash = H256::from([u8::try_from(marker)?; 32]);
+        candidate.header.metadata_format = u8::try_from(marker)?;
         let candidate = signer.sign_transaction(candidate)?;
         network
             .genesis_node

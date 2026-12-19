@@ -3557,6 +3557,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = UnpackedChunk {
             data_root: DataRoot(data_root),
@@ -3673,7 +3674,10 @@ mod tests {
     fn data_tree_with_proofs(data: &[u8]) -> eyre::Result<(H256, Vec<Vec<u8>>)> {
         let tree = irys_data_tree::DataTree::from_bytes(irys_data_tree::Geometry::TESTING, data)?;
         let proofs = (0..tree.chunk_count())
-            .map(|chunk_index| tree.chunk_proof(chunk_index))
+            .map(|chunk_index| {
+                tree.chunk_proof(chunk_index)
+                    .map(irys_data_tree::DataPath::into_bytes)
+            })
             .collect::<Result<_, _>>()?;
         Ok((H256(*tree.data_root().as_bytes()), proofs))
     }
@@ -3823,7 +3827,7 @@ mod tests {
     /// under the 64-byte header. A forged proof of chunk 1 fails too: chunk
     /// 2's proof with the 64-byte size witness has the steps of chunk 1 of
     /// 64 bytes, but the chunk leaf binds the chunk index (data tree spec
-    /// §6), so chunk 2's bytes do not climb to the root as chunk 1. Chunk 0
+    /// §3 and §9), so chunk 2's bytes do not climb to the root as chunk 1. Chunk 0
     /// can never verify: it would need a chunk root equal to `node(c0, c1)`,
     /// which the domain tags forbid. So the ingress leaves stay incomplete
     /// and no ingress proof is made.
@@ -4054,6 +4058,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             0,
+            DataLedger::Submit,
         )?;
         Ok(storage_module)
     }
@@ -5696,6 +5701,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         let chunk = UnpackedChunk {
             data_root: DataRoot(data_root),
@@ -5826,6 +5832,7 @@ mod tests {
             &vec![5, 6, 7, 8],
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Submit,
         )?;
         inner.storage_modules_guard = StorageModulesReadGuard::new(Arc::new(
             std::sync::RwLock::new(vec![Arc::clone(&storage_module)]),
@@ -9465,19 +9472,26 @@ mod tests {
                 tx: DataTransactionHeaderV1 {
                     data_root: chunk.data_root,
                     data_size: chunk.data_size,
+                    // The path leaf must name Submit, not the header default.
+                    ledger_id: u32::from(DataLedger::Submit),
                     ..Default::default()
                 },
                 metadata: DataTransactionMetadata::new(),
             });
             // Distinct leaves need distinct paths, just as in a real ledger tree.
-            let (_, proofs) =
-                irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&header));
+            let (_, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+                header.ledger_id,
+                std::slice::from_ref(&header),
+                module.config.consensus.chunk_size,
+            )
+            .unwrap();
             module
                 .index_transaction_data(
                     &header,
                     &proofs[0].proof,
                     LedgerChunkRange(ledger_chunk_offset_ii!(ledger_offset, ledger_offset)),
                     0,
+                    DataLedger::Submit,
                 )
                 .expect("index transaction");
         }

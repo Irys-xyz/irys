@@ -86,9 +86,13 @@ pub struct IrysBlockHeaderV1Inner {
 #[derive(Debug, Clone, PartialEq)]
 pub enum IrysBlockHeader {
     V1(IrysBlockHeaderV1Inner),
+    V2(IrysBlockHeaderV1Inner),
 }
 
-impl_json_version_tagged_serde!(IrysBlockHeader { 1 => V1(IrysBlockHeaderV1Inner) });
+impl_json_version_tagged_serde!(IrysBlockHeader {
+    1 => V1(IrysBlockHeaderV1Inner),
+    2 => V2(IrysBlockHeaderV1Inner),
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BlockBody {
@@ -124,7 +128,7 @@ super::impl_mirror_from!(irys_types::IrysBlockHeaderV1 => IrysBlockHeaderV1Inner
 
 super::impl_mirror_enum_from!(
     irys_types::IrysBlockHeader, IrysBlockHeader mixed {
-        convert: V1;
+        convert: V1, V2;
     }
 );
 // TODO: remove/streamline

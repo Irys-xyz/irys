@@ -10,14 +10,12 @@ use crate::hash::TreeDomainTag;
 use crate::types::{HASH_SIZE, SizeWitness};
 use crate::{DataTree, chunk_root, verify_chunk, verify_segment, verify_size};
 
-/// Tag byte in front of the size witness (spec §3).
-const SIZE_WITNESS_TAG_LEN: usize = 1;
 /// `be64` width (spec §3).
 const BE64_LEN: usize = 8;
 /// `be16` width (spec §3).
 const BE16_LEN: usize = 2;
-/// `0x02 ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)` (spec §3).
-const SIZE_WITNESS_PREIMAGE_LEN: usize = SIZE_WITNESS_TAG_LEN + BE64_LEN + BE64_LEN + BE16_LEN;
+/// `be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk)` (spec §3).
+const SIZE_WITNESS_MESSAGE_LEN: usize = BE64_LEN + BE64_LEN + BE16_LEN;
 
 /// Break: `size_witness` omits `chunk_size` or `segments_per_chunk`.
 ///
@@ -361,22 +359,22 @@ fn size_witness_differs_for_each_size_and_geometry() {
 
 /// Break: the preimage drops a field, changes a width, or uses little-endian.
 #[test]
-fn size_witness_preimage_is_nineteen_big_endian_bytes() {
+fn size_witness_message_is_eighteen_big_endian_bytes() {
     let geometry = Geometry::new(256, 256).unwrap();
     let data_size = 1_u64;
     let tree = DataTree::from_bytes(geometry, &[0x11]).unwrap();
-    let preimage = size_witness_preimage(&geometry, data_size);
+    let message = size_witness_message(&geometry, data_size);
     assert_eq!(
-        preimage,
+        message,
         [
-            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // data_size = 1
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // data_size = 1
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, // chunk_size = 256
             0x01, 0x00, // segments_per_chunk = 256
         ]
     );
     assert_eq!(
         tree.size_witness().as_bytes(),
-        Sha256::digest(preimage).as_slice()
+        tagged_hash(TreeDomainTag::DataSizeWitness.name(), &message).as_slice()
     );
 
     // Neither integer is a single-byte value, so a swapped endianness fails.
@@ -384,14 +382,14 @@ fn size_witness_preimage_is_nineteen_big_endian_bytes() {
     let data_size = 0x0201_u64;
     let data = vec![0_u8; usize::try_from(data_size).unwrap()];
     let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let preimage = size_witness_preimage(&geometry, data_size);
-    assert_eq!(preimage.len(), SIZE_WITNESS_PREIMAGE_LEN);
-    assert_eq!(&preimage[1..9], &data_size.to_be_bytes());
-    assert_eq!(&preimage[9..17], &geometry.chunk_size().to_be_bytes());
-    assert_eq!(&preimage[17..19], &1_u16.to_be_bytes());
+    let message = size_witness_message(&geometry, data_size);
+    assert_eq!(message.len(), SIZE_WITNESS_MESSAGE_LEN);
+    assert_eq!(&message[0..8], &data_size.to_be_bytes());
+    assert_eq!(&message[8..16], &geometry.chunk_size().to_be_bytes());
+    assert_eq!(&message[16..18], &1_u16.to_be_bytes());
     assert_eq!(
         tree.size_witness().as_bytes(),
-        Sha256::digest(preimage).as_slice()
+        tagged_hash(TreeDomainTag::DataSizeWitness.name(), &message).as_slice()
     );
 }
 
@@ -406,19 +404,25 @@ fn witness_of(data_size: u64, chunk_size: u64, segments_per_chunk: u32) -> SizeW
         .size_witness()
 }
 
-/// Independent preimage: tag, then three fixed-width big-endian integers (spec §3).
-fn size_witness_preimage(geometry: &Geometry, data_size: u64) -> [u8; SIZE_WITNESS_PREIMAGE_LEN] {
-    let mut preimage = [0_u8; SIZE_WITNESS_PREIMAGE_LEN];
-    preimage[0] = TreeDomainTag::Size.as_byte();
-    preimage[SIZE_WITNESS_TAG_LEN..SIZE_WITNESS_TAG_LEN + BE64_LEN]
-        .copy_from_slice(&data_size.to_be_bytes());
-    let chunk_size_at = SIZE_WITNESS_TAG_LEN + BE64_LEN;
-    preimage[chunk_size_at..chunk_size_at + BE64_LEN]
+/// Independent tagged-hash message with three fixed-width big-endian integers (spec §3).
+fn size_witness_message(geometry: &Geometry, data_size: u64) -> [u8; SIZE_WITNESS_MESSAGE_LEN] {
+    let mut message = [0_u8; SIZE_WITNESS_MESSAGE_LEN];
+    message[..BE64_LEN].copy_from_slice(&data_size.to_be_bytes());
+    let chunk_size_at = BE64_LEN;
+    message[chunk_size_at..chunk_size_at + BE64_LEN]
         .copy_from_slice(&geometry.chunk_size().to_be_bytes());
     let segments_per_chunk = u16::try_from(geometry.segments_per_chunk())
         .expect("segments_per_chunk fits be16: Geometry::new caps it at 256");
     let segments_at = chunk_size_at + BE64_LEN;
-    preimage[segments_at..segments_at + BE16_LEN]
-        .copy_from_slice(&segments_per_chunk.to_be_bytes());
-    preimage
+    message[segments_at..segments_at + BE16_LEN].copy_from_slice(&segments_per_chunk.to_be_bytes());
+    message
+}
+
+fn tagged_hash(name: &str, message: &[u8]) -> [u8; HASH_SIZE] {
+    let tag_hash = Sha256::digest(name.as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(tag_hash);
+    hasher.update(tag_hash);
+    hasher.update(message);
+    hasher.finalize().into()
 }

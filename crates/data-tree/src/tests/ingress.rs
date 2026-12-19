@@ -1,14 +1,12 @@
+use super::{verify_ingress_chunk, verify_ingress_segment};
 use crate::error::{BuildError, SizeError, VerifyError};
 use crate::geometry::{Geometry, SubtreeHeight};
 use crate::hash::{
-    chunk_leaf, data_commitment, empty, ingress_chunk_leaf, ingress_empty, ingress_range_witness,
-    ingress_segment_leaf, node, size_witness,
+    chunk_leaf, data_commitment, empty, ingress_chunk_leaf, ingress_empty, ingress_node,
+    ingress_range_witness, ingress_segment_leaf, size_witness,
 };
 use crate::types::{DataCommitment, DataRoot, HASH_SIZE, IngressRoot, NodeHash};
-use crate::{
-    DataTree, IngressTreeBuilder, TreeDomainTag, depth, verify_ingress_chunk,
-    verify_ingress_segment,
-};
+use crate::{DataTree, IngressTreeBuilder, TreeDomainTag, depth};
 use sha2::{Digest as _, Sha256};
 
 const SIGNER: [u8; 20] = [0x31; 20];
@@ -41,7 +39,7 @@ fn signer_chunk_root(geometry: Geometry, signer: &[u8; 20], bytes: &[u8]) -> Nod
     while layer.len() > 1 {
         layer = layer
             .chunks_exact(2)
-            .map(|pair| node(&pair[0], &pair[1]))
+            .map(|pair| ingress_node(&pair[0], &pair[1]))
             .collect();
     }
     layer[0]
@@ -53,7 +51,7 @@ fn rfc_root(mut layer: Vec<NodeHash>) -> NodeHash {
         let mut next = Vec::with_capacity(layer.len().div_ceil(2));
         for pair in layer.chunks(2) {
             next.push(if pair.len() == 2 {
-                node(&pair[0], &pair[1])
+                ingress_node(&pair[0], &pair[1])
             } else {
                 pair[0]
             });
@@ -126,7 +124,7 @@ fn reference_root(
         chunk_end,
     )
     .unwrap();
-    IngressRoot::from(*node(&range_root, &NodeHash::from(*witness.as_bytes())).as_bytes())
+    IngressRoot::from(*ingress_node(&range_root, &NodeHash::from(*witness.as_bytes())).as_bytes())
 }
 
 fn build_root(
@@ -421,7 +419,7 @@ impl OpeningFixture {
             path.extend_from_slice(layer[index ^ 1].as_bytes());
             layer = layer
                 .chunks_exact(2)
-                .map(|pair| node(&pair[0], &pair[1]))
+                .map(|pair| ingress_node(&pair[0], &pair[1]))
                 .collect();
             index >>= 1;
         }
@@ -444,9 +442,9 @@ fn root_for_segment_path(
     {
         let sibling = NodeHash::from(<[u8; HASH_SIZE]>::try_from(sibling).unwrap());
         chunk_root = if node_index & 1 == 0 {
-            node(&chunk_root, &sibling)
+            ingress_node(&chunk_root, &sibling)
         } else {
-            node(&sibling, &chunk_root)
+            ingress_node(&sibling, &chunk_root)
         };
         node_index >>= 1;
     }
@@ -468,7 +466,9 @@ fn root_for_segment_path(
         fixture.chunk_end,
     )
     .unwrap();
-    IngressRoot::from(*node(&rfc_root(leaves), &NodeHash::from(*witness.as_bytes())).as_bytes())
+    IngressRoot::from(
+        *ingress_node(&rfc_root(leaves), &NodeHash::from(*witness.as_bytes())).as_bytes(),
+    )
 }
 
 fn assert_malicious_empty_sibling_rejected(
@@ -749,7 +749,7 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
         * usize::try_from(fixture.geometry.segment_size()).unwrap();
     let segment = &chunk[segment_start..segment_start + segment_length];
     let other_segment = &fixture.chunks[3][segment_start..segment_start + segment_length];
-    let mut other_chunk_data_path = fixture
+    let other_chunk_data_path = fixture
         .tree
         .segment_proof(3, segment_index, &fixture.chunks[3])
         .unwrap();
@@ -813,10 +813,10 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
         )
         .is_err()
     };
-    let mut truncated_data_path = data_path.clone();
+    let mut truncated_data_path = data_path.clone().into_bytes();
     truncated_data_path.truncate(truncated_data_path.len() - HASH_SIZE);
     assert!(rejects_paths(&truncated_data_path, &valid_ingress_path));
-    let mut extra_data_path = data_path.clone();
+    let mut extra_data_path = data_path.clone().into_bytes();
     extra_data_path.extend([0; HASH_SIZE]);
     assert!(rejects_paths(&extra_data_path, &valid_ingress_path));
     let mut truncated_ingress_path = valid_ingress_path.clone();
@@ -826,6 +826,7 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
     extra_ingress_path.extend([0; HASH_SIZE]);
     assert!(rejects_paths(&data_path, &extra_ingress_path));
 
+    let mut other_chunk_data_path = other_chunk_data_path.into_bytes();
     other_chunk_data_path.push(0);
     assert!(
         verify_ingress_segment(
@@ -955,7 +956,7 @@ fn chunk_attempt(fixture: &OpeningFixture, chunk_index: u32) -> ChunkAttempt {
         chunk_end: fixture.chunk_end,
         chunk_index,
         bytes: fixture.chunks[usize::try_from(chunk_index).unwrap()].clone(),
-        data_path: fixture.tree.chunk_proof(chunk_index).unwrap(),
+        data_path: fixture.tree.chunk_proof(chunk_index).unwrap().into_bytes(),
         ingress_path: fixture.ingress_chunk_path(chunk_index),
     }
 }
@@ -1131,7 +1132,7 @@ fn paired_openings_bind_the_commitment_even_for_identical_opened_bytes() {
 
     let mut chunk = chunk_attempt(&fixture, 2);
     chunk.commitment = other_commitment;
-    chunk.data_path = other_tree.chunk_proof(2).unwrap();
+    chunk.data_path = other_tree.chunk_proof(2).unwrap().into_bytes();
     assert_eq!(chunk_result(&chunk), Err(VerifyError::CommitmentMismatch));
 
     let chunk_index = 2;
@@ -1167,7 +1168,8 @@ fn segment_opening_rejects_exact_negative_cases() {
     let data_path = fixture
         .tree
         .segment_proof(chunk_index, segment_index, &fixture.chunks[2])
-        .unwrap();
+        .unwrap()
+        .into_bytes();
     let ingress_path = fixture.ingress_segment_path(chunk_index, segment_index);
     let check = |signer: &[u8; 20],
                  data_size: u64,
@@ -1631,7 +1633,9 @@ fn wrong_range_size_witness(
     let wrong_size = correct_size + 1;
     let segments = u16::try_from(geometry.segments_per_chunk()).unwrap();
     let mut hasher = Sha256::new();
-    hasher.update([TreeDomainTag::IngressRange.as_byte()]);
+    let tag_hash = Sha256::digest(TreeDomainTag::IngressRangeWitness.name().as_bytes());
+    hasher.update(tag_hash);
+    hasher.update(tag_hash);
     hasher.update(commitment.as_bytes());
     hasher.update(data_size.to_be_bytes());
     hasher.update(geometry.chunk_size().to_be_bytes());
@@ -1655,7 +1659,7 @@ fn paired_openings_reject_a_self_consistent_wrong_range_size_witness() {
         fixture.chunk_end,
     );
     let forged_root = IngressRoot::from(
-        *node(
+        *ingress_node(
             &rfc_root(ingress_leaves(
                 fixture.geometry,
                 &SIGNER,
@@ -1825,7 +1829,7 @@ fn maximum_chunk_index_paired_opening_matches_expected_root() {
     let ingress_root = builder.finish().unwrap();
     assert_eq!(
         ingress_root.to_string(),
-        "be7fc167d6c407470adaaa2d304e6fc860de492a3d3578b97e298e74da348800"
+        "bb2842712a0967b2500cff8a7f5f1470d5d6987054a2b83dcfc5146f04666a0d"
     );
 
     let ingress_path = ingress_range_witness(
@@ -1873,19 +1877,19 @@ fn ingress_hash_vectors() {
     let cases = [
         (
             Geometry::TESTING,
-            "c6ae46330fe254aebad232ff69bd954da161053bf629b8a64f130a4b2a4eb54d",
-            "4b904bdf79780c1e567865174b000f4f44ab0df700ab89300784058635317bc3",
-            "79edcae98d1bd3ef9ebe4ca9a4c5f001a3537a6066e65c3d441ba947a6e3da19",
-            "633d830868991d9b86ef79df2e928c616ada8ad1abd913917eccb0e79b111a99",
-            "6c90b455c5d71bac420b0eb78c41203660f7aaaaf9b79fc3b3696ca0e9478695",
+            "2600dbbfde6c127299b6a30f01e6b49172cc4e4999870b354dbb80b7cec93b74",
+            "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
+            "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
+            "c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb",
+            "240e58826a0a67a9eb327072d01ba3b803eacf93b749de4e78f492a4cbb13b80",
         ),
         (
             Geometry::MAINNET,
-            "d9243949c7c500fa0606a8a7d4ad4285c727e81944f42d283f49f0d0544e770c",
-            "b967f765443088decff43bcb6f19d3236444250ba75226770d969811721d1c3c",
-            "925c26cd6607ae2f94a8b22eb4cdc4a62ab0ebb128fbe2b8976a61f78810bdb1",
-            "dc676f02c212c9df1568c924bcb121c48ba04591f5bb929475da23654e2b067c",
-            "f9b0ff08aa24e0918f696be7f8cdf898d64b6e611d4c9642ef04d7b0573fb85e",
+            "5404c1d83f34d753d3fcda32da28fa388a2caecfd7578a25c3b9c1aca16d768e",
+            "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
+            "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
+            "5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd",
+            "3a0d7aed1da23b1129fbaf0ff9b6024782bd64bdf97d2d5c04bb70eb635e0fa1",
         ),
     ];
     for (
@@ -1908,11 +1912,11 @@ fn ingress_hash_vectors() {
         super::assert_hex(commitment.as_bytes(), expected_commitment);
         super::assert_hex(
             ingress_segment_leaf(&SIGNER, b"segment").as_bytes(),
-            "fcf16a1cd50e0eb8d33bcfaa4d529ac8a3993b51cfa0ab28514bb85cfb9e3fca",
+            "d4a5d9c963c1b6512666f349874648ad2ddf99021caf54c4bb904e67f59c3002",
         );
         super::assert_hex(
             ingress_empty(&SIGNER, SubtreeHeight::new(0).unwrap()).as_bytes(),
-            "0b61b49d1022b3768ea85ae73f92d2995b189eb012228eca13e889fe565cdef3",
+            "e95d8578c805f3ff8db7bc8067286b39dc774a51f607fe71616e8b2a06f2280d",
         );
         super::assert_hex(
             ingress_empty(&SIGNER, SubtreeHeight::new(geometry.height()).unwrap()).as_bytes(),

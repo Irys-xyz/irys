@@ -186,7 +186,8 @@ pub(crate) enum SnapshotMode {
         #[arg(long)]
         data_dir: Option<PathBuf>,
 
-        /// Override schema-version mismatch check. Use with care.
+        /// Override the schema-version mismatch check. The target drive map
+        /// `.irys_submodules.toml` is kept. Use with care.
         #[arg(long)]
         force: bool,
     },

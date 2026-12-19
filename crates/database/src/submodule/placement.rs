@@ -2,32 +2,35 @@
 //!
 //! A placement is the tx-path interval, the data root and data commitment
 //! recovered from the stored path and its leaf binding, and the
-//! [`DataRootInfo`] that covers the probe offset. v2 does not store a ledger, a block height, or a tx index.
+//! [`DataRootInfo`] that covers the probe offset. The returned placement omits
+//! the ledger, the block height, and the tx index. The leaf binding still
+//! stores the ledger.
 
 use eyre::eyre;
 use irys_types::{
-    Base64, DataCommitment, DataRoot, DataTransactionLedger, H256, PartitionChunkOffset,
-    ProofDeserialize as _, RelativeChunkOffset, get_leaf_proof,
+    DataCommitment, DataRoot, H256, PartitionChunkOffset, RelativeChunkOffset, data_tree::Geometry,
 };
 
 use super::interval::IntervalRow;
 use super::store::SubmoduleRead;
-use super::tables::{DataRootInfo, Placement};
+use super::tables::{DataRootInfo, Placement, TxLeafBinding};
 
 pub(super) fn read_placement_at<R: SubmoduleRead + ?Sized>(
     reader: &R,
     offset: PartitionChunkOffset,
+    geometry: &Geometry,
 ) -> eyre::Result<Option<Placement>> {
     let Some(interval) = reader.tx_interval_at(offset)? else {
         return Ok(None);
     };
-    placement_for(reader, &interval, offset)
+    placement_for(reader, &interval, offset, geometry)
 }
 
 pub(super) fn read_placements_in_range<R: SubmoduleRead + ?Sized>(
     reader: &R,
     start: PartitionChunkOffset,
     end: PartitionChunkOffset,
+    geometry: &Geometry,
 ) -> eyre::Result<Vec<Placement>> {
     if start > end {
         return Ok(Vec::new());
@@ -35,7 +38,9 @@ pub(super) fn read_placements_in_range<R: SubmoduleRead + ?Sized>(
     let intervals = reader.tx_intervals_in_range(start, end)?;
     let mut out = Vec::with_capacity(intervals.len());
     for interval in intervals {
-        out.extend(placements_for_interval(reader, &interval, start, end)?);
+        out.extend(placements_for_interval(
+            reader, &interval, start, end, geometry,
+        )?);
     }
     Ok(out)
 }
@@ -43,6 +48,7 @@ pub(super) fn read_placements_in_range<R: SubmoduleRead + ?Sized>(
 pub(super) fn read_placements_for_data_commitment<R: SubmoduleRead + ?Sized>(
     reader: &R,
     data_commitment: DataCommitment,
+    geometry: &Geometry,
 ) -> eyre::Result<Vec<Placement>> {
     let Some(infos) = reader.get_data_root_infos_for_commitment(data_commitment)? else {
         return Ok(Vec::new());
@@ -58,7 +64,7 @@ pub(super) fn read_placements_for_data_commitment<R: SubmoduleRead + ?Sized>(
     let mut missed = Vec::new();
     for info in &infos {
         let probe = probe_offset(info.start_offset);
-        if let Some(found) = reader.placement_at(probe)?
+        if let Some(found) = reader.placement_at(probe, geometry)?
             && found.data_commitment == data_commitment
             && found.tx_start_offset == info.start_offset
         {
@@ -66,7 +72,7 @@ pub(super) fn read_placements_for_data_commitment<R: SubmoduleRead + ?Sized>(
             // The probe only sees the left one. `data_size` is bytes. Counting
             // those bytes as offsets covers every chunk of this info, because
             // a chunk is at least one byte.
-            let spanned = reader.placements_in_range(probe, scan_end_for_info(info))?;
+            let spanned = reader.placements_in_range(probe, scan_end_for_info(info), geometry)?;
             for found in spanned {
                 if found.data_commitment == data_commitment
                     && found.tx_start_offset == info.start_offset
@@ -84,8 +90,11 @@ pub(super) fn read_placements_for_data_commitment<R: SubmoduleRead + ?Sized>(
         return Ok(out);
     }
 
-    let all =
-        reader.placements_in_range(PartitionChunkOffset(0), PartitionChunkOffset(u32::MAX))?;
+    let all = reader.placements_in_range(
+        PartitionChunkOffset(0),
+        PartitionChunkOffset(u32::MAX),
+        geometry,
+    )?;
     for start_offset in missed {
         for found in &all {
             if found.data_commitment == data_commitment && found.tx_start_offset == start_offset {
@@ -128,10 +137,13 @@ fn placement_for<R: SubmoduleRead + ?Sized>(
     reader: &R,
     interval: &IntervalRow,
     probe: PartitionChunkOffset,
+    geometry: &Geometry,
 ) -> eyre::Result<Option<Placement>> {
-    Ok(placements_for_interval(reader, interval, probe, probe)?
-        .into_iter()
-        .next())
+    Ok(
+        placements_for_interval(reader, interval, probe, probe, geometry)?
+            .into_iter()
+            .next(),
+    )
 }
 
 /// One placement per data-commitment info whose start falls inside `interval`.
@@ -144,12 +156,13 @@ fn placements_for_interval<R: SubmoduleRead + ?Sized>(
     interval: &IntervalRow,
     query_start: PartitionChunkOffset,
     query_end: PartitionChunkOffset,
+    geometry: &Geometry,
 ) -> eyre::Result<Vec<Placement>> {
-    let Some((data_root, data_commitment)) =
-        data_root_for_stored_path(reader, interval.tx_path_hash)?
-    else {
+    let Some(binding) = stored_tx_binding(reader, interval.tx_path_hash)? else {
         return Ok(Vec::new());
     };
+    let data_root = DataRoot(binding.data_root);
+    let data_commitment = binding.data_commitment(geometry);
     let Some(infos) = reader.get_data_root_infos_for_commitment(data_commitment)? else {
         return Ok(Vec::new());
     };
@@ -176,6 +189,11 @@ fn placements_for_interval<R: SubmoduleRead + ?Sized>(
         let Some(info) = covering_info(&infos.0, *cut)? else {
             continue;
         };
+        // The commitment came from the binding. The info row is a second
+        // copy of the root and the size. A stale copy must not be returned.
+        if info.data_root != data_root || info.data_size != binding.data_size {
+            return Err(eyre!("data root info does not match the tx binding"));
+        }
         out.push(Placement {
             data_root,
             data_commitment,
@@ -218,34 +236,24 @@ fn covering_info(
     Ok((info.start_offset <= probe_rel).then(|| info.clone()))
 }
 
-/// Real data root and data commitment for a stored tx path, checked against
-/// the proof leaf.
+/// Binding for a stored tx path.
 ///
-/// `Ok(None)` when the tx-path bytes are absent. A missing binding, or a leaf
-/// that does not match the stored fold, is corruption.
-fn data_root_for_stored_path<R: SubmoduleRead + ?Sized>(
+/// The stored-path check rebuilds the tx-entry hash and compares the storage
+/// key. It does not walk siblings or check a ledger root. `Ok(None)` means
+/// that the path bytes are absent. A missing binding or a key mismatch is
+/// corruption.
+fn stored_tx_binding<R: SubmoduleRead + ?Sized>(
     reader: &R,
     tx_path_hash: H256,
-) -> eyre::Result<Option<(DataRoot, DataCommitment)>> {
+) -> eyre::Result<Option<TxLeafBinding>> {
     let Some(tx_path) = reader.get_full_tx_path(tx_path_hash)? else {
         return Ok(None);
     };
-    let leaf = get_leaf_proof(&Base64::from(tx_path))?
-        .hash()
-        .map(H256::from)
-        .ok_or_else(|| eyre!("Unable to parse tx_path leaf hash"))?;
-    let binding = reader.get_tx_leaf_binding(tx_path_hash)?.ok_or_else(|| {
-        eyre!("missing tx_path -> (data_root, prefix_hash) binding for stored tx_path")
-    })?;
-    let expected = DataTransactionLedger::fold_tx_root_leaf(binding.data_root, binding.prefix_hash);
-    eyre::ensure!(
-        leaf == expected,
-        "tx_path leaf {leaf:?} != fold(stored data_root {:?}, prefix_hash {:?}) = {expected:?} \
-         — submodule corruption (binding out of sync with stored proof)",
-        binding.data_root,
-        binding.prefix_hash,
-    );
-    Ok(Some((DataRoot(binding.data_root), binding.data_commitment)))
+    let binding = reader
+        .get_tx_leaf_binding(tx_path_hash)?
+        .ok_or_else(|| eyre!("missing tx_path binding for stored tx_path"))?;
+    binding.check_stored_path(tx_path_hash, &tx_path)?;
+    Ok(Some(binding))
 }
 
 #[cfg(test)]

@@ -3007,13 +3007,21 @@ mod ingress_proof_peer_tests {
         let irys = IrysSigner::random_signer(&config.consensus);
         let tx = irys.create_transaction(data_bytes, H256::zero()).unwrap();
         let tx = irys.sign_transaction(tx).unwrap();
-        let (_tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(DataLedger::Submit);
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
-            &tx.header,
+            &header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             0,
+            DataLedger::Submit,
         )
         .expect("index");
         assert!(sm.write_chunk(
@@ -3300,12 +3308,18 @@ mod write_outcome_tests {
         let tx = signer
             .create_transaction(vec![0xcd; chunk_size as usize], H256::zero())
             .expect("tx");
-        let (_, proofs) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Publish,
         )
         .expect("index transaction");
         let chunk = tx.data_chunks().expect("chunk").remove(0);
@@ -3594,13 +3608,18 @@ mod peer_chunk_validation_tests {
             .expect("tx");
         let good = tx.data_chunks().expect("chunk").remove(0);
         let offset = PartitionChunkOffset::from(0_u32);
-        let (_root, proofs) =
-            irys_types::DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Publish,
         )
         .expect("index transaction");
 
@@ -3759,16 +3778,23 @@ mod peer_chunk_validation_tests {
             .expect("foreign tx");
         let foreign_tx = signer.sign_transaction(foreign_tx).expect("sign foreign");
         let (_root, local_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            local_tx.header.ledger_id,
             std::slice::from_ref(&local_tx.header),
-        );
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         let (_root, foreign_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            foreign_tx.header.ledger_id,
             std::slice::from_ref(&foreign_tx.header),
-        );
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
             &local_tx.header,
             &local_proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            DataLedger::Publish,
         )
         .expect("index local tx at offset 0");
         sm.index_transaction_data(
@@ -3776,6 +3802,7 @@ mod peer_chunk_validation_tests {
             &foreign_proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(1, 1)),
             0,
+            DataLedger::Publish,
         )
         .expect("index foreign tx at offset 1");
 
@@ -3909,14 +3936,20 @@ mod peer_chunk_validation_tests {
             .expect("sign delivered");
         let mut placed_header = delivered_tx.header.clone();
         placed_header.data_size = 3 * chunk_size;
+        // The path leaf must name Submit, not the header default.
+        placed_header.ledger_id = u32::from(DataLedger::Submit);
         let (_root, placed_proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            placed_header.ledger_id,
             std::slice::from_ref(&placed_header),
-        );
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
             &placed_header,
             &placed_proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 2)),
             0,
+            DataLedger::Submit,
         )
         .expect("index the placed tx at offsets 0 to 2");
 
@@ -4053,14 +4086,21 @@ mod peer_chunk_validation_tests {
         let tx = signer.sign_transaction(tx).expect("sign");
         let chunk = tx.data_chunks().expect("chunk").remove(0);
         if index {
+            // The path leaf must name this module's ledger, not the header default.
+            let mut header = tx.header;
+            header.ledger_id = u32::from(ledger);
             let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
-                std::slice::from_ref(&tx.header),
-            );
+                header.ledger_id,
+                std::slice::from_ref(&header),
+                config.consensus.chunk_size,
+            )
+            .unwrap();
             sm.index_transaction_data(
-                &tx.header,
+                &header,
                 &proofs[0].proof,
                 LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
                 0,
+                ledger,
             )
             .expect("index tx");
         }
@@ -4362,9 +4402,13 @@ mod peer_chunk_validation_tests {
         let replacement_tx = signer
             .sign_transaction(replacement_tx)
             .expect("sign replacement");
+        let ledger = DataLedger::ThirtyDay;
         let (_root, proofs) = irys_types::DataTransactionLedger::merklize_tx_root(
+            ledger.get_id(),
             std::slice::from_ref(&replacement_tx.header),
-        );
+            h.inner.config.consensus.chunk_size,
+        )
+        .expect("replacement tx root");
         h.sm.rollback_unassigned_range(
             offset,
             offset,
@@ -4377,6 +4421,7 @@ mod peer_chunk_validation_tests {
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             1,
+            ledger,
         )
         .expect("index replacement placement");
         assert_ne!(
@@ -5087,13 +5132,18 @@ mod residual_scan_tests {
             .create_transaction(data, H256::zero())
             .expect("transaction");
         let tx = signer.sign_transaction(tx).expect("signed transaction");
-        let (_tx_root, proofs) =
-            DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        let (_tx_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            config.consensus.chunk_size,
+        )
+        .unwrap();
         sm.index_transaction_data(
             &tx.header,
             &proofs[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 0)),
             0,
+            irys_types::DataLedger::Publish,
         )
         .expect("index");
 

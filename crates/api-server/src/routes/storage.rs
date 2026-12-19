@@ -1064,12 +1064,20 @@ mod tests {
         let tx = signer
             .sign_transaction(signer.create_transaction(vec![9_u8; 64], H256::repeat_byte(1))?)?;
         let chunks = tx.data_chunks()?;
-        let (_, paths) = DataTransactionLedger::merklize_tx_root(std::slice::from_ref(&tx.header));
+        // The path leaf must name Submit, not the header default.
+        let mut header = tx.header.clone();
+        header.ledger_id = u32::from(DataLedger::Submit);
+        let (_, paths) = DataTransactionLedger::merklize_tx_root(
+            header.ledger_id,
+            std::slice::from_ref(&header),
+            config.consensus.chunk_size,
+        )?;
         module.index_transaction_data(
-            &tx.header,
+            &header,
             &paths[0].proof,
             LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
             1,
+            DataLedger::Submit,
         )?;
         module.write_data_chunk(&chunks[0])?;
         module.force_sync_pending_chunks()?;
