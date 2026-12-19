@@ -284,7 +284,8 @@ path's block total to equal that trusted block total. It adds
 `previous_total_chunks` to the range start. The result is the absolute ledger
 chunk offset.
 
-The header-opening verifier takes the receipt, a `ReceiptHeaderOpening`, the
+The header-opening verifier takes the transaction id the caller requested, the
+ledger the caller requested, the receipt, a `ReceiptHeaderOpening`, the
 trusted block hash, and the configured geometry of the chain. The opening carries:
 
 - `ledger_position`: the index of this ledger in the header list, not the
@@ -300,18 +301,19 @@ be inside that count. The byte layout of each hash is in
 [Version 2 block header commitment](05-header-commitment.md). The verifier does
 these steps:
 
-0. Require `receipt.blockHash` to equal the trusted block hash. The result
-   names the receipt's transaction id and ledger id. The caller must compare
-   those values with the transaction and the ledger it expects.
-1. Rebuild the data-ledger leaf from the receipt's `ledgerId` and the opening's
+0. Require `receipt.txId` to equal the requested transaction id. Require
+   `receipt.ledgerId` to equal the requested ledger. These two checks come
+   before the block hash.
+1. Require `receipt.blockHash` to equal the trusted block hash.
+2. Rebuild the data-ledger leaf from the receipt's `ledgerId` and the opening's
    `tx_root`, `total_chunks`, and `ledger_detail_hash`. Insert the leaf at
    `ledger_position`. Hash that data-ledger list with `chain`, `detail`, and
    `system_ledgers` to rebuild the block hash. Require it to equal the trusted
    block hash.
-2. Open `txPath` against `tx_root` with the receipt fields and the trusted
+3. Open `txPath` against `tx_root` with the receipt fields and the trusted
    geometry's chunk size. The path returns the block chunk range and the block
    total. The range start is `start`.
-3. Set `previous_total = total_chunks - block_total` with checked subtraction.
+4. Set `previous_total = total_chunks - block_total` with checked subtraction.
    The absolute ledger chunk offset is `previous_total + start`, with checked
    addition.
 

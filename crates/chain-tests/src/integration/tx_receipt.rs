@@ -185,6 +185,8 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         ReceiptHeaderOpening::from_header(&publish_header, DataLedger::Publish, chain_id)?;
     assert_eq!(
         verify_tx_receipt_with_header_opening(
+            publish.tx_id,
+            DataLedger::Publish,
             &publish,
             &publish_opening,
             publish.block_hash,
@@ -196,6 +198,8 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         ReceiptHeaderOpening::from_header(&submit_header, DataLedger::Submit, chain_id)?;
     assert_eq!(
         verify_tx_receipt_with_header_opening(
+            submit.tx_id,
+            DataLedger::Submit,
             &submit,
             &submit_opening,
             submit.block_hash,

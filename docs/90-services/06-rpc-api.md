@@ -235,8 +235,9 @@ Example:
 ```
 
 Pass the transaction id from the request URL and the ledger from the query
-into the header verifier. A receipt for another transaction in the same block,
-or for the other ledger, does not verify. The anchor path takes the root and
+into the header-opening verifier. That verifier checks those two values before
+the block hash. A receipt for another transaction in the same block, or for
+the other ledger, does not verify. The anchor path takes the root and
 both ledger totals from a trusted block index. The anchor fixes the ledger, so
 that path takes only the requested transaction id. A missing predecessor ledger
 entry has cumulative total 0. The header-opening path takes no previous total.
