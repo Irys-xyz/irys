@@ -3360,10 +3360,10 @@ mod tests {
         use irys_database::reth_db::transaction::DbTxMut as _;
         use irys_database::tables::{ConsensusTables, IrysBlockHeaders};
         use irys_database::{
-            IrysDatabaseArgs as _, insert_block_header, open_or_create_db,
-            set_database_schema_version,
+            IrysDatabaseArgs as _, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::Compact;
         use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
 
         let dir = TempDirBuilder::new().build();
@@ -3378,7 +3378,13 @@ mod tests {
         let mut block = IrysBlockHeader::new_mock_header();
         block.block_hash = H256::zero();
         db.update_eyre(|tx| {
-            insert_block_header(tx, &block)?;
+            // The proof scan accepts only a version byte of 1. A new tag stops the scan.
+            let mut bytes = Vec::new();
+            Compact::to_compact(&block, &mut bytes);
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(block.block_hash),
+                RawValue::from_vec(bytes),
+            )?;
             tx.put::<RawTable<IrysBlockHeaders>>(
                 RawKey::new(H256::repeat_byte(0x22)),
                 RawValue::from_vec(

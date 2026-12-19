@@ -9,9 +9,10 @@ use crate::db_cache::{
 };
 use crate::tables::{
     CacheMetadata, CachedChunks, CachedChunksIndex, CachedDataRoots, CachedIngressChunkRoots,
-    CompactCachedIngressProof, CompactLedgerIndexItem, IngressProofSubKey, IngressProofs,
-    IrysBlockHeaders, IrysBlockIndexItems, IrysBlockStreamEvents, IrysCommitments,
-    IrysDataTxHeaders, IrysPoAChunks, Metadata, MigratedBlockHashes, PeerListItems,
+    CompactCachedIngressProof, CompactCommitment, CompactIrysBlockHeader, CompactLedgerIndexItem,
+    CompactTxHeader, IngressProofSubKey, IngressProofs, IrysBlockHeaders, IrysBlockIndexItems,
+    IrysBlockStreamEvents, IrysCommitments, IrysDataTxHeaders, IrysPoAChunks, Metadata,
+    MigratedBlockHashes, PeerListItems,
 };
 
 use crate::DatabaseProvider;
@@ -868,7 +869,10 @@ pub fn insert_block_header<T: DbTxMut>(tx: &T, block: &IrysBlockHeader) -> eyre:
     }
     let mut block_without_chunk = block.clone();
     block_without_chunk.poa.chunk = None;
-    tx.put::<IrysBlockHeaders>(block.block_hash, block_without_chunk.into())?;
+    tx.put::<IrysBlockHeaders>(
+        block.block_hash,
+        CompactIrysBlockHeader::for_key(block_without_chunk, block.block_hash)?,
+    )?;
     Ok(())
 }
 
@@ -881,7 +885,8 @@ pub fn block_header_by_hash<T: DbTx>(
 ) -> eyre::Result<Option<IrysBlockHeader>> {
     let mut block = tx
         .get::<IrysBlockHeaders>(*block_hash)?
-        .map(IrysBlockHeader::from);
+        .map(|row| row.into_value(*block_hash))
+        .transpose()?;
 
     if include_chunk
         && let Some(ref mut b) = block
@@ -911,7 +916,8 @@ pub fn canonical_block_height_by_hash<T: DbTx>(
 ) -> eyre::Result<Option<u64>> {
     let Some(hdr) = tx
         .get::<IrysBlockHeaders>(*block_hash)?
-        .map(IrysBlockHeader::from)
+        .map(|row| row.into_value(*block_hash))
+        .transpose()?
     else {
         return Ok(None);
     };
@@ -960,7 +966,10 @@ pub fn canonical_header_at_height<T: DbTx>(
 
 /// Inserts a [`DataTransactionHeader`] into [`IrysDataTxHeaders`]
 pub fn insert_tx_header<T: DbTxMut>(tx: &T, tx_header: &DataTransactionHeader) -> eyre::Result<()> {
-    Ok(tx.put::<IrysDataTxHeaders>(tx_header.id, tx_header.clone().into())?)
+    Ok(tx.put::<IrysDataTxHeaders>(
+        tx_header.id,
+        CompactTxHeader::for_key(tx_header.clone(), tx_header.id)?,
+    )?)
 }
 
 /// Gets a [`DataTransactionHeader`] by it's [`IrysTransactionId`]
@@ -970,7 +979,8 @@ pub fn tx_header_by_txid<T: DbTx>(
 ) -> eyre::Result<Option<DataTransactionHeader>> {
     if let Some(mut header) = tx
         .get::<IrysDataTxHeaders>(*txid)?
-        .map(DataTransactionHeader::from)
+        .map(|row| row.into_value(*txid))
+        .transpose()?
     {
         // Load metadata from separate table if it exists
         if let Some(metadata) = crate::get_data_tx_metadata(tx, txid)? {
@@ -1261,7 +1271,10 @@ pub fn insert_commitment_tx<T: DbTxMut>(
     tx: &T,
     commitment_tx: &CommitmentTransaction,
 ) -> eyre::Result<()> {
-    Ok(tx.put::<IrysCommitments>(commitment_tx.id(), commitment_tx.clone().into())?)
+    Ok(tx.put::<IrysCommitments>(
+        commitment_tx.id(),
+        CompactCommitment::for_key(commitment_tx.clone(), commitment_tx.id())?,
+    )?)
 }
 
 /// Gets a [`CommitmentTransaction`] by it's [`IrysTransactionId`]
@@ -1271,7 +1284,8 @@ pub fn commitment_tx_by_txid<T: DbTx>(
 ) -> eyre::Result<Option<CommitmentTransaction>> {
     Ok(tx
         .get::<IrysCommitments>(*txid)?
-        .map(CommitmentTransaction::from))
+        .map(|row| row.into_value(*txid))
+        .transpose()?)
 }
 
 /// Takes a [`DataTransactionHeader`] and caches its `data_commitment` and tx.id in a

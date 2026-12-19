@@ -111,13 +111,18 @@ pub struct LedgerSpan {
 ///
 /// The stamp is not a layout proof. V3 and V4 can hold data transactions from
 /// the old data tree. V5 can hold ingress proofs this binary rejects. V6 can
-/// still store `prefix_hash` before the fees. V7 is the current stamp. A
-/// read-only tool refuses those populated inputs. It does not migrate.
+/// still store `prefix_hash` before the fees. V7 stores the previous row
+/// layout and this binary still reads it. V8 is the current stamp. A
+/// read-only tool refuses the older populated inputs. It does not migrate.
 pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
     match version {
+        Some(8) => TxHeaderSchema {
+            readable: true,
+            message: "schema V8 is the current stamp. The stamp does not prove the tx-header bytes. Read headers only when the store already uses the current layout.".to_owned(),
+        },
         Some(7) => TxHeaderSchema {
             readable: true,
-            message: "schema V7 is the current stamp. The stamp does not prove the tx-header bytes. Read headers only when the store already uses the current layout.".to_owned(),
+            message: "schema V7 stores the previous row layout. This binary reads those rows. The current stamp is V8.".to_owned(),
         },
         Some(6) => TxHeaderSchema {
             readable: false,
@@ -129,10 +134,10 @@ pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
                 "schema V{version} is not the current tx-header layout. A populated pre-V5 store has data transactions this binary does not read. A V5 store can hold ingress proofs this binary rejects. A read-only open does not migrate."
             ),
         },
-        Some(version) if version > 7 => TxHeaderSchema {
+        Some(version) if version > 8 => TxHeaderSchema {
             readable: false,
             message: format!(
-                "schema {version} is newer than V7. This binary refuses it. A read-only open does not migrate."
+                "schema {version} is newer than V8. This binary refuses it. A read-only open does not migrate."
             ),
         },
         other => {
@@ -154,8 +159,9 @@ pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
 ///
 /// V3, V4, V5 and V6 with no data transactions have no incompatible header
 /// bytes, so they pass. V3, V4 and V5 are also refused when they hold ingress
-/// proofs this binary rejects. A V7 stamp passes only as the current stamp:
-/// the caller must already know the headers are the current layout.
+/// proofs this binary rejects. A V7 stamp passes as the previous row layout.
+/// A V8 stamp passes as the current stamp. The caller must already know the
+/// headers match that stamp.
 pub fn ensure_offline_consensus_headers(db: &DatabaseEnv) -> eyre::Result<()> {
     use reth_db::Database as _;
 
@@ -2107,16 +2113,23 @@ mod tests {
         assert!(!v6.readable);
         assert!(v6.message.contains("prefix_hash"), "{}", v6.message);
         assert!(v6.message.contains("not the current"), "{}", v6.message);
-        let current = tx_header_schema(Some(7));
+        let previous = tx_header_schema(Some(7));
+        assert!(previous.readable);
+        assert!(
+            previous.message.contains("previous row layout"),
+            "{}",
+            previous.message
+        );
+        let current = tx_header_schema(Some(8));
         assert!(current.readable);
         assert!(
             current.message.contains("current stamp"),
             "{}",
             current.message
         );
-        let newer = tx_header_schema(Some(8));
+        let newer = tx_header_schema(Some(9));
         assert!(!newer.readable);
-        assert!(newer.message.contains("newer"));
+        assert!(newer.message.contains("newer"), "{}", newer.message);
     }
 
     #[test]

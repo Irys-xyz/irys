@@ -38,8 +38,8 @@ mod round_trip_tests {
     };
     use irys_testing_utils::utils::TempDirBuilder;
     use irys_types::{
-        ConsensusConfig, DataCommitment, DataTransactionHeader, DatabaseVersion, IrysAddress,
-        IrysBlockHeader, IrysPeerId, PeerAddress, PeerListItem, PeerScore,
+        Compact, ConsensusConfig, DataCommitment, DataTransactionHeader, DatabaseVersion,
+        IrysAddress, IrysBlockHeader, IrysPeerId, PeerAddress, PeerListItem, PeerScore,
     };
     use reth_node_core::version::default_client_version;
     use std::collections::BTreeMap;
@@ -205,7 +205,13 @@ mod round_trip_tests {
         block.block_hash = H256::zero();
         irys_db
             .update_eyre(|tx| {
-                irys_database::insert_block_header(tx, &block)?;
+                // The proof scan accepts only a version byte of 1. A new tag stops the scan.
+                let mut bytes = Vec::new();
+                Compact::to_compact(&block, &mut bytes);
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(block.block_hash),
+                    RawValue::from_vec(bytes),
+                )?;
                 tx.put::<RawTable<IrysBlockHeaders>>(
                     RawKey::new(H256::repeat_byte(0x22)),
                     RawValue::from_vec(

@@ -13,10 +13,10 @@ use irys_types::{
     DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata, DataTransactionLedger,
     DataTransactionMetadata, H256, H256List, IngressProofsList, IngressRoot, IrysAddress,
     IrysBlockHeader, IrysBlockHeaderV1, IrysSignature, IrysTokenPrice, PoaData, Signature,
-    SystemTransactionLedger, U256, UnixTimestamp, UnixTimestampMs, VDFLimiterInfo, Versioned,
+    SystemTransactionLedger, U256, UnixTimestamp, UnixTimestampMs, VDFLimiterInfo, Versioned as _,
 };
 use reth_codecs::Compact;
-use reth_db_api::table::Compress;
+use reth_db_api::table::{Compress as _, Decompress as _};
 use std::collections::HashMap;
 
 pub(crate) fn hash32(byte: u8) -> H256 {
@@ -40,71 +40,71 @@ fn compact_bytes<T: Compact>(value: &T) -> Vec<u8> {
 }
 
 pub(crate) fn ordinary_body() -> IrysBlockHeaderV1 {
-    let mut header = IrysBlockHeaderV1::default();
-    header.block_hash = hash32(0x10);
-    header.signature = fixed_signature();
-    header.height = 42;
-    header.diff = U256::from(1000_u64);
-    header.cumulative_diff = U256::from(5000_u64);
-    header.solution_hash = hash32(0x11);
-    header.last_diff_timestamp = UnixTimestampMs::from_millis(1_622_543_200);
-    header.previous_solution_hash = hash32(0x12);
-    header.last_epoch_hash = hash32(0x13);
-    header.chunk_hash = hash32(0x14);
-    header.previous_block_hash = hash32(0x15);
-    header.previous_cumulative_diff = U256::from(4000_u64);
-    header.poa = PoaData {
-        partition_chunk_offset: 7,
-        partition_hash: hash32(0x16),
-        chunk: None,
-        ledger_id: None,
-        tx_path: None,
-        data_path: None,
-    };
-    header.reward_address = IrysAddress::repeat_byte(0x21);
-    header.reward_amount = U256::from(9_u64);
-    header.miner_address = IrysAddress::repeat_byte(0x22);
-    header.timestamp = UnixTimestampMs::from_millis(1_700_000_000_000);
-    header.system_ledgers = vec![SystemTransactionLedger {
-        ledger_id: 0,
-        tx_ids: H256List(vec![hash32(0x31), hash32(0x32), hash32(0x33)]),
-    }];
-    header.data_ledgers = vec![
-        DataTransactionLedger {
+    IrysBlockHeaderV1 {
+        block_hash: hash32(0x10),
+        signature: fixed_signature(),
+        height: 42,
+        diff: U256::from(1000_u64),
+        cumulative_diff: U256::from(5000_u64),
+        solution_hash: hash32(0x11),
+        last_diff_timestamp: UnixTimestampMs::from_millis(1_622_543_200),
+        previous_solution_hash: hash32(0x12),
+        last_epoch_hash: hash32(0x13),
+        chunk_hash: hash32(0x14),
+        previous_block_hash: hash32(0x15),
+        previous_cumulative_diff: U256::from(4000_u64),
+        poa: PoaData {
+            partition_chunk_offset: 7,
+            partition_hash: hash32(0x16),
+            chunk: None,
+            ledger_id: None,
+            tx_path: None,
+            data_path: None,
+        },
+        reward_address: IrysAddress::repeat_byte(0x21),
+        reward_amount: U256::from(9_u64),
+        miner_address: IrysAddress::repeat_byte(0x22),
+        timestamp: UnixTimestampMs::from_millis(1_700_000_000_000),
+        system_ledgers: vec![SystemTransactionLedger {
             ledger_id: 0,
-            tx_root: hash32(0x41),
-            tx_ids: H256List(vec![hash32(0x42)]),
-            total_chunks: 3,
-            expires: Some(10),
-            proofs: None,
-            required_proof_count: None,
+            tx_ids: H256List(vec![hash32(0x31), hash32(0x32), hash32(0x33)]),
+        }],
+        data_ledgers: vec![
+            DataTransactionLedger {
+                ledger_id: 0,
+                tx_root: hash32(0x41),
+                tx_ids: H256List(vec![hash32(0x42)]),
+                total_chunks: 3,
+                expires: Some(10),
+                proofs: None,
+                required_proof_count: None,
+            },
+            DataTransactionLedger {
+                ledger_id: 1,
+                tx_root: hash32(0x43),
+                tx_ids: H256List(vec![hash32(0x44), hash32(0x45)]),
+                total_chunks: 8,
+                expires: None,
+                proofs: Some(IngressProofsList(vec![vec![one_block_proof()], vec![]])),
+                required_proof_count: Some(1),
+            },
+        ],
+        evm_block_hash: alloy_primitives::B256::repeat_byte(0x51),
+        vdf_limiter_info: VDFLimiterInfo {
+            output: hash32(0x61),
+            global_step_number: 4,
+            seed: hash32(0x62),
+            next_seed: hash32(0x63),
+            prev_output: hash32(0x64),
+            last_step_checkpoints: H256List(vec![hash32(0x65), hash32(0x66)]),
+            steps: H256List(vec![hash32(0x67)]),
+            vdf_difficulty: Some(25),
+            next_vdf_difficulty: None,
         },
-        DataTransactionLedger {
-            ledger_id: 1,
-            tx_root: hash32(0x43),
-            tx_ids: H256List(vec![hash32(0x44), hash32(0x45)]),
-            total_chunks: 8,
-            expires: None,
-            proofs: Some(IngressProofsList(vec![vec![one_block_proof()], vec![]])),
-            required_proof_count: Some(1),
-        },
-    ];
-    header.evm_block_hash = alloy_primitives::B256::repeat_byte(0x51);
-    header.vdf_limiter_info = VDFLimiterInfo {
-        output: hash32(0x61),
-        global_step_number: 4,
-        seed: hash32(0x62),
-        next_seed: hash32(0x63),
-        prev_output: hash32(0x64),
-        last_step_checkpoints: H256List(vec![hash32(0x65), hash32(0x66)]),
-        steps: H256List(vec![hash32(0x67)]),
-        vdf_difficulty: Some(25),
-        next_vdf_difficulty: None,
-    };
-    header.oracle_irys_price = IrysTokenPrice::new(U256::from(0x0102_0304_u64));
-    header.ema_irys_price = IrysTokenPrice::new(U256::MAX);
-    header.treasury = U256::from(0x0A_u64);
-    header
+        oracle_irys_price: IrysTokenPrice::new(U256::from(0x0102_0304_u64)),
+        ema_irys_price: IrysTokenPrice::new(U256::MAX),
+        treasury: U256::from(0x0A_u64),
+    }
 }
 
 pub(crate) fn one_block_proof() -> BlockIngressProof {
@@ -132,18 +132,19 @@ fn one_flat_proof() -> IngressProof {
 }
 
 pub(crate) fn header_with_proofs(proofs: Option<IngressProofsList>) -> IrysBlockHeader {
-    let mut body = IrysBlockHeaderV1::default();
-    body.block_hash = hash32(0xA0);
-    body.data_ledgers = vec![DataTransactionLedger {
-        ledger_id: 2,
-        tx_root: hash32(0xA1),
-        tx_ids: H256List::new(),
-        total_chunks: 0,
-        expires: None,
-        proofs,
-        required_proof_count: None,
-    }];
-    IrysBlockHeader::V1(body)
+    IrysBlockHeader::V1(IrysBlockHeaderV1 {
+        block_hash: hash32(0xA0),
+        data_ledgers: vec![DataTransactionLedger {
+            ledger_id: 2,
+            tx_root: hash32(0xA1),
+            tx_ids: H256List::new(),
+            total_chunks: 0,
+            expires: None,
+            proofs,
+            required_proof_count: None,
+        }],
+        ..Default::default()
+    })
 }
 
 pub(crate) fn data_tx(perm_fee: Option<BoundedFee>, term_fee: BoundedFee) -> DataTransactionHeader {
@@ -332,19 +333,29 @@ fn compact_db_legacy_writer_bytes_match_predicted_flags() {
         ]])))),
     );
 
-    let mut with_chunk = IrysBlockHeaderV1::default();
-    with_chunk.block_hash = hash32(0xE0);
-    with_chunk.poa.chunk = Some(Base64(vec![0xAB, 0xCD, 0xEF, 0x01]));
+    let with_chunk = IrysBlockHeaderV1 {
+        block_hash: hash32(0xE0),
+        poa: PoaData {
+            chunk: Some(Base64(vec![0xAB, 0xCD, 0xEF, 0x01])),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let chunk_header = compact_bytes(&IrysBlockHeader::V1(with_chunk));
     push_row(&mut rows, "header_v1_poa_chunk", chunk_header);
     let chunk_value = CompactBase64(Base64(vec![0xAB, 0xCD, 0xEF, 0x01])).compress();
     push_row(&mut rows, "poa_chunk_value", chunk_value);
 
-    let mut capacity = IrysBlockHeaderV1::default();
-    capacity.block_hash = hash32(0xE1);
-    capacity.poa.chunk = None;
-    capacity.poa.tx_path = None;
-    capacity.poa.data_path = None;
+    let capacity = IrysBlockHeaderV1 {
+        block_hash: hash32(0xE1),
+        poa: PoaData {
+            chunk: None,
+            tx_path: None,
+            data_path: None,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     push_row(
         &mut rows,
         "header_v2_capacity",
@@ -488,13 +499,55 @@ fn compact_db_legacy_writer_bytes_match_predicted_flags() {
         assert_eq!(bytes[1] & 0x80, 0, "{name} cache bit 15 is set");
     }
 
+    let header = IrysBlockHeader::V1(ordinary_body());
+    let stored_header = CompactIrysBlockHeader::for_key(header.clone(), header.block_hash)
+        .expect("header key")
+        .compress();
+    assert_eq!(stored_header[0], 0x81);
+    assert_ne!(stored_header, v1_ordinary);
     assert_eq!(
-        CompactIrysBlockHeader::from(IrysBlockHeader::V1(ordinary_body())).compress(),
-        v1_ordinary
+        CompactIrysBlockHeader::decompress(&stored_header)
+            .expect("decode header")
+            .into_value(header.block_hash)
+            .expect("bind header"),
+        header
+    );
+
+    let stored_tx = CompactTxHeader::for_key(tx_no_perm.clone(), tx_no_perm.id)
+        .expect("tx key")
+        .compress();
+    assert_eq!(stored_tx[0], 0x81);
+    assert_ne!(stored_tx, tx_no_perm_bytes);
+    assert!(
+        CompactTxHeader::decompress(&stored_tx)
+            .expect("decode tx")
+            .into_value(tx_no_perm.id)
+            .expect("bind tx")
+            .eq_tx(&tx_no_perm)
+    );
+
+    let stored_stake = CompactCommitment::for_key(stake.clone(), stake.id())
+        .expect("commitment key")
+        .compress();
+    assert_eq!(stored_stake[0], 0x81);
+    assert_ne!(stored_stake, stake_bytes);
+    assert_eq!(
+        CompactCommitment::decompress(&stored_stake)
+            .expect("decode commitment")
+            .into_value(stake.id())
+            .expect("bind commitment"),
+        stake
+    );
+
+    let stored_cache = cache_expiry.clone().compress();
+    assert_eq!(stored_cache[1] & 0x80, 0x80);
+    assert_ne!(stored_cache, cache_expiry_bytes);
+    assert_eq!(
+        CachedDataRoot::decompress(&stored_cache).expect("decode cache"),
+        cache_expiry
     );
     assert_eq!(
-        CompactTxHeader::from(tx_no_perm).compress(),
-        tx_no_perm_bytes
+        CachedDataRoot::decompress(&cache_expiry_bytes).expect("legacy cache"),
+        cache_expiry
     );
-    assert_eq!(CompactCommitment::from(stake).compress(), stake_bytes);
 }

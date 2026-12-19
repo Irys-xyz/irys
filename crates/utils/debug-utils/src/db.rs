@@ -45,6 +45,10 @@ fn _promotion_debug() -> eyre::Result<()> {
     dbg!(ingress_proofs);
     let consensus_tx = consensus.tx()?;
     let storage_transactions = walk_all::<IrysDataTxHeaders, _>(&consensus_tx)?;
+    let storage_transactions: Vec<_> = storage_transactions
+        .into_iter()
+        .map(|(id, row)| row.into_value(id).map(|header| (id, header)))
+        .collect::<Result<Vec<_>, _>>()?;
     dbg!(storage_transactions);
 
     Ok(())
@@ -114,7 +118,8 @@ fn _check_db_for_commitments() -> eyre::Result<()> {
     let tx = db.tx()?;
     let mut read_cursor = tx.cursor_read::<irys_database::tables::IrysBlockHeaders>()?;
     let mut walker = read_cursor.walk(None)?;
-    while let Some((hash, header)) = walker.next().transpose()? {
+    while let Some((hash, row)) = walker.next().transpose()? {
+        let header = row.into_value(hash)?;
         if header.height % 1000 == 0 {
             tracing::debug!("Processed block {}", &header.height)
         };

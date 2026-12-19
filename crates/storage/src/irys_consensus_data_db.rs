@@ -1,7 +1,6 @@
 use irys_database::open_or_create_db;
-use irys_database::tables::{CacheTables, ConsensusTables, IrysDataTxHeaders};
+use irys_database::tables::{CacheTables, ConsensusTables};
 use reth_db::mdbx::DatabaseArguments;
-use reth_db::transaction::DbTx as _;
 use reth_db::{ClientVersion, Database as _, DatabaseEnv, DatabaseEnvKind};
 use std::path::Path;
 
@@ -79,8 +78,8 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
         Err(err) if is_wanna_recovery(&err) => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    let raw = match irys_database::database_schema_version(&mut tx) {
-        Ok(raw) => raw,
+    match irys_database::database_schema_version(&mut tx) {
+        Ok(_raw) => {}
         Err(err) if is_wanna_recovery(&err) => return Ok(()),
         Err(err) if is_missing_named_table(&err) => {
             drop(tx);
@@ -93,46 +92,9 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
         }
         Err(err) => return Err(err.into()),
     };
-    let stored = match raw {
-        Some(raw) => Some(irys_types::DatabaseVersion::from_u32(raw).ok_or_else(|| {
-            eyre::eyre!(
-                "Consensus database schema version {} is newer than this binary supports \
-                 (version {}). Use the newer binary or restore from backup.",
-                raw,
-                irys_types::DatabaseVersion::CURRENT
-            )
-        })?),
-        None => None,
-    };
-    let has_data_transactions = tx.entries::<IrysDataTxHeaders>()? != 0;
     drop(tx);
-
-    if stored.is_none_or(|version| version < irys_types::DatabaseVersion::V5)
-        && has_data_transactions
-    {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeDataTreeV2
-                .into(),
-        );
-    }
-    if matches!(
-        stored,
-        Some(irys_types::DatabaseVersion::V5 | irys_types::DatabaseVersion::V6)
-    ) && has_data_transactions
-    {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
-                .into(),
-        );
-    }
-    // Same gate as the writer-lock check. V6 was stamped only after this scan.
-    if stored.is_none_or(|version| version < irys_types::DatabaseVersion::V6)
-        && irys_database::migration::database_contains_v5_ingress_proofs(&env)?
-    {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1.into(),
-        );
-    }
+    // Same gates as startup, including a V7 row check. A later stamp is refused.
+    irys_database::migration::refuse_unbootable_consensus(&env)?;
     Ok(())
 }
 

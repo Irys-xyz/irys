@@ -47,7 +47,7 @@ fn dump_block(
     match tx.get::<IrysBlockHeaders>(*hash)? {
         None => println!("{indent}IrysBlockHeaders[{}] MISSING", b58(hash)),
         Some(compact) => {
-            let header: irys_types::IrysBlockHeader = compact.into();
+            let header = compact.into_value(*hash)?;
             println!(
                 "{indent}IrysBlockHeaders[{}] height={} parent={}",
                 b58(hash),

@@ -4890,7 +4890,13 @@ mod fork_local_recall_window_tests {
         if !db_blocks.is_empty() {
             db.update_eyre(|tx| {
                 for hdr in db_blocks {
-                    tx.put::<IrysBlockHeaders>(hdr.block_hash, hdr.clone().into())?;
+                    tx.put::<IrysBlockHeaders>(
+                        hdr.block_hash,
+                        irys_database::tables::CompactIrysBlockHeader::for_key(
+                            hdr.clone(),
+                            hdr.block_hash,
+                        )?,
+                    )?;
                 }
                 Ok(())
             })
@@ -11808,7 +11814,13 @@ mod tests {
 
         db.update(|tx| -> eyre::Result<()> {
             for h in [&genesis, &b1, &b2, &b3, &b4, &c] {
-                tx.put::<IrysBlockHeaders>(h.block_hash, h.clone().into())?;
+                tx.put::<IrysBlockHeaders>(
+                    h.block_hash,
+                    irys_database::tables::CompactIrysBlockHeader::for_key(
+                        h.clone(),
+                        h.block_hash,
+                    )?,
+                )?;
             }
             Ok(())
         })??;

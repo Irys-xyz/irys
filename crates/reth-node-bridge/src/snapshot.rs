@@ -27,6 +27,21 @@ use std::path::Path;
 
 pub const RETH_DB_DIR: &str = "db";
 pub const RETH_STATIC_FILES_DIR: &str = "static_files";
+
+/// `rel` is relative to the `reth/` directory, with `/` separators.
+///
+/// Export writes `db/mdbx.dat` and files below `static_files/`. The importer
+/// allows the same paths.
+pub fn is_exported_reth_path(rel: &str) -> bool {
+    let Some((head, tail)) = rel.split_once('/') else {
+        return false;
+    };
+    match head {
+        RETH_DB_DIR => tail == "mdbx.dat",
+        RETH_STATIC_FILES_DIR => !tail.is_empty(),
+        _ => false,
+    }
+}
 /// Stage ID whose checkpoint marks the highest fully-processed Reth block.
 /// Mirrors `reth_stages_types::StageId::Finish.as_ref()`, hard-coded here to
 /// avoid pulling another crate just for one constant.

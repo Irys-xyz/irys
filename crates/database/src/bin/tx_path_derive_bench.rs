@@ -77,7 +77,8 @@ baseline-stored offsets are partition offsets. derive-real offsets are ledger
 offsets. They name the same chunk only when the submodule stores that ledger
 from offset 0. Compare one stored read with one derive.
 
-A V7 stamp is the current stamp. It does not prove the tx-header bytes.
+A V8 stamp is the current stamp. It does not prove the tx-header bytes.
+A V7 stamp stores the previous row layout. This binary still reads those rows.
 Read headers only when the store already uses the current layout. Populated
 schema V3, V4, V5, or V6 is refused. A V6 store can still contain prefix_hash
 before the fees. A V5 store can also hold ingress proofs this binary rejects.
@@ -928,8 +929,16 @@ fn refuse_non_current_header_rows_in_tx(
         .try_into()
         .map_err(|_| eyre!("Db schema version metadata does not have exactly 4 bytes"))?;
     let stamp = u32::from_le_bytes(arr);
-    if stamp == u32::from(DatabaseVersion::CURRENT) {
+    // V7 rows use the previous layout. This binary reads them. V8 is current.
+    // A later stamp, and a populated older stamp, stay refused.
+    if stamp == u32::from(DatabaseVersion::CURRENT) || stamp == u32::from(DatabaseVersion::V7) {
         return Ok(());
+    }
+    if stamp > u32::from(DatabaseVersion::CURRENT) {
+        eyre::bail!(
+            "schema {stamp} is newer than V{}. This binary refuses it. A read-only tool does not migrate.",
+            u32::from(DatabaseVersion::CURRENT)
+        );
     }
     if tx.entries::<IrysDataTxHeaders>()? == 0 {
         return Ok(());
@@ -994,41 +1003,7 @@ fn refuse_unbootable_consensus_copy(path: &Path) -> eyre::Result<()> {
         return Ok(());
     }
     let env = open_consensus_ro(path)?;
-    let raw = read_schema(&env)?;
-    let stored = match raw {
-        Some(raw) => Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
-            eyre!(
-                "Consensus database schema version {} is newer than this binary supports \
-                 (version {}). Use the newer binary or restore from backup.",
-                raw,
-                DatabaseVersion::CURRENT
-            )
-        })?),
-        None => None,
-    };
-    let has_data_transactions = env.view(|tx| tx.entries::<IrysDataTxHeaders>())?? != 0;
-
-    if stored.is_none_or(|version| version < DatabaseVersion::V5) && has_data_transactions {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeDataTreeV2
-                .into(),
-        );
-    }
-    if matches!(stored, Some(DatabaseVersion::V5 | DatabaseVersion::V6)) && has_data_transactions {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
-                .into(),
-        );
-    }
-    // Same gate as boot. V6 was stamped only after this scan.
-    if stored.is_none_or(|version| version < DatabaseVersion::V6)
-        && irys_database::migration::database_contains_v5_ingress_proofs(&env)?
-    {
-        return Err(
-            irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1.into(),
-        );
-    }
-    Ok(())
+    irys_database::migration::refuse_unbootable_consensus(&env)
 }
 
 fn open_consensus_ro(path: &Path) -> eyre::Result<DatabaseEnv> {
@@ -1520,7 +1495,7 @@ fn prepare_fixture(dir: &Path) -> eyre::Result<()> {
     println!("prepared consensus {}", consensus.display());
     println!("prepared submodule {}", index_dir.display());
     println!(
-        "schema V7, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
+        "schema V8, current tx-header layout. publish spans at heights 1, 2, 3. submit span at height 4."
     );
     println!(
         "stored tx paths for the 100-tx and 1000-tx publish blocks (partition offset = ledger offset)."
@@ -2093,8 +2068,10 @@ mod tests {
             empty_v6.is_none(),
             "an accepted V6 store must not print a refusal: {empty_v6:?}"
         );
-        let current = schema_notice(Some(7), true).expect("V7 still describes the stamp");
+        let current = schema_notice(Some(8), true).expect("V8 still describes the stamp");
         assert!(current.contains("current stamp"), "{current}");
+        let previous = schema_notice(Some(7), true).expect("V7 still describes the stamp");
+        assert!(previous.contains("previous row layout"), "{previous}");
     }
 
     fn temp() -> irys_testing_utils::tempfile::TempDir {
@@ -2547,11 +2524,15 @@ mod tests {
     fn load_tx_ids_refuses_populated_v6_in_the_read_transaction() {
         use irys_database::db::IrysDatabaseExt as _;
         use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
         use irys_database::tables::ConsensusTables;
+        use irys_database::tables::IrysDataTxHeaders;
         use irys_database::{
             IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::Compact;
         use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion, H256};
 
         let populated = TempDirBuilder::new().build();
@@ -2583,7 +2564,13 @@ mod tests {
         current_db
             .update_eyre(|tx| {
                 set_database_schema_version(tx, DatabaseVersion::V7)?;
-                insert_tx_header(tx, &header)?;
+                // A V7 row uses the previous layout. `insert_tx_header` writes a new tag.
+                let mut bytes = Vec::new();
+                Compact::to_compact(&header, &mut bytes);
+                tx.put::<RawTable<IrysDataTxHeaders>>(
+                    RawKey::new(header.id),
+                    RawValue::from_vec(bytes),
+                )?;
                 Ok(())
             })
             .expect("seed V7");
@@ -2659,10 +2646,10 @@ mod tests {
         use irys_database::reth_db::transaction::DbTxMut as _;
         use irys_database::tables::{ConsensusTables, IrysBlockHeaders};
         use irys_database::{
-            IrysDatabaseArgs as _, insert_block_header, open_or_create_db,
-            set_database_schema_version,
+            IrysDatabaseArgs as _, open_or_create_db, set_database_schema_version,
         };
         use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::Compact;
         use irys_types::{DatabaseVersion, H256, IrysBlockHeader};
 
         let root = TempDirBuilder::new().build();
@@ -2676,7 +2663,13 @@ mod tests {
         let mut block = IrysBlockHeader::new_mock_header();
         block.block_hash = H256::zero();
         db.update_eyre(|tx| {
-            insert_block_header(tx, &block)?;
+            // The proof scan accepts only a version byte of 1. A new tag stops the scan.
+            let mut bytes = Vec::new();
+            Compact::to_compact(&block, &mut bytes);
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(block.block_hash),
+                RawValue::from_vec(bytes),
+            )?;
             tx.put::<RawTable<IrysBlockHeaders>>(
                 RawKey::new(H256::repeat_byte(0x22)),
                 RawValue::from_vec(

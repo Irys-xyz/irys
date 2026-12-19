@@ -1,10 +1,10 @@
 //! The frozen file is the legacy oracle. These tests do not rebuild it.
 
 use super::io::Layout;
+use super::proof::{decode_proof_list, encode_proof_list};
 use super::{
     bind_block, bind_commitment, bind_data_tx, decode_block, decode_cache, decode_commitment,
-    decode_data_tx, decode_proof_list, encode_block, encode_cache, encode_commitment,
-    encode_data_tx, encode_proof_list,
+    decode_data_tx, encode_block, encode_cache, encode_commitment, encode_data_tx,
 };
 use crate::db_cache::CachedDataRoot;
 use crate::legacy_row_fixtures::{
@@ -14,7 +14,7 @@ use crate::legacy_row_fixtures::{
 use irys_types::{
     Base64, BoundedFee, CommitmentTransaction, CommitmentTypeV1, CommitmentTypeV2,
     DataTransactionHeader, H256, H256List, IngressProofsList, IrysAddress, IrysBlockHeader,
-    IrysBlockHeaderV1, SystemTransactionLedger, U256,
+    IrysBlockHeaderV1, PoaData, SystemTransactionLedger, U256,
 };
 use reth_codecs::Compact;
 use std::collections::HashMap;
@@ -189,17 +189,24 @@ fn compact_db_legacy_rows_decode_to_frozen_objects() {
         header_with_proofs(Some(IngressProofsList(vec![vec![one_block_proof()]]))),
     );
 
-    let mut with_chunk = IrysBlockHeaderV1::default();
-    with_chunk.block_hash = hash32(0xE0);
-    with_chunk.poa.chunk = Some(Base64(vec![0xAB, 0xCD, 0xEF, 0x01]));
+    let with_chunk = IrysBlockHeaderV1 {
+        block_hash: hash32(0xE0),
+        poa: PoaData {
+            chunk: Some(Base64(vec![0xAB, 0xCD, 0xEF, 0x01])),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     assert_legacy_block(
         &rows,
         "header_v1_poa_chunk",
         IrysBlockHeader::V1(with_chunk),
     );
 
-    let mut capacity = IrysBlockHeaderV1::default();
-    capacity.block_hash = hash32(0xE1);
+    let capacity = IrysBlockHeaderV1 {
+        block_hash: hash32(0xE1),
+        ..Default::default()
+    };
     assert_legacy_block(&rows, "header_v2_capacity", IrysBlockHeader::V2(capacity));
 
     assert_legacy_tx(
@@ -396,7 +403,7 @@ fn compact_db_rejects_bad_selectors_and_broken_rows() {
         "trailing bytes"
     );
 
-    let mut parity = header.clone();
+    let mut parity = header;
     // Selector, six flag bytes, then the 65-byte signature. Byte 64 is `v`.
     let v_index = 1 + 6 + 64;
     parity[v_index] = 2;
@@ -417,11 +424,13 @@ fn compact_db_rejects_bad_selectors_and_broken_rows() {
 
 #[test]
 fn compact_db_new_hash_list_keeps_a_length_sized_first_byte() {
-    let mut body = IrysBlockHeaderV1::default();
-    body.system_ledgers = vec![SystemTransactionLedger {
-        ledger_id: 0,
-        tx_ids: H256List(vec![H256([0x20; 32])]),
-    }];
+    let body = IrysBlockHeaderV1 {
+        system_ledgers: vec![SystemTransactionLedger {
+            ledger_id: 0,
+            tx_ids: H256List(vec![H256([0x20; 32])]),
+        }],
+        ..Default::default()
+    };
     let header = IrysBlockHeader::V1(body);
     let bytes = encode_block(&header).expect("encode");
     let decoded = decode_block(&bytes).expect("decode");

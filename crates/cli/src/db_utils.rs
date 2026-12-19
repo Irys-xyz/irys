@@ -231,13 +231,19 @@ pub(crate) fn cli_init_reth_provider() -> eyre::Result<(
 pub(crate) fn cli_init_irys_db(
     access: DatabaseEnvKind,
 ) -> eyre::Result<irys_database::DatabaseProvider> {
+    open_irys_db(&load_node_config_from_env()?, access)
+}
+
+pub(crate) fn open_irys_db(
+    config: &NodeConfig,
+    access: DatabaseEnvKind,
+) -> eyre::Result<irys_database::DatabaseProvider> {
     use irys_database::DatabaseProvider;
     use irys_storage::irys_consensus_data_db::{
         open_or_create_irys_cache_data_db_with_args,
         open_or_create_irys_consensus_data_db_with_args,
     };
 
-    let config = load_node_config_from_env()?;
     let db_path = config.irys_consensus_data_dir();
     let cache_path = config.irys_cache_data_dir();
 
@@ -266,6 +272,9 @@ pub(crate) fn cli_init_irys_db(
                 .with_log_level(None)
                 .with_exclusive(Some(false));
             let db = DatabaseEnv::open(&db_path, access, args)?;
+            // A store this binary cannot read must say so, even when the cache
+            // directory is missing. The cache hint is only for a readable store.
+            irys_database::migration::refuse_unbootable_consensus(&db)?;
             // The cache env must exist on disk — any RW invocation prior would
             // have created it via the V3→V4 migration. RO open can't create it,
             // and MDBX's error here is opaque, so surface a directed message.
@@ -287,4 +296,51 @@ pub(crate) fn cli_init_irys_db(
     };
 
     Ok(db_env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_irys_db;
+    use irys_database::db::IrysDatabaseExt as _;
+    use irys_database::reth_db::DatabaseEnvKind;
+    use irys_database::reth_db::mdbx::DatabaseArguments;
+    use irys_database::tables::ConsensusTables;
+    use irys_database::{
+        IrysDatabaseArgs as _, insert_tx_header, open_or_create_db, set_database_schema_version,
+    };
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion, NodeConfig};
+
+    #[test]
+    fn read_only_open_of_populated_v6_reports_the_header_refusal() {
+        let root = TempDirBuilder::new().build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = root.path().to_path_buf();
+        let consensus = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        consensus
+            .update_eyre(|tx| {
+                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
+                Ok(())
+            })
+            .expect("seed V6 data transaction");
+        drop(consensus);
+
+        let err =
+            open_irys_db(&config, DatabaseEnvKind::RO).expect_err("populated V6 must be refused");
+        let text = err.to_string();
+        assert!(
+            text.contains("current transaction header"),
+            "expected the header refusal, got: {text}"
+        );
+        assert!(
+            !text.contains("Run a read/write command"),
+            "the cache hint must not hide the refusal, got: {text}"
+        );
+    }
 }

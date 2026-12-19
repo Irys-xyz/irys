@@ -156,7 +156,13 @@ fn span_cache_walks_each_block_once(#[case] order: [usize; 3]) -> eyre::Result<(
         for header in &headers {
             irys_database::insert_tx_header(tx, header)?;
         }
-        tx.put::<IrysBlockHeaders>(block.block_hash, block.clone().into())?;
+        tx.put::<IrysBlockHeaders>(
+            block.block_hash,
+            irys_database::tables::CompactIrysBlockHeader::for_key(
+                block.clone(),
+                block.block_hash,
+            )?,
+        )?;
         tx.put::<MigratedBlockHashes>(1, block.block_hash)?;
         Ok(())
     })?;
@@ -263,7 +269,13 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
     genesis.data_ledgers[DataLedger::Submit].total_chunks = 0;
     genesis.test_sign();
     db.update_eyre(|tx| {
-        tx.put::<IrysBlockHeaders>(genesis.block_hash, genesis.clone().into())?;
+        tx.put::<IrysBlockHeaders>(
+            genesis.block_hash,
+            irys_database::tables::CompactIrysBlockHeader::for_key(
+                genesis.clone(),
+                genesis.block_hash,
+            )?,
+        )?;
         tx.put::<MigratedBlockHashes>(0, genesis.block_hash)?;
         Ok(())
     })?;
@@ -303,7 +315,13 @@ fn slow_timed_capacity_prune() -> eyre::Result<()> {
                 irys_database::set_data_tx_included_height(tx, &header.id, height)
                     .map_err(|error| eyre::eyre!("set inclusion: {error:?}"))?;
             }
-            tx.put::<IrysBlockHeaders>(block.block_hash, block.clone().into())?;
+            tx.put::<IrysBlockHeaders>(
+                block.block_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(
+                    block.clone(),
+                    block.block_hash,
+                )?,
+            )?;
             tx.put::<MigratedBlockHashes>(height, block.block_hash)?;
             Ok(())
         })?;

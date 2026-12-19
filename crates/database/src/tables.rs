@@ -21,10 +21,8 @@ use irys_types::{
     ChunkKey, DataCommitment, DataRoot, H256, PartitionChunkOffset, TxChunkOffset, decode_address,
 };
 use irys_types::{
-    CommitmentTransaction, CommitmentTransactionMetadata, CommitmentTransactionV1,
-    CommitmentTransactionV2, DataTransactionHeader, DataTransactionHeaderV1,
-    DataTransactionMetadata, IrysBlockHeader, IrysBlockHeaderV1, PoaData, VDFLimiterInfo,
-    Versioned as _,
+    CommitmentTransactionMetadata, CommitmentTransactionV1, CommitmentTransactionV2,
+    DataTransactionHeaderV1, DataTransactionMetadata, IrysBlockHeaderV1, Versioned as _,
 };
 use reth_codecs::Compact;
 use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
@@ -93,23 +91,6 @@ pub fn require_min_compact_row_len(buf: &[u8], min_len: usize) -> Result<(), Str
     Ok(())
 }
 
-/// Checks the leading version byte against `supported`, then the minimum length for it.
-/// `min_len_for_version` gives the length of the version byte plus the fixed header of
-/// that version's inner encoding.
-fn check_versioned_compact_row(
-    buf: &[u8],
-    supported: &[u8],
-    min_len_for_version: impl Fn(u8) -> usize,
-) -> Result<(), String> {
-    let Some(&version) = buf.first() else {
-        return Err("row is empty: missing version byte".to_string());
-    };
-    if !supported.contains(&version) {
-        return Err(format!("unsupported version {version}"));
-    }
-    require_min_compact_row_len(buf, min_len_for_version(version))
-}
-
 /// Implements `CompactRowCheck` for derived-`Compact` types: the encoding starts with a
 /// bit-flag header of `bitflag_encoded_bytes()` bytes that `from_compact` reads unconditionally.
 macro_rules! impl_compact_row_check_for_flag_header {
@@ -174,9 +155,8 @@ macro_rules! impl_compression_for_compact {
 	};
 }
 
-add_wrapper_struct!((IrysBlockHeader, CompactIrysBlockHeader));
-add_wrapper_struct!((DataTransactionHeader, CompactTxHeader));
-add_wrapper_struct!((CommitmentTransaction, CompactCommitment));
+pub use crate::row_value::{CompactCommitment, CompactIrysBlockHeader, CompactTxHeader};
+
 add_wrapper_struct!((PeerListItemInner, CompactPeerListItem));
 add_wrapper_struct!((Base64, CompactBase64));
 add_wrapper_struct!((LedgerIndexItem, CompactLedgerIndexItem));
@@ -185,11 +165,7 @@ add_wrapper_struct!((DataTransactionMetadata, CompactDataTxMetadata));
 add_wrapper_struct!((CachedIngressProof, CompactCachedIngressProof));
 
 impl_compression_for_compact!(
-    CompactIrysBlockHeader,
-    CompactTxHeader,
-    CompactCommitment,
     CompactPeerListItem,
-    CachedDataRoot,
     CachedChunkIndexEntry,
     CachedChunk,
     CachedIngressChunkRoot,
@@ -207,45 +183,26 @@ impl_compression_for_compact!(
     CompactDataTxMetadata
 );
 
-/// Shortest well-formed compact row of either block-header version.
-///
-/// `from_compact` reads the version byte, the flag header, and then the fixed
-/// fields of a zero header before any list element. `U256` always occupies 32
-/// bytes. The signature always occupies 65. A shorter buffer panics. Both
-/// versions use this length: version 2 stores the same body.
+/// Selector byte plus the flag bytes the header codec reads before any field.
 fn block_header_min_compact_len() -> usize {
-    const HASH: usize = 32;
-    const SIGNATURE: usize = 65;
-    const ADDRESS: usize = 20;
-    const WORD: usize = 32;
-    // An empty list is a single zero varint.
-    const EMPTY_LIST: usize = 1;
     1 + IrysBlockHeaderV1::bitflag_encoded_bytes()
-        + HASH
-        + SIGNATURE
-        + WORD
-        + WORD
-        + HASH * 5
-        + WORD
-        + PoaData::bitflag_encoded_bytes()
-        + HASH
-        + ADDRESS
-        + WORD
-        + ADDRESS
-        + EMPTY_LIST * 2
-        + HASH
-        + VDFLimiterInfo::bitflag_encoded_bytes()
-        + HASH * 4
-        + EMPTY_LIST * 2
-        + WORD * 2
-        + WORD
+}
+
+fn storage_selector_ok(byte: u8, versions: &[u8]) -> bool {
+    versions.contains(&(byte & 0x7F))
 }
 
 impl CompactRowCheck for CompactIrysBlockHeader {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        // Header enum discriminants. The body type has no version constant.
-        check_versioned_compact_row(buf, &[1, 2], |_| block_header_min_compact_len())?;
-        if buf.first() == Some(&2) {
+        let Some(&selector) = buf.first() else {
+            return Err("row is empty: missing storage selector".to_string());
+        };
+        if !storage_selector_ok(selector, &[1, 2]) {
+            return Err(format!("unsupported storage selector {selector}"));
+        }
+        require_min_compact_row_len(buf, block_header_min_compact_len())?;
+        // The legacy walker reads the stored block hash. A new row omits it.
+        if selector == 2 {
             irys_types::v2_compact_recovery_is_strict(&buf[1..])?;
         }
         Ok(())
@@ -254,28 +211,37 @@ impl CompactRowCheck for CompactIrysBlockHeader {
 
 impl CompactRowCheck for CompactTxHeader {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        check_versioned_compact_row(buf, &[DataTransactionHeaderV1::VERSION], |_| {
-            1 + DataTransactionHeaderV1::bitflag_encoded_bytes()
-        })
+        let Some(&selector) = buf.first() else {
+            return Err("row is empty: missing storage selector".to_string());
+        };
+        if !storage_selector_ok(selector, &[DataTransactionHeaderV1::VERSION]) {
+            return Err(format!("unsupported storage selector {selector}"));
+        }
+        require_min_compact_row_len(buf, 1 + DataTransactionHeaderV1::bitflag_encoded_bytes())
     }
 }
 
 impl CompactRowCheck for CompactCommitment {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        check_versioned_compact_row(
-            buf,
+        let Some(&selector) = buf.first() else {
+            return Err("row is empty: missing storage selector".to_string());
+        };
+        if !storage_selector_ok(
+            selector,
             &[
                 CommitmentTransactionV1::VERSION,
                 CommitmentTransactionV2::VERSION,
             ],
-            |version| {
-                1 + if version == CommitmentTransactionV1::VERSION {
-                    CommitmentTransactionV1::bitflag_encoded_bytes()
-                } else {
-                    CommitmentTransactionV2::bitflag_encoded_bytes()
-                }
-            },
-        )
+        ) {
+            return Err(format!("unsupported storage selector {selector}"));
+        }
+        let version = selector & 0x7F;
+        let flags = if version == CommitmentTransactionV1::VERSION {
+            CommitmentTransactionV1::bitflag_encoded_bytes()
+        } else {
+            CommitmentTransactionV2::bitflag_encoded_bytes()
+        };
+        require_min_compact_row_len(buf, 1 + flags)
     }
 }
 
@@ -796,6 +762,7 @@ mod marker_trait_sanity {
 mod compact_row_check_tests {
     use super::*;
     use crate::db_cache::GlobalChunkOffset;
+    use irys_types::{CommitmentTransaction, IrysBlockHeader};
     use rstest::rstest;
 
     /// One table value type, reduced to what the checks need.
@@ -1027,21 +994,22 @@ mod compact_row_check_tests {
     /// The flag header alone used to pass the length check and panic in the signature read.
     #[test]
     fn version_two_header_shorter_than_the_fixed_fields_is_a_decode_error() {
-        let row =
-            CompactIrysBlockHeader(IrysBlockHeader::V2(IrysBlockHeaderV1::default())).compress();
-        let min_len = block_header_min_compact_len();
-        assert_eq!(row.len(), min_len, "the minimum is a well-formed header");
+        let header = IrysBlockHeader::V2(IrysBlockHeaderV1::default());
+        let row = CompactIrysBlockHeader::for_key(header, H256::zero())
+            .expect("default hash is the zero key")
+            .compress();
+        assert_eq!(row[0], 0x82);
         assert!(CompactIrysBlockHeader::decompress(&row).is_ok());
 
         let flag_min = 1 + IrysBlockHeaderV1::bitflag_encoded_bytes();
-        assert!(flag_min < min_len);
+        assert!(flag_min < row.len());
         assert!(
             CompactIrysBlockHeader::decompress(&row[..flag_min]).is_err(),
             "the flag header is not a header"
         );
         assert!(
-            CompactIrysBlockHeader::decompress(&row[..min_len - 1]).is_err(),
-            "one byte under the fixed fields is a decode error"
+            CompactIrysBlockHeader::decompress(&row[..row.len() - 1]).is_err(),
+            "one byte under a well-formed header is a decode error"
         );
     }
 
@@ -1113,11 +1081,21 @@ mod compact_row_check_tests {
             tx: CommitmentTransactionV1::default(),
             metadata: CommitmentTransactionMetadata::new(),
         });
-        let row = CompactCommitment(value).compress();
-        assert_eq!(row[0], CommitmentTransactionV1::VERSION);
-        let decoded = CompactCommitment::decompress(&row).expect("V1 row decodes");
-        assert!(matches!(decoded.0, CommitmentTransaction::V1(_)));
-        assert_eq!(decoded.compress(), row);
+        let row = CompactCommitment::for_key(value, H256::zero())
+            .expect("default id is the zero key")
+            .compress();
+        assert_eq!(row[0], CommitmentTransactionV1::VERSION | 0x80);
+        let decoded = CompactCommitment::decompress(&row)
+            .expect("V1 row decodes")
+            .into_value(H256::zero())
+            .expect("bind");
+        assert!(matches!(decoded, CommitmentTransaction::V1(_)));
+        assert_eq!(
+            CompactCommitment::for_key(decoded, H256::zero())
+                .expect("key")
+                .compress(),
+            row
+        );
     }
 
     #[test]

@@ -632,8 +632,14 @@ mod tests {
         let h1_hash = h1.block_hash;
         let stored = h1.clone();
         db.update_eyre(|tx| {
-            tx.put::<IrysBlockHeaders>(h0_hash, h0.into())?;
-            tx.put::<IrysBlockHeaders>(h1_hash, h1.into())?;
+            tx.put::<IrysBlockHeaders>(
+                h0_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(h0, h0_hash)?,
+            )?;
+            tx.put::<IrysBlockHeaders>(
+                h1_hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(h1, h1_hash)?,
+            )?;
             tx.put::<MigratedBlockHashes>(0, h0_hash)?;
             tx.put::<MigratedBlockHashes>(1, h1_hash)?;
             insert_tx_header(tx, header)?;
@@ -656,7 +662,10 @@ mod tests {
         let hash = header.block_hash;
         let stored_height = header.height;
         harness.db.update_eyre(|tx| {
-            tx.put::<IrysBlockHeaders>(hash, header.into())?;
+            tx.put::<IrysBlockHeaders>(
+                hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(header, hash)?,
+            )?;
             tx.put::<MigratedBlockHashes>(stored_height, hash)?;
             Ok(())
         })?;
@@ -677,7 +686,10 @@ mod tests {
         rewritten.data_ledgers[DataLedger::Submit as usize].tx_ids = H256List(vec![]);
         let hash = rewritten.block_hash;
         db.update_eyre(|tx| {
-            tx.put::<IrysBlockHeaders>(hash, rewritten.into())?;
+            tx.put::<IrysBlockHeaders>(
+                hash,
+                irys_database::tables::CompactIrysBlockHeader::for_key(rewritten, hash)?,
+            )?;
             Ok(())
         })?;
         Ok(())

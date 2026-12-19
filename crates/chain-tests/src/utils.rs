@@ -4955,10 +4955,13 @@ pub fn get_block_containing_tx(
         })
         .ok()?;
 
-    // Loop tough all the blocks and find the one that contains the txid
-    for block_header in block_headers.values() {
+    // Loop through all the blocks and find the one that contains the txid.
+    for (hash, row) in &block_headers {
+        let Ok(block_header) = row.clone().into_value(*hash) else {
+            return None;
+        };
         if block_header.data_ledgers[ledger].tx_ids.0.contains(&txid) {
-            return Some(IrysBlockHeader::from(block_header.clone()));
+            return Some(block_header);
         }
     }
 

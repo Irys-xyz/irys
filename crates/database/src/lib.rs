@@ -32,6 +32,7 @@ pub mod tables;
 pub mod tx_path_derive;
 
 mod compact_row;
+mod row_value;
 
 #[cfg(test)]
 mod legacy_row_fixtures;
