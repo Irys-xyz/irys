@@ -245,13 +245,19 @@ node does not read it. A chunk a storage module failed to read counts. When
 the storage-module search finished, the request is refused with 400 and the
 message
 `a request can read at most 16 chunks from the chunk cache; ask for a shorter range`.
-Ask for a shorter range. A range of 16 or fewer of those chunks is served. A
-range whose paths are in storage modules can still be 256 chunks.
+A range of 16 or fewer of those chunks is served when that search finished.
+A range whose paths are in storage modules can still be 256 chunks.
+A shorter request can still fail.
 
-A search that stops before it has examined every placement is not that 400.
-When the search stops and more than 16 chunks still have no path, including a
-chunk a module failed to read, the node returns 503 and does not read the
-cache. A finished search with that many holes stays the 400 above.
+The scan reads at most 64 placement rows. It reads the next key and defers
+its value. A malformed row counts toward the 64-row cap. When the scan stops
+before every placement is examined and at least one requested path is still
+missing, the node returns 503 and
+`the placement search stopped before it finished; this node cannot serve this range now, try another node`.
+When more than 16 paths are still missing, the node returns 503 and does not
+read the cache. After the cache read, one missing path is enough for the
+same 503. A finished search with more than 16 missing paths returns 400 and
+the cache-limit message above.
 
 When both bounds are set, the response adds `chunkRange`:
 

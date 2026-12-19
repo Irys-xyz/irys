@@ -198,12 +198,14 @@ fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<Unpacked
 ///
 /// At the mainnet chunk size of 256 KiB this is 64 MiB of data. The lookup
 /// stops when every requested chunk has a path. Placement rows are read in
-/// pages, and a search that still has a hole after
+/// pages, and a search that still has a missing path after
 /// [`MAX_PLACEMENT_ROWS_PER_RECEIPT`] rows stops.
 pub const MAX_CHUNK_RECEIPT_CHUNKS: u32 = 256;
 
 /// Data-root index rows charged before a receipt search stops on this node.
-/// A key or a value that does not decode still counts. The look-ahead key does not.
+/// The scan reads the next key and defers its value. A malformed row counts
+/// toward this cap of 64. The deferred key does not. A shorter request can
+/// still fail when the scan stops.
 const MAX_PLACEMENT_ROWS_PER_RECEIPT: u32 = 64;
 
 /// Rows in one placement page. The search stops inside a page once every slot is found.
@@ -845,7 +847,8 @@ impl ChunkProvider {
     /// [`MAX_CACHED_CHUNK_RECEIPT_CHUNKS`] chunks would be read from the chunk
     /// cache, including a slot a module failed to read
     /// ([`CachedChunkReceiptLimit`]), or when the placement
-    /// search stops early and a hole remains ([`PlacementSearchIncomplete`]).
+    /// search stops early and a requested path is still missing
+    /// ([`PlacementSearchIncomplete`]).
     pub fn get_stored_chunk_paths(
         &self,
         data_commitment: DataCommitment,
@@ -895,10 +898,10 @@ impl ChunkProvider {
                 );
             }
         });
-        // A stopped search that still has more holes than the cache cap cannot
-        // be finished by the cache. A blocked slot is a hole: the cache would
-        // read it. Say so before the cache cap, and do not read the cache. A
-        // finished search with that many holes stays a shorter-range refusal.
+        // A stopped search with more than 16 missing paths cannot be finished
+        // by the cache. A blocked slot is a missing path: the cache would
+        // read it. Return before the cache read. A finished search with more
+        // than 16 missing paths stays a shorter-range refusal.
         if scan.stopped_early && cache_read_slots(&slots) > MAX_CACHED_CHUNK_RECEIPT_CHUNKS {
             return Err(PlacementSearchIncomplete.into());
         }
@@ -3636,8 +3639,8 @@ mod tests {
 
     /// Ten thousand copies share one commitment. The first holds the path.
     ///
-    /// A full prefix scan reads every later row. One page is 32. The extra
-    /// key that shows the page is not the last is not read.
+    /// The scan reads the next key and defers its value. One page is 32 rows.
+    /// This page does not read the deferred key.
     #[test]
     fn slow_stored_chunk_paths_read_few_placement_rows_when_the_first_of_ten_thousand_copies_is_enough()
     -> eyre::Result<()> {
@@ -3738,8 +3741,9 @@ mod tests {
         Ok(())
     }
 
-    /// The cap is 64 decoded rows. The path on row 64 is in that cap. The path
-    /// on row 65 is past it, so the search stops.
+    /// The cap is 64 rows. A malformed row counts toward that cap. The path
+    /// on row 64 is inside the cap. The path on row 65 is past it, so the
+    /// search stops. A shorter request can still fail.
     #[test]
     fn stored_chunk_paths_include_the_path_on_the_last_row_of_the_cap() -> eyre::Result<()> {
         let (tmp, config) = opened_span("stored-paths-row-64", 64);
@@ -4249,9 +4253,9 @@ mod tests {
         Ok(())
     }
 
-    /// A stopped search with more holes than the cache cap is not served by
-    /// this node, and it does not read the cache. A finished search with that
-    /// many holes stays a shorter-range refusal.
+    /// A stopped search with more than 16 missing paths is not served by
+    /// this node, and it does not read the cache. A finished search with
+    /// more than 16 missing paths stays a shorter-range refusal.
     #[test]
     fn stored_chunk_paths_report_a_stopped_search_before_the_cache_cap() -> eyre::Result<()> {
         const CHUNKS: usize = 17;
