@@ -18,7 +18,6 @@
 use crate::{H256, IrysAddress, TxChunkOffset};
 use alloy_primitives::bytes::BufMut;
 use alloy_rlp::{Decodable, Encodable};
-use irys_data_tree::VerifyError;
 /// Re-exported so node crates can name the geometry through `irys-types`.
 /// A crate that matches on the tree crate's error variants depends on it
 /// directly.
@@ -27,6 +26,7 @@ pub use irys_data_tree::{
     NotedProof, NotedRoot, NotedTree, NotedVerifyError, TxRootEntry, TxRootTree, verify_noted_path,
     verify_tx_root_path, verify_tx_root_path_at_offset,
 };
+use irys_data_tree::{SizeError, VerifyError};
 use reth_codecs::Compact;
 #[cfg(feature = "db")]
 use reth_db_api::{
@@ -197,6 +197,17 @@ pub fn verify_data_chunk(
     bytes: &[u8],
     proof: &[u8],
 ) -> Result<(), VerifyError> {
+    // Range and byte length before the path cap. A long path must not hide a
+    // bad offset or a short body. The exact length for `(data_size, c)` is
+    // checked inside `verify_chunk`, after this cap.
+    let chunk_length = geometry.chunk_len(data_size, chunk_index.0)?;
+    let actual = u64::try_from(bytes.len()).expect("byte length fits u64");
+    if actual != chunk_length {
+        return Err(VerifyError::InvalidChunkLength {
+            expected: chunk_length,
+            actual,
+        });
+    }
     reject_chunk_path_over_maximum(proof)?;
     irys_data_tree::verify_chunk(
         geometry,
@@ -221,6 +232,14 @@ pub fn verify_data_chunk_path(
     chunk_index: TxChunkOffset,
     proof: &[u8],
 ) -> Result<H256, VerifyError> {
+    // No chunk bytes. The range still comes before the path cap.
+    let chunk_count = geometry.chunk_count(data_size)?;
+    if irys_data_tree::depth(chunk_index.0, chunk_count).is_none() {
+        return Err(VerifyError::Size(SizeError::ChunkIndexOutOfRange {
+            chunk_index: chunk_index.0,
+            chunk_count,
+        }));
+    }
     reject_chunk_path_over_maximum(proof)?;
     irys_data_tree::verify_chunk_root(
         geometry,
@@ -234,11 +253,11 @@ pub fn verify_data_chunk_path(
 
 /// Reject a path longer than any chunk path before the caller copies it.
 ///
-/// The bound is the path of chunk 0 at the maximum chunk count, the same upper
-/// bound as [`irys_data_tree::is_chunk_path_length`]. A shorter path still goes
-/// to the exact check, so its expected length stays the one for this size and index.
+/// The caller has already checked the range and, when it has chunk bytes, the
+/// byte length. The bound is [`irys_data_tree::max_chunk_path_len`]. A path of
+/// that length still goes to the exact check for `(data_size, c)`.
 fn reject_chunk_path_over_maximum(proof: &[u8]) -> Result<(), VerifyError> {
-    let max_length = max_chunk_path_len();
+    let max_length = irys_data_tree::max_chunk_path_len();
     if proof.len() > max_length {
         Err(VerifyError::InvalidProofLength {
             expected: max_length,
@@ -247,13 +266,6 @@ fn reject_chunk_path_over_maximum(proof: &[u8]) -> Result<(), VerifyError> {
     } else {
         Ok(())
     }
-}
-
-fn max_chunk_path_len() -> usize {
-    let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT)
-        .expect("chunk 0 of the maximum chunk count has a depth");
-    irys_data_tree::CHUNK_ROOT_ITEM_SIZE
-        + usize::try_from(max_depth).expect("depth fits usize") * irys_data_tree::HASH_SIZE
 }
 
 #[cfg(test)]
@@ -454,6 +466,103 @@ mod tests {
             ),
             Err(irys_data_tree::VerifyError::CommitmentMismatch)
         );
+    }
+
+    /// One chunk. The exact path is the chunk index and the chunk root.
+    fn one_chunk() -> (Geometry, DataCommitment, Vec<u8>) {
+        let geometry = Geometry::TESTING;
+        let bytes = vec![7_u8; 32];
+        let tree = irys_data_tree::DataTree::from_bytes(geometry, &bytes).unwrap();
+        let root = DataRoot(H256(*tree.data_root().as_bytes()));
+        let commitment = data_commitment(&geometry, root, 32);
+        (geometry, commitment, bytes)
+    }
+
+    #[test]
+    fn a_path_of_1060_bytes_uses_the_length_for_this_chunk() {
+        let (geometry, commitment, bytes) = one_chunk();
+        let path = vec![0_u8; 1060];
+        let expected = irys_data_tree::CHUNK_ROOT_ITEM_SIZE;
+        assert_eq!(
+            verify_data_chunk(&geometry, commitment, 32, TxChunkOffset(0), &bytes, &path,),
+            Err(VerifyError::InvalidProofLength {
+                expected,
+                actual: 1060,
+            })
+        );
+        assert_eq!(
+            verify_data_chunk_path(&geometry, commitment, 32, TxChunkOffset(0), &path),
+            Err(VerifyError::InvalidProofLength {
+                expected,
+                actual: 1060,
+            })
+        );
+    }
+
+    #[test]
+    fn a_path_of_1061_bytes_fails_at_the_maximum() {
+        let (geometry, commitment, bytes) = one_chunk();
+        assert_eq!(irys_data_tree::max_chunk_path_len(), 1060);
+        let path = vec![0_u8; 1061];
+        assert_eq!(
+            verify_data_chunk(&geometry, commitment, 32, TxChunkOffset(0), &bytes, &path,),
+            Err(VerifyError::InvalidProofLength {
+                expected: 1060,
+                actual: 1061,
+            })
+        );
+        assert_eq!(
+            verify_data_chunk_path(&geometry, commitment, 32, TxChunkOffset(0), &path),
+            Err(VerifyError::InvalidProofLength {
+                expected: 1060,
+                actual: 1061,
+            })
+        );
+        // A short body fails as a length error. The path cap does not run first.
+        assert_eq!(
+            verify_data_chunk(
+                &geometry,
+                commitment,
+                32,
+                TxChunkOffset(0),
+                &bytes[..31],
+                &path,
+            ),
+            Err(VerifyError::InvalidChunkLength {
+                expected: 32,
+                actual: 31,
+            })
+        );
+    }
+
+    #[test]
+    fn a_bad_offset_with_a_long_path_is_a_range_error() {
+        let (geometry, commitment, bytes) = one_chunk();
+        let path = vec![0_u8; 1061];
+        assert!(
+            matches!(
+                verify_data_chunk(&geometry, commitment, 32, TxChunkOffset(1), &bytes, &path,),
+                Err(VerifyError::Size(
+                    irys_data_tree::SizeError::ChunkIndexOutOfRange { .. }
+                ))
+            ),
+            "chunk bytes"
+        );
+        assert!(
+            matches!(
+                verify_data_chunk_path(&geometry, commitment, 32, TxChunkOffset(1), &path),
+                Err(VerifyError::Size(
+                    irys_data_tree::SizeError::ChunkIndexOutOfRange { .. }
+                ))
+            ),
+            "path only"
+        );
+        assert!(matches!(
+            verify_data_chunk(&geometry, commitment, 0, TxChunkOffset(0), &bytes, &path,),
+            Err(VerifyError::Size(
+                irys_data_tree::SizeError::DataSizeOutOfRange { .. }
+            ))
+        ));
     }
 
     #[test]

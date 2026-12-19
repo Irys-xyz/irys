@@ -62,15 +62,23 @@ pub fn depth(chunk_index: u32, chunk_count: u32) -> Option<u32> {
     u32::try_from(steps.count()).ok()
 }
 
+/// Longest chunk path: chunk 0 at `MAX_CHUNK_COUNT` (spec §5).
+///
+/// `4 + 32 × depth(0, MAX_CHUNK_COUNT)`. Callers that reject a longer slice
+/// before they copy it use this one value.
+pub fn max_chunk_path_len() -> usize {
+    let max_depth = depth(0, crate::geometry::MAX_CHUNK_COUNT)
+        .expect("chunk 0 of the maximum chunk count has a depth");
+    crate::types::CHUNK_ROOT_ITEM_SIZE
+        + usize::try_from(max_depth).expect("depth fits usize") * HASH_SIZE
+}
+
 /// A chunk path is `be32(c) ‖ R_c` plus `depth` sibling hashes (spec §5).
 ///
-/// The longest path is chunk 0 at `MAX_CHUNK_COUNT`.
+/// The longest path is [`max_chunk_path_len`].
 pub fn is_chunk_path_length(len: usize) -> bool {
-    let Some(max_depth) = depth(0, crate::geometry::MAX_CHUNK_COUNT) else {
-        return false;
-    };
     let min_length = crate::types::CHUNK_ROOT_ITEM_SIZE;
-    let max_length = min_length + usize::try_from(max_depth).expect("depth fits usize") * HASH_SIZE;
+    let max_length = max_chunk_path_len();
     (min_length..=max_length).contains(&len) && (len - min_length).is_multiple_of(HASH_SIZE)
 }
 
