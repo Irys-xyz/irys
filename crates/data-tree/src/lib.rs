@@ -42,7 +42,10 @@ pub use hash::{
 };
 pub use ingress::{IngressTreeBuilder, ingress_path_from_chunk_roots, signer_chunk_root};
 pub use noted::{NotedProof, NotedRoot, NotedTree, verify_noted_path};
-pub use range::{chunk_root_range_proof, segment_range_proof_from_chunk_proofs};
+pub use range::{
+    chunk_root_range_proof, segment_range_proof_from_chunk_proofs,
+    segment_range_proof_from_chunk_range_part,
+};
 pub use shape::{depth, is_chunk_path_length};
 pub use tx_root::{TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset};
 pub use types::{

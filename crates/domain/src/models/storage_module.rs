@@ -59,7 +59,7 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     drive_verdict::DriveAction,
-    index_read_metrics::{self, MIGRATION, RECALL},
+    index_read_metrics::{self, MIGRATION, RECALL, SERVE_CHUNK_PATH},
 };
 use crate::{CircularBuffer, StorageModulesReadGuard};
 
@@ -432,6 +432,14 @@ where
     let loaded = load()?;
     cache.insert(key, loaded.clone());
     Ok(loaded)
+}
+
+/// Data paths at the requested partition offsets, and the offsets whose view failed.
+///
+/// A path from a view that opened is kept when a later view fails.
+pub(crate) struct DataPathsAt {
+    pub paths: BTreeMap<PartitionChunkOffset, ChunkDataPath>,
+    pub errors: Vec<(PartitionChunkOffset, String)>,
 }
 
 // In-memory chunk data indexed by offset within partition
@@ -2638,6 +2646,37 @@ fn submodule_open_order() -> Vec<&'static str> {
     SUBMODULE_OPEN_ORDER.with(|order| order.borrow().clone())
 }
 
+/// A test failure of one data-commitment page read.
+///
+/// The scan's own error arm must run. The fault does not skip to the next submodule.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum DataRootPageFault {
+    /// The page read fails and returns no rows.
+    Fail,
+    /// Keep the rows from the read and attach an error.
+    ErrorAfterRows,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DATA_ROOT_PAGE_FAULTS: std::cell::RefCell<std::collections::VecDeque<DataRootPageFault>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Queue page-read failures. An empty iterator clears the queue.
+#[cfg(test)]
+pub(crate) fn set_data_root_page_faults(faults: impl IntoIterator<Item = DataRootPageFault>) {
+    DATA_ROOT_PAGE_FAULTS.with(|slot| {
+        *slot.borrow_mut() = faults.into_iter().collect();
+    });
+}
+
+#[cfg(test)]
+fn take_data_root_page_fault() -> Option<DataRootPageFault> {
+    DATA_ROOT_PAGE_FAULTS.with(|slot| slot.borrow_mut().pop_front())
+}
+
 /// A leftover sidecar is not the checksum. RocksDB v1 stores it in the offset row.
 fn forget_chunks_crc(dir: &Path) {
     let path = dir.join("chunks.crc");
@@ -4050,6 +4089,12 @@ impl StorageModule {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn index_view_count(&self) -> u64 {
         self.index_views.load(Ordering::SeqCst)
+    }
+
+    /// Packed-file reads on the recall path.
+    #[cfg(test)]
+    pub(crate) fn source_pread_count(&self) -> u64 {
+        self.disk.source_preads.load(Ordering::SeqCst)
     }
 
     /// Intervals a label scan has examined.
@@ -9530,7 +9575,7 @@ impl StorageModule {
         while cursor <= range_end {
             let (interval, submodule) =
                 self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
-            let submodule_end = *interval.end();
+            let submodule_end = interval.end().0;
             let slice_end = submodule_end.min(range_end);
             let mut piece = cursor;
             while piece <= slice_end {
@@ -9584,7 +9629,7 @@ impl StorageModule {
         while cursor <= range_end {
             let (interval, submodule) =
                 self.get_submodule_for_offset(PartitionChunkOffset::from(cursor))?;
-            let submodule_end = *interval.end();
+            let submodule_end = interval.end().0;
             submodule.db.update(|tx| {
                 // RocksDB v1 data-commitment rows belong to their intervals. Clearing
                 // the interval removes the row. Trimming the info list here
@@ -10266,6 +10311,43 @@ impl StorageModule {
         None
     }
 
+    /// One page of data-commitment rows from submodule `index`.
+    ///
+    /// `None` when `index` is past the last submodule. `after` is the previous
+    /// page's cursor.
+    pub(crate) fn data_root_info_page_at(
+        &self,
+        index: usize,
+        data_commitment: DataCommitment,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> eyre::Result<Option<irys_database::submodule::store::DataRootInfoPage>> {
+        let Some((_, submodule)) = self.submodules.iter().nth(index) else {
+            return Ok(None);
+        };
+        index_read_metrics::note("data_commitment");
+        #[cfg(test)]
+        if let Some(fault) = take_data_root_page_fault() {
+            match fault {
+                DataRootPageFault::Fail => {
+                    return Err(eyre::eyre!("injected data root index error"));
+                }
+                DataRootPageFault::ErrorAfterRows => {
+                    let mut page =
+                        submodule
+                            .db
+                            .data_root_info_page(data_commitment, after, limit)?;
+                    page.error = Some(eyre::eyre!("injected data root index error"));
+                    return Ok(Some(page));
+                }
+            }
+        }
+        submodule
+            .db
+            .data_root_info_page(data_commitment, after, limit)
+            .map(Some)
+    }
+
     /// Aggregates `DataRootInfo` entries for a data commitment across all submodules.
     ///
     /// Returns the start offsets and data sizes for this commitment.
@@ -10473,6 +10555,82 @@ impl StorageModule {
             out.extend(slice);
         }
         Ok(out)
+    }
+
+    /// Data paths at `offsets`. One view per submodule. Only those offsets are scanned.
+    ///
+    /// Checksum-only rows and missing rows are absent. The caller is
+    /// [`SERVE_CHUNK_PATH`], not a mining recall.
+    pub(crate) fn read_data_paths_at(&self, offsets: &[PartitionChunkOffset]) -> DataPathsAt {
+        let mut wanted = offsets.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut out = DataPathsAt {
+            paths: BTreeMap::new(),
+            errors: Vec::new(),
+        };
+        let mut rest = wanted.as_slice();
+        while let Some(&first) = rest.first() {
+            let (interval, submodule) = match self.get_submodule_for_offset(first) {
+                Ok(found) => found,
+                Err(error) => {
+                    out.errors.push((first, error.to_string()));
+                    rest = &rest[1..];
+                    continue;
+                }
+            };
+            let submodule_end = interval.end().0;
+            let (group, tail) =
+                rest.split_at(rest.partition_point(|offset| offset.0 <= submodule_end));
+            rest = tail;
+            let read = index_read_metrics::with_caller(SERVE_CHUNK_PATH, || {
+                let paths = submodule.db.view(|tx| {
+                    let mut found = BTreeMap::new();
+                    for run in group.chunk_by(|a, b| a.0.checked_add(1) == Some(b.0)) {
+                        index_read_metrics::note("offset_walk");
+                        for (offset, meta) in
+                            tx.offset_metas_in_range(run[0], run[run.len() - 1])?
+                        {
+                            if let Some(proof) = meta.proof {
+                                found.insert(offset, proof);
+                            }
+                        }
+                    }
+                    Ok(found)
+                })?;
+                index_read_metrics::note_view(group.len() as u64);
+                Ok::<_, eyre::Report>(paths)
+            });
+            match read {
+                Ok(paths) => {
+                    #[cfg(any(test, feature = "test-utils"))]
+                    self.index_views.fetch_add(1, Ordering::SeqCst);
+                    out.paths.extend(paths);
+                }
+                // One bad row fails the whole range. Read each offset alone so
+                // the failure stays on that offset.
+                Err(_) => {
+                    for offset in group {
+                        let one = submodule.db.view(|tx| tx.get_offset_meta(*offset));
+                        match one {
+                            Ok(Some(meta)) => {
+                                #[cfg(any(test, feature = "test-utils"))]
+                                self.index_views.fetch_add(1, Ordering::SeqCst);
+                                if let Some(proof) = meta.proof {
+                                    out.paths.insert(*offset, proof);
+                                }
+                            }
+                            Ok(None) => {
+                                #[cfg(any(test, feature = "test-utils"))]
+                                self.index_views.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(error) => out.errors.push((*offset, error.to_string())),
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Calls `map_slice` once per submodule that covers `[start, end]`.

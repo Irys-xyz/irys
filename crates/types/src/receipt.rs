@@ -12,7 +12,7 @@ use crate::{
     Base64, DataLedger, DataRoot, H256, IrysBlockHeader, TxRootError, string_u64,
     verify_tx_root_proof,
 };
-use irys_data_tree::{Geometry, TxRootEntry};
+use irys_data_tree::{Geometry, TxRootEntry, VerifyError};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use thiserror::Error;
@@ -46,8 +46,66 @@ pub struct TxReceipt {
     pub prefix_size: u64,
     pub metadata_format: u8,
     pub tx_path: Base64,
+    /// Chunk-range proof. Absent when the caller did not ask for chunks.
+    ///
+    /// Omitted from JSON when `None`, so a receipt with no chunk query keeps
+    /// its previous encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_range: Option<ChunkRangeProof>,
     /// The serving node's view. Not part of the proof.
     pub status: TxReceiptStatus,
+}
+
+/// Proof that `[chunk_start, chunk_end)` belongs to the receipt's transaction.
+///
+/// `proof` is the chunk-range proof: `be32(k) ‖ R_k` for each covered chunk,
+/// then the chunk-level boundary hashes. `chunk_end` is exclusive. The
+/// receipt's transaction fields supply the commitment. This proof does not
+/// repeat them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChunkRangeProof {
+    /// First chunk index in the transaction.
+    pub chunk_start: u32,
+    /// Exclusive end chunk index.
+    pub chunk_end: u32,
+    /// Chunk-range proof bytes.
+    pub proof: Base64,
+}
+
+/// Chunk roots opened from a chunk-range proof.
+///
+/// Only [`verify_chunk_range_proof`] builds this. The proof is not usable
+/// until a [`VerifiedTxReceipt`] has bound the data root and the data size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedChunkRoots {
+    roots: Vec<H256>,
+}
+
+impl VerifiedChunkRoots {
+    /// Chunk roots from `chunk_start`, in order.
+    pub fn roots(&self) -> &[H256] {
+        &self.roots
+    }
+}
+
+/// A chunk-range proof did not open for the requested range.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ChunkRangeProofError {
+    /// The proof describes a different half-open range from the one requested.
+    #[error("chunk range proof covers {start}..{end}, not {requested_start}..{requested_end}")]
+    RangeMismatch {
+        start: u32,
+        end: u32,
+        requested_start: u32,
+        requested_end: u32,
+    },
+    /// The requested range has no chunks. `end` is less than or equal to `start`.
+    #[error("chunk range {start}..{end} is empty")]
+    EmptyRange { start: u32, end: u32 },
+    /// The proof does not open under the verified transaction and geometry.
+    #[error("chunk range proof failed to open: {0}")]
+    InvalidProof(#[from] VerifyError),
 }
 
 /// Trusted block-index values for one block data ledger.
@@ -70,7 +128,9 @@ pub struct TxRootAnchor {
 /// Receipt values that were bound to trusted header or block-index values.
 ///
 /// The fields stay private. A caller reads them through the getters and cannot
-/// replace a value the verifier bound.
+/// replace a value the verifier bound. `#[non_exhaustive]` stops another crate
+/// from building a value that skipped
+/// [`verify_tx_receipt`] or [`verify_tx_receipt_against_anchor`].
 ///
 /// ```compile_fail
 /// use irys_types::{H256, VerifiedTxReceipt};
@@ -79,6 +139,7 @@ pub struct TxRootAnchor {
 /// }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifiedTxReceipt {
     block_hash: H256,
     ledger_id: u32,
@@ -181,14 +242,15 @@ pub enum TxReceiptError {
 /// `expected_tx_id` and `expected_ledger` are the transaction and ledger the
 /// caller asked for. `geometry` is the consensus geometry of the chain the
 /// caller trusts. It must not come from the receipt or from the node that
-/// served the receipt. This function does no I/O and does not read
-/// `receipt.status`. Status is the serving node's view of finality. It is not
-/// part of the proof. The caller must make sure that `block_header` is on a
-/// chain that the caller trusts. Signature verification does not prove chain
-/// membership. A version 1 header must contain its signed PoA chunk. A version
-/// 2 header can have `poa.chunk = None` because its signing preimage does not
-/// contain the chunk. `trusted_previous_total_chunks` must come from the
-/// previous block's ledger entry in a trusted chain index. A missing
+/// served the receipt. This function does not check `chunk_range`. Use
+/// [`verify_chunk_range_proof`] for that. This function does no I/O and does
+/// not read `receipt.status`. Status is the serving node's view of finality.
+/// It is not part of the proof. The caller must make sure that `block_header`
+/// is on a chain that the caller trusts. Signature verification does not prove
+/// chain membership. A version 1 header must contain its signed PoA chunk. A
+/// version 2 header can have `poa.chunk = None` because its signing preimage
+/// does not contain the chunk. `trusted_previous_total_chunks` must come from
+/// the previous block's ledger entry in a trusted chain index. A missing
 /// predecessor ledger entry has cumulative total 0.
 pub fn verify_tx_receipt(
     expected_tx_id: H256,
@@ -266,11 +328,12 @@ pub fn verify_tx_receipt(
 /// `expected_tx_id` is the transaction the caller asked for. The anchor fixes
 /// the ledger. `geometry` is the consensus geometry of the chain the caller
 /// trusts. It must not come from the receipt or from the node that served the
-/// receipt. This function does no I/O and does not read `receipt.status`.
-/// Status is the serving node's view of finality. It is not part of the proof.
-/// Every anchor field must come from a block index that the caller trusts, for
-/// example the caller's own synced node. No anchor field may come from the
-/// receipt.
+/// receipt. This function does not check `chunk_range`. Use
+/// [`verify_chunk_range_proof`] for that. This function does no I/O and does
+/// not read `receipt.status`. Status is the serving node's view of finality.
+/// It is not part of the proof. Every anchor field must come from a block
+/// index that the caller trusts, for example the caller's own synced node. No
+/// anchor field may come from the receipt.
 pub fn verify_tx_receipt_against_anchor(
     expected_tx_id: H256,
     receipt: &TxReceipt,
@@ -302,6 +365,102 @@ pub fn verify_tx_receipt_against_anchor(
         anchor.total_chunks,
         geometry,
     )
+}
+
+/// Open the chunk roots in `proof` for `[chunk_start, chunk_end)`.
+///
+/// This function does no I/O. `verified` must come from
+/// [`verify_tx_receipt`] or [`verify_tx_receipt_against_anchor`]. Those
+/// functions do not check `chunk_range`. The commitment is derived from this
+/// receipt's data root and data size under `geometry`. The proof's
+/// `chunk_start` and `chunk_end` are compared with the requested range. An
+/// empty or inverted range is rejected before the proof is opened.
+pub fn verify_chunk_range_proof(
+    verified: &VerifiedTxReceipt,
+    proof: &ChunkRangeProof,
+    chunk_start: u32,
+    chunk_end: u32,
+    geometry: &Geometry,
+) -> Result<VerifiedChunkRoots, ChunkRangeProofError> {
+    // An empty request is its own error. Equal inverted bounds would otherwise
+    // subtract and panic in a debug build.
+    if chunk_end <= chunk_start {
+        return Err(ChunkRangeProofError::EmptyRange {
+            start: chunk_start,
+            end: chunk_end,
+        });
+    }
+    if proof.chunk_start != chunk_start || proof.chunk_end != chunk_end {
+        return Err(ChunkRangeProofError::RangeMismatch {
+            start: proof.chunk_start,
+            end: proof.chunk_end,
+            requested_start: chunk_start,
+            requested_end: chunk_end,
+        });
+    }
+    let count = chunk_end - chunk_start;
+    let commitment =
+        crate::data_tree::data_commitment(geometry, verified.data_root, verified.data_size);
+    let roots = irys_data_tree::verify_chunk_root_range(
+        geometry,
+        &commitment.into(),
+        verified.data_size,
+        chunk_start,
+        count,
+        &proof.proof.0,
+    )?;
+    Ok(VerifiedChunkRoots {
+        roots: roots
+            .into_iter()
+            .map(|root| H256(*root.as_bytes()))
+            .collect(),
+    })
+}
+
+/// Build the chunk-range proof for `[chunk_start, chunk_end)`.
+///
+/// `paths` holds one stored chunk path per chunk in that range, in order. This
+/// function does no I/O. `data_root` and `data_size` are the transaction
+/// commitment. The caller stores the returned proof on the receipt.
+/// [`irys_data_tree::chunk_root_range_proof`] already verifies the bytes it
+/// returns, so this function does not open them again. An empty or inverted
+/// range is rejected before the path count is checked. A path count that is
+/// not `chunk_end - chunk_start` is rejected before the proof is built.
+pub fn build_chunk_range_proof<P: AsRef<[u8]>>(
+    data_root: DataRoot,
+    data_size: u64,
+    chunk_start: u32,
+    chunk_end: u32,
+    paths: &[P],
+    geometry: &Geometry,
+) -> Result<ChunkRangeProof, ChunkRangeProofError> {
+    if chunk_end <= chunk_start {
+        return Err(ChunkRangeProofError::EmptyRange {
+            start: chunk_start,
+            end: chunk_end,
+        });
+    }
+    let expected = chunk_end - chunk_start;
+    if usize::try_from(expected) != Ok(paths.len()) {
+        return Err(VerifyError::ChunkPathCountMismatch {
+            expected,
+            actual: paths.len(),
+        }
+        .into());
+    }
+    let commitment = crate::data_tree::data_commitment(geometry, data_root, data_size);
+    let proof = irys_data_tree::chunk_root_range_proof(
+        geometry,
+        &commitment.into(),
+        data_size,
+        chunk_start,
+        paths,
+    )?;
+    Ok(ChunkRangeProof {
+        chunk_start,
+        chunk_end,
+        proof: Base64(proof.into_bytes()),
+    })
 }
 
 fn verify_tx_receipt_with_trusted_values(
@@ -463,6 +622,7 @@ mod tests {
             prefix_size: txs[0].prefix_size,
             metadata_format: txs[0].metadata_format,
             tx_path: Base64(paths[0].clone()),
+            chunk_range: None,
             status: TxReceiptStatus::Pending,
         };
         Fixture {
@@ -1133,6 +1293,602 @@ mod tests {
         let mut json = serde_json::to_value(&fixture.receipt).unwrap();
         json["leafCount"] = serde_json::json!(u64::from(u32::MAX) + 1);
         assert!(serde_json::from_value::<TxReceipt>(json).is_err());
+    }
+
+    fn tree_bytes(chunks: usize, partial_last: bool) -> Vec<u8> {
+        let chunk = Geometry::TESTING.chunk_size() as usize;
+        let len = if partial_last {
+            chunks.saturating_sub(1) * chunk + chunk / 2
+        } else {
+            chunks * chunk
+        };
+        (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+    }
+
+    fn testing_tree(bytes: &[u8]) -> irys_data_tree::DataTree {
+        irys_data_tree::DataTree::from_bytes(Geometry::TESTING, bytes).unwrap()
+    }
+
+    fn verified_for(tree: &irys_data_tree::DataTree) -> VerifiedTxReceipt {
+        VerifiedTxReceipt {
+            block_hash: H256::zero(),
+            ledger_id: 0,
+            tx_id: H256::repeat_byte(3),
+            data_root: DataRoot(H256(*tree.data_root().as_bytes())),
+            data_size: tree.data_size(),
+            prefix_size: 0,
+            metadata_format: 0,
+            block_chunk_range: 0..u64::from(tree.chunk_count()),
+            ledger_chunk_offset: 0,
+        }
+    }
+
+    fn chunk_proof(tree: &irys_data_tree::DataTree, start: u32, end: u32) -> ChunkRangeProof {
+        ChunkRangeProof {
+            chunk_start: start,
+            chunk_end: end,
+            proof: Base64(
+                tree.chunk_root_range_proof(start, end - start)
+                    .unwrap()
+                    .into_bytes(),
+            ),
+        }
+    }
+
+    fn opened_roots(
+        verified: &VerifiedTxReceipt,
+        proof: &ChunkRangeProof,
+        start: u32,
+        end: u32,
+        geometry: &Geometry,
+    ) -> Vec<H256> {
+        verify_chunk_range_proof(verified, proof, start, end, geometry)
+            .unwrap()
+            .roots()
+            .to_vec()
+    }
+
+    fn tree_roots(tree: &irys_data_tree::DataTree, start: u32, end: u32) -> Vec<H256> {
+        (start..end)
+            .map(|index| H256(*tree.chunk_root(index).unwrap().as_bytes()))
+            .collect()
+    }
+
+    #[test]
+    fn receipt_json_omits_an_absent_chunk_range() {
+        let fixture = fixture(32);
+        assert!(fixture.receipt.chunk_range.is_none());
+        let json = serde_json::to_value(&fixture.receipt).unwrap();
+        assert!(json.get("chunkRange").is_none());
+        assert_eq!(json.as_object().unwrap().len(), 11);
+        let parsed: TxReceipt = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, fixture.receipt);
+    }
+
+    #[test]
+    fn receipt_json_encodes_a_chunk_range_proof() {
+        let mut receipt = fixture(32).receipt;
+        receipt.chunk_range = Some(ChunkRangeProof {
+            chunk_start: 1,
+            chunk_end: 3,
+            proof: Base64(b"proof".to_vec()),
+        });
+        let json = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 12);
+        assert_eq!(json["chunkRange"]["chunkStart"], 1);
+        assert_eq!(json["chunkRange"]["chunkEnd"], 3);
+        assert!(json["chunkRange"]["proof"].is_string());
+        let parsed: TxReceipt = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, receipt);
+    }
+
+    #[test]
+    fn chunk_range_receipt_opens_first_middle_last_and_partial_chunks() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        assert_eq!(tree.chunk_count(), 3);
+        let verified = verified_for(&tree);
+        let geometry = Geometry::TESTING;
+        for (start, end) in [(0, 1), (1, 2), (2, 3), (0, 2), (1, 3)] {
+            let proof = chunk_proof(&tree, start, end);
+            assert_eq!(
+                opened_roots(&verified, &proof, start, end, &geometry),
+                tree_roots(&tree, start, end)
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_range_receipt_opens_the_whole_transaction() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let proof = chunk_proof(&tree, 0, 3);
+        assert_eq!(
+            opened_roots(&verified, &proof, 0, 3, &Geometry::TESTING),
+            tree_roots(&tree, 0, 3)
+        );
+    }
+
+    #[test]
+    fn chunk_range_receipt_for_one_chunk_matches_the_chunk_path() {
+        let tree = testing_tree(&tree_bytes(1, false));
+        let verified = verified_for(&tree);
+        let proof = chunk_proof(&tree, 0, 1);
+        assert_eq!(proof.proof.0, tree.chunk_proof(0).unwrap().into_bytes());
+        assert_eq!(
+            opened_roots(&verified, &proof, 0, 1, &Geometry::TESTING),
+            tree_roots(&tree, 0, 1)
+        );
+    }
+
+    #[test]
+    fn chunk_range_receipt_rejects_a_changed_root() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let mut proof = chunk_proof(&tree, 0, 2);
+        proof.proof.0[4] ^= 0xff;
+        let error = verify_chunk_range_proof(&verified, &proof, 0, 2, &Geometry::TESTING)
+            .expect_err("changed root");
+        assert!(matches!(error, ChunkRangeProofError::InvalidProof(_)));
+    }
+
+    #[test]
+    fn chunk_range_receipt_rejects_a_changed_sibling() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let mut proof = chunk_proof(&tree, 0, 2);
+        let last = proof.proof.0.len() - 1;
+        proof.proof.0[last] ^= 0xff;
+        let error = verify_chunk_range_proof(&verified, &proof, 0, 2, &Geometry::TESTING)
+            .expect_err("changed sibling");
+        assert!(matches!(error, ChunkRangeProofError::InvalidProof(_)));
+    }
+
+    #[test]
+    fn chunk_range_receipt_rejects_a_different_range() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let proof = chunk_proof(&tree, 0, 1);
+        let error = verify_chunk_range_proof(&verified, &proof, 1, 2, &Geometry::TESTING)
+            .expect_err("proof is for another range");
+        assert_eq!(
+            error,
+            ChunkRangeProofError::RangeMismatch {
+                start: 0,
+                end: 1,
+                requested_start: 1,
+                requested_end: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn chunk_range_receipt_rejects_a_proof_whose_start_differs() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let mut proof = chunk_proof(&tree, 0, 2);
+        proof.chunk_start = 1;
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &proof, 0, 2, &Geometry::TESTING)
+                .expect_err("proof start differs"),
+            ChunkRangeProofError::RangeMismatch {
+                start: 1,
+                end: 2,
+                requested_start: 0,
+                requested_end: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn chunk_range_receipt_rejects_a_proof_whose_end_differs() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let mut proof = chunk_proof(&tree, 0, 2);
+        proof.chunk_end = 1;
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &proof, 0, 2, &Geometry::TESTING)
+                .expect_err("proof end differs"),
+            ChunkRangeProofError::RangeMismatch {
+                start: 0,
+                end: 1,
+                requested_start: 0,
+                requested_end: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn chunk_range_receipt_rejects_a_different_data_size() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let mut verified = verified_for(&tree);
+        // This tree has 3 chunks. One chunk changes the depth, so the proof
+        // does not open. A path alone need not fix the chunk count: chunk 0
+        // has the same right siblings for 3 chunks and for 4. The verified
+        // transaction receipt fixes the exact size.
+        verified.data_size = Geometry::TESTING.chunk_size();
+        let proof = chunk_proof(&tree, 0, 1);
+        assert!(matches!(
+            verify_chunk_range_proof(&verified, &proof, 0, 1, &Geometry::TESTING),
+            Err(ChunkRangeProofError::InvalidProof(_))
+        ));
+    }
+
+    #[test]
+    fn chunk_range_receipt_rejects_a_different_data_root() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let mut verified = verified_for(&tree);
+        verified.data_root = DataRoot(H256::repeat_byte(9));
+        let proof = chunk_proof(&tree, 0, 1);
+        assert!(matches!(
+            verify_chunk_range_proof(&verified, &proof, 0, 1, &Geometry::TESTING),
+            Err(ChunkRangeProofError::InvalidProof(_))
+        ));
+    }
+
+    #[test]
+    fn chunk_range_receipt_rejects_a_different_geometry() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let proof = chunk_proof(&tree, 0, 1);
+        assert!(matches!(
+            verify_chunk_range_proof(&verified, &proof, 0, 1, &Geometry::MAINNET),
+            Err(ChunkRangeProofError::InvalidProof(_))
+        ));
+    }
+
+    #[test]
+    fn chunk_range_receipt_rejects_a_part_from_another_transaction() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let other = testing_tree(&tree_bytes(3, false));
+        let verified = verified_for(&tree);
+        let proof = chunk_proof(&other, 0, 2);
+        assert!(matches!(
+            verify_chunk_range_proof(&verified, &proof, 0, 2, &Geometry::TESTING),
+            Err(ChunkRangeProofError::InvalidProof(_))
+        ));
+    }
+
+    fn stored_paths(tree: &irys_data_tree::DataTree, start: u32, end: u32) -> Vec<Vec<u8>> {
+        (start..end)
+            .map(|index| tree.chunk_proof(index).unwrap().into_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn chunk_range_proof_from_paths_matches_the_tree_proof() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let paths = stored_paths(&tree, 1, 3);
+        let proof = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            1,
+            3,
+            &paths,
+            &Geometry::TESTING,
+        )
+        .unwrap();
+        assert_eq!(proof.chunk_start, 1);
+        assert_eq!(proof.chunk_end, 3);
+        assert_eq!(
+            proof.proof.0,
+            tree.chunk_root_range_proof(1, 2).unwrap().into_bytes()
+        );
+        assert_eq!(
+            opened_roots(&verified, &proof, 1, 3, &Geometry::TESTING),
+            tree_roots(&tree, 1, 3)
+        );
+    }
+
+    #[test]
+    fn chunk_range_proof_from_paths_opens_256_chunks() {
+        let tree = testing_tree(&tree_bytes(256, false));
+        let verified = verified_for(&tree);
+        let paths = stored_paths(&tree, 0, 256);
+        let proof = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            0,
+            256,
+            &paths,
+            &Geometry::TESTING,
+        )
+        .unwrap();
+        assert_eq!(proof.chunk_end - proof.chunk_start, 256);
+        let roots = opened_roots(&verified, &proof, 0, 256, &Geometry::TESTING);
+        assert_eq!(roots.len(), 256);
+        assert_eq!(roots[0], tree_roots(&tree, 0, 1)[0]);
+        assert_eq!(roots[255], tree_roots(&tree, 255, 256)[0]);
+    }
+
+    #[test]
+    fn chunk_range_proof_from_paths_rejects_a_damaged_path() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let mut paths = stored_paths(&tree, 0, 2);
+        paths[0][4] ^= 0xff;
+        let error = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            0,
+            2,
+            &paths,
+            &Geometry::TESTING,
+        )
+        .expect_err("damaged path");
+        assert!(matches!(error, ChunkRangeProofError::InvalidProof(_)));
+    }
+
+    /// The last chunk of a max-sized upload has exclusive end `u32::MAX`.
+    #[test]
+    fn chunk_range_proof_opens_when_chunk_end_is_u32_max() {
+        let sample = testing_tree(&tree_bytes(3, false));
+        let sample_path = sample.chunk_proof(1).unwrap().into_bytes();
+        let sample_root = irys_data_tree::NodeHash::from(
+            <[u8; irys_data_tree::HASH_SIZE]>::try_from(&sample_path[4..36]).unwrap(),
+        );
+        let climbed = climb_chunk_path(1, sample.chunk_count(), &sample_root, &sample_path[36..]);
+        assert_eq!(
+            climbed.as_bytes(),
+            sample.data_root().as_bytes(),
+            "the test climb must match a real chunk path"
+        );
+
+        let chunk_index = u32::MAX - 1;
+        let chunk_count = u32::MAX;
+        let siblings = irys_data_tree::depth(chunk_index, chunk_count).expect("last chunk depth");
+        let chunk_root = irys_data_tree::NodeHash::from([0xAB; irys_data_tree::HASH_SIZE]);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&chunk_index.to_be_bytes());
+        bytes.extend_from_slice(chunk_root.as_bytes());
+        for _ in 0..siblings {
+            bytes.extend_from_slice(&[0x11; irys_data_tree::HASH_SIZE]);
+        }
+        let data_root = climb_chunk_path(
+            chunk_index,
+            chunk_count,
+            &chunk_root,
+            &bytes[irys_data_tree::CHUNK_ROOT_ITEM_SIZE..],
+        );
+        let geometry = Geometry::MAINNET;
+        let verified = VerifiedTxReceipt {
+            block_hash: H256::zero(),
+            ledger_id: 0,
+            tx_id: H256::zero(),
+            data_root: DataRoot(H256(*data_root.as_bytes())),
+            data_size: geometry.max_data_size(),
+            prefix_size: 0,
+            metadata_format: 0,
+            block_chunk_range: 0..u64::from(chunk_count),
+            ledger_chunk_offset: 0,
+        };
+        let proof = ChunkRangeProof {
+            chunk_start: chunk_index,
+            chunk_end: u32::MAX,
+            proof: Base64(bytes),
+        };
+        let roots = verify_chunk_range_proof(&verified, &proof, chunk_index, u32::MAX, &geometry)
+            .expect("exclusive end u32::MAX opens");
+        assert_eq!(roots.roots(), &[H256(*chunk_root.as_bytes())]);
+    }
+
+    #[test]
+    fn chunk_range_proof_rejects_an_inverted_range() {
+        let tree = testing_tree(&tree_bytes(1, false));
+        let verified = verified_for(&tree);
+        let inverted = ChunkRangeProof {
+            chunk_start: u32::MAX,
+            chunk_end: 0,
+            proof: Base64(vec![]),
+        };
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &inverted, 0, 1, &Geometry::TESTING)
+                .expect_err("inverted proof"),
+            ChunkRangeProofError::RangeMismatch {
+                start: u32::MAX,
+                end: 0,
+                requested_start: 0,
+                requested_end: 1,
+            }
+        );
+        let proof = chunk_proof(&tree, 0, 1);
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &proof, 2, 1, &Geometry::TESTING)
+                .expect_err("inverted request"),
+            ChunkRangeProofError::EmptyRange { start: 2, end: 1 }
+        );
+    }
+
+    #[test]
+    fn chunk_range_proof_rejects_an_empty_range_with_matching_bounds() {
+        let tree = testing_tree(&tree_bytes(1, false));
+        let verified = verified_for(&tree);
+        let bytes = chunk_proof(&tree, 0, 1).proof;
+        let proof = ChunkRangeProof {
+            chunk_start: 5,
+            chunk_end: 5,
+            proof: bytes,
+        };
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &proof, 5, 5, &Geometry::TESTING)
+                .expect_err("empty range"),
+            ChunkRangeProofError::EmptyRange { start: 5, end: 5 }
+        );
+    }
+
+    #[test]
+    fn chunk_range_proof_rejects_equal_inverted_bounds() {
+        let tree = testing_tree(&tree_bytes(1, false));
+        let verified = verified_for(&tree);
+        let bytes = chunk_proof(&tree, 0, 1).proof;
+        let proof = ChunkRangeProof {
+            chunk_start: 2,
+            chunk_end: 1,
+            proof: bytes,
+        };
+        assert_eq!(
+            verify_chunk_range_proof(&verified, &proof, 2, 1, &Geometry::TESTING)
+                .expect_err("equal inverted bounds"),
+            ChunkRangeProofError::EmptyRange { start: 2, end: 1 }
+        );
+    }
+
+    #[test]
+    fn chunk_range_proof_from_paths_rejects_a_path_count_that_is_not_the_range() {
+        let tree = testing_tree(&tree_bytes(3, true));
+        let verified = verified_for(&tree);
+        let paths = stored_paths(&tree, 0, 1);
+        let error = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            0,
+            2,
+            &paths,
+            &Geometry::TESTING,
+        )
+        .expect_err("one path is not a two-chunk range");
+        assert_eq!(
+            error,
+            ChunkRangeProofError::InvalidProof(VerifyError::ChunkPathCountMismatch {
+                expected: 2,
+                actual: 1
+            })
+        );
+    }
+
+    /// An inverted range is empty. The builder reports the caller's bounds.
+    #[test]
+    fn build_chunk_range_proof_rejects_an_inverted_range() {
+        let tree = testing_tree(&tree_bytes(1, false));
+        let verified = verified_for(&tree);
+        let paths = stored_paths(&tree, 0, 1);
+        let with_paths = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            5,
+            2,
+            &paths,
+            &Geometry::TESTING,
+        )
+        .expect_err("inverted range");
+        assert_eq!(
+            with_paths,
+            ChunkRangeProofError::EmptyRange { start: 5, end: 2 }
+        );
+        let with_no_paths = build_chunk_range_proof(
+            verified.data_root,
+            verified.data_size,
+            5,
+            5,
+            &[] as &[Vec<u8>],
+            &Geometry::TESTING,
+        )
+        .expect_err("empty range");
+        assert_eq!(
+            with_no_paths,
+            ChunkRangeProofError::EmptyRange { start: 5, end: 5 }
+        );
+    }
+
+    /// RFC 9162 side of the next sibling. `true` means the sibling is on the left.
+    fn proof_sibling_is_left(node_index: &mut usize, last_index: &mut usize) -> Option<bool> {
+        if *last_index == 0 {
+            return None;
+        }
+        let left = if *node_index & 1 == 1 || *node_index == *last_index {
+            while *node_index & 1 == 0 && *node_index != 0 {
+                *node_index >>= 1;
+                *last_index >>= 1;
+            }
+            true
+        } else {
+            false
+        };
+        *node_index >>= 1;
+        *last_index >>= 1;
+        Some(left)
+    }
+
+    fn climb_chunk_path(
+        chunk_index: u32,
+        chunk_count: u32,
+        chunk_root: &irys_data_tree::NodeHash,
+        siblings: &[u8],
+    ) -> irys_data_tree::NodeHash {
+        let mut running = irys_data_tree::chunk_leaf(chunk_index, chunk_root);
+        let mut node_index = usize::try_from(chunk_index).expect("chunk index fits usize");
+        let mut last_index = usize::try_from(chunk_count).expect("chunk count fits usize") - 1;
+        for sibling in siblings.chunks_exact(irys_data_tree::HASH_SIZE) {
+            let left = proof_sibling_is_left(&mut node_index, &mut last_index).expect("sibling");
+            let bytes = <[u8; irys_data_tree::HASH_SIZE]>::try_from(sibling).expect("hash");
+            let sibling = irys_data_tree::NodeHash::from(bytes);
+            running = if left {
+                irys_data_tree::node(&sibling, &running)
+            } else {
+                irys_data_tree::node(&running, &sibling)
+            };
+        }
+        assert!(
+            proof_sibling_is_left(&mut node_index, &mut last_index).is_none(),
+            "the path did not consume every sibling"
+        );
+        running
+    }
+
+    /// Counts allocations of at least 1 MiB on this thread while the flag is set.
+    struct BigAllocCounter;
+
+    thread_local! {
+        static COUNT_BIG_ALLOCS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static BIG_ALLOCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    unsafe impl std::alloc::GlobalAlloc for BigAllocCounter {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let counting = COUNT_BIG_ALLOCS
+                .try_with(std::cell::Cell::get)
+                .unwrap_or(false);
+            if counting && layout.size() >= 1_048_576 {
+                let _ = BIG_ALLOCS.try_with(|cell| cell.set(cell.get().saturating_add(1)));
+            }
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static BIG_ALLOC_COUNTER: BigAllocCounter = BigAllocCounter;
+
+    /// A one-chunk proof is 36 bytes (`be32` plus one chunk root). A 1 MiB proof
+    /// is rejected for that length, and the verifier does not copy it first.
+    #[test]
+    fn chunk_range_receipt_rejects_an_oversized_proof_without_copying_it() {
+        let tree = testing_tree(&tree_bytes(1, false));
+        let verified = verified_for(&tree);
+        let mut proof = chunk_proof(&tree, 0, 1);
+        assert_eq!(proof.proof.0.len(), 36);
+        proof.proof.0 = vec![0_u8; 1_048_576];
+        BIG_ALLOCS.with(|cell| cell.set(0));
+        COUNT_BIG_ALLOCS.with(|cell| cell.set(true));
+        let error = verify_chunk_range_proof(&verified, &proof, 0, 1, &Geometry::TESTING);
+        COUNT_BIG_ALLOCS.with(|cell| cell.set(false));
+        assert_eq!(
+            BIG_ALLOCS.with(std::cell::Cell::get),
+            0,
+            "the oversized proof was copied"
+        );
+        assert_eq!(
+            error,
+            Err(ChunkRangeProofError::InvalidProof(
+                VerifyError::InvalidProofLength {
+                    expected: 36,
+                    actual: 1_048_576,
+                }
+            ))
+        );
     }
 
     #[test]

@@ -430,6 +430,8 @@ rejects empty bytes and a first segment at or after the data-segment count.
 
 The helper copies `be32(k) ‖ R_k` from each path. It maps the siblings of the first and last paths to their chunk-tree levels, takes the left outside siblings from the first path and the right outside siblings from the last path, and writes them in the boundary order above. It then runs `verify_chunk_root_range` once on the result. The segment helper also requires the bytes of both end chunks to hash to their opened roots, and puts `b(a) ‖ b(z)` in front. The result is byte-for-byte equal to the proof from `DataTree` for the same range.
 
+`segment_range_proof_from_chunk_range_part` takes that chunk-range part instead of one path per chunk. It runs `verify_chunk_root_range` on the part, requires the bytes of the first and last covered chunks to hash to the opened end roots, and prepends `b(a) ‖ b(z)` with the same writer. A one-chunk range passes the same chunk bytes as both ends. The caller does not need the path of any middle chunk. The bytes equal `DataTree::segment_range_proof`.
+
 The leaf that `climb` starts from is `chunk_leaf(c, R_c)`. The index is hashed into that leaf and also drives the left/right steps. A path that climbs from the right chunk root under the wrong index fails at the index check, and would fail at the leaf without it.
 
 - **Size check.** The inputs are `(G, data_commitment, data_root, data_size)`. There are no proof bytes. `verify_size` takes any `u64` `data_size` as input and does not range-check it. The check recomputes the data-commitment tagged hash. It fails unless `data_size` and the geometry are the committed ones.

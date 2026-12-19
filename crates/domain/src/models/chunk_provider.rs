@@ -1,16 +1,19 @@
 use irys_database::DatabaseProvider;
+use irys_database::cached_chunk_meta_by_offset;
 use irys_database::cached_unpacked_chunk;
 use irys_database::db::DatabaseProviderCacheExt as _;
 use irys_database::db_cache::data_size_to_chunk_count;
 use irys_database::submodule::tables::DataRootInfo;
+use irys_database::tables::CachedChunks;
 use irys_types::data_tree::data_commitment;
+use irys_types::data_tree::verify_data_chunk_path;
 use irys_types::{
     ChunkFormat, Config, DataCommitment, DataLedger, DataRoot, LedgerChunkOffset, LedgerChunkRange,
     PackedChunk, PartitionChunkOffset, RelativeChunkOffset, TxChunkOffset, UnpackedChunk,
 };
 use nodit::{InclusiveInterval as _, interval::ii};
 use opentelemetry::{KeyValue, global, metrics::Counter};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     LazyLock,
     atomic::{AtomicU64, Ordering},
@@ -18,7 +21,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
-use crate::models::index_read_metrics::{self, SERVE_DATA_ROOT, SERVE_LEDGER, SERVE_SPAN};
+use crate::models::index_read_metrics::{
+    self, SERVE_CHUNK_PATH, SERVE_DATA_ROOT, SERVE_LEDGER, SERVE_SPAN,
+};
 use crate::{
     ChunkMissingOnDisk, StorageModulesReadGuard, checked_add_i32_u64,
     get_overlapped_storage_modules, get_storage_module_at_offset,
@@ -91,6 +96,11 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// Remaining `collect_data_root_infos` reads that fail before the database.
     static DATA_ROOT_INDEX_FAULTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// `CachedChunks` rows read while collecting receipt paths. The row decode
+    /// includes the chunk body, so this counts that cost.
+    static CACHE_PATH_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Placement index rows charged by `get_stored_chunk_paths` on this thread.
+    static PLACEMENT_ROWS_CHARGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -126,6 +136,29 @@ fn take_chunk_read_notes() -> Vec<(&'static str, &'static str, &'static str)> {
     CHUNK_READ_NOTES.with(|notes| std::mem::take(&mut *notes.borrow_mut()))
 }
 
+/// Rows read since the last take. The next count starts at zero.
+#[cfg(test)]
+fn take_cache_path_rows_read() -> u64 {
+    CACHE_PATH_ROWS_READ.with(|cell| cell.replace(0))
+}
+
+#[cfg(test)]
+fn note_cache_path_row_read() {
+    CACHE_PATH_ROWS_READ.with(|cell| cell.set(cell.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn note_placement_rows_charged(count: u32) {
+    PLACEMENT_ROWS_CHARGED.with(|cell| {
+        cell.set(cell.get().saturating_add(u64::from(count)));
+    });
+}
+
+#[cfg(test)]
+fn take_placement_rows_charged() -> u64 {
+    PLACEMENT_ROWS_CHARGED.with(|cell| cell.replace(0))
+}
+
 /// `true` when `error` is a storage hole: the index names a body this file does not hold.
 pub fn missing_on_disk(error: &eyre::Report) -> bool {
     error
@@ -159,6 +192,52 @@ fn read_placement(
 fn unpack_packed(config: &Config, packed: &PackedChunk) -> eyre::Result<UnpackedChunk> {
     let consensus = &config.consensus;
     irys_packing::unpack(packed, consensus.chunk_size as usize, consensus.chain_id)
+}
+
+/// Most chunks one receipt request may prove.
+///
+/// At the mainnet chunk size of 256 KiB this is 64 MiB of data. The lookup
+/// stops when every requested chunk has a path. Placement rows are read in
+/// pages, and a search that still has a missing path after
+/// [`MAX_PLACEMENT_ROWS_PER_RECEIPT`] rows stops.
+pub const MAX_CHUNK_RECEIPT_CHUNKS: u32 = 256;
+
+/// Data-root index rows charged before a receipt search stops on this node.
+/// The scan reads the next key and defers its value. A malformed row counts
+/// toward this cap of 64. The deferred key does not. A shorter request can
+/// still fail when the scan stops.
+const MAX_PLACEMENT_ROWS_PER_RECEIPT: u32 = 64;
+
+/// Rows in one placement page. The search stops inside a page once every slot is found.
+const PLACEMENT_ROW_PAGE: usize = 32;
+
+/// Most chunks one receipt request may read from the chunk cache.
+///
+/// A cache row decodes its chunk body before the path. A range that still
+/// needs more than this after the storage modules are read is refused, and
+/// the cache is not read. Ranges served from modules keep
+/// [`MAX_CHUNK_RECEIPT_CHUNKS`].
+pub const MAX_CACHED_CHUNK_RECEIPT_CHUNKS: u32 = 16;
+
+/// More than [`MAX_CACHED_CHUNK_RECEIPT_CHUNKS`] chunks would be read from
+/// the chunk cache. The cache was not read. A module error counts: that slot
+/// is still read from the cache.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a request can read at most {MAX_CACHED_CHUNK_RECEIPT_CHUNKS} chunks from the chunk cache; ask for a shorter range"
+)]
+pub struct CachedChunkReceiptLimit;
+
+/// The placement search hit its row bound before every copy was examined.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the placement search stopped before it finished; this node cannot serve this range now, try another node"
+)]
+pub struct PlacementSearchIncomplete;
+
+struct PlacementScan {
+    rows: u32,
+    stopped_early: bool,
 }
 
 /// Provides chunks to `actix::web` front end (mostly)
@@ -753,6 +832,392 @@ impl ChunkProvider {
             None => Ok(None),
         }
     }
+
+    /// Stored data paths for `[chunk_start, chunk_end)`, with no chunk body.
+    ///
+    /// A path depends only on the data, so every local storage module on any
+    /// ledger can supply it. The chunk cache is read last, because its row
+    /// also decodes the body. Each path is checked against the commitment: a
+    /// damaged path is a miss, and an assignment change cannot give a wrong one.
+    ///
+    /// `Ok(None)` when the range is past `data_size`, or when a chunk has no
+    /// path and no source failed for it. An error when each chunk with no path
+    /// had a failed source, when the range is empty or longer than
+    /// [`MAX_CHUNK_RECEIPT_CHUNKS`], or when more than
+    /// [`MAX_CACHED_CHUNK_RECEIPT_CHUNKS`] chunks would be read from the chunk
+    /// cache, including a slot a module failed to read
+    /// ([`CachedChunkReceiptLimit`]), or when the placement
+    /// search stops early and a requested path is still missing
+    /// ([`PlacementSearchIncomplete`]).
+    pub fn get_stored_chunk_paths(
+        &self,
+        data_commitment: DataCommitment,
+        data_size: u64,
+        chunk_start: u32,
+        chunk_end: u32,
+    ) -> eyre::Result<Option<Vec<Vec<u8>>>> {
+        if chunk_end <= chunk_start {
+            return Err(eyre::eyre!("chunk range is empty"));
+        }
+        let count = chunk_end - chunk_start;
+        if count > MAX_CHUNK_RECEIPT_CHUNKS {
+            return Err(eyre::eyre!(
+                "chunk range is longer than {MAX_CHUNK_RECEIPT_CHUNKS} chunks"
+            ));
+        }
+        let chunk_size = self.config.consensus.chunk_size;
+        let Ok(chunk_count) = data_size_to_chunk_count(data_size, chunk_size) else {
+            return Ok(None);
+        };
+        if chunk_end > chunk_count {
+            return Ok(None);
+        }
+
+        let geometry = self.config.data_tree_geometry();
+        let mut slots = Vec::with_capacity(count as usize);
+        slots.resize_with(count as usize, || PathSlot::Missing);
+        // Clone the module list and drop the guard before any index read.
+        let modules: Vec<_> = self.storage_modules_guard.read().iter().cloned().collect();
+        let mut scan = PlacementScan {
+            rows: 0,
+            stopped_early: false,
+        };
+        index_read_metrics::with_caller(SERVE_CHUNK_PATH, || {
+            for sm in &modules {
+                if path_slots_full(&slots) || scan.stopped_early {
+                    break;
+                }
+                self.fill_stored_paths_from_module(
+                    sm,
+                    data_commitment,
+                    data_size,
+                    chunk_start,
+                    &geometry,
+                    &mut slots,
+                    &mut scan,
+                );
+            }
+        });
+        // A stopped search with more than 16 missing paths cannot be finished
+        // by the cache. A blocked slot is a missing path: the cache would
+        // read it. Return before the cache read. A finished search with more
+        // than 16 missing paths stays a shorter-range refusal.
+        if scan.stopped_early && cache_read_slots(&slots) > MAX_CACHED_CHUNK_RECEIPT_CHUNKS {
+            return Err(PlacementSearchIncomplete.into());
+        }
+        // The cache row decodes the chunk body. Every slot without a path is
+        // read, including one a module failed to read.
+        if cache_read_slots(&slots) > MAX_CACHED_CHUNK_RECEIPT_CHUNKS {
+            return Err(CachedChunkReceiptLimit.into());
+        }
+        if !path_slots_full(&slots) {
+            self.fill_stored_paths_from_cache(
+                data_commitment,
+                data_size,
+                chunk_start,
+                &geometry,
+                &mut slots,
+            );
+        }
+        // A blocked slot that the cache did not fill is still missing. A
+        // finished search keeps its read error.
+        if scan.stopped_early && !path_slots_full(&slots) {
+            return Err(PlacementSearchIncomplete.into());
+        }
+        paths_from_slots(slots)
+    }
+
+    /// Fill `slots` from one module. Pages of placements. Stop when every slot is found.
+    fn fill_stored_paths_from_module(
+        &self,
+        sm: &crate::StorageModule,
+        data_commitment: DataCommitment,
+        data_size: u64,
+        chunk_start: u32,
+        geometry: &irys_types::data_tree::Geometry,
+        slots: &mut [PathSlot],
+        scan: &mut PlacementScan,
+    ) {
+        let partition_chunks = sm.partition_chunks();
+        let mut seen_starts = BTreeSet::new();
+        for submodule in 0..sm.submodule_count() {
+            if path_slots_full(slots) || scan.stopped_early {
+                return;
+            }
+            if scan.rows >= MAX_PLACEMENT_ROWS_PER_RECEIPT {
+                scan.stopped_early = true;
+                return;
+            }
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                if path_slots_full(slots) || scan.stopped_early {
+                    return;
+                }
+                let room = MAX_PLACEMENT_ROWS_PER_RECEIPT.saturating_sub(scan.rows);
+                if room == 0 {
+                    scan.stopped_early = true;
+                    return;
+                }
+                let limit = usize::try_from(room)
+                    .unwrap_or(usize::MAX)
+                    .min(PLACEMENT_ROW_PAGE);
+                let page = match sm.data_root_info_page_at(
+                    submodule,
+                    data_commitment,
+                    after.as_deref(),
+                    limit,
+                ) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        debug!(error = %error, "data_commitment index read failed");
+                        block_missing_slots(slots, error.to_string());
+                        break;
+                    }
+                };
+                let Some(page) = page else {
+                    break;
+                };
+                let data_root_rows_read = page.data_root_rows_read;
+                let resume_key = page.resume_key;
+                let more = page.more;
+                for info in page.rows {
+                    if path_slots_full(slots) {
+                        return;
+                    }
+                    if info.data_size != data_size || !seen_starts.insert(info.start_offset.0) {
+                        continue;
+                    }
+                    let mut wanted: Vec<(usize, TxChunkOffset, PartitionChunkOffset)> = Vec::new();
+                    for (index, slot) in slots.iter().enumerate() {
+                        if matches!(slot, PathSlot::Found(_)) {
+                            continue;
+                        }
+                        let Some(tx_offset) = tx_offset_at(chunk_start, index) else {
+                            continue;
+                        };
+                        let Some(partition_offset) = partition_offset_for_placement(
+                            info.start_offset,
+                            tx_offset,
+                            partition_chunks,
+                        ) else {
+                            continue;
+                        };
+                        wanted.push((index, tx_offset, partition_offset));
+                    }
+                    if wanted.is_empty() {
+                        continue;
+                    }
+                    let offsets: Vec<PartitionChunkOffset> =
+                        wanted.iter().map(|(_, _, offset)| *offset).collect();
+                    let read = sm.read_data_paths_at(&offsets);
+                    let index_of: BTreeMap<PartitionChunkOffset, usize> = wanted
+                        .iter()
+                        .map(|(index, _, offset)| (*offset, *index))
+                        .collect();
+                    for (offset, path) in read.paths {
+                        let Some(index) = index_of.get(&offset).copied() else {
+                            continue;
+                        };
+                        let Some(tx_offset) = tx_offset_at(chunk_start, index) else {
+                            continue;
+                        };
+                        if verify_data_chunk_path(
+                            geometry,
+                            data_commitment,
+                            data_size,
+                            tx_offset,
+                            &path,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                        slots[index] = PathSlot::Found(path);
+                    }
+                    for (offset, error) in read.errors {
+                        let Some(index) = index_of.get(&offset).copied() else {
+                            continue;
+                        };
+                        block_slot(&mut slots[index], error);
+                    }
+                }
+                // The look-ahead key is not charged. The next page charges it
+                // when that page reads it. A key or a value that does not
+                // decode is still charged. A page error charges the rows
+                // read before it.
+                scan.rows = scan.rows.saturating_add(data_root_rows_read);
+                #[cfg(test)]
+                note_placement_rows_charged(data_root_rows_read);
+                if let Some(error) = page.error {
+                    debug!(error = %error, "data_commitment index read failed");
+                    block_missing_slots(slots, error.to_string());
+                    break;
+                }
+                if path_slots_full(slots) {
+                    return;
+                }
+                if !more {
+                    break;
+                }
+                if scan.rows >= MAX_PLACEMENT_ROWS_PER_RECEIPT {
+                    scan.stopped_early = true;
+                    return;
+                }
+                // RocksDB sets the resume key whenever more rows exist,
+                // including a page of only undecodable keys. An engine that
+                // cannot name the next row stops here.
+                let Some(resume_key) = resume_key else {
+                    scan.stopped_early = true;
+                    break;
+                };
+                after = Some(resume_key);
+            }
+        }
+    }
+
+    /// One cache read for every slot that is still missing.
+    ///
+    /// `CachedChunks` stores the optional body before the path, so a present
+    /// body is decoded with the row and then ignored. A cache miss on a slot
+    /// that no source failed for is decisive: the range is missing. A miss on
+    /// a slot that already failed does not clear that error.
+    fn fill_stored_paths_from_cache(
+        &self,
+        data_commitment: DataCommitment,
+        data_size: u64,
+        chunk_start: u32,
+        geometry: &irys_types::data_tree::Geometry,
+        slots: &mut [PathSlot],
+    ) {
+        let outcome = self.db.view_cache_eyre(|tx| {
+            for (index, slot) in slots.iter_mut().enumerate() {
+                if matches!(slot, PathSlot::Found(_)) {
+                    continue;
+                }
+                let Some(tx_offset) = tx_offset_at(chunk_start, index) else {
+                    continue;
+                };
+                #[cfg(test)]
+                if CACHE_READ_FAULT.with(std::cell::Cell::get) == Some(*tx_offset) {
+                    block_slot(slot, "injected cache read error".to_string());
+                    continue;
+                }
+                let path = match cached_path_row(tx, data_commitment, tx_offset) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        debug!(error = %error, %tx_offset, "cached chunk path read failed");
+                        block_slot(slot, error.to_string());
+                        continue;
+                    }
+                };
+                match path {
+                    Some(path)
+                        if verify_data_chunk_path(
+                            geometry,
+                            data_commitment,
+                            data_size,
+                            tx_offset,
+                            &path,
+                        )
+                        .is_ok() =>
+                    {
+                        *slot = PathSlot::Found(path);
+                    }
+                    // The range is missing. Do not read the other rows.
+                    _ if matches!(slot, PathSlot::Missing) => return Ok(()),
+                    _ => {}
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = outcome {
+            debug!(error = %error, "cached chunk path transaction failed");
+            block_missing_slots(slots, error.to_string());
+        }
+    }
+}
+
+/// One chunk of a range lookup. `Blocked` keeps the first error for that chunk.
+enum PathSlot {
+    Missing,
+    Blocked(String),
+    Found(Vec<u8>),
+}
+
+fn tx_offset_at(chunk_start: u32, index: usize) -> Option<TxChunkOffset> {
+    let index = u32::try_from(index).ok()?;
+    chunk_start.checked_add(index).map(TxChunkOffset::from)
+}
+
+fn path_slots_full(slots: &[PathSlot]) -> bool {
+    slots.iter().all(|slot| matches!(slot, PathSlot::Found(_)))
+}
+
+/// Slots the cache fill would read. A module error still reads the cache.
+fn cache_read_slots(slots: &[PathSlot]) -> u32 {
+    u32::try_from(
+        slots
+            .iter()
+            .filter(|slot| !matches!(slot, PathSlot::Found(_)))
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// Keep the first error. A slot that already failed is left as it is.
+fn block_slot(slot: &mut PathSlot, error: String) {
+    if matches!(slot, PathSlot::Missing) {
+        *slot = PathSlot::Blocked(error);
+    }
+}
+
+fn block_missing_slots(slots: &mut [PathSlot], error: String) {
+    for slot in slots {
+        block_slot(slot, error.clone());
+    }
+}
+
+fn paths_from_slots(slots: Vec<PathSlot>) -> eyre::Result<Option<Vec<Vec<u8>>>> {
+    if slots.iter().any(|slot| matches!(slot, PathSlot::Missing)) {
+        return Ok(None);
+    }
+    if let Some(error) = slots.iter().find_map(|slot| match slot {
+        PathSlot::Blocked(error) => Some(error.clone()),
+        PathSlot::Missing | PathSlot::Found(_) => None,
+    }) {
+        return Err(eyre::eyre!(error));
+    }
+    Ok(Some(
+        slots
+            .into_iter()
+            .map(|slot| match slot {
+                PathSlot::Found(path) => path,
+                PathSlot::Missing | PathSlot::Blocked(_) => {
+                    unreachable!("missing and blocked slots returned above")
+                }
+            })
+            .collect(),
+    ))
+}
+
+fn cached_path_row(
+    tx: &irys_database::scoped_tx::ScopedTx<irys_database::scoped_tx::Cache>,
+    data_commitment: DataCommitment,
+    tx_offset: TxChunkOffset,
+) -> eyre::Result<Option<Vec<u8>>> {
+    let Some(meta) = cached_chunk_meta_by_offset(tx, data_commitment, tx_offset)? else {
+        return Ok(None);
+    };
+    // The body sits before the path in the row, so this get decodes it.
+    #[cfg(test)]
+    note_cache_path_row_read();
+    let Some(row) = tx.get::<CachedChunks>(meta.chunk_key)? else {
+        return Ok(None);
+    };
+    if row.data_commitment != data_commitment || row.tx_offset != tx_offset {
+        return Ok(None);
+    }
+    Ok(Some(row.data_path.0))
 }
 
 /// `data_tx_offset` is inside `[0, chunk_count(data_size))`.
@@ -799,8 +1264,8 @@ mod tests {
     use irys_types::{
         Base64, Config, ConsensusConfig, DataTransaction, DataTransactionHeader,
         DataTransactionLedger, H256, LedgerChunkOffset, LedgerChunkRange, NodeConfig,
-        PartitionChunkOffset, UnpackedChunk, irys::IrysSigner, ledger_chunk_offset_ii,
-        partition::PartitionAssignment, partition_chunk_offset_ie,
+        PartitionChunkOffset, UnixTimestamp, UnpackedChunk, irys::IrysSigner,
+        ledger_chunk_offset_ii, partition::PartitionAssignment, partition_chunk_offset_ie,
     };
     use nodit::interval::ii;
     use rand::Rng as _;
@@ -2597,5 +3062,1719 @@ mod tests {
             tx_offset: TxChunkOffset::from(0_u32),
         })
         .expect("write stored chunk");
+    }
+
+    fn paths_of(tx: &DataTransaction, start: u32, end: u32) -> Vec<Vec<u8>> {
+        (start..end)
+            .map(|index| {
+                tx.chunk_proof(TxChunkOffset::from(index))
+                    .expect("chunk proof")
+                    .0
+            })
+            .collect()
+    }
+
+    fn tx_of_chunks(config: &Config, chunks: usize) -> DataTransaction {
+        let chunk = config.consensus.chunk_size as usize;
+        signed_tx(config, patterned_bytes(9, chunks * chunk))
+    }
+
+    fn module_ledger(sm: &StorageModule) -> DataLedger {
+        DataLedger::try_from(sm.partition_assignment().unwrap().ledger_id.unwrap()).unwrap()
+    }
+
+    fn index_tx_on(sm: &StorageModule, tx: &DataTransaction, ledger_start: u64) {
+        let chunk_count = tx.data_chunks().unwrap().len() as u64;
+        let last = ledger_start + chunk_count - 1;
+        let (_root, proofs) = DataTransactionLedger::merklize_tx_root(
+            tx.header.ledger_id,
+            std::slice::from_ref(&tx.header),
+            sm.config.consensus.chunk_size,
+        )
+        .expect("positive test tx size");
+        sm.index_transaction_data(
+            &tx.header,
+            &proofs[0].proof,
+            LedgerChunkRange(ledger_chunk_offset_ii!(ledger_start, last)),
+            0,
+            module_ledger(sm),
+        )
+        .unwrap();
+    }
+
+    /// Index the tx and store data paths for `indexes`. No chunk body is written.
+    fn store_paths_at(
+        sm: &StorageModule,
+        tx: &DataTransaction,
+        ledger_start: u64,
+        indexes: &[u32],
+    ) {
+        index_tx_on(sm, tx, ledger_start);
+        let width = sm.partition_chunks();
+        let slot = sm.partition_assignment().unwrap().slot_index.unwrap() as u64;
+        let module_start = slot * width;
+        for index in indexes {
+            let ledger_offset = ledger_start + u64::from(*index);
+            if ledger_offset < module_start || ledger_offset >= module_start + width {
+                continue;
+            }
+            let partition_offset =
+                PartitionChunkOffset::from(u32::try_from(ledger_offset - module_start).unwrap());
+            let path = tx.chunk_proof(TxChunkOffset::from(*index)).unwrap();
+            remember_data_path(sm, partition_offset, &path.0);
+        }
+    }
+
+    fn store_slot_paths(sm: &StorageModule, tx: &DataTransaction, ledger_start: u64) {
+        let chunk_count = u32::try_from(tx.data_chunks().unwrap().len()).unwrap();
+        store_paths_at(sm, tx, ledger_start, &(0..chunk_count).collect::<Vec<_>>());
+    }
+
+    fn set_module_ledger(sm: &StorageModule, ledger: DataLedger) {
+        let mut assignment = sm.partition_assignment().expect("assigned");
+        assignment.ledger_id = Some(ledger.get_id());
+        sm.set_memory_assignment(Some(assignment));
+    }
+
+    /// Cache the path only. The row has no chunk body.
+    fn cache_paths_without_bodies(
+        db: &DatabaseProvider,
+        config: &Config,
+        tx: &DataTransaction,
+        offsets: &[u32],
+    ) {
+        use irys_database::db_cache::{
+            CachedChunk, CachedChunkIndexEntry, CachedChunkIndexMetadata,
+        };
+        use irys_database::tables::{CachedChunks, CachedChunksIndex};
+        use irys_types::data_tree::chunk_key;
+
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        db.update_cache_eyre(|wtx| {
+            cache_data_root(wtx, &tx.header, None, &geometry)?;
+            for offset in offsets {
+                let tx_offset = TxChunkOffset::from(*offset);
+                let data_path = tx.chunk_proof(tx_offset)?;
+                let key = chunk_key(commitment, tx_offset);
+                wtx.put::<CachedChunksIndex>(
+                    commitment,
+                    CachedChunkIndexEntry {
+                        index: tx_offset,
+                        meta: CachedChunkIndexMetadata {
+                            chunk_key: key,
+                            chunk_path_hash: UnpackedChunk::hash_data_path(&data_path.0),
+                            updated_at: UnixTimestamp::from_secs(1),
+                        },
+                    },
+                )?;
+                wtx.put::<CachedChunks>(
+                    key,
+                    CachedChunk {
+                        data_commitment: commitment,
+                        tx_offset,
+                        chunk: None,
+                        data_path,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Flip the last byte of one cached path. The index key stays the same.
+    fn damage_cached_path(
+        db: &DatabaseProvider,
+        config: &Config,
+        tx: &DataTransaction,
+        offset: u32,
+    ) {
+        use irys_database::tables::CachedChunks;
+        use irys_types::data_tree::chunk_key;
+
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        let tx_offset = TxChunkOffset::from(offset);
+        let key = chunk_key(commitment, tx_offset);
+        db.update_cache_eyre(|wtx| {
+            let mut row = wtx.get::<CachedChunks>(key)?.expect("cached path row");
+            let last = row.data_path.0.len() - 1;
+            row.data_path.0[last] ^= 0xff;
+            wtx.put::<CachedChunks>(key, row)?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn assert_body_absent(
+        provider: &ChunkProvider,
+        ledger: DataLedger,
+        commitment: DataCommitment,
+        offset: u32,
+    ) {
+        match provider.get_chunk_by_commitment(ledger, commitment, TxChunkOffset::from(offset)) {
+            Ok(None) => {}
+            other => panic!("chunk body lookup at {offset} was {other:?}"),
+        }
+    }
+
+    /// A stored data path is enough. The chunk body is not on disk.
+    #[test]
+    fn stored_chunk_paths_do_not_need_the_chunk_body() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-no-body", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 2);
+        store_slot_paths(&sm, &tx, 0);
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        assert_body_absent(&provider, DataLedger::Publish, commitment, 0);
+        assert_body_absent(&provider, DataLedger::Publish, commitment, 1);
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
+            .expect("paths without a body");
+        assert_eq!(paths, paths_of(&tx, 0, 2));
+        assert!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 3)?
+                .is_none(),
+            "a range past the transaction is missing"
+        );
+        Ok(())
+    }
+
+    /// The path is in the index and the body is on disk. The lookup does not read the file.
+    #[test]
+    fn stored_chunk_paths_do_not_read_the_packed_file() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-no-disk-read", 4);
+        let sm = Arc::new(assigned(&config, 0, 0, "hdd0", 4));
+        let (tx, data) = one_chunk(&config, 7);
+        pack_entropy(&sm, &config, 0);
+        index_one(&sm, &tx, 0);
+        write_one(&sm, &tx, &data);
+        sm.sync_pending_chunks()?;
+        let before = sm.source_pread_count();
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(
+            config,
+            vec![Arc::clone(&sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("stored path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        assert_eq!(
+            sm.source_pread_count(),
+            before,
+            "a path lookup read the packed file"
+        );
+        Ok(())
+    }
+
+    /// The path depends on the data, so a Submit module serves it.
+    #[test]
+    fn stored_chunk_paths_come_from_another_ledgers_module() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-other-ledger", 4);
+        let publish = assigned(&config, 0, 0, "hdd0", 4);
+        let submit = assigned(&config, 1, 0, "hdd1", 4);
+        set_module_ledger(&submit, DataLedger::Submit);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&submit, &tx, 0);
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        let publish = Arc::new(publish);
+        let submit = Arc::new(submit);
+
+        let publish_only = make_provider(
+            config.clone(),
+            vec![Arc::clone(&publish)],
+            create_test_db(&tmp.path().join("publish")),
+        );
+        assert!(
+            publish_only
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+                .is_none()
+        );
+
+        let both = make_provider(
+            config,
+            vec![publish, submit],
+            create_test_db(&tmp.path().join("both")),
+        );
+        let paths = both
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("submit module holds the path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// Chunks 0..4 are on slot 0. Chunks 4..6 are on slot 1.
+    #[test]
+    fn stored_chunk_paths_span_two_modules() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-two-modules", 4);
+        let tx = tx_of_chunks(&config, 6);
+        let slot0 = assigned(&config, 0, 0, "hdd0", 4);
+        let slot1 = assigned(&config, 1, 1, "hdd1", 4);
+        store_slot_paths(&slot0, &tx, 0);
+        store_slot_paths(&slot1, &tx, 0);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(
+            config,
+            vec![Arc::new(slot0), Arc::new(slot1)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 6)?
+            .expect("both modules");
+        assert_eq!(paths, paths_of(&tx, 0, 6));
+        let tail = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 4, 6)?
+            .expect("second module");
+        assert_eq!(tail, paths_of(&tx, 4, 6));
+        Ok(())
+    }
+
+    /// The cache row has a path and no body. No storage module is attached.
+    #[test]
+    fn stored_chunk_path_comes_from_the_cache_when_no_module_has_it() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-cache", 4);
+        let tx = tx_of_chunks(&config, 2);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_paths_without_bodies(&db, &config, &tx, &[0, 1]);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, Vec::new(), db);
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
+            .expect("cache paths");
+        assert_eq!(paths, paths_of(&tx, 0, 2));
+        Ok(())
+    }
+
+    /// Chunk 0 is on a module. Chunk 1 is only in the cache.
+    #[test]
+    fn stored_chunk_paths_mix_a_module_and_the_cache() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-mix", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 2);
+        store_paths_at(&sm, &tx, 0, &[0]);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_paths_without_bodies(&db, &config, &tx, &[1]);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, vec![Arc::new(sm)], db);
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
+            .expect("module plus cache");
+        assert_eq!(paths, paths_of(&tx, 0, 2));
+        Ok(())
+    }
+
+    /// A path that does not open is ignored. The next module's path is used.
+    #[test]
+    fn stored_chunk_paths_skip_a_damaged_path_and_use_another_source() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-damaged", 4);
+        let tx = tx_of_chunks(&config, 1);
+        let damaged = assigned(&config, 0, 0, "hdd0", 4);
+        let good = assigned(&config, 1, 0, "hdd1", 4);
+        index_tx_on(&damaged, &tx, 0);
+        let mut bad = tx.chunk_proof(TxChunkOffset::from(0)).unwrap().0;
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        remember_data_path(&damaged, PartitionChunkOffset::from(0), &bad);
+        store_slot_paths(&good, &tx, 0);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let damaged = Arc::new(damaged);
+        let good = Arc::new(good);
+
+        let only_bad = make_provider(
+            config.clone(),
+            vec![Arc::clone(&damaged)],
+            create_test_db(&tmp.path().join("bad")),
+        );
+        assert!(
+            only_bad
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+                .is_none(),
+            "a damaged path is a miss"
+        );
+
+        let both = make_provider(
+            config,
+            vec![damaged, good],
+            create_test_db(&tmp.path().join("both")),
+        );
+        let paths = both
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("the second module has the path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// A cache row with the right key and a damaged path is a miss. No module is attached.
+    #[test]
+    fn stored_chunk_paths_ignore_a_damaged_cache_path() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-damaged-cache", 4);
+        let tx = tx_of_chunks(&config, 1);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_paths_without_bodies(&db, &config, &tx, &[0]);
+        damage_cached_path(&db, &config, &tx, 0);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, Vec::new(), db);
+
+        assert!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+                .is_none(),
+            "a damaged cache path is a miss"
+        );
+        Ok(())
+    }
+
+    /// One module path is damaged. The cache has only chunk 0. One lookup
+    /// returns both paths. A stop on the damaged path would drop chunk 1.
+    #[test]
+    fn stored_chunk_paths_keep_a_good_sibling_when_one_module_path_is_damaged() -> eyre::Result<()>
+    {
+        let (tmp, config) = opened_span("stored-paths-damaged-sibling", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 2);
+        index_tx_on(&sm, &tx, 0);
+        let mut bad = tx.chunk_proof(TxChunkOffset::from(0)).unwrap().0;
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        remember_data_path(&sm, PartitionChunkOffset::from(0), &bad);
+        let good = tx.chunk_proof(TxChunkOffset::from(1)).unwrap();
+        remember_data_path(&sm, PartitionChunkOffset::from(1), &good.0);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_paths_without_bodies(&db, &config, &tx, &[0]);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, vec![Arc::new(sm)], db);
+
+        assert_eq!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
+                .expect("chunk 0 comes from the cache and chunk 1 from the module"),
+            paths_of(&tx, 0, 2)
+        );
+        Ok(())
+    }
+
+    /// One hole makes the whole range missing. The chunks that exist still resolve alone.
+    #[test]
+    fn one_missing_chunk_makes_the_stored_path_range_missing() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-hole", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 3);
+        store_paths_at(&sm, &tx, 0, &[0, 2]);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        assert!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 3)?
+                .is_none()
+        );
+        assert_eq!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+                .expect("chunk 0"),
+            paths_of(&tx, 0, 1)
+        );
+        assert_eq!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 2, 3)?
+                .expect("chunk 2"),
+            paths_of(&tx, 2, 3)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stored_chunk_paths_rejects_an_empty_inverted_or_oversized_range() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-bounds", 4);
+        let provider = make_provider(config, Vec::new(), create_test_db(&tmp.path().join("db")));
+        let commitment = DataCommitment(H256::zero());
+        assert!(
+            provider
+                .get_stored_chunk_paths(commitment, 32, 3, 3)
+                .is_err()
+        );
+        assert!(
+            provider
+                .get_stored_chunk_paths(commitment, 32, 4, 3)
+                .is_err()
+        );
+        assert!(
+            provider
+                .get_stored_chunk_paths(commitment, 32, 0, 257)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// 256 is the cap. 257 is refused before a scan. The 256 paths are returned.
+    #[test]
+    fn stored_chunk_paths_accept_256_chunks_and_reject_257() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-cap", 256);
+        let sm = assigned(&config, 0, 0, "hdd0", 256);
+        let tx = tx_of_chunks(&config, 256);
+        store_slot_paths(&sm, &tx, 0);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        assert!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 257)
+                .is_err()
+        );
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 256)?
+            .expect("256 paths");
+        assert_eq!(paths.len(), 256);
+        assert_eq!(paths, paths_of(&tx, 0, 256));
+        Ok(())
+    }
+
+    /// An index error on one module does not hide a path on the next.
+    /// The same error is returned when no module and no cache row has the path.
+    #[test]
+    fn stored_chunk_paths_return_an_index_error_only_when_no_source_has_the_chunk()
+    -> eyre::Result<()> {
+        let _clear = ClearIndexFault;
+        let _clear_page = ClearPageFaults;
+        let (tmp, config) = opened_span("stored-paths-index-error", 4);
+        let tx = tx_of_chunks(&config, 1);
+        let broken = Arc::new(assigned(&config, 0, 0, "hdd0", 4));
+        let good = assigned(&config, 1, 1, "hdd1", 4);
+        store_slot_paths(&good, &tx, 4);
+        let good = Arc::new(good);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+
+        crate::models::storage_module::set_data_root_page_faults([
+            crate::models::storage_module::DataRootPageFault::Fail,
+        ]);
+        let only = make_provider(
+            config.clone(),
+            vec![Arc::clone(&broken)],
+            create_test_db(&tmp.path().join("empty")),
+        );
+        let error = only
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)
+            .expect_err("an index error with no other source is returned");
+        assert!(
+            error.to_string().contains("injected data root index error"),
+            "{error}"
+        );
+
+        crate::models::storage_module::set_data_root_page_faults([
+            crate::models::storage_module::DataRootPageFault::Fail,
+        ]);
+        let both = make_provider(
+            config,
+            vec![broken, good],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let paths = both
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)
+            .expect("a later module is tried after an index error");
+        assert_eq!(paths, Some(paths_of(&tx, 0, 1)));
+        Ok(())
+    }
+
+    struct ClearCacheFault;
+    impl Drop for ClearCacheFault {
+        fn drop(&mut self) {
+            set_cache_read_fault(None);
+        }
+    }
+
+    /// The same data is placed three times. The first placement fills the range,
+    /// so the later placements are not read.
+    #[test]
+    fn stored_chunk_paths_do_not_read_later_placements_after_the_range_is_full() -> eyre::Result<()>
+    {
+        let (tmp, config) = opened_span("stored-paths-later-placements", 8);
+        let sm = Arc::new(assigned(&config, 0, 0, "hdd0", 8));
+        let tx = tx_of_chunks(&config, 1);
+        for start in [0_u64, 2, 4] {
+            store_slot_paths(&sm, &tx, start);
+        }
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let before = sm.index_view_count();
+        let provider = make_provider(
+            config,
+            vec![Arc::clone(&sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("the first placement has the path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        assert_eq!(
+            sm.index_view_count() - before,
+            1,
+            "a full range stops before the other placements"
+        );
+        Ok(())
+    }
+
+    /// Ten thousand copies share one commitment. The first holds the path.
+    ///
+    /// The scan reads the next key and defers its value. One page is 32 rows.
+    /// The first page reads 32 values. It reads key 33 but does not count that row.
+    #[test]
+    fn slow_stored_chunk_paths_read_few_placement_rows_when_the_first_of_ten_thousand_copies_is_enough()
+    -> eyre::Result<()> {
+        const COPIES: u32 = 10_000;
+        let (tmp, config) = opened_span("stored-paths-many-copies", u64::from(COPIES));
+        let sm = assigned(&config, 0, 0, "hdd0", COPIES);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 0);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            1..COPIES,
+        )?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("the first copy has the path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        assert_eq!(
+            rows,
+            u64::try_from(super::PLACEMENT_ROW_PAGE).expect("page size"),
+            "the first copy fills the range, but {rows} placement rows were read"
+        );
+        Ok(())
+    }
+
+    /// Copies with no path. The search must stop, not scan them all.
+    /// This node does not finish the range.
+    ///
+    /// One pathless copy is a finished search: the chunk is missing.
+    #[test]
+    fn stored_chunk_paths_stop_when_placement_rows_exceed_the_search_bound() -> eyre::Result<()> {
+        const COPIES: u32 = 200;
+        let (tmp, config) = opened_span("stored-paths-unbounded-miss", u64::from(COPIES));
+        let sm = assigned(&config, 0, 0, "hdd0", COPIES);
+        let tx = tx_of_chunks(&config, 1);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..COPIES,
+        )?;
+        let provider = make_provider(
+            config.clone(),
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        assert_eq!(
+            rows,
+            u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT),
+            "a stopped search reads the row cap, but {rows} placement rows were read"
+        );
+        let error = result.expect_err("a stopped search is not served by this node");
+        assert!(
+            error.to_string().contains(
+                "the placement search stopped before it finished; this node cannot serve this range now, try another node"
+            ),
+            "{error}"
+        );
+
+        let one = assigned(&config, 1, 1, "hdd1", COPIES);
+        let (_, one_sub) = one.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        one_sub.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..1,
+        )?;
+        let one_provider = make_provider(
+            config,
+            vec![Arc::new(one)],
+            create_test_db(&tmp.path().join("one")),
+        );
+        assert!(
+            one_provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+                .is_none(),
+            "one pathless copy is a finished search"
+        );
+        Ok(())
+    }
+
+    /// The cap is 64 rows. A malformed row counts toward that cap. The path
+    /// on row 64 is inside the cap. The path on row 65 is past it, so the
+    /// search stops. A shorter request can still fail.
+    #[test]
+    fn stored_chunk_paths_include_the_path_on_the_last_row_of_the_cap() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-row-64", 64);
+        let sm = assigned(&config, 0, 0, "hdd0", 64);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 63);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..63,
+        )?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("row 64 is inside the placement cap");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// Row 65 is the first row past the cap. The search stops before it.
+    #[test]
+    fn stored_chunk_paths_stop_before_the_path_on_row_65() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-row-65", 65);
+        let sm = assigned(&config, 0, 0, "hdd0", 65);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 64);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..64,
+        )?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let error = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)
+            .expect_err("row 65 is past the placement cap");
+        assert!(
+            error.to_string().contains(
+                "the placement search stopped before it finished; this node cannot serve this range now, try another node"
+            ),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    /// A bad placement value does not drop the good row already read.
+    #[test]
+    fn stored_chunk_paths_keep_a_good_row_when_the_next_value_is_malformed() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-bad-value", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 0);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule
+            .db
+            .insert_raw_data_root_value(&commitment, 1, &[0_u8; 4])?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("the good placement still has the path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// A value that does not decode still counts toward the cap.
+    /// More than 64 bad values, then one good row: the search stops
+    /// before that good row.
+    #[test]
+    fn stored_chunk_paths_charge_a_bad_placement_value_against_the_cap() -> eyre::Result<()> {
+        const BAD: u32 = 65;
+        let chunks = u64::from(BAD) + 1;
+        let (tmp, config) = opened_span("stored-paths-bad-cap", chunks);
+        let sm = assigned(
+            &config,
+            0,
+            0,
+            "hdd0",
+            u32::try_from(chunks).expect("chunk count"),
+        );
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, u64::from(BAD));
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        for start in 0..BAD {
+            submodule
+                .db
+                .insert_raw_data_root_value(&commitment, start, &[0_u8; 4])?;
+        }
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        let stopped = result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some()
+        });
+        assert!(
+            stopped && rows == u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT),
+            "bad values must stop the search at the cap; rows={rows}, served={}",
+            result.is_ok()
+        );
+        Ok(())
+    }
+
+    /// A key that does not decode still costs a budget slot. Its value is not read.
+    /// Enough bad keys stop the search before a later good row.
+    #[test]
+    fn stored_chunk_paths_charge_a_malformed_placement_key_against_the_cap() -> eyre::Result<()> {
+        const BAD_KEYS: u32 = 80;
+        let (tmp, config) = opened_span("stored-paths-bad-key", u64::from(BAD_KEYS) + 1);
+        let sm = assigned(&config, 0, 0, "hdd0", BAD_KEYS + 1);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, u64::from(BAD_KEYS));
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        for index in 0..BAD_KEYS {
+            let mut key = commitment.0.0.to_vec();
+            key.extend_from_slice(&index.to_be_bytes());
+            key.push(0xff);
+            submodule.db.insert_raw_data_root_key(&key, &[0_u8; 4])?;
+        }
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let _ = super::take_placement_rows_charged();
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        let charged = super::take_placement_rows_charged();
+        let stopped = result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some()
+        });
+        assert!(
+            stopped && rows == 0 && charged == u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT),
+            "a malformed key counts against the cap and its value is not read; rows={rows}, charged={charged}, served={}",
+            result.is_ok()
+        );
+        Ok(())
+    }
+
+    /// 32 malformed keys, then one valid placement. The path is inside the cap.
+    #[test]
+    fn stored_chunk_paths_serve_a_path_after_thirty_two_malformed_keys() -> eyre::Result<()> {
+        const BAD_KEYS: u32 = 32;
+        let (tmp, config) = opened_span("stored-paths-32-bad-keys", u64::from(BAD_KEYS) + 1);
+        let sm = assigned(&config, 0, 0, "hdd0", BAD_KEYS + 1);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, u64::from(BAD_KEYS));
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        for index in 0..BAD_KEYS {
+            submodule.db.insert_raw_data_root_key(
+                &malformed_placement_key(&commitment, index),
+                &[0_u8; 4],
+            )?;
+        }
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = super::take_placement_rows_charged();
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let charged = super::take_placement_rows_charged();
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        assert_eq!(
+            charged,
+            u64::from(BAD_KEYS) + 1,
+            "32 malformed keys and the valid row are charged; charged={charged}"
+        );
+        assert_eq!(rows, 1, "only the valid value is read; rows={rows}");
+        assert_eq!(
+            result
+                .expect("the path after 32 malformed keys is served")
+                .as_deref(),
+            Some(paths_of(&tx, 0, 1).as_slice())
+        );
+        Ok(())
+    }
+
+    /// 64 malformed keys, then one valid placement. The cap stops before that row.
+    #[test]
+    fn stored_chunk_paths_stop_after_sixty_four_malformed_keys() -> eyre::Result<()> {
+        const BAD_KEYS: u32 = 64;
+        let (tmp, config) = opened_span("stored-paths-64-bad-keys", u64::from(BAD_KEYS) + 1);
+        let sm = assigned(&config, 0, 0, "hdd0", BAD_KEYS + 1);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, u64::from(BAD_KEYS));
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        for index in 0..BAD_KEYS {
+            submodule.db.insert_raw_data_root_key(
+                &malformed_placement_key(&commitment, index),
+                &[0_u8; 4],
+            )?;
+        }
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = super::take_placement_rows_charged();
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let charged = super::take_placement_rows_charged();
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        let stopped = result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some()
+        });
+        assert!(
+            stopped && charged == u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT) && rows == 0,
+            "64 malformed keys stop the search before the valid row; charged={charged}, rows={rows}, served={}",
+            result.is_ok()
+        );
+        Ok(())
+    }
+
+    /// One page of `(rows charged, tx starts)`. The cursor is the page's own
+    /// resume value, passed back with nothing added.
+    fn placement_page_charges(
+        db: &irys_database::submodule::store::SubmoduleIndex,
+        commitment: DataCommitment,
+    ) -> Vec<(u32, Vec<i32>)> {
+        let mut after: Option<Vec<u8>> = None;
+        let mut pages = Vec::new();
+        for _ in 0..6 {
+            let page = db
+                .data_root_info_page(commitment, after.as_deref(), super::PLACEMENT_ROW_PAGE)
+                .expect("placement page");
+            let starts = page.rows.iter().map(|info| info.start_offset.0).collect();
+            let more = page.more;
+            pages.push((page.data_root_rows_read, starts));
+            if !more {
+                return pages;
+            }
+            after = page.resume_key;
+            assert!(
+                after.is_some(),
+                "a page with more rows resumes at the first unread key; pages={pages:?}"
+            );
+        }
+        panic!("placement pages did not end: {pages:?}");
+    }
+
+    fn malformed_placement_key(commitment: &DataCommitment, start: u32) -> Vec<u8> {
+        let mut key = commitment.0.0.to_vec();
+        key.extend_from_slice(&start.to_be_bytes());
+        key.push(0xff);
+        key
+    }
+
+    /// Starts 0–30, a malformed key built from start 31, then 32–63.
+    /// The only path is at 63. Each index row is charged once, so the path is served.
+    #[test]
+    fn stored_chunk_paths_charge_a_malformed_key_between_valid_keys_once() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-malformed-between", 64);
+        let sm = assigned(&config, 0, 0, "hdd0", 64);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 63);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..31,
+        )?;
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            32..63,
+        )?;
+        let malformed = malformed_placement_key(&commitment, 31);
+        submodule
+            .db
+            .insert_raw_data_root_key(&malformed, &[0_u8; 4])?;
+        let pages = placement_page_charges(&submodule.db, commitment);
+        let charged: u32 = pages.iter().map(|(rows, _)| rows).sum();
+        assert_eq!(
+            pages.len(),
+            2,
+            "the malformed key is charged on the first page only; pages={pages:?}"
+        );
+        assert_eq!(
+            pages[0].0, 32,
+            "page 1 charges 31 valid rows and the malformed key; {pages:?}"
+        );
+        assert_eq!(
+            pages[0].1,
+            (0..31).collect::<Vec<_>>(),
+            "page 1 decodes starts 0–30; {pages:?}"
+        );
+        assert_eq!(
+            pages[1].0, 32,
+            "page 2 charges starts 32–63 once; {pages:?}"
+        );
+        assert_eq!(
+            pages[1].1,
+            (32..64).collect::<Vec<_>>(),
+            "page 2 includes the path at 63; {pages:?}"
+        );
+        assert_eq!(
+            charged, 64,
+            "64 index rows, each charged once; pages={pages:?}"
+        );
+
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        assert_eq!(rows, 63, "the malformed key's value is not copied");
+        assert_eq!(
+            result.expect("the path at 63 is served").as_deref(),
+            Some(paths_of(&tx, 0, 1).as_slice())
+        );
+        Ok(())
+    }
+
+    /// Same index, plus a valid start 31. The malformed key is the look-ahead
+    /// of the first page, so the next page must charge it. The path at 63 is
+    /// then past the 64-row cap.
+    #[test]
+    fn stored_chunk_paths_charge_a_malformed_lookahead_key() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-malformed-lookahead", 65);
+        let sm = assigned(&config, 0, 0, "hdd0", 65);
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, 63);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..63,
+        )?;
+        let malformed = malformed_placement_key(&commitment, 31);
+        submodule
+            .db
+            .insert_raw_data_root_key(&malformed, &[0_u8; 4])?;
+        let pages = placement_page_charges(&submodule.db, commitment);
+        let charged: u32 = pages.iter().map(|(rows, _)| rows).sum();
+        assert_eq!(
+            pages.len(),
+            3,
+            "the malformed look-ahead is charged; pages={pages:?}"
+        );
+        assert_eq!(pages[0].0, 32, "{pages:?}");
+        assert_eq!(pages[0].1, (0..32).collect::<Vec<_>>(), "{pages:?}");
+        assert_eq!(
+            pages[1].0, 32,
+            "page 2 charges the malformed key and starts 32–62; {pages:?}"
+        );
+        assert_eq!(pages[1].1, (32..63).collect::<Vec<_>>(), "{pages:?}");
+        assert_eq!(pages[2].0, 1, "{pages:?}");
+        assert_eq!(pages[2].1, vec![63], "{pages:?}");
+        assert_eq!(
+            charged, 65,
+            "the malformed key is one of the 65 charges; pages={pages:?}"
+        );
+
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = irys_database::submodule::take_data_root_rows_read();
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        let stopped = result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some()
+        });
+        assert!(
+            stopped && rows == 63,
+            "charging the malformed look-ahead stops before start 63; rows={rows}, served={}",
+            result.is_ok()
+        );
+        Ok(())
+    }
+
+    struct ClearPageFaults;
+    impl Drop for ClearPageFaults {
+        fn drop(&mut self) {
+            crate::models::storage_module::set_data_root_page_faults([]);
+        }
+    }
+
+    /// The first read fails. The next page holds one path the request needs
+    /// and then fails. The following submodule holds the other path. The
+    /// three rows on that partial page leave 61 of the 64 slots, so the
+    /// index row after the second path is not read.
+    #[test]
+    fn stored_chunk_paths_read_the_next_submodule_after_an_index_error() -> eyre::Result<()> {
+        let _clear = ClearPageFaults;
+        let (tmp, config) = opened_span("stored-paths-submodule-fault", 200);
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                slot_index: Some(0),
+                partition_hash: H256::repeat_byte(1),
+                ..PartitionAssignment::default()
+            }),
+            submodules: vec![
+                (partition_chunk_offset_ie!(0, 50), "sub0".into()),
+                (partition_chunk_offset_ie!(50, 100), "sub1".into()),
+                (partition_chunk_offset_ie!(100, 200), "sub2".into()),
+            ],
+        };
+        let sm = StorageModule::new(&info, &config)?;
+        let tx = tx_of_chunks(&config, 2);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        // Chunk 0 is only on the partial page. Two pathless rows share that page.
+        store_paths_at(&sm, &tx, 50, &[0]);
+        let (_, partial) = sm.get_submodule_for_offset(PartitionChunkOffset::from(50))?;
+        partial.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..2,
+        )?;
+        // Chunk 1 is the 61st row of the next submodule. One more row sits past the cap.
+        store_paths_at(&sm, &tx, 100, &[1]);
+        let (_, next) = sm.get_submodule_for_offset(PartitionChunkOffset::from(100))?;
+        // Skip start 50: that tx start is the partial page's chunk-0 path.
+        next.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..50,
+        )?;
+        next.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            51..61,
+        )?;
+        next.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            101..102,
+        )?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        crate::models::storage_module::set_data_root_page_faults([
+            crate::models::storage_module::DataRootPageFault::Fail,
+            crate::models::storage_module::DataRootPageFault::ErrorAfterRows,
+        ]);
+        let _ = irys_database::submodule::take_data_root_rows_read();
+
+        let result = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2);
+        let rows = irys_database::submodule::take_data_root_rows_read();
+        assert_eq!(
+            rows, 64,
+            "three earlier reads leave 61 of 64 slots; the following index row is not read"
+        );
+        assert_eq!(
+            result.expect("both submodule paths are served").as_deref(),
+            Some(paths_of(&tx, 0, 2).as_slice())
+        );
+        Ok(())
+    }
+
+    /// A stopped search with more than 16 missing paths is not served by
+    /// this node, and it does not read the cache. A finished search with
+    /// more than 16 missing paths stays a shorter-range refusal.
+    #[test]
+    fn stored_chunk_paths_report_a_stopped_search_before_the_cache_cap() -> eyre::Result<()> {
+        const CHUNKS: usize = 17;
+        let (tmp, config) = opened_span("stored-paths-stopped-before-cache", 200);
+        let sm = assigned(&config, 0, 0, "hdd0", 200);
+        let tx = tx_of_chunks(&config, CHUNKS);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..200,
+        )?;
+        let provider = make_provider(
+            config.clone(),
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+        let _ = super::take_cache_path_rows_read();
+
+        let error = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, CHUNKS as u32)
+            .expect_err("the search stopped with holes");
+        assert!(
+            error.to_string().contains(
+                "the placement search stopped before it finished; this node cannot serve this range now, try another node"
+            ),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("shorter range"), "{error}");
+        assert_eq!(super::take_cache_path_rows_read(), 0);
+
+        let finished = assigned(&config, 1, 1, "hdd1", 200);
+        let (_, finished_sub) = finished.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        finished_sub.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..1,
+        )?;
+        let finished_provider = make_provider(
+            config,
+            vec![Arc::new(finished)],
+            create_test_db(&tmp.path().join("finished")),
+        );
+        let finished_error = finished_provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, CHUNKS as u32)
+            .expect_err("a finished search still refuses the cache cap");
+        assert!(
+            finished_error.to_string().contains("shorter range"),
+            "{finished_error}"
+        );
+        Ok(())
+    }
+
+    /// One blocked slot and 16 missing slots, and the placement search stopped.
+    /// The result is the stopped search. The cache is not read.
+    #[test]
+    fn stored_chunk_paths_report_a_stopped_search_with_one_blocked_slot() -> eyre::Result<()> {
+        const CHUNKS: u32 = 17;
+        let (tmp, config) = opened_span("stored-paths-stopped-blocked", 200);
+        let tx = tx_of_chunks(&config, usize::try_from(CHUNKS).expect("chunk count"));
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let blocked = assigned(&config, 0, 0, "hdd0", 200);
+        index_tx_on(&blocked, &tx, 0);
+        let (_, blocked_sub) = blocked.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        blocked_sub
+            .db
+            .write_raw_data_paths([(PartitionChunkOffset::from(0), vec![1, 0])])?;
+        let heavy = assigned(&config, 1, 1, "hdd1", 200);
+        let (_, heavy_sub) = heavy.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        heavy_sub.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..80,
+        )?;
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_bodies(&db, &config, &tx);
+        let provider = make_provider(config, vec![Arc::new(blocked), Arc::new(heavy)], db);
+        let _ = super::take_cache_path_rows_read();
+
+        let error = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, CHUNKS)
+            .expect_err("the search stopped with one blocked slot and 16 holes");
+        assert!(
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some(),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("shorter range"), "{error}");
+        assert_eq!(super::take_cache_path_rows_read(), 0);
+        Ok(())
+    }
+
+    /// One chunk. The cache is empty. Rows 1–32 are malformed keys. Row 33 has
+    /// a corrupt offset record. Rows 34–64 have no path. Row 65 has the path.
+    /// The scan stops at 64. The result is the stopped search, which the route
+    /// returns as 503. The same index serves the path when the cache has it.
+    #[test]
+    fn stored_chunk_paths_stopped_with_a_blocked_slot_returns_incomplete() -> eyre::Result<()> {
+        const BAD_KEYS: u32 = 32;
+        const CORRUPT_START: u32 = 32;
+        const PATH_START: u32 = 64;
+        let chunks = u64::from(PATH_START) + 1;
+        let (tmp, config) = opened_span("stored-paths-stopped-blocked-row", chunks);
+        let sm = Arc::new(assigned(
+            &config,
+            0,
+            0,
+            "hdd0",
+            u32::try_from(chunks).expect("chunk count"),
+        ));
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, u64::from(PATH_START));
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        for index in 0..BAD_KEYS {
+            submodule.db.insert_raw_data_root_key(
+                &malformed_placement_key(&commitment, index),
+                &[0_u8; 4],
+            )?;
+        }
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            CORRUPT_START..CORRUPT_START + 1,
+        )?;
+        submodule
+            .db
+            .write_raw_data_paths([(PartitionChunkOffset::from(CORRUPT_START), vec![1, 0])])?;
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            CORRUPT_START + 1..PATH_START,
+        )?;
+        let empty = make_provider(
+            config.clone(),
+            vec![Arc::clone(&sm)],
+            create_test_db(&tmp.path().join("empty")),
+        );
+        let _ = super::take_placement_rows_charged();
+
+        let error = empty
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)
+            .expect_err("a stopped search with a blocked slot is not a read error");
+        let charged = super::take_placement_rows_charged();
+        assert_eq!(charged, u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT));
+        assert!(
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some(),
+            "{error}"
+        );
+
+        let cached_db = create_test_db(&tmp.path().join("cached"));
+        cache_paths_without_bodies(&cached_db, &config, &tx, &[0]);
+        let cached = make_provider(config, vec![Arc::clone(&sm)], cached_db);
+        let paths = cached
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("the cache fills the path after the scan stops");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// The scan finishes. One offset record does not decode. The cache is empty.
+    /// The result is that read error, which the route returns as 500.
+    #[test]
+    fn stored_chunk_paths_finished_read_error_is_not_an_incomplete_search() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-finished-bad-offset", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 1);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..1,
+        )?;
+        submodule
+            .db
+            .write_raw_data_paths([(PartitionChunkOffset::from(0), vec![1, 0])])?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("empty")),
+        );
+
+        let error = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)
+            .expect_err("a finished search returns the offset read error");
+        assert!(
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_none(),
+            "{error}"
+        );
+        assert!(
+            error
+                .downcast_ref::<super::CachedChunkReceiptLimit>()
+                .is_none(),
+            "{error}"
+        );
+        assert!(error.to_string().contains("offset row"), "{error}");
+        Ok(())
+    }
+
+    /// The first placement is indexed and has no path. A later placement serves it.
+    #[test]
+    fn stored_chunk_paths_use_a_later_placement_when_the_first_has_no_path() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-empty-placement", 8);
+        let sm = assigned(&config, 0, 0, "hdd0", 8);
+        let tx = tx_of_chunks(&config, 1);
+        index_tx_on(&sm, &tx, 0);
+        store_slot_paths(&sm, &tx, 2);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("the later placement has the path");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// One range crosses the boundary between two submodules of one module.
+    #[test]
+    fn stored_chunk_paths_span_two_submodules() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-two-submodules", 4);
+        let info = StorageModuleInfo {
+            id: 0,
+            partition_assignment: Some(PartitionAssignment {
+                slot_index: Some(0),
+                partition_hash: H256::repeat_byte(1),
+                ..PartitionAssignment::default()
+            }),
+            submodules: vec![
+                (partition_chunk_offset_ie!(0, 2), "sub0".into()),
+                (partition_chunk_offset_ie!(2, 4), "sub1".into()),
+            ],
+        };
+        let sm = Arc::new(StorageModule::new(&info, &config)?);
+        let tx = tx_of_chunks(&config, 4);
+        store_slot_paths(&sm, &tx, 0);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let before = sm.index_view_count();
+        let provider = make_provider(
+            config,
+            vec![Arc::clone(&sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 4)?
+            .expect("both submodules");
+        assert_eq!(paths, paths_of(&tx, 0, 4));
+        assert_eq!(
+            sm.index_view_count() - before,
+            2,
+            "one view per submodule, including a duplicate start"
+        );
+        Ok(())
+    }
+
+    /// Offset 0 has a bad format byte. Offset 1 is valid. The cache holds path 0.
+    ///
+    /// One bad row must not hide the valid neighbour.
+    #[test]
+    fn stored_chunk_paths_return_the_valid_offset_when_its_neighbour_row_is_corrupt()
+    -> eyre::Result<()> {
+        use irys_database::submodule::{SubmoduleStore as _, encode_offset_meta};
+
+        let (tmp, config) = opened_span("stored-paths-bad-neighbour", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 2);
+        store_slot_paths(&sm, &tx, 0);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let meta = submodule
+            .db
+            .view(|tx| tx.get_offset_meta(PartitionChunkOffset::from(0)))?
+            .expect("offset 0 has a path row");
+        let mut bytes = encode_offset_meta(&meta)?;
+        *bytes.last_mut().expect("format byte") = 0;
+        submodule
+            .db
+            .write_raw_data_paths([(PartitionChunkOffset::from(0), bytes)])?;
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_paths_without_bodies(&db, &config, &tx, &[0]);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, vec![Arc::new(sm)], db);
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
+            .expect("path 0 from the cache and path 1 from the module");
+        assert_eq!(paths, paths_of(&tx, 0, 2));
+        Ok(())
+    }
+
+    /// A cache row that still holds the chunk body yields the path. The body is not used.
+    #[test]
+    fn stored_chunk_path_comes_from_a_cache_row_that_has_a_body() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-cache-body", 4);
+        let tx = tx_of_chunks(&config, 2);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_chunks(&db, &config, &tx, &tx.data_chunks()?);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, Vec::new(), db);
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
+            .expect("cache row with a body");
+        assert_eq!(paths, paths_of(&tx, 0, 2));
+        Ok(())
+    }
+
+    /// The last chunk is shorter than the chunk size. Its path is still returned.
+    #[test]
+    fn stored_chunk_paths_include_a_partial_last_chunk() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-partial", 4);
+        let chunk = config.consensus.chunk_size as usize;
+        let tx = signed_tx(&config, patterned_bytes(9, chunk + chunk / 2));
+        assert_eq!(tx.data_chunks()?.len(), 2);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        store_slot_paths(&sm, &tx, 0);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("db")),
+        );
+
+        assert_eq!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?
+                .expect("both chunks"),
+            paths_of(&tx, 0, 2)
+        );
+        assert_eq!(
+            provider
+                .get_stored_chunk_paths(commitment, tx.header.data_size, 1, 2)?
+                .expect("partial last chunk"),
+            paths_of(&tx, 1, 2)
+        );
+        Ok(())
+    }
+
+    /// Chunk 0's cache read fails. Chunk 1 is absent. The range is missing.
+    #[test]
+    fn a_clean_miss_is_missing_even_when_another_chunk_errors() -> eyre::Result<()> {
+        let _clear = ClearCacheFault;
+        let (tmp, config) = opened_span("stored-paths-clean-miss", 4);
+        let tx = tx_of_chunks(&config, 2);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, Vec::new(), create_test_db(&tmp.path().join("db")));
+        set_cache_read_fault(Some(0));
+
+        let paths = provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 2)?;
+        assert!(
+            paths.is_none(),
+            "a clean miss is missing even when another chunk's read failed"
+        );
+        Ok(())
+    }
+
+    fn cache_bodies(db: &DatabaseProvider, config: &Config, tx: &DataTransaction) {
+        cache_chunks(db, config, tx, &tx.data_chunks().expect("chunks"));
+    }
+
+    fn assert_paths_verify(
+        geometry: &irys_types::data_tree::Geometry,
+        commitment: DataCommitment,
+        data_size: u64,
+        start: u32,
+        paths: &[Vec<u8>],
+    ) {
+        for (index, path) in paths.iter().enumerate() {
+            let offset = start + u32::try_from(index).expect("index fits");
+            verify_data_chunk_path(
+                geometry,
+                commitment,
+                data_size,
+                TxChunkOffset::from(offset),
+                path,
+            )
+            .unwrap_or_else(|error| panic!("chunk {offset} path does not verify: {error}"));
+        }
+    }
+
+    /// 17 chunks are only in the cache. The lookup refuses them and does not
+    /// decode a cache row.
+    #[test]
+    fn stored_chunk_paths_refuse_seventeen_cached_chunks_without_reading_a_row() -> eyre::Result<()>
+    {
+        let (tmp, config) = opened_span("stored-paths-cache-cap", 32);
+        let tx = tx_of_chunks(&config, 17);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_bodies(&db, &config, &tx);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, Vec::new(), db);
+        let _ = take_cache_path_rows_read();
+
+        let error = match provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 17) {
+            Err(error) => error,
+            Ok(paths) => panic!(
+                "17 cached chunks were served ({})",
+                paths.map(|paths| paths.len()).unwrap_or(0)
+            ),
+        };
+        assert_eq!(
+            error.to_string(),
+            "a request can read at most 16 chunks from the chunk cache; ask for a shorter range"
+        );
+        assert_eq!(take_cache_path_rows_read(), 0, "the cache was read");
+        Ok(())
+    }
+
+    /// 17 chunks failed in the module and their paths are in the cache.
+    /// The lookup refuses them and does not decode a cache row.
+    #[test]
+    fn stored_chunk_paths_refuse_seventeen_blocked_slots_without_reading_the_cache()
+    -> eyre::Result<()> {
+        let _clear = ClearIndexFault;
+        let _clear_page = ClearPageFaults;
+        let (tmp, config) = opened_span("stored-paths-blocked-cap", 32);
+        let tx = tx_of_chunks(&config, 17);
+        let sm = assigned(&config, 0, 0, "hdd0", 32);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_bodies(&db, &config, &tx);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        let provider = make_provider(config, vec![Arc::new(sm)], db);
+        crate::models::storage_module::set_data_root_page_faults([
+            crate::models::storage_module::DataRootPageFault::Fail,
+        ]);
+        let _ = take_cache_path_rows_read();
+
+        let error = match provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 17) {
+            Err(error) => error,
+            Ok(paths) => panic!(
+                "17 blocked chunks were served ({})",
+                paths.map(|paths| paths.len()).unwrap_or(0)
+            ),
+        };
+        assert_eq!(
+            error.to_string(),
+            "a request can read at most 16 chunks from the chunk cache; ask for a shorter range"
+        );
+        assert_eq!(take_cache_path_rows_read(), 0, "the cache was read");
+        Ok(())
+    }
+
+    /// 16 chunks are only in the cache. Their paths are returned and each one verifies.
+    #[test]
+    fn stored_chunk_paths_return_sixteen_cached_chunks_that_verify() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-cache-16", 32);
+        let tx = tx_of_chunks(&config, 16);
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_bodies(&db, &config, &tx);
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        let provider = make_provider(config, Vec::new(), db);
+        let _ = take_cache_path_rows_read();
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 16)?
+            .expect("16 cache paths");
+        assert_eq!(paths, paths_of(&tx, 0, 16));
+        assert_paths_verify(&geometry, commitment, tx.header.data_size, 0, &paths);
+        assert_eq!(take_cache_path_rows_read(), 16);
+        Ok(())
+    }
+
+    /// 20 chunks are in a module and 16 are only in the cache. The range is served.
+    #[test]
+    fn stored_chunk_paths_serve_a_module_range_with_sixteen_cached_chunks() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-module-and-cache-cap", 36);
+        let tx = tx_of_chunks(&config, 36);
+        let sm = assigned(&config, 0, 0, "hdd0", 36);
+        store_paths_at(&sm, &tx, 0, &(0..20).collect::<Vec<_>>());
+        let db = create_test_db(&tmp.path().join("db"));
+        cache_bodies_at(&db, &config, &tx, 20, 36);
+        let geometry = config.data_tree_geometry();
+        let commitment = tx.header.data_commitment(&geometry);
+        let provider = make_provider(config, vec![Arc::new(sm)], db);
+        let _ = take_cache_path_rows_read();
+
+        let paths = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 36)?
+            .expect("module paths plus 16 cache paths");
+        assert_eq!(paths, paths_of(&tx, 0, 36));
+        assert_paths_verify(&geometry, commitment, tx.header.data_size, 0, &paths);
+        assert_eq!(take_cache_path_rows_read(), 16);
+        Ok(())
+    }
+
+    fn cache_bodies_at(
+        db: &DatabaseProvider,
+        config: &Config,
+        tx: &DataTransaction,
+        start: u32,
+        end: u32,
+    ) {
+        let chunks: Vec<_> = tx
+            .data_chunks()
+            .expect("chunks")
+            .into_iter()
+            .filter(|chunk| {
+                chunk.tx_offset >= TxChunkOffset::from(start)
+                    && chunk.tx_offset < TxChunkOffset::from(end)
+            })
+            .collect();
+        cache_chunks(db, config, tx, &chunks);
     }
 }

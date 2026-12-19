@@ -28,12 +28,14 @@ use crate::types::{
 /// Open the chunk root of one chunk with no chunk bytes (spec §5).
 ///
 /// Returns the `R_c` committed at `chunk_index` under an anchored commitment
-/// (spec §6). It does not prove that anyone holds the bytes. For a fixed honest
-/// root and geometry, checking the claimed last chunk guarantees the chunk
-/// count. Another path may leave the count ambiguous: chunk 0 with one right
-/// sibling fixes the count at two, and the same chunk with two right siblings
-/// fits both three and four. This check does not prove the exact size. Checking
-/// the claimed last data segment is sufficient to prove the size (spec §6).
+/// (spec §6). It does not prove that anyone holds the bytes. A path with no
+/// bytes is not a size proof (spec §9). For a fixed honest root and geometry,
+/// checking the claimed last chunk guarantees the chunk count, and not the
+/// exact size: every size with that count has the same path. Another path may
+/// leave the count ambiguous: chunk 0 with one right sibling fixes the count
+/// at two, and the same chunk with two right siblings fits both three and
+/// four. Checking the claimed last data segment is sufficient to prove the
+/// size (spec §6).
 ///
 /// `c` is `chunk_index`: the index the caller asks for, never one read from the
 /// path.
@@ -396,13 +398,14 @@ pub fn verify_chunk_root_range(
     data_size: u64,
     first_chunk: u32,
     chunk_count: u32,
-    part: &DataPath,
+    part: impl AsRef<[u8]>,
 ) -> Result<Vec<NodeHash>, VerifyError> {
     let range = ChunkRange::new(geometry, data_size, first_chunk, chunk_count)?;
-    open_chunk_root_range(geometry, commitment, data_size, range, part)
+    // Length is checked on the borrowed bytes before any root allocation.
+    open_chunk_root_range(geometry, commitment, data_size, range, part.as_ref())
 }
 
-fn open_chunk_root_range(
+pub(crate) fn open_chunk_root_range(
     geometry: &Geometry,
     commitment: &DataCommitment,
     data_size: u64,

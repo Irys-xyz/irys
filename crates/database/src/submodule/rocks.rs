@@ -1038,6 +1038,14 @@ pub fn check_rocks_index_opens(path: &Path) -> eyre::Result<()> {
     Ok(())
 }
 
+/// One step of a data-root prefix page. The value is read only for `Read`.
+enum PageStep {
+    Stop,
+    Malformed,
+    Full,
+    Read,
+}
+
 impl RocksSubmoduleStore {
     pub fn open(path: impl AsRef<Path>) -> eyre::Result<Self> {
         Self::open_inner(path, RocksTuning::baseline(), true, false, None, true, None)
@@ -1290,6 +1298,204 @@ impl RocksSubmoduleStore {
                 .write_opt(batch, &write_opts(false, false))
                 .wrap_err("write raw offset rows")?;
         }
+        Ok(())
+    }
+
+    /// One page of data-commitment rows, in key order.
+    ///
+    /// `after` is the first key this page reads. `None` starts at the first
+    /// row for `commitment`. At most `limit` rows are charged. The key is
+    /// checked before the value is read. A further key sets `more` and its
+    /// value is left for the next page. `resume_key` is that first unread
+    /// key whenever more rows exist, including a page of only undecodable
+    /// keys. A key or a value that does not decode still counts toward
+    /// `limit` and `data_root_rows_read`. A value is decoded from the
+    /// borrowed slice. An iterator error returns the rows already decoded.
+    pub(crate) fn data_root_info_page(
+        &self,
+        commitment: &DataCommitment,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> eyre::Result<super::store::DataRootInfoPage> {
+        let limit = limit.max(1);
+        let handle = cf_handle(&self.db, Cf::DataRoots)?;
+        let mut opts = ReadOptions::default();
+        opts.set_prefix_same_as_start(true);
+        let prefix = commitment.0.0;
+        let start: &[u8] = after.unwrap_or(&prefix);
+        // A cursor from another commitment, or one shorter than the prefix,
+        // would seek outside this commitment's rows and end the scan early.
+        eyre::ensure!(
+            start.starts_with(&prefix),
+            "data root page cursor is not a key of this data commitment"
+        );
+        let snap = self.db.snapshot();
+        let mut iter = snap.raw_iterator_cf_opt(&handle, opts);
+        iter.seek(start);
+        let mut rows = Vec::new();
+        let mut data_root_rows_read = 0_usize;
+        let finish = |rows: Vec<DataRootInfo>,
+                      resume_key: Option<Vec<u8>>,
+                      more: bool,
+                      error: Option<eyre::Report>,
+                      data_root_rows_read: usize| {
+            super::store::DataRootInfoPage {
+                rows,
+                resume_key,
+                more,
+                error,
+                data_root_rows_read: super::store::data_root_rows_read_count(data_root_rows_read),
+            }
+        };
+        loop {
+            if let Err(error) = iter.status() {
+                return Ok(finish(
+                    rows,
+                    None,
+                    false,
+                    Some(eyre::eyre!("scan data-root placements: {error}")),
+                    data_root_rows_read,
+                ));
+            }
+            // Key shape and the budget are decided before `value()`, so a
+            // look-ahead key and a malformed key do not read a value.
+            let step = if let Some(key) = iter.key() {
+                if key.len() < 32 || key[..32] != prefix {
+                    PageStep::Stop
+                } else {
+                    match records::decode_data_root_key(key) {
+                        Err(_) => PageStep::Malformed,
+                        Ok((found, _)) if found != *commitment => PageStep::Stop,
+                        Ok((_, _)) if data_root_rows_read == limit => PageStep::Full,
+                        Ok((_, _)) => PageStep::Read,
+                    }
+                }
+            } else {
+                PageStep::Stop
+            };
+            match step {
+                PageStep::Stop => break,
+                PageStep::Malformed => {
+                    if data_root_rows_read == limit {
+                        let resume_key = iter.key().map(<[u8]>::to_vec);
+                        return Ok(finish(rows, resume_key, true, None, data_root_rows_read));
+                    }
+                    data_root_rows_read += 1;
+                    iter.next();
+                }
+                PageStep::Full => {
+                    let resume_key = iter.key().map(<[u8]>::to_vec);
+                    return Ok(finish(rows, resume_key, true, None, data_root_rows_read));
+                }
+                PageStep::Read => {
+                    let decoded = {
+                        let Some(value) = iter.value() else {
+                            let error = match iter.status() {
+                                Err(error) => eyre::eyre!("scan data-root placements: {error}"),
+                                Ok(()) => eyre::eyre!("scan data-root placements: missing value"),
+                            };
+                            return Ok(finish(rows, None, false, Some(error), data_root_rows_read));
+                        };
+                        // Count the read, not the decode. A bad value still costs a read.
+                        #[cfg(any(test, feature = "test-utils"))]
+                        note_data_root_row_read();
+                        records::decode_data_root(value).ok()
+                    };
+                    data_root_rows_read += 1;
+                    if let Some(point) = decoded {
+                        rows.push(DataRootInfo {
+                            start_offset: irys_types::RelativeChunkOffset(point.tx_start),
+                            data_size: point.data_size,
+                            data_root: DataRoot(H256(point.data_root)),
+                        });
+                    }
+                    iter.next();
+                }
+            }
+        }
+        if let Err(error) = iter.status() {
+            return Ok(finish(
+                rows,
+                None,
+                false,
+                Some(eyre::eyre!("scan data-root placements: {error}")),
+                data_root_rows_read,
+            ));
+        }
+        Ok(finish(rows, None, false, None, data_root_rows_read))
+    }
+
+    /// Extra data-commitment rows for one upload. The interval and the path are not written.
+    ///
+    /// A receipt test uses these rows to count a prefix scan. `starts` are partition starts.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_data_root_copies(
+        &self,
+        commitment: &DataCommitment,
+        data_root: &DataRoot,
+        data_size: u64,
+        starts: std::ops::Range<u32>,
+    ) -> eyre::Result<()> {
+        let _guard = self.lock_write();
+        let handle = cf_handle(&self.db, Cf::DataRoots)?;
+        let mut batch = WriteBatch::default();
+        let mut pending = 0_u32;
+        for start in starts {
+            let value = records::DataRootPlacement {
+                end: start,
+                tx_start: i32::try_from(start).unwrap_or(i32::MAX),
+                data_size,
+                data_root: data_root.0.0,
+            };
+            batch.put_cf(
+                &handle,
+                records::data_root_key(commitment, start),
+                records::encode_data_root(&value),
+            );
+            pending += 1;
+            if pending == 4_096 {
+                self.db
+                    .write_opt(std::mem::take(&mut batch), &write_opts(false, false))
+                    .wrap_err("write data-root copies")?;
+                pending = 0;
+            }
+        }
+        if pending > 0 {
+            self.db
+                .write_opt(batch, &write_opts(false, false))
+                .wrap_err("write data-root copies")?;
+        }
+        Ok(())
+    }
+
+    /// One data-commitment value, including a value the decoder rejects.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_raw_data_root_value(
+        &self,
+        commitment: &DataCommitment,
+        start: u32,
+        value: &[u8],
+    ) -> eyre::Result<()> {
+        let _guard = self.lock_write();
+        let handle = cf_handle(&self.db, Cf::DataRoots)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&handle, records::data_root_key(commitment, start), value);
+        self.db
+            .write_opt(batch, &write_opts(false, false))
+            .wrap_err("write raw data-root value")?;
+        Ok(())
+    }
+
+    /// One data-commitment key, including a key the decoder rejects.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn insert_raw_data_root_key(&self, key: &[u8], value: &[u8]) -> eyre::Result<()> {
+        let _guard = self.lock_write();
+        let handle = cf_handle(&self.db, Cf::DataRoots)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&handle, key, value);
+        self.db
+            .write_opt(batch, &write_opts(false, false))
+            .wrap_err("write raw data-root key")?;
         Ok(())
     }
 
@@ -5123,6 +5329,23 @@ impl<'a> Batch<'a> {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+thread_local! {
+    /// Data-root index values read on this thread. A malformed key does not
+    /// count. A parallel test does not add to it.
+    static DATA_ROOT_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn take_data_root_rows_read() -> u64 {
+    DATA_ROOT_ROWS_READ.with(|cell| cell.replace(0))
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn note_data_root_row_read() {
+    DATA_ROOT_ROWS_READ.with(|cell| cell.set(cell.get().saturating_add(1)));
+}
+
 impl Rows<'_> {
     fn get_raw(&self, cf: Cf, key: &[u8]) -> eyre::Result<Option<Vec<u8>>> {
         if let Some(overlay) = self.overlay {
@@ -5768,6 +5991,8 @@ impl Rows<'_> {
                 break;
             }
             rows.push((start, records::decode_data_root(&value)?));
+            #[cfg(any(test, feature = "test-utils"))]
+            note_data_root_row_read();
         }
         Ok(rows)
     }

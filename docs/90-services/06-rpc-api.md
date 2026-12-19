@@ -233,6 +233,52 @@ Example:
 }
 ```
 
+Add `chunk_start` and `chunk_end` to prove that a half-open chunk range belongs
+to the transaction. Set both, or set neither. `chunk_end` is exclusive. One
+chunk is a range of length 1. The maximum range is 256 chunks. The node reads
+stored chunk paths. It does not read `chunks.dat` and it does not unpack. A
+cache row may include a chunk body. That body is decoded with the row and is
+not used.
+
+If more than 16 chunks in the range would be read from the chunk cache, the
+node does not read it. A chunk a storage module failed to read counts. When
+the storage-module search finished, the request is refused with 400 and the
+message
+`a request can read at most 16 chunks from the chunk cache; ask for a shorter range`.
+If 1 to 16 paths are missing, the node checks the cache. It can serve the
+range only if it finds and verifies every path.
+A range whose paths are in storage modules can still be 256 chunks.
+A shorter request can still fail.
+
+The scan reads at most 64 placement rows. It reads the next key and defers
+its value. A malformed row counts toward the 64-row cap. When the scan stops
+before every placement is examined and at least one requested path is still
+missing, the node returns 503 and
+`the placement search stopped before it finished; this node cannot serve this range now, try another node`.
+When more than 16 paths are still missing, the node returns 503 and does not
+read the cache. After the cache read, one missing path is enough for the
+same 503. A finished search with more than 16 missing paths returns 400 and
+the cache-limit message above.
+
+When both bounds are set, the response adds `chunkRange`:
+
+- `chunkStart`: the first chunk index.
+- `chunkEnd`: the exclusive end chunk index.
+- `proof`: a Base64url, unpadded (no `=`), chunk-range proof.
+
+`proof` does not repeat `dataRoot`, `dataSize`, or the geometry. When the query
+has no chunk bounds, `chunkRange` is absent. It is not `null`.
+
+Verify the transaction receipt first, against a signed header or a trusted
+block-index anchor. `verify_tx_receipt` and `verify_tx_receipt_against_anchor`
+do not check `chunkRange`. After that check, open `proof` for the same
+`[chunk_start, chunk_end)` with `verify_chunk_range_proof`, under the verified
+data root, data size, and the caller's geometry. It returns the chunk roots in
+order. A proof for another range is rejected before the bytes are opened.
+
+This proves that those chunk roots belong to the transaction. It does not prove
+that the node stores those chunks now. A later read can miss.
+
 Pass the transaction id from the request URL and the ledger from the query
 into the verifier. A receipt for another transaction in the same block, or for
 the other ledger, does not verify. The header path checks the position and
@@ -250,16 +296,36 @@ proved block chunk range comes from the bound start and transaction width. It
 does not come from a receipt field. The full trust rules are in
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
-A receipt proves inclusion only. To prove data content, fetch the chunks in a
+A transaction receipt proves inclusion only. The chunk-range proof is a
+separate check, described above. To prove data content, fetch the chunks in a
 separate read and check them against `dataRoot` with their data paths.
 
 - `200`: The receipt was built and verified.
-- `400`: The ledger is invalid.
+- `400`: The ledger is invalid. Only one of `chunk_start` and `chunk_end` is
+  set (`chunk_start and chunk_end must both be set`). The range is empty or
+  inverted (`chunk range is empty`). The range is longer than 256 chunks
+  (`chunk range is longer than 256 chunks`). More than 16 chunks would be read
+  from the chunk cache
+  (`a request can read at most 16 chunks from the chunk cache; ask for a shorter range`).
+  The node checks the range length before it builds the transaction part. The
+  cache limit is checked after a finished storage-module search. A stopped
+  search that still has more than 16 chunks without a path is 503, not this 400.
 - `404`: The transaction is unknown, is not in the requested ledger, or its
-  canonical inclusion block is unavailable.
-- `500`: Receipt construction or self-verification fails, a required
-  transaction header is unavailable, or another internal error occurs.
-- `503`: The canonical chain is empty.
+  canonical inclusion block is unavailable. A chunk range past the end of the
+  transaction returns `chunk range is past the end of the transaction`. A range
+  whose stored paths are not all on this node returns
+  `this node does not store a chunk path for every chunk in the range`.
+- `500`: Receipt construction fails, a required
+  transaction header is unavailable, a chunk-path read fails, or another
+  internal error occurs. A missing path is not a 500.
+- `503`: The canonical chain is empty
+  (`Canonical chain is empty - no blocks found`). Too many receipt lookups are
+  in flight
+  (`Too many receipt lookups in flight. Please try again later.`). On a
+  chunk-range request, the placement search stopped before it finished
+  (`the placement search stopped before it finished; this node cannot serve this range now, try another node`), or
+  too many chunk-path reads are in flight
+  (`Too many chunk path reads in flight. Please try again later.`).
 
 ## Error and probe conventions
 
