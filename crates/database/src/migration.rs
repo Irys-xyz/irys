@@ -816,32 +816,6 @@ pub fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Res
     })
 }
 
-/// Checks the database schema version on startup.
-/// Migrates a compatible V0, V1, V2, V3, V4, V5, or V6 database to the current version.
-/// Rejects a database version that is newer than the binary.
-/// Does nothing when both versions match.
-///
-/// An unstamped empty consensus database is new.
-/// The function stamps it with `DatabaseVersion::CURRENT`.
-/// A non-empty unstamped consensus database is V0.
-/// A compatible V0 database runs each migration through V7.
-///
-/// The V3→V4 migration moves cache tables from the consensus env to the separate cache env.
-/// The V4→V5 migration clears the data cache tables in the cache env, because from V5 they
-/// are keyed by the `data_commitment`. A missing cache version stamp after consensus is at
-/// CURRENT is acceptable: the operator may have intentionally deleted the cache database.
-/// A pre-V5 database with any confirmed data transaction is rejected before either environment
-/// is changed because its version 1 data cannot be verified against version 2 commitments.
-/// A V5 or V6 database with any data transaction is rejected for the same reason the stamp
-/// must not move: migration does not rewrite those header bytes, and a V7 stamp would make a
-/// reader use the current decoder on them. A V6 database with no data transaction is stamped
-/// V7 without rewriting header bytes. The cache data tables and ingress tables are cleared in
-/// the same transaction as that cache stamp, because rows keyed by the old data commitment are
-/// not valid under V7. Every stamp below V6, including an unstamped store and V2, is scanned for a
-/// non-empty proof list before any stamp write. V0 and V1 are scanned before the V1→V2
-/// migration decodes block headers. Those stamps share the header layout.
-/// Every ledger is scanned because validators never
-/// enforced the producer rule that only Publish ledgers carry proofs.
 /// Read-only consensus refusals. Nothing is written.
 ///
 /// A newer stamp is refused. A pre-V5 stamp with a data transaction is refused.
@@ -889,6 +863,32 @@ pub fn refuse_unbootable_consensus(consensus: &DatabaseEnv) -> eyre::Result<()> 
     Ok(())
 }
 
+/// Checks the database schema version on startup.
+/// Migrates a compatible V0, V1, V2, V3, V4, V5, or V6 database to the current version.
+/// Rejects a database version that is newer than the binary.
+/// Does nothing when both versions match.
+///
+/// An unstamped empty consensus database is new.
+/// The function stamps it with `DatabaseVersion::CURRENT`.
+/// A non-empty unstamped consensus database is V0.
+/// A compatible V0 database runs each migration through V7.
+///
+/// The V3→V4 migration moves cache tables from the consensus env to the separate cache env.
+/// The V4→V5 migration clears the data cache tables in the cache env, because from V5 they
+/// are keyed by the `data_commitment`. A missing cache version stamp after consensus is at
+/// CURRENT is acceptable: the operator may have intentionally deleted the cache database.
+/// A pre-V5 database with any confirmed data transaction is rejected before either environment
+/// is changed because its version 1 data cannot be verified against version 2 commitments.
+/// A V5 or V6 database with any data transaction is rejected for the same reason the stamp
+/// must not move: migration does not rewrite those header bytes, and a V7 stamp would make a
+/// reader use the current decoder on them. A V6 database with no data transaction is stamped
+/// V7 without rewriting header bytes. The cache data tables and ingress tables are cleared in
+/// the same transaction as that cache stamp, because rows keyed by the old data commitment are
+/// not valid under V7. Every stamp below V6, including an unstamped store and V2, is scanned for a
+/// non-empty proof list before any stamp write. V0 and V1 are scanned before the V1→V2
+/// migration decodes block headers. Those stamps share the header layout.
+/// Every ledger is scanned because validators never
+/// enforced the producer rule that only Publish ledgers carry proofs.
 pub fn ensure_db_version_compatible(
     consensus: &DatabaseEnv,
     cache: &DatabaseEnv,

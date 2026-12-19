@@ -110,9 +110,9 @@ pub struct LedgerSpan {
 /// Classify a consensus schema stamp without reading a tx header.
 ///
 /// The stamp is not a layout proof. V3 and V4 can hold data transactions from
-/// the old data tree. V5 can hold ingress proofs this binary rejects. V6 can
-/// still store `prefix_hash` before the fees. V7 is the current stamp. A
-/// read-only tool refuses those populated inputs. It does not migrate.
+/// the old data tree. V3, V4, and V5 can hold ingress proofs this binary
+/// rejects. V6 can still store `prefix_hash` before the fees. V7 is the current
+/// stamp. A read-only tool refuses those populated inputs. It does not migrate.
 pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
     match version {
         Some(7) => TxHeaderSchema {
@@ -499,9 +499,9 @@ pub(crate) fn ledger_frontier(db: &DatabaseEnv, ledger: DataLedger) -> eyre::Res
 }
 
 /// A stamp newer than this binary is refused even when the table is empty.
-/// An older stamp is typed-decoded only when the table holds a row. An empty
-/// older store has no header bytes. An absent stamp is an unstamped database
-/// whose rows use the current layout.
+/// A populated older table is refused. An empty older store has no header
+/// bytes. An absent stamp is an unstamped database whose rows use the current
+/// layout.
 pub fn refuse_non_current_header_rows<TX: DbTx>(tx: &TX) -> eyre::Result<()> {
     use crate::metadata::MetadataKey;
     use crate::tables::{IrysDataTxHeaders, Metadata};
