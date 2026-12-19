@@ -100,8 +100,13 @@ async fn external_api() -> eyre::Result<()> {
     assert!(json.poa.chunk.is_none());
 
     let response = client_request(&format!("{}/v1/block/1/full", address)).await;
-    let json: IrysBlockHeader = response.json().await.unwrap();
-    assert!(json.poa.chunk.is_some());
+    let full: IrysBlockHeader = response.json().await.unwrap();
+    // `/full` attaches a stored chunk. A version 2 capacity header has no row.
+    if full.poa_chunk_required() {
+        assert!(full.poa.chunk.is_some());
+    } else {
+        assert!(full.poa.chunk.is_none());
+    }
 
     // tests should check total number of json objects returned are equal to the expected number.
     for limit in 0..2 {

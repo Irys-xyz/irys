@@ -969,7 +969,7 @@ impl BlockMigrationService {
             for block in &blocks {
                 let header = block.header();
                 eyre::ensure!(
-                    header.poa.chunk.is_some(),
+                    !header.poa_chunk_required() || header.poa.chunk.is_some(),
                     "poa chunk must be present for block {} at height {}",
                     header.block_hash,
                     header.height

@@ -191,7 +191,12 @@ impl VDFLimiterInfo {
 pub enum IrysBlockHeader {
     #[integer_tagged(version = 1)]
     V1(IrysBlockHeaderV1),
-    #[integer_tagged(version = 2, check = "v2_header_json_recovery_is_strict")]
+    #[integer_tagged(
+        version = 2,
+        check = "v2_header_json_recovery_is_strict",
+        encode = "omit_v2_capacity_chunk_key",
+        decode = "restore_v2_capacity_chunk_key"
+    )]
     V2(IrysBlockHeaderV1),
 }
 
@@ -258,6 +263,43 @@ pub fn v2_header_json_recovery_is_strict(
         }
     }
     Ok(())
+}
+
+fn json_field_absent_or_null(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
+    matches!(map.get(key), None | Some(serde_json::Value::Null))
+}
+
+fn json_poa_is_capacity(poa: &serde_json::Map<String, serde_json::Value>) -> bool {
+    json_field_absent_or_null(poa, "txPath")
+        && json_field_absent_or_null(poa, "dataPath")
+        && json_field_absent_or_null(poa, "ledgerId")
+}
+
+/// Version 2 capacity JSON omits `poa.chunk`. A byte string stays, so a
+/// supplied chunk can still be refused. Version 1 is not passed here.
+pub fn omit_v2_capacity_chunk_key(value: &mut serde_json::Value) {
+    let Some(header) = value.as_object_mut() else {
+        return;
+    };
+    let Some(serde_json::Value::Object(poa)) = header.get_mut("poa") else {
+        return;
+    };
+    if !json_poa_is_capacity(poa) {
+        return;
+    }
+    if json_field_absent_or_null(poa, "chunk") {
+        poa.remove("chunk");
+    }
+}
+
+/// A missing `poa.chunk` on version 2 capacity JSON is the same value as null.
+pub fn restore_v2_capacity_chunk_key(fields: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(serde_json::Value::Object(poa)) = fields.get_mut("poa") else {
+        return;
+    };
+    if json_poa_is_capacity(poa) && !poa.contains_key("chunk") {
+        poa.insert("chunk".to_owned(), serde_json::Value::Null);
+    }
 }
 
 fn require_json_recovery_byte(value: &serde_json::Value) -> Result<(), String> {
@@ -563,11 +605,17 @@ impl IrysBlockHeader {
             .validate_signature(digest, self.miner_address)
     }
 
+    /// A version 2 capacity header has no chunk. Every other header carries one.
+    pub fn poa_chunk_required(&self) -> bool {
+        self.version() < 2 || self.poa.tx_path.is_some() || self.poa.data_path.is_some()
+    }
+
     /// Validate the signature and the PoA chunk carried by a full header.
     ///
     /// Version 1 signs the chunk bytes directly. The version 2 block hash does
-    /// not cover them; `chunk_hash` and `solution_hash` commit to them. This cheap check
-    /// binds the supplied chunk to `chunk_hash`. Receipt verification can use
+    /// not cover a data chunk; `chunk_hash` and `solution_hash` commit to it.
+    /// This check binds a supplied data chunk to `chunk_hash`. A version 2
+    /// capacity header has no paths and no chunk. Receipt verification can use
     /// [`Self::is_signature_valid`] when a version 2 header has no chunk.
     ///
     /// The chain id and the chunk size both come from `consensus`. One value
@@ -583,14 +631,20 @@ impl IrysBlockHeader {
         // Presence and length are known from the parsed header. Check them
         // before the commitment hash and the signature recovery.
         if let Self::V2(_) = self {
-            let Some(chunk) = &self.poa.chunk else {
-                return false;
-            };
-            let Ok(chunk_limit) = usize::try_from(consensus.chunk_size) else {
-                return false;
-            };
-            if chunk.len() > chunk_limit {
-                return false;
+            let no_paths = self.poa.tx_path.is_none() && self.poa.data_path.is_none();
+            match &self.poa.chunk {
+                // A capacity header carries no chunk. A data header carries one.
+                Some(_) if no_paths => return false,
+                None if !no_paths => return false,
+                None => {}
+                Some(chunk) => {
+                    let Ok(chunk_limit) = usize::try_from(consensus.chunk_size) else {
+                        return false;
+                    };
+                    if chunk.len() > chunk_limit {
+                        return false;
+                    }
+                }
             }
         }
         if !self.is_signature_valid(consensus.chain_id) {
@@ -600,7 +654,7 @@ impl IrysBlockHeader {
             return true;
         };
         let Some(chunk) = &self.poa.chunk else {
-            return false;
+            return true;
         };
         H256::from(crate::hash_sha256(chunk.as_ref())) == self.chunk_hash
     }
@@ -2657,12 +2711,103 @@ mod tests {
         assert!(!header.is_signature_valid(CHAIN_ID));
     }
 
+    /// A version 2 capacity header has no PoA chunk. A data header still
+    /// binds the carried chunk to `chunk_hash` before the signature check
+    /// spends a commitment hash on a chunk that cannot pass.
+    #[test]
+    fn version_2_capacity_header_carries_no_poa_chunk() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = &config.consensus;
+
+        let mut capacity = IrysBlockHeader::V2(mock_header());
+        capacity.vdf_limiter_info.global_step_number = 1;
+        capacity.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+        capacity.poa.tx_path = None;
+        capacity.poa.data_path = None;
+        capacity.poa.ledger_id = None;
+        capacity.poa.chunk = None;
+        config
+            .irys_signer()
+            .sign_block_header(&mut capacity)
+            .unwrap();
+        crate::reset_mining_hash_count();
+        assert!(
+            capacity.is_signature_and_poa_chunk_valid(consensus),
+            "a version 2 capacity header with no chunk is authentic"
+        );
+        assert!(
+            crate::mining_hash_count() > 0,
+            "a valid capacity header reaches the commitment hash"
+        );
+
+        let mut carried = capacity.clone();
+        carried.poa.chunk = Some(Base64(vec![0xA5; 32]));
+        assert!(carried.is_signature_valid(consensus.chain_id));
+        crate::reset_mining_hash_count();
+        assert!(
+            !carried.is_signature_and_poa_chunk_valid(consensus),
+            "a version 2 capacity header must not carry a chunk"
+        );
+        assert_eq!(
+            crate::mining_hash_count(),
+            0,
+            "a carried capacity chunk is refused before the commitment hash"
+        );
+
+        let chunk = vec![0xA5; 32];
+        let mut data = capacity;
+        data.poa.ledger_id = Some(DataLedger::Publish.into());
+        data.poa.tx_path = Some(Base64(vec![1; 16]));
+        data.poa.data_path = Some(Base64(vec![2; 16]));
+        data.poa.chunk = Some(Base64(chunk.clone()));
+        data.chunk_hash = H256::from(crate::hash_sha256(&chunk));
+        config.irys_signer().sign_block_header(&mut data).unwrap();
+        assert!(data.is_signature_and_poa_chunk_valid(consensus));
+
+        let mut missing = data;
+        missing.poa.chunk = None;
+        assert!(missing.is_signature_valid(consensus.chain_id));
+        crate::reset_mining_hash_count();
+        assert!(!missing.is_signature_and_poa_chunk_valid(consensus));
+        assert_eq!(crate::mining_hash_count(), 0);
+    }
+
+    #[test]
+    fn version_2_capacity_json_omits_the_chunk_key() {
+        let mut capacity = IrysBlockHeader::V2(mock_header());
+        capacity.poa.tx_path = None;
+        capacity.poa.data_path = None;
+        capacity.poa.ledger_id = None;
+        capacity.poa.chunk = None;
+        let json = serde_json::to_value(&capacity).unwrap();
+        assert!(
+            json.pointer("/poa/chunk").is_none(),
+            "capacity JSON omits chunk: {json}"
+        );
+        let back: IrysBlockHeader = serde_json::from_value(json).unwrap();
+        assert_eq!(back.poa.chunk, None);
+        assert_eq!(back, capacity);
+
+        let mut carried = capacity.clone();
+        carried.poa.chunk = Some(Base64(vec![1]));
+        let carried_json = serde_json::to_value(&carried).unwrap();
+        assert!(carried_json.pointer("/poa/chunk").is_some());
+
+        let mut v1 = IrysBlockHeader::V1(mock_header());
+        v1.poa.chunk = None;
+        let v1_json = serde_json::to_value(&v1).unwrap();
+        assert!(v1_json.pointer("/poa/chunk").unwrap().is_null());
+    }
+
     #[test]
     fn version_2_full_header_authentication_checks_the_poa_chunk() {
         let chunk = vec![0xA5; 32];
         let mut header = IrysBlockHeader::V2(mock_header());
         header.vdf_limiter_info.global_step_number = 1;
         header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+        header.poa.ledger_id = Some(DataLedger::Publish.into());
+        header.poa.tx_path = Some(Base64(vec![1; 16]));
+        header.poa.data_path = Some(Base64(vec![2; 16]));
         header.chunk_hash = H256::from(crate::hash_sha256(&chunk));
         header.poa.chunk = Some(Base64(chunk));
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
@@ -2721,6 +2866,9 @@ mod tests {
                     .collect(),
             );
             inner.data_ledgers[0].proofs = groups.map(IngressProofsList);
+            // The mock PoA is capacity. A version 2 capacity header has no chunk.
+            inner.poa.chunk = None;
+            inner.poa.ledger_id = None;
             let mut header = IrysBlockHeader::V2(inner);
             config.irys_signer().sign_block_header(&mut header).unwrap();
             assert!(
@@ -2767,6 +2915,12 @@ mod tests {
         inner.vdf_limiter_info.global_step_number = 1;
         inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
         build(&mut inner);
+        // A version 2 capacity header carries no chunk. Callers that set both
+        // paths keep the chunk the mock header already has.
+        if inner.poa.tx_path.is_none() && inner.poa.data_path.is_none() {
+            inner.poa.chunk = None;
+            inner.poa.ledger_id = None;
+        }
         let mut header = IrysBlockHeader::V2(inner);
         config.irys_signer().sign_block_header(&mut header).unwrap();
         assert!(
@@ -3251,19 +3405,25 @@ mod tests {
         let missing_chunk = signed_v2(&config, |inner| {
             inner.vdf_limiter_info.global_step_number = 1;
             inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+            inner.poa.ledger_id = Some(DataLedger::Publish.into());
+            inner.poa.tx_path = Some(Base64(vec![1; 16]));
+            inner.poa.data_path = Some(Base64(vec![2; 16]));
             inner.poa.chunk = None;
         });
         let (admitted, hashed) = mining_hashes_by_admission(&missing_chunk, consensus);
         assert!(
             !admitted,
-            "a version 2 header with no chunk must be rejected"
+            "a version 2 data header with no chunk must be rejected"
         );
-        assert_eq!(hashed, 0, "a missing chunk must not be hashed");
+        assert_eq!(hashed, 0, "a missing data chunk must not be hashed");
 
         let chunk_limit = usize::try_from(consensus.chunk_size).unwrap();
         let too_long = signed_v2(&config, |inner| {
             inner.vdf_limiter_info.global_step_number = 1;
             inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+            inner.poa.ledger_id = Some(DataLedger::Publish.into());
+            inner.poa.tx_path = Some(Base64(vec![1; 16]));
+            inner.poa.data_path = Some(Base64(vec![2; 16]));
             let bytes = vec![0_u8; chunk_limit + 1];
             inner.chunk_hash = H256::from(crate::hash_sha256(&bytes));
             inner.poa.chunk = Some(Base64(bytes));
@@ -3654,6 +3814,9 @@ mod tests {
         let mut header = IrysBlockHeader::V2(mock_header());
         header.vdf_limiter_info.global_step_number = 1;
         header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+        header.poa.ledger_id = Some(DataLedger::Publish.into());
+        header.poa.tx_path = Some(Base64(vec![1; 16]));
+        header.poa.data_path = Some(Base64(vec![2; 16]));
         header.chunk_hash = H256::from(crate::hash_sha256(&chunk));
         header.poa.chunk = Some(Base64(chunk));
         config.irys_signer().sign_block_header(&mut header).unwrap();

@@ -233,9 +233,10 @@ async fn prevalidation_rejects_a_resealed_wrong_header_version() -> Result<()> {
     assert!(header_has_no_txs(&child));
 
     let chain_id = node.node_ctx.config.consensus.chain_id;
+    let chunk_size = usize::try_from(node.node_ctx.config.consensus.chunk_size)?;
     let signer = config.signer();
-    let epoch_as_v2 = reseal_as_version(&signer, epoch_block, 2, chain_id)?;
-    let child_as_v1 = reseal_as_version(&signer, child, 1, chain_id)?;
+    let epoch_as_v2 = reseal_as_version(&signer, epoch_block, 2, chain_id, chunk_size)?;
+    let child_as_v1 = reseal_as_version(&signer, child, 1, chain_id, chunk_size)?;
 
     let epoch_parent = node.get_block_by_height(3).await?;
     let child_parent = node.get_block_by_height(4).await?;
@@ -269,27 +270,38 @@ fn header_has_no_txs(header: &IrysBlockHeader) -> bool {
             .all(|ledger| ledger.tx_ids.is_empty())
 }
 
-/// Re-sign `header` as `version`. Version 2 canonical field rules run before
-/// the version check, so a version 1 capacity id or a set VDF difficulty would
-/// hide the mismatch. Clear only those fields.
+/// Re-sign `header` as `version`.
+///
+/// Canonical checks and the chunk-hash check run before the version check.
+/// A version 2 capacity header has no ledger id and no chunk. A version 1
+/// capacity header has a chunk whose hash is `chunk_hash`.
 fn reseal_as_version(
     signer: &IrysSigner,
     header: IrysBlockHeader,
     version: u8,
     chain_id: u64,
+    chunk_size: usize,
 ) -> Result<SealedBlock> {
     let mut inner = match header {
         IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => inner,
     };
+    let capacity = inner.poa.tx_path.is_none() && inner.poa.data_path.is_none();
     if version == 2 {
         if inner.poa.ledger_id.is_some() && !inner.poa.is_data_poa() {
             inner.poa.ledger_id = None;
+        }
+        if capacity {
+            inner.poa.chunk = None;
         }
         inner.vdf_limiter_info.vdf_difficulty = None;
         inner.vdf_limiter_info.next_vdf_difficulty = None;
         inner
             .system_ledgers
             .retain(|ledger| !ledger.tx_ids.is_empty());
+    } else if capacity && inner.poa.chunk.is_none() {
+        let bytes = vec![0_u8; chunk_size];
+        inner.chunk_hash = H256(irys_types::hash_sha256(&bytes));
+        inner.poa.chunk = Some(Base64(bytes));
     }
     let mut header = if version == 2 {
         IrysBlockHeader::V2(inner)
@@ -1167,19 +1179,31 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
         let chunk_size = ctx.config.consensus_config().chunk_size;
         let max_len = usize::try_from(chunk_size).unwrap();
 
-        let original = ctx
-            .block
-            .header()
+        // A version 2 capacity header has no chunk. A data PoA carries one, so
+        // the length check has bytes to measure.
+        let mut base = (**ctx.block.header()).clone();
+        if base.poa.chunk.is_none() {
+            base.poa.ledger_id = Some(DataLedger::Publish.into());
+            base.poa.tx_path = Some(Base64(vec![0x11; 16]));
+            base.poa.data_path = Some(Base64(vec![0x22; 16]));
+            let bytes = vec![0xA5; max_len];
+            base.chunk_hash = H256(irys_types::hash_sha256(&bytes));
+            base.poa.chunk = Some(Base64(bytes));
+        }
+        let original = base
             .poa
             .chunk
             .clone()
-            .expect("produced block has a PoA chunk")
+            .expect("header has a PoA chunk to measure")
             .0;
         assert_eq!(original.len(), max_len);
 
-        let mut long_header = (**ctx.block.header()).clone();
+        let mut long_header = base.clone();
         let mut long_bytes = original.clone();
         long_bytes.push(0);
+        // Version 2 seal requires sha256(chunk) == chunk_hash. The length
+        // check still runs before that compare.
+        long_header.chunk_hash = H256(irys_types::hash_sha256(&long_bytes));
         long_header.poa.chunk = Some(Base64(long_bytes));
         ctx.config.signer().sign_block_header(&mut long_header)?;
         let mut long_body = ctx.block.to_block_body();
@@ -1199,18 +1223,27 @@ async fn prevalidation_block_mutations_and_future_timestamp() -> Result<()> {
             "oversized chunk must fail length before chunk_hash, got {long_result:?}"
         );
 
-        let mut short_header = (**ctx.block.header()).clone();
+        let mut short_header = base;
         let mut short_bytes = original;
         short_bytes.pop();
         short_header.poa.chunk = Some(Base64(short_bytes));
         ctx.config.signer().sign_block_header(&mut short_header)?;
-        let mut short_body = ctx.block.to_block_body();
-        short_body.block_hash = short_header.block_hash;
-        let short_block = SealedBlock::new(
-            short_header,
-            short_body,
-            irys_types::ConsensusConfig::testing().chain_id,
-        )?;
+        // Version 2 seal refuses a chunk whose hash is not chunk_hash. The
+        // short chunk must still reach the prevalidation hash check.
+        let short_block = if short_header.version() >= 2 {
+            SealedBlock::new_unchecked(
+                Arc::new(short_header),
+                ctx.block.transactions().as_ref().clone(),
+            )
+        } else {
+            let mut short_body = ctx.block.to_block_body();
+            short_body.block_hash = short_header.block_hash;
+            SealedBlock::new(
+                short_header,
+                short_body,
+                irys_types::ConsensusConfig::testing().chain_id,
+            )?
+        };
         let short_result = ctx.prevalidate(&short_block).await;
         assert!(
             matches!(

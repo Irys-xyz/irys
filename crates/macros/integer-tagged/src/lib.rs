@@ -41,6 +41,16 @@ pub fn derive_integer_tagged(input: TokenStream) -> TokenStream {
                 #check(&__fields).map_err(::serde::de::Error::custom)?;
             }
         });
+        let encode_hook = extract_named_path(&variant.attrs, "encode").map(|encode| {
+            quote! {
+                #encode(&mut inner_value);
+            }
+        });
+        let decode_hook = extract_named_path(&variant.attrs, "decode").map(|decode| {
+            quote! {
+                #decode(&mut __fields);
+            }
+        });
 
         // Serialization arm
         serialize_arms.push(quote! {
@@ -50,8 +60,9 @@ pub fn derive_integer_tagged(input: TokenStream) -> TokenStream {
                     use ::serde::ser::SerializeMap;
 
                     // First convert inner to JSON to get field count and content
-                    let inner_value = ::serde_json::to_value(inner)
+                    let mut inner_value = ::serde_json::to_value(inner)
                         .map_err(::serde::ser::Error::custom)?;
+                    #encode_hook
 
                     if let ::serde_json::Value::Object(inner_map) = inner_value {
                         let field_count = inner_map.len() + 1; // +1 for version field
@@ -84,6 +95,7 @@ pub fn derive_integer_tagged(input: TokenStream) -> TokenStream {
         deserialize_json_arms.push(quote! {
             Some(#version) => {
                 #recovery_check
+                #decode_hook
                 // Convert collected fields back to the inner type
                 let inner_value = ::serde_json::Value::Object(__fields);
                 let inner = ::serde_json::from_value(inner_value)
@@ -217,6 +229,37 @@ fn extract_tag_name(attrs: &[syn::Attribute]) -> Option<String> {
 
             if let Ok(Some(tag_name)) = result {
                 return Some(tag_name);
+            }
+        }
+    }
+    None
+}
+
+fn extract_named_path(attrs: &[syn::Attribute], name: &str) -> Option<syn::Path> {
+    for attr in attrs {
+        if attr.path().is_ident("integer_tagged") {
+            let result = attr.parse_args_with(|input: syn::parse::ParseStream| {
+                let mut found = None;
+                while !input.is_empty() {
+                    let key: syn::Ident = input.parse()?;
+                    input.parse::<syn::Token![=]>()?;
+
+                    if key == name {
+                        let value: syn::LitStr = input.parse()?;
+                        found = Some(syn::parse_str::<syn::Path>(&value.value())?);
+                    } else {
+                        let _: syn::Lit = input.parse()?;
+                    }
+
+                    if !input.is_empty() {
+                        input.parse::<syn::Token![,]>()?;
+                    }
+                }
+                Ok(found)
+            });
+
+            if let Ok(Some(found)) = result {
+                return Some(found);
             }
         }
     }

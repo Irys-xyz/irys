@@ -23,14 +23,14 @@
 
 use crate::block_tree_service::ValidationResult;
 use crate::block_validation::{
-    RecallRangeError, SubmitPayloadError, ValidationCancelReason, ValidationError,
+    RecallRangeError, SubmitPayloadError, V2CapacityLink, ValidationCancelReason, ValidationError,
     commitment_txs_are_valid, data_txs_are_valid, poa_is_valid, recover_validated_ingress_signers,
-    shadow_transactions_are_valid, submit_payload_to_reth,
+    shadow_transactions_are_valid, submit_payload_to_reth, v2_capacity_poa_is_valid,
 };
 use crate::metrics;
 use crate::validation_service::ValidationServiceInner;
 use irys_domain::{BlockState, BlockTreeReadGuard, ChainState};
-use irys_types::{BlockHash, SealedBlock, SystemLedger, UnixTimestampMs};
+use irys_types::{BlockHash, SealedBlock, SystemLedger, UnixTimestampMs, VersionDiscriminant as _};
 use irys_vdf::verify::is_seed_data_valid;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -764,8 +764,38 @@ impl BlockValidationTask {
                     block.hash = %block_hash,
                     block.height = %block_height
                 );
+                let v2_capacity_link = {
+                    let header = self.sealed_block.header();
+                    (header.version() >= 2
+                        && header.poa.tx_path.is_none()
+                        && header.poa.data_path.is_none())
+                    .then(|| V2CapacityLink {
+                        chunk_hash: header.chunk_hash,
+                        solution_hash: header.solution_hash,
+                        vdf_output: header.vdf_limiter_info.output,
+                        delta: self
+                            .service_inner
+                            .config
+                            .consensus
+                            .hardforks
+                            .delta_for_block(header.timestamp_secs()),
+                    })
+                };
                 let handle = tokio::task::spawn_blocking(move || {
                     let _guard = poa_span.enter();
+                    // A version 2 capacity header has no chunk. Check both
+                    // hashes from one entropy chunk, including on trusted sync.
+                    if let Some(link) = v2_capacity_link {
+                        return v2_capacity_poa_is_valid(
+                            &poa,
+                            &poa_epoch_snapshot,
+                            &consensus_config,
+                            &miner_address,
+                            block_height,
+                            &link,
+                        )
+                        .map(|()| ValidationResult::Valid);
+                    }
                     if skip_vdf_validation {
                         debug!(block.hash = ?block_hash, "Skipping POA validation due to skip_vdf_validation flag");
                         return Ok(ValidationResult::Valid);

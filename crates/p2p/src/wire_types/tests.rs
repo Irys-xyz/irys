@@ -154,6 +154,15 @@ fn version_2_gossip_json_keeps_optional_field_forms(#[case] zero: Option<u8>) {
 
     let wire_type: wire::IrysBlockHeader = canonical.clone().into();
     let wire_json = serde_json::to_string(&wire_type).unwrap();
+    let wire_value: serde_json::Value = serde_json::from_str(&wire_json).unwrap();
+    if zero.is_none() {
+        assert!(
+            wire_value.pointer("/poa/chunk").is_none(),
+            "capacity JSON omits chunk: {wire_json}"
+        );
+    } else {
+        assert!(wire_value.pointer("/poa/chunk").is_some());
+    }
     let deserialized: wire::IrysBlockHeader = serde_json::from_str(&wire_json).unwrap();
     let roundtrip: irys_types::IrysBlockHeader = deserialized.into();
 

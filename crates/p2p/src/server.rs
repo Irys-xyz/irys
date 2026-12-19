@@ -366,7 +366,7 @@ where
         let this_node_id = server.data_handler.gossip_client.mining_address;
         let block_hash = block_header.block_hash;
         let block_height = block_header.height;
-        if block_header.poa.chunk.is_none() {
+        if block_header.poa.chunk.is_none() && block_header.poa_chunk_required() {
             error!(
                 target = "p2p::server",
                 block.hash = ?block_hash,

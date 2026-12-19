@@ -2,8 +2,10 @@ use tracing::info;
 
 use crate::utils::IrysNodeTest;
 
-/// mine 10 blocks, check that they get migrated to the database.
-/// ensure that the poa chuk is present
+/// Mine 10 blocks and check that they migrate to the database.
+///
+/// A version 2 capacity header has no chunk on the wire and no chunk row.
+/// A header that requires a chunk still has one after migration and restart.
 #[test_log::test(tokio::test)]
 async fn mine_ten_blocks_with_migration_depth_two() -> eyre::Result<()> {
     // Configure a node with block_migration_depth = 2
@@ -26,12 +28,7 @@ async fn mine_ten_blocks_with_migration_depth_two() -> eyre::Result<()> {
             block.height, block.block_hash
         );
 
-        // Assert that the mined block has a chunk in its PoA
-        assert!(
-            block.poa.chunk.is_some(),
-            "Mined block at height {} should have a chunk in poa",
-            block.height
-        );
+        assert_stored_poa_chunk(&block, "mined block");
 
         mined_blocks.push(block);
 
@@ -50,12 +47,7 @@ async fn mine_ten_blocks_with_migration_depth_two() -> eyre::Result<()> {
                 .wait_for_block_in_index(migration_height, true, 10)
                 .await?;
 
-            // Assert that the block read from index has the chunk
-            assert!(
-                block_from_index.poa.chunk.is_some(),
-                "Block at height {} read from index should have a chunk",
-                migration_height
-            );
+            assert_stored_poa_chunk(&block_from_index, "index");
 
             let expected_block = &mined_blocks[(migration_height - 1) as usize];
             assert_eq!(
@@ -93,12 +85,7 @@ async fn mine_ten_blocks_with_migration_depth_two() -> eyre::Result<()> {
             })
             .unwrap();
 
-        // Assert that the block has the chunk
-        assert!(
-            block_from_block_pool.poa.chunk.is_some(),
-            "Block at height {} should have a chunk after restart",
-            migrated_block.height
-        );
+        assert_stored_poa_chunk(block_from_block_pool.as_ref(), "restart");
 
         // Assert that the block matches the originally mined block
         assert_eq!(
@@ -113,4 +100,20 @@ async fn mine_ten_blocks_with_migration_depth_two() -> eyre::Result<()> {
 
     node.stop().await;
     Ok(())
+}
+
+fn assert_stored_poa_chunk(block: &irys_types::IrysBlockHeader, place: &str) {
+    if block.poa_chunk_required() {
+        assert!(
+            block.poa.chunk.is_some(),
+            "{place}: height {} should have a chunk in poa",
+            block.height
+        );
+    } else {
+        assert!(
+            block.poa.chunk.is_none(),
+            "{place}: height {} version 2 capacity header carries a chunk",
+            block.height
+        );
+    }
 }

@@ -986,7 +986,7 @@ where
         data_source_ip: SocketAddr,
     ) -> GossipResult<()> {
         let block_hash = block_header.block_hash;
-        if block_header.poa.chunk.is_none() {
+        if block_header.poa.chunk.is_none() && block_header.poa_chunk_required() {
             error!("received a block without a POA chunk");
         }
         debug!(
@@ -2444,8 +2444,29 @@ mod body_fetch_recovery_tests {
         header.vdf_limiter_info.global_step_number = 1;
         header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
         let chunk = vec![0xA5; 32];
+        header.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+        header.poa.tx_path = Some(Base64(vec![1; 16]));
+        header.poa.data_path = Some(Base64(vec![2; 16]));
         header.chunk_hash = H256::from(hash_sha256(&chunk));
         header.poa.chunk = Some(Base64(chunk));
+        header.test_sign();
+        header
+    }
+
+    fn signed_v2_capacity_header() -> IrysBlockHeader {
+        let header = irys_testing_utils::new_mock_signed_header();
+        let mut header = match header {
+            IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+            IrysBlockHeader::V2(_) => unreachable!("the mock helper returns version 1"),
+        };
+        header.height = 1;
+        header.previous_block_hash = H256::random();
+        header.vdf_limiter_info.global_step_number = 1;
+        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+        header.poa.ledger_id = None;
+        header.poa.tx_path = None;
+        header.poa.data_path = None;
+        header.poa.chunk = None;
         header.test_sign();
         header
     }
@@ -2554,6 +2575,75 @@ mod body_fetch_recovery_tests {
     }
 
     #[tokio::test]
+    async fn v2_capacity_header_without_a_chunk_reaches_the_body_pull() {
+        let (_dir, peer_list, handler) = test_handler();
+        let header = signed_v2_capacity_header();
+        assert!(header.poa.chunk.is_none());
+        assert!(header.is_signature_and_poa_chunk_valid(&handler.config.consensus));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x65, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let _ = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x65),
+                Arc::new(header),
+                addr,
+            )
+            .await;
+        assert!(
+            pulls.load(Ordering::SeqCst) > 0,
+            "a chunk-less version 2 capacity header must reach the body pull"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_capacity_header_with_a_chunk_is_rejected_before_the_body_pull() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut header = signed_v2_capacity_header();
+        header.poa.chunk = Some(Base64(vec![0xA5; 32]));
+        assert!(header.is_signature_valid(handler.config.consensus.chain_id));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x66, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let rejected = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x66),
+                Arc::new(header),
+                addr,
+            )
+            .await;
+        assert!(
+            matches!(
+                &rejected,
+                Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message)))
+                    if message.contains("must not carry a chunk")
+            ),
+            "{rejected:?}"
+        );
+        assert_eq!(pulls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn stored_inauthentic_v2_header_is_not_served() {
         let (_dir, _peer_list, handler) = test_handler();
         let honest = signed_v2_header();
@@ -2567,9 +2657,15 @@ mod body_fetch_recovery_tests {
 
         let invalid = Arc::new(invalid);
         let block_hash = invalid.block_hash;
+        // `SealedBlock::new` requires a carried chunk to match `chunk_hash`.
+        // This test stores a header that fails that check.
+        let stored = Arc::new(SealedBlock::new_unchecked(
+            Arc::clone(&invalid),
+            irys_types::BlockTransactions::default(),
+        ));
         handler
             .block_pool
-            .test_insert_block_into_cache(seal(&invalid), false)
+            .test_insert_block_into_cache(stored, false)
             .await;
         assert!(
             handler
@@ -3779,9 +3875,9 @@ mod proof_list_admission_order_tests {
     use irys_types::ingress::BlockIngressProof;
     use irys_types::v2::GossipDataV2;
     use irys_types::{
-        Base64, Config, DataLedger, H256, H256List, IngressProof, IngressProofsList, IrysAddress,
-        IrysBlockHeader, NodeConfig, PeerNetworkError, PeerScore, hash_sha256,
-        ingress_proof_group_hash_count, reset_ingress_proof_group_hash_count,
+        Config, DataLedger, H256, H256List, IngressProof, IngressProofsList, IrysAddress,
+        IrysBlockHeader, NodeConfig, PeerNetworkError, PeerScore, ingress_proof_group_hash_count,
+        reset_ingress_proof_group_hash_count,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3850,9 +3946,11 @@ mod proof_list_admission_order_tests {
         header.previous_block_hash = H256::random();
         header.vdf_limiter_info.global_step_number = 1;
         header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
-        let chunk = vec![0xA5; 32];
-        header.chunk_hash = H256::from(hash_sha256(&chunk));
-        header.poa.chunk = Some(Base64(chunk));
+        // Capacity form: the proof-list checks do not use a PoA chunk.
+        header.poa.ledger_id = None;
+        header.poa.tx_path = None;
+        header.poa.data_path = None;
+        header.poa.chunk = None;
         header.data_ledgers[DataLedger::Publish].tx_ids =
             H256List((1..=tx_count).map(H256::from_low_u64_be).collect());
         header.data_ledgers[DataLedger::Publish].proofs = Some(IngressProofsList(groups));
@@ -3944,9 +4042,8 @@ mod proof_list_admission_order_tests {
             Arrival::Push => assert!(
                 matches!(
                     result,
-                    Err(GossipError::InvalidData(
-                        InvalidDataError::InvalidBlockSignature
-                    ))
+                    Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(ref message)))
+                        if message.contains("publish proofs")
                 ),
                 "push must reject the list before the body pull, got {result:?}"
             ),
@@ -3954,7 +4051,7 @@ mod proof_list_admission_order_tests {
                 matches!(
                     result,
                     Err(GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData(ref message)))
-                        if message.contains("Invalid block signature or PoA chunk")
+                        if message.contains("publish proofs")
                 ),
                 "pull must reject the list before the body pull, got {result:?}"
             ),
@@ -4096,9 +4193,8 @@ mod proof_list_admission_order_tests {
             Arrival::Push => assert!(
                 matches!(
                     result,
-                    Err(GossipError::InvalidData(
-                        InvalidDataError::InvalidBlockSignature
-                    ))
+                    Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(ref message)))
+                        if message.contains("publish proofs")
                 ),
                 "push must reject the list before the body pull, got {result:?}"
             ),
@@ -4106,7 +4202,7 @@ mod proof_list_admission_order_tests {
                 matches!(
                     result,
                     Err(GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData(ref message)))
-                        if message.contains("Invalid block signature or PoA chunk")
+                        if message.contains("publish proofs")
                 ),
                 "pull must reject the list before the body pull, got {result:?}"
             ),

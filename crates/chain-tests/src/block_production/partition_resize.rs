@@ -462,19 +462,17 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
     assert_eq!(mined.miner_address, peer_address);
     assert_eq!(mined.poa.partition_hash, peer_hash);
     assert!(u64::from(mined.poa.partition_chunk_offset) < partition_chunks);
-    // `PartitionAssignment.packing` stores the iteration count. A capacity
-    // PoA chunk is the entropy, so the bytes show which count produced them.
+    // A version 2 capacity header carries no chunk. `chunk_hash` and
+    // `solution_hash` still bind the entropy at the Fission iteration count.
+    assert_eq!(mined.version(), 2);
     assert!(
         !mined.poa.is_data_poa(),
-        "peer block is a data PoA, so poa.chunk is not entropy"
+        "peer block is a data PoA, so the hashes are not capacity entropy"
     );
-    let poa_chunk = mined
-        .poa
-        .chunk
-        .as_ref()
-        .expect("capacity PoA includes the chunk")
-        .0
-        .clone();
+    assert!(
+        mined.poa.chunk.is_none(),
+        "version 2 capacity PoA carries a chunk"
+    );
     let offset = u64::from(mined.poa.partition_chunk_offset);
     let mut fission_entropy = Vec::new();
     irys_packing::compute_entropy(
@@ -489,8 +487,25 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
         chain_id,
     );
     assert_eq!(
-        poa_chunk, fission_entropy,
-        "PoA chunk is not entropy at the Fission iteration count"
+        mined.chunk_hash,
+        H256(irys_types::hash_sha256(&fission_entropy)),
+        "chunk_hash is not entropy at the Fission iteration count"
+    );
+    let delta = genesis
+        .node_ctx
+        .config
+        .consensus
+        .hardforks
+        .delta_for_block(mined.timestamp_secs());
+    assert_eq!(
+        mined.solution_hash,
+        irys_types::compute_solution_hash(
+            &fission_entropy,
+            mined.poa.partition_chunk_offset,
+            &mined.vdf_limiter_info.output,
+            delta,
+        ),
+        "solution_hash is not the Fission entropy link"
     );
     let mut legacy_entropy = Vec::new();
     irys_packing::compute_entropy(
@@ -505,8 +520,9 @@ async fn heavy_partition_resize_packs_new_assignments_harder() -> eyre::Result<(
         chain_id,
     );
     assert_ne!(
-        poa_chunk, legacy_entropy,
-        "PoA chunk matches entropy at the legacy iteration count"
+        mined.chunk_hash,
+        H256(irys_types::hash_sha256(&legacy_entropy)),
+        "chunk_hash matches entropy at the legacy iteration count"
     );
 
     let canonical_hash = genesis.wait_until_height(mined.height, 30).await?;

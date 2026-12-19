@@ -176,6 +176,10 @@ Validation rejects a version 2 header that has one of these values:
 - A PoA path that is present and empty, or one PoA path without the other.
 - `poa.ledger_id` without PoA paths. A capacity PoA names no ledger, also when
   its partition is in a data ledger.
+- A `poa.chunk` on a capacity PoA. A capacity PoA has no ledger id, no paths,
+  and no chunk. JSON omits the `chunk` key. Validation rebuilds the entropy
+  chunk and checks `chunk_hash` and `solution_hash` against those bytes.
+  A data PoA carries both paths, the ledger id, and the packed chunk.
 - PoA paths without `poa.ledger_id`.
 - A system ledger entry with no transaction IDs. The header omits the entry.
 - A value in `vdf_difficulty` or `next_vdf_difficulty`. No rule reads these

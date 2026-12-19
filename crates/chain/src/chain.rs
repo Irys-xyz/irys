@@ -3658,8 +3658,8 @@ mod tests {
         use irys_testing_utils::IrysBlockHeaderTestExt as _;
         use irys_testing_utils::{TempDirBuilder, mock_header_with_commitments};
         use irys_types::{
-            Base64, BlockIndexItem, CombinedBlockHeader, ExecutionHeader, H256, IrysBlockHeader,
-            NodeMode, PeerAddress, RethPeerInfo, hash_sha256,
+            BlockIndexItem, CombinedBlockHeader, ExecutionHeader, H256, IrysBlockHeader, NodeMode,
+            PeerAddress, RethPeerInfo,
         };
         use std::io::{ErrorKind, Read as _, Write as _};
         use std::net::TcpListener;
@@ -3701,9 +3701,11 @@ mod tests {
                     };
                     header.vdf_limiter_info.global_step_number = 1;
                     header.vdf_limiter_info.steps = irys_types::H256List(vec![H256::zero()]);
-                    let chunk = vec![0xA5; 32];
-                    header.chunk_hash = H256::from(hash_sha256(&chunk));
-                    header.poa.chunk = Some(Base64(chunk));
+                    // A version 2 capacity header carries no chunk.
+                    header.poa.tx_path = None;
+                    header.poa.data_path = None;
+                    header.poa.ledger_id = None;
+                    header.poa.chunk = None;
                     header.test_sign();
                     let pin = H256::repeat_byte(0xAB);
                     assert_ne!(pin, header.block_hash, "the pin must miss this header");

@@ -9,6 +9,7 @@ use crate::wire_types::{self, GossipResponse, RejectionReason};
 use core::time::Duration;
 use dashmap::DashMap;
 use futures::StreamExt as _;
+use irys_actors::block_validation::block_header_fields_are_canonical;
 use irys_domain::execution_payload_cache::validate_payload_body;
 use irys_domain::{PeerList, ScoreDecreaseReason, ScoreIncreaseReason};
 use irys_types::v2::{GossipDataRequestV2, GossipDataV2};
@@ -1318,7 +1319,7 @@ impl GossipClient {
                 serde_json::to_vec(&self.create_request_v2_ref(tx)),
             ),
             GossipDataV2::BlockHeader(header) => {
-                if header.poa.chunk.is_none() {
+                if header.poa.chunk.is_none() && header.poa_chunk_required() {
                     error!(
                         target = "p2p::gossip_client::pre_serialize",
                         block.hash = ?header.block_hash,
@@ -1566,7 +1567,7 @@ impl GossipClient {
                 .await
             }
             GossipDataV2::BlockHeader(irys_block_header) => {
-                if irys_block_header.poa.chunk.is_none() {
+                if irys_block_header.poa.chunk.is_none() && irys_block_header.poa_chunk_required() {
                     error!(
                         target = "p2p::gossip_client::send_data",
                         block.hash = ?irys_block_header.block_hash,
@@ -1653,7 +1654,7 @@ impl GossipClient {
                 .await
             }
             GossipDataV1::Block(irys_block_header) => {
-                if irys_block_header.poa.chunk.is_none() {
+                if irys_block_header.poa.chunk.is_none() && irys_block_header.poa_chunk_required() {
                     error!(
                         target = "p2p::gossip_client::send_data",
                         block.hash = ?irys_block_header.block_hash,
@@ -2488,6 +2489,9 @@ impl GossipClient {
         &self,
         header: &IrysBlockHeader,
     ) -> Result<(), PeerNetworkError> {
+        if let Err(error) = block_header_fields_are_canonical(header) {
+            return Err(PeerNetworkError::UnexpectedData(error.to_string()));
+        }
         if let Err(error) = header.check_v2_admission_bounds(&self.consensus) {
             return Err(PeerNetworkError::UnexpectedData(error.to_string()));
         }
@@ -6978,8 +6982,27 @@ mod tests {
                 IrysBlockHeader::V2(_) => unreachable!("the mock helper returns version 1"),
             };
             let chunk = vec![0xA5; 32];
+            header.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+            header.poa.tx_path = Some(Base64(vec![1; 16]));
+            header.poa.data_path = Some(Base64(vec![2; 16]));
             header.chunk_hash = H256::from(hash_sha256(&chunk));
             header.poa.chunk = Some(Base64(chunk));
+            header.vdf_limiter_info.global_step_number = 1;
+            header.vdf_limiter_info.steps = irys_types::H256List(vec![H256::zero()]);
+            header.test_sign();
+            Arc::new(header)
+        }
+
+        fn signed_v2_capacity_header() -> Arc<IrysBlockHeader> {
+            let header = new_mock_signed_header();
+            let mut header = match header {
+                IrysBlockHeader::V1(inner) => IrysBlockHeader::V2(inner),
+                IrysBlockHeader::V2(_) => unreachable!("the mock helper returns version 1"),
+            };
+            header.poa.ledger_id = None;
+            header.poa.tx_path = None;
+            header.poa.data_path = None;
+            header.poa.chunk = None;
             header.vdf_limiter_info.global_step_number = 1;
             header.vdf_limiter_info.steps = irys_types::H256List(vec![H256::zero()]);
             header.test_sign();
@@ -7128,6 +7151,62 @@ mod tests {
                     .get()
                     < PeerScore::INITIAL,
                 "the peer that changed the chunk is scored down"
+            );
+        }
+
+        #[tokio::test]
+        async fn single_peer_pull_accepts_a_version_2_capacity_header() {
+            use crate::tests::util::{FakeGossipServer, peer_list_item};
+
+            let header = signed_v2_capacity_header();
+            let served = Arc::clone(&header);
+            let server = FakeGossipServer::new();
+            server.set_on_pull_data_request(move |_| {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
+            });
+            let peer = peer_list_item(0x74, server.spawn(), true, PeerScore::INITIAL);
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(peer.clone(), true);
+
+            let result = test_client()
+                .pull_block_header_from_peer(header.block_hash, &(peer.peer_id, peer), &peer_list)
+                .await;
+
+            let (_peer_id, got) =
+                result.expect("a chunk-less version 2 capacity header is accepted");
+            assert!(got.poa.chunk.is_none());
+            assert_eq!(got.block_hash, header.block_hash);
+        }
+
+        #[tokio::test]
+        async fn single_peer_pull_rejects_a_version_2_capacity_chunk() {
+            use crate::tests::util::{FakeGossipServer, peer_list_item};
+
+            let mut header = (*signed_v2_capacity_header()).clone();
+            header.poa.chunk = Some(Base64(vec![0xA5; 32]));
+            let requested = header.block_hash;
+            let served = Arc::new(header);
+            let server = FakeGossipServer::new();
+            server.set_on_pull_data_request(move |_| {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
+            });
+            let peer = peer_list_item(0x75, server.spawn(), true, PeerScore::INITIAL);
+            let peer_list = PeerList::test_mock().expect("peer list");
+            peer_list.add_or_update_peer(peer.clone(), true);
+
+            let result = test_client()
+                .pull_block_header_from_peer(requested, &(peer.peer_id, peer.clone()), &peer_list)
+                .await;
+
+            let err = result.expect_err("a carried capacity chunk must be rejected");
+            assert!(err.to_string().contains("must not carry a chunk"), "{err}");
+            assert!(
+                peer_list
+                    .get_peer(&peer.peer_id)
+                    .expect("peer in the list")
+                    .reputation_score
+                    .get()
+                    < PeerScore::INITIAL
             );
         }
 

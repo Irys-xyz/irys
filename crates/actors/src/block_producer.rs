@@ -197,15 +197,15 @@ fn assemble_poa(
     let poa_chunk = Base64(solution.chunk.clone());
     let poa_chunk_hash = H256(irys_types::hash_sha256(&poa_chunk.0));
     let capacity = tx_path.is_none() && solution.data_path.is_none();
-    let ledger_id = if header_version >= 2 && capacity {
-        None
-    } else {
-        ledger_id
-    };
+    let v2_capacity = header_version >= 2 && capacity;
+    let ledger_id = if v2_capacity { None } else { ledger_id };
+    // The header hashes still come from the local chunk. A version 2 capacity
+    // header does not carry those bytes.
+    let chunk = if v2_capacity { None } else { Some(poa_chunk) };
     let poa = PoaData {
         tx_path: tx_path.map(Base64),
         data_path: solution.data_path.clone().map(Base64),
-        chunk: Some(poa_chunk),
+        chunk,
         ledger_id,
         partition_chunk_offset: solution.chunk_offset,
         partition_hash: solution.partition_hash,
@@ -346,6 +346,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::PoALedgerIdMissing
         | PreValidationError::PoAPathsNotCanonical
         | PreValidationError::PoACapacityLedgerId
+        | PreValidationError::PoACapacityChunkPresent
         | PreValidationError::SystemLedgerEmpty { .. }
         | PreValidationError::PoALedgerMismatch { .. }
         | PreValidationError::PoAPartitionNotOwned { .. }
@@ -3496,16 +3497,20 @@ mod tx_path_poa_tests {
             chunk: vec![3],
             ..SolutionContext::default()
         };
-        let (v2_poa, _) = assemble_poa(&solution, Some(1), 2)
+        let (v2_poa, v2_hash) = assemble_poa(&solution, Some(1), 2)
             .expect("ok")
             .expect("kept");
         assert_eq!(v2_poa.ledger_id, None);
+        assert!(v2_poa.chunk.is_none());
+        assert_eq!(v2_hash, H256(irys_types::hash_sha256(&solution.chunk)));
         assert!(poa_fields_are_canonical(&v2_poa).is_ok());
 
-        let (v1_poa, _) = assemble_poa(&solution, Some(1), 1)
+        let (v1_poa, v1_hash) = assemble_poa(&solution, Some(1), 1)
             .expect("ok")
             .expect("kept");
         assert_eq!(v1_poa.ledger_id, Some(1));
+        assert!(v1_poa.chunk.is_some());
+        assert_eq!(v1_hash, v2_hash);
 
         let mut header =
             irys_types::IrysBlockHeader::V2(irys_types::IrysBlockHeaderV1::new_mock_header());

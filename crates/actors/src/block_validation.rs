@@ -218,6 +218,10 @@ pub enum PreValidationError {
     /// its signature cannot tell `None` from `Some(0)`.
     #[error("version 2 capacity PoA must not carry ledger_id")]
     PoACapacityLedgerId,
+    /// A version 2 capacity PoA has no chunk. The entropy check reads
+    /// `chunk_hash` and `solution_hash`. A carried chunk is a second form.
+    #[error("version 2 capacity PoA must not carry a chunk")]
+    PoACapacityChunkPresent,
     /// A version 2 system ledger entry with no transaction ids adds a hash
     /// input that validation does not read.
     #[error("system ledger {ledger_id} has no transaction ids")]
@@ -722,6 +726,7 @@ impl PreValidationError {
             | Self::PoALedgerIdMissing
             | Self::PoAPathsNotCanonical
             | Self::PoACapacityLedgerId
+            | Self::PoACapacityChunkPresent
             | Self::SystemLedgerEmpty { .. }
             | Self::PoAChunkTooLong { .. }
             | Self::PoAChunkTooShort { .. }
@@ -816,6 +821,7 @@ impl PreValidationError {
             Self::PoALedgerIdMissing => "poa_ledger_id_missing",
             Self::PoAPathsNotCanonical => "poa_paths_not_canonical",
             Self::PoACapacityLedgerId => "poa_capacity_ledger_id",
+            Self::PoACapacityChunkPresent => "poa_capacity_chunk_present",
             Self::SystemLedgerEmpty { .. } => "system_ledger_empty",
             Self::PoAChunkTooLong { .. } => "poa_chunk_too_long",
             Self::PoAChunkTooShort { .. } => "poa_chunk_too_short",
@@ -1711,6 +1717,12 @@ pub fn block_header_fields_are_canonical(
         if block.poa.ledger_id.is_some() && !block.poa.is_data_poa() {
             return Err(PreValidationError::PoACapacityLedgerId);
         }
+        // A version 2 capacity PoA carries no chunk. The entropy check uses
+        // `chunk_hash` and `solution_hash`. Version 1 still carries the chunk.
+        if block.poa.chunk.is_some() && block.poa.tx_path.is_none() && block.poa.data_path.is_none()
+        {
+            return Err(PreValidationError::PoACapacityChunkPresent);
+        }
         if block.vdf_limiter_info.vdf_difficulty.is_some()
             || block.vdf_limiter_info.next_vdf_difficulty.is_some()
         {
@@ -2133,21 +2145,32 @@ pub async fn prevalidate_block(
         "Prevalidating block",
     );
 
-    let poa_chunk: &[u8] = match &block.poa.chunk {
-        Some(chunk) => chunk.as_ref(),
-        None => return Err(PreValidationError::PoAChunkMissing),
+    // A version 2 capacity header has no chunk. The blocking PoA check
+    // rebuilds the entropy once and checks both hashes. This stage does not.
+    let v2_capacity =
+        block.version() >= 2 && block.poa.tx_path.is_none() && block.poa.data_path.is_none();
+    let poa_chunk: Option<&[u8]> = if v2_capacity {
+        if block.poa.chunk.is_some() {
+            return Err(PreValidationError::PoACapacityChunkPresent);
+        }
+        None
+    } else {
+        let Some(chunk) = &block.poa.chunk else {
+            return Err(PreValidationError::PoAChunkMissing);
+        };
+        let poa_chunk = chunk.as_ref();
+        poa_chunk_within_configured_len(poa_chunk, config.consensus.chunk_size)?;
+        let block_poa_hash: H256 = irys_types::hash_sha256(poa_chunk).into();
+        if block.chunk_hash != block_poa_hash {
+            return Err(PreValidationError::PoAChunkHashMismatch {
+                expected: block.chunk_hash,
+                got: block_poa_hash,
+                ledger_id: None,
+                ledger_chunk_offset: None,
+            });
+        }
+        Some(poa_chunk)
     };
-    poa_chunk_within_configured_len(poa_chunk, config.consensus.chunk_size)?;
-
-    let block_poa_hash: H256 = irys_types::hash_sha256(poa_chunk).into();
-    if block.chunk_hash != block_poa_hash {
-        return Err(PreValidationError::PoAChunkHashMismatch {
-            expected: block.chunk_hash,
-            got: block_poa_hash,
-            ledger_id: None,
-            ledger_chunk_offset: None,
-        });
-    }
 
     // Check prev_output (vdf)
     if irys_vdf::verify::prev_output_is_valid(block, previous_block).is_err() {
@@ -2270,8 +2293,11 @@ pub async fn prevalidate_block(
         "solution_hash_is_valid",
     );
 
-    // Verify the solution_hash cryptographic link to PoA chunk, partition_chunk_offset and VDF seed
-    solution_hash_link_is_valid(block, poa_chunk, &config.consensus.hardforks)?;
+    // A version 2 capacity header has no chunk here. The blocking check
+    // rebuilds the entropy and checks this link from those bytes.
+    if let Some(poa_chunk) = poa_chunk {
+        solution_hash_link_is_valid(block, poa_chunk, &config.consensus.hardforks)?;
+    }
     debug!(
         block.hash = ?block.block_hash,
         block.height = ?block.height,
@@ -5842,33 +5868,8 @@ pub fn poa_is_valid(
         )
         .map_err(|error| PreValidationError::MerkleProofInvalid(error.to_string()))?;
     } else {
-        let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
-        // Historical pre-Echo blocks stay valid with the legacy packing.
-        // After Echo a capacity PoA must name an assigned partition.
-        let packing = match epoch_snapshot
-            .partition_assignments
-            .get_assignment(poa.partition_hash)
-        {
-            Some(assignment) => assignment.packing,
-            None if !config.hardforks.is_echo_active_at_height(block_height) => {
-                PartitionPacking::legacy(config)
-            }
-            None => {
-                return Err(PreValidationError::PartitionAssignmentMissing {
-                    partition_hash: poa.partition_hash,
-                });
-            }
-        };
-        tracing::Span::current().record("packing", tracing::field::debug(&packing));
-        compute_entropy(
-            packing,
-            *miner_address,
-            poa.partition_chunk_offset as u64,
-            poa.partition_hash,
-            config.chunk_size as usize,
-            &mut entropy_chunk,
-            config.chain_id,
-        );
+        let entropy_chunk =
+            capacity_entropy_bytes(poa, epoch_snapshot, config, miner_address, block_height)?;
         if entropy_chunk != poa_chunk {
             return Err(PreValidationError::PoACapacityChunkMismatch {
                 entropy_first: entropy_chunk.first().copied(),
@@ -5877,6 +5878,109 @@ pub fn poa_is_valid(
         }
     }
     Ok(())
+}
+
+/// Header hashes a version 2 capacity check compares with one entropy chunk.
+#[derive(Debug, Clone, Copy)]
+pub struct V2CapacityLink {
+    pub chunk_hash: H256,
+    pub solution_hash: H256,
+    pub vdf_output: H256,
+    pub delta: irys_types::hardfork_config::Activation<irys_types::hardfork_config::Delta>,
+}
+
+/// Check `chunk_hash` and `solution_hash` against one entropy chunk.
+pub fn v2_capacity_entropy_link_is_valid(
+    entropy: &[u8],
+    partition_chunk_offset: u32,
+    link: &V2CapacityLink,
+) -> Result<(), PreValidationError> {
+    let got: H256 = irys_types::hash_sha256(entropy).into();
+    if got != link.chunk_hash {
+        return Err(PreValidationError::PoAChunkHashMismatch {
+            expected: link.chunk_hash,
+            got,
+            ledger_id: None,
+            ledger_chunk_offset: None,
+        });
+    }
+    let expected = irys_types::compute_solution_hash(
+        entropy,
+        partition_chunk_offset,
+        &link.vdf_output,
+        link.delta,
+    );
+    if link.solution_hash == expected {
+        Ok(())
+    } else {
+        Err(PreValidationError::SolutionHashLinkInvalid {
+            expected,
+            got: link.solution_hash,
+        })
+    }
+}
+
+/// Entropy for a capacity PoA. One caller computes it once per check.
+fn capacity_entropy_bytes(
+    poa: &PoaData,
+    epoch_snapshot: &EpochSnapshot,
+    config: &ConsensusConfig,
+    miner_address: &IrysAddress,
+    block_height: u64,
+) -> Result<Vec<u8>, PreValidationError> {
+    let mut entropy_chunk = Vec::<u8>::with_capacity(config.chunk_size as usize);
+    // Historical pre-Echo blocks stay valid with the legacy packing.
+    // After Echo a capacity PoA must name an assigned partition.
+    let packing = match epoch_snapshot
+        .partition_assignments
+        .get_assignment(poa.partition_hash)
+    {
+        Some(assignment) => assignment.packing,
+        None if !config.hardforks.is_echo_active_at_height(block_height) => {
+            PartitionPacking::legacy(config)
+        }
+        None => {
+            return Err(PreValidationError::PartitionAssignmentMissing {
+                partition_hash: poa.partition_hash,
+            });
+        }
+    };
+    tracing::Span::current().record("packing", tracing::field::debug(&packing));
+    compute_entropy(
+        packing,
+        *miner_address,
+        poa.partition_chunk_offset as u64,
+        poa.partition_hash,
+        config.chunk_size as usize,
+        &mut entropy_chunk,
+        config.chain_id,
+    );
+    Ok(entropy_chunk)
+}
+
+/// Version 2 capacity PoA. The header has no chunk. This computes entropy once
+/// and checks `chunk_hash` and `solution_hash` against those bytes.
+pub fn v2_capacity_poa_is_valid(
+    poa: &PoaData,
+    epoch_snapshot: &EpochSnapshot,
+    config: &ConsensusConfig,
+    miner_address: &IrysAddress,
+    block_height: u64,
+    link: &V2CapacityLink,
+) -> Result<(), PreValidationError> {
+    if poa.chunk.is_some() {
+        return Err(PreValidationError::PoACapacityChunkPresent);
+    }
+    let geometry = epoch_snapshot.geometry();
+    if u64::from(poa.partition_chunk_offset) >= geometry.partition_chunks {
+        return Err(PreValidationError::PoAChunkOffsetOutOfBlockBounds);
+    }
+    if config.hardforks.is_echo_active_at_height(block_height) {
+        poa_partition_is_owned_by_miner(poa.partition_hash, *miner_address, epoch_snapshot)?;
+        poa_ledger_matches_assignment(poa, epoch_snapshot)?;
+    }
+    let entropy = capacity_entropy_bytes(poa, epoch_snapshot, config, miner_address, block_height)?;
+    v2_capacity_entropy_link_is_valid(&entropy, poa.partition_chunk_offset, link)
 }
 
 /// Validates that the shadow transactions in the EVM block match the expected shadow transactions
@@ -9949,6 +10053,68 @@ mod tests {
         assert!(
             matches!(error, PreValidationError::PoAChunkMissing),
             "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prevalidation_accepts_a_version_2_capacity_header_with_no_chunk() {
+        let (block, snapshot, tx) = foreign_chain_ingress_proof_block(false);
+        let inner = match block {
+            IrysBlockHeader::V1(inner) | IrysBlockHeader::V2(inner) => inner,
+        };
+        let mut block = IrysBlockHeader::V2(inner);
+        block.poa.tx_path = None;
+        block.poa.data_path = None;
+        block.poa.ledger_id = None;
+        block.poa.chunk = None;
+        let transactions = BlockTransactions {
+            data_txs: std::collections::HashMap::from([(DataLedger::Publish, vec![tx])]),
+            ..Default::default()
+        };
+        let previous_block = IrysBlockHeader::new_mock_header();
+        let parent_ema_snapshot = EmaSnapshot::genesis(&previous_block);
+        let config = snapshot.config.clone();
+        let pool = Arc::new(irys_vdf::build_verification_pool(&config.vdf));
+        let reward_curve = Arc::new(crate::block_reward::reward_curve_from_config(
+            &config.consensus,
+        ));
+        let sealed_block =
+            SealedBlock::new_unchecked(Arc::new(block.clone()), transactions.clone());
+        let result = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot.clone()),
+            config.clone(),
+            Arc::clone(&pool),
+            Arc::clone(&reward_curve),
+            &parent_ema_snapshot,
+        )
+        .await;
+        let error = result.expect_err("later checks still run");
+        assert!(
+            !matches!(
+                error,
+                PreValidationError::PoAChunkMissing | PreValidationError::PoACapacityChunkPresent
+            ),
+            "a chunk-less version 2 capacity header is not a missing chunk: {error:?}"
+        );
+
+        block.poa.chunk = Some(irys_types::Base64(vec![1]));
+        let sealed_block = SealedBlock::new_unchecked(Arc::new(block), transactions);
+        let result = prevalidate_block(
+            &sealed_block,
+            &previous_block,
+            Arc::new(snapshot),
+            config,
+            pool,
+            reward_curve,
+            &parent_ema_snapshot,
+        )
+        .await;
+        let error = result.expect_err("a carried capacity chunk is refused");
+        assert!(
+            matches!(error, PreValidationError::PoACapacityChunkPresent),
+            "{error:?}"
         );
     }
 
@@ -15379,7 +15545,109 @@ mod canonical_header_field_tests {
     }
 
     fn v2_header() -> IrysBlockHeader {
-        IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header())
+        let mut header = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        // The mock body is a capacity PoA that still carries the version 1 chunk.
+        header.poa.chunk = None;
+        header
+    }
+
+    #[test]
+    fn v2_capacity_poa_with_a_chunk_is_rejected_and_v1_keeps_it() {
+        let mut v2 = v2_header();
+        assert!(block_header_fields_are_canonical(&v2).is_ok());
+        v2.poa.chunk = Some(Base64(vec![0xA5]));
+        assert_eq!(
+            block_header_fields_are_canonical(&v2),
+            Err(PreValidationError::PoACapacityChunkPresent)
+        );
+        assert_eq!(
+            PreValidationError::PoACapacityChunkPresent.metric_reason(),
+            "poa_capacity_chunk_present"
+        );
+
+        let v1 = IrysBlockHeader::new_mock_header();
+        assert!(v1.poa.chunk.is_some());
+        assert!(block_header_fields_are_canonical(&v1).is_ok());
+    }
+
+    #[test]
+    fn v2_capacity_checks_both_hashes_from_one_entropy_chunk() {
+        let mut consensus = ConsensusConfig::testing();
+        consensus.chunk_size = 32;
+        consensus.entropy_packing_iterations = 1_000;
+        consensus.hardforks.echo = None;
+        let snapshot = EpochSnapshot::default();
+        let miner = IrysAddress::repeat_byte(7);
+        let partition_hash = H256::repeat_byte(9);
+        let packing = PartitionPacking::legacy(&consensus);
+        let mut entropy = Vec::new();
+        compute_entropy(
+            packing,
+            miner,
+            0,
+            partition_hash,
+            consensus.chunk_size as usize,
+            &mut entropy,
+            consensus.chain_id,
+        );
+        let chunk_hash = H256::from(irys_types::hash_sha256(&entropy));
+        let solution_hash =
+            irys_types::compute_solution_hash(&entropy, 0, &H256::zero(), Activation::Inactive);
+        let poa = PoaData {
+            partition_chunk_offset: 0,
+            partition_hash,
+            chunk: None,
+            ledger_id: None,
+            tx_path: None,
+            data_path: None,
+        };
+        let link = V2CapacityLink {
+            chunk_hash,
+            solution_hash,
+            vdf_output: H256::zero(),
+            delta: Activation::Inactive,
+        };
+
+        let ok = v2_capacity_poa_is_valid(&poa, &snapshot, &consensus, &miner, 1, &link);
+        assert!(matches!(ok, Ok(())), "{ok:?}");
+
+        let mut bad_chunk = link;
+        bad_chunk.chunk_hash = H256::repeat_byte(1);
+        let chunk_error =
+            v2_capacity_poa_is_valid(&poa, &snapshot, &consensus, &miner, 1, &bad_chunk);
+        assert!(
+            matches!(
+                chunk_error,
+                Err(PreValidationError::PoAChunkHashMismatch { .. })
+            ),
+            "{chunk_error:?}"
+        );
+
+        let mut bad_solution = link;
+        bad_solution.solution_hash = H256::repeat_byte(2);
+        let solution_error =
+            v2_capacity_poa_is_valid(&poa, &snapshot, &consensus, &miner, 1, &bad_solution);
+        assert!(
+            matches!(
+                solution_error,
+                Err(PreValidationError::SolutionHashLinkInvalid { .. })
+            ),
+            "{solution_error:?}"
+        );
+
+        let carried = PoaData {
+            chunk: Some(Base64(entropy)),
+            ..poa
+        };
+        let carried_error =
+            v2_capacity_poa_is_valid(&carried, &snapshot, &consensus, &miner, 1, &link);
+        assert!(
+            matches!(
+                carried_error,
+                Err(PreValidationError::PoACapacityChunkPresent)
+            ),
+            "{carried_error:?}"
+        );
     }
 
     #[test]
