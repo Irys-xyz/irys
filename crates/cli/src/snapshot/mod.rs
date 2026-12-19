@@ -829,6 +829,35 @@ mod round_trip_tests {
         }
     }
 
+    /// A bare `block_index` file is not the block-index directory. Forced import
+    /// must refuse it before the target changes.
+    #[test]
+    fn forced_import_refuses_a_bare_block_index_file() {
+        let src_keep = TempDirBuilder::new().build();
+        build_source(src_keep.path());
+        let (_archive_keep, archive_path) = build_snapshot(src_keep.path(), 4251);
+        let (_crafted_keep, crafted) =
+            repack_with_rebuilt_manifest(&archive_path, &|staging: &Path| {
+                std::fs::write(staging.join("block_index"), b"not-a-directory").expect("bare file");
+            });
+
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(ImportOpts {
+            input: crafted,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4251,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect_err("a bare block_index file must be refused");
+        assert!(
+            err.to_string().contains("block_index") && err.to_string().contains("directory"),
+            "{err}"
+        );
+        assert_eq!(file_bytes(&target_dir), before);
+    }
+
     fn repack_with_rebuilt_manifest(
         original: &Path,
         edit: &dyn Fn(&Path),

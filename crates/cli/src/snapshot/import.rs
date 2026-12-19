@@ -337,8 +337,9 @@ fn walk_and_verify(root: &Path, dir: &Path, allowed: &BTreeSet<&str>) -> eyre::R
     Ok(())
 }
 
-/// Genesis entries are exactly those two files. The four shared directories
-/// may have descendants. A path the Reth exporter omits is refused here too.
+/// Genesis entries are exactly those two files. Each of the four shared
+/// directories must contain a file. A path the Reth exporter omits is refused
+/// here too.
 fn refuse_disallowed_declared_paths(files: &[ManifestFile]) -> eyre::Result<()> {
     for file in files {
         let path = file.path.as_str();
@@ -354,8 +355,13 @@ fn refuse_disallowed_declared_paths(files: &[ManifestFile]) -> eyre::Result<()> 
                     );
                 }
             }
-            RETH_SUBDIR => {
-                if let Some(under) = rest
+            IRYS_CONSENSUS_SUBDIR | IRYS_CACHE_SUBDIR | BLOCK_INDEX_SUBDIR | RETH_SUBDIR => {
+                let Some(under) = rest else {
+                    eyre::bail!(
+                        "snapshot declares {path}, but {root} must be a directory with a file under it"
+                    );
+                };
+                if root == RETH_SUBDIR
                     && irys_reth_node_bridge::snapshot::is_reth_node_local_path(under)
                 {
                     eyre::bail!(
@@ -363,7 +369,6 @@ fn refuse_disallowed_declared_paths(files: &[ManifestFile]) -> eyre::Result<()> 
                     );
                 }
             }
-            IRYS_CONSENSUS_SUBDIR | IRYS_CACHE_SUBDIR | BLOCK_INDEX_SUBDIR => {}
             _ => {}
         }
     }
