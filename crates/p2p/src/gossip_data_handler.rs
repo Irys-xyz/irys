@@ -2328,8 +2328,8 @@ mod body_fetch_recovery_tests {
     use irys_types::SealedBlock;
     use irys_types::v2::GossipDataV2;
     use irys_types::{
-        Base64, BlockBody, Config, H256, IrysAddress, IrysBlockHeader, IrysPeerId, NodeConfig,
-        PeerScore, hash_sha256,
+        Base64, BlockBody, Config, H256, H256List, IrysAddress, IrysBlockHeader, IrysPeerId,
+        NodeConfig, PeerScore, hash_sha256,
     };
     use irys_utils::circuit_breaker::CircuitBreakerConfig;
     use std::net::SocketAddr;
@@ -2438,6 +2438,8 @@ mod body_fetch_recovery_tests {
         };
         header.height = 1;
         header.previous_block_hash = H256::random();
+        header.vdf_limiter_info.global_step_number = 1;
+        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
         let chunk = vec![0xA5; 32];
         header.chunk_hash = H256::from(hash_sha256(&chunk));
         header.poa.chunk = Some(Base64(chunk));
@@ -3716,6 +3718,8 @@ mod proof_list_admission_order_tests {
         };
         header.height = 1;
         header.previous_block_hash = H256::random();
+        header.vdf_limiter_info.global_step_number = 1;
+        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
         let chunk = vec![0xA5; 32];
         header.chunk_hash = H256::from(hash_sha256(&chunk));
         header.poa.chunk = Some(Base64(chunk));

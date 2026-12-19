@@ -105,13 +105,16 @@ impl HeaderCommitment {
             poa,
             vdf_limiter_info,
         );
-        let system_ledger_hashes: Vec<H256> =
-            system_ledgers.iter().map(system_ledger_hash).collect();
+        let system_ledgers_hash = SYSTEM_LEDGERS.digest_chunks(
+            system_ledgers
+                .iter()
+                .map(|ledger| system_ledger_hash(ledger).0),
+        );
 
         Self {
             chain: H256(chain),
             detail: H256(DETAIL.digest(&[&state, &mining.0])),
-            system_ledgers: H256(digest_hash_list(&SYSTEM_LEDGERS, &system_ledger_hashes)),
+            system_ledgers: H256(system_ledgers_hash),
             data_ledger_hashes: data_ledgers
                 .iter()
                 .map(|ledger| {
@@ -276,18 +279,13 @@ fn system_ledger_hash(ledger: &SystemTransactionLedger) -> H256 {
 /// One hash for each Publish transaction, then one hash over the groups. The
 /// omitted proof fields are equal to values that other parts commit to.
 fn ingress_proofs_hash(proofs: &IngressProofsList) -> [u8; 32] {
-    let group_hashes: Vec<H256> = proofs
-        .0
-        .iter()
-        .map(|group| {
-            // Admission tests read this count. A malformed list must stay at zero.
-            #[cfg(feature = "test-utils")]
-            note_ingress_proof_group_hash();
-            let encoded: Vec<u8> = group.iter().flat_map(encode_ingress_proof).collect();
-            H256(INGRESS_PROOF_GROUP.digest(&[&encoded]))
-        })
-        .collect();
-    digest_hash_list(&INGRESS_PROOFS, &group_hashes)
+    INGRESS_PROOFS.digest_chunks(proofs.0.iter().map(|group| {
+        // Admission tests read this count. A malformed list must stay at zero.
+        #[cfg(feature = "test-utils")]
+        note_ingress_proof_group_hash();
+        let encoded: Vec<u8> = group.iter().flat_map(encode_ingress_proof).collect();
+        INGRESS_PROOF_GROUP.digest(&[&encoded])
+    }))
 }
 
 // Group hashes on this thread. Signing also hashes, so a test resets the
@@ -372,8 +370,7 @@ fn hash_list_bytes(list: &H256List) -> [u8; 32] {
 }
 
 fn digest_hash_list(domain: &TaggedHashDomain, hashes: &[H256]) -> [u8; 32] {
-    let parts: Vec<&[u8]> = hashes.iter().map(H256::as_bytes).collect();
-    domain.digest(&parts)
+    domain.digest_chunks(hashes.iter().map(|hash| hash.0))
 }
 
 #[cfg(test)]

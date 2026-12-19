@@ -6977,6 +6977,8 @@ mod tests {
             let chunk = vec![0xA5; 32];
             header.chunk_hash = H256::from(hash_sha256(&chunk));
             header.poa.chunk = Some(Base64(chunk));
+            header.vdf_limiter_info.global_step_number = 1;
+            header.vdf_limiter_info.steps = irys_types::H256List(vec![H256::zero()]);
             header.test_sign();
             Arc::new(header)
         }

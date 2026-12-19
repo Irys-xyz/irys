@@ -270,6 +270,15 @@ fn count_exceeds(len: usize, max: u64) -> bool {
     }
 }
 
+/// Validation accepts a step list only when it is non-empty and no longer
+/// than `global_step_number`.
+fn vdf_steps_are_within_global_step(global_step_number: u64, step_count: usize) -> bool {
+    match u64::try_from(step_count) {
+        Ok(count) => count > 0 && count <= global_step_number,
+        Err(_) => false,
+    }
+}
+
 /// A transaction path is 16 bytes plus at most 32 siblings of 32 bytes.
 /// Validation rejects a longer buffer before it reads the path.
 fn tx_path_exceeds_validation_max(path: &Base64) -> bool {
@@ -363,6 +372,19 @@ impl IrysBlockHeader {
         if matches!(self, Self::V2(_)) && !self.v2_admission_bounds_hold(consensus) {
             return false;
         }
+        // Presence and length are known from the parsed header. Check them
+        // before the commitment hash and the signature recovery.
+        if let Self::V2(_) = self {
+            let Some(chunk) = &self.poa.chunk else {
+                return false;
+            };
+            let Ok(chunk_limit) = usize::try_from(consensus.chunk_size) else {
+                return false;
+            };
+            if chunk.len() > chunk_limit {
+                return false;
+            }
+        }
         if !self.is_signature_valid(consensus.chain_id) {
             return false;
         }
@@ -372,11 +394,7 @@ impl IrysBlockHeader {
         let Some(chunk) = &self.poa.chunk else {
             return false;
         };
-        let Ok(chunk_limit) = usize::try_from(consensus.chunk_size) else {
-            return false;
-        };
-        chunk.len() <= chunk_limit
-            && H256::from(crate::hash_sha256(chunk.as_ref())) == self.chunk_hash
+        H256::from(crate::hash_sha256(chunk.as_ref())) == self.chunk_hash
     }
 
     /// Structural limits full validation already enforces, applied before the
@@ -404,10 +422,19 @@ impl IrysBlockHeader {
             return false;
         }
         // Validation compares only the last step with this count. A longer
-        // list cannot pass. The earlier steps have no such count.
+        // list cannot pass.
         if self.vdf_limiter_info.last_step_checkpoints.len()
             > consensus.vdf.num_checkpoints_in_vdf_step
         {
+            return false;
+        }
+        // Validation rejects an empty step list, and a list longer than
+        // `global_step_number`, before it trusts the header. The same rule
+        // here keeps that work out of the commitment hash.
+        if !vdf_steps_are_within_global_step(
+            self.vdf_limiter_info.global_step_number,
+            self.vdf_limiter_info.steps.len(),
+        ) {
             return false;
         }
         if self.system_ledgers.len() > SystemLedger::ALL.len() {
@@ -2398,6 +2425,8 @@ mod tests {
     fn version_2_full_header_authentication_checks_the_poa_chunk() {
         let chunk = vec![0xA5; 32];
         let mut header = IrysBlockHeader::V2(mock_header());
+        header.vdf_limiter_info.global_step_number = 1;
+        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
         header.chunk_hash = H256::from(crate::hash_sha256(&chunk));
         header.poa.chunk = Some(Base64(chunk));
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
@@ -2448,6 +2477,8 @@ mod tests {
 
         let signed = |tx_count: usize, groups: Option<Vec<Vec<_>>>| {
             let mut inner = mock_header();
+            inner.vdf_limiter_info.global_step_number = 1;
+            inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
             inner.data_ledgers[0].tx_ids = H256List(
                 (1..=tx_count)
                     .map(|byte| H256::from([u8::try_from(byte).unwrap(); 32]))
@@ -2495,6 +2526,10 @@ mod tests {
 
     fn signed_v2(config: &Config, build: impl FnOnce(&mut IrysBlockHeaderV1)) -> IrysBlockHeader {
         let mut inner = mock_header();
+        // Admission refuses an empty step list. A caller that replaces `steps`
+        // must set `global_step_number` to at least that length.
+        inner.vdf_limiter_info.global_step_number = 1;
+        inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
         build(&mut inner);
         let mut header = IrysBlockHeader::V2(inner);
         config.irys_signer().sign_block_header(&mut header).unwrap();
@@ -2530,7 +2565,8 @@ mod tests {
     /// A data path stops at the chunk path of chunk 0 of the largest upload.
     /// The last-step checkpoint list stops at the configured count. One byte
     /// or one checkpoint past that maximum is rejected before the mining hash.
-    /// The earlier VDF steps are not capped by that count. Version 1 is unchanged.
+    /// A longer step list stays admitted when `global_step_number` covers it.
+    /// Version 1 is unchanged.
     #[test]
     fn version_2_admission_bounds_paths_and_last_step_checkpoints() {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
@@ -2589,15 +2625,17 @@ mod tests {
         );
         assert_eq!(hashed, 0, "an oversized data path must not be hashed");
 
+        let step_count = checkpoints + 8;
         let checkpoints_exact = signed_v2(&config, |inner| {
+            inner.vdf_limiter_info.global_step_number = u64::try_from(step_count).unwrap();
             inner.vdf_limiter_info.last_step_checkpoints =
                 H256List(vec![H256::zero(); checkpoints]);
-            inner.vdf_limiter_info.steps = H256List(vec![H256::zero(); checkpoints + 8]);
+            inner.vdf_limiter_info.steps = H256List(vec![H256::zero(); step_count]);
         });
         let (admitted, hashed) = mining_hashes_by_admission(&checkpoints_exact, consensus);
         assert!(
             admitted,
-            "the configured checkpoint count must be admitted, and a longer step list stays admitted"
+            "the configured checkpoint count must be admitted, and a longer step list stays admitted when it fits global_step_number"
         );
         assert_eq!(hashed, 1);
 
@@ -2627,6 +2665,77 @@ mod tests {
             "version 1 admission does not use the version 2 bounds"
         );
         assert_eq!(hashed, 0, "a version 1 id is the hash of the signature");
+    }
+
+    /// A step list as long as `global_step_number` is admitted and hashed once.
+    /// One more step, or an empty list, is refused before any commitment hash.
+    /// A missing chunk, or a chunk one byte over the configured size, is also
+    /// refused before that hash. The chunk bytes are checked after the signature.
+    #[test]
+    fn version_2_admission_bounds_vdf_steps_and_chunk_length_before_the_hash() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = &config.consensus;
+        let step_count = 64_usize;
+
+        let consistent = signed_v2(&config, |inner| {
+            inner.vdf_limiter_info.global_step_number = step_count as u64;
+            inner.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(1); step_count]);
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&consistent, consensus);
+        assert!(
+            admitted,
+            "a step list as long as global_step_number must be admitted"
+        );
+        assert_eq!(hashed, 1, "a consistent step list is hashed once");
+
+        let one_over = signed_v2(&config, |inner| {
+            inner.vdf_limiter_info.global_step_number = step_count as u64;
+            inner.vdf_limiter_info.steps = H256List(vec![H256::repeat_byte(1); step_count + 1]);
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&one_over, consensus);
+        assert!(
+            !admitted,
+            "one step over global_step_number must be rejected"
+        );
+        assert_eq!(hashed, 0, "one step too many must not be hashed");
+
+        let empty = signed_v2(&config, |inner| {
+            inner.vdf_limiter_info.global_step_number = step_count as u64;
+            inner.vdf_limiter_info.steps = H256List::new();
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&empty, consensus);
+        assert!(!admitted, "an empty step list must be rejected");
+        assert_eq!(hashed, 0, "an empty step list must not be hashed");
+
+        let missing_chunk = signed_v2(&config, |inner| {
+            inner.vdf_limiter_info.global_step_number = 1;
+            inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+            inner.poa.chunk = None;
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&missing_chunk, consensus);
+        assert!(
+            !admitted,
+            "a version 2 header with no chunk must be rejected"
+        );
+        assert_eq!(hashed, 0, "a missing chunk must not be hashed");
+
+        let chunk_limit = usize::try_from(consensus.chunk_size).unwrap();
+        let too_long = signed_v2(&config, |inner| {
+            inner.vdf_limiter_info.global_step_number = 1;
+            inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+            let bytes = vec![0_u8; chunk_limit + 1];
+            inner.chunk_hash = H256::from(crate::hash_sha256(&bytes));
+            inner.poa.chunk = Some(Base64(bytes));
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&too_long, consensus);
+        assert!(
+            !admitted,
+            "a chunk one byte over the configured size must be rejected"
+        );
+        assert_eq!(
+            hashed, 0,
+            "a chunk one byte over the configured size must not be hashed"
+        );
     }
 
     fn consensus_with_caps(
@@ -3000,6 +3109,8 @@ mod tests {
         let chunk_len = usize::try_from(consensus.chunk_size).unwrap();
         let chunk = vec![0xA5; chunk_len];
         let mut header = IrysBlockHeader::V2(mock_header());
+        header.vdf_limiter_info.global_step_number = 1;
+        header.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
         header.chunk_hash = H256::from(crate::hash_sha256(&chunk));
         header.poa.chunk = Some(Base64(chunk));
         config.irys_signer().sign_block_header(&mut header).unwrap();
