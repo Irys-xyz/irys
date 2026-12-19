@@ -19,7 +19,7 @@ use reth_codecs::Compact;
 use reth_db_api::table::Compress;
 use std::collections::HashMap;
 
-fn hash32(byte: u8) -> H256 {
+pub(crate) fn hash32(byte: u8) -> H256 {
     H256::from([byte; 32])
 }
 
@@ -39,7 +39,7 @@ fn compact_bytes<T: Compact>(value: &T) -> Vec<u8> {
     buf
 }
 
-fn ordinary_body() -> IrysBlockHeaderV1 {
+pub(crate) fn ordinary_body() -> IrysBlockHeaderV1 {
     let mut header = IrysBlockHeaderV1::default();
     header.block_hash = hash32(0x10);
     header.signature = fixed_signature();
@@ -107,7 +107,7 @@ fn ordinary_body() -> IrysBlockHeaderV1 {
     header
 }
 
-fn one_block_proof() -> BlockIngressProof {
+pub(crate) fn one_block_proof() -> BlockIngressProof {
     BlockIngressProof::V2(BlockIngressProofV2 {
         signature: fixed_signature(),
         chunk_start: 1,
@@ -131,7 +131,7 @@ fn one_flat_proof() -> IngressProof {
     })
 }
 
-fn header_with_proofs(proofs: Option<IngressProofsList>) -> IrysBlockHeader {
+pub(crate) fn header_with_proofs(proofs: Option<IngressProofsList>) -> IrysBlockHeader {
     let mut body = IrysBlockHeaderV1::default();
     body.block_hash = hash32(0xA0);
     body.data_ledgers = vec![DataTransactionLedger {
@@ -146,7 +146,7 @@ fn header_with_proofs(proofs: Option<IngressProofsList>) -> IrysBlockHeader {
     IrysBlockHeader::V1(body)
 }
 
-fn data_tx(perm_fee: Option<BoundedFee>, term_fee: BoundedFee) -> DataTransactionHeader {
+pub(crate) fn data_tx(perm_fee: Option<BoundedFee>, term_fee: BoundedFee) -> DataTransactionHeader {
     DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
         tx: DataTransactionHeaderV1 {
             id: hash32(0xB0),
@@ -166,7 +166,7 @@ fn data_tx(perm_fee: Option<BoundedFee>, term_fee: BoundedFee) -> DataTransactio
     })
 }
 
-fn commitment_v1(kind: CommitmentTypeV1, value: U256) -> CommitmentTransaction {
+pub(crate) fn commitment_v1(kind: CommitmentTypeV1, value: U256) -> CommitmentTransaction {
     CommitmentTransaction::V1(CommitmentV1WithMetadata {
         tx: CommitmentTransactionV1 {
             id: hash32(0xC0),
@@ -182,7 +182,7 @@ fn commitment_v1(kind: CommitmentTypeV1, value: U256) -> CommitmentTransaction {
     })
 }
 
-fn commitment_v2(kind: CommitmentTypeV2, value: U256) -> CommitmentTransaction {
+pub(crate) fn commitment_v2(kind: CommitmentTypeV2, value: U256) -> CommitmentTransaction {
     CommitmentTransaction::V2(CommitmentV2WithMetadata {
         tx: CommitmentTransactionV2 {
             id: hash32(0xC0),
@@ -198,7 +198,7 @@ fn commitment_v2(kind: CommitmentTypeV2, value: U256) -> CommitmentTransaction {
     })
 }
 
-fn cache_row(expiry: Option<u64>) -> CachedDataRoot {
+pub(crate) fn cache_row(expiry: Option<u64>) -> CachedDataRoot {
     CachedDataRoot {
         data_size: 4096,
         data_root: DataRoot(hash32(0xD0)),
@@ -261,7 +261,7 @@ fn push_row(rows: &mut Vec<NamedRow>, name: &'static str, bytes: Vec<u8>) {
     rows.push(NamedRow { name, bytes });
 }
 
-fn frozen_rows() -> HashMap<&'static str, Vec<u8>> {
+pub(crate) fn frozen_rows() -> HashMap<&'static str, Vec<u8>> {
     let mut rows = HashMap::new();
     let mut name: Option<&str> = None;
     for line in include_str!("testdata/legacy_rows.txt").lines() {

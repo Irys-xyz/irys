@@ -31,6 +31,8 @@ pub mod tables;
 /// does not store one.
 pub mod tx_path_derive;
 
+mod compact_row;
+
 #[cfg(test)]
 mod legacy_row_fixtures;
 
