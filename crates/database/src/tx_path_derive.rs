@@ -126,7 +126,7 @@ pub fn tx_header_schema(version: Option<u32>) -> TxHeaderSchema {
         Some(version @ (3..=5)) => TxHeaderSchema {
             readable: false,
             message: format!(
-                "schema V{version} is not the current tx-header layout. A populated pre-V5 store has data transactions this binary does not read. A V5 store can hold ingress proofs this binary rejects. A read-only open does not migrate."
+                "schema V{version} is not the current tx-header layout. A populated pre-V5 store has data transactions this binary does not read. A V3, V4, or V5 store can hold ingress proofs this binary rejects. A read-only open does not migrate."
             ),
         },
         Some(version) if version > 7 => TxHeaderSchema {
@@ -285,14 +285,14 @@ fn derive_tx_path_at_offset_timed(
         let cpu_at = Instant::now();
         let (tx_index, tx_ledger_start) =
             assign_tx_index(&headers, &bounds, chunk_offset, chunk_size)?;
-        let (tx_root, proof, _) =
+        let (tx_root, proof, block_total) =
             build_tx_root_proof(ledger.get_id(), &headers, tx_index, chunk_size)?;
         let committed = committed_tx_root(&header, ledger)?;
         eyre::ensure!(
             tx_root == committed,
             "derived tx_root {tx_root} != header tx_root {committed}"
         );
-        require_span_matches_total(&bounds, authenticated_proof_total(&proof.proof)?)?;
+        require_span_matches_total(&bounds, block_total)?;
         cpu_nanos = fit_nanos(cpu_at.elapsed())?;
         let chosen = &headers[tx_index];
         BuiltPath {
@@ -498,10 +498,11 @@ pub(crate) fn ledger_frontier(db: &DatabaseEnv, ledger: DataLedger) -> eyre::Res
     })
 }
 
-/// A non-current stamp in this transaction must not be typed-decoded when the
-/// table holds a row. An empty older store has no header bytes. An absent stamp
-/// is an unstamped database whose rows use the current layout.
-fn refuse_non_current_header_rows<TX: DbTx>(tx: &TX) -> eyre::Result<()> {
+/// A stamp newer than this binary is refused even when the table is empty.
+/// An older stamp is typed-decoded only when the table holds a row. An empty
+/// older store has no header bytes. An absent stamp is an unstamped database
+/// whose rows use the current layout.
+pub fn refuse_non_current_header_rows<TX: DbTx>(tx: &TX) -> eyre::Result<()> {
     use crate::metadata::MetadataKey;
     use crate::tables::{IrysDataTxHeaders, Metadata};
 
@@ -513,7 +514,13 @@ fn refuse_non_current_header_rows<TX: DbTx>(tx: &TX) -> eyre::Result<()> {
         .try_into()
         .map_err(|_| eyre!("Db schema version metadata does not have exactly 4 bytes"))?;
     let stamp = u32::from_le_bytes(arr);
-    if stamp == u32::from(irys_types::DatabaseVersion::CURRENT) {
+    let current = u32::from(irys_types::DatabaseVersion::CURRENT);
+    if stamp > current {
+        eyre::bail!(
+            "schema V{stamp} is newer than this binary supports (version {current}). A read-only tool does not migrate."
+        );
+    }
+    if stamp == current {
         return Ok(());
     }
     if tx.entries::<IrysDataTxHeaders>()? == 0 {
@@ -906,15 +913,6 @@ fn require_index_end(
         bounds.height
     );
     Ok(())
-}
-
-fn authenticated_proof_total(proof: &[u8]) -> eyre::Result<u64> {
-    let bytes = proof
-        .get(8..16)
-        .ok_or_else(|| eyre!("tx path is shorter than its block total"))?;
-    let mut total = [0_u8; 8];
-    total.copy_from_slice(bytes);
-    Ok(u64::from_be_bytes(total))
 }
 
 fn spans_from_index(
@@ -1640,9 +1638,13 @@ mod tests {
             let (tx_index, tx_start) =
                 super::assign_tx_index(&headers, &bounds, offset, chunk_size)
                     .unwrap_or_else(|error| panic!("{name} offset {offset}: {error}"));
-            let (tx_root, proof, _) =
+            let (tx_root, proof, block_total) =
                 build_tx_root_proof(DataLedger::Publish.get_id(), &headers, tx_index, chunk_size)
                     .unwrap_or_else(|error| panic!("{name} offset {offset}: {error}"));
+            assert_eq!(
+                block_total, chunk_total,
+                "{name} offset {offset} block total must equal the summed chunk count"
+            );
             assert_eq!(tx_root, merkle_root, "{name} offset {offset} root");
             assert_eq!(
                 proof.proof, merkle_proofs[tx_index].proof,
@@ -2102,6 +2104,11 @@ mod tests {
                 "{}",
                 schema.message
             );
+            assert!(
+                schema.message.contains("V3, V4, or V5"),
+                "{}",
+                schema.message
+            );
         }
         let v6 = tx_header_schema(Some(6));
         assert!(!v6.readable);
@@ -2232,6 +2239,34 @@ mod tests {
             derived.to_string().contains("data transaction"),
             "{derived}"
         );
+    }
+
+    /// A stamp this binary does not know is refused before the empty-table
+    /// shortcut. An empty future store has no rows to decode, and it is still
+    /// not this binary's layout.
+    #[test]
+    fn typed_header_read_refuses_a_future_stamp_with_no_rows() {
+        use crate::metadata::MetadataKey;
+        use crate::tables::Metadata;
+        use reth_db::transaction::DbTxMut as _;
+
+        let dir = TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            dir.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open db");
+        let future = u32::from(irys_types::DatabaseVersion::CURRENT) + 1;
+        db.update_eyre(|tx| {
+            tx.put::<Metadata>(MetadataKey::DBSchemaVersion, future.to_le_bytes().to_vec())?;
+            Ok(())
+        })
+        .expect("stamp a future schema with no data transactions");
+
+        let err = super::fetch_tx_headers(&db, &[], None)
+            .expect_err("a future stamp is refused even when the tx table is empty");
+        assert!(err.to_string().contains("newer"), "{err}");
     }
 
     #[test]
