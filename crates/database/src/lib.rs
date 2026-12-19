@@ -35,6 +35,8 @@ mod compact_row;
 mod row_value;
 
 #[cfg(test)]
+mod compact_db_acceptance;
+#[cfg(test)]
 mod legacy_row_fixtures;
 
 pub use data_ledger::*;
