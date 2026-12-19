@@ -795,35 +795,112 @@ fn chunk_range_part_segment_proof_rejects_a_wrong_end_chunk_and_a_changed_part()
     );
 }
 
-/// A one-chunk range hashes its chunk once. Equal but wrong slices still fail.
+/// A successful build hashes one chunk once and two distinct endpoints twice.
+/// Both entry points do this. Equal but wrong slices of one chunk still fail.
 #[test]
 fn chunk_range_part_rejects_equal_wrong_slices_of_one_chunk() {
     let geometry = Geometry::TESTING;
     let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
     let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    let (first, count) = (0_u64, 4_u64);
-    let (first_bytes, _) = range_chunk_bytes(&geometry, &data, first, count);
-    let part = tree.chunk_root_range_proof(0, 1).unwrap();
-    let mut wrong = first_bytes.to_vec();
+    let commitment = tree.data_commitment();
+    let data_size = tree.data_size();
+    let one_paths = stored_paths(&tree, 0, 1);
+    let one_part = tree.chunk_root_range_proof(0, 1).unwrap();
+    let (one_first, one_last) = range_chunk_bytes(&geometry, &data, 0, 4);
+    assert_eq!(one_first, one_last);
+    let two_paths = stored_paths(&tree, 0, 2);
+    let two_part = tree.chunk_root_range_proof(0, 2).unwrap();
+    let (two_first, two_last) = range_chunk_bytes(&geometry, &data, 0, 8);
+    assert_ne!(two_first, two_last);
+
+    let hashes = |build: &dyn Fn()| {
+        let _ = crate::chunk::take_chunk_root_calls();
+        build();
+        crate::chunk::take_chunk_root_calls()
+    };
+    assert_eq!(
+        hashes(&|| {
+            segment_range_proof_from_chunk_proofs(
+                &geometry,
+                &commitment,
+                data_size,
+                0,
+                4,
+                &one_paths,
+                one_first,
+                one_last,
+            )
+            .expect("one chunk from paths");
+        }),
+        1,
+        "one chunk from paths is hashed once"
+    );
+    assert_eq!(
+        hashes(&|| {
+            segment_range_proof_from_chunk_range_part(
+                &geometry,
+                &commitment,
+                data_size,
+                0,
+                4,
+                &one_part,
+                one_first,
+                one_last,
+            )
+            .expect("one chunk from a part");
+        }),
+        1,
+        "one chunk from a part is hashed once"
+    );
+    assert_eq!(
+        hashes(&|| {
+            segment_range_proof_from_chunk_proofs(
+                &geometry,
+                &commitment,
+                data_size,
+                0,
+                8,
+                &two_paths,
+                two_first,
+                two_last,
+            )
+            .expect("two chunks from paths");
+        }),
+        2,
+        "distinct endpoints from paths are hashed twice"
+    );
+    assert_eq!(
+        hashes(&|| {
+            segment_range_proof_from_chunk_range_part(
+                &geometry,
+                &commitment,
+                data_size,
+                0,
+                8,
+                &two_part,
+                two_first,
+                two_last,
+            )
+            .expect("two chunks from a part");
+        }),
+        2,
+        "distinct endpoints from a part are hashed twice"
+    );
+
+    let mut wrong = one_first.to_vec();
     wrong[0] ^= 1;
-    let _ = crate::chunk::take_chunk_root_calls();
     assert_eq!(
         segment_range_proof_from_chunk_range_part(
             &geometry,
-            &tree.data_commitment(),
-            tree.data_size(),
-            first,
-            count,
-            &part,
+            &commitment,
+            data_size,
+            0,
+            4,
+            &one_part,
             &wrong,
             &wrong,
         ),
         Err(VerifyError::ChunkRootMismatch)
-    );
-    assert_eq!(
-        crate::chunk::take_chunk_root_calls(),
-        1,
-        "a one-chunk range hashes that chunk once"
     );
 }
 
