@@ -31,6 +31,9 @@ pub mod tables;
 /// does not store one.
 pub mod tx_path_derive;
 
+#[cfg(test)]
+mod legacy_row_fixtures;
+
 pub use data_ledger::*;
 pub use database::*;
 pub use db::{DatabaseProviderCacheExt, DatabaseProviderTestExt};
