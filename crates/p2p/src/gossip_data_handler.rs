@@ -1665,7 +1665,10 @@ where
                 .is_a_trusted_peer(source_miner_address, data_source_ip)
     }
 
-    /// Fetches a block header from the network with retries, validating its authenticity each time.
+    /// Fetches a block header from the network with retries.
+    ///
+    /// The client already rejects a header whose signature or PoA chunk does not
+    /// check. This function checks the canonical fields of a header the client accepted.
     async fn fetch_header_with_retries(
         &self,
         block_hash: BlockHash,
@@ -1680,26 +1683,6 @@ where
                 .await
             {
                 Ok((source_peer_id, header)) => {
-                    if !header.is_signature_and_poa_chunk_valid(&self.config.consensus) {
-                        warn!(
-                            "Node: {}: Block {} fetched from {} has an invalid signature or PoA chunk (attempt {}/{})",
-                            self.gossip_client.mining_address,
-                            header.block_hash,
-                            source_peer_id,
-                            attempt,
-                            HEADER_AND_BODY_RETRIES
-                        );
-                        let error =
-                            GossipError::InvalidData(InvalidDataError::InvalidBlockSignature);
-                        self.peer_list.decrease_peer_score_by_peer_id(
-                            &source_peer_id,
-                            ScoreDecreaseReason::BogusData(
-                                "Invalid block signature or PoA chunk".into(),
-                            ),
-                        );
-                        failed_attempts.push((Some(source_peer_id), error));
-                        continue;
-                    }
                     if let Err(error) = block_header_fields_are_canonical(&header) {
                         warn!(
                             "Node: {}: Block {} fetched from {} has non-canonical header fields: {} (attempt {}/{})",
@@ -3862,6 +3845,38 @@ mod proof_list_admission_order_tests {
         assert!(
             body_requests > 0,
             "a well-formed list must request the body, got {result:?}"
+        );
+    }
+
+    /// `fetch_header_with_retries` does not check the header again. The client
+    /// already did.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetched_header_is_authenticated_once() {
+        let (_dir, peer_list, handler) = test_handler();
+        let header = Arc::new(well_formed_header());
+        let block_hash = header.block_hash;
+        let served = Arc::clone(&header);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |request| match request {
+            GossipDataRequestV2::BlockHeader(requested) if requested == served.block_hash => {
+                GossipResponse::Accepted(Some(GossipDataV2::BlockHeader(Arc::clone(&served))))
+            }
+            _ => GossipResponse::Accepted(None),
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x92, addr, true, PeerScore::INITIAL);
+        peer_list.add_or_update_peer(peer, true);
+
+        reset_ingress_proof_group_hash_count();
+        let fetched = handler
+            .fetch_header_with_retries(block_hash, false)
+            .await
+            .expect("the authentic header is fetched");
+        assert_eq!(fetched.block_hash, block_hash);
+        assert_eq!(
+            ingress_proof_group_hash_count(),
+            WELL_FORMED_GROUPS,
+            "the client check is the only header check"
         );
     }
 

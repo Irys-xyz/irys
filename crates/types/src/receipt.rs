@@ -9,9 +9,7 @@
 //! must contain its signed PoA chunk. A version 2 header can have
 //! `poa.chunk = None`.
 
-use crate::header_commitment::{
-    HeaderCommitment, block_hash_from_parts, data_ledger_detail_hash, data_ledger_hash,
-};
+use crate::header_commitment::{HeaderCommitment, block_hash_from_parts, data_ledger_hash};
 use crate::{
     Base64, DataLedger, DataRoot, H256, IrysBlockHeader, TxRootError, string_u64,
     verify_tx_root_proof,
@@ -120,13 +118,14 @@ impl ReceiptHeaderOpening {
             .ok_or(TxReceiptError::LedgerNotFound { ledger_id })?;
         let commitment = HeaderCommitment::new(inner, chain_id);
         let entry = &inner.data_ledgers[position];
+        let ledger_detail_hash = commitment.data_ledger_detail_hashes[position];
         let mut other_data_ledger_hashes = commitment.data_ledger_hashes;
         other_data_ledger_hashes.remove(position);
         Ok(Self {
             ledger_position: u32::try_from(position).expect("a data ledger index fits in u32"),
             total_chunks: entry.total_chunks,
             tx_root: entry.tx_root,
-            ledger_detail_hash: data_ledger_detail_hash(entry),
+            ledger_detail_hash,
             other_data_ledger_hashes,
             chain: commitment.chain,
             detail: commitment.detail,
@@ -1247,6 +1246,38 @@ mod tests {
                 &GEOMETRY,
             ),
             Err(TxReceiptError::BlockHashMismatch)
+        );
+    }
+
+    /// Opening Publish hashes each proof group once.
+    #[test]
+    fn header_opening_hashes_each_proof_group_once() {
+        use crate::IngressProofsList;
+        use crate::ingress::IngressProof;
+
+        let mut fixture = version_2_fixture();
+        let IrysBlockHeader::V2(inner) = &mut fixture.header else {
+            panic!("the version 2 fixture changed");
+        };
+        let mut publish = inner.data_ledgers[0].clone();
+        publish.ledger_id = u32::from(DataLedger::Publish);
+        publish.proofs = Some(IngressProofsList(vec![
+            vec![IngressProof::default().to_block_proof()],
+            vec![IngressProof::default().to_block_proof()],
+        ]));
+        inner.data_ledgers.insert(0, publish);
+
+        crate::reset_ingress_proof_group_hash_count();
+        ReceiptHeaderOpening::from_header(
+            &fixture.header,
+            DataLedger::Publish,
+            ConsensusConfig::testing().chain_id,
+        )
+        .expect("Publish opens");
+        assert_eq!(
+            crate::ingress_proof_group_hash_count(),
+            2,
+            "each proof group is hashed once"
         );
     }
 

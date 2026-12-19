@@ -45,6 +45,8 @@ pub(crate) struct HeaderCommitment {
     pub(crate) system_ledgers: H256,
     /// One hash for each data ledger, in header order.
     pub(crate) data_ledger_hashes: Vec<H256>,
+    /// The detail hash already computed for each data ledger, in header order.
+    pub(crate) data_ledger_detail_hashes: Vec<H256>,
 }
 
 impl HeaderCommitment {
@@ -111,21 +113,27 @@ impl HeaderCommitment {
                 .map(|ledger| system_ledger_hash(ledger).0),
         );
 
+        let mut data_ledger_detail_hashes = Vec::with_capacity(data_ledgers.len());
+        let data_ledger_hashes = data_ledgers
+            .iter()
+            .map(|ledger| {
+                let detail = data_ledger_detail_hash(ledger);
+                data_ledger_detail_hashes.push(detail);
+                data_ledger_hash(
+                    ledger.ledger_id,
+                    &ledger.tx_root,
+                    ledger.total_chunks,
+                    &detail,
+                )
+            })
+            .collect();
+
         Self {
             chain: H256(chain),
             detail: H256(DETAIL.digest(&[&state, &mining.0])),
             system_ledgers: H256(system_ledgers_hash),
-            data_ledger_hashes: data_ledgers
-                .iter()
-                .map(|ledger| {
-                    data_ledger_hash(
-                        ledger.ledger_id,
-                        &ledger.tx_root,
-                        ledger.total_chunks,
-                        &data_ledger_detail_hash(ledger),
-                    )
-                })
-                .collect(),
+            data_ledger_hashes,
+            data_ledger_detail_hashes,
         }
     }
 
