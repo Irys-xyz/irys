@@ -168,7 +168,9 @@ fn compact_db_v7_new_tag_keeps_the_stamp_and_the_bytes() {
     assert_eq!(
         error.downcast_ref::<DatabaseMigrationError>(),
         Some(&DatabaseMigrationError::StoredRowRejected {
-            table: "IrysBlockHeaders"
+            table: "IrysBlockHeaders",
+            key: header.block_hash,
+            reason: "new storage tag",
         })
     );
     assert_eq!(raw_block(&consensus, header.block_hash), bytes);
@@ -193,7 +195,9 @@ fn compact_db_v7_id_mismatch_keeps_the_stamp_and_the_bytes() {
     assert_eq!(
         error.downcast_ref::<DatabaseMigrationError>(),
         Some(&DatabaseMigrationError::StoredRowRejected {
-            table: "IrysBlockHeaders"
+            table: "IrysBlockHeaders",
+            key,
+            reason: "id mismatch",
         })
     );
     assert_eq!(raw_block(&consensus, key), bytes);
@@ -215,11 +219,14 @@ fn compact_db_v7_version_one_proof_header_does_not_decode() {
     put_raw_block(&consensus, key, fixture.to_vec());
     stamp(&consensus, DatabaseVersion::V7);
     stamp_cache(&cache, DatabaseVersion::V7);
+    let reason = decode_block(fixture).expect_err("fixture").reason;
     let error = ensure_db_version_compatible(&consensus, &cache).expect_err("v1 proof header");
     assert_eq!(
         error.downcast_ref::<DatabaseMigrationError>(),
         Some(&DatabaseMigrationError::StoredRowRejected {
-            table: "IrysBlockHeaders"
+            table: "IrysBlockHeaders",
+            key,
+            reason,
         })
     );
     assert_eq!(raw_block(&consensus, key), fixture);
@@ -232,7 +239,9 @@ fn compact_db_v7_version_one_proof_header_does_not_decode() {
     assert_eq!(
         direct.downcast_ref::<DatabaseMigrationError>(),
         Some(&DatabaseMigrationError::StoredRowRejected {
-            table: "IrysBlockHeaders"
+            table: "IrysBlockHeaders",
+            key,
+            reason,
         })
     );
 }

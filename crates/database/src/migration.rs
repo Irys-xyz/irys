@@ -1,5 +1,5 @@
 use crate::db::IrysDatabaseExt as _;
-use irys_types::DatabaseVersion;
+use irys_types::{DatabaseVersion, H256};
 
 use crate::reth_db::{
     DatabaseEnv, DatabaseError,
@@ -37,7 +37,11 @@ pub enum DatabaseMigrationError {
     /// A V5 or V6 database contains data transaction headers this binary does not rewrite.
     DataTransactionsBeforeCurrentHeader,
     /// A row in `table` is not a layout this stamp can keep. The stamp was not changed.
-    StoredRowRejected { table: &'static str },
+    StoredRowRejected {
+        table: &'static str,
+        key: H256,
+        reason: &'static str,
+    },
 }
 
 impl std::fmt::Display for DatabaseMigrationError {
@@ -61,9 +65,9 @@ impl std::fmt::Display for DatabaseMigrationError {
                  transaction header layout. This node does not rewrite those header bytes; \
                  sync from genesis using an empty data directory."
             ),
-            Self::StoredRowRejected { table } => write!(
+            Self::StoredRowRejected { table, key, reason } => write!(
                 formatter,
-                "The chain database table {table} contains a row this version cannot accept. \
+                "The chain database table {table} rejected key {key}: {reason}. \
                  The stamp was not changed."
             ),
         }
@@ -817,15 +821,21 @@ fn cache_storage_tag_is_new(bytes: &[u8]) -> bool {
     bytes.get(1).is_some_and(|byte| byte & 0x80 != 0)
 }
 
-fn reject_stored_row(table: &'static str) -> eyre::Report {
-    DatabaseMigrationError::StoredRowRejected { table }.into()
+fn reject_stored_row(table: &'static str, key: H256, reason: &'static str) -> eyre::Report {
+    DatabaseMigrationError::StoredRowRejected { table, key, reason }.into()
 }
 
-/// Read every V7 consensus row before the stamp moves to V8.
+/// Read retained consensus rows before any stamp write.
 ///
 /// A new storage tag is refused. A legacy row must decode and its stored id
-/// must equal the key. The function does not write.
+/// must equal the key. Data-transaction rows are checked only for a V7 store:
+/// an older store is already refused when that table is not empty. The function
+/// does not write.
 pub fn validate_v7_consensus_rows(consensus: &DatabaseEnv) -> eyre::Result<()> {
+    validate_consensus_rows(consensus, true)
+}
+
+fn validate_consensus_rows(consensus: &DatabaseEnv, check_data: bool) -> eyre::Result<()> {
     use crate::compact_row::{
         bind_block, bind_commitment, bind_data_tx, decode_block, decode_commitment, decode_data_tx,
     };
@@ -833,45 +843,58 @@ pub fn validate_v7_consensus_rows(consensus: &DatabaseEnv) -> eyre::Result<()> {
     use reth_db::cursor::DbCursorRO as _;
     use reth_db_api::tables::RawTable;
 
+    fn check_row(
+        table: &'static str,
+        key: H256,
+        bytes: &[u8],
+        decode_and_bind: impl FnOnce(&[u8], H256) -> Result<(), &'static str>,
+    ) -> eyre::Result<()> {
+        if storage_tag_is_new(bytes) {
+            return Err(reject_stored_row(table, key, "new storage tag"));
+        }
+        decode_and_bind(bytes, key).map_err(|reason| reject_stored_row(table, key, reason))
+    }
+
     consensus.view_eyre(|tx| {
         let mut headers = tx.cursor_read::<RawTable<IrysBlockHeaders>>()?;
         for row in headers.walk(None)? {
             let (key, value) = row?;
-            let bytes = value.raw_value();
-            if storage_tag_is_new(bytes) {
-                return Err(reject_stored_row("IrysBlockHeaders"));
-            }
             let hash = key.key()?;
-            let decoded = decode_block(bytes).map_err(|_| reject_stored_row("IrysBlockHeaders"))?;
-            bind_block(decoded, hash).map_err(|_| reject_stored_row("IrysBlockHeaders"))?;
+            check_row(
+                "IrysBlockHeaders",
+                hash,
+                value.raw_value(),
+                |bytes, hash| {
+                    let decoded = decode_block(bytes).map_err(|error| error.reason)?;
+                    bind_block(decoded, hash).map_err(|error| error.reason)?;
+                    Ok(())
+                },
+            )?;
         }
         drop(headers);
 
-        let mut data_txs = tx.cursor_read::<RawTable<IrysDataTxHeaders>>()?;
-        for row in data_txs.walk(None)? {
-            let (key, value) = row?;
-            let bytes = value.raw_value();
-            if storage_tag_is_new(bytes) {
-                return Err(reject_stored_row("IrysDataTxHeaders"));
+        if check_data {
+            let mut data_txs = tx.cursor_read::<RawTable<IrysDataTxHeaders>>()?;
+            for row in data_txs.walk(None)? {
+                let (key, value) = row?;
+                let id = key.key()?;
+                check_row("IrysDataTxHeaders", id, value.raw_value(), |bytes, id| {
+                    let decoded = decode_data_tx(bytes).map_err(|error| error.reason)?;
+                    bind_data_tx(decoded, id).map_err(|error| error.reason)?;
+                    Ok(())
+                })?;
             }
-            let id = key.key()?;
-            let decoded =
-                decode_data_tx(bytes).map_err(|_| reject_stored_row("IrysDataTxHeaders"))?;
-            bind_data_tx(decoded, id).map_err(|_| reject_stored_row("IrysDataTxHeaders"))?;
         }
-        drop(data_txs);
 
         let mut commitments = tx.cursor_read::<RawTable<IrysCommitments>>()?;
         for row in commitments.walk(None)? {
             let (key, value) = row?;
-            let bytes = value.raw_value();
-            if storage_tag_is_new(bytes) {
-                return Err(reject_stored_row("IrysCommitments"));
-            }
             let id = key.key()?;
-            let decoded =
-                decode_commitment(bytes).map_err(|_| reject_stored_row("IrysCommitments"))?;
-            bind_commitment(decoded, id).map_err(|_| reject_stored_row("IrysCommitments"))?;
+            check_row("IrysCommitments", id, value.raw_value(), |bytes, id| {
+                let decoded = decode_commitment(bytes).map_err(|error| error.reason)?;
+                bind_commitment(decoded, id).map_err(|error| error.reason)?;
+                Ok(())
+            })?;
         }
         Ok(())
     })
@@ -887,10 +910,18 @@ pub(crate) fn validate_v7_cache_rows<TX: reth_db::transaction::DbTx>(tx: &TX) ->
 
     let mut cursor = tx.cursor_read::<RawTable<CachedDataRoots>>()?;
     for row in cursor.walk(None)? {
-        let (_key, value) = row?;
+        let (key, value) = row?;
         let bytes = value.raw_value();
-        if cache_storage_tag_is_new(bytes) || decode_cache(bytes).is_err() {
-            return Err(reject_stored_row("CachedDataRoots"));
+        let root = key.key()?.0;
+        if cache_storage_tag_is_new(bytes) {
+            return Err(reject_stored_row(
+                "CachedDataRoots",
+                root,
+                "new storage tag",
+            ));
+        }
+        if let Err(error) = decode_cache(bytes) {
+            return Err(reject_stored_row("CachedDataRoots", root, error.reason));
         }
     }
     Ok(())
@@ -1002,8 +1033,13 @@ pub fn refuse_unbootable_consensus(consensus: &DatabaseEnv) -> eyre::Result<()> 
     {
         return Err(DatabaseMigrationError::BlockHeadersWithIngressProofV1.into());
     }
-    if stored == Some(DatabaseVersion::V7) {
-        validate_v7_consensus_rows(consensus)?;
+    // Header and commitment bytes are kept. Check them before any stamp write,
+    // including a V6 store whose proof scan already ran when it was stamped.
+    // V7 data rows are checked only after the data-transaction and proof gates.
+    match stored {
+        Some(DatabaseVersion::CURRENT) => {}
+        Some(DatabaseVersion::V7) => validate_v7_consensus_rows(consensus)?,
+        _ => validate_consensus_rows(consensus, false)?,
     }
     Ok(())
 }
@@ -1573,6 +1609,7 @@ mod v5_to_v6 {
 
 #[cfg(test)]
 mod tests {
+    use crate::db::IrysDatabaseExt as _;
     use crate::tables::{CacheTables, ConsensusTables, IrysBlockHeaders, IrysDataTxHeaders};
     use crate::{IrysDatabaseArgs as _, open_or_create_db};
     use alloy_primitives::B256;
@@ -1587,6 +1624,7 @@ mod tests {
     use reth_db_api::{Database as _, DatabaseError};
 
     use irys_types::DatabaseVersion;
+    use std::collections::BTreeMap;
 
     use super::DatabaseEnv;
 
@@ -3235,6 +3273,236 @@ mod tests {
         Ok(())
     }
 
+    fn raw_keyed_rows<T>(db: &DatabaseEnv) -> BTreeMap<H256, Vec<u8>>
+    where
+        T: reth_db::table::Table<Key = H256>,
+    {
+        use reth_db::cursor::DbCursorRO as _;
+        use reth_db_api::tables::RawTable;
+
+        db.view_eyre(|tx| {
+            let mut cursor = tx.cursor_read::<RawTable<T>>()?;
+            let mut rows = BTreeMap::new();
+            for row in cursor.walk(None)? {
+                let (key, value) = row?;
+                rows.insert(key.key()?, value.raw_value().to_vec());
+            }
+            Ok(rows)
+        })
+        .expect("raw rows")
+    }
+
+    /// A valid first header and a later header the current reader rejects.
+    /// The refusal names that key. Neither stamp nor any raw row changes.
+    #[test]
+    fn bad_second_row_on_v6_keeps_stamps_and_raw_rows() -> eyre::Result<()> {
+        use crate::db_cache::CachedDataRoot;
+        use crate::tables::{CachedDataRoots, IrysCommitments};
+        use irys_types::DataCommitment;
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, _cache_dir) = open_test_cache_db();
+        let good = crate::legacy_row_fixtures::frozen_rows()
+            .remove("header_v1_default")
+            .expect("frozen header");
+        let good_key = H256::zero();
+        let bad_key = H256::repeat_byte(0x22);
+        let bad = include_bytes!("../fixtures/v5_publish_v1_proof_header.bin").to_vec();
+        let decode_reason = crate::compact_row::decode_block(&bad)
+            .expect_err("the second header must not decode")
+            .reason;
+        let cache_key = DataCommitment(H256::repeat_byte(0x61));
+
+        consensus.update_eyre(|tx| {
+            use reth_db_api::tables::{RawKey, RawTable, RawValue};
+            crate::set_database_schema_version(tx, DatabaseVersion::V6)?;
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(good_key),
+                RawValue::from_vec(good.clone()),
+            )?;
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(bad_key),
+                RawValue::from_vec(bad.clone()),
+            )?;
+            Ok(())
+        })?;
+        cache.update_eyre(|tx| {
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V6)?;
+            tx.put::<CachedDataRoots>(cache_key, CachedDataRoot::default())?;
+            Ok(())
+        })?;
+
+        let consensus_stamp_before = crate::database_schema_version(&mut consensus.tx()?)?;
+        let cache_stamp_before = crate::cache_database_schema_version(&mut cache.tx()?)?;
+        let headers_before = raw_keyed_rows::<IrysBlockHeaders>(&consensus);
+        let commitments_before = raw_keyed_rows::<IrysCommitments>(&consensus);
+        let consensus_txn = consensus.view(|tx| tx.inner().id())??;
+        let cache_txn = cache.view(|tx| tx.inner().id())??;
+
+        let error = crate::migration::ensure_db_version_compatible(&consensus, &cache)
+            .expect_err("a bad second header must be refused");
+        let text = error.to_string();
+        assert!(
+            text.contains(&bad_key.to_string()),
+            "error must name the failed key, got: {text}"
+        );
+        assert!(
+            text.contains(decode_reason),
+            "error must name the decode reason {decode_reason}, got: {text}"
+        );
+        assert!(text.contains("IrysBlockHeaders"), "{text}");
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            consensus_stamp_before
+        );
+        assert_eq!(consensus_stamp_before, Some(u32::from(DatabaseVersion::V6)));
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            cache_stamp_before
+        );
+        assert_eq!(cache_stamp_before, Some(u32::from(DatabaseVersion::V6)));
+        assert_eq!(
+            raw_keyed_rows::<IrysBlockHeaders>(&consensus),
+            headers_before
+        );
+        assert_eq!(
+            raw_keyed_rows::<IrysCommitments>(&consensus),
+            commitments_before
+        );
+        assert_eq!(cache.tx()?.entries::<CachedDataRoots>()?, 1);
+        assert_eq!(consensus.view(|tx| tx.inner().id())??, consensus_txn);
+        assert_eq!(cache.view(|tx| tx.inner().id())??, cache_txn);
+        Ok(())
+    }
+
+    /// A data-transaction refusal stays ahead of a header the reader rejects.
+    #[test]
+    fn bad_second_row_keeps_the_data_transaction_error() -> eyre::Result<()> {
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, _cache_dir) = open_test_cache_db();
+        let (tx_id, header_bytes) = legacy_prefix_hash_header_row();
+        let bad_key = H256::repeat_byte(0x22);
+        let bad = include_bytes!("../fixtures/v5_publish_v1_proof_header.bin").to_vec();
+
+        consensus.update_eyre(|tx| {
+            use reth_db_api::tables::{RawKey, RawTable, RawValue};
+            crate::set_database_schema_version(tx, DatabaseVersion::V6)?;
+            insert_legacy_header_row(tx, tx_id, header_bytes)?;
+            tx.put::<RawTable<IrysBlockHeaders>>(RawKey::new(bad_key), RawValue::from_vec(bad))?;
+            Ok(())
+        })?;
+        cache.update_eyre(|tx| {
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V6)?;
+            Ok(())
+        })?;
+
+        let error = crate::migration::ensure_db_version_compatible(&consensus, &cache)
+            .expect_err("data transactions must still be refused");
+        assert_eq!(
+            error.downcast_ref::<super::DatabaseMigrationError>(),
+            Some(&super::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
+        );
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            Some(u32::from(DatabaseVersion::V6))
+        );
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(u32::from(DatabaseVersion::V6))
+        );
+        Ok(())
+    }
+
+    /// A commitment whose stored id is not the key must not clear the cache.
+    #[test]
+    fn bad_second_row_commitment_on_v4_keeps_the_cache() -> eyre::Result<()> {
+        use crate::db_cache::CachedDataRoot;
+        use crate::tables::{CachedDataRoots, IrysCommitments};
+        use irys_types::{CommitmentTypeV1, DataCommitment, U256};
+        use reth_db_api::tables::{RawKey, RawTable, RawValue};
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, _cache_dir) = open_test_cache_db();
+        let good = crate::legacy_row_fixtures::frozen_rows()
+            .remove("header_v1_default")
+            .expect("frozen header");
+        let commitment =
+            crate::legacy_row_fixtures::commitment_v1(CommitmentTypeV1::Stake, U256::from(10_u64));
+        let bad_key = H256::repeat_byte(0x99);
+        assert_ne!(commitment.id(), bad_key);
+        let mut commitment_bytes = Vec::new();
+        Compact::to_compact(&commitment, &mut commitment_bytes);
+        let cache_key = DataCommitment(H256::repeat_byte(0x61));
+
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V4)?;
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(H256::zero()),
+                RawValue::from_vec(good),
+            )?;
+            tx.put::<RawTable<IrysCommitments>>(
+                RawKey::new(bad_key),
+                RawValue::from_vec(commitment_bytes),
+            )?;
+            Ok(())
+        })?;
+        cache.update_eyre(|tx| {
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V4)?;
+            tx.put::<CachedDataRoots>(cache_key, CachedDataRoot::default())?;
+            Ok(())
+        })?;
+
+        let headers_before = raw_keyed_rows::<IrysBlockHeaders>(&consensus);
+        let commitments_before = raw_keyed_rows::<IrysCommitments>(&consensus);
+        let consensus_txn = consensus.view(|tx| tx.inner().id())??;
+        let cache_txn = cache.view(|tx| tx.inner().id())??;
+
+        let error = crate::migration::ensure_db_version_compatible(&consensus, &cache)
+            .expect_err("a commitment key mismatch must be refused");
+        let text = error.to_string();
+        assert!(text.contains(&bad_key.to_string()), "{text}");
+        assert!(text.contains("id mismatch"), "{text}");
+        assert!(text.contains("IrysCommitments"), "{text}");
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            Some(u32::from(DatabaseVersion::V4))
+        );
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(u32::from(DatabaseVersion::V4))
+        );
+        assert_eq!(
+            raw_keyed_rows::<IrysBlockHeaders>(&consensus),
+            headers_before
+        );
+        assert_eq!(
+            raw_keyed_rows::<IrysCommitments>(&consensus),
+            commitments_before
+        );
+        assert_eq!(
+            cache.tx()?.get::<CachedDataRoots>(cache_key)?.map(|_| ()),
+            Some(())
+        );
+        assert_eq!(consensus.view(|tx| tx.inner().id())??, consensus_txn);
+        assert_eq!(cache.view(|tx| tx.inner().id())??, cache_txn);
+        Ok(())
+    }
+
     /// A V6 store with blocks and no data transaction has no header bytes to
     /// rewrite. Startup stamps V7 and clears cache rows keyed by the old
     /// data commitment.
@@ -3882,7 +4150,6 @@ mod tests {
 
     mod v3_to_v4_tests {
         use super::*;
-        use crate::db::IrysDatabaseExt as _;
         use crate::metadata::MetadataKey;
         use crate::migration::ensure_db_version_compatible;
         use crate::tables::{CacheMetadata, CachedDataRoots, ConsensusTables};

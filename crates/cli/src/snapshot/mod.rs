@@ -152,8 +152,20 @@ mod round_trip_tests {
         .expect("open irys db");
         let mut block = IrysBlockHeader::new_mock_header();
         block.block_hash.0[0] = 0x6E;
+        // A V6 row is the legacy Compact layout. The current writer sets the
+        // storage tag, and a V6 stamp must not carry that tag.
         irys_db
-            .update(|tx| irys_database::insert_block_header(tx, &block))
+            .update(|tx| {
+                use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+                use irys_database::reth_db::transaction::DbTxMut as _;
+                let mut bytes = Vec::new();
+                Compact::to_compact(&block, &mut bytes);
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(block.block_hash),
+                    RawValue::from_vec(bytes),
+                )?;
+                Ok::<(), eyre::Report>(())
+            })
             .expect("insert outer")
             .expect("insert inner");
         irys_db
@@ -184,6 +196,60 @@ mod round_trip_tests {
             .expect("rw inner");
         drop(env);
         block.block_hash
+    }
+
+    /// V6 stamp, no data transaction. The lowest key is a legacy header.
+    /// A later key holds a header the current reader rejects.
+    fn build_v6_source_with_bad_second_header(data_dir: &Path) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_types::H256;
+
+        let irys_path = data_dir.join(IRYS_CONSENSUS_SUBDIR);
+        let irys_db = open_or_create_db(
+            &irys_path,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open irys db");
+        let header = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1::default());
+        irys_db
+            .update_eyre(|tx| {
+                let mut bytes = Vec::new();
+                Compact::to_compact(&header, &mut bytes);
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(header.block_hash),
+                    RawValue::from_vec(bytes),
+                )?;
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(H256::repeat_byte(0x22)),
+                    RawValue::from_vec(
+                        include_bytes!("../../../database/fixtures/v5_publish_v1_proof_header.bin")
+                            .to_vec(),
+                    ),
+                )?;
+                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                Ok(())
+            })
+            .expect("seed V6 header with a later rejected row");
+        drop(irys_db);
+
+        std::fs::write(data_dir.join(".irys_genesis.json"), b"{}").expect("write genesis");
+        let reth_db = data_dir.join("reth/db");
+        std::fs::create_dir_all(&reth_db).expect("mk reth db");
+        let env = DatabaseEnv::open(
+            &reth_db,
+            DatabaseEnvKind::RW,
+            DatabaseArguments::new(default_client_version())
+                .with_log_level(None)
+                .with_exclusive(Some(false)),
+        )
+        .expect("open reth rw");
+        env.update(|_tx| Ok::<(), eyre::Report>(()))
+            .expect("rw outer")
+            .expect("rw inner");
+        drop(env);
     }
 
     /// V5 stamp, no data transaction. The lowest block-hash key is a current
@@ -792,6 +858,32 @@ mod round_trip_tests {
             err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
             Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
         );
+        assert_eq!(file_bytes(&target_dir), before);
+    }
+
+    #[test]
+    fn bad_second_row_import_leaves_the_target_unchanged() {
+        let src_keep = TempDirBuilder::new().build();
+        let src_dir = src_keep.path().to_path_buf();
+        build_v6_source_with_bad_second_header(&src_dir);
+        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
+
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(ImportOpts {
+            input: archive_path,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4242,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect_err("a V6 snapshot with a bad second header must be refused");
+        let text = err.to_string();
+        assert!(
+            text.contains(&irys_types::H256::repeat_byte(0x22).to_string()),
+            "{text}"
+        );
+        assert!(text.contains("IrysBlockHeaders"), "{text}");
         assert_eq!(file_bytes(&target_dir), before);
     }
 }
