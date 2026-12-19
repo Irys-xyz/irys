@@ -817,6 +817,33 @@ fn one_read_of_a_path_fixes_the_segment_range() {
 }
 
 #[test]
+fn one_chunk_segment_range_proof_hashes_the_chunk_once() {
+    let geometry = Geometry::TESTING;
+    let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let first = chunk_bytes(&geometry, &data, 0);
+    let last = chunk_bytes(&geometry, &data, 1);
+    let per_chunk = u64::from(geometry.segments_per_chunk());
+
+    let _ = crate::chunk::take_chunk_root_calls();
+    tree.segment_range_proof(0, per_chunk * 2, first, last)
+        .unwrap();
+    assert_eq!(
+        crate::chunk::take_chunk_root_calls(),
+        2,
+        "each end chunk is hashed"
+    );
+
+    let _ = crate::chunk::take_chunk_root_calls();
+    tree.segment_range_proof(0, 1, first, first).unwrap();
+    assert_eq!(
+        crate::chunk::take_chunk_root_calls(),
+        1,
+        "a one-chunk range hashes that chunk once"
+    );
+}
+
+#[test]
 fn chunk_range_part_rejects_bad_indexes_roots_and_lengths() {
     let geometry = Geometry::TESTING;
     let data = super::pattern(6 * 32);
