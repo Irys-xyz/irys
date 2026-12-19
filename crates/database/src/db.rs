@@ -492,6 +492,8 @@ impl DatabaseProviderTestExt for crate::DatabaseProvider {
             ConsensusTables::ALL,
             DatabaseArguments::irys_testing()?,
         )?;
+        // Refuse before the cache file is created.
+        crate::migration::refuse_unbootable_consensus(&consensus)?;
         let cache = crate::open_or_create_db(
             cache_path,
             CacheTables::ALL,
@@ -547,6 +549,42 @@ mod tests {
         Scoped,
         Eyre,
         Rollback,
+    }
+
+    #[test]
+    fn for_testing_does_not_create_a_cache_for_a_populated_v6_store() {
+        use crate::tables::ConsensusTables;
+        use crate::{insert_tx_header, set_database_schema_version};
+        use irys_types::{ConsensusConfig, DataTransactionHeader, DatabaseVersion};
+
+        let root = irys_testing_utils::TempDirBuilder::new().build();
+        let consensus_path = root.path().join("consensus");
+        let cache_path = root.path().join("cache");
+        let consensus = open_or_create_db(
+            &consensus_path,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        consensus
+            .update_eyre(|tx| {
+                set_database_schema_version(tx, DatabaseVersion::V6)?;
+                insert_tx_header(tx, &DataTransactionHeader::new(&ConsensusConfig::testing()))?;
+                Ok(())
+            })
+            .expect("seed V6 data transaction");
+        drop(consensus);
+
+        let err = crate::DatabaseProvider::for_testing(&consensus_path, &cache_path)
+            .expect_err("populated V6 must be refused");
+        assert_eq!(
+            err.downcast_ref::<crate::migration::DatabaseMigrationError>(),
+            Some(&crate::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader)
+        );
+        assert!(
+            !cache_path.exists(),
+            "refusing the consensus store must not create the cache"
+        );
     }
 
     #[rstest::rstest]
