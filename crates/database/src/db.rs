@@ -486,12 +486,22 @@ impl DatabaseProviderTestExt for crate::DatabaseProvider {
     ) -> eyre::Result<Self> {
         use crate::IrysDatabaseArgs as _;
         use crate::tables::{CacheTables, ConsensusTables};
+        use reth_db::DatabaseEnvKind;
         use reth_db::mdbx::DatabaseArguments;
-        let consensus = crate::open_or_create_db(
-            consensus_path,
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing()?,
-        )?;
+        let args = DatabaseArguments::irys_testing()?;
+        // A read-write open recreates a missing database.version and can create
+        // tables. Probe an existing store read-only and refuse before that.
+        if consensus_path.join("mdbx.dat").is_file() {
+            let existing = DatabaseEnv::open(
+                consensus_path,
+                DatabaseEnvKind::RO,
+                args.clone()
+                    .with_log_level(None)
+                    .with_exclusive(Some(false)),
+            )?;
+            crate::migration::refuse_unbootable_consensus(&existing)?;
+        }
+        let consensus = crate::open_or_create_db(consensus_path, ConsensusTables::ALL, args)?;
         // Refuse before the cache file is created.
         crate::migration::refuse_unbootable_consensus(&consensus)?;
         let cache = crate::open_or_create_db(
@@ -574,6 +584,7 @@ mod tests {
             })
             .expect("seed V6 data transaction");
         drop(consensus);
+        std::fs::remove_file(consensus_path.join("database.version")).expect("remove version file");
 
         let err = crate::DatabaseProvider::for_testing(&consensus_path, &cache_path)
             .expect_err("populated V6 must be refused");
@@ -584,6 +595,10 @@ mod tests {
         assert!(
             !cache_path.exists(),
             "refusing the consensus store must not create the cache"
+        );
+        assert!(
+            !consensus_path.join("database.version").exists(),
+            "refusing the consensus store must not write database.version"
         );
     }
 
