@@ -500,8 +500,8 @@ pub(crate) fn ledger_frontier(db: &DatabaseEnv, ledger: DataLedger) -> eyre::Res
 
 /// A stamp newer than this binary is refused even when the table is empty.
 /// A populated older table is refused. An empty older store has no header
-/// bytes. An absent stamp is an unstamped database whose rows use the current
-/// layout.
+/// bytes. When the stamp is absent, the caller must verify the row layout.
+/// V0 can contain legacy rows.
 pub fn refuse_non_current_header_rows<TX: DbTx>(tx: &TX) -> eyre::Result<()> {
     use crate::metadata::MetadataKey;
     use crate::tables::{IrysDataTxHeaders, Metadata};

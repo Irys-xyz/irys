@@ -879,16 +879,19 @@ pub fn refuse_unbootable_consensus(consensus: &DatabaseEnv) -> eyre::Result<()> 
 /// CURRENT is acceptable: the operator may have intentionally deleted the cache database.
 /// A pre-V5 database with any confirmed data transaction is rejected before either environment
 /// is changed because its version 1 data cannot be verified against version 2 commitments.
-/// A V5 or V6 database with any data transaction is rejected for the same reason the stamp
-/// must not move: migration does not rewrite those header bytes, and a V7 stamp would make a
-/// reader use the current decoder on them. A V6 database with no data transaction is stamped
-/// V7 without rewriting header bytes. The cache data tables and ingress tables are cleared in
-/// the same transaction as that cache stamp, because rows keyed by the old data commitment are
-/// not valid under V7. Every stamp below V6, including an unstamped store and V2, is scanned for a
-/// non-empty proof list before any stamp write. V0 and V1 are scanned before the V1→V2
-/// migration decodes block headers. Those stamps share the header layout.
-/// Every ledger is scanned because validators never
-/// enforced the producer rule that only Publish ledgers carry proofs.
+/// A V5 or V6 database with a data transaction is rejected.
+/// Migration does not rewrite those header bytes.
+/// A V7 stamp would make a reader use the current decoder on them.
+/// A V6 database with no data transaction is stamped V7.
+/// That stamp does not rewrite header bytes.
+/// The cache data tables and the ingress tables are cleared in the same transaction as the cache stamp.
+/// Rows keyed by the old data commitment are not valid under V7.
+/// Every stamp below V6 is scanned for a non-empty proof list before any stamp write.
+/// The scan includes an unstamped store and a V2 store.
+/// V0 and V1 are scanned before the V1 to V2 migration decodes block headers.
+/// Those stamps share the header layout.
+/// Every ledger is scanned.
+/// Validators never enforced the producer rule that only Publish ledgers carry proofs.
 pub fn ensure_db_version_compatible(
     consensus: &DatabaseEnv,
     cache: &DatabaseEnv,
