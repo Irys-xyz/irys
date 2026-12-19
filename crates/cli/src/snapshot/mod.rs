@@ -884,6 +884,73 @@ mod round_trip_tests {
         assert_eq!(file_bytes(&target_dir), before);
     }
 
+    /// A V3 manifest that says it includes a cache, and that carries a cache
+    /// directory, is refused by cache validation. The target stays unchanged.
+    #[test]
+    fn forced_import_of_v3_with_a_cache_leaves_the_target_unchanged() {
+        let src_keep = TempDirBuilder::new().build();
+        let src_dir = src_keep.path();
+        let db = open_or_create_db(
+            src_dir.join(IRYS_CONSENSUS_SUBDIR),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        db.update(|tx| set_database_schema_version(tx, DatabaseVersion::V3))
+            .expect("stamp outer")
+            .expect("stamp inner");
+        drop(db);
+
+        let reth_db = src_dir.join("reth/db");
+        std::fs::create_dir_all(&reth_db).expect("mk reth");
+        let reth = DatabaseEnv::open(
+            &reth_db,
+            DatabaseEnvKind::RW,
+            DatabaseArguments::new(default_client_version())
+                .with_log_level(None)
+                .with_exclusive(Some(false)),
+        )
+        .expect("open reth");
+        reth.update(|_tx| Ok::<(), eyre::Report>(()))
+            .expect("reth outer")
+            .expect("reth inner");
+        drop(reth);
+
+        let out = TempDirBuilder::new().build();
+        let archive_path = out.path().join("snap.tar.zst");
+        run_export(ExportOpts {
+            data_dir: src_dir.to_path_buf(),
+            output: archive_path.clone(),
+            include_caches: true,
+            chain_id: 4253,
+            copy_flags: irys_database::snapshot::CopyFlags {
+                compact: true,
+                throttle_mvcc: true,
+            },
+        })
+        .expect("export");
+
+        let (_crafted_keep, crafted) =
+            repack_with_rebuilt_manifest(&archive_path, &|staging: &Path| {
+                let cache = staging.join(IRYS_CACHE_SUBDIR);
+                std::fs::create_dir(&cache).expect("cache dir");
+                std::fs::write(cache.join("mdbx.dat"), b"cache").expect("cache file");
+            });
+
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(ImportOpts {
+            input: crafted,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4253,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect_err("a V3 archive with a cache directory must be refused");
+        assert!(err.to_string().contains("cache directory"), "{err}");
+        assert_eq!(file_bytes(&target_dir), before);
+    }
+
     fn repack_with_rebuilt_manifest(
         original: &Path,
         edit: &dyn Fn(&Path),

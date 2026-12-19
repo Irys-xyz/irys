@@ -152,7 +152,6 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
             manifest.irys_schema_version
         );
     }
-    refuse_pre_v4_cache_dir(root, manifest.irys_schema_version)?;
     if stored.is_none_or(|version| version < irys_types::DatabaseVersion::V5)
         && has_data_transactions
     {
@@ -730,16 +729,6 @@ mod tests {
             err.to_string().contains(expected_msg),
             "expected `{expected_msg}` in error, got: {err}"
         );
-    }
-
-    #[test]
-    fn pre_v4_manifest_with_a_cache_directory_is_refused() {
-        let dir = TempDirBuilder::new().build();
-        std::fs::create_dir(dir.path().join(IRYS_CACHE_SUBDIR)).expect("cache dir");
-        let err = refuse_pre_v4_cache_dir(dir.path(), 3).unwrap_err();
-        assert!(err.to_string().contains("cache directory"), "got: {err}");
-        refuse_pre_v4_cache_dir(dir.path(), u32::from(irys_types::DatabaseVersion::V4))
-            .expect("V4 may contain a cache directory");
     }
 
     #[test]
