@@ -2545,17 +2545,10 @@ pub trait BlockProdStrategy {
         // Their txs are not in the block otherwise, so a bad term tx must not
         // drop the attempt here.
         let chunk_total = |ledger: DataLedger, txs: &[DataTransactionHeader]| {
-            let added = calculate_chunks_added(txs, chunk_size).map_err(|error| match error {
-                TxRootError::ChunkRangeOverflow { .. } => {
-                    ledger_expiry::LedgerExpiryError::TotalChunksOverflow { ledger }
-                }
-                other => ledger_expiry::LedgerExpiryError::Other(eyre!(
-                    "{ledger:?} chunk total does not fit in u64: {other}"
-                )),
-            })?;
             checked_expiry_ledger_total(
                 prev_block_header.ledger_total_chunks(ledger),
-                added,
+                txs,
+                chunk_size,
                 ledger,
             )
         };
@@ -2713,18 +2706,24 @@ pub async fn current_timestamp(
 
 pub use irys_types::calculate_chunks_added;
 
-/// Parent ledger total plus the chunks this block adds.
+/// Parent ledger total plus the chunks in `txs`.
 ///
-/// Overflow is an error. A later selection can add fewer chunks, so the
-/// producer drops this solution. Block assembly drops the same overflow.
+/// This is the same sum block assembly and validation use. Overflow drops
+/// this solution. A later selection can add fewer chunks.
 fn checked_expiry_ledger_total(
     parent_total: u64,
-    chunks_added: u64,
+    txs: &[DataTransactionHeader],
+    chunk_size: u64,
     ledger: DataLedger,
 ) -> Result<u64, ledger_expiry::LedgerExpiryError> {
-    parent_total
-        .checked_add(chunks_added)
-        .ok_or(ledger_expiry::LedgerExpiryError::TotalChunksOverflow { ledger })
+    checked_ledger_total_chunks(parent_total, txs, chunk_size).map_err(|error| match error {
+        TxRootError::ChunkRangeOverflow { .. } => {
+            ledger_expiry::LedgerExpiryError::TotalChunksOverflow { ledger }
+        }
+        other => ledger_expiry::LedgerExpiryError::Other(eyre!(
+            "{ledger:?} chunk total does not fit in u64: {other}"
+        )),
+    })
 }
 
 /// Parent total plus the chunks in `txs`, or a recoverable production failure.
@@ -3550,7 +3549,7 @@ mod error_classification_tests {
     use crate::shadow_tx_generator::ShadowTxGenError;
     use crate::tx_selector::TxSelectorError;
     use alloy_rpc_types_engine::PayloadStatusEnum;
-    use irys_types::{DataLedger, H256, IrysBlockHeader, U256};
+    use irys_types::{DataLedger, DataTransactionHeader, H256, IrysBlockHeader, U256};
     use reth::revm::primitives::B256;
     use reth_payload_primitives::PayloadBuilderError;
     use rstest::rstest;
@@ -3754,31 +3753,49 @@ mod error_classification_tests {
     fn expiry_total_chunks_overflow_drops_the_attempt() {
         use super::checked_expiry_ledger_total;
 
-        let overflow = checked_expiry_ledger_total(u64::MAX, 1, DataLedger::Submit).unwrap_err();
-        assert!(matches!(
-            overflow,
-            LedgerExpiryError::TotalChunksOverflow {
-                ledger: DataLedger::Submit
-            }
-        ));
+        let tx = |data_size: u64| {
+            let mut header = DataTransactionHeader::default();
+            header.data_size = data_size;
+            header
+        };
+        let assert_overflow = |err: LedgerExpiryError| {
+            assert!(matches!(
+                err,
+                LedgerExpiryError::TotalChunksOverflow {
+                    ledger: DataLedger::Submit
+                }
+            ));
+            let classified: BlockProductionError = TxSelectorError::LedgerExpiry(err).into();
+            assert!(
+                matches!(
+                    classified,
+                    BlockProductionError::Recoverable {
+                        reason: "ledger_chunk_total_overflow",
+                        ..
+                    }
+                ),
+                "{classified:?}"
+            );
+        };
+
+        // Two selected sizes overflow before the parent total is added.
+        let selected =
+            checked_expiry_ledger_total(0, &[tx(u64::MAX), tx(1)], 1, DataLedger::Submit)
+                .unwrap_err();
+        assert_overflow(selected);
+
+        // One chunk does not fit on a parent total of `u64::MAX`.
+        let parent =
+            checked_expiry_ledger_total(u64::MAX, &[tx(1)], 1, DataLedger::Submit).unwrap_err();
+        assert_overflow(parent);
+
         assert_eq!(
-            checked_expiry_ledger_total(u64::MAX, 0, DataLedger::Submit).unwrap(),
+            checked_expiry_ledger_total(u64::MAX, &[], 1, DataLedger::Submit).unwrap(),
             u64::MAX
         );
-
-        // The selected-sum overflow and this parent-add overflow share the
-        // variant. A later selection can add fewer chunks, so the producer
-        // drops the solution.
-        let err: BlockProductionError = TxSelectorError::LedgerExpiry(overflow).into();
-        assert!(
-            matches!(
-                err,
-                BlockProductionError::Recoverable {
-                    reason: "ledger_chunk_total_overflow",
-                    ..
-                }
-            ),
-            "{err:?}"
+        assert_eq!(
+            checked_expiry_ledger_total(u64::MAX - 1, &[tx(1)], 1, DataLedger::Submit).unwrap(),
+            u64::MAX
         );
     }
 
