@@ -480,6 +480,19 @@
         {
           "expires": "100",
           "ledgerId": 1,
+          "proofs": [
+            [
+              {
+                "anchor": "G4uuv9rGsWEX7BnBGcjttD77SQutCB6rbzdKzkzbcHve",
+                "chunkEnd": 2,
+                "chunkStart": 1,
+                "ingressRoot": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
+                "signature": "11111111111111111111111111111112K3n5t4wSaF5mj27Tw9vStXWLWyRjjiH5Cp3CFLpKVCrAv",
+                "version": 2
+              }
+            ]
+          ],
+          "requiredProofCount": 1,
           "totalChunks": "256",
           "txIds": [
             "HMNXdshU7AspkuXpZHwMQqmc5RuhzP9SDkHo6yqyod45"
@@ -868,6 +881,19 @@
         {
           "expires": "100",
           "ledgerId": 1,
+          "proofs": [
+            [
+              {
+                "anchor": "G4uuv9rGsWEX7BnBGcjttD77SQutCB6rbzdKzkzbcHve",
+                "chunkEnd": 2,
+                "chunkStart": 1,
+                "ingressRoot": "FzzcmrPGHCwHy6XfqKQybLLMCFhgX7R33axfwNwzrxbw",
+                "signature": "11111111111111111111111111111112K3n5t4wSaF5mj27Tw9vStXWLWyRjjiH5Cp3CFLpKVCrAv",
+                "version": 2
+              }
+            ]
+          ],
+          "requiredProofCount": 1,
           "totalChunks": "256",
           "txIds": [
             "HMNXdshU7AspkuXpZHwMQqmc5RuhzP9SDkHo6yqyod45"

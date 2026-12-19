@@ -1,4 +1,5 @@
 //! Every chunk proof and every segment proof for `n` in `1..=199` (spec §10).
+//! `n = 1..=199` covers `C = 1..=7`.
 
 use super::pattern;
 use super::{verify_chunk, verify_segment};
@@ -7,7 +8,7 @@ use crate::geometry::Geometry;
 use crate::verify::verify_size;
 
 #[test]
-fn every_proof_verifies_for_n_up_to_199() {
+fn every_chunk_verifies() {
     let geometry = Geometry::TESTING;
     for data_size in 1_u64..=199 {
         let data = pattern(usize::try_from(data_size).unwrap());

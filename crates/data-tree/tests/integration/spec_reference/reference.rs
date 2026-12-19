@@ -16,14 +16,13 @@ pub(crate) type Hash = [u8; HASH_SIZE];
 
 const LEAF_TAG: &str = "irys/l1/data-root/v1/segment-leaf";
 const NODE_TAG: &str = "irys/l1/data-root/v1/node";
-const SIZE_TAG: &str = "irys/l1/data-commitment/v1/size-witness";
 const CHUNK_KEY_TAG: &str = "irys/l1/chunk-key/v1";
 const CHUNK_LEAF_TAG: &str = "irys/l1/data-root/v1/chunk-leaf";
-const COMMITMENT_TAG: &str = "irys/l1/data-commitment/v1";
+const COMMITMENT_TAG: &str = "irys/l1/data-commitment/v2";
 const INGRESS_SEGMENT_TAG: &str = "irys/l1/ingress-root/v1/segment-leaf";
 const INGRESS_CHUNK_TAG: &str = "irys/l1/ingress-root/v1/chunk-leaf";
 const INGRESS_NODE_TAG: &str = "irys/l1/ingress-root/v1/node";
-const INGRESS_RANGE_TAG: &str = "irys/l1/ingress-root/v1/range-witness";
+const INGRESS_ROOT_TAG: &str = "irys/l1/ingress-root/v2";
 const TX_ENTRY_TAG: &str = "irys/l1/tx-root/v2/tx-entry";
 const TX_ROOT_LEAF_TAG: &str = "irys/l1/tx-root/v2/leaf";
 const TX_ROOT_NODE_TAG: &str = "irys/l1/tx-root/v2/node";
@@ -137,8 +136,10 @@ pub(crate) enum Rejection {
     ByteLength,
     /// `len(proof)` is not the exact length for `(n, c[, j])`.
     ProofLength,
-    /// The last hash of the proof is not `size_witness(G, n)`.
-    SizeWitness,
+    /// `be32(c)` in the path is not the index the caller expects.
+    ChunkIndex,
+    /// The bytes do not hash to the chunk root that the path opened.
+    ChunkRoot,
     /// The climbed root, or a pinned empty sibling, does not open the commitment.
     Commitment,
 }
@@ -402,17 +403,6 @@ pub(crate) fn node(left: &Hash, right: &Hash) -> Hash {
     message.extend_from_slice(left);
     message.extend_from_slice(right);
     tagged_hash(NODE_TAG, &message)
-}
-
-/// Size-witness tagged hash (spec §3).
-pub(crate) fn size_witness(geometry: &Geometry, data_size: u64) -> Hash {
-    let segments_per_chunk = u16::try_from(geometry.segments_per_chunk)
-        .expect("segments_per_chunk is at most 256 (spec §2)");
-    let mut message = Vec::with_capacity(18);
-    message.extend_from_slice(&data_size.to_be_bytes());
-    message.extend_from_slice(&geometry.chunk_size.to_be_bytes());
-    message.extend_from_slice(&segments_per_chunk.to_be_bytes());
-    tagged_hash(SIZE_TAG, &message)
 }
 
 /// `empty(0) = leaf("")`, `empty(k) = node(empty(k−1), empty(k−1))` (spec §3).
@@ -720,43 +710,18 @@ pub(super) fn ingress_chunk_root(geometry: &Geometry, signer: &[u8; 20], bytes: 
     level[0]
 }
 
-/// Fixed-width signer, commitment, geometry, and range witness (spec §12).
-pub(crate) fn ingress_range_witness(
-    geometry: &Geometry,
-    commitment: &Hash,
-    data_size: u64,
-    signer: &[u8; 20],
-    chunk_start: u32,
-    chunk_end: u32,
-) -> Hash {
-    let tree_chunk_count = geometry.chunk_count(data_size);
-    assert!(chunk_start < chunk_end && chunk_end <= tree_chunk_count);
-    let chunk_count = chunk_end.checked_sub(chunk_start).expect("ordered range");
-    let range_start = u64::from(chunk_start)
-        .checked_mul(geometry.chunk_size)
-        .expect("range start fits u64");
-    let range_bound = u64::from(chunk_end)
-        .checked_mul(geometry.chunk_size)
-        .expect("range end fits u64");
-    let range_size = data_size
-        .min(range_bound)
-        .checked_sub(range_start)
-        .expect("non-empty range starts below data size");
-    let segments_per_chunk =
-        u16::try_from(geometry.segments_per_chunk).expect("segments_per_chunk fits be16");
-    let mut message = Vec::with_capacity(86);
-    message.extend_from_slice(commitment);
-    message.extend_from_slice(&data_size.to_be_bytes());
-    message.extend_from_slice(&geometry.chunk_size.to_be_bytes());
-    message.extend_from_slice(&segments_per_chunk.to_be_bytes());
-    message.extend_from_slice(signer);
-    message.extend_from_slice(&chunk_start.to_be_bytes());
-    message.extend_from_slice(&chunk_count.to_be_bytes());
-    message.extend_from_slice(&range_size.to_be_bytes());
-    tagged_hash(INGRESS_RANGE_TAG, &message)
+/// Root of the range tree over signer-bound chunk leaves with absolute indexes (spec §12).
+pub(crate) fn ingress_range_root(chunk_start: u32, signer_chunk_roots: &[Hash]) -> Hash {
+    let leaves = (chunk_start..)
+        .zip(signer_chunk_roots)
+        .map(|(chunk_index, root)| ingress_chunk_leaf(chunk_index, root))
+        .collect::<Vec<_>>();
+    ingress_tree_root(&leaves)
 }
 
 /// Signer-bound ingress root over one absolute chunk range (spec §12).
+///
+/// The message is `range_root ‖ D ‖ S ‖ be32(start) ‖ be32(count)`.
 pub(crate) fn ingress_root(
     geometry: &Geometry,
     commitment: &Hash,
@@ -770,26 +735,23 @@ pub(crate) fn ingress_root(
         u64::try_from(data.len()).expect("data length fits u64"),
         data_size
     );
+    assert!(chunk_start < chunk_end && chunk_end <= geometry.chunk_count(data_size));
     let chunk_size = usize::try_from(geometry.chunk_size).expect("chunk size fits usize");
-    let leaves = (chunk_start..chunk_end)
+    let signer_chunk_roots = (chunk_start..chunk_end)
         .map(|chunk_index| {
             let start = usize::try_from(chunk_index).expect("chunk index fits") * chunk_size;
             let length = usize::try_from(geometry.chunk_len(data_size, chunk_index))
                 .expect("chunk length fits usize");
-            let root = ingress_chunk_root(geometry, signer, &data[start..start + length]);
-            ingress_chunk_leaf(chunk_index, &root)
+            ingress_chunk_root(geometry, signer, &data[start..start + length])
         })
         .collect::<Vec<_>>();
-    let range_root = ingress_tree_root(&leaves);
-    let witness = ingress_range_witness(
-        geometry,
-        commitment,
-        data_size,
-        signer,
-        chunk_start,
-        chunk_end,
-    );
-    ingress_node(&range_root, &witness)
+    let mut message = Vec::with_capacity(92);
+    message.extend_from_slice(&ingress_range_root(chunk_start, &signer_chunk_roots));
+    message.extend_from_slice(commitment);
+    message.extend_from_slice(signer);
+    message.extend_from_slice(&chunk_start.to_be_bytes());
+    message.extend_from_slice(&(chunk_end - chunk_start).to_be_bytes());
+    tagged_hash(INGRESS_ROOT_TAG, &message)
 }
 
 fn ingress_tree_root(leaves: &[Hash]) -> Hash {
@@ -887,11 +849,15 @@ pub(crate) fn data_root(chunk_leaves: &[Hash]) -> Hash {
     )
 }
 
-/// Tagged hash of `data_root ‖ size_witness(G, n)` (spec §4).
+/// Tagged hash of `data_root ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC)` (spec §3).
 pub(crate) fn data_commitment(geometry: &Geometry, root: &Hash, data_size: u64) -> Hash {
-    let mut message = Vec::with_capacity(64);
+    let segments_per_chunk = u16::try_from(geometry.segments_per_chunk)
+        .expect("segments_per_chunk is at most 256 (spec §2)");
+    let mut message = Vec::with_capacity(50);
     message.extend_from_slice(root);
-    message.extend_from_slice(&size_witness(geometry, data_size));
+    message.extend_from_slice(&data_size.to_be_bytes());
+    message.extend_from_slice(&geometry.chunk_size.to_be_bytes());
+    message.extend_from_slice(&segments_per_chunk.to_be_bytes());
     tagged_hash(COMMITMENT_TAG, &message)
 }
 
@@ -950,19 +916,19 @@ fn concatenate(hashes: &[Hash]) -> Vec<u8> {
     hashes.concat()
 }
 
-/// Chunk proof: `path(c) ++ [size_witness(G, n)]` (spec §4, §5).
-pub(crate) fn chunk_proof(
-    geometry: &Geometry,
-    data_size: u64,
-    chunk_leaves: &[Hash],
-    chunk_index: u32,
-) -> Vec<u8> {
-    let mut hashes = path(
-        usize::try_from(chunk_index).expect("index fits"),
-        chunk_leaves,
-    );
-    hashes.push(size_witness(geometry, data_size));
-    concatenate(&hashes)
+/// `be32(c) ‖ R_c` (spec §5).
+fn chunk_root_item(chunk_index: u32, chunk_root: &Hash) -> Vec<u8> {
+    let mut item = chunk_index.to_be_bytes().to_vec();
+    item.extend_from_slice(chunk_root);
+    item
+}
+
+/// Chunk path: `be32(c) ‖ R_c ‖ path(c)` (spec §5).
+pub(crate) fn chunk_proof(chunk_roots: &[Hash], chunk_index: u32) -> Vec<u8> {
+    let index = usize::try_from(chunk_index).expect("index fits");
+    let mut proof = chunk_root_item(chunk_index, &chunk_roots[index]);
+    proof.extend(concatenate(&path(index, &chunk_leaves(chunk_roots))));
+    proof
 }
 
 /// First segment of the sibling subtree at `level`: `((j >> level) ^ 1) << level` (spec §5).
@@ -987,25 +953,25 @@ pub(crate) fn in_chunk_siblings(
         .collect()
 }
 
-/// Segment proof: the in-chunk siblings, then the chunk proof (spec §4, §5).
+/// Segment proof: the in-chunk siblings, then the chunk path (spec §5).
 pub(crate) fn segment_proof(
     geometry: &Geometry,
-    data_size: u64,
-    chunk_leaves: &[Hash],
+    chunk_roots: &[Hash],
     chunk_index: u32,
     segment_index: u32,
     chunk_bytes: &[u8],
 ) -> Vec<u8> {
     let mut proof = concatenate(&in_chunk_siblings(geometry, chunk_bytes, segment_index));
-    proof.extend(chunk_proof(geometry, data_size, chunk_leaves, chunk_index));
+    proof.extend(chunk_proof(chunk_roots, chunk_index));
     proof
 }
 
-/// Segment range proof in boundary order (spec §5).
+/// Segment range proof: in-chunk boundary hashes, `be32(k) ‖ R_k` for each
+/// covered chunk, then the chunk-level boundary hashes (spec §5).
 pub(crate) fn segment_range_proof(
     geometry: &Geometry,
     data_size: u64,
-    chunk_leaves: &[Hash],
+    chunk_roots: &[Hash],
     first_segment: u64,
     segment_count: u64,
     data: &[u8],
@@ -1025,9 +991,17 @@ pub(crate) fn segment_range_proof(
             u32::try_from(end_segment.min(global_start + per_chunk) - global_start).unwrap();
         hashes.extend(boundary_hashes(&leaves, local_start, local_end));
     }
-    hashes.extend(boundary_hashes(chunk_leaves, first_chunk, last_chunk + 1));
-    hashes.push(size_witness(geometry, data_size));
-    concatenate(&hashes)
+    let mut proof = concatenate(&hashes);
+    for chunk_index in first_chunk..=last_chunk {
+        let index = usize::try_from(chunk_index).expect("index fits");
+        proof.extend(chunk_root_item(chunk_index, &chunk_roots[index]));
+    }
+    proof.extend(concatenate(&boundary_hashes(
+        &chunk_leaves(chunk_roots),
+        first_chunk,
+        last_chunk + 1,
+    )));
+    proof
 }
 
 fn boundary_hashes(leaves: &[Hash], mut start: u32, mut end: u32) -> Vec<Hash> {
@@ -1115,52 +1089,140 @@ fn require_chunk_in_range(
     Ok(chunk_count)
 }
 
-/// Require the last hash of the proof to equal `size_witness(G, n)`, else stop (spec §5).
-fn require_size_witness_last(
+/// Bytes of `be32(c) ‖ R_c` (spec §5).
+pub(crate) const CHUNK_ROOT_ITEM_SIZE: usize = 4 + HASH_SIZE;
+
+/// Read `be32(c) ‖ R_c` at `offset` and require `c` to be the expected index (spec §5).
+fn read_chunk_root_item(proof: &[u8], offset: usize, chunk_index: u32) -> Result<Hash, Rejection> {
+    let root_start = offset + 4;
+    if proof[offset..root_start] != chunk_index.to_be_bytes() {
+        return Err(Rejection::ChunkIndex);
+    }
+    Ok(Hash::try_from(&proof[root_start..root_start + HASH_SIZE]).expect("one hash"))
+}
+
+/// `verify_chunk_root(G, D, n, c, path)` in the exact spec §5 order.
+pub(crate) fn verify_chunk_root(
     geometry: &Geometry,
+    commitment: &Hash,
     data_size: u64,
-    hashes: &[Hash],
-) -> Result<(), Rejection> {
-    let (last_hash, _) = hashes
-        .split_last()
-        .expect("the proof length is at least one hash");
-    if *last_hash == size_witness(geometry, data_size) {
-        Ok(())
+    chunk_index: u32,
+    path: &[u8],
+) -> Result<Hash, Rejection> {
+    let chunk_count = require_chunk_in_range(geometry, data_size, chunk_index)?;
+    let sibling_count = depth(chunk_index, chunk_count) as usize;
+    if path.len() != CHUNK_ROOT_ITEM_SIZE + HASH_SIZE * sibling_count {
+        return Err(Rejection::ProofLength);
+    }
+    let root_of_chunk = read_chunk_root_item(path, 0, chunk_index)?;
+    let root = climb(
+        chunk_leaf(chunk_index, &root_of_chunk),
+        chunk_index,
+        chunk_count,
+        &proof_hashes(&path[CHUNK_ROOT_ITEM_SIZE..]),
+    )?;
+    if data_commitment(geometry, &root, data_size) == *commitment {
+        Ok(root_of_chunk)
     } else {
-        Err(Rejection::SizeWitness)
+        Err(Rejection::Commitment)
     }
 }
 
-/// `verify_chunk(G, D, n, c, bytes, proof)` in the exact spec §5 order.
+/// Chunk-range part: `be32(a) ‖ R_a ‖ ... ‖ be32(z) ‖ R_z ‖` the boundary hashes of `[a, z + 1)` (spec §5).
+pub(crate) fn chunk_root_range_part(
+    chunk_roots: &[Hash],
+    first_chunk: u32,
+    chunk_count: u32,
+) -> Vec<u8> {
+    let end = first_chunk + chunk_count;
+    let mut part = Vec::new();
+    for chunk_index in first_chunk..end {
+        let index = usize::try_from(chunk_index).expect("index fits");
+        part.extend(chunk_root_item(chunk_index, &chunk_roots[index]));
+    }
+    part.extend(concatenate(&boundary_hashes(
+        &chunk_leaves(chunk_roots),
+        first_chunk,
+        end,
+    )));
+    part
+}
+
+/// `verify_chunk_root_range(G, D, n, a, count, part)` in the exact spec §5 order.
+pub(crate) fn verify_chunk_root_range(
+    geometry: &Geometry,
+    commitment: &Hash,
+    data_size: u64,
+    first_chunk: u32,
+    chunk_count: u32,
+    part: &[u8],
+) -> Result<Vec<Hash>, Rejection> {
+    if !(1..=geometry.max_data_size()).contains(&data_size) {
+        return Err(Rejection::Range);
+    }
+    if chunk_count == 0 {
+        return Err(Rejection::Range);
+    }
+    let tree_chunk_count = geometry.chunk_count(data_size);
+    let Some(end) = first_chunk.checked_add(chunk_count) else {
+        return Err(Rejection::Range);
+    };
+    if end > tree_chunk_count {
+        return Err(Rejection::Range);
+    }
+    let items_len = CHUNK_ROOT_ITEM_SIZE * usize::try_from(chunk_count).expect("count fits usize");
+    let expected_len =
+        items_len + HASH_SIZE * boundary_hash_count(first_chunk, end, tree_chunk_count);
+    if part.len() != expected_len {
+        return Err(Rejection::ProofLength);
+    }
+    let mut roots = Vec::with_capacity(usize::try_from(chunk_count).expect("count fits usize"));
+    for index in 0..chunk_count {
+        let chunk_index = first_chunk + index;
+        let offset = CHUNK_ROOT_ITEM_SIZE * usize::try_from(index).expect("index fits usize");
+        roots.push(read_chunk_root_item(part, offset, chunk_index)?);
+    }
+    let leaves = (first_chunk..)
+        .zip(&roots)
+        .map(|(chunk_index, root)| chunk_leaf(chunk_index, root))
+        .collect();
+    let boundary = proof_hashes(&part[items_len..]);
+    let mut cursor = BoundaryCursor::new(&boundary);
+    let root = climb_interval(
+        leaves,
+        first_chunk,
+        end,
+        tree_chunk_count,
+        None,
+        &mut cursor,
+    )?;
+    if !cursor.is_empty() {
+        return Err(Rejection::Commitment);
+    }
+    if data_commitment(geometry, &root, data_size) != *commitment {
+        return Err(Rejection::Commitment);
+    }
+    Ok(roots)
+}
+
+/// `verify_chunk(G, D, n, c, bytes, path)` in the exact spec §5 order.
 pub(crate) fn verify_chunk(
     geometry: &Geometry,
     commitment: &Hash,
     data_size: u64,
     chunk_index: u32,
     bytes: &[u8],
-    proof: &[u8],
+    path: &[u8],
 ) -> Result<(), Rejection> {
-    let chunk_count = require_chunk_in_range(geometry, data_size, chunk_index)?;
+    require_chunk_in_range(geometry, data_size, chunk_index)?;
     if bytes.len() as u64 != geometry.chunk_len(data_size, chunk_index) {
         return Err(Rejection::ByteLength);
     }
-    let expected_hash_count = depth(chunk_index, chunk_count) as usize + 1;
-    if proof.len() != HASH_SIZE * expected_hash_count {
-        return Err(Rejection::ProofLength);
-    }
-    let hashes = proof_hashes(proof);
-    require_size_witness_last(geometry, data_size, &hashes)?;
-    let (_, siblings) = hashes.split_last().expect("proof holds the witness");
-    let root = climb(
-        chunk_leaf(chunk_index, &chunk_root(geometry, bytes)),
-        chunk_index,
-        chunk_count,
-        siblings,
-    )?;
-    if data_commitment(geometry, &root, data_size) == *commitment {
+    let proven = verify_chunk_root(geometry, commitment, data_size, chunk_index, path)?;
+    if chunk_root(geometry, bytes) == proven {
         Ok(())
     } else {
-        Err(Rejection::Commitment)
+        Err(Rejection::ChunkRoot)
     }
 }
 
@@ -1182,14 +1244,19 @@ pub(crate) fn verify_segment(
         return Err(Rejection::ByteLength);
     }
     let subtree_height = geometry.subtree_height();
-    let expected_hash_count =
-        subtree_height as usize + depth(chunk_index, chunk_count) as usize + 1;
-    if proof.len() != HASH_SIZE * expected_hash_count {
+    let in_chunk_length = HASH_SIZE * subtree_height as usize;
+    let path_length = CHUNK_ROOT_ITEM_SIZE + HASH_SIZE * depth(chunk_index, chunk_count) as usize;
+    if proof.len() != in_chunk_length + path_length {
         return Err(Rejection::ProofLength);
     }
-    let hashes = proof_hashes(proof);
-    require_size_witness_last(geometry, data_size, &hashes)?;
-    let (_, siblings) = hashes.split_last().expect("proof holds the witness");
+    let proven = verify_chunk_root(
+        geometry,
+        commitment,
+        data_size,
+        chunk_index,
+        &proof[in_chunk_length..],
+    )?;
+    let siblings = proof_hashes(&proof[..in_chunk_length]);
     // `s`: a segment at or past this index is empty.
     let data_segment_count = geometry
         .chunk_len(data_size, chunk_index)
@@ -1209,17 +1276,10 @@ pub(crate) fn verify_segment(
         };
         position >>= 1;
     }
-    // `running_hash` is the chunk root. It takes its index before the chunk level.
-    let root = climb(
-        chunk_leaf(chunk_index, &running_hash),
-        chunk_index,
-        chunk_count,
-        &siblings[subtree_height as usize..],
-    )?;
-    if data_commitment(geometry, &root, data_size) == *commitment {
+    if running_hash == proven {
         Ok(())
     } else {
-        Err(Rejection::Commitment)
+        Err(Rejection::ChunkRoot)
     }
 }
 
@@ -1264,26 +1324,50 @@ pub(crate) fn verify_segment_range(
     let per_chunk = u64::from(geometry.segments_per_chunk);
     let first_chunk = u32::try_from(first_segment / per_chunk).expect("chunk index fits");
     let last_chunk = u32::try_from((end_segment - 1) / per_chunk).expect("chunk index fits");
-    let mut expected_hash_count = 1_usize;
+    let mut in_chunk_hash_count = 0_usize;
     for chunk_index in first_chunk..=last_chunk {
         let chunk_start = u64::from(chunk_index) * per_chunk;
         let local_start = u32::try_from(first_segment.max(chunk_start) - chunk_start).unwrap();
         let local_end =
             u32::try_from(end_segment.min(chunk_start + per_chunk) - chunk_start).unwrap();
-        expected_hash_count +=
+        in_chunk_hash_count +=
             boundary_hash_count(local_start, local_end, geometry.segments_per_chunk);
     }
-    expected_hash_count += boundary_hash_count(first_chunk, last_chunk + 1, chunk_count);
-    if proof.len() != HASH_SIZE * expected_hash_count {
+    let in_chunk_length = HASH_SIZE * in_chunk_hash_count;
+    let covered_chunks = (last_chunk - first_chunk + 1) as usize;
+    let items_end = in_chunk_length + CHUNK_ROOT_ITEM_SIZE * covered_chunks;
+    let chunk_level_count = boundary_hash_count(first_chunk, last_chunk + 1, chunk_count);
+    if proof.len() != items_end + HASH_SIZE * chunk_level_count {
         return Err(Rejection::ProofLength);
     }
-    let hashes = proof_hashes(proof);
-    require_size_witness_last(geometry, data_size, &hashes)?;
-    let (_, siblings) = hashes.split_last().expect("proof holds witness");
-    let mut cursor = BoundaryCursor::new(siblings);
-    let mut byte_offset = 0_usize;
-    let mut chunk_nodes = Vec::new();
+
+    // The chunk-range part comes first: no data byte is hashed under a bad part.
+    let mut proven_roots = Vec::new();
     for chunk_index in first_chunk..=last_chunk {
+        let offset = in_chunk_length + CHUNK_ROOT_ITEM_SIZE * proven_roots.len();
+        proven_roots.push(read_chunk_root_item(proof, offset, chunk_index)?);
+    }
+    let leaves = (first_chunk..)
+        .zip(&proven_roots)
+        .map(|(chunk_index, root)| chunk_leaf(chunk_index, root))
+        .collect();
+    let chunk_level_hashes = proof_hashes(&proof[items_end..]);
+    let root = climb_interval(
+        leaves,
+        first_chunk,
+        last_chunk + 1,
+        chunk_count,
+        None,
+        &mut BoundaryCursor::new(&chunk_level_hashes),
+    )?;
+    if data_commitment(geometry, &root, data_size) != *commitment {
+        return Err(Rejection::Commitment);
+    }
+
+    let in_chunk_hashes = proof_hashes(&proof[..in_chunk_length]);
+    let mut cursor = BoundaryCursor::new(&in_chunk_hashes);
+    let mut byte_offset = 0_usize;
+    for (chunk_index, proven) in (first_chunk..=last_chunk).zip(&proven_roots) {
         let chunk_start = u64::from(chunk_index) * per_chunk;
         let local_start = u32::try_from(first_segment.max(chunk_start) - chunk_start).unwrap();
         let local_end =
@@ -1311,21 +1395,12 @@ pub(crate) fn verify_segment_range(
             Some(data_segments),
             &mut cursor,
         )?;
-        chunk_nodes.push(chunk_leaf(chunk_index, &root));
+        if root != *proven {
+            return Err(Rejection::ChunkRoot);
+        }
     }
-    let root = climb_interval(
-        chunk_nodes,
-        first_chunk,
-        last_chunk + 1,
-        chunk_count,
-        None,
-        &mut cursor,
-    )?;
-    if !cursor.is_empty() || data_commitment(geometry, &root, data_size) != *commitment {
-        Err(Rejection::Commitment)
-    } else {
-        Ok(())
-    }
+    assert!(cursor.is_empty(), "the proof length fixes the hash count");
+    Ok(())
 }
 
 fn boundary_hash_count(mut start: u32, mut end: u32, mut width: u32) -> usize {

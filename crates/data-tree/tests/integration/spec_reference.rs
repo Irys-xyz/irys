@@ -198,7 +198,8 @@ enum PrimitiveCase {
         right: LeafInput,
         hash: String,
     },
-    SizeWitness {
+    DataCommitment {
+        data_root: String,
         data_size: u64,
         geometry: GeometryJson,
         hash: String,
@@ -230,7 +231,6 @@ struct RootCase {
     chunk_roots: Vec<String>,
     chunk_leaves: Vec<String>,
     data_root: String,
-    size_witness: String,
     data_commitment: String,
 }
 
@@ -243,7 +243,8 @@ struct IngressCase {
     chunk_start: u32,
     chunk_end: u32,
     data_commitment: String,
-    range_witness: String,
+    signer_chunk_roots: Vec<String>,
+    range_root: String,
     ingress_root: String,
 }
 
@@ -430,10 +431,6 @@ impl PatternUpload {
         reference::data_root(&self.chunk_leaves)
     }
 
-    fn size_witness(&self) -> Hash {
-        reference::size_witness(&self.geometry, self.data_size)
-    }
-
     fn commitment(&self) -> Hash {
         reference::data_commitment(&self.geometry, &self.data_root(), self.data_size)
     }
@@ -462,19 +459,13 @@ impl PatternUpload {
     }
 
     fn chunk_proof(&self, chunk_index: u32) -> Vec<u8> {
-        reference::chunk_proof(
-            &self.geometry,
-            self.data_size,
-            &self.chunk_leaves,
-            chunk_index,
-        )
+        reference::chunk_proof(&self.chunk_roots, chunk_index)
     }
 
     fn segment_proof(&self, chunk_index: u32, segment_index: u32) -> Vec<u8> {
         reference::segment_proof(
             &self.geometry,
-            self.data_size,
-            &self.chunk_leaves,
+            &self.chunk_roots,
             chunk_index,
             segment_index,
             &self.chunk_bytes(chunk_index),
@@ -490,7 +481,7 @@ impl PatternUpload {
         reference::segment_range_proof(
             &self.geometry,
             self.data_size,
-            &self.chunk_leaves,
+            &self.chunk_roots,
             first_segment,
             segment_count,
             &data,
@@ -534,7 +525,8 @@ fn rejection_of_name(name: &str) -> Rejection {
             Rejection::ByteLength
         }
         "InvalidProofLength" => Rejection::ProofLength,
-        "SizeWitnessMismatch" => Rejection::SizeWitness,
+        "ChunkIndexMismatch" => Rejection::ChunkIndex,
+        "ChunkRootMismatch" => Rejection::ChunkRoot,
         "CommitmentMismatch" => Rejection::Commitment,
         _ => panic!("unknown expected error {name}"),
     }
@@ -584,13 +576,18 @@ fn reference_matches_primitive_vectors() {
                 ));
                 assert_eq!(hex_of(&reference::node(&left_leaf, &right_leaf)), *hash);
             }
-            PrimitiveCase::SizeWitness {
+            PrimitiveCase::DataCommitment {
+                data_root,
                 data_size,
                 geometry,
                 hash,
             } => {
-                let witness = reference::size_witness(&geometry.to_reference(), *data_size);
-                assert_eq!(hex_of(&witness), *hash, "size_witness {data_size}");
+                let commitment = reference::data_commitment(
+                    &geometry.to_reference(),
+                    &hash_of(data_root),
+                    *data_size,
+                );
+                assert_eq!(hex_of(&commitment), *hash, "data_commitment {data_size}");
             }
             PrimitiveCase::Empty { empty_height, hash } => {
                 assert_eq!(
@@ -851,7 +848,6 @@ fn check_root_file(file_name: &str) {
             .collect();
         assert_eq!(chunk_leaves, case.chunk_leaves, "{label} chunk leaves");
         assert_eq!(hex_of(&upload.data_root()), case.data_root, "{label}");
-        assert_eq!(hex_of(&upload.size_witness()), case.size_witness, "{label}");
         assert_eq!(
             hex_of(&upload.commitment()),
             case.data_commitment,
@@ -880,19 +876,30 @@ fn reference_matches_ingress_vectors() {
         assert_eq!(hex_of(&commitment), case.data_commitment);
         let signer_bytes = hex::decode(&case.signer).expect("signer hex");
         let signer = <[u8; 20]>::try_from(signer_bytes.as_slice()).expect("signer is 20 bytes");
-        let witness = reference::ingress_range_witness(
-            &upload.geometry,
-            &commitment,
-            case.data_size,
-            &signer,
-            case.chunk_start,
-            case.chunk_end,
-        );
-        assert_eq!(hex_of(&witness), case.range_witness);
         let data = pattern_bytes(
             &case.pattern,
             0,
             usize::try_from(case.data_size).expect("data size fits usize"),
+        );
+        let signer_chunk_roots = (case.chunk_start..case.chunk_end)
+            .map(|chunk_index| {
+                let chunk = upload.chunk_bytes(chunk_index);
+                reference::ingress_chunk_root(&upload.geometry, &signer, &chunk)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            signer_chunk_roots
+                .iter()
+                .map(|root| hex_of(root))
+                .collect::<Vec<_>>(),
+            case.signer_chunk_roots
+        );
+        assert_eq!(
+            hex_of(&reference::ingress_range_root(
+                case.chunk_start,
+                &signer_chunk_roots
+            )),
+            case.range_root
         );
         let root = reference::ingress_root(
             &upload.geometry,
@@ -924,18 +931,18 @@ fn reference_rederives_every_printed_ingress_value() {
             Geometry::new(32, 4).unwrap(),
             "c8a4e178b94e81172bbf7ac551345f867923553d913d1117fa89b5db5c468981",
             "6f95d71fe8d656c48be58ff6a833f27b948614e5fa8cd2579db5d1b520579abc",
-            "c1e270d46f6df8664cb2ddf15f94c21632be292f61b273c9d50819fd2f8744fb",
-            "240e58826a0a67a9eb327072d01ba3b803eacf93b749de4e78f492a4cbb13b80",
+            "681d4eead6c4d90b6904bce6705a7606b83040e044bc0fe35a175f1e7ae6ca4c",
+            "91ef60becb06eabb99d301aaad2a92a8cb8a2ac829841cd82df0c7f29ccd25a6",
         ),
         (
             Geometry::new(262_144, 64).unwrap(),
             "91c83c94b2468deab83b0787aa097721ee7213eae402d4d5f1eedc9b550dec7a",
             "c03a65ba089dd5e6f38cb32120e98cbb84cf1be04a385c538f390460fc956004",
-            "5416f0e61c02aaa98bda7481c7e6430e3790f412638a8cd7cba99bd18e10b9cd",
-            "3a0d7aed1da23b1129fbaf0ff9b6024782bd64bdf97d2d5c04bb70eb635e0fa1",
+            "62a611a8e058bbbb41b88a44dc373ee462aaafa0390c455e0758cc6b950765de",
+            "c7c327380d38f0a4016786b51bb72830382ca89f1dc5561b10b7006fe953ef40",
         ),
     ];
-    for (geometry, expected_empty, expected_chunk, expected_witness, expected_root) in cases {
+    for (geometry, expected_empty, expected_chunk, expected_range_root, expected_root) in cases {
         let data_size = geometry.chunk_size + 1;
         let data = pattern_bytes(MOD251, 0, usize::try_from(data_size).unwrap());
         let chunk_roots = data
@@ -961,15 +968,14 @@ fn reference_rederives_every_printed_ingress_value() {
             expected_chunk
         );
         assert_eq!(
-            hex_of(&reference::ingress_range_witness(
-                &geometry,
-                &commitment,
-                data_size,
-                &signer,
+            hex_of(&reference::ingress_range_root(
                 0,
-                2,
+                &data
+                    .chunks(usize::try_from(geometry.chunk_size).unwrap())
+                    .map(|chunk| reference::ingress_chunk_root(&geometry, &signer, chunk))
+                    .collect::<Vec<_>>(),
             )),
-            expected_witness
+            expected_range_root
         );
         assert_eq!(
             hex_of(&reference::ingress_root(
@@ -1138,13 +1144,19 @@ fn reference_rejects_segment_range_negative_vectors() {
             "flip_boundary_bit0" => {
                 let sibling_index = usize::try_from(case.sibling_index.expect("sibling index"))
                     .expect("sibling index fits");
-                assert!(sibling_index < proof.len() / reference::HASH_SIZE - 1);
-                proof[sibling_index * reference::HASH_SIZE] ^= 1;
+                // Three in-chunk siblings, two chunk root items, two chunk-level siblings.
+                let offset = if sibling_index < 3 {
+                    sibling_index * reference::HASH_SIZE
+                } else {
+                    sibling_index * reference::HASH_SIZE + 2 * reference::CHUNK_ROOT_ITEM_SIZE
+                };
+                proof[offset] ^= 1;
             }
+            // The first chunk root item follows three in-chunk siblings.
+            "flip_first_chunk_index_bit0" => proof[3 * reference::HASH_SIZE + 3] ^= 1,
+            "flip_first_chunk_root_bit0" => proof[3 * reference::HASH_SIZE + 4] ^= 1,
             "append_one_zero_hash" => {
-                let witness = proof.split_off(proof.len() - reference::HASH_SIZE);
                 proof.extend_from_slice(&[0_u8; reference::HASH_SIZE]);
-                proof.extend_from_slice(&witness);
             }
             "drop_one_boundary_hash" => {
                 assert!(proof.len() >= 2 * reference::HASH_SIZE);
@@ -1238,12 +1250,6 @@ fn commitment_is_honest(mutation: &str) -> bool {
     )
 }
 
-/// Replace the last hash of a proof (the size witness) with `witness`.
-fn replace_last_hash(proof: &mut [u8], witness: &Hash) {
-    let witness_start = proof.len() - reference::HASH_SIZE;
-    proof[witness_start..].copy_from_slice(witness);
-}
-
 /// Inputs of the cases that claim another size, another index, or another
 /// commitment (spec §6, §9). The reference rebuilds the file's proof and
 /// commitment and returns the verifier bytes. `None` for every other mutation.
@@ -1256,14 +1262,11 @@ fn claimed_inputs(
     let pattern = case.pattern.as_deref().unwrap_or(MOD251);
     let (bytes, proof, commitment) = match case.mutation.as_str() {
         "chunk_proof_at_moved_index" => {
-            // The honest bytes and siblings of another chunk, the claimed size's witness.
+            // The honest bytes, root and siblings of another chunk, with the claimed index.
             let source = uploads.get(geometry, pattern, case.source_data_size);
             let proof_chunk_index = case.proof_chunk_index.expect("proof chunk index");
             let mut proof = source.chunk_proof(proof_chunk_index);
-            replace_last_hash(
-                &mut proof,
-                &reference::size_witness(&source.geometry, case.data_size),
-            );
+            proof[..4].copy_from_slice(&case.chunk_index.to_be_bytes());
             let commitment =
                 reference::data_commitment(&source.geometry, &source.data_root(), case.data_size);
             (source.chunk_bytes(proof_chunk_index), proof, commitment)
@@ -1313,11 +1316,7 @@ fn claimed_inputs(
             // The source siblings of a padding slot, the claimed upload's bytes there.
             let segment_index = case.segment_index.expect("segment index");
             let source = uploads.get(geometry, pattern, case.source_data_size);
-            let mut proof = source.segment_proof(case.chunk_index, segment_index);
-            replace_last_hash(
-                &mut proof,
-                &reference::size_witness(&source.geometry, case.data_size),
-            );
+            let proof = source.segment_proof(case.chunk_index, segment_index);
             let commitment =
                 reference::data_commitment(&source.geometry, &source.data_root(), case.data_size);
             let claimed = uploads.get(geometry, pattern, case.data_size);
@@ -1536,7 +1535,11 @@ mod differential {
             | VerifyError::InvalidSegmentLength { .. }
             | VerifyError::InvalidSegmentRangeLength { .. } => Rejection::ByteLength,
             VerifyError::InvalidProofLength { .. } => Rejection::ProofLength,
-            VerifyError::SizeWitnessMismatch => Rejection::SizeWitness,
+            VerifyError::ChunkIndexMismatch { .. } => Rejection::ChunkIndex,
+            VerifyError::ChunkRootMismatch => Rejection::ChunkRoot,
+            VerifyError::ChunkPathCountMismatch { .. } => {
+                panic!("a builder error, not a verifier error: {error}")
+            }
             VerifyError::CommitmentMismatch => Rejection::Commitment,
         }
     }
@@ -1548,7 +1551,8 @@ mod differential {
         range: usize,
         byte_length: usize,
         proof_length: usize,
-        size_witness: usize,
+        chunk_index: usize,
+        chunk_root: usize,
         commitment: usize,
     }
 
@@ -1559,7 +1563,8 @@ mod differential {
                 Err(Rejection::Range) => self.range += 1,
                 Err(Rejection::ByteLength) => self.byte_length += 1,
                 Err(Rejection::ProofLength) => self.proof_length += 1,
-                Err(Rejection::SizeWitness) => self.size_witness += 1,
+                Err(Rejection::ChunkIndex) => self.chunk_index += 1,
+                Err(Rejection::ChunkRoot) => self.chunk_root += 1,
                 Err(Rejection::Commitment) => self.commitment += 1,
             }
         }
@@ -1569,7 +1574,8 @@ mod differential {
             assert!(self.range > 0, "no range rejection");
             assert!(self.byte_length > 0, "no byte-length rejection");
             assert!(self.proof_length > 0, "no proof-length rejection");
-            assert!(self.size_witness > 0, "no size-witness rejection");
+            assert!(self.chunk_index > 0, "no chunk-index rejection");
+            assert!(self.chunk_root > 0, "no chunk-root rejection");
             assert!(self.commitment > 0, "no commitment rejection");
         }
     }
@@ -1648,7 +1654,121 @@ mod differential {
             input.chunk_index,
             input.segment_index
         );
+        compare_chunk_root_openings(pair, commitment, input);
         tally.record(oracle);
+        oracle
+    }
+
+    /// The chunk path inside this input. A segment proof stores it after the in-chunk siblings.
+    fn chunk_path<'a>(pair: &Pair, input: &'a Input) -> &'a [u8] {
+        match input.segment_index {
+            None => input.proof.as_slice(),
+            Some(_) => {
+                let offset = pair.reference.subtree_height() as usize * reference::HASH_SIZE;
+                input.proof.get(offset..).unwrap_or(&[])
+            }
+        }
+    }
+
+    fn opened_roots(
+        roots: Result<Vec<irys_data_tree::NodeHash>, VerifyError>,
+    ) -> Result<Vec<Hash>, Rejection> {
+        roots
+            .map(|roots| roots.into_iter().map(|root| *root.as_bytes()).collect())
+            .map_err(rejection_of)
+    }
+
+    /// `verify_chunk_root` and the one-chunk `verify_chunk_root_range` see the same path.
+    fn compare_chunk_root_openings(pair: &Pair, commitment: &Hash, input: &Input) {
+        let path = chunk_path(pair, input);
+        let anchored = DataCommitment::from(*commitment);
+        let oracle = reference::verify_chunk_root(
+            &pair.reference,
+            commitment,
+            input.data_size,
+            input.chunk_index,
+            path,
+        );
+        let actual = crate::verify_chunk_root(
+            &pair.crate_geometry,
+            &anchored,
+            input.data_size,
+            input.chunk_index,
+            path,
+        )
+        .map(|root| *root.as_bytes())
+        .map_err(rejection_of);
+        assert_eq!(
+            oracle,
+            actual,
+            "chunk root chunk_size {} segments_per_chunk {}: {} {}: n {} c {} j {:?}",
+            pair.reference.chunk_size,
+            pair.reference.segments_per_chunk,
+            input.what,
+            input.detail,
+            input.data_size,
+            input.chunk_index,
+            input.segment_index
+        );
+        let oracle_range = reference::verify_chunk_root_range(
+            &pair.reference,
+            commitment,
+            input.data_size,
+            input.chunk_index,
+            1,
+            path,
+        );
+        let actual_range = opened_roots(crate::verify_chunk_root_range(
+            &pair.crate_geometry,
+            &anchored,
+            input.data_size,
+            input.chunk_index,
+            1,
+            path,
+        ));
+        assert_eq!(
+            oracle_range,
+            actual_range,
+            "one-chunk range chunk_size {} segments_per_chunk {}: {} {}: n {} c {} j {:?}",
+            pair.reference.chunk_size,
+            pair.reference.segments_per_chunk,
+            input.what,
+            input.detail,
+            input.data_size,
+            input.chunk_index,
+            input.segment_index
+        );
+    }
+
+    fn compare_chunk_root_range(
+        pair: &Pair,
+        commitment: &Hash,
+        data_size: u64,
+        first_chunk: u32,
+        chunk_count: u32,
+        part: &[u8],
+        what: &str,
+    ) -> Result<Vec<Hash>, Rejection> {
+        let oracle = reference::verify_chunk_root_range(
+            &pair.reference,
+            commitment,
+            data_size,
+            first_chunk,
+            chunk_count,
+            part,
+        );
+        let actual = opened_roots(crate::verify_chunk_root_range(
+            &pair.crate_geometry,
+            &DataCommitment::from(*commitment),
+            data_size,
+            first_chunk,
+            chunk_count,
+            part,
+        ));
+        assert_eq!(
+            oracle, actual,
+            "{what}: n {data_size} a {first_chunk} count {chunk_count}"
+        );
         oracle
     }
 
@@ -1671,11 +1791,20 @@ mod differential {
         };
         let mut inputs = Vec::new();
 
-        // Flip one bit in each proof hash in turn (the last one is the size witness).
-        let hash_count = honest.proof.len() / reference::HASH_SIZE;
-        for hash_index in 0..hash_count {
-            let mut input = make("flip a bit in proof hash", hash_index as u64);
-            flip_bit(&mut input.proof, hash_index * reference::HASH_SIZE);
+        // Flip one bit in each in-chunk sibling, the chunk index, the chunk
+        // root, and each chunk-level sibling in turn.
+        let item = match honest.segment_index {
+            Some(_) => geometry.subtree_height() as usize * reference::HASH_SIZE,
+            None => 0,
+        };
+        let siblings = item + reference::CHUNK_ROOT_ITEM_SIZE;
+        let offsets = (0..item)
+            .step_by(reference::HASH_SIZE)
+            .chain([item, item + 4])
+            .chain((siblings..honest.proof.len()).step_by(reference::HASH_SIZE));
+        for offset in offsets {
+            let mut input = make("flip a bit at proof byte", offset as u64);
+            flip_bit(&mut input.proof, offset);
             inputs.push(input);
         }
 
@@ -1723,23 +1852,20 @@ mod differential {
             }
         }
 
-        // Proof one hash short (a sibling, or the witness if it is alone) and one long.
+        // Proof one hash short, without its chunk index, and one hash long.
         let mut short = make("proof one hash short", 0);
-        if hash_count >= 2 {
-            let sibling_start = (hash_count - 2) * reference::HASH_SIZE;
-            short
-                .proof
-                .drain(sibling_start..sibling_start + reference::HASH_SIZE);
-        } else {
-            short.proof.clear();
-        }
-        inputs.push(short);
-        let mut long_before_witness = make("proof one hash long before the witness", 0);
-        let witness_start = (hash_count - 1) * reference::HASH_SIZE;
-        long_before_witness
+        short
             .proof
-            .splice(witness_start..witness_start, [0; reference::HASH_SIZE]);
-        inputs.push(long_before_witness);
+            .truncate(honest.proof.len() - reference::HASH_SIZE);
+        inputs.push(short);
+        let mut without_index = make("proof without the chunk index", 0);
+        without_index.proof.drain(item..item + 4);
+        inputs.push(without_index);
+        let mut long_after_root = make("proof one hash long after the chunk root", 0);
+        long_after_root
+            .proof
+            .splice(siblings..siblings, [0; reference::HASH_SIZE]);
+        inputs.push(long_after_root);
         let mut long_at_end = make("proof one hash long at the end", 0);
         long_at_end
             .proof
@@ -1811,17 +1937,11 @@ mod differential {
             .collect();
         let chunk_leaves = reference::chunk_leaves(&chunk_roots);
         let root = reference::data_root(&chunk_leaves);
-        let witness = reference::size_witness(geometry, data_size);
         let commitment = reference::data_commitment(geometry, &root, data_size);
 
         let tree = DataTree::from_bytes(pair.crate_geometry, &data).expect("crate builds");
         assert_eq!(tree.chunk_count(), chunk_count, "n {data_size}");
         assert_eq!(tree.data_root().as_bytes(), &root, "n {data_size} root");
-        assert_eq!(
-            tree.size_witness().as_bytes(),
-            &witness,
-            "n {data_size} witness"
-        );
         assert_eq!(
             tree.data_commitment().as_bytes(),
             &commitment,
@@ -1854,12 +1974,16 @@ mod differential {
                 Some(reference::depth(chunk_index, chunk_count)),
                 "n {data_size} c {chunk_index} depth"
             );
-            let chunk_proof =
-                reference::chunk_proof(geometry, data_size, &chunk_leaves, chunk_index);
+            let chunk_proof = reference::chunk_proof(&chunk_roots, chunk_index);
             assert_eq!(
                 tree.chunk_proof(chunk_index).unwrap(),
                 chunk_proof,
                 "n {data_size} c {chunk_index} chunk proof"
+            );
+            assert_eq!(
+                reference::chunk_root_range_part(&chunk_roots, chunk_index, 1),
+                chunk_proof,
+                "n {data_size} c {chunk_index} one-chunk range part"
             );
             let honest_chunk = Input {
                 what: "honest chunk",
@@ -1891,8 +2015,7 @@ mod differential {
             for segment_index in segment_indexes {
                 let segment_proof = reference::segment_proof(
                     geometry,
-                    data_size,
-                    &chunk_leaves,
+                    &chunk_roots,
                     chunk_index,
                     segment_index,
                     chunk_bytes,
@@ -1928,6 +2051,118 @@ mod differential {
                         let _ = compare_verifiers(pair, &commitment, &input, tally);
                     }
                 }
+            }
+        }
+
+        let full_part = reference::chunk_root_range_part(&chunk_roots, 0, chunk_count);
+        assert_eq!(
+            tree.chunk_root_range_proof(0, chunk_count)
+                .unwrap()
+                .as_bytes(),
+            full_part.as_slice(),
+            "n {data_size} full chunk-range part"
+        );
+        assert_eq!(
+            compare_chunk_root_range(
+                pair,
+                &commitment,
+                data_size,
+                0,
+                chunk_count,
+                &full_part,
+                "honest full chunk range",
+            ),
+            Ok(chunk_roots.clone()),
+            "n {data_size} full chunk range roots"
+        );
+        if chunk_count >= 2 {
+            let prefix_count = chunk_count - 1;
+            let prefix = reference::chunk_root_range_part(&chunk_roots, 0, prefix_count);
+            assert_eq!(
+                tree.chunk_root_range_proof(0, prefix_count)
+                    .unwrap()
+                    .as_bytes(),
+                prefix.as_slice(),
+                "n {data_size} prefix chunk-range part"
+            );
+            assert_eq!(
+                compare_chunk_root_range(
+                    pair,
+                    &commitment,
+                    data_size,
+                    0,
+                    prefix_count,
+                    &prefix,
+                    "honest prefix chunk range",
+                ),
+                Ok(chunk_roots[..usize::try_from(prefix_count).unwrap()].to_vec())
+            );
+            let tail_start = chunk_count - 2;
+            let tail = reference::chunk_root_range_part(&chunk_roots, tail_start, 2);
+            assert_eq!(
+                tree.chunk_root_range_proof(tail_start, 2)
+                    .unwrap()
+                    .as_bytes(),
+                tail.as_slice(),
+                "n {data_size} tail chunk-range part"
+            );
+            assert_eq!(
+                compare_chunk_root_range(
+                    pair,
+                    &commitment,
+                    data_size,
+                    tail_start,
+                    2,
+                    &tail,
+                    "honest tail chunk range",
+                ),
+                Ok(chunk_roots[usize::try_from(tail_start).unwrap()..].to_vec())
+            );
+        }
+        if mutate_this_size {
+            let mut flipped = full_part.clone();
+            flip_bit(&mut flipped, 0);
+            assert!(
+                compare_chunk_root_range(
+                    pair,
+                    &commitment,
+                    data_size,
+                    0,
+                    chunk_count,
+                    &flipped,
+                    "flipped chunk-range part",
+                )
+                .is_err(),
+                "n {data_size} flipped chunk-range part accepted"
+            );
+            let short = &full_part[..full_part.len() - reference::HASH_SIZE];
+            assert!(
+                compare_chunk_root_range(
+                    pair,
+                    &commitment,
+                    data_size,
+                    0,
+                    chunk_count,
+                    short,
+                    "short chunk-range part",
+                )
+                .is_err(),
+                "n {data_size} short chunk-range part accepted"
+            );
+            if let Some(too_many) = chunk_count.checked_add(1) {
+                assert!(
+                    compare_chunk_root_range(
+                        pair,
+                        &commitment,
+                        data_size,
+                        0,
+                        too_many,
+                        &full_part,
+                        "chunk range past the tree",
+                    )
+                    .is_err(),
+                    "n {data_size} chunk range past the tree accepted"
+                );
             }
         }
     }

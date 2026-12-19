@@ -52,8 +52,8 @@ fn check_chunk(
         &proof,
     )
     .unwrap_err();
-    prop_assert_eq!(err, VerifyError::CommitmentMismatch);
-    check_proof_mutation(proof.into_bytes(), |flipped_proof| {
+    prop_assert_eq!(err, VerifyError::ChunkRootMismatch);
+    check_proof_mutation(proof.into_bytes(), 0, |flipped_proof| {
         verify_chunk(
             geometry,
             commitment,
@@ -138,9 +138,10 @@ fn check_segment(
             &proof,
         )
         .unwrap_err();
-        prop_assert_eq!(err, VerifyError::CommitmentMismatch);
+        prop_assert_eq!(err, VerifyError::ChunkRootMismatch);
     }
-    check_proof_mutation(proof.into_bytes(), |flipped_proof| {
+    let in_chunk_bytes = usize::try_from(geometry.height()).unwrap() * HASH_SIZE;
+    check_proof_mutation(proof.into_bytes(), in_chunk_bytes, |flipped_proof| {
         verify_segment(
             geometry,
             commitment,
@@ -153,22 +154,33 @@ fn check_segment(
     })
 }
 
+/// `in_chunk_bytes` is the length of the in-chunk siblings in front of the chunk path.
 fn check_proof_mutation(
     proof: Vec<u8>,
+    in_chunk_bytes: usize,
     check: impl Fn(&[u8]) -> Result<(), VerifyError>,
 ) -> Result<(), TestCaseError> {
-    // Every proof ends with the size witness, so the last hash is never absent.
-    prop_assert!(proof.len() >= HASH_SIZE);
-    let mut wrong_witness = proof.clone();
-    let last = wrong_witness.len() - 1;
-    wrong_witness[last] ^= 1;
-    let err = check(&wrong_witness).unwrap_err();
-    prop_assert_eq!(err, VerifyError::SizeWitnessMismatch);
-    if proof.len() > HASH_SIZE {
-        let mut flipped_sibling = proof;
-        flipped_sibling[0] ^= 1;
-        let err = check(&flipped_sibling).unwrap_err();
-        prop_assert_eq!(err, VerifyError::CommitmentMismatch);
+    let flipped = |byte_index: usize| {
+        let mut flipped_proof = proof.clone();
+        flipped_proof[byte_index] ^= 1;
+        check(&flipped_proof).unwrap_err()
+    };
+    // The low byte of `be32(c)`.
+    let index_end = in_chunk_bytes + size_of::<u32>();
+    let names_another_chunk = matches!(
+        flipped(index_end - 1),
+        VerifyError::ChunkIndexMismatch { .. }
+    );
+    prop_assert!(names_another_chunk);
+    // The first byte of `R_c`, and the last byte of `R_c` or of the last sibling.
+    prop_assert_eq!(flipped(index_end), VerifyError::CommitmentMismatch);
+    prop_assert_eq!(flipped(proof.len() - 1), VerifyError::CommitmentMismatch);
+    if in_chunk_bytes > 0 {
+        // A sibling past the data is pinned. Another one changes the rebuilt `R_c`.
+        prop_assert!(matches!(
+            flipped(0),
+            VerifyError::ChunkRootMismatch | VerifyError::CommitmentMismatch
+        ));
     }
     Ok(())
 }

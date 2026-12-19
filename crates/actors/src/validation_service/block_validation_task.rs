@@ -646,7 +646,10 @@ impl BlockValidationTask {
         let validated_ingress_signers = {
             let cache_key = (
                 block.block_hash,
-                crate::block_validation::ValidatedIngressSigners::ordered_proof_ids(block),
+                crate::block_validation::ValidatedIngressSigners::ordered_proof_ids(
+                    &self.sealed_block,
+                    &self.service_inner.config,
+                ),
             );
             let cached = crate::validation_service::cached_ingress_signers(
                 &self.service_inner.ingress_signer_cache.lock().unwrap(),

@@ -121,12 +121,18 @@ acquires extents through the same route.
   {
     "ledger_id": 1,
     "offset": 42,            // absolute ledger chunk offset
+    "tx_offset": 0,          // chunk index inside the transaction
+    "data_root": "…",        // data tree root, the node's H256 JSON
+    "data_size": "917504",   // decimal string, the transaction size in bytes
     "bytes": [7, 0, 255],    // unpacked chunk data, plain integer array (not Base64)
-    "proof": [1, 2, 3]       // the chunk's dataPath: a data tree v2 chunk proof; verify_chunk
-                             // checks it against the commitment from dataRoot and dataSize
+    "proof": [1, 2, 3]       // the chunk's dataPath: be32(c) ‖ R_c ‖ siblings
   }
 ]
 ```
+
+`tx_offset`, `data_root`, and `data_size` are the placement the path opens. `verify_chunk` checks
+`proof` against the commitment of `data_root` and `data_size`. `data_size` is a decimal string so a
+size above 2^53 stays exact.
 
 `bytes` and `proof` are JSON integer arrays, unlike the `Base64` strings of the public chunk routes — the
 gateway decodes them as raw byte vectors.
@@ -167,11 +173,12 @@ and a different `dataSize` are different data. A client computes the commitment 
 `dataRoot` and `dataSize` and the chain's geometry:
 
 ```text
-size_witness    = tagged_hash("irys/l1/data-commitment/v1/size-witness",
-                              be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
-data_commitment = tagged_hash("irys/l1/data-commitment/v1",
-                              data_root ‖ size_witness)
+data_commitment = tagged_hash("irys/l1/data-commitment/v2",
+                              data_root ‖ be64(data_size) ‖ be64(chunk_size) ‖ be16(segments_per_chunk))
 ```
+
+The message is 50 bytes. A chunk path is `be32(c) ‖ R_c ‖` sibling hashes. Its length is 36 bytes
+plus a multiple of 32.
 
 `tagged_hash` is the BIP-340 construction in the data-tree spec. `‖` is
 concatenation, `be64` / `be16` are big-endian integers, and `data_root` is the 32 bytes of

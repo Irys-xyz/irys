@@ -153,6 +153,10 @@ async fn block_stream_single_node_lifecycle_and_endpoints() -> eyre::Result<()> 
         struct ChunkRead {
             ledger_id: u32,
             offset: u64,
+            tx_offset: u32,
+            data_root: irys_types::DataRoot,
+            #[serde(with = "irys_types::string_u64")]
+            data_size: u64,
             bytes: Vec<u8>,
             proof: Vec<u8>,
         }
@@ -171,6 +175,9 @@ async fn block_stream_single_node_lifecycle_and_endpoints() -> eyre::Result<()> 
         for (i, chunk) in chunks.iter().enumerate() {
             assert_eq!(chunk.ledger_id, submit_id);
             assert_eq!(chunk.offset, i as u64);
+            assert_eq!(chunk.tx_offset, u32::try_from(i)?);
+            assert_eq!(chunk.data_root, tx.header.data_root);
+            assert_eq!(chunk.data_size, tx.header.data_size);
             let start = i * chunk_size as usize;
             let end = (start + chunk_size as usize).min(data.len());
             assert_eq!(
@@ -786,6 +793,10 @@ async fn internal_chunks_serves_unpacked_proven_range_with_short_reads() -> eyre
     struct ChunkRead {
         ledger_id: u32,
         offset: u64,
+        tx_offset: u32,
+        data_root: irys_types::DataRoot,
+        #[serde(with = "irys_types::string_u64")]
+        data_size: u64,
         bytes: Vec<u8>,
         proof: Vec<u8>,
     }
@@ -804,6 +815,9 @@ async fn internal_chunks_serves_unpacked_proven_range_with_short_reads() -> eyre
     for (i, chunk) in chunks.iter().enumerate() {
         assert_eq!(chunk.ledger_id, submit_id);
         assert_eq!(chunk.offset, i as u64);
+        assert_eq!(chunk.tx_offset, u32::try_from(i).unwrap());
+        assert_eq!(chunk.data_root, tx.header.data_root);
+        assert_eq!(chunk.data_size, tx.header.data_size);
         let start = i * chunk_size as usize;
         let end = (start + chunk_size as usize).min(data.len());
         assert_eq!(

@@ -984,9 +984,9 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
     // The publish candidate carries the proof that A signed before the reorg.
     assert_eq!(
         a1_b2_reorg_mempool_txs.publish_tx.proofs,
-        Some(IngressProofsList(vec![
-            a_blk1_tx1_original_proof.proof.clone()
-        ]))
+        Some(IngressProofsList(vec![vec![
+            a_blk1_tx1_original_proof.proof.to_block_proof()
+        ]]))
     );
 
     let a_blk1_tx1_proof1 = a_node.node_ctx.db.view_cache_eyre(|tx| {
@@ -1059,7 +1059,9 @@ async fn heavy_mempool_publish_fork_recovery_test() -> eyre::Result<()> {
             .proofs
             .clone()
             .unwrap()
-            .ne(&IngressProofsList(vec![a_blk1_tx1_proof1.proof.clone()]))
+            .ne(&IngressProofsList(vec![vec![
+                a_blk1_tx1_proof1.proof.to_block_proof()
+            ]]))
     );
 
     // now we send (bypassing gossip) B3 and B4 back to A

@@ -7,11 +7,9 @@ use std::sync::{LazyLock, OnceLock};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::error::{NotedError, SizeError, TxRootError};
+use crate::error::{NotedError, TxRootError};
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
-use crate::types::{
-    ChunkKey, DataCommitment, DataRoot, HASH_SIZE, IngressRangeWitness, NodeHash, SizeWitness,
-};
+use crate::types::{ChunkKey, DataCommitment, DataRoot, HASH_SIZE, IngressRoot, NodeHash};
 
 /// `empty(0) ..= empty(MAX_SUBTREE_HEIGHT)` (spec §3, §8).
 const EMPTY_TABLE_LEN: usize = MAX_SUBTREE_HEIGHT as usize + 1;
@@ -23,8 +21,6 @@ pub enum TreeDomainTag {
     DataSegmentLeaf,
     /// Two child digests.
     DataNode,
-    /// Size and geometry witness.
-    DataSizeWitness,
     /// Data commitment and chunk index.
     ChunkKey,
     /// Chunk index and chunk root (spec §3).
@@ -35,9 +31,9 @@ pub enum TreeDomainTag {
     IngressChunkLeaf,
     /// Two child digests in the signer-bound ingress tree.
     IngressNode,
-    /// Fixed-width commitment, geometry, signer, and range witness (spec §12).
-    IngressRangeWitness,
-    /// Data-tree root and size witness (spec §3).
+    /// Range root, commitment, signer, and chunk range (spec §12).
+    IngressRoot,
+    /// Data-tree root, size, and geometry (spec §3).
     DataCommitment,
     /// A transaction entry used as a `tx_root` leaf value (spec §13.5).
     TxEntry,
@@ -56,13 +52,12 @@ impl TreeDomainTag {
             Self::DataSegmentLeaf => "irys/l1/data-root/v1/segment-leaf",
             Self::DataNode => "irys/l1/data-root/v1/node",
             Self::DataChunkLeaf => "irys/l1/data-root/v1/chunk-leaf",
-            Self::DataSizeWitness => "irys/l1/data-commitment/v1/size-witness",
-            Self::DataCommitment => "irys/l1/data-commitment/v1",
+            Self::DataCommitment => "irys/l1/data-commitment/v2",
             Self::ChunkKey => "irys/l1/chunk-key/v1",
             Self::IngressSegmentLeaf => "irys/l1/ingress-root/v1/segment-leaf",
             Self::IngressChunkLeaf => "irys/l1/ingress-root/v1/chunk-leaf",
             Self::IngressNode => "irys/l1/ingress-root/v1/node",
-            Self::IngressRangeWitness => "irys/l1/ingress-root/v1/range-witness",
+            Self::IngressRoot => "irys/l1/ingress-root/v2",
             Self::TxEntry => "irys/l1/tx-root/v2/tx-entry",
             Self::TxRootLeaf => "irys/l1/tx-root/v2/leaf",
             Self::TxRootNode => "irys/l1/tx-root/v2/node",
@@ -74,8 +69,6 @@ impl TreeDomainTag {
         static DATA_SEGMENT_LEAF: TaggedHashDomain =
             TaggedHashDomain::new(TreeDomainTag::DataSegmentLeaf.name());
         static DATA_NODE: TaggedHashDomain = TaggedHashDomain::new(TreeDomainTag::DataNode.name());
-        static DATA_SIZE_WITNESS: TaggedHashDomain =
-            TaggedHashDomain::new(TreeDomainTag::DataSizeWitness.name());
         static CHUNK_KEY: TaggedHashDomain = TaggedHashDomain::new(TreeDomainTag::ChunkKey.name());
         static DATA_CHUNK_LEAF: TaggedHashDomain =
             TaggedHashDomain::new(TreeDomainTag::DataChunkLeaf.name());
@@ -87,8 +80,8 @@ impl TreeDomainTag {
             TaggedHashDomain::new(TreeDomainTag::IngressChunkLeaf.name());
         static INGRESS_NODE: TaggedHashDomain =
             TaggedHashDomain::new(TreeDomainTag::IngressNode.name());
-        static INGRESS_RANGE_WITNESS: TaggedHashDomain =
-            TaggedHashDomain::new(TreeDomainTag::IngressRangeWitness.name());
+        static INGRESS_ROOT: TaggedHashDomain =
+            TaggedHashDomain::new(TreeDomainTag::IngressRoot.name());
         static TX_ENTRY: TaggedHashDomain = TaggedHashDomain::new(TreeDomainTag::TxEntry.name());
         static TX_ROOT_LEAF: TaggedHashDomain =
             TaggedHashDomain::new(TreeDomainTag::TxRootLeaf.name());
@@ -100,14 +93,13 @@ impl TreeDomainTag {
         match self {
             Self::DataSegmentLeaf => &DATA_SEGMENT_LEAF,
             Self::DataNode => &DATA_NODE,
-            Self::DataSizeWitness => &DATA_SIZE_WITNESS,
             Self::ChunkKey => &CHUNK_KEY,
             Self::DataChunkLeaf => &DATA_CHUNK_LEAF,
             Self::DataCommitment => &DATA_COMMITMENT,
             Self::IngressSegmentLeaf => &INGRESS_SEGMENT_LEAF,
             Self::IngressChunkLeaf => &INGRESS_CHUNK_LEAF,
             Self::IngressNode => &INGRESS_NODE,
-            Self::IngressRangeWitness => &INGRESS_RANGE_WITNESS,
+            Self::IngressRoot => &INGRESS_ROOT,
             Self::TxEntry => &TX_ENTRY,
             Self::TxRootLeaf => &TX_ROOT_LEAF,
             Self::TxRootNode => &TX_ROOT_NODE,
@@ -262,25 +254,6 @@ pub fn node(left: &NodeHash, right: &NodeHash) -> NodeHash {
     ))
 }
 
-/// Tagged size and geometry witness (spec §3).
-///
-/// The witness binds the size and the geometry. `Geometry::new` keeps
-/// `chunk_size` in `u64` and `segments_per_chunk` at most
-/// [`MAX_SEGMENTS_PER_CHUNK`](crate::geometry::MAX_SEGMENTS_PER_CHUNK), so the
-/// `be16` write does not truncate.
-pub fn size_witness(geometry: &Geometry, data_size: u64) -> SizeWitness {
-    let segments_per_chunk = u16::try_from(geometry.segments_per_chunk())
-        .expect("segments_per_chunk fits be16: Geometry::new caps it at MAX_SEGMENTS_PER_CHUNK");
-    SizeWitness::from(digest(
-        TreeDomainTag::DataSizeWitness,
-        &[
-            &data_size.to_be_bytes(),
-            &geometry.chunk_size().to_be_bytes(),
-            &segments_per_chunk.to_be_bytes(),
-        ],
-    ))
-}
-
 /// Tagged hash of `data_commitment ‖ be32(c)` (spec §3).
 ///
 /// `c` is `chunk_index`.
@@ -417,71 +390,28 @@ pub fn ingress_chunk_leaf(chunk_index: u32, signer_chunk_root: &NodeHash) -> Nod
     ))
 }
 
-/// Bind an ingress range to its commitment, size, geometry, signer, and position (spec §12).
+/// Final ingress root: tagged hash of
+/// `range_root ‖ D ‖ signer ‖ be32(chunk_start) ‖ be32(chunk_count)` (spec §12).
 ///
-/// The half-open range is validated before its count or byte size is computed.
-pub fn ingress_range_witness(
-    geometry: &Geometry,
+/// The data size, the geometry, and the byte size of the range are bound
+/// through `commitment`.
+pub fn ingress_root(
+    range_root: &NodeHash,
     commitment: &DataCommitment,
-    data_size: u64,
     signer: &[u8; 20],
     chunk_start: u32,
-    chunk_end: u32,
-) -> Result<IngressRangeWitness, SizeError> {
-    let tree_chunk_count = geometry.chunk_count(data_size)?;
-    if chunk_start >= chunk_end || chunk_end > tree_chunk_count {
-        return Err(SizeError::ChunkRangeOutOfRange {
-            chunk_start,
-            chunk_end,
-            chunk_count: tree_chunk_count,
-        });
-    }
-
-    let chunk_count =
-        chunk_end
-            .checked_sub(chunk_start)
-            .ok_or(SizeError::ChunkRangeOutOfRange {
-                chunk_start,
-                chunk_end,
-                chunk_count: tree_chunk_count,
-            })?;
-    let range_start = u64::from(chunk_start)
-        .checked_mul(geometry.chunk_size())
-        .ok_or(SizeError::ChunkRangeOutOfRange {
-            chunk_start,
-            chunk_end,
-            chunk_count: tree_chunk_count,
-        })?;
-    let range_bound = u64::from(chunk_end)
-        .checked_mul(geometry.chunk_size())
-        .ok_or(SizeError::ChunkRangeOutOfRange {
-            chunk_start,
-            chunk_end,
-            chunk_count: tree_chunk_count,
-        })?;
-    let range_size = data_size.min(range_bound).checked_sub(range_start).ok_or(
-        SizeError::ChunkRangeOutOfRange {
-            chunk_start,
-            chunk_end,
-            chunk_count: tree_chunk_count,
-        },
-    )?;
-    let segments_per_chunk = u16::try_from(geometry.segments_per_chunk())
-        .expect("segments_per_chunk fits be16: Geometry caps it at MAX_SEGMENTS_PER_CHUNK");
-
-    Ok(IngressRangeWitness::from(digest(
-        TreeDomainTag::IngressRangeWitness,
+    chunk_count: u32,
+) -> IngressRoot {
+    IngressRoot::from(digest(
+        TreeDomainTag::IngressRoot,
         &[
+            range_root.as_bytes(),
             commitment.as_bytes(),
-            &data_size.to_be_bytes(),
-            &geometry.chunk_size().to_be_bytes(),
-            &segments_per_chunk.to_be_bytes(),
             signer,
             &chunk_start.to_be_bytes(),
             &chunk_count.to_be_bytes(),
-            &range_size.to_be_bytes(),
         ],
-    )))
+    ))
 }
 
 /// Root of an empty perfect subtree of height `k` (spec §3, §8).
@@ -504,15 +434,26 @@ pub fn empty(empty_height: SubtreeHeight) -> NodeHash {
     TABLE[index]
 }
 
-/// Tagged data commitment over `data_root ‖ size_witness(G, data_size)` (spec §4).
+/// Tagged hash of `data_root ‖ be64(n) ‖ be64(chunk_size) ‖ be16(SPC)` (spec §3, §4).
 ///
 /// A commitment has its own tag. Thus, a commitment cannot have the same hash
-/// form as an internal tree node.
+/// form as an internal tree node. `Geometry::new` caps `segments_per_chunk` at
+/// [`MAX_SEGMENTS_PER_CHUNK`](crate::geometry::MAX_SEGMENTS_PER_CHUNK), so the
+/// `be16` write does not truncate.
+///
+/// `n` is `data_size`. Any `u64` is accepted: this function does not
+/// range-check it.
 pub fn data_commitment(geometry: &Geometry, root: &DataRoot, data_size: u64) -> DataCommitment {
-    let witness = size_witness(geometry, data_size);
+    let segments_per_chunk = u16::try_from(geometry.segments_per_chunk())
+        .expect("segments_per_chunk fits be16: Geometry::new caps it at MAX_SEGMENTS_PER_CHUNK");
     DataCommitment::from(digest(
         TreeDomainTag::DataCommitment,
-        &[root.as_bytes(), witness.as_bytes()],
+        &[
+            root.as_bytes(),
+            &data_size.to_be_bytes(),
+            &geometry.chunk_size().to_be_bytes(),
+            &segments_per_chunk.to_be_bytes(),
+        ],
     ))
 }
 
@@ -520,17 +461,16 @@ pub fn data_commitment(geometry: &Geometry, root: &DataRoot, data_size: u64) -> 
 mod tagged_hash_tests {
     use super::*;
 
-    const TAGS: [TreeDomainTag; 14] = [
+    const TAGS: [TreeDomainTag; 13] = [
         TreeDomainTag::DataSegmentLeaf,
         TreeDomainTag::DataNode,
         TreeDomainTag::DataChunkLeaf,
-        TreeDomainTag::DataSizeWitness,
         TreeDomainTag::DataCommitment,
         TreeDomainTag::ChunkKey,
         TreeDomainTag::IngressSegmentLeaf,
         TreeDomainTag::IngressChunkLeaf,
         TreeDomainTag::IngressNode,
-        TreeDomainTag::IngressRangeWitness,
+        TreeDomainTag::IngressRoot,
         TreeDomainTag::TxEntry,
         TreeDomainTag::TxRootLeaf,
         TreeDomainTag::TxRootNode,
@@ -627,12 +567,8 @@ mod tagged_hash_tests {
                 "f5ee1bf2f1989b6785b946592d6865817351cc79b9e65f2171ac3dcf85f4288c",
             ),
             (
-                TreeDomainTag::DataSizeWitness.name(),
-                "a2af30f1636d8083e539d3101060c61e23577b767c87e8a74c8da0a2b0afd72f",
-            ),
-            (
                 TreeDomainTag::DataCommitment.name(),
-                "ebca8ee9909577fdcdfd7d739f1f0a79afb3cbfa119e7925aafb398ab533dec4",
+                "ea00e69986a050f27c81c499fc6e28731613ab3b14579601375c5ffb65830c5c",
             ),
             (
                 TreeDomainTag::ChunkKey.name(),
@@ -651,8 +587,8 @@ mod tagged_hash_tests {
                 "f526ff136dad2041b062900b03947066793351db9a1f1fcb04ba52cf0318cdf7",
             ),
             (
-                TreeDomainTag::IngressRangeWitness.name(),
-                "36acb9caf29fbc9f654fc51442d0bcb656a6012b068c51a06b170726a028d5d6",
+                TreeDomainTag::IngressRoot.name(),
+                "fbd657be04a47022b2341e941b9e7f2d4c2430d048dbbcdff2a1274bb5d547ad",
             ),
             (
                 TreeDomainTag::TxEntry.name(),

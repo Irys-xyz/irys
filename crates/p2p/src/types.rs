@@ -104,6 +104,7 @@ impl From<ChunkIngressError> for GossipError {
                 }
                 other @ (AdvisoryChunkIngressError::PreHeaderOversizedBytes
                 | AdvisoryChunkIngressError::PreHeaderOversizedDataPath
+                | AdvisoryChunkIngressError::PreHeaderMalformedDataPath
                 | AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap
                 | AdvisoryChunkIngressError::PreHeaderInvalidOffset(_)
                 | AdvisoryChunkIngressError::Other(_)) => {

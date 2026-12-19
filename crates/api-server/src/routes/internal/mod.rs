@@ -19,7 +19,7 @@ use irys_actors::block_tree_service::get_block_header;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_domain::BlockTreeEntry;
 use irys_types::block_stream::{BlockEvent, EventsPage, StreamFrame};
-use irys_types::{H256, LedgerChunkOffset};
+use irys_types::{DataRoot, H256, LedgerChunkOffset};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -212,12 +212,17 @@ static UNPACK_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4
 /// One chunk of `GET /internal/chunks`, unpacked. `bytes` and `proof` serialise as JSON integer
 /// arrays (plain `Vec<u8>`), NOT the node's usual `Base64` strings — the gateway decodes them as
 /// `Vec<u8>`. `proof` is the chunk's `data_path`: a data tree v2 chunk proof, which gateway
-/// consumers check with `verify_chunk` against the commitment of the transaction's data tree root
-/// (JSON `dataRoot`) and `data_size`.
+/// consumers check with `verify_chunk` against the commitment of `data_root` and `data_size`.
+/// `data_size` is a decimal string so a size above 2^53 stays exact. `tx_offset` is the chunk
+/// index inside that transaction.
 #[derive(Debug, Serialize)]
 struct ChunkRead {
     ledger_id: u32,
     offset: u64,
+    tx_offset: u32,
+    data_root: DataRoot,
+    #[serde(with = "irys_types::string_u64")]
+    data_size: u64,
     bytes: Vec<u8>,
     proof: Vec<u8>,
 }
@@ -278,6 +283,9 @@ async fn chunks_range(
         .map(|(offset, unpacked)| ChunkRead {
             ledger_id,
             offset: *offset,
+            tx_offset: unpacked.tx_offset.0,
+            data_root: unpacked.data_root,
+            data_size: unpacked.data_size,
             bytes: unpacked.bytes.0,
             proof: unpacked.data_path.0,
         })

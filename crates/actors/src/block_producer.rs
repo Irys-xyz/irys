@@ -361,6 +361,7 @@ fn own_block_rejection_cause(err: &PreValidationError) -> OwnBlockRejectionCause
         | PreValidationError::InvalidTermFeeStructure { .. }
         | PreValidationError::PrefixSizeExceedsDataSize { .. }
         | PreValidationError::PublishLedgerProofCountMismatch { .. }
+        | PreValidationError::PublishLedgerProofGroupCountMismatch { .. }
         | PreValidationError::PublishTxAlreadyIncluded { .. }
         | PreValidationError::PublishTxMissingPriorSubmit { .. }
         | PreValidationError::PublishTxProofLengthMismatch

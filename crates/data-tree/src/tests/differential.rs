@@ -11,12 +11,12 @@
 //! take plain values so a later fuzzer can call them.
 
 use super::strategies::{self, HonestUpload};
-use super::{verify_chunk, verify_segment};
+use super::{empty_at_height, verify_chunk, verify_segment};
 use crate::error::VerifyError;
 use crate::geometry::Geometry;
-use crate::size_witness;
-use crate::types::{DataCommitment, HASH_SIZE};
-use crate::{DataTree, depth};
+use crate::shape::climb;
+use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, HASH_SIZE, NodeHash};
+use crate::{DataTree, chunk_leaf, data_commitment, depth};
 
 /// Proptest's usual count. One case stays inside the upload cap, so this is
 /// about half a second and well under 10 s. `PROPTEST_CASES` replaces it.
@@ -81,9 +81,8 @@ fn check_data_size_changes(
             .unwrap_or_else(|err| panic!("segment proof {chunk_index}: {err}"));
         for alternate in alternate_data_sizes(geometry, data_size) {
             // Same chunk count keeps `depth` and, for every chunk but the last,
-            // `chunk_len`. The proof carries `size_witness` of the real size, so
-            // a different size fails `SizeWitnessMismatch` when the length matches
-            // (spec §5, §6). The last chunk's length usually changes inside that
+            // `chunk_len`. The commitment hashes the real size, so a different size
+            // fails there when the length matches (spec §5, §6). The last chunk's length usually changes inside that
             // window, and the length check fails first (spec §5). A different
             // chunk count fails at the first check in that same order.
             require_chunk_rejection(geometry, commitment, alternate, chunk_index, chunk, &proof);
@@ -131,8 +130,8 @@ fn check_chunk(
             &proof,
         );
     }
-    for hash_index in 0..proof.len() / HASH_SIZE {
-        let flipped = flip_hash_bit(&proof, hash_index);
+    for byte_index in flipped_proof_bytes(&proof) {
+        let flipped = flip_proof_bit(&proof, byte_index);
         require_chunk_rejection(
             geometry,
             commitment,
@@ -150,7 +149,6 @@ fn check_chunk(
         chunk,
         &with_extra_hash(&proof),
     );
-    // Dropping the last hash removes the size witness. The length check rejects it.
     if let Some(shorter) = without_last_hash(&proof) {
         require_chunk_rejection(
             geometry,
@@ -240,6 +238,7 @@ fn check_segment(
             ),
             expected_segment_rejection(
                 geometry,
+                commitment,
                 data_size,
                 chunk_index,
                 other_index,
@@ -262,8 +261,8 @@ fn check_segment(
             &proof,
         );
     }
-    for hash_index in 0..proof.len() / HASH_SIZE {
-        let flipped = flip_hash_bit(&proof, hash_index);
+    for byte_index in flipped_proof_bytes(&proof) {
+        let flipped = flip_proof_bit(&proof, byte_index);
         require_segment_rejection(
             geometry,
             commitment,
@@ -340,7 +339,8 @@ fn require_chunk_rejection(
     proof: &[u8],
 ) {
     let actual = verify_chunk(geometry, commitment, data_size, chunk_index, bytes, proof);
-    let expected = expected_chunk_rejection(geometry, data_size, chunk_index, bytes, proof);
+    let expected =
+        expected_chunk_rejection(geometry, commitment, data_size, chunk_index, bytes, proof);
     assert_eq!(
         actual,
         Err(expected),
@@ -370,6 +370,7 @@ fn require_segment_rejection(
     );
     let expected = expected_segment_rejection(
         geometry,
+        commitment,
         data_size,
         chunk_index,
         segment_index,
@@ -385,9 +386,10 @@ fn require_segment_rejection(
     );
 }
 
-/// Spec §5 order: range, byte length, proof length, size witness, then the commitment.
+/// Spec §5 order: range, byte length, path length, index, commitment, bytes.
 fn expected_chunk_rejection(
     geometry: &Geometry,
+    commitment: &DataCommitment,
     data_size: u64,
     chunk_index: u32,
     bytes: &[u8],
@@ -404,28 +406,15 @@ fn expected_chunk_rejection(
             actual,
         };
     }
-    let chunk_count = geometry
-        .chunk_count(data_size)
-        .expect("chunk_len proved data_size is in range");
-    let hash_count =
-        depth(chunk_index, chunk_count).expect("chunk_len requires chunk_index < chunk_count") + 1;
-    let expected_proof = usize::try_from(hash_count).expect("depth fits usize") * HASH_SIZE;
-    if proof.len() != expected_proof {
-        return VerifyError::InvalidProofLength {
-            expected: expected_proof,
-            actual: proof.len(),
-        };
-    }
-    if !witness_matches(geometry, proof, data_size) {
-        return VerifyError::SizeWitnessMismatch;
-    }
-    VerifyError::CommitmentMismatch
+    expected_path_rejection(geometry, commitment, data_size, chunk_index, proof, 0)
+        .unwrap_or(VerifyError::ChunkRootMismatch)
 }
 
-/// Spec §5 order for a segment: range, byte length, `h + depth + 1` hashes
-/// (the last is the size witness), then the commitment.
+/// Spec §5 order for a segment: range, byte length, path length, index,
+/// commitment, the pinned empty siblings, bytes.
 fn expected_segment_rejection(
     geometry: &Geometry,
+    commitment: &DataCommitment,
     data_size: u64,
     chunk_index: u32,
     segment_index: u32,
@@ -443,28 +432,70 @@ fn expected_segment_rejection(
             actual,
         };
     }
-    let chunk_count = geometry
-        .chunk_count(data_size)
-        .expect("segment_len proved data_size is in range");
-    let hash_count = geometry.height()
-        + depth(chunk_index, chunk_count).expect("segment_len requires chunk_index < chunk_count")
-        + 1;
-    let expected_proof = usize::try_from(hash_count).expect("hash count fits usize") * HASH_SIZE;
-    if proof.len() != expected_proof {
-        return VerifyError::InvalidProofLength {
-            expected: expected_proof,
-            actual: proof.len(),
-        };
+    let in_chunk_bytes = usize::try_from(geometry.height()).expect("height fits usize") * HASH_SIZE;
+    if let Some(error) = expected_path_rejection(
+        geometry,
+        commitment,
+        data_size,
+        chunk_index,
+        proof,
+        in_chunk_bytes,
+    ) {
+        return error;
     }
-    if !witness_matches(geometry, proof, data_size) {
-        return VerifyError::SizeWitnessMismatch;
+    let all_pins_hold = (0..geometry.height())
+        .zip(proof[..in_chunk_bytes].chunks_exact(HASH_SIZE))
+        .all(|(level, sibling)| {
+            let first_segment = ((segment_index >> level) ^ 1) << level;
+            let holds_data = geometry
+                .segment_len(data_size, chunk_index, first_segment)
+                .expect("a sibling starts inside the chunk")
+                > 0;
+            holds_data || sibling == empty_at_height(level).as_bytes()
+        });
+    if all_pins_hold {
+        VerifyError::ChunkRootMismatch
+    } else {
+        VerifyError::CommitmentMismatch
     }
-    VerifyError::CommitmentMismatch
 }
 
-fn witness_matches(geometry: &Geometry, proof: &[u8], data_size: u64) -> bool {
-    let start = proof.len() - HASH_SIZE;
-    proof[start..] == *size_witness(geometry, data_size).as_bytes()
+/// The error of the chunk path that starts at `path_start`, if the path is bad.
+fn expected_path_rejection(
+    geometry: &Geometry,
+    commitment: &DataCommitment,
+    data_size: u64,
+    chunk_index: u32,
+    proof: &[u8],
+    path_start: usize,
+) -> Option<VerifyError> {
+    let chunk_count = geometry
+        .chunk_count(data_size)
+        .expect("the length check proved data_size is in range");
+    let siblings = depth(chunk_index, chunk_count).expect("the chunk index is in range");
+    let expected = path_start
+        + CHUNK_ROOT_ITEM_SIZE
+        + usize::try_from(siblings).expect("depth fits usize") * HASH_SIZE;
+    if proof.len() != expected {
+        return Some(VerifyError::InvalidProofLength {
+            expected,
+            actual: proof.len(),
+        });
+    }
+    let path = &proof[path_start..];
+    let (index, rest) = path.split_first_chunk::<{ size_of::<u32>() }>().unwrap();
+    let (root, siblings) = rest.split_first_chunk::<HASH_SIZE>().unwrap();
+    let actual = u32::from_be_bytes(*index);
+    if actual != chunk_index {
+        return Some(VerifyError::ChunkIndexMismatch {
+            expected: chunk_index,
+            actual,
+        });
+    }
+    let leaf = chunk_leaf(chunk_index, &NodeHash::from(*root));
+    let climbed = climb(leaf, chunk_index, chunk_count, siblings).expect("the length is exact");
+    let opened = data_commitment(geometry, &DataRoot::from_hash(climbed), data_size);
+    (opened != *commitment).then_some(VerifyError::CommitmentMismatch)
 }
 
 fn alternate_data_sizes(geometry: &Geometry, data_size: u64) -> Vec<u64> {
@@ -602,9 +633,15 @@ fn flip_first_bit(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(flipped)
 }
 
-fn flip_hash_bit(proof: &[u8], hash_index: usize) -> Vec<u8> {
+/// One byte in each 4-byte word. The index is one word and a hash is eight, so
+/// every field of the proof is hit.
+fn flipped_proof_bytes(proof: &[u8]) -> impl Iterator<Item = usize> + use<> {
+    (0..proof.len()).step_by(size_of::<u32>())
+}
+
+fn flip_proof_bit(proof: &[u8], byte_index: usize) -> Vec<u8> {
     let mut flipped = proof.to_vec();
-    flipped[hash_index * HASH_SIZE] ^= FLIPPED_BIT;
+    flipped[byte_index] ^= FLIPPED_BIT;
     flipped
 }
 

@@ -1,5 +1,5 @@
 {
-  "description": "Domain-separated hashes (spec §3, §10). Leaves hash mod251 bytes of length 0, 1, 4095, and 4096. node hashes the 0-byte leaf with the 1-byte leaf. size_witness is mainnet geometry and covers 1, 4096, 262144, 917504, 2^40, and 5 TiB. empty covers heights 0 through 8. chunk_key uses the testing-geometry commitment of 112 mod251 bytes. Chunk indexes are 0, 1, and 2^24, plus 3 so the printed chunk_key is in this file. 2^24 is an input of the hash, not a chunk of that 112-byte tree. chunk_leaf hashes (chunk_index, chunk_root): (0, leaf(\"\")), (1, empty(6)), (2^24, empty(6)), (20971519, empty(6)), the last chunk index of a 5 TiB upload, and (3, R_3) of the testing-geometry 112-byte mod251 upload, the printed chunk leaf.",
+  "description": "Domain-separated hashes (spec §3, §10). Leaves hash mod251 bytes of length 0, 1, 4095, and 4096. node hashes the 0-byte leaf with the 1-byte leaf. data_commitment is mainnet geometry and data root 0x11 repeated 32 times, at sizes 1, 4096, 262144, 917504, 2^40, and 5 TiB. empty covers heights 0 through 8. chunk_key uses the testing-geometry commitment of 112 mod251 bytes. Chunk indexes are 0, 1, and 2^24, plus 3 so the printed chunk_key is in this file. 2^24 is an input of the hash, not a chunk of that 112-byte tree. chunk_leaf hashes (chunk_index, chunk_root): (0, leaf(\"\")), (1, empty(6)), (2^24, empty(6)), (20971519, empty(6)), the last chunk index of a 5 TiB upload, and (3, R_3) of the testing-geometry 112-byte mod251 upload, the printed chunk leaf.",
   "cases": [
     {
       "kind": "leaf",
@@ -38,58 +38,64 @@
       "hash": "5a1a6cb44c9a25a36e5eccaa384c42432cd9d04a036bdf1b5620794b410ac3d9"
     },
     {
-      "kind": "size_witness",
+      "kind": "data_commitment",
+      "data_root": "1111111111111111111111111111111111111111111111111111111111111111",
       "data_size": 1,
       "geometry": {
         "chunk_size": 262144,
         "segments_per_chunk": 64
       },
-      "hash": "231682c979289dea598a0c7c5ebd11c8f142fc755b3761e5445457df42e45942"
+      "hash": "07b9d8448966f088dd9f7f85fc1ee17a39c846df9a8f398bd8013fa3c867f8ba"
     },
     {
-      "kind": "size_witness",
+      "kind": "data_commitment",
+      "data_root": "1111111111111111111111111111111111111111111111111111111111111111",
       "data_size": 4096,
       "geometry": {
         "chunk_size": 262144,
         "segments_per_chunk": 64
       },
-      "hash": "648b7aac2b945ae869dff64c43277b2a3efd5f01713c4e60acb886fb8972085f"
+      "hash": "bc4252dc1a13e952ee61c2c4ff7c76f93ccc8b37a3da3c34cae4f780eff4211f"
     },
     {
-      "kind": "size_witness",
+      "kind": "data_commitment",
+      "data_root": "1111111111111111111111111111111111111111111111111111111111111111",
       "data_size": 262144,
       "geometry": {
         "chunk_size": 262144,
         "segments_per_chunk": 64
       },
-      "hash": "8530188c4fca84019466ce8d7807bb40dfdde4ada6d62e1a554607eef3c57e3d"
+      "hash": "ec4087271edf12ff95b8c8e38d522fec1863ba9dc4a9389b3e5c2269c56f1f6e"
     },
     {
-      "kind": "size_witness",
+      "kind": "data_commitment",
+      "data_root": "1111111111111111111111111111111111111111111111111111111111111111",
       "data_size": 917504,
       "geometry": {
         "chunk_size": 262144,
         "segments_per_chunk": 64
       },
-      "hash": "7a3167415eb98f2d7bec09415e9d039aa7539ca6d8799420df366306e54bf90a"
+      "hash": "a78ded0248401ed06b346dec3da78a748ef422d4b9f3eef29c1db3f9f9fcefc4"
     },
     {
-      "kind": "size_witness",
+      "kind": "data_commitment",
+      "data_root": "1111111111111111111111111111111111111111111111111111111111111111",
       "data_size": 1099511627776,
       "geometry": {
         "chunk_size": 262144,
         "segments_per_chunk": 64
       },
-      "hash": "ca467f2547c6be2b261d65b83e463394c57ba6895ca7ed9c5f056f34f388180e"
+      "hash": "4837624a3f9419d47b69542f45e13368c1bfd4e30e4726c0e9727df08afbb4f8"
     },
     {
-      "kind": "size_witness",
+      "kind": "data_commitment",
+      "data_root": "1111111111111111111111111111111111111111111111111111111111111111",
       "data_size": 5497558138880,
       "geometry": {
         "chunk_size": 262144,
         "segments_per_chunk": 64
       },
-      "hash": "256c0de5ff30ddb3470571d56181a02f7f37b2f7eb4e1f96896fe52b34138c27"
+      "hash": "9af00f2892adb9eee71f30c7b6b5add5692302caf38337c4b182a336e8ee70e2"
     },
     {
       "kind": "empty",
@@ -145,8 +151,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 0,
-      "commitment": "8b38e3bba7ec37c9d3b984c223d2c1ee50e1e39c69a9d6d1c74313a5433edb9e",
-      "hash": "d55184afe1617e70c61ac5355be7cc71d5ec0215040f7c5584fe7168980e6e8e"
+      "commitment": "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05",
+      "hash": "6a4304dce3f692e8c49993298c6e5c97704b4bb3b2e929823218e6c3ad53644c"
     },
     {
       "kind": "chunk_key",
@@ -157,8 +163,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 1,
-      "commitment": "8b38e3bba7ec37c9d3b984c223d2c1ee50e1e39c69a9d6d1c74313a5433edb9e",
-      "hash": "baa43490bd178010360b73804fca8dc352b90a09c3f4703cd9755dc25c46cb00"
+      "commitment": "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05",
+      "hash": "1a579ebe8d5004acdfa3d28922a2daedfabee5d8982865589dcd60703069d279"
     },
     {
       "kind": "chunk_key",
@@ -169,8 +175,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 16777216,
-      "commitment": "8b38e3bba7ec37c9d3b984c223d2c1ee50e1e39c69a9d6d1c74313a5433edb9e",
-      "hash": "22b79ea77a1ed34f689075ebd03c94f5167e25040e0df01910b4373d94f2086f"
+      "commitment": "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05",
+      "hash": "8613f1e4a416fc5e0f6ffb54284aea27583113704621bb7ada116cfa88dee0cd"
     },
     {
       "kind": "chunk_key",
@@ -181,8 +187,8 @@
         "segments_per_chunk": 4
       },
       "chunk_index": 3,
-      "commitment": "8b38e3bba7ec37c9d3b984c223d2c1ee50e1e39c69a9d6d1c74313a5433edb9e",
-      "hash": "0dab2c62a5c557c9b7705d1571b2501b8253dbe6ec0e131d48aee55ad684b5b8"
+      "commitment": "2ba72399460db7c48c4e4615280d5b70cbe932640cb549ac2f10fe55aa4f1e05",
+      "hash": "6b0af64cce2dc3f09364703da84bb1b901e517a632b0e0759ee814bd2ee26ae1"
     },
     {
       "kind": "chunk_leaf",

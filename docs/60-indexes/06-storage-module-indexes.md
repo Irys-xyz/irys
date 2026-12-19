@@ -276,8 +276,9 @@ the families.
 RocksDB v1 stores placements in `PlacementIntervals` and offset rows in
 `ChunkMetaByOffset`. An offset row holds the data proof when one is stored,
 and the CRC32C of the packed chunk when one was written. The data proof
-is a data tree v2 chunk proof: 32-byte hashes, the siblings leaf to root,
-then the size witness. It holds no chunk hash. `ChunkOffsetsByContentHash`
+is a data tree v2 chunk proof: `be32(c) ‖ R_c`, then the sibling hashes
+from that chunk leaf to the data tree root. The length is 36 bytes plus a
+multiple of 32. It holds no chunk hash. `ChunkOffsetsByContentHash`
 is retired: it stays empty (see below). A checksum with no proof is an entropy row. It is not a data
 chunk.
 
@@ -290,10 +291,10 @@ byte `01`. `mdbx-to-rocks` writes the packing record when
 The node writes it on open when they are not.
 
 The checksum, a flags byte and a format byte are a trailer after
-the proof, not a header: neighbouring proofs share their upper siblings
-and the size witness, and block compression keeps more of that sharing
+the proof, not a header: neighbouring proofs share their upper siblings,
+and block compression keeps more of that sharing
 when each value starts with the proof (measured at 1–3 bytes per chunk less than a header; see
-`encode_offset_meta`). RocksDB v1 does not store the tx path. Mining
+`encode_offset_meta`). The measurement predates the 36-byte prefix. RocksDB v1 does not store the tx path. Mining
 derives that path from the consensus database. MDBX keeps
 `ChunkDataPathByOffset` and stores only the proof.
 
