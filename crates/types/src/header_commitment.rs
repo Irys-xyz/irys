@@ -416,6 +416,15 @@ mod tests {
     // The header dereferences to its fields, so both types need this.
     assert_not_impl_any!(IrysBlockHeader: Signable, alloy_rlp::Encodable, alloy_rlp::Decodable);
     assert_not_impl_any!(IrysBlockHeaderV1: Signable, alloy_rlp::Encodable, alloy_rlp::Decodable);
+    // A version 2 header dereferences to `IrysBlockHeaderV1`. That type must
+    // not report version 1 through `Versioned`.
+    assert_not_impl_any!(IrysBlockHeaderV1: crate::Versioned);
+
+    #[test]
+    fn version_2_header_reports_its_own_version() {
+        let header = IrysBlockHeader::V2(IrysBlockHeaderV1::default());
+        assert_eq!(header.version(), 2);
+    }
 
     fn hash(header: &IrysBlockHeaderV1) -> H256 {
         HeaderCommitment::new(header, CHAIN_ID).block_hash()

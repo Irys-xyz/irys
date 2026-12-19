@@ -7,7 +7,7 @@ use crate::hardfork_config::{Activation, Delta};
 use crate::header_commitment::{HeaderCommitment, block_signature_digest};
 use crate::storage_pricing::{Amount, phantoms::IrysPrice, phantoms::Usd};
 use crate::versioning::{
-    VersionDiscriminant, Versioned, VersioningError, compact_with_discriminant, split_discriminant,
+    VersionDiscriminant, VersioningError, compact_with_discriminant, split_discriminant,
 };
 use crate::{
     Base64, Compact, Config, H256, H256List, IngressProofsList, IrysSignature, U256,
@@ -875,9 +875,6 @@ impl IrysBlockHeader {
     }
 }
 
-impl Versioned for IrysBlockHeaderV1 {
-    const VERSION: u8 = 1;
-}
 // impl HasInnerVersion for IrysBlockHeaderV1 {
 //     fn inner_version(&self) -> u8 {
 //         self.version
@@ -1064,7 +1061,9 @@ fn version_1_signing_digest(header: &IrysBlockHeaderV1) -> [u8; 32] {
     }
     .encode(&mut fields);
     let mut preimage = Vec::new();
-    encode_rlp_version(fields, IrysBlockHeaderV1::VERSION, &mut preimage);
+    // The version 1 RLP preimage uses discriminant 1. The body type has no
+    // version constant: a version 2 header uses the same body.
+    encode_rlp_version(fields, 1, &mut preimage);
     keccak256(preimage).0
 }
 

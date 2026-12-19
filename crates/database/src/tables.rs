@@ -243,9 +243,8 @@ fn block_header_min_compact_len() -> usize {
 
 impl CompactRowCheck for CompactIrysBlockHeader {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        check_versioned_compact_row(buf, &[IrysBlockHeaderV1::VERSION, 2], |_| {
-            block_header_min_compact_len()
-        })?;
+        // Header enum discriminants. The body type has no version constant.
+        check_versioned_compact_row(buf, &[1, 2], |_| block_header_min_compact_len())?;
         if buf.first() == Some(&2) {
             irys_types::v2_compact_recovery_is_strict(&buf[1..])?;
         }
