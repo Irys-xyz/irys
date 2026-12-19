@@ -916,7 +916,9 @@ impl ChunkProvider {
                 &mut slots,
             );
         }
-        if scan.stopped_early && slots.iter().any(|slot| matches!(slot, PathSlot::Missing)) {
+        // A blocked slot that the cache did not fill is still missing. A
+        // finished search keeps its read error.
+        if scan.stopped_early && !path_slots_full(&slots) {
             return Err(PlacementSearchIncomplete.into());
         }
         paths_from_slots(slots)
@@ -4344,6 +4346,121 @@ mod tests {
         );
         assert!(!error.to_string().contains("shorter range"), "{error}");
         assert_eq!(super::take_cache_path_rows_read(), 0);
+        Ok(())
+    }
+
+    /// One chunk. The cache is empty. Rows 1–32 are malformed keys. Row 33 has
+    /// a corrupt offset record. Rows 34–64 have no path. Row 65 has the path.
+    /// The scan stops at 64. The result is the stopped search, which the route
+    /// returns as 503. The same index serves the path when the cache has it.
+    #[test]
+    fn stored_chunk_paths_stopped_with_a_blocked_slot_returns_incomplete() -> eyre::Result<()> {
+        const BAD_KEYS: u32 = 32;
+        const CORRUPT_START: u32 = 32;
+        const PATH_START: u32 = 64;
+        let chunks = u64::from(PATH_START) + 1;
+        let (tmp, config) = opened_span("stored-paths-stopped-blocked-row", chunks);
+        let sm = Arc::new(assigned(
+            &config,
+            0,
+            0,
+            "hdd0",
+            u32::try_from(chunks).expect("chunk count"),
+        ));
+        let tx = tx_of_chunks(&config, 1);
+        store_slot_paths(&sm, &tx, u64::from(PATH_START));
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        for index in 0..BAD_KEYS {
+            submodule.db.insert_raw_data_root_key(
+                &malformed_placement_key(&commitment, index),
+                &[0_u8; 4],
+            )?;
+        }
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            CORRUPT_START..CORRUPT_START + 1,
+        )?;
+        submodule
+            .db
+            .write_raw_data_paths([(PartitionChunkOffset::from(CORRUPT_START), vec![1, 0])])?;
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            CORRUPT_START + 1..PATH_START,
+        )?;
+        let empty = make_provider(
+            config.clone(),
+            vec![Arc::clone(&sm)],
+            create_test_db(&tmp.path().join("empty")),
+        );
+        let _ = super::take_placement_rows_charged();
+
+        let error = empty
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)
+            .expect_err("a stopped search with a blocked slot is not a read error");
+        let charged = super::take_placement_rows_charged();
+        assert_eq!(charged, u64::from(super::MAX_PLACEMENT_ROWS_PER_RECEIPT));
+        assert!(
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_some(),
+            "{error}"
+        );
+
+        let cached_db = create_test_db(&tmp.path().join("cached"));
+        cache_paths_without_bodies(&cached_db, &config, &tx, &[0]);
+        let cached = make_provider(config, vec![Arc::clone(&sm)], cached_db);
+        let paths = cached
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
+            .expect("the cache fills the path after the scan stops");
+        assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    /// The scan finishes. One offset record does not decode. The cache is empty.
+    /// The result is that read error, which the route returns as 500.
+    #[test]
+    fn stored_chunk_paths_finished_read_error_is_not_an_incomplete_search() -> eyre::Result<()> {
+        let (tmp, config) = opened_span("stored-paths-finished-bad-offset", 4);
+        let sm = assigned(&config, 0, 0, "hdd0", 4);
+        let tx = tx_of_chunks(&config, 1);
+        let (_, submodule) = sm.get_submodule_for_offset(PartitionChunkOffset::from(0))?;
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+        submodule.db.insert_data_root_copies(
+            &commitment,
+            &tx.header.data_root,
+            tx.header.data_size,
+            0..1,
+        )?;
+        submodule
+            .db
+            .write_raw_data_paths([(PartitionChunkOffset::from(0), vec![1, 0])])?;
+        let provider = make_provider(
+            config,
+            vec![Arc::new(sm)],
+            create_test_db(&tmp.path().join("empty")),
+        );
+
+        let error = provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)
+            .expect_err("a finished search returns the offset read error");
+        assert!(
+            error
+                .downcast_ref::<super::PlacementSearchIncomplete>()
+                .is_none(),
+            "{error}"
+        );
+        assert!(
+            error
+                .downcast_ref::<super::CachedChunkReceiptLimit>()
+                .is_none(),
+            "{error}"
+        );
+        assert!(error.to_string().contains("offset row"), "{error}");
         Ok(())
     }
 
