@@ -943,7 +943,7 @@ mod tests {
         Ok(())
     }
 
-    /// Returns `first` on even calls and `second` on odd calls.
+    /// Returns `first` on the first call and `second` on every later call.
     struct AlternatingBytes {
         first: Vec<u8>,
         second: Vec<u8>,
@@ -954,11 +954,7 @@ mod tests {
         fn as_ref(&self) -> &[u8] {
             let call = self.calls.get();
             self.calls.set(call + 1);
-            if call.is_multiple_of(2) {
-                &self.first
-            } else {
-                &self.second
-            }
+            if call == 0 { &self.first } else { &self.second }
         }
     }
 
@@ -986,6 +982,10 @@ mod tests {
             super::verify_ingress_proof(&full, &adapters, None, 17, &geometry)?,
             signer.address()
         );
+        assert!(
+            adapters.iter().all(|adapter| adapter.calls.get() == 1),
+            "one read of each chunk"
+        );
         for adapter in &adapters {
             adapter.calls.set(0);
         }
@@ -993,6 +993,22 @@ mod tests {
         assert_eq!(
             super::verify_ingress_proof(&full, &adapters, Some(&part), 17, &geometry)?,
             signer.address()
+        );
+        assert!(
+            adapters.iter().all(|adapter| adapter.calls.get() == 1),
+            "one read of each chunk when the part is present"
+        );
+
+        for adapter in &adapters {
+            adapter.calls.set(0);
+        }
+        let error = super::verify_ingress_proof(&full, &adapters[..2], None, 17, &geometry)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "Ingress proof chunk count does not match its range");
+        assert!(
+            adapters.iter().all(|adapter| adapter.calls.get() == 0),
+            "a wrong count reads no chunk"
         );
         Ok(())
     }
