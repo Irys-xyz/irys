@@ -1018,36 +1018,10 @@ where
             return Ok(());
         }
 
-        // Version 2 signs commitments to the PoA chunk through `chunk_hash` and
-        // `solution_hash`. This cheap check binds the supplied chunk to `chunk_hash`.
-        // Structural checks
-        // (`block_header_fields_are_canonical`) and full validation still apply.
-        if !block_header.is_signature_and_poa_chunk_valid(&self.config.consensus) {
-            warn!(
-                "Node: {}: Block {} has an invalid signature or PoA chunk",
-                self.gossip_client.mining_address, block_header.block_hash
-            );
-
-            debug!(
-                target = "invalid_block_header_json",
-                "Invalid block: {:#}",
-                &serde_json::to_string(&block_header).unwrap_or_else(|e| format!(
-                    // fallback to debug printing the header
-                    "error serializing block header: {}\n{:#}",
-                    e, block_header
-                ))
-            );
-
-            self.peer_list.decrease_peer_score_by_peer_id(
-                &source_peer_id,
-                ScoreDecreaseReason::BogusData("Invalid block signature or PoA chunk".into()),
-            );
-
-            return Err(GossipError::InvalidData(
-                InvalidDataError::InvalidBlockSignature,
-            ));
-        }
-
+        // Canonical fields and the data-ledger shape are known from the parsed
+        // header. Check them before the commitment hash and the signature
+        // recovery. Full validation still applies after this handler accepts
+        // the header.
         if let Err(error) = block_header_fields_are_canonical(&block_header) {
             warn!(
                 "Node: {}: Block {} has non-canonical header fields: {}",
@@ -1076,6 +1050,34 @@ where
             return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
                 err.to_string(),
             )));
+        }
+
+        // Version 2 signs commitments to the PoA chunk through `chunk_hash` and
+        // `solution_hash`. This check binds the supplied chunk to `chunk_hash`.
+        if !block_header.is_signature_and_poa_chunk_valid(&self.config.consensus) {
+            warn!(
+                "Node: {}: Block {} has an invalid signature or PoA chunk",
+                self.gossip_client.mining_address, block_header.block_hash
+            );
+
+            debug!(
+                target = "invalid_block_header_json",
+                "Invalid block: {:#}",
+                &serde_json::to_string(&block_header).unwrap_or_else(|e| format!(
+                    // fallback to debug printing the header
+                    "error serializing block header: {}\n{:#}",
+                    e, block_header
+                ))
+            );
+
+            self.peer_list.decrease_peer_score_by_peer_id(
+                &source_peer_id,
+                ScoreDecreaseReason::BogusData("Invalid block signature or PoA chunk".into()),
+            );
+
+            return Err(GossipError::InvalidData(
+                InvalidDataError::InvalidBlockSignature,
+            ));
         }
 
         // Record block in cache
@@ -2613,6 +2615,102 @@ mod body_fetch_recovery_tests {
             pulls.load(Ordering::SeqCst) > 0,
             "the version 1 header must reach the body pull"
         );
+    }
+
+    /// A version 2 header with one empty PoA path is refused before the
+    /// signature check. The stored signature does not match this header, so a
+    /// signature-first order reports an invalid signature and hashes the header.
+    #[tokio::test]
+    async fn non_canonical_v2_header_is_rejected_before_the_signature() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut header = signed_v2_header();
+        header.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+        header.poa.tx_path = Some(Base64(vec![]));
+        irys_types::reset_mining_hash_count();
+
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x67, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let result = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x67),
+                Arc::new(header),
+                addr,
+            )
+            .await;
+
+        let Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message))) = result else {
+            panic!("expected the canonical PoA error, got {result:?}");
+        };
+        assert!(
+            message.contains("PoA must carry tx_path and data_path both non-empty, or neither"),
+            "expected the canonical PoA error, got {message}"
+        );
+        assert_eq!(
+            irys_types::mining_hash_count(),
+            0,
+            "the canonical check must not hash the header"
+        );
+        assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull may start");
+    }
+
+    /// An unknown data ledger id is refused before the signature check. The
+    /// stored signature does not match this header, so a signature-first order
+    /// reports an invalid signature.
+    #[tokio::test]
+    async fn invalid_v2_data_ledgers_are_rejected_before_the_signature() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut header = signed_v2_header();
+        header.data_ledgers = vec![irys_types::DataTransactionLedger {
+            ledger_id: 99,
+            ..Default::default()
+        }];
+        irys_types::reset_mining_hash_count();
+
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&pulls);
+        let server = FakeGossipServer::new();
+        server.set_on_pull_data_request(move |_| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            GossipResponse::Accepted(None)
+        });
+        let addr = server.spawn();
+        let peer = peer_list_item(0x68, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer, true);
+
+        let result = handler
+            .handle_block_header(
+                peer_id,
+                IrysAddress::repeat_byte(0x68),
+                Arc::new(header),
+                addr,
+            )
+            .await;
+
+        let Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message))) = result else {
+            panic!("expected the ledger error, got {result:?}");
+        };
+        assert!(
+            message.contains("unknown data ledger id 99"),
+            "expected the ledger error, got {message}"
+        );
+        assert_eq!(
+            irys_types::mining_hash_count(),
+            0,
+            "the ledger check must not hash the header"
+        );
+        assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull may start");
     }
 
     /// A signed header with an unknown or repeated data ledger id is rejected
