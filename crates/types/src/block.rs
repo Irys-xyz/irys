@@ -455,6 +455,15 @@ impl Compact for IrysBlockHeader {
     }
 }
 
+/// A version 2 header is outside a bound that full validation also enforces.
+///
+/// This is not a validation error and it is not an invalid signature.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum V2AdmissionError {
+    #[error("version 2 header is outside an admission bound: {0}")]
+    Bound(&'static str),
+}
+
 fn ledger_ids_are(ledgers: &[DataTransactionLedger], expected: &[DataLedger]) -> bool {
     ledgers.len() == expected.len()
         && ledgers
@@ -568,7 +577,7 @@ impl IrysBlockHeader {
         // validation allows. The block hash reads every proof group. Refuse
         // that work before the hash. The bounds are the ones validation
         // enforces, so a block validation accepts is not refused here.
-        if matches!(self, Self::V2(_)) && !self.v2_admission_bounds_hold(consensus) {
+        if self.check_v2_admission_bounds(consensus).is_err() {
             return false;
         }
         // Presence and length are known from the parsed header. Check them
@@ -606,26 +615,34 @@ impl IrysBlockHeader {
     /// Height 0 is that boundary too: genesis is version 1, so this check does
     /// not see a genesis header. Proof caps use the same hardfork accessors as
     /// validation, at this header's timestamp.
-    fn v2_admission_bounds_hold(&self, consensus: &crate::ConsensusConfig) -> bool {
+    ///
+    /// A version 1 header returns `Ok`. Its bounds are not these rules.
+    pub fn check_v2_admission_bounds(
+        &self,
+        consensus: &crate::ConsensusConfig,
+    ) -> Result<(), V2AdmissionError> {
+        if !matches!(self, Self::V2(_)) {
+            return Ok(());
+        }
         // The mining hash reads every path byte. Validation rejects a
         // transaction path above 16 bytes plus 32 siblings, and a data path
         // above the longest chunk path, before it uses the bytes.
         if let Some(path) = &self.poa.tx_path
             && tx_path_exceeds_validation_max(path)
         {
-            return false;
+            return Err(V2AdmissionError::Bound("transaction path"));
         }
         if let Some(path) = &self.poa.data_path
             && data_path_exceeds_validation_max(path)
         {
-            return false;
+            return Err(V2AdmissionError::Bound("data path"));
         }
         // Validation compares only the last step with this count. A longer
         // list cannot pass.
         if self.vdf_limiter_info.last_step_checkpoints.len()
             > consensus.vdf.num_checkpoints_in_vdf_step
         {
-            return false;
+            return Err(V2AdmissionError::Bound("last step checkpoints"));
         }
         // Validation rejects an empty step list, and a list longer than
         // `global_step_number`, before it trusts the header. The same rule
@@ -634,20 +651,23 @@ impl IrysBlockHeader {
             self.vdf_limiter_info.global_step_number,
             self.vdf_limiter_info.steps.len(),
         ) {
-            return false;
+            return Err(V2AdmissionError::Bound("vdf steps"));
         }
         if self.system_ledgers.len() > SystemLedger::ALL.len() {
-            return false;
+            return Err(V2AdmissionError::Bound("system ledgers"));
         }
         for (index, ledger) in self.system_ledgers.iter().enumerate() {
-            if SystemLedger::try_from(ledger.ledger_id).is_err() || ledger.tx_ids.is_empty() {
-                return false;
+            if SystemLedger::try_from(ledger.ledger_id).is_err() {
+                return Err(V2AdmissionError::Bound("system ledger id"));
+            }
+            if ledger.tx_ids.is_empty() {
+                return Err(V2AdmissionError::Bound("system ledger transactions"));
             }
             if self.system_ledgers[..index]
                 .iter()
                 .any(|earlier| earlier.ledger_id == ledger.ledger_id)
             {
-                return false;
+                return Err(V2AdmissionError::Bound("duplicate system ledger"));
             }
         }
         // An epoch block can hold one capped list from each ordinary block
@@ -670,7 +690,7 @@ impl IrysBlockHeader {
             .map(|ledger| ledger.tx_ids.len())
             .unwrap_or(0);
         if count_exceeds(commitment_ids, cap) {
-            return false;
+            return Err(V2AdmissionError::Bound("commitment transactions"));
         }
         // Publish followed by Submit, or the full ledger list. The parent
         // epoch's cascade state picks one. Both are valid shapes.
@@ -678,7 +698,7 @@ impl IrysBlockHeader {
         if !ledger_ids_are(&self.data_ledgers, &pre_cascade)
             && !ledger_ids_are(&self.data_ledgers, &DataLedger::ALL)
         {
-            return false;
+            return Err(V2AdmissionError::Bound("data ledgers"));
         }
 
         let publish = &self.data_ledgers[0];
@@ -686,21 +706,21 @@ impl IrysBlockHeader {
             publish.tx_ids.len(),
             consensus.mempool.max_publish_txs_per_block,
         ) {
-            return false;
+            return Err(V2AdmissionError::Bound("publish transactions"));
         }
         let mut term_ids = 0_u64;
         for ledger in &self.data_ledgers[1..] {
             if ledger.proofs.is_some() || ledger.required_proof_count.is_some() {
-                return false;
+                return Err(V2AdmissionError::Bound("term ledger proofs"));
             }
             let count = u64::try_from(ledger.tx_ids.len()).unwrap_or(u64::MAX);
             term_ids = match term_ids.checked_add(count) {
                 Some(sum) => sum,
-                None => return false,
+                None => return Err(V2AdmissionError::Bound("term transactions")),
             };
         }
         if term_ids > consensus.mempool.max_data_txs_per_block {
-            return false;
+            return Err(V2AdmissionError::Bound("term transactions"));
         }
 
         let timestamp = self.timestamp_secs();
@@ -711,24 +731,28 @@ impl IrysBlockHeader {
                 .max_ingress_proofs_per_block_at(timestamp),
         );
         match &publish.proofs {
-            None => publish.tx_ids.is_empty(),
+            None => {
+                if !publish.tx_ids.is_empty() {
+                    return Err(V2AdmissionError::Bound("publish proofs"));
+                }
+            }
             Some(proofs) => {
                 if publish.tx_ids.is_empty() || proofs.len() != publish.tx_ids.len() {
-                    return false;
+                    return Err(V2AdmissionError::Bound("publish proofs"));
                 }
                 let mut total = 0_usize;
                 for group in proofs.iter() {
                     if group.is_empty() || group.len() > max_per_tx {
-                        return false;
+                        return Err(V2AdmissionError::Bound("publish proofs"));
                     }
                     total = total.saturating_add(group.len());
                     if total > max_per_block {
-                        return false;
+                        return Err(V2AdmissionError::Bound("publish proofs"));
                     }
                 }
-                true
             }
         }
+        Ok(())
     }
 
     /// Get the chunk hash (convenience method)
@@ -2771,6 +2795,194 @@ mod tests {
         crate::reset_mining_hash_count();
         let admitted = header.is_signature_and_poa_chunk_valid(consensus);
         (admitted, crate::mining_hash_count())
+    }
+
+    /// Each bound uses the same limit full validation uses. A header at that
+    /// limit passes admission. One step past it is [`V2AdmissionError::Bound`],
+    /// which is not a validation error.
+    #[test]
+    fn admission_accepts_a_header_at_each_validation_bound() {
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let consensus = &config.consensus;
+
+        let base = unbound_v2(|_| {});
+        base.check_v2_admission_bounds(consensus)
+            .expect("the base header is inside every validation bound");
+        IrysBlockHeader::V1(mock_header())
+            .check_v2_admission_bounds(consensus)
+            .expect("version 1 does not use these bounds");
+
+        let max_tx = max_tx_path_len();
+        assert_bound(
+            consensus,
+            unbound_v2(|inner| inner.poa.tx_path = Some(Base64(vec![1; max_tx]))),
+            unbound_v2(|inner| inner.poa.tx_path = Some(Base64(vec![1; max_tx + 1]))),
+            "transaction path",
+        );
+        let max_data = irys_data_tree::max_chunk_path_len();
+        assert_bound(
+            consensus,
+            unbound_v2(|inner| inner.poa.data_path = Some(Base64(vec![1; max_data]))),
+            unbound_v2(|inner| inner.poa.data_path = Some(Base64(vec![1; max_data + 1]))),
+            "data path",
+        );
+
+        let checkpoints = consensus.vdf.num_checkpoints_in_vdf_step;
+        assert_bound(
+            consensus,
+            unbound_v2(|inner| {
+                inner.vdf_limiter_info.last_step_checkpoints =
+                    H256List(vec![H256::zero(); checkpoints]);
+            }),
+            unbound_v2(|inner| {
+                inner.vdf_limiter_info.last_step_checkpoints =
+                    H256List(vec![H256::zero(); checkpoints + 1]);
+            }),
+            "last step checkpoints",
+        );
+
+        assert_bound(
+            consensus,
+            unbound_v2(|inner| {
+                inner.vdf_limiter_info.global_step_number = 2;
+                inner.vdf_limiter_info.steps = H256List(vec![H256::zero(); 2]);
+            }),
+            unbound_v2(|inner| {
+                inner.vdf_limiter_info.global_step_number = 2;
+                inner.vdf_limiter_info.steps = H256List(vec![H256::zero(); 3]);
+            }),
+            "vdf steps",
+        );
+        let empty_steps = unbound_v2(|inner| {
+            inner.vdf_limiter_info.global_step_number = 1;
+            inner.vdf_limiter_info.steps = H256List(vec![]);
+        });
+        assert_eq!(
+            empty_steps.check_v2_admission_bounds(consensus),
+            Err(V2AdmissionError::Bound("vdf steps"))
+        );
+
+        let per_block = consensus.mempool.max_commitment_txs_per_block;
+        assert_bound(
+            consensus,
+            unbound_v2(|inner| {
+                inner.height = 1;
+                inner.system_ledgers = vec![commitment_ledger(per_block)];
+            }),
+            unbound_v2(|inner| {
+                inner.height = 1;
+                inner.system_ledgers = vec![commitment_ledger(per_block + 1)];
+            }),
+            "commitment transactions",
+        );
+        let epoch_len = consensus.epoch.num_blocks_in_epoch;
+        let ceiling = per_block.saturating_mul(epoch_len.saturating_sub(1));
+        assert_bound(
+            consensus,
+            unbound_v2(|inner| {
+                inner.height = epoch_len;
+                inner.system_ledgers = vec![commitment_ledger(ceiling)];
+            }),
+            unbound_v2(|inner| {
+                inner.height = epoch_len;
+                inner.system_ledgers = vec![commitment_ledger(ceiling + 1)];
+            }),
+            "commitment transactions",
+        );
+
+        let pre_cascade = unbound_v2(|_| {});
+        pre_cascade
+            .check_v2_admission_bounds(consensus)
+            .expect("Publish then Submit is a validation shape");
+        let post_cascade = unbound_v2(|inner| {
+            for ledger_id in [DataLedger::OneYear, DataLedger::ThirtyDay] {
+                let mut ledger = inner.data_ledgers[1].clone();
+                ledger.ledger_id = ledger_id.get_id();
+                inner.data_ledgers.push(ledger);
+            }
+        });
+        post_cascade
+            .check_v2_admission_bounds(consensus)
+            .expect("the four-ledger list is a validation shape");
+        let wrong_order = unbound_v2(|inner| inner.data_ledgers.swap(0, 1));
+        assert_eq!(
+            wrong_order.check_v2_admission_bounds(consensus),
+            Err(V2AdmissionError::Bound("data ledgers"))
+        );
+
+        let max_publish = consensus.mempool.max_publish_txs_per_block;
+        assert_bound(
+            consensus,
+            unbound_v2(|inner| {
+                inner.data_ledgers[0].tx_ids = ids(max_publish);
+                inner.data_ledgers[0].proofs = proof_groups(&vec![1; max_publish as usize]);
+            }),
+            unbound_v2(|inner| {
+                inner.data_ledgers[0].tx_ids = ids(max_publish + 1);
+                inner.data_ledgers[0].proofs = proof_groups(&vec![1; max_publish as usize + 1]);
+            }),
+            "publish transactions",
+        );
+
+        let max_term = consensus.mempool.max_data_txs_per_block;
+        assert_bound(
+            consensus,
+            unbound_v2(|inner| inner.data_ledgers[1].tx_ids = ids(max_term)),
+            unbound_v2(|inner| inner.data_ledgers[1].tx_ids = ids(max_term + 1)),
+            "term transactions",
+        );
+
+        let max_per_tx = usize::from(
+            consensus
+                .hardforks
+                .max_ingress_proofs_per_tx_at(base.timestamp_secs()),
+        );
+        assert_bound(
+            consensus,
+            unbound_v2(|inner| {
+                inner.data_ledgers[0].tx_ids = ids(1);
+                inner.data_ledgers[0].proofs = proof_groups(&[max_per_tx]);
+            }),
+            unbound_v2(|inner| {
+                inner.data_ledgers[0].tx_ids = ids(1);
+                inner.data_ledgers[0].proofs = proof_groups(&[max_per_tx + 1]);
+            }),
+            "publish proofs",
+        );
+    }
+
+    fn unbound_v2(build: impl FnOnce(&mut IrysBlockHeaderV1)) -> IrysBlockHeader {
+        let mut inner = mock_header();
+        inner.height = 1;
+        inner.vdf_limiter_info.global_step_number = 1;
+        inner.vdf_limiter_info.steps = H256List(vec![H256::zero()]);
+        build(&mut inner);
+        IrysBlockHeader::V2(inner)
+    }
+
+    fn commitment_ledger(count: u64) -> SystemTransactionLedger {
+        SystemTransactionLedger {
+            ledger_id: SystemLedger::Commitment.get_id(),
+            tx_ids: ids(count),
+        }
+    }
+
+    fn assert_bound(
+        consensus: &crate::ConsensusConfig,
+        at_limit: IrysBlockHeader,
+        past_limit: IrysBlockHeader,
+        bound: &'static str,
+    ) {
+        at_limit
+            .check_v2_admission_bounds(consensus)
+            .unwrap_or_else(|error| {
+                panic!("{bound} at the validation maximum must be admitted, got {error}")
+            });
+        assert_eq!(
+            past_limit.check_v2_admission_bounds(consensus),
+            Err(V2AdmissionError::Bound(bound)),
+            "{bound} one past the validation maximum"
+        );
     }
 
     /// A transaction path is 16 bytes plus at most 32 siblings of 32 bytes.

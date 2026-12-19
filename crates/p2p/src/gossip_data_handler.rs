@@ -1052,6 +1052,24 @@ where
             )));
         }
 
+        // Admission bounds are the same limits full validation enforces. A
+        // failure here is not an invalid signature.
+        if let Err(error) = block_header.check_v2_admission_bounds(&self.config.consensus) {
+            warn!(
+                "Node: {}: Block {} is outside a version 2 admission bound: {}",
+                self.gossip_client.mining_address, block_header.block_hash, error
+            );
+            self.peer_list.decrease_peer_score_by_peer_id(
+                &source_peer_id,
+                ScoreDecreaseReason::BogusData(
+                    "Version 2 header outside an admission bound".into(),
+                ),
+            );
+            return Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(
+                error.to_string(),
+            )));
+        }
+
         // Version 2 signs commitments to the PoA chunk through `chunk_hash` and
         // `solution_hash`. This check binds the supplied chunk to `chunk_hash`.
         if !block_header.is_signature_and_poa_chunk_valid(&self.config.consensus) {
@@ -2662,6 +2680,37 @@ mod body_fetch_recovery_tests {
             "the canonical check must not hash the header"
         );
         assert_eq!(pulls.load(Ordering::SeqCst), 0, "no body pull may start");
+    }
+
+    /// A version 2 header outside an admission bound is refused as that bound,
+    /// not as an invalid signature.
+    #[tokio::test]
+    async fn v2_admission_bound_is_not_reported_as_a_bad_signature() {
+        let (_dir, peer_list, handler) = test_handler();
+        let mut header = signed_v2_header();
+        header.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+        header.poa.tx_path = Some(Base64(vec![0x11; irys_types::max_tx_path_len() + 1]));
+        header.poa.data_path = Some(Base64(vec![0x22; 16]));
+        irys_types::reset_mining_hash_count();
+
+        let result = handler
+            .handle_block_header(
+                IrysPeerId::from(IrysAddress::repeat_byte(0x69)),
+                IrysAddress::repeat_byte(0x69),
+                Arc::new(header),
+                dummy_addr(),
+            )
+            .await;
+
+        let Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(message))) = result else {
+            panic!("expected the admission bound, got {result:?}");
+        };
+        assert!(
+            message.contains("transaction path"),
+            "expected the admission bound, got {message}"
+        );
+        assert_eq!(irys_types::mining_hash_count(), 0);
+        let _ = peer_list;
     }
 
     /// An unknown data ledger id is refused before the signature check. The

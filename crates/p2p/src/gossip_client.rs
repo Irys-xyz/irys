@@ -2488,6 +2488,9 @@ impl GossipClient {
         &self,
         header: &IrysBlockHeader,
     ) -> Result<(), PeerNetworkError> {
+        if let Err(error) = header.check_v2_admission_bounds(&self.consensus) {
+            return Err(PeerNetworkError::UnexpectedData(error.to_string()));
+        }
         if !header.is_signature_and_poa_chunk_valid(&self.consensus) {
             return Err(PeerNetworkError::UnexpectedData(
                 "Invalid block signature or PoA chunk".into(),
