@@ -200,6 +200,7 @@ pub fn verify_data_chunk(
     // Range and byte length before the path cap. A long path must not hide a
     // bad offset or a short body. The exact length for `(data_size, c)` is
     // checked inside `verify_chunk`, after this cap.
+    let chunk_count = geometry.chunk_count(data_size)?;
     let chunk_length = geometry.chunk_len(data_size, chunk_index.0)?;
     let actual = u64::try_from(bytes.len()).expect("byte length fits u64");
     if actual != chunk_length {
@@ -208,7 +209,9 @@ pub fn verify_data_chunk(
             actual,
         });
     }
-    reject_chunk_path_over_maximum(proof)?;
+    let depth = irys_data_tree::depth(chunk_index.0, chunk_count)
+        .expect("chunk_len already validated chunk_index < chunk_count");
+    reject_chunk_path_over_maximum(proof, depth)?;
     irys_data_tree::verify_chunk(
         geometry,
         &data_commitment.into(),
@@ -234,13 +237,13 @@ pub fn verify_data_chunk_path(
 ) -> Result<H256, VerifyError> {
     // No chunk bytes. The range still comes before the path cap.
     let chunk_count = geometry.chunk_count(data_size)?;
-    if irys_data_tree::depth(chunk_index.0, chunk_count).is_none() {
+    let Some(depth) = irys_data_tree::depth(chunk_index.0, chunk_count) else {
         return Err(VerifyError::Size(SizeError::ChunkIndexOutOfRange {
             chunk_index: chunk_index.0,
             chunk_count,
         }));
-    }
-    reject_chunk_path_over_maximum(proof)?;
+    };
+    reject_chunk_path_over_maximum(proof, depth)?;
     irys_data_tree::verify_chunk_root(
         geometry,
         &data_commitment.into(),
@@ -254,13 +257,15 @@ pub fn verify_data_chunk_path(
 /// Reject a path longer than any chunk path before the caller copies it.
 ///
 /// The caller has already checked the range and, when it has chunk bytes, the
-/// byte length. The bound is [`irys_data_tree::max_chunk_path_len`]. A path of
-/// that length still goes to the exact check for `(data_size, c)`.
-fn reject_chunk_path_over_maximum(proof: &[u8]) -> Result<(), VerifyError> {
+/// byte length. The bound is [`irys_data_tree::max_chunk_path_len`]. On
+/// rejection, `expected` is the exact length for `(data_size, c)`.
+fn reject_chunk_path_over_maximum(proof: &[u8], depth: u32) -> Result<(), VerifyError> {
     let max_length = irys_data_tree::max_chunk_path_len();
     if proof.len() > max_length {
+        let expected = irys_data_tree::CHUNK_ROOT_ITEM_SIZE
+            + usize::try_from(depth).expect("depth fits usize") * irys_data_tree::HASH_SIZE;
         Err(VerifyError::InvalidProofLength {
-            expected: max_length,
+            expected,
             actual: proof.len(),
         })
     } else {
@@ -503,18 +508,19 @@ mod tests {
     fn a_path_of_1061_bytes_fails_at_the_maximum() {
         let (geometry, commitment, bytes) = one_chunk();
         assert_eq!(irys_data_tree::max_chunk_path_len(), 1060);
+        let expected = irys_data_tree::CHUNK_ROOT_ITEM_SIZE;
         let path = vec![0_u8; 1061];
         assert_eq!(
             verify_data_chunk(&geometry, commitment, 32, TxChunkOffset(0), &bytes, &path,),
             Err(VerifyError::InvalidProofLength {
-                expected: 1060,
+                expected,
                 actual: 1061,
             })
         );
         assert_eq!(
             verify_data_chunk_path(&geometry, commitment, 32, TxChunkOffset(0), &path),
             Err(VerifyError::InvalidProofLength {
-                expected: 1060,
+                expected,
                 actual: 1061,
             })
         );

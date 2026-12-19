@@ -64,7 +64,7 @@ pub fn depth(chunk_index: u32, chunk_count: u32) -> Option<u32> {
 
 /// Longest chunk path: chunk 0 at `MAX_CHUNK_COUNT` (spec §5).
 ///
-/// `4 + 32 × depth(0, MAX_CHUNK_COUNT)`. Callers that reject a longer slice
+/// `36 + 32 × depth(0, MAX_CHUNK_COUNT)`. Callers that reject a longer slice
 /// before they copy it use this one value.
 pub fn max_chunk_path_len() -> usize {
     let max_depth = depth(0, crate::geometry::MAX_CHUNK_COUNT)
