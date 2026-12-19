@@ -1958,6 +1958,7 @@ mod tests {
             .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
             .expect("submit ledger")
             .tx_root = tx_root;
+        inclusion.test_sign();
         store_canonical(&db, &parent);
         store_canonical(&db, &inclusion);
         db.update_eyre(|tx| {
@@ -1984,6 +1985,15 @@ mod tests {
         assert_eq!(receipt.data_size, 32);
         assert_eq!(receipt.tx_id, tx_id);
         assert!(!receipt.tx_path.0.is_empty());
+        irys_types::verify_tx_receipt(
+            tx_id,
+            DataLedger::Submit,
+            &receipt,
+            &inclusion,
+            0,
+            &Geometry::TESTING,
+        )
+        .expect("receipt matches the signed header");
     }
 
     #[test]
@@ -2016,6 +2026,7 @@ mod tests {
             .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
             .expect("submit ledger")
             .tx_root = tx_root;
+        inclusion.test_sign();
         store_canonical(&db, &parent);
         store_canonical(&db, &inclusion);
         db.update_eyre(|tx| {
@@ -2342,6 +2353,7 @@ mod tests {
             .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
             .expect("submit ledger")
             .tx_root = tx_root;
+        inclusion.test_sign();
         store_canonical(&db, &parent);
         store_canonical(&db, &inclusion);
         db.update_eyre(|tx| {
@@ -2620,6 +2632,7 @@ mod tests {
             .find(|entry| entry.ledger_id == u32::from(DataLedger::Submit))
             .expect("submit ledger")
             .tx_root = tx_root;
+        inclusion.test_sign();
         store_canonical(&db, &parent);
         store_canonical(&db, &inclusion);
         db.update_eyre(|write| {
