@@ -2981,14 +2981,16 @@ mod tests {
     #[test]
     fn version_2_admission_caps_an_epoch_commitment_list() {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
-        let consensus = consensus_with_caps(&config, 80, 2_200, 2, 100, 1);
+        let mut consensus = consensus_with_caps(&config, 80, 2_200, 2, 100, 3);
+        consensus.epoch.num_blocks_in_epoch = 4;
         let epoch_len = consensus.epoch.num_blocks_in_epoch;
-        assert!(epoch_len > 1, "the ceiling needs an ordinary block");
+        assert_eq!(epoch_len, 4, "four blocks per epoch");
         let per_block = consensus.mempool.max_commitment_txs_per_block;
-        assert_eq!(per_block, 1);
+        assert_eq!(per_block, 3, "three commitment ids per ordinary block");
         // Plain arithmetic, so this expected count is not the implementation.
+        // Nine is three ids times three ordinary blocks. Ten is one past that.
         let ceiling = per_block * (epoch_len - 1);
-        assert_eq!(ceiling, 99);
+        assert_eq!(ceiling, 9);
 
         let at_ceiling = signed_v2(&config, |inner| {
             inner.height = epoch_len;
