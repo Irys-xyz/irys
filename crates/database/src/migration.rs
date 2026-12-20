@@ -4555,6 +4555,64 @@ mod tests {
         Ok(())
     }
 
+    /// A legacy data transaction stored under another key must not clear the cache.
+    #[test]
+    fn v8_data_tx_under_the_wrong_key_keeps_the_v6_cache() -> eyre::Result<()> {
+        use crate::tables::{CachedDataRoots, IrysDataTxHeaders};
+        use irys_types::BoundedFee;
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, _cache_dir) = open_test_cache_db();
+        let good = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1::default());
+        let data_tx = crate::legacy_row_fixtures::data_tx(None, BoundedFee::from_u64(8));
+        let bad_key = H256::repeat_byte(0x99);
+        assert_ne!(data_tx.id(), bad_key);
+        let cache_key = seed_v6_cache_row(&cache)?;
+
+        consensus.update_eyre(|tx| {
+            use reth_db_api::tables::{RawKey, RawTable, RawValue};
+            crate::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+            put_legacy_block(tx, &good)?;
+            let mut bytes = Vec::new();
+            Compact::to_compact(&data_tx, &mut bytes);
+            tx.put::<RawTable<IrysDataTxHeaders>>(RawKey::new(bad_key), RawValue::from_vec(bytes))?;
+            Ok(())
+        })?;
+
+        let headers_before = raw_keyed_rows::<IrysBlockHeaders>(&consensus);
+        let data_before = raw_keyed_rows::<IrysDataTxHeaders>(&consensus);
+
+        let error = crate::migration::ensure_db_version_compatible(&consensus, &cache)
+            .expect_err("a data transaction key mismatch must be refused");
+        let text = error.to_string();
+        assert!(text.contains(&bad_key.to_string()), "{text}");
+        assert!(text.contains("id mismatch"), "{text}");
+        assert!(text.contains("IrysDataTxHeaders"), "{text}");
+        assert_eq!(
+            crate::database_schema_version(&mut consensus.tx()?)?,
+            Some(u32::from(DatabaseVersion::CURRENT))
+        );
+        assert_eq!(
+            crate::cache_database_schema_version(&mut cache.tx()?)?,
+            Some(u32::from(DatabaseVersion::V6))
+        );
+        assert_eq!(
+            raw_keyed_rows::<IrysBlockHeaders>(&consensus),
+            headers_before
+        );
+        assert_eq!(raw_keyed_rows::<IrysDataTxHeaders>(&consensus), data_before);
+        assert_eq!(
+            cache.tx()?.get::<CachedDataRoots>(cache_key)?.map(|_| ()),
+            Some(())
+        );
+        Ok(())
+    }
+
     /// Current rows may be legacy Compact or the tagged layout. Both stay.
     #[test]
     fn v8_legacy_and_new_rows_migrate() -> eyre::Result<()> {

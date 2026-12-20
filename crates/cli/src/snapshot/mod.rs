@@ -410,6 +410,55 @@ mod round_trip_tests {
         write_genesis_and_reth(data_dir);
     }
 
+    /// Current stamp. A legacy data transaction is stored under a different key.
+    fn build_v8_source_with_data_tx_under_the_wrong_key(data_dir: &Path) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::IrysDataTxHeaders;
+        use irys_types::{
+            DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
+            DataTransactionMetadata, H256,
+        };
+
+        let irys_db = open_or_create_db(
+            data_dir.join(IRYS_CONSENSUS_SUBDIR),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open irys db");
+        let header = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1::default());
+        let data_tx = DataTransactionHeader::V1(DataTransactionHeaderV1WithMetadata {
+            tx: DataTransactionHeaderV1 {
+                id: H256::repeat_byte(0xD0),
+                ..DataTransactionHeaderV1::default()
+            },
+            metadata: DataTransactionMetadata::new(),
+        });
+        let bad_key = H256::repeat_byte(0x99);
+        assert_ne!(data_tx.id(), bad_key);
+        irys_db
+            .update_eyre(|tx| {
+                let mut header_bytes = Vec::new();
+                Compact::to_compact(&header, &mut header_bytes);
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(header.block_hash),
+                    RawValue::from_vec(header_bytes),
+                )?;
+                let mut tx_bytes = Vec::new();
+                Compact::to_compact(&data_tx, &mut tx_bytes);
+                tx.put::<RawTable<IrysDataTxHeaders>>(
+                    RawKey::new(bad_key),
+                    RawValue::from_vec(tx_bytes),
+                )?;
+                set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .expect("seed a data transaction under the wrong key");
+        drop(irys_db);
+        write_genesis_and_reth(data_dir);
+    }
+
     /// Current stamp. One version 2 data header and no chunk row.
     fn build_v8_source_with_v2_data_header_and_no_chunk(data_dir: &Path) {
         use irys_database::db::IrysDatabaseExt as _;
@@ -1068,6 +1117,33 @@ mod round_trip_tests {
         );
         assert!(text.contains("id mismatch"), "{text}");
         assert!(text.contains("IrysCommitments"), "{text}");
+        assert_eq!(file_bytes(&target_dir), before);
+    }
+
+    #[test]
+    fn v8_data_tx_under_the_wrong_key_import_leaves_the_target_unchanged() {
+        let src_keep = TempDirBuilder::new().build();
+        let src_dir = src_keep.path().to_path_buf();
+        build_v8_source_with_data_tx_under_the_wrong_key(&src_dir);
+        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
+
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(ImportOpts {
+            input: archive_path,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4242,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect_err("a data transaction under the wrong key must be refused");
+        let text = err.to_string();
+        assert!(
+            text.contains(&irys_types::H256::repeat_byte(0x99).to_string()),
+            "{text}"
+        );
+        assert!(text.contains("id mismatch"), "{text}");
+        assert!(text.contains("IrysDataTxHeaders"), "{text}");
         assert_eq!(file_bytes(&target_dir), before);
     }
 
