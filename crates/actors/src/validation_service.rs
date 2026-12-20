@@ -417,6 +417,10 @@ pub(crate) struct ValidationServiceInner {
     /// Reth node adapter for RPC calls.
     #[cfg(not(test))]
     pub(crate) reth_node_adapter: IrysRethNodeAdapter,
+    /// Entries into the production capacity closure. Each fixture has its own
+    /// service, so the count does not cross tests.
+    #[cfg(test)]
+    pub(crate) capacity_job_starts: Arc<std::sync::atomic::AtomicUsize>,
     /// Database provider for transaction lookups
     pub(crate) db: DatabaseProvider,
     /// Block tree read guard to get access to the canonical chain
@@ -527,6 +531,8 @@ impl ValidationService {
                         reth_node_adapter: Some(reth_node_adapter),
                         #[cfg(not(test))]
                         reth_node_adapter,
+                        #[cfg(test)]
+                        capacity_job_starts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                         db,
                         execution_payload_provider,
                         storage_modules_guard,

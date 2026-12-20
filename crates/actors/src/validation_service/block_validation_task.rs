@@ -814,8 +814,12 @@ impl BlockValidationTask {
                     .is_some()
                     .then(|| Arc::clone(&self.service_inner.v2_capacity_permits));
                 let poa_abort_slot = Arc::clone(&poa_abort_slot);
+                #[cfg(test)]
+                let capacity_job_starts = Arc::clone(&self.service_inner.capacity_job_starts);
                 async move {
                     let handle = spawn_poa_blocking(capacity_permits, move || {
+                    #[cfg(test)]
+                    capacity_job_starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _guard = poa_span.enter();
                     // A version 2 capacity header has no chunk. Check both
                     // hashes from one entropy chunk, including on trusted sync.
@@ -3544,6 +3548,7 @@ mod capacity_permit_tests {
             config: config.clone(),
             service_senders: senders.clone(),
             reth_node_adapter: None,
+            capacity_job_starts: Arc::new(AtomicUsize::new(0)),
             db,
             block_tree_guard: guard.clone(),
             mempool_guard: MempoolReadGuard::new(AtomicMempoolState::new(create_state(
@@ -3656,13 +3661,27 @@ mod capacity_permit_tests {
         use std::sync::OnceLock;
 
         let rig = queued_capacity().await;
-        let validation = rig.task.validate_block(Arc::new(OnceLock::new()));
+        let starts = Arc::clone(&rig.task.service_inner.capacity_job_starts);
+        let abort_slot = Arc::new(OnceLock::new());
+        let validation = rig.task.validate_block(Arc::clone(&abort_slot));
         tokio::pin!(validation);
         tokio::select! {
             biased;
             result = &mut validation => panic!("finished before the permit wait: {result:?}"),
             () = tokio::time::sleep(Duration::from_millis(150)) => {}
         }
+        tokio::select! {
+            biased;
+            result = &mut validation => {
+                panic!("the permit wait must still be pending: {result:?}")
+            }
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(
+            abort_slot.get().is_none(),
+            "the capacity job must not publish an abort handle while it waits"
+        );
 
         let mut tall = IrysBlockHeader::new_mock_header();
         tall.previous_block_hash = rig.genesis_hash;
@@ -3741,8 +3760,45 @@ mod capacity_permit_tests {
                 1,
                 "the capacity job must not start after the wait is dropped"
             );
+            assert_eq!(starts.load(Ordering::SeqCst), 0);
+            assert!(abort_slot.get().is_none());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// The production closure records its own entry. A test closure cannot
+    /// stand in for that count.
+    #[tokio::test]
+    async fn capacity_closure_records_a_start_when_the_permit_is_free() {
+        use std::sync::OnceLock;
+
+        let rig = queued_capacity().await;
+        drop(rig.held);
+        let starts = Arc::clone(&rig.task.service_inner.capacity_job_starts);
+        let validation = rig.task.validate_block(Arc::new(OnceLock::new()));
+        tokio::pin!(validation);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if starts.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::select! {
+                biased;
+                result = &mut validation => {
+                    assert!(
+                        starts.load(Ordering::SeqCst) >= 1,
+                        "the capacity closure must record entry before it returns: {result:?}"
+                    );
+                    return;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the capacity closure did not start"
+            );
+        }
+        assert!(starts.load(Ordering::SeqCst) >= 1);
     }
 
     struct Release<'a>(&'a Hold);
