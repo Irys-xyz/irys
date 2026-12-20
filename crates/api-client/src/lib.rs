@@ -1113,6 +1113,14 @@ mod cap_tests {
             .expect_err("a redirect is not a receipt");
         let msg = err.to_string();
         assert!(
+            msg.contains("status: 302"),
+            "expected HTTP 302 from the first server: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("http://127.0.0.1:{port}/")),
+            "error does not name the first server: {msg}"
+        );
+        assert!(
             !msg.contains("SECRET_MARKER"),
             "redirect target body leaked into the error: {msg}"
         );
