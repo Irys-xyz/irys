@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797801258741,
+  "lastUpdate": 1797808546557,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27798,6 +27798,114 @@ window.BENCHMARK_DATA = {
           {
             "name": "apply_reset_seed",
             "value": 0.000093,
+            "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3125a2735b81225ac7b3bd3714be969e86515b88",
+          "message": "fix(validation): check the EVM payload and the shadow transaction envelope before execution (#1944)\n\n* fix(validation): reject a block with an unrecoverable EVM transaction signature\n\n* fix(validation): limit the EVM gas limit of a block\n\nCheck the gas limit of a block against the new consensus value\nreth.max_gas_limit before the payload goes to Reth, so the cost of executing a\nblock is bounded before execution starts.\n\nThe block producer now builds to the same value. Before, the genesis gas limit\ndid not reach it and it used Reth's default, which is equal on the Irys networks.\n\nThe gas limit must not go above the maximum at genesis, and the maximum must not\ngo below the gas limit of an existing chain.\n\n* fix(validation): limit the number of EVM transactions before signer recovery\n\nEach normal transaction uses at least 21,000 gas, also after refunds, so a valid\nblock never has more than gas_limit / 21,000 of them. Check this bound before\nthe signer of each transaction is recovered. Shadow transactions use no gas and\nare matched one by one before this check.\n\n* fix(validation): require the canonical shadow transaction envelope\n\n* docs(shadow-tx): describe the canonical envelope rule\n\n* test(validation): reject a non-canonical shadow transaction in a full node\n\n* test(validation): accept a full block at the gas limit\n\nThe block holds a shadow reward and two signed transfers. A bad signature on the second transfer is reported at that transfer's index. A block whose gas limit allows only one normal transaction is still rejected.\n\n* fix(validation): skip a second recovery of shadow transaction signers\n\nShadow signers are checked when the packets are matched. A block with no normal transactions returns before the blocking recovery. Each normal transaction keeps its index in the block.\n\n* docs(shadow-tx): state that the decoder rejects trailing bytes\n\nThe decoder accepts one complete packet and rejects any bytes that follow it.\n\n* docs(validation): restore INTERIM shadow tx tip hardfork comment",
+          "timestamp": "2026-12-20T22:51:58Z",
+          "tree_id": "da44ed4c511f95d17f33ef1d6aa8fb6bb6d32a79",
+          "url": "https://github.com/Irys-xyz/irys/commit/3125a2735b81225ac7b3bd3714be969e86515b88"
+        },
+        "date": 1797808544568,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.009599,
+            "range": "± 0.000772",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.079536,
+            "range": "± 0.004411",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 0.879827,
+            "range": "± 0.082767",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 6.582763,
+            "range": "± 0.289845",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.069283,
+            "range": "± 0.000975",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 722.857994,
+            "range": "± 24.635862",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 907.564825,
+            "range": "± 31.657476",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.095258,
+            "range": "± 0.002185",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 975.03966,
+            "range": "± 37.170049",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1256.484842,
+            "range": "± 18.939879",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.02619,
+            "range": "± 0.01057",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 146.664156,
+            "range": "± 3.861577",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 184.161192,
+            "range": "± 1.99145",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000092,
             "range": "± 0.000003",
             "unit": "ms/iter"
           }
