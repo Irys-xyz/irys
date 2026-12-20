@@ -453,7 +453,7 @@ fn capacity_config() -> NodeConfig {
         consensus.mempool.max_data_txs_per_block = 110;
         consensus.mempool.max_publish_txs_per_block = 110;
         consensus.hardforks.frontier.number_of_ingress_proofs_total = 10;
-        consensus.hardforks.frontier.max_ingress_proofs_per_tx = 80;
+        consensus.hardforks.frontier.max_ingress_proofs_per_tx = 20;
         consensus
             .hardforks
             .frontier
@@ -662,14 +662,137 @@ async fn produced_headers_that_prevalidate_pass_admission() -> Result<()> {
     Ok(())
 }
 
+fn commitment_ids(header: &IrysBlockHeader) -> Vec<H256> {
+    header
+        .system_ledgers
+        .iter()
+        .find(|ledger| ledger.ledger_id == SystemLedger::Commitment.get_id())
+        .map(|ledger| ledger.tx_ids.0.clone())
+        .unwrap_or_default()
+}
+
+fn sealed_with_commitments(
+    node: &IrysNodeTest<IrysNodeCtx>,
+    header: IrysBlockHeader,
+    parent: &IrysBlockHeader,
+) -> Result<Arc<SealedBlock>> {
+    let ids = commitment_ids(&header);
+    // The epoch list is the parent's snapshot. Those rows reach the commitment
+    // table only after migration, which is still behind this tip.
+    let snapshot = node
+        .node_ctx
+        .block_tree_guard
+        .read()
+        .get_commitment_snapshot(&parent.block_hash)?;
+    let available = snapshot.get_epoch_commitments();
+    let mut commitment_transactions = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let commitment = available
+            .iter()
+            .find(|tx| tx.id() == *id)
+            .cloned()
+            .ok_or_else(|| eyre::eyre!("commitment {id} is missing from the parent snapshot"))?;
+        commitment_transactions.push(commitment);
+    }
+    let body = BlockBody {
+        block_hash: header.block_hash,
+        commitment_transactions,
+        ..BlockBody::default()
+    };
+    Ok(Arc::new(SealedBlock::new(
+        header,
+        body,
+        node.node_ctx.config.consensus.chain_id,
+    )?))
+}
+
+/// Two ordinary blocks each hold one stake. The next epoch block carries both.
+/// Admission must use the epoch ceiling. The ordinary ceiling is one.
+#[test_log::test(tokio::test)]
+async fn epoch_rollup_of_two_capped_commitment_blocks_passes_admission() -> Result<()> {
+    let blocks_in_epoch = 3_u64;
+    let per_block = 1_u64;
+    let mut config = NodeConfig::testing_with_epochs(usize::try_from(blocks_in_epoch)?);
+    config
+        .consensus
+        .get_mut()
+        .mempool
+        .max_commitment_txs_per_block = per_block;
+    let signer_a = config.new_random_signer();
+    let signer_b = config.new_random_signer();
+    config.fund_genesis_accounts([&signer_a, &signer_b]);
+    let node = IrysNodeTest::new_genesis(config).start().await;
+
+    let stake_a = node
+        .post_stake_commitment_signed_by(&signer_a, None)
+        .await?;
+    let stake_b = node
+        .post_stake_commitment_signed_by(&signer_b, None)
+        .await?;
+    node.wait_for_mempool_commitment_txs(vec![stake_a.id(), stake_b.id()], 10)
+        .await?;
+
+    let mut ordinary = Vec::new();
+    let mut epoch_header = None;
+    for height in 1..=blocks_in_epoch {
+        let header = node.mine_block().await?;
+        assert_eq!(header.height, height);
+        let ids = commitment_ids(&header);
+        if height < blocks_in_epoch {
+            assert_eq!(ids.len(), usize::try_from(per_block)?);
+            ordinary.extend(ids);
+        } else {
+            epoch_header = Some(header);
+        }
+    }
+    let epoch_header = epoch_header.expect("epoch block");
+    let epoch_ids = commitment_ids(&epoch_header);
+    let mut expected = ordinary;
+    expected.sort();
+    let mut got = epoch_ids.clone();
+    got.sort();
+    assert_eq!(got, expected);
+    assert_eq!(
+        epoch_ids.len(),
+        usize::try_from(per_block * (blocks_in_epoch - 1))?
+    );
+    assert!(epoch_ids.len() > usize::try_from(per_block)?);
+
+    let parent = node.get_block_by_height(epoch_header.height - 1).await?;
+    let epoch_block = sealed_with_commitments(&node, epoch_header, &parent)?;
+    prevalidate_against(&node, &epoch_block, &parent).await?;
+    epoch_block
+        .header()
+        .check_v2_admission_bounds(&node.node_ctx.config.consensus)
+        .expect("the epoch rollup must pass admission after prevalidation");
+    node.stop().await;
+    Ok(())
+}
+
 #[test_log::test(tokio::test)]
 async fn exact_ingress_proof_block_cap_passes_prevalidation_and_reports_sizes() -> Result<()> {
     let mut ctx = PrevalidationTestContext::new_with_config(capacity_config()).await?;
     let block = build_capacity_block(&mut ctx)?;
+    let timestamp = block.header().timestamp_secs();
+    let consensus = &ctx.node.node_ctx.config.consensus;
+    let max_per_tx = usize::from(consensus.hardforks.max_ingress_proofs_per_tx_at(timestamp));
+    let max_per_block = usize::from(
+        consensus
+            .hardforks
+            .max_ingress_proofs_per_block_at(timestamp),
+    );
+    let groups = block.header().data_ledgers[DataLedger::Publish]
+        .proofs
+        .as_ref()
+        .expect("capacity proofs");
+    assert_eq!(max_per_tx, 20);
+    assert_eq!(max_per_block, 2_200);
+    assert!(groups.iter().all(|group| group.len() == max_per_tx));
+    assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), max_per_block);
     ctx.prevalidate(&block).await?;
     block
         .header()
-        .check_v2_admission_bounds(&ctx.node.node_ctx.config.consensus)
+        .check_v2_admission_bounds(consensus)
         .expect("a proof-cap block that prevalidation accepts must pass admission");
     let mut compact = Vec::new();
     block.header().to_compact(&mut compact);
