@@ -633,7 +633,12 @@ pub fn derive_tx_path_synthetic_with(
     let started = Instant::now();
     let cpu_nanos;
     let block = db
-        .view_eyre(|tx| block_header_by_hash(tx, block_hash, false))?
+        .view_eyre(|tx| {
+            // Same transaction as the block read, so a tagged row committed
+            // after the open scan cannot be decoded under a V7 stamp.
+            refuse_non_current_header_rows(tx, &[*block_hash], &[])?;
+            block_header_by_hash(tx, block_hash, false)
+        })?
         .ok_or_else(|| eyre!("block header {block_hash} missing"))?;
     let headers = fetch_tx_headers(db, tx_ids, pool)?;
     let built = {
@@ -2448,6 +2453,67 @@ mod tests {
         let error = super::fetch_tx_headers(&db, &[header.id], None)
             .expect_err("data without a stamp is refused");
         assert!(error.to_string().contains("unstamped"), "{error}");
+    }
+
+    #[test]
+    fn synthetic_refuses_a_tagged_v7_block_and_accepts_it_under_v8() {
+        use crate::tables::IrysBlockHeaders;
+        use reth_db::transaction::DbTxMut as _;
+        use reth_db_api::tables::{RawKey, RawTable, RawValue};
+
+        let dir = TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            dir.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open db");
+        let header = tx_at(1, 32);
+        let block = block_with(1, &[], 0, &[], 0);
+        db.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::V7)?;
+            put_legacy_header::<crate::tables::IrysDataTxHeaders>(tx, header.id, &header)?;
+            put_legacy_header::<IrysBlockHeaders>(tx, block.block_hash, &block)?;
+            Ok(())
+        })
+        .expect("seed a legacy V7 block");
+
+        crate::migration::reset_full_consensus_scans();
+        super::ensure_offline_consensus_headers(&db).expect("a legacy V7 store opens");
+        assert_eq!(crate::migration::full_consensus_scans(), 1);
+
+        let tagged = crate::compact_row::encode_block(&block).expect("tag the block");
+        assert_eq!(tagged[0] & 0x80, 0x80);
+        db.update_eyre(|tx| {
+            tx.put::<RawTable<IrysBlockHeaders>>(
+                RawKey::new(block.block_hash),
+                RawValue::from_vec(tagged),
+            )?;
+            Ok(())
+        })
+        .expect("replace the V7 block with a tagged row");
+
+        let rejected =
+            derive_tx_path_synthetic(&db, &[header.id], &block.block_hash, 0, TEST_CHUNK_SIZE)
+                .expect_err("V7 synthetic derive must reject a tagged block");
+        assert!(
+            rejected.to_string().contains("IrysBlockHeaders"),
+            "{rejected}"
+        );
+        assert!(
+            rejected.to_string().contains("new storage tag"),
+            "{rejected}"
+        );
+        assert_eq!(crate::migration::full_consensus_scans(), 1);
+
+        db.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
+            Ok(())
+        })
+        .expect("stamp V8");
+        derive_tx_path_synthetic(&db, &[header.id], &block.block_hash, 0, TEST_CHUNK_SIZE)
+            .expect("V8 synthetic derive accepts the tagged block");
+        assert_eq!(crate::migration::full_consensus_scans(), 1);
     }
 
     #[test]
