@@ -3907,6 +3907,33 @@ mod tests {
         );
     }
 
+    /// One row in a table outside the fixed name list, and no `Metadata` table.
+    /// Startup must refuse before it creates `Metadata` or the cache store.
+    #[test]
+    fn unknown_table_without_metadata_is_refused_before_init_writes() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        write_raw_row(&consensus_dir, "OutsideIrysTables", consensus_open_args());
+        assert!(schema_table_is_missing(&consensus_dir, false));
+
+        let err = super::init_irys_db(&config)
+            .expect_err("a row in an unknown table with no metadata table must be refused");
+        assert!(
+            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .is_some(),
+            "got: {err}"
+        );
+        assert!(
+            schema_table_is_missing(&consensus_dir, false),
+            "refusal must not create Metadata"
+        );
+        assert!(!cache_dir.exists(), "refusal must not create the cache dir");
+    }
+
     #[test]
     fn directory_at_the_cache_file_does_not_create_consensus() {
         use irys_testing_utils::utils::TempDirBuilder;

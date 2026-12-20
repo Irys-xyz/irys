@@ -670,31 +670,52 @@ mod v2_to_v3 {
     }
 }
 
-/// Returns `true` when every table in `ConsensusTables::ALL` and `CacheTables::ALL`
-/// inside `consensus` has zero entries (or does not exist in the environment).
-fn is_consensus_db_empty(consensus: &DatabaseEnv) -> eyre::Result<bool> {
-    use crate::tables::{CacheTables, ConsensusTables};
+/// `true` when every named table in the MDBX main database is empty.
+///
+/// The walk reads the main database, not a fixed name list. A key that is not
+/// a named table means the store is not empty. `env` may be a consensus store
+/// or a cache store.
+pub fn is_consensus_db_empty(env: &DatabaseEnv) -> eyre::Result<bool> {
     use reth_db::Database as _;
     use reth_db::mdbx::Error as MdbxError;
 
-    consensus.view(|tx| -> eyre::Result<bool> {
-        for name in ConsensusTables::ALL
-            .iter()
-            .map(ConsensusTables::name)
-            .chain(CacheTables::ALL.iter().map(CacheTables::name))
-            .chain(std::iter::once(
-                <legacy_cache_tables::CachedIngressLeaves as reth_db::table::Table>::NAME,
-            ))
+    env.view(|tx| -> eyre::Result<bool> {
+        let main = tx
+            .inner()
+            .open_db(None)
+            .map_err(|err| eyre::eyre!("open main database: {err}"))?;
+        let mut names = Vec::new();
         {
-            let table_db = match tx.inner().open_db(Some(name)) {
+            let mut cursor = tx
+                .inner()
+                .cursor(main.dbi())
+                .map_err(|err| eyre::eyre!("main database cursor: {err}"))?;
+            loop {
+                let row = cursor
+                    .next::<Vec<u8>, Vec<u8>>()
+                    .map_err(|err| eyre::eyre!("main database entry: {err}"))?;
+                let Some((key, _value)) = row else {
+                    break;
+                };
+                names.push(key);
+            }
+        }
+        for key in names {
+            let Some(name) = std::str::from_utf8(&key).ok() else {
+                return Ok(false);
+            };
+            if name.is_empty() || name.contains('\0') {
+                return Ok(false);
+            }
+            let table = match tx.inner().open_db(Some(name)) {
                 Ok(db) => db,
-                Err(MdbxError::NotFound) => continue,
-                Err(e) => return Err(eyre::eyre!("open table {name}: {e}")),
+                Err(MdbxError::NotFound) => return Ok(false),
+                Err(err) => return Err(eyre::eyre!("open table {name}: {err}")),
             };
             let stats = tx
                 .inner()
-                .db_stat(table_db.dbi())
-                .map_err(|e| eyre::eyre!("stat table {name}: {e}"))?;
+                .db_stat(table.dbi())
+                .map_err(|err| eyre::eyre!("stat table {name}: {err}"))?;
             if stats.entries() > 0 {
                 return Ok(false);
             }

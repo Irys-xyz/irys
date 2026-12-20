@@ -120,33 +120,12 @@ fn database_error_code(err: &reth_db::DatabaseError) -> Option<i32> {
     }
 }
 
-/// `true` when every consensus table, cache table, and the legacy ingress-leaves
-/// table is absent or has no rows. Same emptiness rule as migration.
+/// `true` when every named table in the MDBX main database is empty.
+///
+/// This is the same walk as [`irys_database::migration::is_consensus_db_empty`].
+/// A fixed name list would ignore a table this binary does not know.
 fn named_tables_are_empty(env: &DatabaseEnv) -> eyre::Result<bool> {
-    use reth_db::mdbx::Error as MdbxError;
-
-    env.view(|tx| -> eyre::Result<bool> {
-        for name in ConsensusTables::ALL
-            .iter()
-            .map(ConsensusTables::name)
-            .chain(CacheTables::ALL.iter().map(CacheTables::name))
-            .chain(std::iter::once("CachedIngressLeaves"))
-        {
-            let table_db = match tx.inner().open_db(Some(name)) {
-                Ok(db) => db,
-                Err(MdbxError::NotFound) => continue,
-                Err(err) => return Err(eyre::eyre!("open table {name}: {err}")),
-            };
-            let stats = tx
-                .inner()
-                .db_stat(table_db.dbi())
-                .map_err(|err| eyre::eyre!("stat table {name}: {err}"))?;
-            if stats.entries() > 0 {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    })?
+    irys_database::migration::is_consensus_db_empty(env)
 }
 
 /// Test-oriented convenience for opening the cache-side MDBX environment, with the
