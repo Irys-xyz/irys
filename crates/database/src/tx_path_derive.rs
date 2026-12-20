@@ -2,7 +2,7 @@
 //!
 //! Mining calls [`derive_tx_path_at_offset_with`] when a submodule index has no
 //! stored tx path. The bench binary times the same function. The bytes are the
-//! plain RFC 9162 tree from [`DataTransactionLedger::merklize_tx_root`], with only the
+//! noted tree from [`DataTransactionLedger::merklize_tx_root`], with only the
 //! requested leaf encoded.
 
 use std::collections::BTreeMap;
@@ -13,8 +13,11 @@ use irys_types::{
     ChunkDataPath, DataCommitment, DataLedger, DataRoot, DataTransactionHeader,
     DataTransactionLedger, H256, PartitionChunkOffset, TxChunkOffset, TxPath, TxRootProof,
     checked_tx_chunk_count,
-    data_tree::{Geometry, TxRootEntry, TxRootTree, data_commitment, verify_data_chunk},
-    expected_chunk_byte_range, hash_sha256,
+    data_tree::{
+        Geometry, NotedProof, NotedRoot, NotedTree, TxRootDomain, TxRootEntry, data_commitment,
+        verify_data_chunk,
+    },
+    expected_chunk_byte_range, hash_sha256, verify_tx_root_proof_at_offset,
 };
 use reth_db::DatabaseEnv;
 use reth_db::cursor::DbCursorRO as _;
@@ -327,7 +330,7 @@ struct LoadedBlock {
     bounds: BlockBounds,
     headers: Vec<DataTransactionHeader>,
     tx_root: H256,
-    root: TxRootTree,
+    root: NotedTree<TxRootDomain>,
     chunk_size: u64,
 }
 
@@ -372,18 +375,37 @@ pub fn derive_tx_path_at_offset_cached(
     let (last_chunk_index, proof) = proof_at(&block.root, &block.headers, tx_index, chunk_size)?;
     let chosen = &block.headers[tx_index];
     let block_chunk_start = tx_chunk_start(&block.headers, tx_index, chunk_size)?;
-    let (_opened, proved_total) = verify_database_tx_root_proof(
-        &block.tx_root,
+    let root = NotedRoot::<TxRootDomain>::from_header(block.tx_root.0);
+    let opened = verify_tx_root_proof_at_offset(
+        &root,
         tx_index,
         block.headers.len(),
         &proof,
-        DataTransactionLedger::tx_root_entry(ledger.get_id(), chosen, chunk_size),
+        &DataTransactionLedger::tx_root_entry(ledger.get_id(), chosen, chunk_size),
         block_chunk_start,
     )?;
-    require_span_matches_total(&block.bounds, proved_total)?;
+    let span = block
+        .bounds
+        .end
+        .checked_sub(block.bounds.start)
+        .ok_or_else(|| eyre!("ledger span underflow at height {}", block.bounds.height))?;
+    eyre::ensure!(
+        opened.end <= span,
+        "opened end {} is past the ledger span {span} at height {}",
+        opened.end,
+        block.bounds.height
+    );
+    if tx_index + 1 == block.headers.len() {
+        eyre::ensure!(
+            opened.end == span,
+            "last leaf end {} does not match the ledger span {span} at height {}",
+            opened.end,
+            block.bounds.height
+        );
+    }
     let proof = TxRootProof {
         last_chunk_index,
-        proof,
+        proof: proof.into_bytes(),
     };
     let cpu_nanos = fit_nanos(cpu_at.elapsed())?;
     finish(
@@ -703,16 +725,16 @@ fn tree_for_headers(
     ledger_id: u32,
     headers: &[DataTransactionHeader],
     chunk_size: u64,
-) -> eyre::Result<TxRootTree> {
+) -> eyre::Result<NotedTree<TxRootDomain>> {
     eyre::ensure!(!headers.is_empty(), "ledger has no txs");
     let entries = headers
         .iter()
         .map(|header| DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size))
         .collect::<Vec<_>>();
-    Ok(TxRootTree::from_entries(&entries)?)
+    Ok(NotedTree::<TxRootDomain>::from_entries(&entries)?)
 }
 
-/// Build a transaction root, the proof for one leaf, and the block total that proof authenticates.
+/// Build a transaction root, the proof for one leaf, and the sum of chunk widths.
 pub fn build_tx_root_proof(
     ledger_id: u32,
     headers: &[DataTransactionHeader],
@@ -728,30 +750,36 @@ pub fn build_tx_root_proof(
     let tx_root = H256(*tree.root().as_bytes());
     let (last_chunk_index, proof) = proof_at(&tree, headers, index, chunk_size)?;
     let header = &headers[index];
-    let (_, block_total) = verify_database_tx_root_proof(
-        &tx_root,
+    let root = tree.root();
+    verify_tx_root_proof_at_offset(
+        &root,
         index,
         headers.len(),
         &proof,
-        DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size),
+        &DataTransactionLedger::tx_root_entry(ledger_id, header, chunk_size),
         tx_chunk_start(headers, index, chunk_size)?,
     )?;
+    let chunk_total = headers.iter().try_fold(0_u64, |total, header| {
+        total
+            .checked_add(checked_tx_chunk_count(header.data_size, chunk_size)?)
+            .ok_or_else(|| eyre!("tx chunk range overflow"))
+    })?;
     Ok((
         tx_root,
         TxRootProof {
             last_chunk_index,
-            proof,
+            proof: proof.into_bytes(),
         },
-        block_total,
+        chunk_total,
     ))
 }
 
 fn proof_at(
-    tree: &TxRootTree,
+    tree: &NotedTree<TxRootDomain>,
     headers: &[DataTransactionHeader],
     index: usize,
     chunk_size: u64,
-) -> eyre::Result<(u64, Vec<u8>)> {
+) -> eyre::Result<(u64, NotedProof<TxRootDomain>)> {
     let end = headers[..=index].iter().try_fold(0_u64, |end, header| {
         end.checked_add(checked_tx_chunk_count(header.data_size, chunk_size)?)
             .ok_or_else(|| eyre!("tx chunk range overflow"))
@@ -761,24 +789,6 @@ fn proof_at(
             .ok_or_else(|| eyre!("tx has zero data_size"))?,
         tree.proof(index)?,
     ))
-}
-
-fn verify_database_tx_root_proof(
-    tx_root: &H256,
-    leaf_index: usize,
-    leaf_count: usize,
-    proof: &[u8],
-    entry: TxRootEntry,
-    block_chunk_offset: u64,
-) -> Result<(std::ops::Range<u64>, u64), irys_types::TxRootError> {
-    irys_types::verify_tx_root_proof_at_offset(
-        tx_root,
-        leaf_index,
-        leaf_count,
-        proof,
-        &entry,
-        block_chunk_offset,
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -1046,12 +1056,12 @@ pub fn cross_check_derived(
             .map_err(|error| {
                 eyre!("derived tx path does not prove offset {ledger_offset}: {error}")
             })?;
-    verify_database_tx_root_proof(
-        &derived.tx_root,
+    verify_tx_root_proof_at_offset(
+        &NotedRoot::<TxRootDomain>::from_header(derived.tx_root.0),
         derived.tx_index,
         derived.tx_count,
-        &derived.proof.proof,
-        TxRootEntry {
+        &NotedProof::<TxRootDomain>::from_database(derived.proof.proof.clone()),
+        &TxRootEntry {
             ledger_id: derived.ledger.get_id(),
             tx_id: derived.tx_id.0,
             data_root: derived.data_root.0,
@@ -1677,12 +1687,12 @@ mod tests {
             // checks chunk `local` against the derived data commitment.
             let block_chunk_start =
                 super::tx_chunk_start(&headers, tx_index, chunk_size).expect("chunk start");
-            let validator = super::verify_database_tx_root_proof(
-                &tx_root,
+            let validator = super::verify_tx_root_proof_at_offset(
+                &super::NotedRoot::<super::TxRootDomain>::from_header(tx_root.0),
                 tx_index,
                 headers.len(),
-                &proof.proof,
-                DataTransactionLedger::tx_root_entry(
+                &super::NotedProof::<super::TxRootDomain>::from_database(proof.proof.clone()),
+                &DataTransactionLedger::tx_root_entry(
                     DataLedger::Publish.get_id(),
                     &headers[tx_index],
                     chunk_size,
@@ -1984,7 +1994,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_single_tx_paths_have_distinct_keys_and_are_both_readable() {
+    fn distinct_single_tx_paths_have_distinct_keys_and_are_both_readable() {
         let first = tx_at(1, TEST_CHUNK_SIZE);
         let second = tx_at(2, TEST_CHUNK_SIZE);
         let ledger_id = DataLedger::Publish.get_id();
@@ -2002,7 +2012,8 @@ mod tests {
         .expect("second tree");
         let first_path = &first_proofs[0].proof;
         let second_path = &second_proofs[0].proof;
-        assert_eq!(first_path, second_path);
+        // A one-leaf noted proof contains the entry hash, so two entries differ.
+        assert_ne!(first_path, second_path);
 
         let first_key = tx_path_hash(
             DataTransactionLedger::tx_entry_hash(ledger_id, &first),

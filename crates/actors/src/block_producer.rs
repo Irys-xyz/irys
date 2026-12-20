@@ -41,10 +41,9 @@ use irys_types::{
     AdjustmentStats, Base64, BlockBody, CommitmentTransaction, Config, DataLedger,
     DataTransactionHeader, DataTransactionLedger, H256, H256List, IrysAddress, IrysBlockHeader,
     IrysTokenPrice, PoaData, SealedBlock as IrysSealedBlock, SendTraced as _, Signature,
-    SystemTransactionLedger, TokioServiceHandle, Traced, TxRootError, U256, UnixTimestamp,
-    UnixTimestampMs, VDFLimiterInfo, block_production::SolutionContext,
-    checked_ledger_total_chunks, compute_solution_hash, storage_pricing::Amount,
-    u256_from_le_bytes as hash_to_number,
+    SystemTransactionLedger, TokioServiceHandle, Traced, U256, UnixTimestamp, UnixTimestampMs,
+    VDFLimiterInfo, block_production::SolutionContext, checked_ledger_total_chunks,
+    compute_solution_hash, storage_pricing::Amount, u256_from_le_bytes as hash_to_number,
 };
 use irys_vdf::state::VdfStateReadonly;
 use ledger_expiry::LedgerExpiryBalanceDelta;
@@ -2684,7 +2683,9 @@ fn ledger_total_chunks(
 ) -> Result<u64, BlockProductionError> {
     checked_ledger_total_chunks(parent_total, txs, chunk_size).map_err(|error| {
         let reason = match error {
-            TxRootError::ChunkRangeOverflow { .. } => "ledger_chunk_total_overflow",
+            irys_types::data_tree::NotedError::ChunkRangeOverflow { .. } => {
+                "ledger_chunk_total_overflow"
+            }
             _ => "invalid_tx_entry",
         };
         BlockProductionError::recoverable(reason)(error)

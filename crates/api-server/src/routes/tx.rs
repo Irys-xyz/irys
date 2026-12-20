@@ -237,7 +237,7 @@ fn build_tx_receipt(
         .ok_or_else(|| ApiError::Internal {
             err: format!("inclusion block has no {ledger:?} ledger"),
         })?;
-    let (tx_root, tx_proof, proved_block_total) = build_tx_root_proof(
+    let (tx_root, tx_proof, chunk_total) = build_tx_root_proof(
         ledger_entry.ledger_id,
         &source.ledger_txs,
         leaf_index,
@@ -251,8 +251,8 @@ fn build_tx_receipt(
             err: String::from("rebuilt transaction root does not match the block header"),
         });
     }
-    // `build_tx_root_proof` already checked this path and returns its block
-    // total. Bind that total to the header's chunk growth.
+    // `build_tx_root_proof` already checked this path and returns the sum of
+    // chunk widths. Bind that sum to the header's chunk growth.
     let trusted_block_total = ledger_entry
         .total_chunks
         .checked_sub(source.previous_total_chunks)
@@ -262,10 +262,10 @@ fn build_tx_receipt(
                 source.previous_total_chunks, ledger_entry.total_chunks
             ),
         })?;
-    if proved_block_total != trusted_block_total {
+    if chunk_total != trusted_block_total {
         return Err(ApiError::Internal {
             err: format!(
-                "transaction path total {proved_block_total} does not match the block's chunk growth {trusted_block_total}"
+                "rebuilt chunk total {chunk_total} does not match the block's chunk growth {trusted_block_total}"
             ),
         });
     }
