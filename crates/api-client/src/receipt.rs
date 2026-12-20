@@ -78,8 +78,8 @@ pub enum TrustedCanonicalBlock {
 ///
 /// ```compile_fail
 /// use irys_api_client::VerifiedReceipt;
-/// fn peek(receipt: &VerifiedReceipt) -> irys_types::H256 {
-///     receipt.tx_id
+/// fn peek(receipt: &VerifiedReceipt) -> irys_types::TxReceiptStatus {
+///     receipt.status
 /// }
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
