@@ -1409,9 +1409,17 @@ impl BlockValidationTask {
                 let execution_data = execution_data
                     .expect("shadow_tx validation succeeded; execution_data must be present");
                 let reth_started = Instant::now();
+                #[cfg(test)]
+                let reth_node_adapter = self
+                    .service_inner
+                    .reth_node_adapter
+                    .as_ref()
+                    .expect("validation reached reth submission without an execution adapter");
+                #[cfg(not(test))]
+                let reth_node_adapter = &self.service_inner.reth_node_adapter;
                 let reth_result = submit_payload_to_reth(
                     self.sealed_block.header(),
-                    &self.service_inner.reth_node_adapter,
+                    reth_node_adapter,
                     execution_data,
                 )
                 .instrument(tracing::error_span!(
@@ -3535,7 +3543,7 @@ mod capacity_permit_tests {
             )))),
             config: config.clone(),
             service_senders: senders.clone(),
-            reth_node_adapter: idle_reth_adapter(),
+            reth_node_adapter: None,
             db,
             block_tree_guard: guard.clone(),
             mempool_guard: MempoolReadGuard::new(AtomicMempoolState::new(create_state(
@@ -3734,22 +3742,6 @@ mod capacity_permit_tests {
                 "the capacity job must not start after the wait is dropped"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    /// The cancel path does not read the execution node. One count stays so
-    /// that node is never dropped.
-    fn idle_reth_adapter() -> irys_reth_node_bridge::IrysRethNodeAdapter {
-        use std::mem::{ManuallyDrop, MaybeUninit};
-
-        let uninit = Arc::new(MaybeUninit::<irys_reth_node_bridge::node::RethNode>::uninit());
-        let raw = Arc::into_raw(uninit) as *const irys_reth_node_bridge::node::RethNode;
-        // SAFETY: `raw` comes from `Arc::into_raw` of the same allocation.
-        // The node bytes are never read. `keep` holds one count so drop does not run.
-        let node = unsafe { Arc::from_raw(raw) };
-        let keep = ManuallyDrop::new(node);
-        irys_reth_node_bridge::IrysRethNodeAdapter {
-            reth_node: Arc::clone(&keep),
         }
     }
 

@@ -409,7 +409,13 @@ pub(crate) struct ValidationServiceInner {
     pub(crate) config: Config,
     /// Service channels
     pub(crate) service_senders: ServiceSenders,
-    /// Reth node adapter for RPC calls
+    /// Reth node adapter for RPC calls.
+    ///
+    /// Unit tests may omit the adapter. Submission still requires one.
+    #[cfg(test)]
+    pub(crate) reth_node_adapter: Option<IrysRethNodeAdapter>,
+    /// Reth node adapter for RPC calls.
+    #[cfg(not(test))]
     pub(crate) reth_node_adapter: IrysRethNodeAdapter,
     /// Database provider for transaction lookups
     pub(crate) db: DatabaseProvider,
@@ -517,6 +523,9 @@ impl ValidationService {
                         service_senders,
                         block_tree_guard,
                         mempool_guard,
+                        #[cfg(test)]
+                        reth_node_adapter: Some(reth_node_adapter),
+                        #[cfg(not(test))]
                         reth_node_adapter,
                         db,
                         execution_payload_provider,
