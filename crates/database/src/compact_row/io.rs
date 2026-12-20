@@ -279,10 +279,14 @@ impl<'a> Reader<'a> {
         if min_frame == 0 || count > self.remaining() / min_frame {
             return err("list count");
         }
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::new();
         for _ in 0..count {
             let len = self.varint()?;
-            out.push(decode(self.take(len)?)?);
+            let frame = self.take(len)?;
+            if out.try_reserve(1).is_err() {
+                return err("capacity");
+            }
+            out.push(decode(frame)?);
         }
         Ok(out)
     }

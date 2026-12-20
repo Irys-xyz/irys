@@ -493,6 +493,37 @@ fn impossible_list_counts_that_fit_one_byte_are_rejected() {
     assert_eq!(rows.reason, "list count");
 }
 
+/// One declared proof and 132 bytes left cannot hold a proof. The count check
+/// reports that before a proof decode. A 133-byte frame still decodes.
+#[test]
+fn one_proof_with_132_bytes_remaining_is_a_count_error() {
+    let short = legacy_group_list(1, &[0_u8; 132]);
+    let error = decode_proof_list(&short, Layout::Legacy).expect_err("132 bytes left");
+    assert_eq!(error.reason, "list count");
+
+    let mut payload = vec![2_u8, 0];
+    payload.extend(std::iter::repeat_n(0, 65 + 32 + 32));
+    assert_eq!(payload.len(), 131);
+    let mut frame = Vec::new();
+    super::io::write_varint(&mut frame, payload.len());
+    assert_eq!(frame, vec![0x83, 0x01]);
+    frame.extend(payload);
+    assert_eq!(frame.len(), 133);
+    let valid = legacy_group_list(1, &frame);
+    let list = decode_proof_list(&valid, Layout::Legacy).expect("133-byte frame");
+    assert_eq!(list.0.len(), 1);
+    assert_eq!(list.0[0].len(), 1);
+}
+
+fn legacy_group_list(proof_count: u8, proof_body: &[u8]) -> Vec<u8> {
+    let mut group = vec![proof_count];
+    group.extend_from_slice(proof_body);
+    let mut list = vec![1_u8];
+    super::io::write_varint(&mut list, group.len());
+    list.extend(group);
+    list
+}
+
 /// `r = 0x11`, `s = 0x22`, both little-endian. The next byte is the parity.
 fn fixed_signature_parity_indexes(bytes: &[u8]) -> Vec<usize> {
     let mut pattern = [0_u8; 64];

@@ -34,8 +34,9 @@ fn decode_legacy_list(bytes: &[u8]) -> RowResult<IngressProofsList> {
 
 fn decode_legacy_group(bytes: &[u8]) -> RowResult<Vec<BlockIngressProof>> {
     let mut reader = Reader::new(bytes);
-    // Length byte plus the shortest proof: version, flags, signature, and two hashes.
-    let proofs = reader.framed(132, decode_legacy_proof)?;
+    // Two length bytes plus the shortest proof: version, flags, signature, and
+    // two hashes. A 131-byte payload uses a two-byte length.
+    let proofs = reader.framed(133, decode_legacy_proof)?;
     reader.finish()?;
     Ok(proofs)
 }
