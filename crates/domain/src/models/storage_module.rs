@@ -1029,8 +1029,8 @@ struct PlacementGenerationState {
 /// when the offsets no longer hold what this assignment described. The
 /// placement generation moves when a registration starts or finishes, including
 /// a registration that leaves the assignment in place, and
-/// [`Self::placement_quiescent`] is `false` while any registration is active.
-/// The widths are private: a resize changes which ledger offsets those
+/// [`Self::registration_in_progress`] is `true` while any registration is
+/// active. The widths are private: a resize changes which ledger offsets those
 /// partition offsets are, and a reader must use the widths it captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssignmentSnapshot {
@@ -1039,7 +1039,7 @@ pub struct AssignmentSnapshot {
     partition_chunks: u64,
     canonical_partition_chunks: u64,
     placement_generation: u64,
-    placement_quiescent: bool,
+    registration_in_progress: bool,
 }
 
 /// A captured slot's ledger range, or why it has none.
@@ -1166,10 +1166,10 @@ impl AssignmentSnapshot {
             .ok_or_else(|| eyre!("chunk offset not in storage module"))?;
         Ok(PartitionChunkOffset(u32::try_from(start)?))
     }
-    /// `true` when no placement registration was active at the moment this
+    /// `true` when a placement registration was active at the moment this
     /// snapshot was taken.
-    pub const fn placement_quiescent(&self) -> bool {
-        self.placement_quiescent
+    pub const fn registration_in_progress(&self) -> bool {
+        self.registration_in_progress
     }
 }
 
@@ -3752,7 +3752,7 @@ impl StorageModule {
             partition_chunks: self.partition_chunks.load(Ordering::Acquire),
             canonical_partition_chunks: self.canonical_partition_chunks.load(Ordering::Acquire),
             placement_generation: placement.generation,
-            placement_quiescent: placement.active_registrations == 0,
+            registration_in_progress: placement.active_registrations > 0,
         }
     }
 
@@ -9814,8 +9814,8 @@ impl StorageModule {
     ) -> eyre::Result<()> {
         // Start and finish each move the placement generation and track active
         // registrations. A scan that starts or validates while a registration
-        // is in progress sees `placement_quiescent == false`, and a scan that
-        // spans a completed registration sees a higher generation.
+        // is in progress sees `registration_in_progress == true`, and a scan
+        // that spans a completed registration sees a higher generation.
         struct FinishPlacementGeneration<'a>(&'a Mutex<PlacementGenerationState>);
         impl Drop for FinishPlacementGeneration<'_> {
             fn drop(&mut self) {

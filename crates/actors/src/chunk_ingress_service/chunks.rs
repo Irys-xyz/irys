@@ -483,13 +483,13 @@ fn assignments_still_current(
     modules: &[Arc<StorageModule>],
     snapshots: &[irys_domain::AssignmentSnapshot],
 ) -> bool {
-    // Equality includes the placement generation, and `placement_quiescent`
+    // Equality includes the placement generation, and `registration_in_progress`
     // rejects scans that started or validated while a registration was active.
     // [`StorageModule::assignment_unchanged`] ignores both so mining is not
     // disrupted by registration churn.
     modules.len() == snapshots.len()
         && modules.iter().zip(snapshots).all(|(module, snapshot)| {
-            snapshot.placement_quiescent() && &module.assignment_snapshot() == snapshot
+            !snapshot.registration_in_progress() && &module.assignment_snapshot() == snapshot
         })
 }
 
@@ -6157,7 +6157,7 @@ mod tests {
             );
             let held_snapshot = absent.assignment_snapshot();
             assert!(
-                !held_snapshot.placement_quiescent(),
+                held_snapshot.registration_in_progress(),
                 "{writes:?}: registration must be active before scan"
             );
 
@@ -6211,8 +6211,8 @@ mod tests {
                 .join()
                 .expect("registration thread must not panic")?;
             assert!(
-                absent.assignment_snapshot().placement_quiescent(),
-                "{writes:?}: module must be quiescent once registration finishes"
+                !absent.assignment_snapshot().registration_in_progress(),
+                "{writes:?}: no registration should be in progress once finished"
             );
             if writes == ModuleWritePolicy::Enqueue {
                 entropy.force_sync_pending_chunks()?;
@@ -6266,7 +6266,7 @@ mod tests {
             std::thread::spawn(move || index_sixty_four_byte_upload(&reg_module, data_root));
         assert!(absent.wait_for_registration_pause(Duration::from_secs(5)));
         let held_snapshot = absent.assignment_snapshot();
-        assert!(!held_snapshot.placement_quiescent());
+        assert!(held_snapshot.registration_in_progress());
 
         let absent_hook = Arc::clone(&absent);
         let entropy_hook = Arc::clone(&entropy);
@@ -6314,7 +6314,7 @@ mod tests {
         reg_thread
             .join()
             .expect("registration thread must not panic")?;
-        assert!(absent.assignment_snapshot().placement_quiescent());
+        assert!(!absent.assignment_snapshot().registration_in_progress());
         absent.pack_with_zeros();
         inner
             .handle_chunk_ingress_message(
