@@ -467,3 +467,29 @@ fn compact_db_proof_forms_stay_distinct() {
     assert_ne!(empty, group);
     assert_ne!(none, group);
 }
+
+#[test]
+fn impossible_list_counts_that_fit_one_byte_are_rejected() {
+    use super::io::Reader;
+    use super::ledger::{decode_data_ledgers, decode_system_ledgers};
+
+    let groups = decode_proof_list(&[3, 0, 0, 0], Layout::Legacy, false).expect_err("groups");
+    assert_eq!(groups.reason, "list count");
+
+    let mut proofs = vec![1_u8, 11, 2];
+    proofs.extend(std::iter::repeat_n(0, 10));
+    let inner = decode_proof_list(&proofs, Layout::Legacy, false).expect_err("proofs");
+    assert_eq!(inner.reason, "list count");
+
+    let new_groups = decode_proof_list(&[2, 0, 0, 0], Layout::New, false).expect_err("new groups");
+    assert_eq!(new_groups.reason, "proof count");
+
+    let mut data = Reader::new(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let ledgers =
+        decode_data_ledgers(&mut data, Layout::Legacy, false, false).expect_err("ledgers");
+    assert_eq!(ledgers.reason, "list count");
+
+    let mut system = Reader::new(&[4, 0, 0, 0, 0]);
+    let rows = decode_system_ledgers(&mut system, Layout::Legacy).expect_err("system");
+    assert_eq!(rows.reason, "list count");
+}

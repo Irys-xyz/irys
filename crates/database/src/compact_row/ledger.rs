@@ -12,7 +12,8 @@ pub(crate) fn decode_system_ledgers(
     reader: &mut Reader<'_>,
     layout: Layout,
 ) -> RowResult<Vec<SystemTransactionLedger>> {
-    reader.framed(|bytes| decode_system_ledger(bytes, layout))
+    // Flag byte, empty hash-list length, and the frame length.
+    reader.framed(3, |bytes| decode_system_ledger(bytes, layout))
 }
 
 pub(crate) fn decode_data_ledgers(
@@ -22,7 +23,8 @@ pub(crate) fn decode_data_ledgers(
     opaque_proofs: bool,
 ) -> RowResult<(Vec<DataTransactionLedger>, bool)> {
     let mut saw_proofs = false;
-    let ledgers = reader.framed(|bytes| {
+    // Two flag bytes, a transaction root, an empty hash list, and the frame length.
+    let ledgers = reader.framed(36, |bytes| {
         let (ledger, saw) = decode_data_ledger(bytes, layout, strict_sig, opaque_proofs)?;
         saw_proofs |= saw;
         Ok(ledger)

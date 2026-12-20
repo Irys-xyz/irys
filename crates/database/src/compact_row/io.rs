@@ -272,10 +272,11 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn framed<T>(
         &mut self,
+        min_frame: usize,
         mut decode: impl FnMut(&[u8]) -> RowResult<T>,
     ) -> RowResult<Vec<T>> {
         let count = self.varint()?;
-        if count > self.remaining() {
+        if min_frame == 0 || count > self.remaining() / min_frame {
             return err("list count");
         }
         let mut out = Vec::with_capacity(count);

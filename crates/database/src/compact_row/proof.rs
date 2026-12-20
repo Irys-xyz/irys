@@ -30,14 +30,16 @@ pub(crate) fn encode_proof_list(list: &IngressProofsList) -> RowResult<Vec<u8>> 
 
 fn decode_legacy_list(bytes: &[u8], strict_sig: bool) -> RowResult<IngressProofsList> {
     let mut reader = Reader::new(bytes);
-    let groups = reader.framed(|group| decode_legacy_group(group, strict_sig))?;
+    // Each group carries its length byte and at least the inner proof count.
+    let groups = reader.framed(2, |group| decode_legacy_group(group, strict_sig))?;
     reader.finish()?;
     Ok(IngressProofsList(groups))
 }
 
 fn decode_legacy_group(bytes: &[u8], strict_sig: bool) -> RowResult<Vec<BlockIngressProof>> {
     let mut reader = Reader::new(bytes);
-    let proofs = reader.framed(|proof| decode_legacy_proof(proof, strict_sig))?;
+    // Length byte plus the shortest proof: version, flags, signature, and two hashes.
+    let proofs = reader.framed(132, |proof| decode_legacy_proof(proof, strict_sig))?;
     reader.finish()?;
     Ok(proofs)
 }
@@ -59,7 +61,8 @@ fn decode_legacy_proof(bytes: &[u8], strict_sig: bool) -> RowResult<BlockIngress
 fn decode_new_list(bytes: &[u8], strict_sig: bool) -> RowResult<IngressProofsList> {
     let mut reader = Reader::new(bytes);
     let count = reader.varint()?;
-    if count > reader.remaining() {
+    // An empty group is a count byte and a width byte.
+    if count > reader.remaining() / 2 {
         return err("proof count");
     }
     let mut groups = Vec::with_capacity(count);
