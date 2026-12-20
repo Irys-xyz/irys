@@ -6,11 +6,12 @@ use irys_api_client::{
     VerifiedReceipt,
 };
 use irys_chain::IrysNodeCtx;
+use irys_data_tree::{NotedError, NotedVerifyError};
 use irys_macros_diag_slow::diag_slow;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
     DataLedger, DataTransactionHeader, H256, IrysBlockHeader, NodeConfig, TxReceipt,
-    TxReceiptError, TxReceiptStatus, TxRootError, irys::IrysSigner,
+    TxReceiptError, TxReceiptStatus, irys::IrysSigner,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -197,17 +198,17 @@ fn apply_rewrite(body: &[u8], rewrite: ReceiptRewrite) -> eyre::Result<Vec<u8>> 
                 }
                 ReceiptRewrite::OtherLedger => receipt.ledger_id = DataLedger::Publish.get_id(),
                 ReceiptRewrite::FlipSiblingByte => {
-                    eyre::ensure!(receipt.tx_path.0.len() > 16, "path has no sibling byte");
-                    receipt.tx_path.0[16] ^= 0xff;
+                    eyre::ensure!(receipt.tx_path.0.len() > 40, "path has no sibling byte");
+                    receipt.tx_path.0[40] ^= 0xff;
                 }
                 ReceiptRewrite::FlipDataRoot => receipt.data_root.0.0[0] ^= 0xff,
                 ReceiptRewrite::IncrementBlockTotal => {
-                    eyre::ensure!(receipt.tx_path.0.len() >= 16, "path has no block total");
-                    let total = u64::from_be_bytes(receipt.tx_path.0[8..16].try_into().unwrap());
+                    eyre::ensure!(receipt.tx_path.0.len() >= 40, "path has no leaf end");
+                    let total = u64::from_be_bytes(receipt.tx_path.0[32..40].try_into().unwrap());
                     let next = total
                         .checked_add(1)
                         .ok_or_else(|| eyre::eyre!("block total overflow"))?;
-                    receipt.tx_path.0[8..16].copy_from_slice(&next.to_be_bytes());
+                    receipt.tx_path.0[32..40].copy_from_slice(&next.to_be_bytes());
                 }
                 ReceiptRewrite::TruncatePath => {
                     eyre::ensure!(receipt.tx_path.0.pop().is_some(), "path is empty");
@@ -593,7 +594,10 @@ async fn assert_pending_before_index(nodes: &Nodes<'_>, offset: &Offset) -> eyre
         .rewritten(offset.tx_id, ReceiptRewrite::FlipDataRoot)
         .await
         .expect_err("a live receipt with a flipped data root must fail");
-    assert_eq!(verify_error(error), path_error(TxRootError::RootMismatch));
+    assert!(matches!(
+        verify_error(error),
+        TxReceiptError::TransactionPath(NotedVerifyError::EntryMismatch { .. })
+    ));
     Ok(())
 }
 
@@ -662,8 +666,8 @@ async fn include_later(
     Ok((offset, sibling_id))
 }
 
-fn path_error(error: TxRootError) -> TxReceiptError {
-    TxReceiptError::TransactionPath(error)
+fn path_error(error: NotedError) -> TxReceiptError {
+    TxReceiptError::TransactionPath(NotedVerifyError::Noted(error))
 }
 
 fn rewrite_cases(
@@ -671,7 +675,6 @@ fn rewrite_cases(
     sibling_id: H256,
     target_id: H256,
     path_len: usize,
-    proved_total: u64,
 ) -> Vec<(ReceiptRewrite, TxReceiptError)> {
     vec![
         (
@@ -690,29 +693,22 @@ fn rewrite_cases(
         ),
         (
             ReceiptRewrite::FlipSiblingByte,
-            path_error(TxRootError::RootMismatch),
-        ),
-        (
-            ReceiptRewrite::FlipDataRoot,
-            path_error(TxRootError::RootMismatch),
+            path_error(NotedError::RootMismatch),
         ),
         (
             ReceiptRewrite::IncrementBlockTotal,
-            path_error(TxRootError::LastLeafEndMismatch {
-                expected: proved_total + 1,
-                actual: proved_total,
-            }),
+            path_error(NotedError::RootMismatch),
         ),
         (
             ReceiptRewrite::TruncatePath,
-            path_error(TxRootError::InvalidProofLength {
+            path_error(NotedError::InvalidProofLength {
                 expected: path_len,
                 actual: path_len - 1,
             }),
         ),
         (
             ReceiptRewrite::ExtendPath,
-            path_error(TxRootError::InvalidProofLength {
+            path_error(NotedError::InvalidProofLength {
                 expected: path_len,
                 actual: path_len + 1,
             }),
@@ -815,7 +811,7 @@ async fn reject_bad_receipts(
         .ok_or_else(|| eyre::eyre!("peer lost the later receipt"))?;
     let path_len = raw.tx_path.0.len();
     eyre::ensure!(
-        path_len > 16,
+        path_len > 40,
         "two transactions produced a path of {path_len} bytes"
     );
     eyre::ensure!(
@@ -824,7 +820,6 @@ async fn reject_bad_receipts(
         raw.leaf_index,
         raw.leaf_count
     );
-    let proved_total = u64::from_be_bytes(raw.tx_path.0[8..16].try_into().unwrap());
     let sibling = nodes
         .client
         .get_tx_receipt(nodes.peer.get_peer_addr(), sibling_id, DataLedger::Submit)
@@ -836,9 +831,7 @@ async fn reject_bad_receipts(
         sibling.tx_id
     );
 
-    for (rewrite, expected) in
-        rewrite_cases(sibling, sibling_id, offset.tx_id, path_len, proved_total)
-    {
+    for (rewrite, expected) in rewrite_cases(sibling, sibling_id, offset.tx_id, path_len) {
         let honest = nodes.verified(offset.tx_id).await?;
         assert_offset(&honest, offset, TxReceiptStatus::Pending);
         let error = nodes
@@ -847,6 +840,17 @@ async fn reject_bad_receipts(
             .expect_err("rewritten receipt must fail");
         assert_eq!(verify_error(error), expected);
     }
+
+    let honest = nodes.verified(offset.tx_id).await?;
+    assert_offset(&honest, offset, TxReceiptStatus::Pending);
+    let flipped = nodes
+        .rewritten(offset.tx_id, ReceiptRewrite::FlipDataRoot)
+        .await
+        .expect_err("flipped data root must fail");
+    assert!(matches!(
+        verify_error(flipped),
+        TxReceiptError::TransactionPath(NotedVerifyError::EntryMismatch { .. })
+    ));
 
     let honest = nodes.verified(offset.tx_id).await?;
     assert_offset(&honest, offset, TxReceiptStatus::Pending);
