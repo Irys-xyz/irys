@@ -933,8 +933,8 @@ where
     let header = bind_block(decoded, hash)
         .map_err(|error| reject_stored_row("IrysBlockHeaders", hash, error.reason))?;
     // A version 2 data header stores its chunk in a separate row. A
-    // version 2 capacity header has no chunk. Version 1 keeps the chunk
-    // inside the header.
+    // version 2 capacity header has no chunk. Version 1 tolerates a
+    // missing chunk row.
     if header.version() >= 2 && header.poa_chunk_required() && !tx.poa_chunk_row_exists(hash)? {
         return Err(reject_stored_row(
             "IrysPoAChunks",
