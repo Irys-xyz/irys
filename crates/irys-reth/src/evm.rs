@@ -2254,6 +2254,7 @@ mod tests {
             let consensus = ConsensusConfig::testing();
             let reth_cfg = IrysRethConfig {
                 gas_limit: 30_000_000,
+                max_gas_limit: 30_000_000,
                 genesis_evm_state: GenesisEvmState::Alloc(BTreeMap::new()),
             };
             let spec = irys_chain_spec(1270, &reth_cfg, &consensus.hardforks, 0).unwrap();

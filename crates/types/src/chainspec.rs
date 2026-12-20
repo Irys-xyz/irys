@@ -201,6 +201,7 @@ mod tests {
         // Baseline: empty inline alloc -> empty-state-trie genesis root.
         let inline = IrysRethConfig {
             gas_limit,
+            max_gas_limit: consensus.reth.max_gas_limit,
             genesis_evm_state: GenesisEvmState::Alloc(BTreeMap::new()),
         };
         let inline_spec = irys_chain_spec(1, &inline, &hardforks, 0).unwrap();
@@ -209,6 +210,7 @@ mod tests {
         let pinned = B256::repeat_byte(0xAB);
         let pinned_cfg = IrysRethConfig {
             gas_limit,
+            max_gas_limit: consensus.reth.max_gas_limit,
             genesis_evm_state: GenesisEvmState::StateRoot(pinned),
         };
         let pinned_spec = irys_chain_spec(1, &pinned_cfg, &hardforks, 0).unwrap();
@@ -295,6 +297,7 @@ state_root = \"0x111111111111111111111111111111111111111111111111111111111111111
         let consensus = ConsensusConfig::testing();
         let reth_cfg = IrysRethConfig {
             gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+            max_gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
             genesis_evm_state: GenesisEvmState::Alloc(BTreeMap::new()),
         };
         let spec = irys_chain_spec(1270, &reth_cfg, &consensus.hardforks, 0).unwrap();

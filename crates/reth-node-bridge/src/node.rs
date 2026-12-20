@@ -269,6 +269,9 @@ pub async fn run_node(
 
     reth_config.datadir.datadir = node_config.reth_data_dir().into();
     reth_config.rpc.http_corsdomain = Some("*".to_string());
+    // The genesis gas limit does not set the target of the block producer. Without a target, Reth
+    // uses its own default.
+    reth_config.builder.gas_limit = Some(node_config.consensus_config().reth.max_gas_limit);
     reth_config.engine.persistence_threshold = 0;
     reth_config.engine.memory_block_buffer_target = 0;
 

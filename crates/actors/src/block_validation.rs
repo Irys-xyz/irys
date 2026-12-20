@@ -67,12 +67,13 @@ use irys_vdf::state::VdfStateReadonly;
 use itertools::*;
 use nodit::InclusiveInterval as _;
 use rayon::prelude::*;
+use reth::chainspec::MIN_TRANSACTION_GAS;
 use reth::revm::primitives::{Address, FixedBytes};
 use reth::rpc::api::EngineApiClient as _;
 use reth::rpc::types::engine::ExecutionPayload;
 use reth_db::Database as _;
 use reth_db::transaction::DbTx as _;
-use reth_ethereum_primitives::Block;
+use reth_ethereum_primitives::{Block, TransactionSigned};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::ControlFlow,
@@ -5823,6 +5824,15 @@ pub async fn shadow_transactions_are_valid(
         return Err(reject("withdrawals must always be empty"));
     }
 
+    // Reth checks the gas limit only after it executes the block, so limit the work here.
+    let payload_gas_limit = payload_v3.payload_inner.payload_inner.gas_limit;
+    let max_gas_limit = config.consensus.reth.max_gas_limit;
+    if payload_gas_limit > max_gas_limit {
+        return Err(reject(format!(
+            "EVM gas limit {payload_gas_limit} is above the maximum {max_gas_limit}"
+        )));
+    }
+
     // Reject any blob gas usage in the payload
     if payload_v3.blob_gas_used != 0 {
         tracing::debug!(
@@ -5970,9 +5980,7 @@ pub async fn shadow_transactions_are_valid(
 
     // 3. Extract shadow transactions from the beginning of the block lazily.
     // Per-item errors here (signer recovery, miner mismatch, malformed
-    // shadow tx) are payload-level → consensus. Also capture the EIP-1559
-    // envelope tip (`max_priority_fee_per_gas`) — EL skims that raw wei value
-    // from the packet fee-payer to the miner, so consensus must pin it.
+    // shadow tx) are payload-level → consensus.
     let txs_slice = &evm_block.body.transactions;
     let block_miner_address: Address = block.miner_address.into();
     let actual_shadow_txs = extract_leading_shadow_txs(txs_slice).map(|res| {
@@ -5982,10 +5990,7 @@ pub async fn shadow_transactions_are_valid(
             block_miner_address == tx_signer,
             "Shadow tx signer is not the miner"
         );
-        // Shadow txs are composed as EIP-1559; non-dynamic-fee envelopes have
-        // no priority tip → treat as 0 (must match expected fee 0).
-        let priority_fee = tx_ref.max_priority_fee_per_gas().unwrap_or(0);
-        Ok((stx, priority_fee))
+        Ok((stx, tx_ref))
     });
 
     // 4. Generate expected shadow transactions (packet + consensus tip fee).
@@ -6006,12 +6011,63 @@ pub async fn shadow_transactions_are_valid(
         validated_ingress_signers,
     )
     .await?;
+    let shadow_tx_count = expected_txs.len();
 
-    // 5. Validate packets AND priority fees match — any error is consensus.
-    validate_shadow_transactions_match(actual_shadow_txs, expected_txs.into_iter(), block)
-        .map_err(|e| reject(e.to_string()))?;
+    // 5. Validate the packets and their canonical envelopes — any error is consensus.
+    validate_shadow_transactions_match(
+        actual_shadow_txs,
+        expected_txs.into_iter(),
+        block,
+        config.consensus.chain_id,
+    )
+    .map_err(|e| reject(e.to_string()))?;
 
-    Ok(())
+    // 6. Each normal transaction uses at least the minimum transaction gas, so the gas limit also
+    // limits their number. Reject the block before the signer recovery below, which is slow.
+    let normal_tx_count = evm_block.body.transactions.len() - shadow_tx_count;
+    let max_normal_tx_count = payload_gas_limit / MIN_TRANSACTION_GAS;
+    if normal_tx_count as u64 > max_normal_tx_count {
+        return Err(reject(format!(
+            "EVM block has {normal_tx_count} normal transactions, but its gas limit allows {max_normal_tx_count}"
+        )));
+    }
+
+    // 7. The signer of every normal transaction must be recoverable. Shadow signers were checked
+    // above. Reject the block here: Reth reports an unrecoverable signature as an internal error,
+    // not as an invalid payload. A block with no normal transactions is already done.
+    if normal_tx_count == 0 {
+        return Ok(());
+    }
+    let transactions = evm_block.body.transactions;
+    tokio::task::spawn_blocking(move || {
+        recover_normal_transaction_signers(&transactions, shadow_tx_count)
+    })
+    .await
+    .map_err(|e| ValidationError::ShadowTxNodeFault(format!("recover EVM signers: {e}")))?
+}
+
+/// Recovers the signer of each transaction after the shadow prefix.
+///
+/// The shadow pass already checked each shadow signer. An error names the transaction's position
+/// in the block. When every transaction is a shadow transaction, this returns success.
+fn recover_normal_transaction_signers(
+    transactions: &[TransactionSigned],
+    shadow_tx_count: usize,
+) -> Result<(), ValidationError> {
+    if transactions.len() == shadow_tx_count {
+        return Ok(());
+    }
+    transactions
+        .iter()
+        .enumerate()
+        .skip(shadow_tx_count)
+        .try_for_each(|(idx, tx)| {
+            tx.recover_signer().map(|_| ()).map_err(|e| {
+                ValidationError::ShadowTransactionInvalid(format!(
+                    "EVM transaction at idx {idx} has an invalid signature: {e}"
+                ))
+            })
+        })
 }
 
 /// Lazily extract all leading shadow transactions from a block's transactions using a streaming iterator.
@@ -6019,13 +6075,8 @@ pub async fn shadow_transactions_are_valid(
 /// - Yields shadow transactions at the front of the list.
 /// - If any shadow transaction appears after the first non-shadow, yields a single error and ends.
 fn extract_leading_shadow_txs(
-    txs: &[reth_ethereum_primitives::TransactionSigned],
-) -> impl Iterator<
-    Item = eyre::Result<(
-        ShadowTransaction,
-        &reth_ethereum_primitives::TransactionSigned,
-    )>,
-> + '_ {
+    txs: &[TransactionSigned],
+) -> impl Iterator<Item = eyre::Result<(ShadowTransaction, &TransactionSigned)>> + '_ {
     let mut it = txs.iter();
     let mut seen_non_shadow = false;
     let mut reported_error = false;
@@ -6634,33 +6685,16 @@ async fn generate_expected_shadow_transactions(
     Ok(shadow_txs_vec)
 }
 
-/// Actual shadow tx as observed in the EVM payload: borsh packet plus the
-/// EIP-1559 envelope tip EL will transfer from the fee-payer to the miner.
-type ActualShadowTx = (ShadowTransaction, u128);
-
-/// Validates that actual shadow transactions match the expected ones.
-///
-/// Compares:
-/// 1. Borsh packet equality (existing) — amount, target, refs, solution hash
-/// 2. **EIP-1559 `max_priority_fee_per_gas`** against
-///    [`ShadowMetadata::transaction_fee`] — closes the priority-fee skim where a
-///    producer keeps a valid packet but inflates the envelope tip to drain the
-///    fee-payer. EL charges that tip as raw wei before packet execution; without
-///    this check the tip was producer-controlled and not consensus-pinned.
-///
-/// # Hardfork follow-up (do not drop this check lightly)
-///
-/// This is an **interim soft-fork** pin of a dual-channel fee model: the tip
-/// still lives on the EIP-1559 envelope, not in the borsh packet. Removing or
-/// bypassing the tip equality re-opens funds theft. The structural fix is a
-/// future hardfork that embeds the fee in the packet (e.g. shadow V2) so CL
-/// packet equality alone is SSOT — see
-/// `design/docs/shadow-tx-priority-fee-in-packet-hardfork.md`.
+/// A shadow transaction has one canonical envelope. The EL transfers the
+/// priority fee as raw wei from the packet fee-payer to the miner, so the
+/// envelope commits to the fee computed by the CL.
+/// See `design/docs/shadow-tx-priority-fee-in-packet-hardfork.md`.
 #[tracing::instrument(level = "trace", skip_all, err)]
-fn validate_shadow_transactions_match(
-    actual: impl Iterator<Item = eyre::Result<ActualShadowTx>>,
+fn validate_shadow_transactions_match<'a>(
+    actual: impl Iterator<Item = eyre::Result<(ShadowTransaction, &'a TransactionSigned)>>,
     expected: impl Iterator<Item = ShadowMetadata>,
     block_header: &IrysBlockHeader,
+    chain_id: u64,
 ) -> eyre::Result<()> {
     // Verify solution hash matches the block
     let expected_hash: FixedBytes<32> = block_header.solution_hash.into();
@@ -6673,7 +6707,7 @@ fn validate_shadow_transactions_match(
             tracing::warn!(?data, "shadow tx len mismatch");
             eyre::bail!("actual and expected shadow txs lens differ");
         };
-        let (actual_packet, actual_priority_fee) = actual?;
+        let (actual_packet, actual_tx) = actual?;
 
         // Validate solution hash for all V1 transactions
         if let ShadowTransaction::V1 {
@@ -6702,6 +6736,9 @@ fn validate_shadow_transactions_match(
         // producer path sets compose(..., metadata.transaction_fee)).
         // INTERIM: dual channel (envelope tip). Do not remove without the
         // hardfork in design/docs/shadow-tx-priority-fee-in-packet-hardfork.md.
+        // Keep this explicit check ahead of full envelope equality for a clearer
+        // priority-fee diagnostic on envelopes without a tip field.
+        let actual_priority_fee = actual_tx.max_priority_fee_per_gas().unwrap_or(0);
         ensure!(
             actual_priority_fee == expected.transaction_fee,
             "Shadow transaction priority fee mismatch at idx {}. expected {}, got {}",
@@ -6709,16 +6746,39 @@ fn validate_shadow_transactions_match(
             expected.transaction_fee,
             actual_priority_fee
         );
+
+        let actual_envelope = actual_tx
+            .as_eip1559()
+            .ok_or_else(|| eyre::eyre!("Shadow transaction at idx {idx} must be EIP-1559"))?
+            .tx();
+        let expected_envelope = expected
+            .shadow_tx
+            .compose(chain_id, expected.transaction_fee);
+        ensure!(
+            actual_envelope == &expected_envelope,
+            "Shadow transaction envelope mismatch at idx {idx}"
+        );
     }
 
     Ok(())
 }
 
 #[cfg(test)]
-mod shadow_tx_priority_fee_match_tests {
+mod shadow_tx_envelope_tests {
     use super::*;
-    use irys_reth::shadow_tx::{BalanceDecrement, TransactionPacket};
+    use alloy_consensus::{SignableTransaction as _, TxEip1559, TxEip2930, TxLegacy};
+    use alloy_eips::eip2930::AccessListItem;
+    use alloy_signer_local::PrivateKeySigner;
+    use irys_reth::shadow_tx::{
+        BalanceDecrement, BalanceIncrement, BlockRewardIncrement, TransactionPacket, UnpledgeDebit,
+        UnstakeDebit, UpdateRewardAddressDebit,
+    };
+    use reth::primitives::transaction::signature::Signature;
     use reth::revm::primitives::U256 as AlloyU256;
+    use reth_ethereum_primitives::TransactionSigned;
+    use rstest::rstest;
+
+    const CHAIN_ID: u64 = 42;
 
     fn solution_hash() -> H256 {
         H256::repeat_byte(0xAB)
@@ -6735,155 +6795,189 @@ mod shadow_tx_priority_fee_match_tests {
         )
     }
 
-    fn header_with_solution(solution: H256) -> IrysBlockHeader {
-        let mut h = IrysBlockHeader::new_mock_header();
-        h.solution_hash = solution;
-        h
-    }
-
-    #[test]
-    fn accepts_matching_packet_and_priority_fee() {
-        let packet = stake_packet(100);
+    fn assert_shadow_match(
+        tx: TransactionSigned,
+        expected_packet: ShadowTransaction,
+        fee: u128,
+    ) -> eyre::Result<()> {
+        let mut header = IrysBlockHeader::new_mock_header();
+        header.solution_hash = solution_hash();
         let expected = ShadowMetadata {
-            shadow_tx: packet.clone(),
-            transaction_fee: 1_000_000_000,
+            shadow_tx: expected_packet,
+            transaction_fee: fee,
         };
-        let actual = std::iter::once(Ok((packet, 1_000_000_000_u128)));
-        let header = header_with_solution(solution_hash());
-        assert!(
-            validate_shadow_transactions_match(actual, std::iter::once(expected), &header).is_ok()
-        );
-    }
-
-    #[test]
-    fn rejects_inflated_priority_fee_with_valid_packet() {
-        // The skim attack: packet is exactly what consensus expects, but the
-        // EIP-1559 envelope tip is inflated to drain the fee-payer.
-        let packet = stake_packet(100);
-        let expected = ShadowMetadata {
-            shadow_tx: packet.clone(),
-            transaction_fee: 1_000_000_000,
-        };
-        let actual = std::iter::once(Ok((packet, 50_000_000_000_u128))); // inflated
-        let header = header_with_solution(solution_hash());
-        let err = validate_shadow_transactions_match(actual, std::iter::once(expected), &header)
-            .expect_err("inflated tip must be rejected");
-        assert!(
-            err.to_string().contains("priority fee mismatch"),
-            "error should name the fee mismatch, got: {err}"
-        );
-    }
-
-    #[test]
-    fn rejects_nonzero_fee_when_expected_is_zero() {
-        // Refunds / block-adjacent rewards expect tip 0; a nonzero tip is theft.
-        let packet = stake_packet(0);
-        let expected = ShadowMetadata {
-            shadow_tx: packet.clone(),
-            transaction_fee: 0,
-        };
-        let actual = std::iter::once(Ok((packet, 1_u128)));
-        let header = header_with_solution(solution_hash());
-        let err = validate_shadow_transactions_match(actual, std::iter::once(expected), &header)
-            .expect_err("nonzero tip when expected 0 must be rejected");
-        assert!(err.to_string().contains("priority fee mismatch"));
-    }
-
-    #[test]
-    fn still_rejects_packet_mismatch() {
-        let expected = ShadowMetadata {
-            shadow_tx: stake_packet(100),
-            transaction_fee: 1,
-        };
-        let actual = std::iter::once(Ok((stake_packet(999), 1_u128)));
-        let header = header_with_solution(solution_hash());
-        let err = validate_shadow_transactions_match(actual, std::iter::once(expected), &header)
-            .expect_err("wrong packet must be rejected");
-        assert!(err.to_string().contains("Shadow transaction mismatch"));
-    }
-
-    /// Legacy / non-dynamic-fee envelopes expose `max_priority_fee_per_gas() == None`.
-    /// The extraction path in `shadow_transactions_are_valid` must normalize that to
-    /// tip `0` via `unwrap_or(0)` so fee-less expected txs (refunds, block reward)
-    /// still match, while nonzero expected fees reject.
-    #[test]
-    fn legacy_envelope_none_priority_fee_normalizes_to_zero() {
-        use alloy_consensus::{
-            EthereumTxEnvelope, SignableTransaction as _, TxEip4844, TxLegacy, TxType,
-        };
-        use irys_reth::shadow_tx::{
-            SHADOW_TX_DESTINATION_ADDR, detect_and_decode, encode_prefixed_input,
-        };
-        use reth::primitives::transaction::signature::Signature;
-        use reth::revm::primitives::TxKind;
-        use reth_ethereum_primitives::TransactionSigned;
-
-        let packet = stake_packet(0);
-        let legacy = TxLegacy {
-            chain_id: Some(1),
-            nonce: 0,
-            gas_price: 1,
-            gas_limit: 21_000,
-            to: TxKind::Call(*SHADOW_TX_DESTINATION_ADDR),
-            value: AlloyU256::ZERO,
-            input: encode_prefixed_input(&packet),
-        };
-        // Signature is not recovered in this unit path; we only exercise fee + decode.
-        let signed: TransactionSigned = EthereumTxEnvelope::<TxEip4844>::Legacy(
-            legacy.into_signed(Signature::test_signature()),
-        );
-
-        assert_eq!(
-            signed.tx_type(),
-            TxType::Legacy,
-            "fixture must be a legacy envelope"
-        );
-        assert!(
-            signed.max_priority_fee_per_gas().is_none(),
-            "legacy envelopes have no max_priority_fee_per_gas field"
-        );
-
-        // Same normalization as the extraction closure in shadow_transactions_are_valid.
-        let priority_fee = signed.max_priority_fee_per_gas().unwrap_or(0);
-        assert_eq!(priority_fee, 0, "None tip must normalize to 0");
-
-        // Envelope still carries a decodable shadow packet (not rejected as non-shadow).
-        let decoded = detect_and_decode(&signed)
-            .expect("decode must succeed")
-            .expect("legacy shadow destination+prefix must be detected as shadow");
-        assert_eq!(decoded, packet);
-
-        let header = header_with_solution(solution_hash());
-
-        // Expected tip 0 → accept after normalization.
-        let expected_zero = ShadowMetadata {
-            shadow_tx: packet.clone(),
-            transaction_fee: 0,
-        };
-        assert!(
-            validate_shadow_transactions_match(
-                std::iter::once(Ok((decoded.clone(), priority_fee))),
-                std::iter::once(expected_zero),
-                &header,
-            )
-            .is_ok(),
-            "legacy None tip normalizing to 0 must match expected transaction_fee 0"
-        );
-
-        // Expected nonzero tip → reject (cannot skim by smuggling a legacy envelope).
-        let expected_nonzero = ShadowMetadata {
-            shadow_tx: packet,
-            transaction_fee: 1_000_000_000,
-        };
-        let err = validate_shadow_transactions_match(
-            std::iter::once(Ok((decoded, priority_fee))),
-            std::iter::once(expected_nonzero),
+        // These fixtures exercise extraction and unsigned envelope validation.
+        // Signer recovery is covered separately.
+        validate_shadow_transactions_match(
+            extract_leading_shadow_txs(std::slice::from_ref(&tx)),
+            std::iter::once(expected),
             &header,
+            CHAIN_ID,
         )
-        .expect_err("legacy tip 0 must not satisfy a nonzero expected fee");
+    }
+
+    #[rstest]
+    #[case::zero_fee(0)]
+    #[case::nonzero_fee(1_000_000_000)]
+    fn accepts_canonical_envelope_for_each_packet(#[case] fee: u128) -> eyre::Result<()> {
+        use TransactionPacket::*;
+
+        let decrement = BalanceDecrement::default();
+        let increment = BalanceIncrement::default();
+        for packet in [
+            UnstakeDebit(self::UnstakeDebit::default()),
+            BlockReward(BlockRewardIncrement::default()),
+            Stake(decrement.clone()),
+            StorageFees(decrement.clone()),
+            Pledge(decrement),
+            Unpledge(UnpledgeDebit::default()),
+            UnpledgeRefund(increment.clone()),
+            TermFeeReward(increment.clone()),
+            IngressProofReward(increment.clone()),
+            PermFeeRefund(increment.clone()),
+            UnstakeRefund(increment),
+            UpdateRewardAddress(UpdateRewardAddressDebit::default()),
+        ] {
+            match &packet {
+                UnstakeDebit(_)
+                | BlockReward(_)
+                | Stake(_)
+                | StorageFees(_)
+                | Pledge(_)
+                | Unpledge(_)
+                | UnpledgeRefund(_)
+                | TermFeeReward(_)
+                | IngressProofReward(_)
+                | PermFeeRefund(_)
+                | UnstakeRefund(_)
+                | UpdateRewardAddress(_) => {}
+            }
+            let shadow = ShadowTransaction::new_v1(packet, solution_hash().into());
+            let tx = shadow.compose(CHAIN_ID, fee);
+            assert_shadow_match(
+                tx.into_signed(Signature::test_signature()).into(),
+                shadow,
+                fee,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::access_list(|tx: &mut TxEip1559| tx.access_list.0.push(AccessListItem {
+        address: Address::repeat_byte(0x44),
+        storage_keys: Vec::new(),
+    }))]
+    #[case::value(|tx: &mut TxEip1559| tx.value = AlloyU256::ONE)]
+    #[case::nonce(|tx: &mut TxEip1559| tx.nonce = 1)]
+    #[case::gas_limit(|tx: &mut TxEip1559| tx.gas_limit += 1)]
+    #[case::max_fee(|tx: &mut TxEip1559| tx.max_fee_per_gas += 1)]
+    #[case::chain_id(|tx: &mut TxEip1559| tx.chain_id += 1)]
+    fn rejects_noncanonical_eip1559_envelope(#[case] mutate: fn(&mut TxEip1559)) {
+        let packet = stake_packet(100);
+        let mut tx = packet.compose(CHAIN_ID, 0);
+        mutate(&mut tx);
+        let err = assert_shadow_match(
+            tx.into_signed(Signature::test_signature()).into(),
+            packet,
+            0,
+        )
+        .expect_err("a shadow transaction has one canonical envelope");
         assert!(
-            err.to_string().contains("priority fee mismatch"),
-            "error should name the fee mismatch, got: {err}"
+            err.to_string()
+                .contains("Shadow transaction envelope mismatch"),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::legacy(false, 0, "must be EIP-1559")]
+    #[case::legacy_with_expected_tip(false, 1, "priority fee mismatch")]
+    #[case::eip2930(true, 0, "must be EIP-1559")]
+    fn rejects_other_envelope_types(
+        #[case] eip2930: bool,
+        #[case] expected_fee: u128,
+        #[case] reason: &str,
+    ) {
+        let packet = stake_packet(100);
+        let canonical = packet.compose(CHAIN_ID, 0);
+        let signature = Signature::test_signature();
+        let tx = if eip2930 {
+            TxEip2930 {
+                chain_id: canonical.chain_id,
+                nonce: canonical.nonce,
+                gas_price: canonical.max_fee_per_gas,
+                gas_limit: canonical.gas_limit,
+                to: canonical.to,
+                value: canonical.value,
+                access_list: canonical.access_list,
+                input: canonical.input,
+            }
+            .into_signed(signature)
+            .into()
+        } else {
+            TxLegacy {
+                chain_id: Some(canonical.chain_id),
+                nonce: canonical.nonce,
+                gas_price: canonical.max_fee_per_gas,
+                gas_limit: canonical.gas_limit,
+                to: canonical.to,
+                value: canonical.value,
+                input: canonical.input,
+            }
+            .into_signed(signature)
+            .into()
+        };
+        let err = assert_shadow_match(tx, packet, expected_fee)
+            .expect_err("the canonical shadow envelope must use EIP-1559");
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+
+    #[rstest]
+    #[case::nonzero_expected_fee(1_000_000_000, 1_000_000_001)]
+    #[case::zero_expected_fee(0, 1)]
+    fn rejects_priority_fee_mismatch(#[case] expected_fee: u128, #[case] actual_fee: u128) {
+        let packet = stake_packet(100);
+        let tx = packet.compose(CHAIN_ID, actual_fee);
+        let err = assert_shadow_match(
+            tx.into_signed(Signature::test_signature()).into(),
+            packet,
+            expected_fee,
+        )
+        .expect_err("wrong priority fee must be rejected");
+        assert!(err.to_string().contains("priority fee mismatch"), "{err}");
+    }
+
+    #[test]
+    fn rejects_packet_mismatch() {
+        let tx = stake_packet(999).compose(CHAIN_ID, 1);
+        let err = assert_shadow_match(
+            tx.into_signed(Signature::test_signature()).into(),
+            stake_packet(100),
+            1,
+        )
+        .expect_err("wrong packet must be rejected");
+        assert!(
+            err.to_string().contains("Shadow transaction mismatch"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_solution_hash_mismatch() {
+        let ShadowTransaction::V1 { packet, .. } = stake_packet(100) else {
+            unreachable!("stake fixture is a V1 transaction");
+        };
+        let tx = ShadowTransaction::new_v1(packet, FixedBytes::ZERO).compose(CHAIN_ID, 1);
+        let err = assert_shadow_match(
+            tx.into_signed(Signature::test_signature()).into(),
+            stake_packet(100),
+            1,
+        )
+        .expect_err("wrong solution hash must be rejected");
+        assert!(
+            err.to_string().contains("Invalid solution hash reference"),
+            "{err}"
         );
     }
 
@@ -6955,6 +7049,81 @@ mod shadow_tx_priority_fee_match_tests {
             "trailing byte must be rejected"
         );
         assert!(extracted.next().is_none());
+    }
+
+    fn transfer(nonce: u64) -> TxEip1559 {
+        use reth::revm::primitives::TxKind;
+
+        TxEip1559 {
+            chain_id: CHAIN_ID,
+            nonce,
+            gas_limit: 21_000,
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 0,
+            to: TxKind::Call(Address::repeat_byte(0x33)),
+            value: AlloyU256::from(1),
+            input: Default::default(),
+            access_list: Default::default(),
+        }
+    }
+
+    fn into_signed(tx: TxEip1559, signature: Signature) -> TransactionSigned {
+        use alloy_consensus::{EthereumTxEnvelope, TxEip4844};
+
+        EthereumTxEnvelope::<TxEip4844>::Eip1559(tx.into_signed(signature))
+    }
+
+    fn unrecoverable(tx: TxEip1559) -> TransactionSigned {
+        into_signed(tx, Signature::new(AlloyU256::ZERO, AlloyU256::ONE, false))
+    }
+
+    fn signed_transfer(nonce: u64, signer: &PrivateKeySigner) -> TransactionSigned {
+        use alloy_network::TxSignerSync as _;
+
+        let mut tx = transfer(nonce);
+        let signature = signer
+            .sign_transaction_sync(&mut tx)
+            .expect("the payer can sign");
+        into_signed(tx, signature)
+    }
+
+    /// A block of only shadow transactions does not recover those signers again.
+    #[test]
+    fn normal_tx_signer_recovery_skips_shadow_prefix() {
+        use alloy_consensus::transaction::SignerRecoverable as _;
+
+        let shadow = unrecoverable(stake_packet(1).compose(CHAIN_ID, 0));
+        assert!(shadow.recover_signer().is_err());
+
+        let result = recover_normal_transaction_signers(std::slice::from_ref(&shadow), 1);
+        assert!(
+            result.is_ok(),
+            "shadow signers are already checked, got {result:?}"
+        );
+    }
+
+    /// A bad signature on the second normal transaction is reported at its block index.
+    #[test]
+    fn normal_tx_signer_recovery_reports_original_index() {
+        use alloy_consensus::transaction::SignerRecoverable as _;
+
+        let payer = PrivateKeySigner::random();
+        let shadow = unrecoverable(stake_packet(1).compose(CHAIN_ID, 0));
+        let first = signed_transfer(0, &payer);
+        let second = unrecoverable(transfer(1));
+        assert!(first.recover_signer().is_ok());
+        assert!(second.recover_signer().is_err());
+
+        let txs = [shadow, first, second];
+        let err = recover_normal_transaction_signers(&txs, 1)
+            .expect_err("the second transfer signature is invalid");
+        let ValidationError::ShadowTransactionInvalid(msg) = err else {
+            panic!("expected a consensus rejection, got {err:?}");
+        };
+        assert!(
+            msg.contains("idx 2") && msg.contains("signature"),
+            "the error must name the original index, got {msg}"
+        );
     }
 }
 
