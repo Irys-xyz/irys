@@ -527,11 +527,14 @@ fn ledger_tx_ids(header: &irys_types::IrysBlockHeader, ledger: DataLedger) -> Ve
 /// stamp is refused. V7 refuses a tagged row and binds a legacy id. V8
 /// allows both layouts. Only `block_hashes` and `tx_ids` are read. An older
 /// known stamp is read only when the data-transaction table is empty.
-fn refuse_non_current_header_rows<TX: DbTx>(
+fn refuse_non_current_header_rows<TX>(
     tx: &TX,
     block_hashes: &[H256],
     tx_ids: &[H256],
-) -> eyre::Result<()> {
+) -> eyre::Result<()>
+where
+    TX: DbTx + crate::migration::PoaChunkProbe,
+{
     use crate::metadata::MetadataKey;
     use crate::tables::{IrysDataTxHeaders, Metadata};
 

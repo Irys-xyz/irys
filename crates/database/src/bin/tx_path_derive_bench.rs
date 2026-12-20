@@ -986,8 +986,8 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
     let cache_path = path.join("cache.copy");
     require_copy_dir(&cache_path, "cache database")?;
     // Before either environment is opened for write. A newer cache must not
-    // be created, or hide a store this binary cannot read.
-    refuse_unbootable_consensus_copy(path)?;
+    // be created, or hide a store this binary cannot read. The pair check
+    // covers consensus, so this path does not scan it again here.
     irys_database::migration::preflight_existing_store_pair(
         path,
         &cache_path,
@@ -1006,17 +1006,6 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
     )?;
     ensure_db_version_compatible(&db, &cache)?;
     Ok(())
-}
-
-/// Same read-only consensus refusals as boot, when the copy is already on disk.
-/// A missing `mdbx.dat` is a new copy. An older stamp with a version-1 ingress
-/// proof is refused before the cache copy is opened.
-fn refuse_unbootable_consensus_copy(path: &Path) -> eyre::Result<()> {
-    if !path.join("mdbx.dat").is_file() {
-        return Ok(());
-    }
-    let env = open_consensus_ro(path)?;
-    irys_database::migration::refuse_unbootable_consensus(&env)
 }
 
 fn open_consensus_ro(path: &Path) -> eyre::Result<DatabaseEnv> {

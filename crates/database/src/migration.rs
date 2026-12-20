@@ -776,8 +776,8 @@ fn validate_consensus_rows(
     allow_new: bool,
 ) -> eyre::Result<()> {
     read_without_timeout(consensus, |tx| {
-        #[cfg(test)]
-        note_full_consensus_scan(tx);
+        #[cfg(any(test, feature = "test-utils"))]
+        note_full_consensus_scan(consensus);
         validate_consensus_rows_in_tx(tx, check_data, allow_new)
     })
 }
@@ -800,36 +800,35 @@ fn pause_full_scan_for_test() {
     }
 }
 
-#[cfg(test)]
+/// Keyed by the database directory. A later open of the same directory, and
+/// every transaction on one open, share the count.
+#[cfg(any(test, feature = "test-utils"))]
 static FULL_CONSENSUS_SCANS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, u64>>,
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(test)]
-fn consensus_scan_key(db: &DatabaseEnv) -> usize {
+#[cfg(any(test, feature = "test-utils"))]
+fn note_full_consensus_scan(db: &DatabaseEnv) {
     use reth_db::Database as _;
 
-    let tx = db.tx().expect("scan counter transaction");
-    tx.inner().env().with_raw_env_ptr(|ptr| ptr as usize)
-}
-
-#[cfg(test)]
-fn note_full_consensus_scan(tx: &<DatabaseEnv as crate::reth_db::Database>::TX) {
-    let key = tx.inner().env().with_raw_env_ptr(|ptr| ptr as usize);
     let mut counts = FULL_CONSENSUS_SCANS.lock().expect("scan count");
-    *counts.entry(key).or_insert(0) += 1;
+    *counts.entry(db.path()).or_insert(0) += 1;
 }
 
-#[cfg(test)]
-pub(crate) fn reset_full_consensus_scans(db: &DatabaseEnv) {
+#[cfg(any(test, feature = "test-utils"))]
+pub fn reset_full_consensus_scans(db: &DatabaseEnv) {
+    use reth_db::Database as _;
+
     let mut counts = FULL_CONSENSUS_SCANS.lock().expect("scan count");
-    counts.insert(consensus_scan_key(db), 0);
+    counts.insert(db.path(), 0);
 }
 
-#[cfg(test)]
-pub(crate) fn full_consensus_scans(db: &DatabaseEnv) -> u64 {
+#[cfg(any(test, feature = "test-utils"))]
+pub fn full_consensus_scans(db: &DatabaseEnv) -> u64 {
+    use reth_db::Database as _;
+
     let counts = FULL_CONSENSUS_SCANS.lock().expect("scan count");
-    counts.get(&consensus_scan_key(db)).copied().unwrap_or(0)
+    counts.get(&db.path()).copied().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -883,12 +882,43 @@ fn check_tagged_row(
     decode_and_bind(bytes, key).map_err(|reason| reject_stored_row(table, key, reason))
 }
 
+/// A chunk row is present when its key exists. The payload is not decoded.
+pub(crate) trait PoaChunkProbe {
+    fn poa_chunk_row_exists(&self, hash: H256) -> eyre::Result<bool>;
+}
+
+impl PoaChunkProbe for <DatabaseEnv as crate::reth_db::Database>::TX {
+    fn poa_chunk_row_exists(&self, hash: H256) -> eyre::Result<bool> {
+        use crate::tables::IrysPoAChunks;
+        use reth_db::mdbx::Error as MdbxError;
+        use reth_db::table::{Encode, Table as _};
+
+        let table = match self
+            .inner()
+            .open_db(Some(<IrysPoAChunks as reth_db::table::Table>::NAME))
+        {
+            Ok(db) => db,
+            Err(MdbxError::NotFound) => return Ok(false),
+            Err(err) => return Err(eyre::eyre!("open IrysPoAChunks: {err}")),
+        };
+        let mut cursor = self
+            .inner()
+            .cursor(table.dbi())
+            .map_err(|err| eyre::eyre!("IrysPoAChunks cursor: {err}"))?;
+        let key = hash.encode();
+        match cursor.set::<()>(key.as_ref()) {
+            Ok(value) => Ok(value.is_some()),
+            Err(MdbxError::NotFound) => Ok(false),
+            Err(err) => Err(eyre::eyre!("IrysPoAChunks lookup: {err}")),
+        }
+    }
+}
+
 fn check_block_bytes<TX>(tx: &TX, hash: H256, bytes: &[u8], allow_new: bool) -> eyre::Result<()>
 where
-    TX: reth_db::transaction::DbTx,
+    TX: reth_db::transaction::DbTx + PoaChunkProbe,
 {
     use crate::compact_row::{bind_block, decode_block};
-    use crate::tables::IrysPoAChunks;
     use irys_types::VersionDiscriminant as _;
 
     if !allow_new && storage_tag_is_new(bytes) {
@@ -905,10 +935,7 @@ where
     // A version 2 data header stores its chunk in a separate row. A
     // version 2 capacity header has no chunk. Version 1 keeps the chunk
     // inside the header.
-    if header.version() >= 2
-        && header.poa_chunk_required()
-        && tx.get::<IrysPoAChunks>(hash)?.is_none()
-    {
+    if header.version() >= 2 && header.poa_chunk_required() && !tx.poa_chunk_row_exists(hash)? {
         return Err(reject_stored_row(
             "IrysPoAChunks",
             hash,
@@ -947,7 +974,7 @@ pub(crate) fn check_requested_header_rows<TX>(
     tx_ids: &[H256],
 ) -> eyre::Result<()>
 where
-    TX: reth_db::transaction::DbTx,
+    TX: reth_db::transaction::DbTx + PoaChunkProbe,
 {
     use crate::tables::{IrysBlockHeaders, IrysDataTxHeaders};
     use reth_db_api::tables::{RawKey, RawTable};
@@ -975,7 +1002,7 @@ pub(crate) fn validate_consensus_rows_in_tx<TX>(
     allow_new: bool,
 ) -> eyre::Result<()>
 where
-    TX: reth_db::transaction::DbTx,
+    TX: reth_db::transaction::DbTx + PoaChunkProbe,
 {
     use crate::tables::{IrysBlockHeaders, IrysCommitments, IrysDataTxHeaders};
     use reth_db::cursor::DbCursorRO as _;

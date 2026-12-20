@@ -238,11 +238,8 @@ pub(crate) fn open_irys_db(
     config: &NodeConfig,
     access: DatabaseEnvKind,
 ) -> eyre::Result<irys_database::DatabaseProvider> {
-    use irys_database::DatabaseProvider;
-    use irys_storage::irys_consensus_data_db::{
-        open_or_create_irys_cache_data_db_with_args,
-        open_or_create_irys_consensus_data_db_with_args,
-    };
+    use irys_database::tables::{CacheTables, ConsensusTables};
+    use irys_database::{DatabaseProvider, open_or_create_db};
 
     let db_path = config.irys_consensus_data_dir();
     let cache_path = config.irys_cache_data_dir();
@@ -258,12 +255,15 @@ pub(crate) fn open_irys_db(
                 irys_database::consensus_db_args(&config.database)?,
                 irys_database::cache_db_args(&config.database)?,
             )?;
-            let db = open_or_create_irys_consensus_data_db_with_args(
+            // The pair was checked above. These opens must not scan the tables again.
+            let db = open_or_create_db(
                 &db_path,
+                ConsensusTables::ALL,
                 irys_database::consensus_db_args(&config.database)?,
             )?;
-            let cache = open_or_create_irys_cache_data_db_with_args(
+            let cache = open_or_create_db(
                 &cache_path,
+                CacheTables::ALL,
                 irys_database::cache_db_args(&config.database)?,
             )?;
             irys_database::migration::ensure_db_version_compatible(&db, &cache)?;

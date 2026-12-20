@@ -38,6 +38,8 @@ use irys_config::submodules::StorageSubmodulesConfig;
 use irys_database::DatabaseProvider;
 use irys_database::database;
 use irys_database::db::{IrysDatabaseExt as _, RethDbWrapper};
+use irys_database::open_or_create_db;
+use irys_database::tables::{CacheTables, ConsensusTables};
 use irys_domain::chain_sync_state::ChainSyncState;
 use irys_domain::forkchoice_markers::ForkChoiceMarkers;
 use irys_domain::{
@@ -57,9 +59,6 @@ use irys_reth_node_bridge::IrysRethNodeAdapter;
 use irys_reth_node_bridge::node::{NodeProvider, RethNode, RethNodeHandle};
 pub use irys_reth_node_bridge::node::{RethNodeAddOns, RethNodeProvider};
 use irys_reward_curve::HalvingCurve;
-use irys_storage::irys_consensus_data_db::{
-    open_or_create_irys_cache_data_db_with_args, open_or_create_irys_consensus_data_db_with_args,
-};
 use irys_types::BlockHash;
 use irys_types::ToBase58 as _;
 use irys_types::chainspec::irys_chain_spec;
@@ -3049,13 +3048,17 @@ fn init_irys_db(node_config: &NodeConfig) -> Result<DatabaseProvider, eyre::Erro
         irys_database::consensus_db_args(&node_config.database)?,
         irys_database::cache_db_args(&node_config.database)?,
     )?;
-    let consensus = open_or_create_irys_consensus_data_db_with_args(
+    // The pair was checked above. These opens must not scan the tables again.
+    // Callers that do not check a pair still use the storage openers.
+    let consensus = open_or_create_db(
         node_config.irys_consensus_data_dir(),
+        ConsensusTables::ALL,
         // Args (incl. the test geometry cap) derived from the node's DatabaseConfig.
         irys_database::consensus_db_args(&node_config.database)?,
     )?;
-    let cache = open_or_create_irys_cache_data_db_with_args(
+    let cache = open_or_create_db(
         node_config.irys_cache_data_dir(),
+        CacheTables::ALL,
         // Cache env: `cache_sync_mode` plus the same geometry cap.
         irys_database::cache_db_args(&node_config.database)?,
     )?;
@@ -3571,6 +3574,48 @@ mod tests {
             is_wanna_recovery(&err),
             "expected MDBX recovery, got {err:?}"
         );
+    }
+
+    #[test]
+    fn existing_v8_pair_scans_consensus_twice() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::open_or_create_db;
+        use irys_database::tables::{CacheTables, ConsensusTables};
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::DatabaseVersion;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            irys_database::consensus_db_args(&config.database).expect("consensus args"),
+        )
+        .expect("open consensus");
+        let cache = open_or_create_db(
+            config.irys_cache_data_dir(),
+            CacheTables::ALL,
+            irys_database::cache_db_args(&config.database).expect("cache args"),
+        )
+        .expect("open cache");
+        consensus
+            .update_eyre(|tx| {
+                irys_database::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .expect("stamp consensus V8");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .expect("stamp cache V8");
+        irys_database::migration::reset_full_consensus_scans(&consensus);
+        drop(cache);
+        drop(consensus);
+
+        let db = super::init_irys_db(&config).expect("open an existing V8 pair");
+        assert_eq!(irys_database::migration::full_consensus_scans(&db), 2);
     }
 
     #[test]
