@@ -1613,14 +1613,24 @@ impl ChunkIngressServiceInner {
             }
             // Nothing holds the bytes yet: writes are paused, or another
             // write occupies the placement and may yet fail. No cache row
-            // holds the body either. The sender should send it again later;
-            // this is not a fault of the sender.
+            // holds the body either. Park a sent body so the header can
+            // drain it. The sender should send it again later; this is not
+            // a fault of the sender. The replay key stays clear.
             ModuleWriteOutcome::Paused | ModuleWriteOutcome::InFlight => {
+                if source == ChunkIngressSource::Sent {
+                    self.park_placed_chunk_best_effort(data_commitment, chunk, role)
+                        .await;
+                }
                 return Err(AdvisoryChunkIngressError::Overloaded.into());
             }
             // No cache row holds the body, so data sync cannot fill the skipped
             // module from it. Keep the writes that landed; the caller retries.
+            // Park a sent body for the same reason as a paused write.
             ModuleWriteOutcome::PartialWrite => {
+                if source == ChunkIngressSource::Sent {
+                    self.park_placed_chunk_best_effort(data_commitment, chunk, role)
+                        .await;
+                }
                 return Err(AdvisoryChunkIngressError::PartialWrite.into());
             }
             // The placements already hold the chunk as Data. Do not count it
@@ -6201,6 +6211,90 @@ mod tests {
             !key_after_enqueue,
             "a queued write is not a stored copy, so it must not save the replay key"
         );
+        Ok(())
+    }
+
+    /// The module is at its pending-memory ceiling and the pending map still
+    /// has room. The sent body parks. The header's drain commits that body.
+    #[tokio::test]
+    async fn full_module_parks_a_sent_body_until_the_header_drains_it() -> eyre::Result<()> {
+        use irys_database::cached_chunk_by_chunk_offset;
+        use irys_domain::StorageModulesReadGuard;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-full-module-park")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let mut node_config = inner.config.node_config.clone();
+        node_config.storage.max_pending_write_bytes = Some(1);
+        inner.config = irys_types::Config::new(node_config, inner.config.peer_id());
+
+        let first = valid_single_chunk(vec![1; 32]);
+        let second = valid_single_chunk(vec![2; 32]);
+        let module = indexed_module(&inner.config, &[&first, &second]);
+        inner.storage_modules_guard = StorageModulesReadGuard::new(Arc::new(
+            std::sync::RwLock::new(vec![Arc::clone(&module)]),
+        ));
+        enqueue_chunk_to_assigned_modules(&[Arc::clone(&module)], &first)?;
+        assert!(
+            module.pending_write_bytes() >= module.pending_memory_ceiling_bytes(),
+            "the first body fills the pending-memory ceiling"
+        );
+
+        let chunk_key = second.chunk_key(&inner.config.data_tree_geometry());
+        let commitment = second.data_commitment(&inner.config.data_tree_geometry());
+        assert_eq!(
+            module.partition_offsets_for_commitment_chunk(commitment, second.tx_offset)?,
+            Some(vec![irys_types::PartitionChunkOffset::from(1)]),
+            "the second chunk has a local placement"
+        );
+        let error = inner
+            .handle_chunk_ingress_message(
+                second.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Enqueue,
+            )
+            .await
+            .expect_err("a full module does not accept the body");
+        assert!(
+            matches!(
+                error,
+                ChunkIngressError::Advisory(AdvisoryChunkIngressError::Overloaded)
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            inner
+                .pending_chunks
+                .read()
+                .await
+                .get(&commitment)
+                .and_then(|chunks| chunks.peek(&second.tx_offset))
+                .map(|parked| parked.bytes.clone()),
+            Some(second.bytes.clone()),
+            "the sent body is parked while the module is full"
+        );
+        assert!(
+            !inner.recent_placed_chunks.read().await.contains(&chunk_key),
+            "an incomplete module write must not save the replay key"
+        );
+
+        inner.chunk_data_writer = super::super::chunk_data_writer::ChunkDataWriter::spawn(
+            inner.irys_db.clone(),
+            inner.config.irys_signer().address(),
+            inner.config.data_tree_geometry(),
+            8,
+            &tokio::runtime::Handle::current(),
+        );
+        insert_cached_data_root(&inner.irys_db, second.data_root.0, second.data_size);
+        inner.process_pending_chunks_for_root(commitment).await;
+        inner.irys_db.view_cache_eyre(|tx| {
+            let (_, cached) = cached_chunk_by_chunk_offset(tx, commitment, TxChunkOffset::from(0))?
+                .expect("the drain commits the parked body");
+            assert_eq!(cached.chunk, Some(second.bytes.clone()));
+            Ok(())
+        })?;
         Ok(())
     }
 
