@@ -50,6 +50,30 @@ const FAILED_HEADER_FETCH_CAPACITY: u64 = 10_000;
 /// Header fetches for pushed bodies above this number wait for a permit.
 const MAX_CONCURRENT_HEADER_FETCHES: usize = 16;
 
+/// Unknown and repeated data ledger ids are rejected before a body pull.
+/// The check reads ledger ids only. Transaction id lists stay in the header.
+fn data_ledger_ids_are_known(header: &IrysBlockHeader) -> eyre::Result<()> {
+    let mut seen = Vec::with_capacity(header.data_ledgers.len());
+    for ledger in &header.data_ledgers {
+        let id = irys_types::DataLedger::try_from(ledger.ledger_id).map_err(|_| {
+            eyre::eyre!(
+                "Malformed block {:?}: unknown data ledger id {}",
+                header.block_hash,
+                ledger.ledger_id
+            )
+        })?;
+        if seen.contains(&ledger.ledger_id) {
+            eyre::bail!(
+                "Malformed block {:?}: duplicate {:?} data ledger",
+                header.block_hash,
+                id,
+            );
+        }
+        seen.push(ledger.ledger_id);
+    }
+    Ok(())
+}
+
 /// The chunk an announcement names: its commitment and chunk index.
 fn announced_chunk_key(
     claim: &crate::wire_types::ChunkAnnouncement,
@@ -1038,7 +1062,9 @@ where
 
         // The body pull reads the header's data ledgers, so a header with an
         // unknown or repeated ledger id is rejected before any pull starts.
-        if let Err(err) = block_header.get_data_ledger_tx_ids() {
+        // Ledger ids are read by reference. Transaction id lists are not copied
+        // before the version 2 admission bounds.
+        if let Err(err) = data_ledger_ids_are_known(&block_header) {
             warn!(
                 "Node: {}: Block {} has invalid data ledgers: {}",
                 self.gossip_client.mining_address, block_header.block_hash, err
