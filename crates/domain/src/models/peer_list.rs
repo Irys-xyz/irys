@@ -322,6 +322,12 @@ impl PeerList {
             .expect("between-snapshot hook") = Some(Box::new(hook));
     }
 
+    /// `true` when `peer_id` is staged for deletion on the next flush.
+    #[cfg(feature = "test-utils")]
+    pub fn test_has_pending_db_removal(&self, peer_id: &IrysPeerId) -> bool {
+        self.read().pending_db_removals.contains(peer_id)
+    }
+
     /// `true` when `try_write` is [`std::sync::TryLockError::WouldBlock`].
     /// A poisoned lock panics. A free lock drops the guard and returns `false`.
     #[cfg(feature = "test-utils")]

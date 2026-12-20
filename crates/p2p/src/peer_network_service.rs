@@ -1944,6 +1944,10 @@ mod tests {
             !peer_list.persistable_peers().contains_key(&returned_id),
             "the peer is not persistent before the score threshold"
         );
+        assert!(
+            peer_list.test_has_pending_db_removal(&returned_id),
+            "the round trip stages the returned id for deletion"
+        );
 
         for _ in 0..40 {
             if peer_list.persistable_peers().contains_key(&returned_id) {
@@ -1954,6 +1958,10 @@ mod tests {
         assert!(
             peer_list.persistable_peers().contains_key(&returned_id),
             "score promotion moves the peer into the persistent cache"
+        );
+        assert!(
+            !peer_list.test_has_pending_db_removal(&returned_id),
+            "score promotion clears the staged delete before flush"
         );
 
         harness.inner.flush().await.expect("flush after promotion");
