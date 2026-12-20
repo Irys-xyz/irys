@@ -6155,6 +6155,11 @@ mod tests {
                 absent.wait_for_registration_pause(Duration::from_secs(5)),
                 "{writes:?}: registration must reach DuringCommit before scan"
             );
+            let held_snapshot = absent.assignment_snapshot();
+            assert!(
+                !held_snapshot.placement_quiescent(),
+                "{writes:?}: registration must be active before scan"
+            );
 
             // After ingress observes A (absent), let A publish the row and pause
             // before its exit guard drops so the generation stays unchanged while
@@ -6194,12 +6199,21 @@ mod tests {
                 !inner.recent_placed_chunks.read().await.contains(&chunk_key),
                 "{writes:?}: must not install replay key while registration is in progress"
             );
+            assert_eq!(
+                absent.assignment_snapshot(),
+                held_snapshot,
+                "{writes:?}: registration must still be held at the same generation after ingress returns"
+            );
 
             // Release the held registration, pack A, and verify resend covers both.
             absent.release_registration_pause();
             reg_thread
                 .join()
                 .expect("registration thread must not panic")?;
+            assert!(
+                absent.assignment_snapshot().placement_quiescent(),
+                "{writes:?}: module must be quiescent once registration finishes"
+            );
             if writes == ModuleWritePolicy::Enqueue {
                 entropy.force_sync_pending_chunks()?;
             }
@@ -6251,6 +6265,8 @@ mod tests {
         let reg_thread =
             std::thread::spawn(move || index_sixty_four_byte_upload(&reg_module, data_root));
         assert!(absent.wait_for_registration_pause(Duration::from_secs(5)));
+        let held_snapshot = absent.assignment_snapshot();
+        assert!(!held_snapshot.placement_quiescent());
 
         let absent_hook = Arc::clone(&absent);
         let entropy_hook = Arc::clone(&entropy);
@@ -6288,11 +6304,17 @@ mod tests {
             "{error:?}"
         );
         assert!(!inner.recent_placed_chunks.read().await.contains(&chunk_key));
+        assert_eq!(
+            absent.assignment_snapshot(),
+            held_snapshot,
+            "registration must still be held at the same generation after replay returns"
+        );
 
         absent.release_registration_pause();
         reg_thread
             .join()
             .expect("registration thread must not panic")?;
+        assert!(absent.assignment_snapshot().placement_quiescent());
         absent.pack_with_zeros();
         inner
             .handle_chunk_ingress_message(

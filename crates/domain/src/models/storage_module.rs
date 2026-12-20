@@ -780,6 +780,9 @@ impl<T: Copy + PartialEq> PauseGate<T> {
         while !*release {
             release = self.release_cv.wait(release).unwrap();
         }
+        // Consume the release signal so a second pause armed before this
+        // release cannot be immediately bypassed.
+        *release = false;
     }
 }
 
