@@ -5788,10 +5788,11 @@ pub fn poa_is_valid(
         // is invalid for every target. Reject it first, or a missing header
         // turns an empty path into a node fault. The same holds for the data path.
         // One 40-byte leaf step, then at most 32 sibling steps. The tx count is a u32.
-        const NOTED_STEP: usize = 40;
-        const MAX_NOTED_STEPS: usize = 33;
-        let steps = tx_path.len() / NOTED_STEP;
-        if !tx_path.len().is_multiple_of(NOTED_STEP) || !(1..=MAX_NOTED_STEPS).contains(&steps) {
+        const NOTED_STEP: usize = 32 + size_of::<u64>();
+        if tx_path.is_empty()
+            || !tx_path.len().is_multiple_of(NOTED_STEP)
+            || tx_path.len() > irys_types::max_tx_path_len()
+        {
             return Err(PreValidationError::MerkleProofInvalid(
                 "tx_path length is not 40 bytes times 1 to 33 noted steps".to_owned(),
             ));

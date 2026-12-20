@@ -85,7 +85,7 @@ schema V3, V4, V5, or V6 is refused. A V6 store can still contain prefix_hash
 before the fees. A V3, V4, or V5 store can hold ingress proofs this binary
 rejects. A stamp older than V3 is refused. A read-only open does not migrate.
 --migrate-copy refuses an empty copy and does not create a database.
---prepare writes a populated V7 fixture. A blocks-only copy has no spans for
+--prepare writes a populated V8 fixture. A blocks-only copy has no spans for
 the default run.
   tx-path-derive-bench --prepare /tmp/fixture.copy
   tx-path-derive-bench --db /tmp/fixture.copy/consensus --index /tmp/fixture.copy/submodule-db.copy --samples 30
@@ -998,14 +998,21 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
             path.display()
         );
     }
+    // If consensus is already readable and empty, refuse before preflight so
+    // an empty copy never triggers cache recovery. If the read-only probe
+    // fails (for example `MDBX_WANNA_RECOVERY`), fall through to the shared
+    // pair preflight so recovery can run, then recheck emptiness below before
+    // creating either database.
+    if let Ok(env) = open_consensus_ro(path)
+        && matches!(
+            irys_database::migration::is_consensus_db_empty(&env),
+            Ok(true)
+        )
     {
-        let env = open_consensus_ro(path)?;
-        if irys_database::migration::is_consensus_db_empty(&env)? {
-            eyre::bail!(
-                "refusing to migrate an empty consensus copy at {}: the database has no rows",
-                path.display()
-            );
-        }
+        eyre::bail!(
+            "refusing to migrate an empty consensus copy at {}: the database has no rows",
+            path.display()
+        );
     }
     // Before either environment is opened for write. A newer cache must not
     // be created, or hide a store this binary cannot read. The pair check
@@ -1016,6 +1023,15 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
         DatabaseArguments::irys_default(DbSyncMode::Durable)?.with_exclusive(Some(true)),
         DatabaseArguments::irys_cache(DbSyncMode::Durable)?.with_exclusive(Some(true)),
     )?;
+    {
+        let env = open_consensus_ro(path)?;
+        if irys_database::migration::is_consensus_db_empty(&env)? {
+            eyre::bail!(
+                "refusing to migrate an empty consensus copy at {}: the database has no rows",
+                path.display()
+            );
+        }
+    }
     let cache = open_or_create_db(
         &cache_path,
         CacheTables::ALL,
@@ -2790,5 +2806,161 @@ mod tests {
             Some(&irys_database::migration::DatabaseMigrationError::BlockHeadersWithIngressProofV1)
         );
         assert_eq!(std::fs::read(&cache_file).expect("sentinel"), b"not-a-db");
+    }
+
+    fn leave_unsynced_consensus_copy(path: &std::ffi::OsStr) -> ! {
+        use irys_database::reth_db::Database as _;
+        use irys_database::reth_db::mdbx::{
+            DatabaseArguments, DatabaseFlags, SyncMode, WriteFlags,
+        };
+        use irys_database::reth_db::{DatabaseEnv, DatabaseEnvKind};
+        use irys_database::{IrysDatabaseArgs as _, set_database_schema_version};
+        use irys_types::DatabaseVersion;
+
+        let path = std::path::Path::new(path);
+        let populated = std::env::var_os("IRYS_BENCH_UNSYNCED_POPULATED").is_some();
+        let args = DatabaseArguments::irys_testing()
+            .expect("testing args")
+            .with_sync_mode(Some(SyncMode::UtterlyNoSync))
+            .with_exclusive(Some(false));
+        let env =
+            DatabaseEnv::open(path, DatabaseEnvKind::RW, args).expect("open env to leave unsynced");
+        env.update(|tx| {
+            if populated {
+                set_database_schema_version(tx, DatabaseVersion::V7)?;
+            } else {
+                let db = tx
+                    .inner()
+                    .create_db(Some("IrysBlockHeaders"), DatabaseFlags::empty())
+                    .map_err(|err| eyre::eyre!("create table: {err}"))?;
+                tx.inner()
+                    .put(db.dbi(), b"k", b"v", WriteFlags::empty())
+                    .map_err(|err| eyre::eyre!("put row: {err}"))?;
+                tx.inner()
+                    .del(db.dbi(), b"k", None)
+                    .map_err(|err| eyre::eyre!("delete row: {err}"))?;
+            }
+            Ok::<(), eyre::Report>(())
+        })
+        .expect("commit")
+        .expect("seed unsynced copy");
+        std::fs::write(path.join("left-unsynced"), b"1").expect("marker");
+        std::mem::forget(env);
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        unsafe { _exit(0) }
+    }
+
+    fn spawn_unsynced_consensus_copy(path: &std::path::Path, populated: bool, test_name: &str) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test exe"));
+        cmd.env("IRYS_BENCH_UNSYNCED_PATH", path);
+        if populated {
+            cmd.env("IRYS_BENCH_UNSYNCED_POPULATED", "1");
+        } else {
+            cmd.env_remove("IRYS_BENCH_UNSYNCED_POPULATED");
+        }
+        cmd.args(["--exact", test_name, "--test-threads", "1"]);
+        let output = cmd.output().expect("spawn unsynced child");
+        assert!(
+            output.status.success(),
+            "unsynced child failed: status {} stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            path.join("left-unsynced").is_file(),
+            "child exited before the unsynced commit"
+        );
+    }
+
+    #[test]
+    fn migrate_copy_recovers_populated_unsynced_consensus() {
+        use irys_database::IrysDatabaseArgs as _;
+        use irys_database::open_or_create_db;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::tables::ConsensusTables;
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::DatabaseVersion;
+
+        if let Some(path) = std::env::var_os("IRYS_BENCH_UNSYNCED_PATH") {
+            leave_unsynced_consensus_copy(&path);
+        }
+
+        let root = TempDirBuilder::new().build();
+        let consensus_dir = root.path().join("populated-unsynced.copy");
+        let db = open_or_create_db(
+            &consensus_dir,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("create consensus tables");
+        drop(db);
+
+        spawn_unsynced_consensus_copy(
+            &consensus_dir,
+            true,
+            "tests::migrate_copy_recovers_populated_unsynced_consensus",
+        );
+        assert!(
+            super::open_consensus_ro(&consensus_dir).is_err(),
+            "unsynced populated copy must require recovery before migrate_consensus"
+        );
+
+        super::migrate_consensus(&consensus_dir)
+            .expect("migrate_consensus must recover and migrate a populated unsynced copy");
+        let env = super::open_consensus_ro(&consensus_dir).expect("reopen recovered copy");
+        assert_eq!(
+            super::read_schema(&env).expect("schema"),
+            Some(u32::from(DatabaseVersion::CURRENT)),
+            "recovered V7 copy must be stamped CURRENT"
+        );
+    }
+
+    #[test]
+    fn migrate_copy_refuses_empty_unsynced_consensus_without_creating_cache() {
+        use irys_database::IrysDatabaseArgs as _;
+        use irys_database::open_or_create_db;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::tables::ConsensusTables;
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        if let Some(path) = std::env::var_os("IRYS_BENCH_UNSYNCED_PATH") {
+            leave_unsynced_consensus_copy(&path);
+        }
+
+        let root = TempDirBuilder::new().build();
+        let consensus_dir = root.path().join("blank-unsynced.copy");
+        let db = open_or_create_db(
+            &consensus_dir,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("create consensus tables");
+        drop(db);
+
+        spawn_unsynced_consensus_copy(
+            &consensus_dir,
+            false,
+            "tests::migrate_copy_refuses_empty_unsynced_consensus_without_creating_cache",
+        );
+        assert!(
+            super::open_consensus_ro(&consensus_dir).is_err(),
+            "unsynced empty copy must require recovery before migrate_consensus"
+        );
+
+        let err = super::migrate_consensus(&consensus_dir)
+            .expect_err("an empty recovered copy must still be refused");
+        assert!(err.to_string().contains("empty"), "{err}");
+        assert!(
+            !consensus_dir.join("cache.copy").join("mdbx.dat").exists(),
+            "refusal of an empty recovered copy must not create a cache database"
+        );
+        let env = super::open_consensus_ro(&consensus_dir).expect("reopen recovered empty copy");
+        assert_eq!(
+            super::read_schema(&env).expect("schema"),
+            None,
+            "refusal must not stamp the empty copy"
+        );
     }
 }

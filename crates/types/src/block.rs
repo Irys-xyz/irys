@@ -534,9 +534,10 @@ fn vdf_steps_are_within_global_step(global_step_number: u64, step_count: usize) 
     }
 }
 
-/// A transaction path is 16 bytes plus at most 32 siblings of 32 bytes.
+/// A noted transaction path is one 40-byte leaf step plus at most 32 sibling
+/// steps of 40 bytes (32-byte hash plus 8-byte `u64` note; tx count is a `u32`).
 pub fn max_tx_path_len() -> usize {
-    16 + 32 * 32
+    33 * (32 + size_of::<u64>())
 }
 
 /// Validation rejects a longer transaction path before it reads the path.
@@ -3206,7 +3207,7 @@ mod tests {
         );
     }
 
-    /// A transaction path is 16 bytes plus at most 32 siblings of 32 bytes.
+    /// A noted transaction path is 40 bytes times 1 to 33 steps (1,320 bytes max).
     /// A data path stops at the chunk path of chunk 0 of the largest upload.
     /// The last-step checkpoint list stops at the configured count. One byte
     /// or one checkpoint past that maximum is rejected before the mining hash.
@@ -3217,9 +3218,19 @@ mod tests {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
         let consensus = &config.consensus;
         let max_tx_path = max_tx_path_len();
-        assert_eq!(max_tx_path, 1_040);
+        assert_eq!(max_tx_path, 1_320);
         let max_data_path = irys_data_tree::max_chunk_path_len();
         let checkpoints = consensus.vdf.num_checkpoints_in_vdf_step;
+
+        let tx_depth_26 = signed_v2(&config, |inner| {
+            inner.poa.tx_path = Some(Base64(vec![0_u8; 27 * 40]));
+        });
+        let (admitted, hashed) = mining_hashes_by_admission(&tx_depth_26, consensus);
+        assert!(
+            admitted,
+            "a depth-26 noted transaction path at 1080 bytes must be admitted"
+        );
+        assert_eq!(hashed, 1, "admission hashes the mining fields once");
 
         let tx_exact = signed_v2(&config, |inner| {
             inner.poa.tx_path = Some(Base64(vec![0_u8; max_tx_path]));
@@ -3227,7 +3238,7 @@ mod tests {
         let (admitted, hashed) = mining_hashes_by_admission(&tx_exact, consensus);
         assert!(
             admitted,
-            "a transaction path at 1040 bytes must be admitted"
+            "a transaction path at 1320 bytes must be admitted"
         );
         assert_eq!(hashed, 1, "admission hashes the mining fields once");
 

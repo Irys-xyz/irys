@@ -1128,38 +1128,9 @@ pub fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Res
     })
 }
 
-/// Checks the database schema version on startup.
-/// Migrates a compatible V0, V1, V2, V3, V4, V5, or V6 database to the current version.
-/// Rejects a database version that is newer than the binary.
-/// Does nothing when both versions match.
-///
-/// An unstamped empty consensus database is new.
-/// The function stamps it with `DatabaseVersion::CURRENT`.
-/// A non-empty unstamped consensus database is V0.
-/// A compatible V0 database runs each migration through V8.
-///
-/// The V3→V4 migration moves cache tables from the consensus env to the separate cache env.
-/// The V4→V5 migration clears the data cache tables in the cache env, because from V5 they
-/// are keyed by the `data_commitment`. A V7 or V8 cache already has that layout, so the
-/// older cache steps do not copy, clear, or restamp it. Consensus still before the cache
-/// split cannot be paired with that cache: the old rows live in the consensus env, and
-/// neither a copy nor a skip keeps both layouts. That pair is refused before any write.
-/// A missing cache version stamp after consensus is at CURRENT is acceptable:
-/// the operator may have intentionally deleted the cache database.
-/// A pre-V5 database with any confirmed data transaction is rejected before either environment
-/// is changed because its version 1 data cannot be verified against version 2 commitments.
-/// A V5 or V6 database with any data transaction is rejected for the same reason the stamp
-/// must not move: migration does not rewrite those header bytes, and a V7 stamp would make a
-/// reader use the current decoder on them. A V6 database with no data transaction is stamped
-/// V7 without rewriting header bytes. The V7 to V8 step checks those rows and then
-/// changes only the schema stamp. A new storage tag in a V7 row is refused, and
-/// the stamp stays at V7. A cache below V7 is cleared, including its sweep cursor,
-/// in the same transaction as the V8 cache stamp. A V7 cache keeps its rows and
-/// its sweep cursor. Every stamp below V6, including an unstamped store and V2, is scanned for a
-/// non-empty proof list before any stamp write. V0 and V1 are scanned before the V1→V2
-/// migration decodes block headers. Those stamps share the header layout.
-/// Every ledger is scanned because validators never
-/// enforced the producer rule that only Publish ledgers carry proofs.
+/// Clears pre-V7 data cache rows, ingress cache rows, and the ingress sweep
+/// cursor, then stamps the cache with `DatabaseVersion::CURRENT` in one
+/// transaction.
 fn clear_pre_v7_cache_and_stamp_current<TX>(tx: &TX) -> eyre::Result<()>
 where
     TX: reth_db::transaction::DbTx + reth_db::transaction::DbTxMut,
@@ -1266,11 +1237,17 @@ fn classify_existing_store(
     }
 }
 
-/// Repair an environment that asked for recovery. The open does not create
-/// named tables, so a missing `Metadata` table stays missing.
+/// Repair an environment that asked for recovery. The open and empty write
+/// commit do not create named tables, so a missing `Metadata` table stays
+/// missing, while ensuring `Durable` mode writes a steady meta page before the
+/// follow-up read-only open runs.
 fn recover_existing_store(path: &std::path::Path, args: DatabaseArguments) -> eyre::Result<()> {
+    use reth_db::Database as _;
+    use reth_db::transaction::DbTx as _;
+
     let args = args.with_log_level(None).with_exclusive(Some(false));
     let env = DatabaseEnv::open(path, DatabaseEnvKind::RW, args)?;
+    env.tx_mut()?.commit()?;
     drop(env);
     Ok(())
 }
@@ -1504,6 +1481,39 @@ fn cache_keeps_current_rows(version: Option<u32>) -> bool {
         || version == Some(u32::from(DatabaseVersion::CURRENT))
 }
 
+/// Checks the database schema version on startup.
+/// Migrates a compatible V0, V1, V2, V3, V4, V5, V6, or V7 database to the current version.
+/// Rejects a database version that is newer than the binary.
+/// When both versions already match `DatabaseVersion::CURRENT`, current consensus rows are
+/// still validated (and refused if invalid), and no schema stamps are changed.
+///
+/// An unstamped empty consensus database is new.
+/// The function stamps it with `DatabaseVersion::CURRENT`.
+/// A non-empty unstamped consensus database is V0.
+/// A compatible V0 database runs each migration through V8.
+///
+/// The V3→V4 migration moves cache tables from the consensus env to the separate cache env.
+/// The V4→V5 migration clears the data cache tables in the cache env, because from V5 they
+/// are keyed by the `data_commitment`. A V7 or V8 cache already has that layout, so the
+/// older cache steps do not copy, clear, or restamp it. Consensus still before the cache
+/// split cannot be paired with that cache: the old rows live in the consensus env, and
+/// neither a copy nor a skip keeps both layouts. That pair is refused before any write.
+/// A missing cache version stamp after consensus is at CURRENT is acceptable:
+/// the operator may have intentionally deleted the cache database.
+/// A pre-V5 database with any confirmed data transaction is rejected before either environment
+/// is changed because its version 1 data cannot be verified against version 2 commitments.
+/// A V5 or V6 database with any data transaction is rejected for the same reason the stamp
+/// must not move: migration does not rewrite those header bytes, and a V7 stamp would make a
+/// reader use the current decoder on them. A V6 database with no data transaction is stamped
+/// V7 without rewriting header bytes. The V7 to V8 step checks those rows and then
+/// changes only the schema stamp. A new storage tag in a V7 row is refused, and
+/// the stamp stays at V7. A cache below V7 is cleared, including its sweep cursor,
+/// in the same transaction as the V8 cache stamp. A V7 cache keeps its rows and
+/// its sweep cursor. Every stamp below V6, including an unstamped store and V2, is scanned for a
+/// non-empty proof list before any stamp write. V0 and V1 are scanned before the V1→V2
+/// migration decodes block headers. Those stamps share the header layout.
+/// Every ledger is scanned because validators never
+/// enforced the producer rule that only Publish ledgers carry proofs.
 pub fn ensure_db_version_compatible(
     consensus: &DatabaseEnv,
     cache: &DatabaseEnv,
