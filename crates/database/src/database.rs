@@ -20,6 +20,7 @@ use crate::db::{IrysDatabaseExt as _, IrysDupCursorExt};
 use crate::metadata::MetadataKey;
 use crate::reth_ext::IrysRethDatabaseEnvMetricsExt as _;
 use crate::scoped_tx::{Cache, ScopedTxMut};
+use irys_types::VersionDiscriminant as _;
 use irys_types::data_tree::{Geometry, chunk_key, verify_data_chunk};
 use irys_types::ingress::CachedIngressProof;
 use irys_types::irys::IrysSigner;
@@ -893,6 +894,12 @@ pub fn block_header_by_hash<T: DbTx>(
         && b.poa_chunk_required()
     {
         b.poa.chunk = tx.get::<IrysPoAChunks>(*block_hash)?.map(Into::into);
+        if b.poa.chunk.is_none() && b.version() >= 2 {
+            eyre::bail!(
+                "poa chunk not present when reading the header {}",
+                block_hash
+            );
+        }
         if b.poa.chunk.is_none() && b.height != 0 {
             tracing::error!(block.hash = ?b.block_hash, height = b.height,  target = "db::block_header", "poa chunk not present when reading the header");
         }
@@ -3275,10 +3282,15 @@ mod tests {
             db.view_eyre(|tx| Ok(tx.get::<IrysPoAChunks>(missing.block_hash)?))?
                 .is_none()
         );
-        let missing_read = db
-            .view_eyre(|tx| block_header_by_hash(tx, &missing.block_hash, true))?
-            .expect("header with a missing data chunk");
-        assert!(missing_read.poa.chunk.is_none());
+        let missing_read = db.view_eyre(|tx| block_header_by_hash(tx, &missing.block_hash, true));
+        assert!(
+            missing_read.is_err(),
+            "a full version 2 data read needs the chunk row, got {missing_read:?}"
+        );
+        let missing_stripped = db
+            .view_eyre(|tx| block_header_by_hash(tx, &missing.block_hash, false))?
+            .expect("stripped data header");
+        assert!(missing_stripped.poa.chunk.is_none());
 
         let mut v1 = IrysBlockHeader::new_mock_header();
         let v1_chunk = v1.poa.chunk.clone();
@@ -3290,6 +3302,15 @@ mod tests {
             .view_eyre(|tx| block_header_by_hash(tx, &v1.block_hash, true))?
             .expect("version 1 header");
         assert_eq!(v1_read.poa.chunk, v1_chunk);
+        let mut v1_missing = IrysBlockHeader::new_mock_header();
+        v1_missing.poa.chunk = None;
+        v1_missing.block_hash = H256::repeat_byte(5);
+        v1_missing.height = 7;
+        db.update_eyre(|tx| insert_block_header(tx, &v1_missing))?;
+        let v1_missing_read = db
+            .view_eyre(|tx| block_header_by_hash(tx, &v1_missing.block_hash, true))?
+            .expect("version 1 still returns a header when the chunk row is absent");
+        assert!(v1_missing_read.poa.chunk.is_none());
 
         drop(db);
         let db = open();
@@ -3301,6 +3322,12 @@ mod tests {
             .view_eyre(|tx| block_header_by_hash(tx, &v1.block_hash, true))?
             .expect("reloaded version 1 header");
         assert_eq!(v1_reloaded.poa.chunk, v1_chunk);
+        let missing_reloaded =
+            db.view_eyre(|tx| block_header_by_hash(tx, &missing.block_hash, true));
+        assert!(
+            missing_reloaded.is_err(),
+            "a restart keeps the full data read in error, got {missing_reloaded:?}"
+        );
         Ok(())
     }
 

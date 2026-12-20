@@ -20,6 +20,7 @@ use irys_domain::{
     create_commitment_snapshot_for_block, create_epoch_snapshot_for_block,
     forkchoice_markers::ForkChoiceMarkers,
 };
+use irys_types::VersionDiscriminant as _;
 use irys_types::{
     BlockHash, Config, H256, IrysAddress, IrysBlockHeader, SealedBlock, SendTraced as _,
     SystemLedger, TokioServiceHandle, Traced, block_production::Seed,
@@ -2222,6 +2223,16 @@ pub fn get_block_header(
     let guard = block_tree.read();
     if let Some(block) = guard.get_block(&block_hash) {
         let mut block = block.clone();
+        if include_chunk
+            && block.version() >= 2
+            && block.poa_chunk_required()
+            && block.poa.chunk.is_none()
+        {
+            eyre::bail!(
+                "poa chunk not present when reading the header {}",
+                block_hash
+            );
+        }
         if !include_chunk {
             block.poa.chunk = None;
         }
@@ -2241,6 +2252,92 @@ mod tests {
     use irys_types::BlockTransactions;
     use rstest::rstest;
     use std::sync::Mutex;
+
+    /// `/block/{tag}/full` reads with the chunk. A version 2 data header whose
+    /// chunk row is gone is an error in memory and after the database reopens.
+    /// A stripped read, a capacity read, and a version 1 read stay valid.
+    #[test]
+    fn full_v2_data_read_errors_when_the_chunk_is_absent() -> eyre::Result<()> {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::insert_block_header;
+        use irys_domain::{BlockTree, BlockTreeReadGuard};
+        use irys_testing_utils::{IrysBlockHeaderTestExt as _, utils::TempDirBuilder};
+        use irys_types::{Base64, ConsensusConfig, DataLedger, IrysBlockHeaderV1};
+        use std::sync::{Arc, RwLock};
+
+        let tmp = TempDirBuilder::new().build();
+        let open = || {
+            DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
+                .expect("open temp database")
+        };
+
+        let mut in_memory = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        in_memory.poa.chunk = None;
+        in_memory.poa.ledger_id = Some(DataLedger::Publish.into());
+        in_memory.poa.tx_path = Some(Base64(vec![1; 16]));
+        in_memory.poa.data_path = Some(Base64(vec![2; 16]));
+        in_memory.height = 0;
+        in_memory.test_sign();
+        let in_memory_hash = in_memory.block_hash;
+        let tree = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &in_memory,
+            ConsensusConfig::testing(),
+        ))));
+
+        let mut stored = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        stored.poa.chunk = None;
+        stored.poa.ledger_id = Some(DataLedger::Publish.into());
+        stored.poa.tx_path = Some(Base64(vec![3; 16]));
+        stored.poa.data_path = Some(Base64(vec![4; 16]));
+        stored.block_hash = H256::repeat_byte(9);
+        stored.height = 4;
+        let mut capacity = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        capacity.poa.chunk = None;
+        capacity.poa.tx_path = None;
+        capacity.poa.data_path = None;
+        capacity.poa.ledger_id = None;
+        capacity.block_hash = H256::repeat_byte(8);
+        capacity.height = 3;
+        let mut v1 = IrysBlockHeader::new_mock_header();
+        v1.poa.chunk = None;
+        v1.block_hash = H256::repeat_byte(7);
+        v1.height = 2;
+
+        {
+            let db = open();
+            db.update_eyre(|tx| {
+                insert_block_header(tx, &stored)?;
+                insert_block_header(tx, &capacity)?;
+                insert_block_header(tx, &v1)?;
+                Ok(())
+            })?;
+        }
+        let db = open();
+
+        let full_memory = get_block_header(&tree, &db, in_memory_hash, true);
+        assert!(
+            full_memory.is_err(),
+            "the full route must not return an in-memory data header with no chunk: {full_memory:?}"
+        );
+        let stripped = get_block_header(&tree, &db, in_memory_hash, false)?.expect("stripped");
+        assert!(stripped.poa.chunk.is_none());
+
+        let full_stored = get_block_header(&tree, &db, stored.block_hash, true);
+        assert!(
+            full_stored.is_err(),
+            "the full route must not return a stored data header with no chunk row: {full_stored:?}"
+        );
+        let stored_stripped =
+            get_block_header(&tree, &db, stored.block_hash, false)?.expect("stored stripped");
+        assert!(stored_stripped.poa.chunk.is_none());
+
+        let capacity_read =
+            get_block_header(&tree, &db, capacity.block_hash, true)?.expect("capacity");
+        assert!(capacity_read.poa.chunk.is_none());
+        let v1_read = get_block_header(&tree, &db, v1.block_hash, true)?.expect("version 1");
+        assert!(v1_read.poa.chunk.is_none());
+        Ok(())
+    }
 
     /// A consensus-rejection error must convert to `ValidationResult::Invalid`.
     #[test]
