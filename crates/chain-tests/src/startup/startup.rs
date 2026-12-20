@@ -221,6 +221,118 @@ async fn slow_heavy_test_cold_restart_resumes_chain_and_reth_from_block_index() 
     Ok(())
 }
 
+fn write_data_header_without_chunk<TX>(tx: &TX, hash: irys_types::H256) -> eyre::Result<()>
+where
+    TX: irys_database::reth_db::transaction::DbTx + irys_database::reth_db::transaction::DbTxMut,
+{
+    use irys_types::Base64;
+
+    let mut header = irys_database::block_header_by_hash(tx, &hash, false)?
+        .ok_or_else(|| eyre::eyre!("header {hash} is missing"))?;
+    header.poa.ledger_id = Some(irys_types::DataLedger::Publish.into());
+    header.poa.tx_path = Some(Base64(vec![1; 16]));
+    header.poa.data_path = Some(Base64(vec![2; 16]));
+    header.poa.chunk = None;
+    tx.delete::<irys_database::tables::IrysPoAChunks>(hash, None)?;
+    irys_database::insert_block_header(tx, &header)?;
+    Ok(())
+}
+
+/// A version 2 data header with no chunk row is an error on the full block route
+/// when that block is below the restore floor. The same row above the floor
+/// makes restore return the height and the hash.
+#[test_log::test(tokio::test)]
+async fn missing_chunk_row_fails_restore_and_the_full_block_route() -> eyre::Result<()> {
+    use irys_domain::forkchoice_markers::{restore_cache_floor, stored_finalized_height};
+
+    let temp_dir = TempDirBuilder::new().build();
+    let test_dir = temp_dir.path().to_path_buf();
+    let config = NodeConfig::testing().with_consensus(|consensus| {
+        consensus.block_migration_depth = 2;
+        consensus.block_tree_depth = 6;
+        consensus.epoch.num_blocks_in_epoch = 100;
+    });
+    let mut node = IrysNodeTest::new_genesis(config.clone());
+    node.cfg.base_directory = test_dir.clone();
+    let ctx = node.start().await;
+    ctx.mine_blocks(10).await?;
+
+    let (latest, floor, below, above) = {
+        let index = ctx.node_ctx.block_index_guard.read();
+        let latest = index.latest_height();
+        let floor = restore_cache_floor(
+            latest,
+            config.consensus_config().block_tree_depth,
+            u64::from(config.consensus_config().block_migration_depth),
+            stored_finalized_height(&ctx.node_ctx.db)?,
+        );
+        assert!(floor > 0, "floor {floor} latest {latest}");
+        assert!(floor < latest, "floor {floor} latest {latest}");
+        let below = index
+            .get_item(floor - 1)
+            .expect("block below the floor")
+            .block_hash;
+        let above = index
+            .get_item(floor + 1)
+            .expect("block after the floor")
+            .block_hash;
+        (latest, floor, below, above)
+    };
+    {
+        use irys_database::db::IrysDatabaseExt as _;
+        ctx.node_ctx
+            .db
+            .update_eyre(|tx| write_data_header_without_chunk(tx, below))?;
+    }
+    let http_url = format!(
+        "http://127.0.0.1:{}",
+        ctx.node_ctx.config.node_config.http.bind_port
+    );
+    let client = reqwest::Client::new();
+    let full = client
+        .get(format!("{http_url}/v1/block/{}/full", floor - 1))
+        .send()
+        .await?;
+    assert_ne!(full.status(), reqwest::StatusCode::OK, "{full:?}");
+    let plain = client
+        .get(format!("{http_url}/v1/block/{}", floor - 1))
+        .send()
+        .await?;
+    assert_eq!(plain.status(), reqwest::StatusCode::OK, "{plain:?}");
+
+    {
+        use irys_database::db::IrysDatabaseExt as _;
+        ctx.node_ctx
+            .db
+            .update_eyre(|tx| write_data_header_without_chunk(tx, above))?;
+    }
+    let replay = EpochReplayData::query_replay_data(
+        &ctx.node_ctx.db,
+        &ctx.node_ctx.block_index_guard,
+        &ctx.node_ctx.config,
+    )
+    .await?;
+    let error = BlockTree::restore_from_db(
+        ctx.node_ctx.block_index_guard.clone(),
+        replay,
+        ctx.node_ctx.db.clone(),
+        ctx.node_ctx.config.clone(),
+    )
+    .expect_err("a missing chunk after the floor must fail restore");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains(&format!("{}", floor + 1)),
+        "height {} latest {latest} floor {floor}: {text}",
+        floor + 1
+    );
+    assert!(
+        text.contains(&format!("{above}")),
+        "hash {above} latest {latest} floor {floor}: {text}"
+    );
+    ctx.stop().await;
+    Ok(())
+}
+
 /// A peer whose initial sync fails must be stopped before `start` returns the
 /// error. Otherwise its API and gossip servers keep answering requests while the
 /// process tears down the services behind them; on devnet (INC-0004) a peer's

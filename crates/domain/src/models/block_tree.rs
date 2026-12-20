@@ -440,8 +440,12 @@ impl BlockTree {
 
             // note: we need the poa chunk so that it's available in the tree for gossip purposes
             let block = block_header_by_hash(&tx, &block_hash, true)
-                .unwrap()
-                .unwrap();
+                .map_err(|error| {
+                    eyre::eyre!("block header at height {block_height} hash {block_hash}: {error}")
+                })?
+                .ok_or_else(|| {
+                    eyre::eyre!("missing block header at height {block_height} hash {block_hash}")
+                })?;
 
             // Load commitment transactions (from DB during startup)
             let commitment_txs =
