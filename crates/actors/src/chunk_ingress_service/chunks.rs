@@ -483,14 +483,14 @@ fn assignments_still_current(
     modules: &[Arc<StorageModule>],
     snapshots: &[irys_domain::AssignmentSnapshot],
 ) -> bool {
-    // Equality includes the placement generation. [`StorageModule::assignment_unchanged`]
-    // does not: a registration leaves the assignment in place, and this scan
-    // must still see the new index rows.
+    // Equality includes the placement generation, and `placement_quiescent`
+    // rejects scans that started or validated while a registration was active.
+    // [`StorageModule::assignment_unchanged`] ignores both so mining is not
+    // disrupted by registration churn.
     modules.len() == snapshots.len()
-        && modules
-            .iter()
-            .zip(snapshots)
-            .all(|(module, snapshot)| &module.assignment_snapshot() == snapshot)
+        && modules.iter().zip(snapshots).all(|(module, snapshot)| {
+            snapshot.placement_quiescent() && &module.assignment_snapshot() == snapshot
+        })
 }
 
 /// A funded offset is still missing when it was not just accepted and it is
@@ -6107,6 +6107,206 @@ mod tests {
             inner.recent_placed_chunks.read().await.contains(&chunk_key),
             "the replay key is installed only after both copies are covered"
         );
+        Ok(())
+    }
+
+    /// A registration that starts before the scan, publishes new placement rows
+    /// mid-scan, and stays held before its exit guard drops has the same
+    /// placement generation at both ends of the scan. Both write policies and
+    /// read-only replay must reject it until the registration finishes.
+    #[tokio::test]
+    async fn in_progress_registration_spanning_scan_does_not_confirm_one_copy() -> eyre::Result<()>
+    {
+        use irys_domain::{ChunkType, RegistrationPausePoint, StorageModulesReadGuard};
+        use irys_types::PartitionChunkOffset;
+        use std::time::Duration;
+
+        let offset = PartitionChunkOffset::from(1);
+        for writes in [ModuleWritePolicy::Await, ModuleWritePolicy::Enqueue] {
+            let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+                .prefix("ingress-register-in-progress")
+                .build();
+            let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+            let data: Vec<u8> = (0..64_u8).collect();
+            let (data_root, proofs) = data_tree_with_proofs(&data)?;
+            let absent = assigned_module(&inner.config, 0, 0, "hdd0")?;
+            let entropy = placed_module(&inner.config, 1, 0, "hdd1", data_root)?;
+            inner.storage_modules_guard =
+                StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![
+                    Arc::clone(&absent),
+                    Arc::clone(&entropy),
+                ])));
+            let chunk = UnpackedChunk {
+                data_root: DataRoot(data_root),
+                data_size: 64,
+                data_path: proofs[1].clone().into(),
+                bytes: data[32..64].to_vec().into(),
+                tx_offset: TxChunkOffset::from(1),
+            };
+            let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+
+            // Start registration on A and pause it before commit (generation is
+            // already bumped and active_registrations == 1, row not yet published).
+            absent.pause_next_registration_at(RegistrationPausePoint::DuringCommit);
+            let reg_module = Arc::clone(&absent);
+            let reg_thread =
+                std::thread::spawn(move || index_sixty_four_byte_upload(&reg_module, data_root));
+            assert!(
+                absent.wait_for_registration_pause(Duration::from_secs(5)),
+                "{writes:?}: registration must reach DuringCommit before scan"
+            );
+
+            // After ingress observes A (absent), let A publish the row and pause
+            // before its exit guard drops so the generation stays unchanged while
+            // ingress finishes B and validates.
+            let absent_hook = Arc::clone(&absent);
+            let _clear_hook = ClearAfterModuleHook;
+            AFTER_MODULE_OBSERVATION.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    absent_hook.pause_next_registration_at(
+                        RegistrationPausePoint::AfterCommitBeforeFinish,
+                    );
+                    absent_hook.release_registration_pause();
+                    assert!(
+                        absent_hook.wait_for_registration_pause(Duration::from_secs(5)),
+                        "registration must publish rows and hold before exit guard drops"
+                    );
+                }));
+            });
+
+            let error = inner
+                .handle_chunk_ingress_message(
+                    chunk.clone(),
+                    ChunkIngressSource::Sent,
+                    ChunkBroadcastMode::Push,
+                    writes,
+                )
+                .await
+                .expect_err("an in-progress registration spanning the scan must stay retryable");
+            assert!(
+                matches!(
+                    error,
+                    ChunkIngressError::Advisory(AdvisoryChunkIngressError::PartialWrite)
+                ),
+                "{writes:?}: {error:?}"
+            );
+            assert!(
+                !inner.recent_placed_chunks.read().await.contains(&chunk_key),
+                "{writes:?}: must not install replay key while registration is in progress"
+            );
+
+            // Release the held registration, pack A, and verify resend covers both.
+            absent.release_registration_pause();
+            reg_thread
+                .join()
+                .expect("registration thread must not panic")?;
+            if writes == ModuleWritePolicy::Enqueue {
+                entropy.force_sync_pending_chunks()?;
+            }
+            absent.pack_with_zeros();
+            inner
+                .handle_chunk_ingress_message(
+                    chunk,
+                    ChunkIngressSource::Sent,
+                    ChunkBroadcastMode::Push,
+                    writes,
+                )
+                .await
+                .expect("resend fills A once registration finishes and A is packed");
+            absent.force_sync_pending_chunks()?;
+            entropy.force_sync_pending_chunks()?;
+            assert_eq!(absent.get_chunk_type(&offset), Some(ChunkType::Data));
+            assert_eq!(entropy.get_chunk_type(&offset), Some(ChunkType::Data));
+            if writes == ModuleWritePolicy::Await {
+                assert!(inner.recent_placed_chunks.read().await.contains(&chunk_key));
+            }
+        }
+
+        // Read-only replay with an in-progress registration spanning the scan.
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-register-in-progress-replay")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let data: Vec<u8> = (0..64_u8).collect();
+        let (data_root, proofs) = data_tree_with_proofs(&data)?;
+        let absent = assigned_module(&inner.config, 0, 0, "hdd0")?;
+        let entropy = placed_module(&inner.config, 1, 0, "hdd1", data_root)?;
+        inner.storage_modules_guard =
+            StorageModulesReadGuard::new(Arc::new(std::sync::RwLock::new(vec![
+                Arc::clone(&absent),
+                Arc::clone(&entropy),
+            ])));
+        let chunk = UnpackedChunk {
+            data_root: DataRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+        let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+        inner.recent_placed_chunks.write().await.put(chunk_key, ());
+
+        absent.pause_next_registration_at(RegistrationPausePoint::DuringCommit);
+        let reg_module = Arc::clone(&absent);
+        let reg_thread =
+            std::thread::spawn(move || index_sixty_four_byte_upload(&reg_module, data_root));
+        assert!(absent.wait_for_registration_pause(Duration::from_secs(5)));
+
+        let absent_hook = Arc::clone(&absent);
+        let entropy_hook = Arc::clone(&entropy);
+        let bytes = chunk.bytes.0.clone();
+        let _clear_hook = ClearAfterModuleHook;
+        AFTER_MODULE_OBSERVATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                absent_hook
+                    .pause_next_registration_at(RegistrationPausePoint::AfterCommitBeforeFinish);
+                absent_hook.release_registration_pause();
+                assert!(absent_hook.wait_for_registration_pause(Duration::from_secs(5)));
+                assert!(entropy_hook.write_chunk(offset, bytes.clone(), ChunkType::Data));
+                entropy_hook
+                    .force_sync_pending_chunks()
+                    .expect("B's data is visible to the rest of the scan");
+            }));
+        });
+
+        let error = inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect_err("replay must not confirm while registration is in progress");
+        assert!(
+            matches!(
+                error,
+                ChunkIngressError::Advisory(
+                    AdvisoryChunkIngressError::PartialWrite | AdvisoryChunkIngressError::Overloaded
+                )
+            ),
+            "{error:?}"
+        );
+        assert!(!inner.recent_placed_chunks.read().await.contains(&chunk_key));
+
+        absent.release_registration_pause();
+        reg_thread
+            .join()
+            .expect("registration thread must not panic")?;
+        absent.pack_with_zeros();
+        inner
+            .handle_chunk_ingress_message(
+                chunk,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect("resend fills A after registration finishes and A is packed");
+        absent.force_sync_pending_chunks()?;
+        assert_eq!(absent.get_chunk_type(&offset), Some(ChunkType::Data));
+        assert_eq!(entropy.get_chunk_type(&offset), Some(ChunkType::Data));
+        assert!(inner.recent_placed_chunks.read().await.contains(&chunk_key));
         Ok(())
     }
 

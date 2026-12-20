@@ -713,6 +713,9 @@ pub enum RegistrationPausePoint {
     AfterRowsComputed,
     /// The assignment read lock is held. The index transaction has not started.
     DuringCommit,
+    /// Index rows are published, and the assignment read lock is released,
+    /// before the registration exit guard drops.
+    AfterCommitBeforeFinish,
 }
 
 /// One armed pause. `wait_if` clears the point before it waits, so a second
@@ -1007,6 +1010,14 @@ impl ModuleAssignmentState {
     }
 }
 
+/// Placement registration epoch and active-writer count, guarded by a leaf
+/// mutex so a snapshot sees both atomically.
+#[derive(Debug, Default, Clone, Copy)]
+struct PlacementGenerationState {
+    generation: u64,
+    active_registrations: usize,
+}
+
 /// Assignment, assignment generation, partition widths, and the placement
 /// generation at one moment.
 ///
@@ -1014,9 +1025,10 @@ impl ModuleAssignmentState {
 /// [`StorageModule::assignment_unchanged`]. The assignment generation moves
 /// when the offsets no longer hold what this assignment described. The
 /// placement generation moves when a registration starts or finishes, including
-/// a registration that leaves the assignment in place. The widths are
-/// private: a resize changes which ledger offsets those partition offsets
-/// are, and a reader must use the widths it captured.
+/// a registration that leaves the assignment in place, and
+/// [`Self::placement_quiescent`] is `false` while any registration is active.
+/// The widths are private: a resize changes which ledger offsets those
+/// partition offsets are, and a reader must use the widths it captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssignmentSnapshot {
     pub assignment: Option<PartitionAssignment>,
@@ -1024,6 +1036,7 @@ pub struct AssignmentSnapshot {
     partition_chunks: u64,
     canonical_partition_chunks: u64,
     placement_generation: u64,
+    placement_quiescent: bool,
 }
 
 /// A captured slot's ledger range, or why it has none.
@@ -1150,6 +1163,11 @@ impl AssignmentSnapshot {
             .ok_or_else(|| eyre!("chunk offset not in storage module"))?;
         Ok(PartitionChunkOffset(u32::try_from(start)?))
     }
+    /// `true` when no placement registration was active at the moment this
+    /// snapshot was taken.
+    pub const fn placement_quiescent(&self) -> bool {
+        self.placement_quiescent
+    }
 }
 
 /// Maps a logical partition (fixed size) to physical storage across multiple drives
@@ -1160,10 +1178,11 @@ pub struct StorageModule {
     /// Assignment, recorded packing params, and [`ModuleAssignmentState::assignment_generation`].
     /// One lock, so a reader cannot observe a new assignment at an old generation.
     assignment_state: RwLock<ModuleAssignmentState>,
-    /// Bumped when a placement registration starts and when it finishes.
-    /// [`AssignmentSnapshot`] captures it. A registration does not change the
-    /// assignment, so a scan uses this to see the new index rows.
-    placement_generation: AtomicU64,
+    /// Tracks placement registration epoch and active-writer count under a
+    /// leaf lock (never held across I/O, DB, or lane ops). [`AssignmentSnapshot`]
+    /// captures both so a scan rejects both generation changes and in-progress
+    /// registrations.
+    placement_state: Mutex<PlacementGenerationState>,
     /// Genesis hash stamped into v2 params. Set once after open.
     genesis_hash: RwLock<Option<H256>>,
     /// Shared across one index commit. Exclusive from the start of partition
@@ -3228,7 +3247,7 @@ impl StorageModule {
                 assignment_generation: 0,
                 recorded: initial_recorded,
             }),
-            placement_generation: AtomicU64::new(0),
+            placement_state: Mutex::new(PlacementGenerationState::default()),
             genesis_hash: RwLock::new(None),
             index_recovery: RwLock::new(()),
             pending_writes: RwLock::new(PendingWrites::default()),
@@ -3720,12 +3739,17 @@ impl StorageModule {
     /// That does not change the assignment. A scan uses it to see the new rows.
     pub fn assignment_snapshot(&self) -> AssignmentSnapshot {
         let state = self.assignment_state.read().unwrap();
+        let placement = *self
+            .placement_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         AssignmentSnapshot {
             assignment: state.assignment,
             assignment_generation: state.assignment_generation,
             partition_chunks: self.partition_chunks.load(Ordering::Acquire),
             canonical_partition_chunks: self.canonical_partition_chunks.load(Ordering::Acquire),
-            placement_generation: self.placement_generation.load(Ordering::Acquire),
+            placement_generation: placement.generation,
+            placement_quiescent: placement.active_registrations == 0,
         }
     }
 
@@ -9785,17 +9809,30 @@ impl StorageModule {
         ledger: Option<DataLedger>,
         tx_index: Option<u32>,
     ) -> eyre::Result<()> {
-        // Start and finish each move the placement generation. A scan that
-        // captured the old value cannot treat this registration as absent,
-        // including while the commit still holds the assignment read lock.
-        struct FinishPlacementGeneration<'a>(&'a AtomicU64);
+        // Start and finish each move the placement generation and track active
+        // registrations. A scan that starts or validates while a registration
+        // is in progress sees `placement_quiescent == false`, and a scan that
+        // spans a completed registration sees a higher generation.
+        struct FinishPlacementGeneration<'a>(&'a Mutex<PlacementGenerationState>);
         impl Drop for FinishPlacementGeneration<'_> {
             fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::Release);
+                let mut guard = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.active_registrations = guard.active_registrations.saturating_sub(1);
             }
         }
-        self.placement_generation.fetch_add(1, Ordering::AcqRel);
-        let _finish_placement = FinishPlacementGeneration(&self.placement_generation);
+        {
+            let mut guard = self
+                .placement_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.active_registrations += 1;
+        }
+        let _finish_placement = FinishPlacementGeneration(&self.placement_state);
 
         // The caller selected this module, then released the module list.
         // A reassignment can land before this capture. The snapshot then
@@ -9899,6 +9936,9 @@ impl StorageModule {
                 Ok(())
             })?;
         }
+        drop(state);
+        #[cfg(any(test, feature = "test-utils"))]
+        self.wait_if_registration_paused(RegistrationPausePoint::AfterCommitBeforeFinish);
         Ok(())
     }
 
