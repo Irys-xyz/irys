@@ -12,7 +12,9 @@
 
 use eyre::{Context as _, eyre};
 use irys_database::reth_db::{
-    Database as _, DatabaseEnv, DatabaseEnvKind, cursor::DbCursorRO as _, mdbx::DatabaseArguments,
+    Database as _, DatabaseEnv, DatabaseEnvKind,
+    cursor::DbCursorRO as _,
+    mdbx::{DatabaseArguments, MaxReadTransactionDuration},
     transaction::DbTx as _,
 };
 use irys_database::tables::{IrysBlockHeaders, IrysDataTxMetadata, MigratedBlockHashes};
@@ -47,6 +49,7 @@ fn open_ro(db_path: &PathBuf) -> eyre::Result<DatabaseEnv> {
         db_path,
         DatabaseEnvKind::RO,
         DatabaseArguments::new(default_client_version())
+            .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
             .with_log_level(None)
             .with_exclusive(Some(false)),
     )
@@ -95,7 +98,8 @@ fn main() -> eyre::Result<()> {
 
     let env = open_ro(&db_path)?;
     require_inspect_stamp(&env)?;
-    let tx = env.tx().context("begin RO txn")?;
+    let mut tx = env.tx().context("begin RO txn")?;
+    tx.disable_long_read_transaction_safety();
 
     match sub.as_str() {
         "migrated-range" => {

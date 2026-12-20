@@ -1,4 +1,4 @@
-use irys_database::reth_db::mdbx::DatabaseArguments;
+use irys_database::reth_db::mdbx::{DatabaseArguments, MaxReadTransactionDuration};
 use irys_database::{
     commitment_tx_by_txid,
     reth_db::{Database as _, DatabaseEnv},
@@ -36,6 +36,7 @@ fn open_ro(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
         path,
         DatabaseEnvKind::RO,
         DatabaseArguments::new(default_client_version())
+            .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
             .with_log_level(None)
             .with_exclusive(Some(false)),
     )
@@ -49,7 +50,6 @@ fn open_debug_consensus(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
 }
 
 fn open_debug_cache(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
-    use irys_database::db::IrysDatabaseExt as _;
     use irys_database::reth_db::Database as _;
     use irys_types::DatabaseVersion;
 
@@ -59,7 +59,7 @@ fn open_debug_cache(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
     match version {
         Some(version) if version == current => {}
         Some(version) if version == u32::from(DatabaseVersion::V7) => {
-            env.view_eyre(irys_database::migration::validate_v7_cache_rows)?;
+            irys_database::migration::scan_v7_cache_rows(&env)?;
         }
         Some(version) if version > current => {
             eyre::bail!(
@@ -165,17 +165,11 @@ fn _check_db_for_commitments() -> eyre::Result<()> {
 
         // open the Irys database
         let db_path = config.irys_consensus_data_dir();
-
-        Arc::new(DatabaseEnv::open(
-            &db_path,
-            DatabaseEnvKind::RO,
-            irys_database::reth_db::mdbx::DatabaseArguments::new(default_client_version())
-                .with_log_level(None)
-                .with_exclusive(Some(false)),
-        )?)
+        Arc::new(open_debug_consensus(&db_path)?)
     };
 
-    let tx = db.tx()?;
+    let mut tx = db.tx()?;
+    tx.disable_long_read_transaction_safety();
     let mut read_cursor = tx.cursor_read::<irys_database::tables::IrysBlockHeaders>()?;
     let mut walker = read_cursor.walk(None)?;
     while let Some((hash, row)) = walker.next().transpose()? {
@@ -236,6 +230,60 @@ mod tests {
         let mut names = BTreeSet::new();
         walk(root, root, &mut names);
         names
+    }
+
+    #[test]
+    fn delayed_v7_cache_scan_under_a_short_timeout_still_opens() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::MaxReadTransactionDuration;
+        use irys_database::tables::CacheTables;
+        use irys_types::DatabaseVersion;
+        use std::time::{Duration, Instant};
+
+        const TIMEOUT: Duration = Duration::from_millis(200);
+        let root = TempDirBuilder::new().build();
+        let cache_path = root.path().join("cache");
+        let cache = open_or_create_db(
+            &cache_path,
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("create cache");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                Ok(())
+            })
+            .expect("stamp V7");
+        drop(cache);
+
+        let limited = open_or_create_db(
+            &cache_path,
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing()
+                .expect("testing args")
+                .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Set(TIMEOUT))),
+        )
+        .expect("reopen with a short read limit");
+        let limited_scan = limited.view_eyre(|tx| {
+            std::thread::sleep(TIMEOUT + Duration::from_millis(300));
+            irys_database::migration::validate_v7_cache_rows(tx)
+        });
+        assert!(
+            limited_scan.is_err(),
+            "a short read limit must stop a delayed cache scan"
+        );
+        drop(limited);
+
+        irys_database::migration::set_full_scan_delay_for_test(
+            TIMEOUT + Duration::from_millis(300),
+        );
+        let started = Instant::now();
+        super::open_debug_cache(&cache_path).expect("the debug cache open keeps the delayed scan");
+        assert!(
+            started.elapsed() >= TIMEOUT,
+            "the debug scan must run the delayed read"
+        );
     }
 
     #[test]
