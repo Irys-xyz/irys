@@ -2019,7 +2019,14 @@ mod tests {
             .expect("read peer row")
         }
 
-        async fn stage() -> (TestHarness, IrysPeerId, IrysPeerId, SocketAddr, SocketAddr) {
+        async fn stage() -> (
+            TestHarness,
+            irys_testing_utils::tempfile::TempDir,
+            IrysPeerId,
+            IrysPeerId,
+            SocketAddr,
+            SocketAddr,
+        ) {
             let temp_dir = TempDirBuilder::new().build();
             let config = Config::new_with_random_peer_id(NodeConfig::testing());
             let harness = TestHarness::new(temp_dir.path(), config);
@@ -2058,25 +2065,31 @@ mod tests {
                 !peer_list.persistable_peers().contains_key(&old_id),
                 "the returning id is not in the snapshot yet"
             );
-            (harness, old_id, new_id, old_gossip, new_gossip)
+            (harness, temp_dir, old_id, new_id, old_gossip, new_gossip)
         }
 
-        let (before, old_id, new_id, old_gossip, new_gossip) = stage().await;
+        let (before, db_dir, old_id, new_id, old_gossip, new_gossip) = stage().await;
         promote(&before.peer_list(), old_id);
         before.inner.flush().await.expect("flush after promotion");
-        let db = before.inner.state.lock().await.db.clone();
-        assert_eq!(
-            stored_gossip(&db, old_id),
-            Some(new_gossip),
-            "promotion before the snapshot stores the new socket"
-        );
-        assert_eq!(
-            stored_gossip(&db, new_id),
-            Some(old_gossip),
-            "the id that took the socket stays on that socket"
-        );
+        // The harness still owns this environment. Drop it and keep the
+        // directory, then open a new provider on the same path.
+        drop(before);
+        {
+            let (db, _reopen_cache) = open_db(db_dir.path());
+            assert_eq!(
+                stored_gossip(&db, old_id),
+                Some(new_gossip),
+                "promotion before the snapshot stores the new socket"
+            );
+            assert_eq!(
+                stored_gossip(&db, new_id),
+                Some(old_gossip),
+                "the id that took the socket stays on that socket"
+            );
+        }
 
-        let (after, old_id, new_id, old_gossip, _new_gossip) = stage().await;
+        let (after, db_dir, old_id, new_id, old_gossip, _new_gossip) = stage().await;
+        let config = after.config.clone();
         let peer_list = after.peer_list();
         let lock_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed = std::sync::Arc::clone(&lock_held);
@@ -2099,7 +2112,10 @@ mod tests {
             lock_held.load(std::sync::atomic::Ordering::SeqCst),
             "the snapshot write lock must block the promotion"
         );
-        let db = after.inner.state.lock().await.db.clone();
+        // Same as the first half: the live environment must be gone before
+        // a second provider opens this path.
+        drop(after);
+        let (db, _reopen_cache) = open_db(db_dir.path());
         assert_eq!(
             stored_gossip(&db, old_id),
             None,
@@ -2110,7 +2126,7 @@ mod tests {
             Some(old_gossip),
             "the id that took the socket is still stored"
         );
-        let reloaded = build_peer_list(&after.config, &db);
+        let reloaded = build_peer_list(&config, &db);
         assert!(
             reloaded.peer_by_id(&old_id).is_none(),
             "a restart must not load the old socket beside the new id"
