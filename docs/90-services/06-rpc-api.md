@@ -131,8 +131,10 @@ acquires extents through the same route.
 ```
 
 `tx_offset`, `data_root`, and `data_size` are the placement the path opens. `verify_chunk` checks
-`proof` against the commitment of `data_root` and `data_size`. `data_size` is a decimal string so a
-size above 2^53 stays exact.
+`proof` against the commitment of `data_root` and `data_size`. Response fields alone do not
+authenticate placement: consumers must compare the placement with trusted transaction metadata,
+or verify against an independently trusted commitment and expected offset. `data_size` is a
+decimal string so a size above 2^53 stays exact.
 
 `bytes` and `proof` are JSON integer arrays, unlike the `Base64` strings of the public chunk routes — the
 gateway decodes them as raw byte vectors.

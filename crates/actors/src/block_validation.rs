@@ -5567,10 +5567,8 @@ fn reject_malformed_data_path(data_path: &[u8]) -> Result<(), PreValidationError
     if irys_data_tree::is_chunk_path_length(data_path.len()) {
         return Ok(());
     }
-    let max_depth = irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT)
-        .expect("MAX_CHUNK_COUNT is non-zero");
     let min_length = irys_data_tree::CHUNK_ROOT_ITEM_SIZE;
-    let max_length = min_length + max_depth as usize * irys_data_tree::HASH_SIZE;
+    let max_length = irys_data_tree::max_chunk_path_len();
     Err(PreValidationError::MerkleProofInvalid(format!(
         "data path is {} bytes, not {min_length} plus a multiple of {} up to {max_length}",
         data_path.len(),

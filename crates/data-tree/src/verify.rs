@@ -218,9 +218,11 @@ pub fn verify_segment_in_chunk(
 
 /// Open the signer chunk root of one chunk with no chunk bytes (spec §12).
 ///
-/// Every argument but `chunk_index` and `ingress_path` is a field of one signed
-/// ingress proof, or its recovered signer. The commitment is derived here from
-/// `data_root` and `data_size`, so a caller cannot supply another one.
+/// `geometry` comes from a trusted source such as consensus configuration.
+/// Every other argument except `chunk_index` and `ingress_path` is a field of
+/// one signed ingress proof, or its recovered signer. The commitment is derived
+/// here from `geometry`, `data_root`, and `data_size`, so a caller cannot
+/// supply another one.
 ///
 /// The result is what `signer` committed for the chunk. It does not prove that
 /// the signer holds the data. The caller checks the signature, the signer, and

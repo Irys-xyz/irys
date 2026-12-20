@@ -46,7 +46,7 @@ pub use range::{
     chunk_root_range_proof, segment_range_proof_from_chunk_proofs,
     segment_range_proof_from_chunk_range_part,
 };
-pub use shape::{depth, is_chunk_path_length};
+pub use shape::{depth, is_chunk_path_length, max_chunk_path_len};
 pub use tx_root::{TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset};
 pub use types::{
     CHUNK_ROOT_ITEM_SIZE, ChunkKey, DataCommitment, DataPath, DataRoot, HASH_SIZE, IngressPath,
