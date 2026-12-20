@@ -749,20 +749,23 @@ async fn migration_during_one_fetch(nodes: &Nodes<'_>, offset: &Offset) -> eyre:
     tokio::time::timeout(Duration::from_secs(5), header_seen)
         .await
         .map_err(|_| eyre::eyre!("trusted header request did not arrive"))?;
-    // Mining overlaps the rest of this fetch. The index response stays held,
-    // so the client's five-second request budget covers only the mine.
-    let _confirmation = nodes.genesis.mine_block().await?;
-    let started = Instant::now();
+    // The block-index request is recorded, then held, before mining. It
+    // stays held while this block migrates. Release is after that, so the
+    // trusted lookup reads the indexed row. The receipt client's five-second
+    // budget covers the hold.
+    let index_wait = Instant::now();
     while !gate.paths().iter().any(|path| path.contains("block-index")) {
         eyre::ensure!(
-            started.elapsed() < Duration::from_secs(2),
+            index_wait.elapsed() < Duration::from_secs(2),
             "trusted index request did not arrive"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let _confirmation = nodes.genesis.mine_block().await?;
+    let migrated = Instant::now();
     while nodes.genesis.node_ctx.block_index_guard.latest_height() < offset.height {
         eyre::ensure!(
-            started.elapsed() < Duration::from_secs(4),
+            migrated.elapsed() < Duration::from_secs(4),
             "block {} did not enter the index during the fetch",
             offset.height
         );
