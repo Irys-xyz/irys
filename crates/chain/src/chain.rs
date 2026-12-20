@@ -3685,6 +3685,228 @@ mod tests {
         assert!(!cache_dir.exists(), "refusal must not create the cache dir");
     }
 
+    fn cache_open_args() -> irys_database::reth_db::mdbx::DatabaseArguments {
+        irys_database::cache_db_args(&NodeConfig::testing().database)
+            .expect("testing cache args")
+            .with_log_level(None)
+            .with_exclusive(Some(false))
+    }
+
+    fn create_bare_env(
+        path: &std::path::Path,
+        args: irys_database::reth_db::mdbx::DatabaseArguments,
+    ) {
+        std::fs::create_dir_all(path).expect("database directory");
+        let env = irys_database::reth_db::DatabaseEnv::open(
+            path,
+            irys_database::reth_db::DatabaseEnvKind::RW,
+            args,
+        )
+        .expect("create an env with no named tables");
+        drop(env);
+    }
+
+    fn write_raw_row(
+        path: &std::path::Path,
+        table: &str,
+        args: irys_database::reth_db::mdbx::DatabaseArguments,
+    ) {
+        use irys_database::reth_db::Database as _;
+
+        std::fs::create_dir_all(path).expect("database directory");
+        let env = irys_database::reth_db::DatabaseEnv::open(
+            path,
+            irys_database::reth_db::DatabaseEnvKind::RW,
+            args,
+        )
+        .expect("create env");
+        env.update(|tx| {
+            let db = tx
+                .inner()
+                .create_db(
+                    Some(table),
+                    irys_database::reth_db::mdbx::DatabaseFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("create table: {err}"))?;
+            tx.inner()
+                .put(
+                    db.dbi(),
+                    b"k",
+                    b"v",
+                    irys_database::reth_db::mdbx::WriteFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("put row: {err}"))?;
+            Ok::<(), eyre::Report>(())
+        })
+        .expect("write txn")
+        .expect("seed one row");
+        drop(env);
+    }
+
+    fn schema_table_is_missing(path: &std::path::Path, cache: bool) -> bool {
+        use irys_database::reth_db::Database as _;
+
+        let args = if cache {
+            cache_open_args()
+        } else {
+            consensus_open_args()
+        };
+        let env = irys_database::reth_db::DatabaseEnv::open(
+            path,
+            irys_database::reth_db::DatabaseEnvKind::RO,
+            args,
+        )
+        .expect("reopen the store");
+        let read = if cache {
+            env.view(irys_database::cache_database_schema_version)
+        } else {
+            env.view(irys_database::database_schema_version)
+        };
+        match read {
+            Ok(Ok(_)) => false,
+            Ok(Err(err)) | Err(err) => {
+                open_error_code(&err)
+                    == Some(irys_database::reth_db::mdbx::Error::NotFound.to_err_code())
+            }
+        }
+    }
+
+    fn stamp_opened_cache(path: &std::path::Path, version: irys_types::DatabaseVersion) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::open_or_create_db;
+        use irys_database::tables::CacheTables;
+
+        let cache = open_or_create_db(
+            path,
+            CacheTables::ALL,
+            irys_database::cache_db_args(&NodeConfig::testing().database).expect("cache args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, version)?;
+                Ok(())
+            })
+            .expect("stamp cache");
+    }
+
+    fn assert_current_pair(db: &irys_database::DatabaseProvider) {
+        use irys_database::reth_db::Database as _;
+        use irys_types::DatabaseVersion;
+
+        let consensus = db
+            .view(irys_database::database_schema_version)
+            .expect("consensus tx")
+            .expect("consensus stamp");
+        let cache = db
+            .cache()
+            .view(irys_database::cache_database_schema_version)
+            .expect("cache tx")
+            .expect("cache stamp");
+        assert_eq!(consensus, Some(u32::from(DatabaseVersion::CURRENT)));
+        assert_eq!(cache, Some(u32::from(DatabaseVersion::CURRENT)));
+    }
+
+    /// An empty consensus file has no `Metadata` table. A V7 cache must not
+    /// make that missing table a hard error.
+    #[test]
+    fn empty_consensus_with_v7_cache_opens_through_init() {
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::DatabaseVersion;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        create_bare_env(&config.irys_consensus_data_dir(), consensus_open_args());
+        stamp_opened_cache(&config.irys_cache_data_dir(), DatabaseVersion::V7);
+
+        let db = super::init_irys_db(&config)
+            .expect("an empty consensus store paired with a V7 cache must open");
+        assert_current_pair(&db);
+    }
+
+    /// Same pair as the V7 case, with a cache that is already at the current stamp.
+    #[test]
+    fn empty_consensus_with_v8_cache_opens_through_init() {
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::DatabaseVersion;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        create_bare_env(&config.irys_consensus_data_dir(), consensus_open_args());
+        stamp_opened_cache(&config.irys_cache_data_dir(), DatabaseVersion::CURRENT);
+
+        let db = super::init_irys_db(&config)
+            .expect("an empty consensus store paired with a V8 cache must open");
+        assert_current_pair(&db);
+    }
+
+    /// A crash can leave the cache file before `CacheMetadata` exists.
+    /// A current consensus store must still open that empty cache.
+    #[test]
+    fn current_consensus_with_empty_cache_opens_through_init() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::open_or_create_db;
+        use irys_database::tables::ConsensusTables;
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::DatabaseVersion;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            irys_database::consensus_db_args(&config.database).expect("consensus args"),
+        )
+        .expect("open consensus");
+        consensus
+            .update_eyre(|tx| {
+                irys_database::set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .expect("stamp consensus");
+        drop(consensus);
+        create_bare_env(&config.irys_cache_data_dir(), cache_open_args());
+        assert!(
+            schema_table_is_missing(&config.irys_cache_data_dir(), true),
+            "the cache fixture must have no CacheMetadata table"
+        );
+
+        let db = super::init_irys_db(&config)
+            .expect("a current consensus store with an empty unstamped cache must open");
+        assert_current_pair(&db);
+    }
+
+    /// A cache row with no `CacheMetadata` table is refused before the
+    /// consensus directory is created.
+    #[test]
+    fn populated_cache_without_metadata_does_not_create_consensus() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        assert!(!consensus_dir.exists());
+        write_raw_row(&cache_dir, "CachedDataRoots", cache_open_args());
+        assert!(schema_table_is_missing(&cache_dir, true));
+
+        let err = super::init_irys_db(&config)
+            .expect_err("a populated cache with no metadata table must be refused");
+        assert!(
+            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .is_some(),
+            "got: {err}"
+        );
+        assert!(
+            !consensus_dir.exists(),
+            "refusal must not create the consensus directory"
+        );
+        assert!(
+            schema_table_is_missing(&cache_dir, true),
+            "refusal must not create CacheMetadata"
+        );
+    }
+
     #[test]
     fn directory_at_the_cache_file_does_not_create_consensus() {
         use irys_testing_utils::utils::TempDirBuilder;

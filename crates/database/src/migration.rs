@@ -1163,6 +1163,34 @@ where
     Ok(())
 }
 
+/// A schema stamp. A missing metadata table is unstamped only when that store
+/// has no rows. The same read serves both consensus checks and the cache.
+enum StoreStamp {
+    /// The metadata table exists. `None` means the version key is absent.
+    Present(Option<u32>),
+    /// The metadata table is absent and every named table is empty.
+    Unstamped,
+}
+
+fn read_store_stamp<F>(env: &DatabaseEnv, read_version: F) -> eyre::Result<StoreStamp>
+where
+    F: FnOnce(&mut <DatabaseEnv as reth_db::Database>::TX) -> Result<Option<u32>, DatabaseError>,
+{
+    use reth_db::Database as _;
+
+    match env.view(read_version) {
+        Ok(Ok(raw)) => Ok(StoreStamp::Present(raw)),
+        Ok(Err(err)) | Err(err) if is_missing_named_table(&err) => {
+            if is_consensus_db_empty(env)? {
+                Ok(StoreStamp::Unstamped)
+            } else {
+                Err(err.into())
+            }
+        }
+        Ok(Err(err)) | Err(err) => Err(err.into()),
+    }
+}
+
 /// What a path holds before any write.
 enum ExistingStore {
     /// No `mdbx.dat`. The directory is left untouched.
@@ -1239,9 +1267,11 @@ pub fn refuse_existing_cache(
     cache: &DatabaseEnv,
     consensus: Option<&DatabaseEnv>,
 ) -> eyre::Result<()> {
-    use reth_db::Database as _;
-
-    let stored_cache_version = cache.view(crate::cache_database_schema_version)??;
+    let stored_cache_version = match read_store_stamp(cache, crate::cache_database_schema_version)?
+    {
+        StoreStamp::Present(version) => version,
+        StoreStamp::Unstamped => None,
+    };
     if let Some(cache_v) = stored_cache_version
         && cache_v > DatabaseVersion::CURRENT as u32
     {
@@ -1266,17 +1296,21 @@ pub fn refuse_existing_cache(
     if let Some(cache_version) = stored_cache_version
         && cache_keeps_current_rows(Some(cache_version))
     {
-        let raw_consensus = consensus.view(crate::database_schema_version)??;
-        let stored_consensus_version = match raw_consensus {
-            Some(raw) => Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
-                eyre::eyre!(
-                    "Consensus database schema version {} is newer than this binary supports \
-                     (version {}). Use the newer binary or restore from backup.",
-                    raw,
-                    DatabaseVersion::CURRENT
-                )
-            })?),
-            None => None,
+        let stored_consensus_version = match read_store_stamp(
+            consensus,
+            crate::database_schema_version,
+        )? {
+            StoreStamp::Present(Some(raw)) => {
+                Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
+                    eyre::eyre!(
+                        "Consensus database schema version {} is newer than this binary supports \
+                         (version {}). Use the newer binary or restore from backup.",
+                        raw,
+                        DatabaseVersion::CURRENT
+                    )
+                })?)
+            }
+            StoreStamp::Present(None) | StoreStamp::Unstamped => None,
         };
         let before_split = match stored_consensus_version {
             Some(version) => version < DatabaseVersion::V4,
@@ -1369,30 +1403,22 @@ pub fn scan_v7_cache_rows(cache: &DatabaseEnv) -> eyre::Result<()> {
 /// A V7 store is checked here as well. The V7 to V8 step checks again, after
 /// any earlier migration in the same process has written its rows.
 pub fn refuse_unbootable_consensus(consensus: &DatabaseEnv) -> eyre::Result<()> {
-    use reth_db::Database as _;
-
     // A missing `Metadata` table is an interrupted init. Accept it only when
-    // every named table is absent or empty. A row without the stamp is refused.
-    let raw_consensus = match consensus.view(crate::database_schema_version) {
-        Ok(Ok(raw)) => raw,
-        Ok(Err(err)) | Err(err) if is_missing_named_table(&err) => {
-            if is_consensus_db_empty(consensus)? {
-                return Ok(());
-            }
-            return Err(err.into());
-        }
-        Ok(Err(err)) | Err(err) => return Err(err.into()),
-    };
-    let stored = match raw_consensus {
-        Some(raw) => Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
-            eyre::eyre!(
-                "Consensus database schema version {} is newer than this binary supports \
+    // every named table is empty, and do that before any row scan. Those scans
+    // open tables this store never created. A row without the stamp is refused.
+    let stored = match read_store_stamp(consensus, crate::database_schema_version)? {
+        StoreStamp::Unstamped => return Ok(()),
+        StoreStamp::Present(Some(raw)) => {
+            Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
+                eyre::eyre!(
+                    "Consensus database schema version {} is newer than this binary supports \
                  (version {}). Use the newer binary or restore from backup.",
-                raw,
-                DatabaseVersion::CURRENT
-            )
-        })?),
-        None => None,
+                    raw,
+                    DatabaseVersion::CURRENT
+                )
+            })?)
+        }
+        StoreStamp::Present(None) => None,
     };
     // Version 1 data-tree proofs cannot be recovered or verified from the
     // version 2 commitment. Refuse before stamping or clearing either database.
