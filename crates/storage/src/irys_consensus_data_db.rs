@@ -1,6 +1,6 @@
 use irys_database::open_or_create_db;
 use irys_database::tables::{CacheTables, ConsensusTables};
-use reth_db::mdbx::DatabaseArguments;
+use reth_db::mdbx::{DatabaseArguments, MaxReadTransactionDuration};
 use reth_db::{ClientVersion, Database as _, DatabaseEnv, DatabaseEnvKind};
 use std::path::Path;
 
@@ -66,6 +66,7 @@ fn refuse_populated_legacy_headers(path: &Path) -> eyre::Result<()> {
         path,
         DatabaseEnvKind::RO,
         DatabaseArguments::new(ClientVersion::default())
+            .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
             .with_log_level(None)
             .with_exclusive(Some(false)),
     ) {

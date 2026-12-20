@@ -706,9 +706,25 @@ fn is_consensus_db_empty(consensus: &DatabaseEnv) -> eyre::Result<bool> {
 /// depends on the database schema version.
 pub(crate) fn database_contains_data_transactions(consensus: &DatabaseEnv) -> eyre::Result<bool> {
     use crate::tables::IrysDataTxHeaders;
-    use reth_db::Database as _;
 
-    Ok(consensus.view(|tx| tx.entries::<IrysDataTxHeaders>())?? != 0)
+    read_without_timeout(consensus, |tx| Ok(tx.entries::<IrysDataTxHeaders>()? != 0))
+}
+
+/// A full table scan. The env may still use the default read timeout. This
+/// transaction does not.
+fn read_without_timeout<T>(
+    env: &DatabaseEnv,
+    f: impl FnOnce(&<DatabaseEnv as reth_db::Database>::TX) -> eyre::Result<T>,
+) -> eyre::Result<T> {
+    use reth_db::Database as _;
+    use reth_db::transaction::DbTx as _;
+
+    let mut tx = env.tx()?;
+    tx.disable_long_read_transaction_safety();
+    pause_full_scan_for_test();
+    let result = f(&tx)?;
+    tx.commit()?;
+    Ok(result)
 }
 
 /// Reads a legacy header with the checked reader. Proof bytes stay opaque.
@@ -751,7 +767,22 @@ pub fn validate_v7_consensus_rows(consensus: &DatabaseEnv) -> eyre::Result<()> {
 }
 
 fn validate_consensus_rows(consensus: &DatabaseEnv, check_data: bool) -> eyre::Result<()> {
-    consensus.view_eyre(|tx| validate_consensus_rows_in_tx(tx, check_data))
+    read_without_timeout(consensus, |tx| {
+        validate_consensus_rows_in_tx(tx, check_data)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static FULL_SCAN_DELAY: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn pause_full_scan_for_test() {
+    #[cfg(test)]
+    if let Some(delay) = FULL_SCAN_DELAY.with(|cell| cell.take()) {
+        std::thread::sleep(delay);
+    }
 }
 
 /// Same row check as [`validate_v7_consensus_rows`], on the caller's transaction.
@@ -856,7 +887,7 @@ pub fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Res
     use reth_db::cursor::DbCursorRO as _;
     use reth_db_api::tables::RawTable;
 
-    consensus.view_eyre(|tx| {
+    read_without_timeout(consensus, |tx| {
         let mut cursor = tx.cursor_read::<RawTable<IrysBlockHeaders>>()?;
         for row in cursor.walk(None)? {
             let (_, header) = row?;
@@ -1017,7 +1048,7 @@ pub fn ensure_db_version_compatible(
     // A V7 cache is checked before the consensus stamp moves. The same check
     // runs again in the cache stamp transaction.
     if stored_cache_version == Some(u32::from(DatabaseVersion::V7)) {
-        cache.view_eyre(|tx| validate_v7_cache_rows(tx))?;
+        read_without_timeout(cache, |tx| validate_v7_cache_rows(tx))?;
     }
     // The cache split starts at V4. A later cache stamp means those rows are not
     // in the consensus env. Copying them would mix two layouts, and skipping the
@@ -1852,6 +1883,39 @@ mod tests {
     }
 
     /// Open a fresh cache DB for use alongside a consensus DB in migration tests.
+    #[test]
+    fn full_preflight_scan_ignores_a_short_read_timeout() {
+        use reth_db::mdbx::MaxReadTransactionDuration;
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_millis(200);
+        let dir = TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            dir.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()
+                .expect("testing args")
+                .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Set(TIMEOUT))),
+        )
+        .expect("open");
+        db.update(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V7)?;
+            Ok::<(), eyre::Report>(())
+        })
+        .expect("stamp outer")
+        .expect("stamp inner");
+
+        let held = db.tx().expect("ordinary read");
+        std::thread::sleep(TIMEOUT + Duration::from_millis(800));
+        assert!(
+            held.commit().is_err(),
+            "a short read timeout must abort an ordinary read"
+        );
+
+        super::FULL_SCAN_DELAY.with(|cell| cell.set(Some(TIMEOUT + Duration::from_millis(800))));
+        super::refuse_unbootable_consensus(&db).expect("the full scan keeps its read");
+    }
+
     fn open_test_cache_db() -> (DatabaseEnv, irys_testing_utils::utils::tempfile::TempDir) {
         let dir = TempDirBuilder::new().build();
         let db = open_or_create_db(

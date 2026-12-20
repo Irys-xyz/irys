@@ -1,6 +1,6 @@
 use eyre::Context as _;
 use irys_database::reth_db::cursor::DbCursorRO as _;
-use irys_database::reth_db::mdbx::DatabaseArguments;
+use irys_database::reth_db::mdbx::{DatabaseArguments, MaxReadTransactionDuration};
 use irys_database::reth_db::transaction::DbTx as _;
 use irys_database::reth_db::{Database as _, DatabaseEnv, DatabaseEnvKind};
 use irys_database::tables::IrysBlockHeaders;
@@ -103,6 +103,7 @@ fn sanity_check_consensus_db(root: &Path, manifest: &SnapshotManifest) -> eyre::
         &consensus_dir,
         DatabaseEnvKind::RO,
         DatabaseArguments::new(default_client_version())
+            .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
             .with_log_level(None)
             .with_exclusive(Some(false)),
     )
@@ -206,11 +207,13 @@ fn sanity_check_cache_db(root: &Path, manifest: &SnapshotManifest) -> eyre::Resu
         &cache_dir,
         DatabaseEnvKind::RO,
         DatabaseArguments::new(default_client_version())
+            .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
             .with_log_level(None)
             .with_exclusive(Some(false)),
     )
     .context("sanity opening snapshot cache DB")?;
     let mut tx = env.tx().context("starting RO tx on snapshot cache DB")?;
+    tx.disable_long_read_transaction_safety();
     let version = irys_database::cache_database_schema_version(&mut tx)
         .context("reading snapshot cache schema version")?;
     eyre::ensure!(
