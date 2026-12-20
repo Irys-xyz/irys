@@ -857,6 +857,109 @@ fn segment_opening_rejects_padding_segment_other_chunk_and_corrupted_paths() {
 }
 
 #[test]
+fn segment_opening_checks_data_indexes_before_hashing_ingress_root() {
+    let fixture = OpeningFixture::new();
+    let chunk_index = 4;
+    let segment_index = 0;
+    let chunk = &fixture.chunks[usize::try_from(chunk_index).unwrap()];
+    let segment_length = usize::try_from(
+        fixture
+            .geometry
+            .segment_len(fixture.data_size, chunk_index, segment_index)
+            .unwrap(),
+    )
+    .unwrap();
+    let segment = &chunk[..segment_length];
+    let valid_data_path = fixture
+        .tree
+        .segment_proof(chunk_index, segment_index, chunk)
+        .unwrap();
+    let in_chunk_bytes = usize::try_from(fixture.geometry.height()).unwrap() * HASH_SIZE;
+
+    // Corrupt one byte of the signer chunk root inside `ingress_path`, keeping
+    // both lengths and the ingress chunk index valid.
+    let mut bad_signer_root_ingress_path = fixture.ingress_segment_path(chunk_index, segment_index);
+    bad_signer_root_ingress_path[in_chunk_bytes + size_of::<u32>()] ^= 1;
+
+    // Mismatched in-range `be16(s)` must report `SegmentIndexMismatch`, not `CommitmentMismatch`.
+    let mut mismatched_segment = valid_data_path.clone().into_bytes();
+    mismatched_segment[..crate::SEGMENT_INDEX_LEN].copy_from_slice(&1_u16.to_be_bytes());
+    assert_eq!(
+        verify_ingress_segment(
+            &fixture.geometry,
+            &fixture.commitment,
+            fixture.data_size,
+            &fixture.ingress_root,
+            &SIGNER,
+            fixture.chunk_start,
+            fixture.chunk_end,
+            chunk_index,
+            segment_index,
+            segment,
+            &mismatched_segment,
+            &bad_signer_root_ingress_path,
+        ),
+        Err(VerifyError::SegmentIndexMismatch {
+            expected: segment_index,
+            actual: 1,
+        })
+    );
+
+    // Out-of-range `be16(s) == SPC` must report `SegmentIndexOutOfRange`, not `CommitmentMismatch`.
+    let spc = fixture.geometry.segments_per_chunk();
+    let mut oob_segment = valid_data_path.clone().into_bytes();
+    oob_segment[..crate::SEGMENT_INDEX_LEN]
+        .copy_from_slice(&u16::try_from(spc).unwrap().to_be_bytes());
+    assert_eq!(
+        verify_ingress_segment(
+            &fixture.geometry,
+            &fixture.commitment,
+            fixture.data_size,
+            &fixture.ingress_root,
+            &SIGNER,
+            fixture.chunk_start,
+            fixture.chunk_end,
+            chunk_index,
+            segment_index,
+            segment,
+            &oob_segment,
+            &bad_signer_root_ingress_path,
+        ),
+        Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange {
+            segment_index: spc,
+            segments_per_chunk: spc,
+        }))
+    );
+
+    // Wrong data `be32(c)` with a bad signer root must report `ChunkIndexMismatch`,
+    // not `CommitmentMismatch`.
+    let mut wrong_data_chunk = valid_data_path.into_bytes();
+    let data_chunk_index_offset = crate::SEGMENT_INDEX_LEN + in_chunk_bytes;
+    wrong_data_chunk[data_chunk_index_offset..data_chunk_index_offset + size_of::<u32>()]
+        .copy_from_slice(&(chunk_index + 1).to_be_bytes());
+    assert_eq!(
+        verify_ingress_segment(
+            &fixture.geometry,
+            &fixture.commitment,
+            fixture.data_size,
+            &fixture.ingress_root,
+            &SIGNER,
+            fixture.chunk_start,
+            fixture.chunk_end,
+            chunk_index,
+            segment_index,
+            segment,
+            &wrong_data_chunk,
+            &bad_signer_root_ingress_path,
+        ),
+        Err(VerifyError::ChunkIndexMismatch {
+            expected: chunk_index,
+            actual: chunk_index + 1,
+        })
+    );
+}
+
+#[test]
 fn primitive_hashes_are_signer_index_geometry_and_range_bound() {
     let geometry = Geometry::TESTING;
     let data_size = 65;

@@ -309,9 +309,14 @@ pub(super) fn untrusted_verifier_input() -> impl Strategy<Value = UntrustedVerif
                                 })
                                 .prop_map(move |(bytes, mut proof)| {
                                     // A random index stops almost every path at the index
-                                    // check. Half of the paths name the asked chunk.
+                                    // check. Half of the paths name the asked chunk/segment.
                                     if commitment[0] & 1 == 0 {
-                                        write_chunk_index(geometry, &mut proof, chunk_index);
+                                        write_proof_indexes(
+                                            geometry,
+                                            &mut proof,
+                                            chunk_index,
+                                            segment_index,
+                                        );
                                     }
                                     UntrustedVerifierInput {
                                         geometry,
@@ -331,19 +336,28 @@ pub(super) fn untrusted_verifier_input() -> impl Strategy<Value = UntrustedVerif
     })
 }
 
-/// Write `be32(c)` where a chunk path and where a segment proof carries it (spec §5).
+/// Write `be16(s)` / `be32(c)` where a chunk path or segment proof carries them (spec §5).
 ///
-/// A chunk path starts at byte 0. A single-segment proof starts with `be16(s)`,
-/// then the in-chunk siblings, then `be32(c)`.
-fn write_chunk_index(geometry: Geometry, proof: &mut [u8], chunk_index: u32) {
+/// A chunk path has length `4 mod 32` and starts with `be32(c)` at byte 0. A
+/// single-segment proof has length `6 mod 32` and starts with `be16(s)`, then
+/// the in-chunk siblings, then `be32(c)`.
+fn write_proof_indexes(geometry: Geometry, proof: &mut [u8], chunk_index: u32, segment_index: u32) {
     let in_chunk_bytes = usize::try_from(geometry.height()).expect("height fits usize") * HASH_SIZE;
-    for offset in [0, SEGMENT_INDEX_LEN + in_chunk_bytes] {
+    if proof.len() % HASH_SIZE == SEGMENT_INDEX_LEN + size_of::<u32>() {
+        if let (Ok(seg), Some(prefix)) = (
+            u16::try_from(segment_index),
+            proof.first_chunk_mut::<SEGMENT_INDEX_LEN>(),
+        ) {
+            *prefix = seg.to_be_bytes();
+        }
         if let Some(index) = proof
-            .get_mut(offset..)
+            .get_mut(SEGMENT_INDEX_LEN + in_chunk_bytes..)
             .and_then(|path| path.first_chunk_mut::<{ size_of::<u32>() }>())
         {
             *index = chunk_index.to_be_bytes();
         }
+    } else if let Some(index) = proof.first_chunk_mut::<{ size_of::<u32>() }>() {
+        *index = chunk_index.to_be_bytes();
     }
 }
 

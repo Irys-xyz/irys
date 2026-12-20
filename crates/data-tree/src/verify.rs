@@ -292,6 +292,7 @@ pub fn verify_ingress_chunk(
     require_proof_length(data_path, range.data_path_len())?;
     require_proof_length(ingress_path, range.path_len())?;
 
+    let _ = split_chunk_path(data_path, chunk_index)?;
     let proven_root = range.open_chunk_root(commitment, ingress_root, signer, ingress_path)?;
     verify_chunk(
         geometry,
@@ -362,19 +363,34 @@ pub fn verify_ingress_segment(
     )?;
     require_proof_length(ingress_path, in_chunk_bytes + range.path_len())?;
 
+    let (data_in_chunk, data_chunk_path) = split_segment_proof(
+        data_path,
+        segment_index,
+        geometry.segments_per_chunk(),
+        in_chunk_bytes,
+    )?;
+    let _ = split_chunk_path(data_chunk_path, chunk_index)?;
+
     let (in_chunk, ingress_chunk_path) = ingress_path
         .split_at_checked(in_chunk_bytes)
         .expect("the ingress path length includes all in-chunk siblings");
     let proven_root =
         range.open_chunk_root(commitment, ingress_root, signer, ingress_chunk_path)?;
-    verify_segment(
+    let data_chunk_root = open_chunk_root(
         geometry,
         commitment,
         data_size,
         chunk_index,
+        data_chunk_path,
+    )?;
+    verify_segment_in_chunk(
+        geometry,
+        &data_chunk_root,
+        data_size,
+        chunk_index,
         segment_index,
         bytes,
-        data_path,
+        data_in_chunk,
     )?;
 
     let signer_empties = signer_empty_table(geometry, signer);
@@ -481,8 +497,10 @@ fn open_chunk_root_range(
 /// The proof is the in-chunk boundary hashes of the first covered chunk, those
 /// of the last covered chunk if it is another chunk, and then the chunk-range
 /// part of [`verify_chunk_root_range`]. At each level the left boundary comes
-/// before the right boundary. For one segment the bytes equal
-/// [`verify_segment`]'s proof. The part is checked before any segment is hashed.
+/// before the right boundary. For one data segment the bytes equal
+/// `single_proof[SEGMENT_INDEX_LEN..]`, where `single_proof` is the proof for
+/// [`verify_segment`] (which prepends the requested local segment index as
+/// `be16(s)`). The part is checked before any segment is hashed.
 pub fn verify_segment_range(
     geometry: &Geometry,
     commitment: &DataCommitment,
