@@ -4000,6 +4000,55 @@ mod tests {
         super::init_irys_db(&config).expect("recovery of an empty unsynced env must open");
     }
 
+    /// The second open does not repair the file. The caller still receives the
+    /// MDBX recovery code and the store path.
+    #[test]
+    fn unsynced_consensus_without_retry_returns_the_recovery_code() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
+            leave_unsynced_consensus(&path);
+        }
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        spawn_unsynced_consensus(
+            &consensus_dir,
+            false,
+            "chain::tests::unsynced_consensus_without_retry_returns_the_recovery_code",
+        );
+        assert_consensus_wants_recovery(&consensus_dir);
+
+        let err = irys_database::migration::check_existing_store_pair_without_recovery(
+            &consensus_dir,
+            &cache_dir,
+            irys_database::consensus_db_args(&config.database).expect("consensus args"),
+            irys_database::cache_db_args(&config.database).expect("cache args"),
+        )
+        .expect_err("a no-retry open of an unsynced store must fail");
+        let code = err.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .and_then(open_error_code)
+        });
+        assert_eq!(
+            code,
+            Some(irys_database::reth_db::mdbx::Error::WannaRecovery.to_err_code()),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains(&consensus_dir.display().to_string()),
+            "{err}"
+        );
+        assert!(
+            !cache_dir.exists(),
+            "the no-retry refusal must not create the cache"
+        );
+    }
+
     #[test]
     fn unsynced_rows_without_metadata_are_refused_after_recovery() {
         use irys_testing_utils::utils::TempDirBuilder;

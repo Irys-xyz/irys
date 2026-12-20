@@ -1219,7 +1219,9 @@ enum ExistingStore {
     /// A read-only environment. The caller checks it before any recovery write.
     Opened(DatabaseEnv),
     /// `MDBX_WANNA_RECOVERY`. Only a read-write open can repair this environment.
-    NeedsRecovery,
+    /// The error is the open or transaction failure, so a later attempt can
+    /// return that code.
+    NeedsRecovery(DatabaseError),
 }
 
 fn database_error_code(err: &DatabaseError) -> Option<i32> {
@@ -1263,12 +1265,12 @@ fn classify_existing_store(
     let args = args.with_log_level(None).with_exclusive(Some(false));
     let env = match DatabaseEnv::open(path, DatabaseEnvKind::RO, args) {
         Ok(env) => env,
-        Err(err) if is_wanna_recovery(&err) => return Ok(ExistingStore::NeedsRecovery),
+        Err(err) if is_wanna_recovery(&err) => return Ok(ExistingStore::NeedsRecovery(err)),
         Err(err) => return Err(err.into()),
     };
     match env.tx() {
         Ok(_tx) => Ok(ExistingStore::Opened(env)),
-        Err(err) if is_wanna_recovery(&err) => Ok(ExistingStore::NeedsRecovery),
+        Err(err) if is_wanna_recovery(&err) => Ok(ExistingStore::NeedsRecovery(err)),
         Err(err) => Err(err.into()),
     }
 }
@@ -1365,6 +1367,24 @@ pub fn preflight_existing_store_pair(
     check_existing_store_pair(consensus_path, cache_path, consensus_args, cache_args, true)
 }
 
+/// Read stores that already exist and do not repair them.
+/// A store that still needs recovery returns that database error.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn check_existing_store_pair_without_recovery(
+    consensus_path: &std::path::Path,
+    cache_path: &std::path::Path,
+    consensus_args: DatabaseArguments,
+    cache_args: DatabaseArguments,
+) -> eyre::Result<()> {
+    check_existing_store_pair(
+        consensus_path,
+        cache_path,
+        consensus_args,
+        cache_args,
+        false,
+    )
+}
+
 fn check_existing_store_pair(
     consensus_path: &std::path::Path,
     cache_path: &std::path::Path,
@@ -1388,13 +1408,25 @@ fn check_existing_store_pair(
         };
         refuse_existing_cache(env, consensus_env)?;
     }
-    let consensus_needs = matches!(consensus, ExistingStore::NeedsRecovery);
-    let cache_needs = matches!(cache, ExistingStore::NeedsRecovery);
+    let consensus_needs = matches!(consensus, ExistingStore::NeedsRecovery(_));
+    let cache_needs = matches!(cache, ExistingStore::NeedsRecovery(_));
     if !consensus_needs && !cache_needs {
         return Ok(());
     }
     if !recover {
-        eyre::bail!("database still needs recovery");
+        use eyre::WrapErr as _;
+
+        // The consensus store is the pair primary. Its error wins when both
+        // environments still need recovery.
+        let (path, error) = match (&consensus, &cache) {
+            (ExistingStore::NeedsRecovery(error), _) => (consensus_path, error.clone()),
+            (_, ExistingStore::NeedsRecovery(error)) => (cache_path, error.clone()),
+            _ => eyre::bail!("database still needs recovery"),
+        };
+        return Err(error).wrap_err(format!(
+            "database at {} still needs recovery",
+            path.display()
+        ));
     }
     drop(consensus);
     drop(cache);
