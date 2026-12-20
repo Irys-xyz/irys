@@ -245,10 +245,13 @@ pub fn v2_header_json_recovery_is_strict(
         return Ok(());
     };
     for ledger in ledgers {
-        let Some(proofs) = ledger.get("proofs") else {
-            continue;
+        let proofs = match ledger {
+            serde_json::Value::Object(fields) => fields.get("proofs"),
+            // Field order: ledger id, tx root, tx ids, total chunks, expires, proofs.
+            serde_json::Value::Array(fields) => fields.get(5),
+            _ => None,
         };
-        let serde_json::Value::Array(groups) = proofs else {
+        let Some(serde_json::Value::Array(groups)) = proofs else {
             continue;
         };
         for group in groups {
@@ -3297,6 +3300,74 @@ mod tests {
             serde_json::Value::String(version_1_bytes.as_slice().to_base58());
         serde_json::from_value::<IrysBlockHeader>(version_1_json)
             .expect("version 1 still accepts recovery byte 0");
+    }
+
+    /// A version 2 ledger may arrive as a positional array. Proofs are index 5.
+    /// Recovery bytes 0, 1 and 35 are refused. Bytes 27 and 28 decode.
+    /// Version 1 keeps the same array.
+    #[test]
+    fn version_2_positional_ledger_checks_proof_recovery_bytes() {
+        use crate::ToBase58 as _;
+
+        let config = Config::new_with_random_peer_id(NodeConfig::testing());
+        let header = signed_v2(&config, |inner| {
+            inner.data_ledgers[0].proofs = proof_groups(&[1]);
+        });
+        let proof_signature = header.data_ledgers[0].proofs.as_ref().unwrap().0[0][0]
+            .signature
+            .as_bytes();
+        let json = serde_json::to_value(&header).unwrap();
+        let keys = [
+            "ledgerId",
+            "txRoot",
+            "txIds",
+            "totalChunks",
+            "expires",
+            "proofs",
+            "requiredProofCount",
+        ];
+
+        let positional = |recovery: u8| {
+            let mut value = json.clone();
+            let ledger = value["dataLedgers"][0].take();
+            let mut fields: Vec<serde_json::Value> = keys
+                .iter()
+                .map(|key| ledger.get(*key).cloned().unwrap_or(serde_json::Value::Null))
+                .collect();
+            let mut bytes = proof_signature;
+            bytes[64] = recovery;
+            fields[5][0][0]["signature"] = serde_json::Value::String(bytes.as_slice().to_base58());
+            value["dataLedgers"][0] = serde_json::Value::Array(fields);
+            value
+        };
+
+        for recovery in [27_u8, 28] {
+            serde_json::from_value::<IrysBlockHeader>(positional(recovery))
+                .unwrap_or_else(|err| panic!("positional recovery {recovery} must decode: {err}"));
+        }
+        for recovery in [0_u8, 1, 35] {
+            let err = serde_json::from_value::<IrysBlockHeader>(positional(recovery))
+                .expect_err("a positional version 2 proof must refuse this recovery byte");
+            assert!(
+                err.to_string().contains("27 or 28"),
+                "positional recovery {recovery}: {err}"
+            );
+        }
+
+        let mut version_1 = IrysBlockHeader::V1((*header).clone());
+        config
+            .irys_signer()
+            .sign_block_header(&mut version_1)
+            .unwrap();
+        let mut version_1_json = serde_json::to_value(&version_1).unwrap();
+        let ledger = version_1_json["dataLedgers"][0].take();
+        version_1_json["dataLedgers"][0] = serde_json::Value::Array(
+            keys.iter()
+                .map(|key| ledger.get(*key).cloned().unwrap_or(serde_json::Value::Null))
+                .collect(),
+        );
+        serde_json::from_value::<IrysBlockHeader>(version_1_json)
+            .expect("version 1 still accepts a positional ledger");
     }
 
     /// Version 2 compact stores parity as 0 or 1. A larger byte is refused on
