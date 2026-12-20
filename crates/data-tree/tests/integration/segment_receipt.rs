@@ -2,20 +2,21 @@
 //! The node has chunk paths and no bytes. The holder has only the two end chunks.
 
 use irys_data_tree::{
-    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, NodeHash, TxRootEntry,
-    TxRootError, TxRootTree, VerifyError, chunk_root_range_proof, data_commitment,
-    segment_range_proof_from_chunk_range_part, verify_tx_root_path,
+    DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE, NotedError, NotedProof,
+    NotedRoot, NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry, VerifyError,
+    chunk_root_range_proof, data_commitment, segment_range_proof_from_chunk_range_part,
+    verify_noted_path,
 };
 
 use super::{verify_segment, verify_segment_range};
 
 const LEDGER: u32 = 0;
 const TARGET: usize = 1;
-const ROOT_MISMATCH: Reject = Reject::TxPath(TxRootError::RootMismatch);
+const ROOT_MISMATCH: Reject = Reject::TxPath(NotedVerifyError::Noted(NotedError::RootMismatch));
 const CHUNK_MISMATCH: Reject = Reject::Segment(VerifyError::ChunkRootMismatch);
 
 struct Produced {
-    tx_root: NodeHash,
+    tx_root: NotedRoot<TxRootDomain>,
     block_total: u64,
     entries: Vec<TxRootEntry>,
 }
@@ -31,7 +32,7 @@ struct NodeAnswer {
 #[derive(Clone, Copy)]
 struct Trusted<'a> {
     geometry: &'a Geometry,
-    tx_root: &'a NodeHash,
+    tx_root: &'a NotedRoot<TxRootDomain>,
     block_total: u64,
     tx_id: &'a [u8; HASH_SIZE],
     first: u64,
@@ -48,10 +49,10 @@ struct Untrusted<'a> {
     proof: &'a [u8],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Reject {
     TxId,
-    TxPath(TxRootError),
+    TxPath(NotedVerifyError),
     BlockTotal,
     Segment(VerifyError),
     /// The segment bytes cover a different count from the one requested.
@@ -124,10 +125,14 @@ fn block_producer(geometry: Geometry, bodies: &[Vec<u8>]) -> Produced {
             }
         })
         .collect::<Vec<_>>();
-    let tree = TxRootTree::from_entries(&entries).expect("block");
+    let tree = NotedTree::<TxRootDomain>::from_entries(&entries).expect("block");
+    let block_total = entries
+        .iter()
+        .map(|entry| entry.data_size.div_ceil(entry.chunk_size))
+        .sum();
     Produced {
         tx_root: tree.root(),
-        block_total: tree.block_total_chunks(),
+        block_total,
         entries,
     }
 }
@@ -162,10 +167,11 @@ fn node(
         covered,
     )
     .expect("paths");
-    let tx_path = TxRootTree::from_entries(entries)
+    let tx_path = NotedTree::<TxRootDomain>::from_entries(entries)
         .expect("block")
         .proof(index)
-        .expect("path");
+        .expect("path")
+        .into_bytes();
     NodeAnswer {
         entry,
         index,
@@ -203,15 +209,17 @@ fn reader(trusted: &Trusted<'_>, got: &Untrusted<'_>) -> Result<(), Reject> {
     // geometry the caller trusts, not from the answer.
     let mut entry = *got.entry;
     entry.chunk_size = trusted.geometry.chunk_size();
-    let (_range, block_total) = verify_tx_root_path(
+    let opened = verify_noted_path::<TxRootDomain>(
         trusted.tx_root,
         got.index,
         got.tx_count,
-        got.tx_path,
+        &NotedProof::from_receipt(got.tx_path.to_vec()),
         &entry,
     )
     .map_err(Reject::TxPath)?;
-    if block_total != trusted.block_total {
+    if opened.end > trusted.block_total
+        || (got.index + 1 == got.tx_count && opened.end != trusted.block_total)
+    {
         return Err(Reject::BlockTotal);
     }
     let commitment = commitment(trusted.geometry, &entry);
@@ -228,17 +236,26 @@ fn reader(trusted: &Trusted<'_>, got: &Untrusted<'_>) -> Result<(), Reject> {
     if derived != trusted.count {
         return Err(Reject::SegmentCount);
     }
-    // A one-segment range proof is that segment's proof.
+    // A one-segment range proof is that segment's proof without the leading `be16(s)`.
     if trusted.count == 1 {
         let per_chunk = u64::from(trusted.geometry.segments_per_chunk());
+        let local_segment = u32::try_from(trusted.first % per_chunk).expect("segment");
+        let mut single_proof =
+            Vec::with_capacity(irys_data_tree::SEGMENT_INDEX_LEN + got.proof.len());
+        single_proof.extend_from_slice(
+            &u16::try_from(local_segment)
+                .expect("segment fits u16")
+                .to_be_bytes(),
+        );
+        single_proof.extend_from_slice(got.proof);
         verify_segment(
             trusted.geometry,
             &commitment,
             got.entry.data_size,
             u32::try_from(trusted.first / per_chunk).expect("chunk"),
-            u32::try_from(trusted.first % per_chunk).expect("segment"),
+            local_segment,
             got.bytes,
-            got.proof,
+            &single_proof,
         )
         .map_err(Reject::Segment)?;
     }
@@ -358,7 +375,7 @@ fn reject(
     must_reject(*trusted, view(answer, &bad_bytes, proof), CHUNK_MISMATCH);
     let bad_proof = flipped(proof, 0);
     must_reject(*trusted, view(answer, bytes, &bad_proof), CHUNK_MISMATCH);
-    let bad_path = flipped(&answer.tx_path, answer.tx_path.len() - 1);
+    let bad_path = flipped(&answer.tx_path, answer.tx_path.len() - 9);
     must_reject(
         *trusted,
         Untrusted {
@@ -378,24 +395,28 @@ fn reject(
 
     let mut entry = answer.entry;
     entry.data_size += 1;
-    must_reject(
-        *trusted,
-        Untrusted {
-            entry: &entry,
-            ..honest
-        },
-        ROOT_MISMATCH,
-    );
+    assert!(matches!(
+        reader(
+            trusted,
+            &Untrusted {
+                entry: &entry,
+                ..honest
+            },
+        ),
+        Err(Reject::TxPath(NotedVerifyError::EntryMismatch { .. }))
+    ));
     entry = answer.entry;
     entry.data_root[0] ^= 1;
-    must_reject(
-        *trusted,
-        Untrusted {
-            entry: &entry,
-            ..honest
-        },
-        ROOT_MISMATCH,
-    );
+    assert!(matches!(
+        reader(
+            trusted,
+            &Untrusted {
+                entry: &entry,
+                ..honest
+            },
+        ),
+        Err(Reject::TxPath(NotedVerifyError::EntryMismatch { .. }))
+    ));
     entry = answer.entry;
     entry.tx_id[0] ^= 1;
     must_reject(
@@ -434,7 +455,7 @@ fn reject(
 
     let mut root = *produced.tx_root.as_bytes();
     root[0] ^= 1;
-    let bad_root = NodeHash::from(root);
+    let bad_root = NotedRoot::<TxRootDomain>::from_header(root);
     must_reject(
         Trusted {
             tx_root: &bad_root,
@@ -445,20 +466,14 @@ fn reject(
     );
 
     // Chunk size is not in the entry hash. The reader takes the width from the
-    // trusted geometry. Testing data is 99 bytes: one mainnet chunk, and that
-    // leaf does not match the testing transaction root. The mainnet target is
-    // 786435 bytes and starts at chunk 1 of a 9-chunk block. The testing chunk
-    // size makes its width 24577, so the path end is 24578.
-    let (other_geometry, wrong_width) = if *geometry == Geometry::TESTING {
-        (Geometry::MAINNET, Reject::TxPath(TxRootError::RootMismatch))
+    // trusted geometry. Testing data is 99 bytes (width 4 in testing, 1 in
+    // mainnet); mainnet data is 786,435 bytes (width 4 in mainnet, 24,577 in
+    // testing). The noted path opens [1, 5), so the other geometry fails the
+    // range-width check.
+    let (other_geometry, expected_width) = if *geometry == Geometry::TESTING {
+        (Geometry::MAINNET, 1)
     } else {
-        (
-            Geometry::TESTING,
-            Reject::TxPath(TxRootError::EndPastBlockTotal {
-                end: 24_578,
-                block_total: 9,
-            }),
-        )
+        (Geometry::TESTING, 24_577)
     };
     assert_eq!(
         reader(
@@ -468,7 +483,12 @@ fn reject(
             },
             &honest,
         ),
-        Err(wrong_width)
+        Err(Reject::TxPath(NotedVerifyError::RangeWidthMismatch {
+            expected: expected_width,
+            actual: 4,
+            actual_start: 1,
+            actual_end: 5,
+        }))
     );
 }
 
