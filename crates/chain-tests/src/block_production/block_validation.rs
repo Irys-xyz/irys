@@ -584,11 +584,96 @@ fn build_capacity_block(ctx: &mut PrevalidationTestContext) -> Result<Arc<Sealed
     )?))
 }
 
+fn ledger_ids(header: &IrysBlockHeader) -> Vec<u32> {
+    header
+        .data_ledgers
+        .iter()
+        .map(|ledger| ledger.ledger_id)
+        .collect()
+}
+
+/// A header that prevalidation accepts is inside the admission bounds.
+/// The cases are a produced block: the four-ledger list, the two-ledger list,
+/// and an epoch-boundary block. The proof cap is the separate capacity block.
+#[test_log::test(tokio::test)]
+async fn produced_headers_that_prevalidate_pass_admission() -> Result<()> {
+    let full_ids: Vec<u32> = DataLedger::ALL
+        .iter()
+        .map(|ledger| ledger.get_id())
+        .collect();
+    let pre_cascade_ids = vec![DataLedger::Publish.get_id(), DataLedger::Submit.get_id()];
+
+    let full = PrevalidationTestContext::new().await?;
+    let full_header = full.block.header();
+    assert_eq!(full_header.version(), 2);
+    assert_eq!(ledger_ids(full_header), full_ids);
+    assert!(
+        !full_header.height.is_multiple_of(
+            full.node
+                .node_ctx
+                .config
+                .consensus
+                .epoch
+                .num_blocks_in_epoch
+        )
+    );
+    full.prevalidate(&full.block).await?;
+    full_header
+        .check_v2_admission_bounds(&full.node.node_ctx.config.consensus)
+        .expect("the four-ledger block must pass admission after prevalidation");
+    full.stop().await;
+
+    let mut pre_cascade = NodeConfig::testing();
+    pre_cascade.consensus.get_mut().hardforks.cascade = None;
+    let pre_cascade = PrevalidationTestContext::new_with_config(pre_cascade).await?;
+    let pre_header = pre_cascade.block.header();
+    assert_eq!(pre_header.version(), 2);
+    assert_eq!(ledger_ids(pre_header), pre_cascade_ids);
+    pre_cascade.prevalidate(&pre_cascade.block).await?;
+    pre_header
+        .check_v2_admission_bounds(&pre_cascade.node.node_ctx.config.consensus)
+        .expect("the two-ledger block must pass admission after prevalidation");
+    pre_cascade.stop().await;
+
+    let mut epoch_config = NodeConfig::testing();
+    epoch_config.consensus.get_mut().epoch.num_blocks_in_epoch = 1;
+    let epoch = PrevalidationTestContext::new_with_config(epoch_config).await?;
+    let epoch_header = epoch.block.header();
+    assert_eq!(epoch_header.version(), 2);
+    assert_eq!(ledger_ids(epoch_header), full_ids);
+    assert_eq!(epoch_header.height, 1);
+    assert!(
+        epoch_header.height.is_multiple_of(
+            epoch
+                .node
+                .node_ctx
+                .config
+                .consensus
+                .epoch
+                .num_blocks_in_epoch
+        )
+    );
+    assert!(
+        header_has_no_txs(epoch_header),
+        "the epoch fixture must stay inside the zero commitment ceiling"
+    );
+    epoch.prevalidate(&epoch.block).await?;
+    epoch_header
+        .check_v2_admission_bounds(&epoch.node.node_ctx.config.consensus)
+        .expect("the epoch-boundary block must pass admission after prevalidation");
+    epoch.stop().await;
+    Ok(())
+}
+
 #[test_log::test(tokio::test)]
 async fn exact_ingress_proof_block_cap_passes_prevalidation_and_reports_sizes() -> Result<()> {
     let mut ctx = PrevalidationTestContext::new_with_config(capacity_config()).await?;
     let block = build_capacity_block(&mut ctx)?;
     ctx.prevalidate(&block).await?;
+    block
+        .header()
+        .check_v2_admission_bounds(&ctx.node.node_ctx.config.consensus)
+        .expect("a proof-cap block that prevalidation accepts must pass admission");
     let mut compact = Vec::new();
     block.header().to_compact(&mut compact);
     let json = serde_json::to_vec(block.header())?;
