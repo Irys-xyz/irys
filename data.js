@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797799315381,
+  "lastUpdate": 1797801258741,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27691,6 +27691,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000005",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6dcaf3b53ec3a40719b62817d21e0d4e2ce0338e",
+          "message": "fix(chain): reach the tip and count correctly before auto stake and pledge (#1933)\n\n* fix(chain): reach the trusted peers' tip before auto stake and pledge\n\nThe startup task counted existing pledges after 500 ms with no block event\nand no pending validation. Neither shows that the node is at the tip: after\na sync, missing parents are fetched one at a time, with no block event and\nnothing in the block tree to validate. The node then counted too few of its\nown pledges and could pay for more partitions than it has drives for.\n\nRead the tip height from the trusted peers after the sync, and wait until\nthe canonical tip is at that height. Earlier pledges from this node are at\nor below it. If no trusted peer that is in sync answers, keep asking: do\nnot spend funds based on a chain that can be old.\n\n* fix(chain): use other peers' tip for auto stake when none is trusted\n\nWith no trusted peers configured, there was no wait for the tip at all. A\nrestarted node could then count its pledges on an old chain.\n\nAsk the active peers, and stop after 60 s: a peer that is not trusted can\nreport a false height and must not block staking forever.\n\n* fix(chain): compare chain weight, not height, before auto stake\n\nA lighter fork can have the same height as the network's chain. The wait\nthen ended on the wrong fork, and pledges on the other one were not counted.\n\nAlso ignore this node in its own list of trusted peers: its own tip ended\nthe wait at once.\n\n* style: pass the function instead of a closure in a tip wait test\n\n* fix(p2p): follow a moving tip and ignore other chains before auto stake\n\nThe wait read its target once, so it could end on a tip that the network had\nalready left. Read the tip again when the local chain reaches the target.\n\nA trusted address that serves another chain could report a weight that this node\nnever reaches, and block auto stake with no repeated warning. Ignore such answers,\nand warn while the wait goes on.\n\n* fix(mempool): subtract confirmed unpledges from the pledge count\n\nConsensus subtracts the unpledges that wait for the epoch rollup. The pledge\nprovider did not, so a pledge after a confirmed unpledge carried a wrong count and\nprice, and no block could include it.\n\n* fix(chain): never auto pledge above the number of drives\n\nThe number of pledges to post came from chain state only, while each pledge was\nsigned with a count that includes the mempool. A restart before the pledges were\nmined made the node pay for a second set.\n\nRead the count from each built pledge and stop at the number of storage modules.\nConsensus rejects a pledge with a wrong count, so the node cannot pay for too many.\nAlso post no second stake while one is in the mempool, and nothing while an unstake\nis pending.\n\n* fix(p2p): keep one warning timer while the tip wait follows a moving tip\n\nA timer per target never fires when each target is reached quickly.\n\n* fix(mempool): count only pending commitments from the mempool\n\nConfirmed commitments stay in the mempool until their anchor expires, also\nafter an epoch executed them. An executed unpledge was then subtracted again\nfrom an epoch count that no longer has its pledge.\n\nTake confirmed commitments from the chain state only. Read the mempool before\nthe block tree, so a transaction confirmed between the two reads is not missed.\n\nAuto stake posts nothing while an unpledge is pending: the pledge count is now\nnet of unpledges, so a restart would pay again for a pledge that the operator\nis removing. It no longer skips the stake when one is in the mempool, because\nthat stake can be one that is never mined.\n\n* fix(chain): stop auto stake when the mempool cannot be read\n\nA failed read looked the same as \"no pending unpledge\", so auto stake could\npay again for a pledge that the operator is removing.\n\nAlso ignore this node in the trusted peers by its gossip address: the tip\nrequest goes to that address, and the node's own tip proves nothing.\n\n* docs(actors): remove stale snapshot-deduplication comment in pledge_provider",
+          "timestamp": "2026-12-20T21:00:08Z",
+          "tree_id": "b701a48e62d72cfd61ef739ecb417a222ac58ab6",
+          "url": "https://github.com/Irys-xyz/irys/commit/6dcaf3b53ec3a40719b62817d21e0d4e2ce0338e"
+        },
+        "date": 1797801255012,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.007882,
+            "range": "± 0.001135",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.111359,
+            "range": "± 0.0034",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.151735,
+            "range": "± 0.08795",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 7.819571,
+            "range": "± 0.517856",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.073722,
+            "range": "± 0.00318",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 730.102989,
+            "range": "± 27.264302",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 889.019092,
+            "range": "± 12.58787",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.091234,
+            "range": "± 0.00212",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 912.801902,
+            "range": "± 14.162162",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1255.419264,
+            "range": "± 140.312104",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026649,
+            "range": "± 0.001141",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 138.257687,
+            "range": "± 0.512423",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 179.699644,
+            "range": "± 0.614819",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.000093,
+            "range": "± 0.000003",
             "unit": "ms/iter"
           }
         ]
