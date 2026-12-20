@@ -253,13 +253,19 @@ impl ChunkProvider {
         // The module can move to another slot on this ledger after selection.
         // The captured slot then does not cover the offset: a miss, not an error.
         // A missing slot or a width change is the same. An end that does not
-        // fit is a failed read of this offset.
+        // fit fails this read only when the offset is inside that slot.
         match snapshot.ledger_range() {
             crate::LedgerRangeRead::Ready(range) if !range.contains_point(ledger_offset) => {
                 note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
                 return Ok(None);
             }
             crate::LedgerRangeRead::Ready(_) => {}
+            read @ crate::LedgerRangeRead::EndOverflow { .. }
+                if !read.contains_point(ledger_offset) =>
+            {
+                note_chunk_read(SERVE_LEDGER, "storage_module", "miss");
+                return Ok(None);
+            }
             crate::LedgerRangeRead::EndOverflow { .. } => {
                 note_chunk_read(SERVE_LEDGER, "storage_module", "error");
                 return Err(eyre::eyre!("ledger slot end overflow"));
@@ -2128,6 +2134,93 @@ mod tests {
             notes.contains(&("serve_span", "storage_module", "error")),
             "an overflowing slot end was not a read error: {notes:?}"
         );
+    }
+
+    /// The requested offset sits in the overflowing slot. That read fails.
+    #[test]
+    fn point_read_of_an_offset_inside_an_overflowing_slot_is_an_error() {
+        let (tmp, config) = opened_span("point-slot-end-overflow", 4);
+        let chunks = 4_u64;
+        let slot = usize::try_from(u64::MAX / chunks).expect("slot index fits");
+        let start = (slot as u64) * chunks;
+        assert!(
+            start.checked_add(chunks).is_none(),
+            "the fixture must overflow the exclusive end"
+        );
+        let module = StorageModule::new(
+            &StorageModuleInfo {
+                id: 0,
+                partition_assignment: Some(PartitionAssignment {
+                    slot_index: Some(slot),
+                    partition_hash: H256::repeat_byte(9),
+                    ..PartitionAssignment::default()
+                }),
+                submodules: vec![(partition_chunk_offset_ie!(0, 4), "hdd0".into())],
+            },
+            &config,
+        )
+        .expect("module with an overflowing slot");
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::new(module)], db);
+
+        let error = provider
+            .get_chunk_by_ledger_offset(DataLedger::Publish, LedgerChunkOffset::from(start))
+            .expect_err("a point read inside an overflowing slot is a failed read");
+        assert!(
+            error.to_string().contains("ledger slot end overflow"),
+            "{error}"
+        );
+    }
+
+    /// Selection sees slot 0. The snapshot then shows a slot whose end does
+    /// not fit and whose start is above the requested offset. That is a miss.
+    #[test]
+    fn point_read_misses_when_the_slot_moves_to_an_overflow_outside_the_offset() -> eyre::Result<()>
+    {
+        let (tmp, config) = opened_span("point-overflow-outside-offset", 4);
+        let sm = Arc::new(assigned(&config, 0, 0, "hdd0", 4));
+        let before = sm.partition_assignment().expect("assigned");
+        let db = create_test_db(&tmp.path().join("db"));
+        let provider = make_provider(config, vec![Arc::clone(&sm)], db);
+        sm.pause_next_sync_at(
+            crate::models::storage_module::SyncPausePoint::AfterServeModuleSelected,
+        );
+        let reading = Arc::clone(&sm);
+        let overflow_slot = usize::try_from(u64::MAX / 4).expect("slot index fits");
+        let result = std::thread::scope(|scope| {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let result = provider
+                    .get_chunk_by_ledger_offset(DataLedger::Publish, LedgerChunkOffset::from(0));
+                let _ = done_tx.send(result);
+            });
+            struct Release<'a>(&'a StorageModule);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    self.0.release_sync_pause();
+                }
+            }
+            let _release = Release(&reading);
+            assert!(
+                reading.wait_for_sync_pause(std::time::Duration::from_secs(5)),
+                "point read did not pause before the snapshot"
+            );
+            let mut moved = before;
+            moved.slot_index = Some(overflow_slot);
+            reading.set_memory_assignment(Some(moved));
+            reading.release_sync_pause();
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("point read finished")
+        });
+        match result {
+            Ok(None) => Ok(()),
+            other => {
+                eyre::bail!(
+                    "a slot move to an overflowing slot outside the offset must be a miss, got {other:?}"
+                )
+            }
+        }
     }
 
     /// The overflowing slot is present. A different slot that holds the chunk
