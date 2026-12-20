@@ -1283,11 +1283,14 @@ fn check_existing_store_pair(
     recover: bool,
 ) -> eyre::Result<()> {
     let consensus = classify_existing_store(consensus_path, consensus_args.clone())?;
-    let cache = classify_existing_store(cache_path, cache_args.clone())?;
-    // Readable stores first. A recovery write must not run before the peer is refused.
+    // An opened consensus store is refused before the cache path is classified.
+    // A cache path that is not a database must not hide a consensus row error,
+    // and a recovery write must not run before that refusal.
     if let ExistingStore::Opened(env) = &consensus {
         refuse_unbootable_consensus(env)?;
     }
+    let cache = classify_existing_store(cache_path, cache_args.clone())?;
+    // A recovery write must not run before an opened cache is refused.
     if let ExistingStore::Opened(env) = &cache {
         let consensus_env = match &consensus {
             ExistingStore::Opened(env) => Some(env),
