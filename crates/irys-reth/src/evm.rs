@@ -2270,6 +2270,31 @@ mod tests {
             (spec, evm_config)
         }
 
+        fn assert_pinned_cfg_env(cfg: &revm::context::CfgEnv) {
+            use revm::context_interface::Cfg as _;
+
+            assert_eq!(*cfg.spec(), SpecId::PRAGUE);
+            assert_eq!(cfg.chain_id(), 1270);
+            assert!(cfg.tx_chain_id_check);
+            assert_eq!(cfg.limit_contract_code_size, None);
+            assert_eq!(cfg.limit_contract_initcode_size, None);
+            assert_eq!(cfg.tx_gas_limit_cap, None);
+            assert_eq!(cfg.max_code_size(), 24_576);
+            assert_eq!(cfg.max_initcode_size(), 49_152);
+            assert_eq!(cfg.tx_gas_limit_cap(), u64::MAX);
+            assert_eq!(cfg.max_blobs_per_tx(), Some(9));
+            assert!(!cfg.is_eip3607_disabled());
+            assert!(!cfg.is_eip3541_disabled());
+            assert!(!cfg.is_eip7623_disabled());
+            assert!(!cfg.is_balance_check_disabled());
+            assert!(!cfg.is_block_gas_limit_disabled());
+            assert!(!cfg.is_nonce_check_disabled());
+            assert!(!cfg.is_base_fee_check_disabled());
+            assert!(!cfg.is_priority_fee_check_disabled());
+            assert!(!cfg.is_fee_charge_disabled());
+            assert_eq!(cfg.memory_limit(), (1_u64 << 32) - 1);
+        }
+
         /// Pin all consensus-relevant `CfgEnv` and `BlockEnv` fields produced by
         /// `IrysEvmConfig::evm_env` and `IrysEvmConfig::next_evm_env`.
         #[test]
@@ -2278,55 +2303,82 @@ mod tests {
             let genesis_header = spec.genesis_header.header();
 
             let evm_env = evm_config.evm_env(genesis_header).unwrap();
-            assert_eq!(evm_env.cfg_env.spec, SpecId::PRAGUE);
-            assert_eq!(evm_env.cfg_env.chain_id, 1270);
-            assert!(evm_env.cfg_env.tx_chain_id_check);
-            assert_eq!(evm_env.cfg_env.limit_contract_code_size, None);
-            assert_eq!(evm_env.cfg_env.limit_contract_initcode_size, None);
-            assert!(!evm_env.cfg_env.disable_nonce_check);
-            assert_eq!(evm_env.cfg_env.max_blobs_per_tx, Some(9));
-            assert_eq!(evm_env.cfg_env.tx_gas_limit_cap, None);
-            assert_eq!(evm_env.cfg_env.memory_limit, (1_u64 << 32) - 1);
-            assert_eq!(
-                evm_env.block_env.blob_excess_gas_and_price,
-                Some(revm::context_interface::block::BlobExcessGasAndPrice::new(
-                    0, 5_007_716
-                ))
-            );
+            assert_pinned_cfg_env(&evm_env.cfg_env);
+            assert_eq!(evm_env.block_env.number, U256::ZERO);
+            assert_eq!(evm_env.block_env.beneficiary, Address::ZERO);
+            assert_eq!(evm_env.block_env.timestamp, U256::ZERO);
             assert_eq!(evm_env.block_env.gas_limit, 30_000_000);
             assert_eq!(evm_env.block_env.basefee, 1_000_000_000);
+            assert_eq!(evm_env.block_env.difficulty, U256::ZERO);
+            assert_eq!(evm_env.block_env.prevrandao, Some(B256::ZERO));
+            let genesis_blob = evm_env
+                .block_env
+                .blob_excess_gas_and_price
+                .expect("Prague genesis sets blob_excess_gas_and_price");
+            assert_eq!(
+                (genesis_blob.excess_blob_gas, genesis_blob.blob_gasprice),
+                (0, 1)
+            );
 
+            // Non-genesis header with distinct mapped inputs and nonzero excess blob gas
+            // (10,000,000 distinguishes Prague update fraction 5,007,716 -> price 7
+            // from Cancun update fraction 3,338,477 -> price 19).
+            let mut non_genesis = genesis_header.clone();
+            non_genesis.number = 7;
+            non_genesis.timestamp = 1_700_000_000;
+            non_genesis.beneficiary = Address::repeat_byte(0x55);
+            non_genesis.difficulty = U256::ZERO;
+            non_genesis.mix_hash = B256::repeat_byte(0xCC);
+            non_genesis.gas_limit = 30_000_000;
+            non_genesis.base_fee_per_gas = Some(1_000_000_000);
+            non_genesis.excess_blob_gas = Some(10_000_000);
+
+            let replay_env = evm_config.evm_env(&non_genesis).unwrap();
+            assert_pinned_cfg_env(&replay_env.cfg_env);
+            assert_eq!(replay_env.block_env.number, U256::from(7));
+            assert_eq!(replay_env.block_env.beneficiary, Address::repeat_byte(0x55));
+            assert_eq!(replay_env.block_env.timestamp, U256::from(1_700_000_000));
+            assert_eq!(replay_env.block_env.gas_limit, 30_000_000);
+            assert_eq!(replay_env.block_env.basefee, 1_000_000_000);
+            assert_eq!(replay_env.block_env.difficulty, U256::ZERO);
+            assert_eq!(
+                replay_env.block_env.prevrandao,
+                Some(B256::repeat_byte(0xCC))
+            );
+            let replay_blob = replay_env
+                .block_env
+                .blob_excess_gas_and_price
+                .expect("Prague replay sets blob_excess_gas_and_price");
+            assert_eq!(
+                (replay_blob.excess_blob_gas, replay_blob.blob_gasprice),
+                (10_000_000, 7)
+            );
+
+            // Request a next gas_limit different from parent's 30,000,000 so copying
+            // the parent's gas_limit would fail.
             let attrs = NextBlockEnvAttributes {
                 timestamp: 12,
                 suggested_fee_recipient: Address::repeat_byte(0xAA),
                 prev_randao: B256::repeat_byte(0xBB),
-                gas_limit: 30_000_000,
+                gas_limit: 29_980_000,
                 parent_beacon_block_root: Some(B256::ZERO),
                 withdrawals: None,
                 extra_data: Bytes::new(),
             };
             let next_env = evm_config.next_evm_env(genesis_header, &attrs).unwrap();
-            assert_eq!(next_env.cfg_env.spec, SpecId::PRAGUE);
-            assert_eq!(next_env.cfg_env.chain_id, 1270);
-            assert!(next_env.cfg_env.tx_chain_id_check);
-            assert_eq!(next_env.cfg_env.limit_contract_code_size, None);
-            assert_eq!(next_env.cfg_env.limit_contract_initcode_size, None);
-            assert!(!next_env.cfg_env.disable_nonce_check);
-            assert_eq!(next_env.cfg_env.max_blobs_per_tx, Some(9));
-            assert_eq!(next_env.cfg_env.tx_gas_limit_cap, None);
-            assert_eq!(next_env.cfg_env.memory_limit, (1_u64 << 32) - 1);
+            assert_pinned_cfg_env(&next_env.cfg_env);
             assert_eq!(next_env.block_env.number, U256::from(1));
             assert_eq!(next_env.block_env.beneficiary, Address::repeat_byte(0xAA));
             assert_eq!(next_env.block_env.timestamp, U256::from(12));
-            assert_eq!(next_env.block_env.gas_limit, 30_000_000);
+            assert_eq!(next_env.block_env.gas_limit, 29_980_000);
             assert_eq!(next_env.block_env.basefee, 875_000_000);
+            assert_eq!(next_env.block_env.difficulty, U256::ZERO);
             assert_eq!(next_env.block_env.prevrandao, Some(B256::repeat_byte(0xBB)));
-            assert_eq!(
-                next_env.block_env.blob_excess_gas_and_price,
-                Some(revm::context_interface::block::BlobExcessGasAndPrice::new(
-                    0, 5_007_716
-                ))
-            );
+            let next_blob = next_env
+                .block_env
+                .blob_excess_gas_and_price
+                .expect("Prague next_evm_env sets blob_excess_gas_and_price");
+            assert_eq!((next_blob.excess_blob_gas, next_blob.blob_gasprice), (0, 1));
         }
 
         /// Pin the exact sorted set of active precompile addresses created by
