@@ -1135,14 +1135,17 @@ mod cap_tests {
     #[tokio::test]
     async fn replaced_public_client_cannot_follow_a_receipt_redirect() {
         let (port, hits) = spawn_redirect_pair();
-        let mut api_client = IrysApiClient::default();
         // Default reqwest policy follows redirects. Timeouts match the
         // built-in client so this test fails on the redirect, not on a hang.
-        api_client.client = Client::builder()
-            .timeout(CLIENT_TIMEOUT)
-            .read_timeout(CLIENT_TIMEOUT)
-            .build()
-            .expect("default redirect client");
+        // The private receipt client still comes from `default`.
+        let api_client = IrysApiClient {
+            client: Client::builder()
+                .timeout(CLIENT_TIMEOUT)
+                .read_timeout(CLIENT_TIMEOUT)
+                .build()
+                .expect("default redirect client"),
+            ..IrysApiClient::default()
+        };
         let err = api_client
             .get_tx_receipt(
                 format!("127.0.0.1:{port}").parse().expect("addr"),
