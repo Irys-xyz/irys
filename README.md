@@ -88,7 +88,7 @@ The `analyze` command identifies tests whose actual CPU usage doesn't match thei
 See [`crates/utils/nextest-monitor/README.md`](crates/utils/nextest-monitor/README.md) for full documentation.
 
 ## Debugging
-If you're debugging and noticing any issues (i.e unable to inspect local variables)\
+If you're debugging and noticing any issues (i.e. unable to inspect local variables)\
 comment out all instances of the  `debug = "line-tables-only"` and `split-debuginfo = "unpacked"` lines in the root Cargo.toml\
 these options accelerate debug build times at the cost of interfering with debugging.
 
