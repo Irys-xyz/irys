@@ -3463,6 +3463,332 @@ mod tests {
         );
     }
 
+    fn testing_config(dir: &std::path::Path) -> NodeConfig {
+        let mut config = NodeConfig::testing();
+        config.base_directory = dir.to_path_buf();
+        config
+    }
+
+    fn consensus_open_args() -> irys_database::reth_db::mdbx::DatabaseArguments {
+        irys_database::consensus_db_args(&NodeConfig::testing().database)
+            .expect("testing consensus args")
+            .with_log_level(None)
+            .with_exclusive(Some(false))
+    }
+
+    fn open_error_code(err: &irys_database::reth_db::DatabaseError) -> Option<i32> {
+        match err {
+            irys_database::reth_db::DatabaseError::Open(info)
+            | irys_database::reth_db::DatabaseError::InitTx(info)
+            | irys_database::reth_db::DatabaseError::Read(info) => Some(info.code),
+            _ => None,
+        }
+    }
+
+    fn is_wanna_recovery(err: &irys_database::reth_db::DatabaseError) -> bool {
+        open_error_code(err)
+            == Some(irys_database::reth_db::mdbx::Error::WannaRecovery.to_err_code())
+    }
+
+    /// The child commits with `UtterlyNoSync` and exits without closing the
+    /// environment, so the next read-only open needs recovery.
+    fn leave_unsynced_consensus(path: &std::ffi::OsStr) -> ! {
+        use irys_database::reth_db::Database as _;
+
+        let path = std::path::Path::new(path);
+        let with_row = std::env::var_os("IRYS_UNSYNCED_MDBX_ROW").is_some();
+        let env = irys_database::reth_db::DatabaseEnv::open(
+            path,
+            irys_database::reth_db::DatabaseEnvKind::RW,
+            consensus_open_args(),
+        )
+        .expect("open env to leave unsynced");
+        // A commit with no page change does not leave an unsteady meta. A
+        // deleted row still commits, and the named table stays empty.
+        env.update(|tx| {
+            let db = tx
+                .inner()
+                .create_db(
+                    Some("IrysBlockHeaders"),
+                    irys_database::reth_db::mdbx::DatabaseFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("create table: {err}"))?;
+            tx.inner()
+                .put(
+                    db.dbi(),
+                    b"k",
+                    b"v",
+                    irys_database::reth_db::mdbx::WriteFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("put row: {err}"))?;
+            if !with_row {
+                tx.inner()
+                    .del(db.dbi(), b"k", None)
+                    .map_err(|err| eyre::eyre!("delete row: {err}"))?;
+            }
+            Ok::<(), eyre::Report>(())
+        })
+        .expect("commit")
+        .expect("seed");
+        std::fs::write(path.join("left-unsynced"), b"1").expect("marker");
+        std::mem::forget(env);
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        unsafe { _exit(0) }
+    }
+
+    fn spawn_unsynced_consensus(path: &std::path::Path, with_row: bool, test_name: &str) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("test exe"));
+        cmd.env("IRYS_UNSYNCED_MDBX_PATH", path);
+        if with_row {
+            cmd.env("IRYS_UNSYNCED_MDBX_ROW", "1");
+        } else {
+            cmd.env_remove("IRYS_UNSYNCED_MDBX_ROW");
+        }
+        cmd.args(["--exact", test_name, "--test-threads", "1"]);
+        let output = cmd.output().expect("spawn unsynced child");
+        assert!(
+            output.status.success(),
+            "unsynced child failed: status {} stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            path.join("left-unsynced").is_file(),
+            "child exited before the unsynced commit"
+        );
+    }
+
+    fn assert_consensus_wants_recovery(path: &std::path::Path) {
+        let err = irys_database::reth_db::DatabaseEnv::open(
+            path,
+            irys_database::reth_db::DatabaseEnvKind::RO,
+            consensus_open_args(),
+        )
+        .expect_err("read-only open of an unsynced env");
+        assert!(
+            is_wanna_recovery(&err),
+            "expected MDBX recovery, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn empty_env_without_named_tables_opens_through_init() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        let env = irys_database::reth_db::DatabaseEnv::open(
+            &consensus_dir,
+            irys_database::reth_db::DatabaseEnvKind::RW,
+            consensus_open_args(),
+        )
+        .expect("create an env with no named tables");
+        drop(env);
+
+        super::init_irys_db(&config).expect("an empty store with no named tables must open");
+    }
+
+    #[test]
+    fn rows_without_a_metadata_table_are_refused_through_init() {
+        use irys_database::reth_db::Database as _;
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        let env = irys_database::reth_db::DatabaseEnv::open(
+            &consensus_dir,
+            irys_database::reth_db::DatabaseEnvKind::RW,
+            consensus_open_args(),
+        )
+        .expect("create an env with no named tables");
+        env.update(|tx| {
+            let db = tx
+                .inner()
+                .create_db(
+                    Some("IrysBlockHeaders"),
+                    irys_database::reth_db::mdbx::DatabaseFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("create table: {err}"))?;
+            tx.inner()
+                .put(
+                    db.dbi(),
+                    b"k",
+                    b"v",
+                    irys_database::reth_db::mdbx::WriteFlags::empty(),
+                )
+                .map_err(|err| eyre::eyre!("put row: {err}"))?;
+            Ok::<(), eyre::Report>(())
+        })
+        .expect("write txn")
+        .expect("seed one block-header row");
+        drop(env);
+
+        let err = super::init_irys_db(&config)
+            .expect_err("a named table with a row and no metadata table must be refused");
+        assert!(
+            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .is_some(),
+            "got: {err}"
+        );
+        assert!(!cache_dir.exists(), "refusal must not create the cache dir");
+    }
+
+    #[test]
+    fn directory_at_the_cache_file_does_not_create_consensus() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_file = config.irys_cache_data_dir().join("mdbx.dat");
+        std::fs::create_dir_all(&cache_file).expect("directory where mdbx.dat would be");
+        assert!(!consensus_dir.exists());
+
+        let err = super::init_irys_db(&config).expect_err("a directory is not a database file");
+        assert!(
+            !consensus_dir.exists(),
+            "a directory at the cache file must not create the consensus dir, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("not a database file"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn corrupt_consensus_file_keeps_the_database_error() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        std::fs::write(consensus_dir.join("mdbx.dat"), b"not a database").expect("bad file");
+
+        let err = super::init_irys_db(&config).expect_err("a corrupt file must not open");
+        assert!(
+            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .is_some(),
+            "the MDBX error code must survive preflight, got: {err}"
+        );
+        assert!(
+            !cache_dir.exists(),
+            "the failed open must not create the cache"
+        );
+    }
+
+    #[test]
+    fn unsynced_empty_consensus_opens_through_init() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
+            leave_unsynced_consensus(&path);
+        }
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        spawn_unsynced_consensus(
+            &consensus_dir,
+            false,
+            "chain::tests::unsynced_empty_consensus_opens_through_init",
+        );
+        assert_consensus_wants_recovery(&consensus_dir);
+
+        super::init_irys_db(&config).expect("recovery of an empty unsynced env must open");
+    }
+
+    #[test]
+    fn unsynced_rows_without_metadata_are_refused_after_recovery() {
+        use irys_testing_utils::utils::TempDirBuilder;
+
+        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
+            leave_unsynced_consensus(&path);
+        }
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        spawn_unsynced_consensus(
+            &consensus_dir,
+            true,
+            "chain::tests::unsynced_rows_without_metadata_are_refused_after_recovery",
+        );
+        assert_consensus_wants_recovery(&consensus_dir);
+
+        let err = super::init_irys_db(&config)
+            .expect_err("rows without metadata must still be refused after recovery");
+        assert!(
+            err.downcast_ref::<irys_database::reth_db::DatabaseError>()
+                .is_some(),
+            "got: {err}"
+        );
+        assert!(!cache_dir.exists(), "refusal must not create the cache dir");
+        irys_database::reth_db::DatabaseEnv::open(
+            &consensus_dir,
+            irys_database::reth_db::DatabaseEnvKind::RO,
+            consensus_open_args(),
+        )
+        .expect("recovery runs before the row refusal, so a later read-only open works");
+    }
+
+    #[test]
+    fn readable_bad_cache_is_refused_before_consensus_recovery() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{CacheTables, CachedDataRoots};
+        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{DataCommitment, DatabaseVersion, H256};
+
+        if let Some(path) = std::env::var_os("IRYS_UNSYNCED_MDBX_PATH") {
+            leave_unsynced_consensus(&path);
+        }
+        let dir = TempDirBuilder::new().build();
+        let config = testing_config(dir.path());
+        let consensus_dir = config.irys_consensus_data_dir();
+        std::fs::create_dir_all(&consensus_dir).expect("consensus dir");
+        spawn_unsynced_consensus(
+            &consensus_dir,
+            false,
+            "chain::tests::readable_bad_cache_is_refused_before_consensus_recovery",
+        );
+        assert_consensus_wants_recovery(&consensus_dir);
+
+        let cache = open_or_create_db(
+            config.irys_cache_data_dir(),
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                tx.put::<RawTable<CachedDataRoots>>(
+                    RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
+                    RawValue::from_vec(vec![0, 0x80]),
+                )?;
+                Ok(())
+            })
+            .expect("seed a tagged V7 cache row");
+        drop(cache);
+
+        let err = super::init_irys_db(&config).expect_err("a bad V7 cache must be refused");
+        assert!(err.to_string().contains("CachedDataRoots"), "{err}");
+        assert_consensus_wants_recovery(&consensus_dir);
+    }
+
     mod vdf_free_run {
         use super::*;
 

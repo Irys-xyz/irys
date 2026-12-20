@@ -2,7 +2,8 @@ use crate::db::IrysDatabaseExt as _;
 use irys_types::{DatabaseVersion, H256};
 
 use crate::reth_db::{
-    DatabaseEnv, DatabaseError,
+    DatabaseEnv, DatabaseEnvKind, DatabaseError,
+    mdbx::DatabaseArguments,
     transaction::{DbTx, DbTxMut},
 };
 
@@ -1045,19 +1046,74 @@ where
     Ok(())
 }
 
+/// What a path holds before any write.
+enum ExistingStore {
+    /// No `mdbx.dat`. The directory is left untouched.
+    Absent,
+    /// A read-only environment. The caller checks it before any recovery write.
+    Opened(DatabaseEnv),
+    /// `MDBX_WANNA_RECOVERY`. Only a read-write open can repair this environment.
+    NeedsRecovery,
+}
+
+fn database_error_code(err: &DatabaseError) -> Option<i32> {
+    match err {
+        DatabaseError::Open(info) | DatabaseError::InitTx(info) | DatabaseError::Read(info) => {
+            Some(info.code)
+        }
+        _ => None,
+    }
+}
+
+fn is_wanna_recovery(err: &DatabaseError) -> bool {
+    database_error_code(err) == Some(crate::reth_db::mdbx::Error::WannaRecovery.to_err_code())
+}
+
+/// Missing DBI. `database_schema_version` returns this when `Metadata` was never
+/// created. A missing key inside an existing table is `Ok(None)`, not this error.
+fn is_missing_named_table(err: &DatabaseError) -> bool {
+    database_error_code(err) == Some(crate::reth_db::mdbx::Error::NotFound.to_err_code())
+}
+
 /// Open `path` only when `mdbx.dat` is already a file. A missing file is not
-/// an environment, and this function does not create the directory.
-fn open_existing_ro(
+/// an environment, and this function does not create the directory. A directory
+/// or any other lookup error is returned. The MDBX error is returned as
+/// [`DatabaseError`], including `MDBX_WANNA_RECOVERY`.
+fn classify_existing_store(
     path: &std::path::Path,
-    args: crate::reth_db::mdbx::DatabaseArguments,
-) -> eyre::Result<Option<DatabaseEnv>> {
-    if !path.join("mdbx.dat").is_file() {
-        return Ok(None);
+    args: DatabaseArguments,
+) -> eyre::Result<ExistingStore> {
+    use reth_db::Database as _;
+
+    let file = path.join("mdbx.dat");
+    match std::fs::metadata(&file) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => eyre::bail!("{} is not a database file", file.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExistingStore::Absent);
+        }
+        Err(err) => return Err(err.into()),
     }
     let args = args.with_log_level(None).with_exclusive(Some(false));
-    let env = crate::reth_db::DatabaseEnv::open(path, crate::reth_db::DatabaseEnvKind::RO, args)
-        .map_err(|err| eyre::eyre!("read-only open {}: {err}", path.display()))?;
-    Ok(Some(env))
+    let env = match DatabaseEnv::open(path, DatabaseEnvKind::RO, args) {
+        Ok(env) => env,
+        Err(err) if is_wanna_recovery(&err) => return Ok(ExistingStore::NeedsRecovery),
+        Err(err) => return Err(err.into()),
+    };
+    match env.tx() {
+        Ok(_tx) => Ok(ExistingStore::Opened(env)),
+        Err(err) if is_wanna_recovery(&err) => Ok(ExistingStore::NeedsRecovery),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Repair an environment that asked for recovery. The open does not create
+/// named tables, so a missing `Metadata` table stays missing.
+fn recover_existing_store(path: &std::path::Path, args: DatabaseArguments) -> eyre::Result<()> {
+    let args = args.with_log_level(None).with_exclusive(Some(false));
+    let env = DatabaseEnv::open(path, DatabaseEnvKind::RW, args)?;
+    drop(env);
+    Ok(())
 }
 
 /// Cache refusals that run before any stamp write. `consensus` is set when
@@ -1124,22 +1180,62 @@ pub fn refuse_existing_cache(
 
 /// Read stores that already exist before either environment is opened for write.
 /// A missing `mdbx.dat` is skipped, so this does not create that directory.
+///
+/// A store that opens is checked before any recovery write. `MDBX_WANNA_RECOVERY`
+/// is repaired with a read-write open that does not create tables, and the pair
+/// is checked again. One repair attempt is enough.
 pub fn preflight_existing_store_pair(
     consensus_path: &std::path::Path,
     cache_path: &std::path::Path,
-    consensus_args: crate::reth_db::mdbx::DatabaseArguments,
-    cache_args: crate::reth_db::mdbx::DatabaseArguments,
+    consensus_args: DatabaseArguments,
+    cache_args: DatabaseArguments,
 ) -> eyre::Result<()> {
-    let consensus = open_existing_ro(consensus_path, consensus_args)?;
-    let cache = open_existing_ro(cache_path, cache_args)?;
-    // Consensus first. A cache stamp must not hide a store this binary cannot read.
-    if let Some(consensus) = &consensus {
-        refuse_unbootable_consensus(consensus)?;
+    check_existing_store_pair(consensus_path, cache_path, consensus_args, cache_args, true)
+}
+
+fn check_existing_store_pair(
+    consensus_path: &std::path::Path,
+    cache_path: &std::path::Path,
+    consensus_args: DatabaseArguments,
+    cache_args: DatabaseArguments,
+    recover: bool,
+) -> eyre::Result<()> {
+    let consensus = classify_existing_store(consensus_path, consensus_args.clone())?;
+    let cache = classify_existing_store(cache_path, cache_args.clone())?;
+    // Readable stores first. A recovery write must not run before the peer is refused.
+    if let ExistingStore::Opened(env) = &consensus {
+        refuse_unbootable_consensus(env)?;
     }
-    if let Some(cache) = &cache {
-        refuse_existing_cache(cache, consensus.as_ref())?;
+    if let ExistingStore::Opened(env) = &cache {
+        let consensus_env = match &consensus {
+            ExistingStore::Opened(env) => Some(env),
+            _ => None,
+        };
+        refuse_existing_cache(env, consensus_env)?;
     }
-    Ok(())
+    let consensus_needs = matches!(consensus, ExistingStore::NeedsRecovery);
+    let cache_needs = matches!(cache, ExistingStore::NeedsRecovery);
+    if !consensus_needs && !cache_needs {
+        return Ok(());
+    }
+    if !recover {
+        eyre::bail!("database still needs recovery");
+    }
+    drop(consensus);
+    drop(cache);
+    if consensus_needs {
+        recover_existing_store(consensus_path, consensus_args.clone())?;
+    }
+    if cache_needs {
+        recover_existing_store(cache_path, cache_args.clone())?;
+    }
+    check_existing_store_pair(
+        consensus_path,
+        cache_path,
+        consensus_args,
+        cache_args,
+        false,
+    )
 }
 
 /// A V7 cache scan whose read transaction has no duration limit.
@@ -1155,7 +1251,18 @@ pub fn scan_v7_cache_rows(cache: &DatabaseEnv) -> eyre::Result<()> {
 pub fn refuse_unbootable_consensus(consensus: &DatabaseEnv) -> eyre::Result<()> {
     use reth_db::Database as _;
 
-    let raw_consensus = consensus.view(crate::database_schema_version)??;
+    // A missing `Metadata` table is an interrupted init. Accept it only when
+    // every named table is absent or empty. A row without the stamp is refused.
+    let raw_consensus = match consensus.view(crate::database_schema_version) {
+        Ok(Ok(raw)) => raw,
+        Ok(Err(err)) | Err(err) if is_missing_named_table(&err) => {
+            if is_consensus_db_empty(consensus)? {
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+        Ok(Err(err)) | Err(err) => return Err(err.into()),
+    };
     let stored = match raw_consensus {
         Some(raw) => Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
             eyre::eyre!(
