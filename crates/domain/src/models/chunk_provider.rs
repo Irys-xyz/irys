@@ -1212,7 +1212,11 @@ fn cached_path_row(
     #[cfg(test)]
     note_cache_path_row_read();
     let Some(row) = tx.get::<CachedChunks>(meta.chunk_key)? else {
-        return Ok(None);
+        eyre::bail!(
+            "missing cached chunk row for key {} at offset {}",
+            meta.chunk_key,
+            tx_offset
+        );
     };
     if row.data_commitment != data_commitment || row.tx_offset != tx_offset {
         return Ok(None);
@@ -4422,6 +4426,48 @@ mod tests {
             .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?
             .expect("the cache fills the path after the scan stops");
         assert_eq!(paths, paths_of(&tx, 0, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn stored_chunk_paths_reports_missing_cached_chunk_row_as_error() -> eyre::Result<()> {
+        use irys_database::db::DatabaseProviderCacheExt as _;
+        use irys_database::tables::{CachedChunks, CachedChunksIndex};
+
+        let (tmp, config) = opened_span("stored-paths-missing-cached-chunk-row", 4);
+        let tx = tx_of_chunks(&config, 1);
+        let commitment = tx.header.data_commitment(&config.data_tree_geometry());
+
+        // Absent index entry is a clean miss.
+        let empty_provider = make_provider(
+            config.clone(),
+            vec![],
+            create_test_db(&tmp.path().join("empty")),
+        );
+        assert_eq!(
+            empty_provider.get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)?,
+            None
+        );
+
+        // Index entry without its CachedChunks row is a cache read error.
+        let corrupt_db = create_test_db(&tmp.path().join("corrupt"));
+        cache_paths_without_bodies(&corrupt_db, &config, &tx, &[0]);
+        corrupt_db.update_cache_eyre(|wtx| {
+            let entry = wtx
+                .get::<CachedChunksIndex>(commitment)?
+                .expect("index entry seeded");
+            let deleted = wtx.delete::<CachedChunks>(entry.meta.chunk_key, None)?;
+            assert!(deleted, "cached chunk row must be removed");
+            Ok(())
+        })?;
+        let corrupt_provider = make_provider(config, vec![], corrupt_db);
+        let error = corrupt_provider
+            .get_stored_chunk_paths(commitment, tx.header.data_size, 0, 1)
+            .expect_err("an index entry without its CachedChunks row must error");
+        assert!(
+            error.to_string().contains("missing cached chunk row"),
+            "{error}"
+        );
         Ok(())
     }
 
