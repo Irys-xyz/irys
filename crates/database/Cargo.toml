@@ -60,6 +60,7 @@ path = "src/bin/tx_path_derive_bench.rs"
 
 [dev-dependencies]
 workspace-hack.workspace = true
+serde_json.workspace = true
 irys-database = { workspace = true, features = ["test-utils"] }
 irys-config = { workspace = true, features = ["test-utils"] }
 irys-data-tree.workspace = true
