@@ -6732,7 +6732,12 @@ fn validate_shadow_transactions_match<'a>(
             actual_packet
         );
 
-        // Keep the priority-fee diagnostic for envelopes without a tip field.
+        // Consensus tip: must equal the generator's `transaction_fee` (honest
+        // producer path sets compose(..., metadata.transaction_fee)).
+        // INTERIM: dual channel (envelope tip). Do not remove without the
+        // hardfork in design/docs/shadow-tx-priority-fee-in-packet-hardfork.md.
+        // Keep this explicit check ahead of full envelope equality for a clearer
+        // priority-fee diagnostic on envelopes without a tip field.
         let actual_priority_fee = actual_tx.max_priority_fee_per_gas().unwrap_or(0);
         ensure!(
             actual_priority_fee == expected.transaction_fee,
