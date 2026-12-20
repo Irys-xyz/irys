@@ -75,7 +75,7 @@ async fn attempt_data_sync_write(
             DataSyncWriteOutcome::MissingDataRootIndex
         }
         Err(e) => DataSyncWriteOutcome::Other(e.to_string()),
-        Ok(()) => {
+        Ok(_) => {
             // write_data_chunk only enqueues into pending_writes; get_chunk_type
             // can report Data before persistence. Keep the request in an
             // explicit awaiting-durability state until the normal batched sync

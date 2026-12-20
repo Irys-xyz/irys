@@ -633,7 +633,14 @@ enum SyncFailurePoint {
 /// Test barrier. `AfterPresenceCopy` runs inside a durable point that holds
 /// `sync_in_progress`. `AfterIntervalSnapshot` does not: the writer has
 /// copied the interval map and has not taken the file lock.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the occupy pause is constructed when tests are not compiled"
+    )
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[expect(
     clippy::enum_variant_names,
@@ -1214,7 +1221,7 @@ pub struct StorageModule {
     #[cfg(test)]
     sync_failure: Mutex<Option<(SyncFailurePoint, u64)>>,
     /// Pauses one durable point so a test can call `reset` in the gap.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     sync_pause: PauseGate<SyncPausePoint>,
     /// Pauses one checksum check after the bytes are read and before the
     /// offset row is loaded. The durable point can commit in that gap.
@@ -1912,6 +1919,16 @@ enum CrcConfirm {
     NotConfirmed(ChunkBytes),
     /// The offset is in `pending.chunks` or `pending.written_ahead`.
     Unsettled,
+}
+
+/// Whether [`StorageModule::write_data_chunk_queued`] reserved an offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataChunkWrite {
+    /// The lane reserved at least one offset and the sweep finished.
+    Stored,
+    /// The lane reserved nothing. The offset may already be `Data`, or the
+    /// placement may be gone.
+    Unreserved,
 }
 
 /// Errors from [`StorageModule::write_data_chunk`].
@@ -3231,7 +3248,7 @@ impl StorageModule {
             data_writes_paused: AtomicBool::new(false),
             #[cfg(test)]
             sync_failure: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             sync_pause: PauseGate::new(),
             #[cfg(test)]
             crc_check_pause: PauseGate::new(),
@@ -4126,26 +4143,45 @@ impl StorageModule {
     }
 
     /// The next durable point waits at `point` until [`Self::release_sync_pause`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn pause_next_sync_at(&self, point: SyncPausePoint) {
         self.sync_pause.arm(point);
     }
 
     /// `true` when the armed point was reached before `timeout`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn wait_for_sync_pause(&self, timeout: Duration) -> bool {
         self.sync_pause.wait_arrived(timeout)
     }
 
     /// Let a paused durable point continue.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn release_sync_pause(&self) {
         self.sync_pause.release();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn wait_if_sync_paused(&self, point: SyncPausePoint) {
         self.sync_pause.wait_if(point);
+    }
+
+    /// Stop the next occupy after placements are resolved and before the
+    /// interval map is read. A reset in that gap drops the placement.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn pause_next_occupy_after_resolve_for_test(&self) {
+        self.pause_next_sync_at(SyncPausePoint::AfterOccupyResolved);
+    }
+
+    /// `true` when the occupy pause was reached before `timeout`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn occupy_resolve_pause_arrived_for_test(&self, timeout: Duration) -> bool {
+        self.wait_for_sync_pause(timeout)
+    }
+
+    /// Let an occupy paused after placement resolution continue.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn release_occupy_resolve_pause_for_test(&self) {
+        self.release_sync_pause();
     }
 
     /// The next `generate_full_chunks` waits after the body read.
@@ -10223,11 +10259,28 @@ impl StorageModule {
     /// Waits until the packed bytes are in the pending map as `ChunkType::Data`.
     /// When the disk-lane thread is running, that thread locks `chunks.dat`.
     /// Otherwise this call drives the sweep itself.
+    ///
+    /// [`DataChunkWrite::Unreserved`] is `Ok(())` here. Callers that must tell
+    /// a missing reservation from a stored write use
+    /// [`Self::write_data_chunk_queued`].
     pub fn write_data_chunk(&self, chunk: &UnpackedChunk) -> Result<(), WriteDataChunkError> {
+        self.write_data_chunk_outcome(chunk).map(|_| ())
+    }
+
+    fn write_data_chunk_outcome(
+        &self,
+        chunk: &UnpackedChunk,
+    ) -> Result<DataChunkWrite, WriteDataChunkError> {
         match self.enqueue_unpacked(chunk, disk_lane::WritePriority::Ingress, true)? {
-            Some(group) if self.disk.lane_running() => self.wait_group(group),
-            Some(group) => self.drive_group(group),
-            None => Ok(()),
+            Some(group) if self.disk.lane_running() => {
+                self.wait_group(group)?;
+                Ok(DataChunkWrite::Stored)
+            }
+            Some(group) => {
+                self.drive_group(group)?;
+                Ok(DataChunkWrite::Stored)
+            }
+            None => Ok(DataChunkWrite::Unreserved),
         }
     }
 
@@ -10235,10 +10288,13 @@ impl StorageModule {
     /// running, this task waits on a oneshot and does not take a blocking
     /// thread. Otherwise a multi-thread runtime moves the worker aside for
     /// the wait, and a current-thread runtime drives the wait here.
+    ///
+    /// [`DataChunkWrite::Unreserved`] means the lane reserved no offset.
+    /// That is not a stored write.
     pub async fn write_data_chunk_queued(
         &self,
         chunk: &UnpackedChunk,
-    ) -> Result<(), WriteDataChunkError> {
+    ) -> Result<DataChunkWrite, WriteDataChunkError> {
         if self.disk.lane_running() {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let Some(group) = self.enqueue_unpacked_with(
@@ -10248,13 +10304,14 @@ impl StorageModule {
                 Some(tx),
             )?
             else {
-                return Ok(());
+                return Ok(DataChunkWrite::Unreserved);
             };
-            return self.await_swept_group(group, rx).await;
+            self.await_swept_group(group, rx).await?;
+            return Ok(DataChunkWrite::Stored);
         }
         let Some(group) = self.enqueue_unpacked(chunk, disk_lane::WritePriority::Ingress, true)?
         else {
-            return Ok(());
+            return Ok(DataChunkWrite::Unreserved);
         };
         // Let the runtime poll other tasks once before this thread blocks on
         // the index ACK. The drain itself is a std thread.
@@ -10265,10 +10322,11 @@ impl StorageModule {
                 handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             });
         if multi_thread {
-            tokio::task::block_in_place(|| self.drive_group(group))
+            tokio::task::block_in_place(|| self.drive_group(group))?;
         } else {
-            self.drive_group(group)
+            self.drive_group(group)?;
         }
+        Ok(DataChunkWrite::Stored)
     }
 
     fn injected_entropy_read_error(&self) -> Option<WriteDataChunkError> {
@@ -20520,7 +20578,10 @@ mod tests {
     #[tokio::test]
     async fn write_data_chunk_queued_inserts_pending_after_ack() -> eyre::Result<()> {
         let (_tmp, storage_module, chunk) = packed_submit_fixture("queued_after_ack")?;
-        storage_module.write_data_chunk_queued(&chunk).await?;
+        storage_module
+            .write_data_chunk_queued(&chunk)
+            .await
+            .map(|_| ())?;
         assert!(storage_module.is_data_write_pending_at(PartitionChunkOffset::from(0)));
         Ok(())
     }
@@ -20774,7 +20835,10 @@ mod tests {
     async fn disk_lane_thread_acks_queued_write() -> eyre::Result<()> {
         let (_tmp, storage_module, chunk) = packed_submit_fixture("lane_thread_ack")?;
         let lane = LaneGuard::start(std::sync::Arc::new(storage_module))?;
-        lane.module.write_data_chunk_queued(&chunk).await?;
+        lane.module
+            .write_data_chunk_queued(&chunk)
+            .await
+            .map(|_| ())?;
         let offset = PartitionChunkOffset::from(0);
         let started = Instant::now();
         while !lane.module.is_data_chunk_durable_at(offset) {
@@ -28316,7 +28380,7 @@ mod tests {
         storage.pause_next_sync_at(SyncPausePoint::AfterOccupyResolved);
         let storage_ref = &storage;
         let pending_kind = std::thread::scope(|scope| {
-            let write = scope.spawn(move || storage_ref.write_data_chunk(&unpacked[0]));
+            let write = scope.spawn(move || storage_ref.write_data_chunk_outcome(&unpacked[0]));
             assert!(
                 storage_ref.wait_for_sync_pause(Duration::from_secs(5)),
                 "occupy did not pause after resolving placements"
@@ -28343,6 +28407,10 @@ mod tests {
             );
             storage_ref.release_sync_pause();
             let wrote = write.join().expect("occupy thread");
+            assert!(
+                matches!(wrote, Ok(DataChunkWrite::Unreserved)),
+                "the reset dropped the placement, so the occupy reserved nothing: {wrote:?}"
+            );
             let pending_kind = storage_ref
                 .pending_writes
                 .read()

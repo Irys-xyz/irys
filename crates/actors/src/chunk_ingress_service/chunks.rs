@@ -15,7 +15,9 @@ use irys_database::tables::{
     CachedChunksIndex, CachedDataRoots, IngressProofSubKey, IngressProofs,
 };
 use irys_database::{CacheChunkOutcome, DatabaseProvider};
-use irys_domain::{BatchEnqueueItem, StorageModule, StorageModulesReadGuard, WriteDataChunkError};
+use irys_domain::{
+    BatchEnqueueItem, DataChunkWrite, StorageModule, StorageModulesReadGuard, WriteDataChunkError,
+};
 use irys_types::gossip::v2::{ChunkBroadcastMode, GossipBroadcastMessageV2};
 use irys_types::{
     ChunkKey, DataCommitment, H256, IngressProof, SendTraced as _, chunk::UnpackedChunk,
@@ -452,7 +454,15 @@ async fn write_chunk_to_assigned_modules(
             &sm.id
         );
         match sm.write_data_chunk_queued(chunk).await {
-            Ok(()) => wrote_any = true,
+            Ok(DataChunkWrite::Stored) => wrote_any = true,
+            // The offset check found entropy, then the lane reserved nothing.
+            // Acknowledge that only when a `Data` copy is still there.
+            Ok(DataChunkWrite::Unreserved) => match local_placement(sm, chunk) {
+                LocalPlacement::Data => confirmed_data = true,
+                LocalPlacement::NotData | LocalPlacement::Outside | LocalPlacement::Absent => {
+                    not_stored = true;
+                }
+            },
             Err(WriteDataChunkError::WritesPaused) => paused = true,
             // Another writer took the placement after the offset check.
             // Continue. This module can still fail, so the caller retries.
@@ -6028,6 +6038,95 @@ mod tests {
         assert!(
             !inner.recent_placed_chunks.read().await.contains(&chunk_key),
             "a fetch with no local offset must not save the replay key"
+        );
+        Ok(())
+    }
+
+    /// The lane resolved the placement, then reset cleared it and queued
+    /// entropy. The awaited write reserves nothing. Ingress must not count
+    /// the chunk or save the replay key.
+    #[tokio::test]
+    async fn reset_during_awaited_write_does_not_count_or_remember_the_chunk() -> eyre::Result<()> {
+        use irys_domain::EntropyWrite;
+        use irys_types::PartitionChunkOffset;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-reset-during-write")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
+        let chunk = UnpackedChunk {
+            data_root: DataRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+        let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+        let offset = PartitionChunkOffset::from(1);
+        let ingested = Arc::new(AtomicU64::new(0));
+        let ingested_thread = Arc::clone(&ingested);
+
+        storage_module.pause_next_occupy_after_resolve_for_test();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(super::super::metrics::CHUNK_INGESTED_OBSERVER.scope(
+                ingested_thread,
+                async move {
+                    let result = inner
+                        .handle_chunk_ingress_message(
+                            chunk,
+                            ChunkIngressSource::Sent,
+                            ChunkBroadcastMode::Push,
+                            ModuleWritePolicy::Await,
+                        )
+                        .await;
+                    let has_key = inner.recent_placed_chunks.read().await.contains(&chunk_key);
+                    (result, has_key)
+                },
+            ))
+        });
+
+        let arrived =
+            storage_module.occupy_resolve_pause_arrived_for_test(std::time::Duration::from_secs(5));
+        if arrived {
+            let assignment = storage_module
+                .partition_assignment()
+                .expect("the module is assigned before reset");
+            let mut capacity = assignment;
+            capacity.ledger_id = None;
+            capacity.slot_index = None;
+            capacity.partition_hash = H256::repeat_byte(0x11);
+            storage_module
+                .reset_with_assignment(Some(capacity), 1)
+                .expect("reset");
+            let packed_for = storage_module
+                .partition_assignment()
+                .expect("reset installed the capacity assignment")
+                .entropy_identity();
+            assert_eq!(
+                storage_module.write_entropy_chunk(offset, vec![0x22; 32], packed_for),
+                EntropyWrite::Queued,
+                "post-reset entropy is queued under the new assignment"
+            );
+        }
+        storage_module.release_occupy_resolve_pause_for_test();
+        let (result, has_key) = worker.join().expect("ingress thread");
+
+        assert!(arrived, "occupy did not pause after resolving placements");
+        assert_ne!(
+            storage_module.get_chunk_type(&offset),
+            Some(irys_domain::ChunkType::Data),
+            "the unreserved occupy must not pack the post-reset entropy"
+        );
+        let count = ingested.load(Ordering::Relaxed);
+        assert!(
+            result.is_err() && count == 0 && !has_key,
+            "unreserved occupy was acknowledged: result={result:?} count={count} key={has_key}"
         );
         Ok(())
     }
