@@ -17,7 +17,6 @@ mod shape;
 mod size_proof;
 mod strategies;
 mod tags;
-mod tx_root;
 mod vectors;
 
 use crate::types::{DataCommitment, DataPath, DataRoot, IngressPath, IngressRoot, NodeHash};

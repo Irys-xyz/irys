@@ -11,6 +11,9 @@ use sha2::{Digest as _, Sha256};
 /// Width of every hash in bytes (spec §3: SHA-256).
 pub(crate) const HASH_SIZE: usize = 32;
 
+/// Width of the leading `be16(s)` on a single-segment proof (spec §5).
+pub(crate) const SEGMENT_INDEX_LEN: usize = 2;
+
 /// One SHA-256 digest.
 pub(crate) type Hash = [u8; HASH_SIZE];
 
@@ -23,23 +26,7 @@ const INGRESS_SEGMENT_TAG: &str = "irys/l1/ingress-root/v1/segment-leaf";
 const INGRESS_CHUNK_TAG: &str = "irys/l1/ingress-root/v1/chunk-leaf";
 const INGRESS_NODE_TAG: &str = "irys/l1/ingress-root/v1/node";
 const INGRESS_ROOT_TAG: &str = "irys/l1/ingress-root/v2";
-const TX_ENTRY_TAG: &str = "irys/l1/tx-root/v2/tx-entry";
-const TX_ROOT_LEAF_TAG: &str = "irys/l1/tx-root/v2/leaf";
-const TX_ROOT_NODE_TAG: &str = "irys/l1/tx-root/v2/node";
-const TX_ROOT_COUNT_TAG: &str = "irys/l1/tx-root/v2/count";
 const INGRESS_PROOF_SIGNATURE_TAG: &str = "irys/l1/ingress-proof/v2/signature";
-
-/// Transaction entry input for the plain transaction-root reference.
-#[derive(Clone, Copy)]
-pub(crate) struct TxRootEntry {
-    pub(crate) ledger_id: u32,
-    pub(crate) tx_id: Hash,
-    pub(crate) data_root: Hash,
-    pub(crate) data_size: u64,
-    pub(crate) prefix_size: u64,
-    pub(crate) metadata_format: u8,
-    pub(crate) chunk_size: u64,
-}
 
 /// Three caller-selected names for the generic offset-annotated tree (spec §13).
 pub(crate) struct NotedDomain {
@@ -48,11 +35,11 @@ pub(crate) struct NotedDomain {
     count: &'static str,
 }
 
-/// Test-only domain used by the shared noted-tree vectors.
+/// Node `tx_root` domain used by the shared noted-tree vectors.
 pub(crate) const TEST_NOTED_DOMAIN: NotedDomain = NotedDomain {
-    leaf: "irys/test/noted-tree/v1/leaf",
-    node: "irys/test/noted-tree/v1/node",
-    count: "irys/test/noted-tree/v1/count",
+    leaf: "irys/l1/tx-root/v2/leaf",
+    node: "irys/l1/tx-root/v2/node",
+    count: "irys/l1/tx-root/v2/count",
 };
 
 /// Largest `segments_per_chunk` the tree accepts (spec §2).
@@ -139,6 +126,10 @@ pub(crate) enum Rejection {
     ProofLength,
     /// `be32(c)` in the path is not the index the caller expects.
     ChunkIndex,
+    /// `be16(s)` in a single-segment proof is not the index the caller expects.
+    ///
+    /// An embedded index at or above `segments_per_chunk` is [`Rejection::Range`].
+    SegmentIndex,
     /// The bytes do not hash to the chunk root that the path opened.
     ChunkRoot,
     /// The climbed root, or a pinned empty sibling, does not open the commitment.
@@ -158,239 +149,6 @@ pub(crate) fn tagged_hash(name: &str, message: &[u8]) -> Hash {
     preimage.extend_from_slice(&tag_hash);
     preimage.extend_from_slice(message);
     sha256(&preimage)
-}
-
-/// Plain RFC 9162 transaction root (spec §13.5).
-pub(crate) fn tx_root(entries: &[TxRootEntry]) -> Hash {
-    if entries.is_empty() {
-        return [0; HASH_SIZE];
-    }
-    let leaves = tx_root_leaves(entries);
-    let inner = tx_root_subtree(&leaves);
-    let count = u32::try_from(entries.len()).expect("vector entry count fits u32");
-    let total = leaves.last().expect("non-empty leaves").end;
-    let mut message = Vec::with_capacity(44);
-    message.extend_from_slice(&inner);
-    message.extend_from_slice(&count.to_be_bytes());
-    message.extend_from_slice(&total.to_be_bytes());
-    tagged_hash(TX_ROOT_COUNT_TAG, &message)
-}
-
-/// Plain path bytes for one transaction entry (spec §13.5).
-pub(crate) fn tx_root_proof(entries: &[TxRootEntry], entry_index: usize) -> Vec<u8> {
-    let leaves = tx_root_leaves(entries);
-    assert!(entry_index < leaves.len());
-    let mut siblings = Vec::new();
-    append_tx_root_proof(&leaves, entry_index, &mut siblings);
-    let mut proof = Vec::with_capacity(16 + siblings.len());
-    proof.extend_from_slice(&leaves[entry_index].start.to_be_bytes());
-    proof.extend_from_slice(&leaves.last().expect("non-empty leaves").end.to_be_bytes());
-    proof.extend_from_slice(&siblings);
-    proof
-}
-
-/// Check a plain transaction path (spec §13.5).
-///
-/// The header is `be64(start) ‖ be64(block_total)`. The end is that start plus
-/// the entry width. Directions come only from `(leaf_index, leaf_count)`.
-pub(crate) fn verify_tx_root_path(
-    root: &Hash,
-    leaf_index: usize,
-    leaf_count: usize,
-    proof: &[u8],
-    entry: &TxRootEntry,
-) -> Result<(u64, u64, u64), &'static str> {
-    if leaf_count == 0 || u32::try_from(leaf_count).is_err() {
-        return Err("leaf_count_out_of_range");
-    }
-    if leaf_index >= leaf_count {
-        return Err("leaf_index_out_of_range");
-    }
-    let mut directions = Vec::new();
-    tx_root_directions(leaf_index, leaf_count, &mut directions);
-    let expected = 16 + HASH_SIZE * directions.len();
-    if proof.len() != expected {
-        return Err("invalid_proof_length");
-    }
-    let start = u64::from_be_bytes(
-        proof[..8]
-            .try_into()
-            .expect("the length check covers the header"),
-    );
-    let block_total = u64::from_be_bytes(
-        proof[8..16]
-            .try_into()
-            .expect("the length check covers the header"),
-    );
-    let width = tx_chunk_width(entry)?;
-    let end = start.checked_add(width).ok_or("chunk_range_overflow")?;
-    if end > block_total {
-        return Err("end_past_block_total");
-    }
-    if leaf_index == 0 && start != 0 {
-        return Err("first_leaf_start_mismatch");
-    }
-    if leaf_index + 1 == leaf_count && end != block_total {
-        return Err("last_leaf_end_mismatch");
-    }
-    let mut running = tx_root_leaf(entry, start, end);
-    for (sibling, direction) in proof[16..].chunks_exact(HASH_SIZE).zip(directions) {
-        let sibling = Hash::try_from(sibling).expect("a sibling is one hash");
-        running = match direction {
-            TxRootDirection::SiblingOnRight => tx_root_node(&running, &sibling),
-            TxRootDirection::SiblingOnLeft => tx_root_node(&sibling, &running),
-        };
-    }
-    let count = u32::try_from(leaf_count).expect("the count check already passed");
-    let mut message = Vec::with_capacity(44);
-    message.extend_from_slice(&running);
-    message.extend_from_slice(&count.to_be_bytes());
-    message.extend_from_slice(&block_total.to_be_bytes());
-    if tagged_hash(TX_ROOT_COUNT_TAG, &message) != *root {
-        return Err("root_mismatch");
-    }
-    Ok((start, end, block_total))
-}
-
-/// Same check, and the authenticated start must equal a trusted offset (spec §13.5).
-pub(crate) fn verify_tx_root_path_at_offset(
-    root: &Hash,
-    leaf_index: usize,
-    leaf_count: usize,
-    proof: &[u8],
-    entry: &TxRootEntry,
-    trusted_start: u64,
-) -> Result<(u64, u64, u64), &'static str> {
-    let (start, end, block_total) =
-        verify_tx_root_path(root, leaf_index, leaf_count, proof, entry)?;
-    if start != trusted_start {
-        return Err("trusted_offset_mismatch");
-    }
-    Ok((start, end, block_total))
-}
-
-#[derive(Clone, Copy)]
-enum TxRootDirection {
-    SiblingOnLeft,
-    SiblingOnRight,
-}
-
-fn tx_root_directions(leaf_index: usize, leaf_count: usize, out: &mut Vec<TxRootDirection>) {
-    if leaf_count == 1 {
-        return;
-    }
-    let split = largest_power_of_two_less_than(leaf_count);
-    if leaf_index < split {
-        tx_root_directions(leaf_index, split, out);
-        out.push(TxRootDirection::SiblingOnRight);
-    } else {
-        tx_root_directions(leaf_index - split, leaf_count - split, out);
-        out.push(TxRootDirection::SiblingOnLeft);
-    }
-}
-
-fn tx_chunk_width(entry: &TxRootEntry) -> Result<u64, &'static str> {
-    if entry.chunk_size == 0 {
-        return Err("chunk_size_zero");
-    }
-    if entry.data_size == 0 {
-        return Err("data_size_zero");
-    }
-    Ok(entry.data_size / entry.chunk_size
-        + u64::from(!entry.data_size.is_multiple_of(entry.chunk_size)))
-}
-
-fn tx_root_leaf(entry: &TxRootEntry, start: u64, end: u64) -> Hash {
-    let entry_hash = tx_entry_hash(entry);
-    let mut message = Vec::with_capacity(48);
-    message.extend_from_slice(&entry_hash);
-    message.extend_from_slice(&start.to_be_bytes());
-    message.extend_from_slice(&end.to_be_bytes());
-    tagged_hash(TX_ROOT_LEAF_TAG, &message)
-}
-
-/// Block-relative range of one reference entry.
-pub(crate) fn tx_root_range(entries: &[TxRootEntry], entry_index: usize) -> (u64, u64, u64) {
-    let leaves = tx_root_leaves(entries);
-    let leaf = leaves[entry_index];
-    (
-        leaf.start,
-        leaf.end,
-        leaves.last().expect("non-empty leaves").end,
-    )
-}
-
-#[derive(Clone, Copy)]
-struct TxRootLeaf {
-    hash: Hash,
-    start: u64,
-    end: u64,
-}
-
-fn tx_root_leaves(entries: &[TxRootEntry]) -> Vec<TxRootLeaf> {
-    let mut start = 0_u64;
-    entries
-        .iter()
-        .map(|entry| {
-            let width = tx_chunk_width(entry).expect("vector entries have a chunk width");
-            let end = start.checked_add(width).expect("vector total fits u64");
-            let leaf = TxRootLeaf {
-                hash: tx_root_leaf(entry, start, end),
-                start,
-                end,
-            };
-            start = end;
-            leaf
-        })
-        .collect()
-}
-
-fn tx_entry_hash(entry: &TxRootEntry) -> Hash {
-    let mut message = Vec::with_capacity(85);
-    message.extend_from_slice(&entry.ledger_id.to_be_bytes());
-    message.extend_from_slice(&entry.tx_id);
-    message.extend_from_slice(&entry.data_root);
-    message.extend_from_slice(&entry.data_size.to_be_bytes());
-    message.extend_from_slice(&entry.prefix_size.to_be_bytes());
-    message.push(entry.metadata_format);
-    tagged_hash(TX_ENTRY_TAG, &message)
-}
-
-fn tx_root_subtree(leaves: &[TxRootLeaf]) -> Hash {
-    if let [leaf] = leaves {
-        return leaf.hash;
-    }
-    let split = largest_power_of_two_less_than(leaves.len());
-    tx_root_node(
-        &tx_root_subtree(&leaves[..split]),
-        &tx_root_subtree(&leaves[split..]),
-    )
-}
-
-fn append_tx_root_proof(leaves: &[TxRootLeaf], entry_index: usize, proof: &mut Vec<u8>) {
-    if leaves.len() == 1 {
-        return;
-    }
-    let split = largest_power_of_two_less_than(leaves.len());
-    if entry_index < split {
-        append_tx_root_proof(&leaves[..split], entry_index, proof);
-        proof.extend_from_slice(&tx_root_subtree(&leaves[split..]));
-    } else {
-        append_tx_root_proof(&leaves[split..], entry_index - split, proof);
-        proof.extend_from_slice(&tx_root_subtree(&leaves[..split]));
-    }
-}
-
-fn tx_root_node(left: &Hash, right: &Hash) -> Hash {
-    let mut message = Vec::with_capacity(64);
-    message.extend_from_slice(left);
-    message.extend_from_slice(right);
-    tagged_hash(TX_ROOT_NODE_TAG, &message)
-}
-
-fn largest_power_of_two_less_than(value: usize) -> usize {
-    assert!(value > 1);
-    1_usize << (usize::BITS - (value - 1).leading_zeros() - 1)
 }
 
 /// Segment-leaf tagged hash (spec §3).
@@ -980,7 +738,9 @@ pub(crate) fn in_chunk_siblings(
         .collect()
 }
 
-/// Segment proof: the in-chunk siblings, then the chunk path (spec §5).
+/// Single-segment proof: `be16(s)`, the in-chunk siblings, then the chunk path (spec §5).
+///
+/// The climb does not read `be16(s)`. Direction bits come from the checked `(c, s)`.
 pub(crate) fn segment_proof(
     geometry: &Geometry,
     chunk_roots: &[Hash],
@@ -988,7 +748,14 @@ pub(crate) fn segment_proof(
     segment_index: u32,
     chunk_bytes: &[u8],
 ) -> Vec<u8> {
-    let mut proof = concatenate(&in_chunk_siblings(geometry, chunk_bytes, segment_index));
+    let embedded = u16::try_from(segment_index)
+        .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
+    let mut proof = embedded.to_be_bytes().to_vec();
+    proof.extend(concatenate(&in_chunk_siblings(
+        geometry,
+        chunk_bytes,
+        segment_index,
+    )));
     proof.extend(chunk_proof(chunk_roots, chunk_index));
     proof
 }
@@ -1273,17 +1040,30 @@ pub(crate) fn verify_segment(
     let subtree_height = geometry.subtree_height();
     let in_chunk_length = HASH_SIZE * subtree_height as usize;
     let path_length = CHUNK_ROOT_ITEM_SIZE + HASH_SIZE * depth(chunk_index, chunk_count) as usize;
-    if proof.len() != in_chunk_length + path_length {
+    if proof.len() != SEGMENT_INDEX_LEN + in_chunk_length + path_length {
         return Err(Rejection::ProofLength);
     }
+    let embedded = u32::from(u16::from_be_bytes(
+        proof[..SEGMENT_INDEX_LEN]
+            .try_into()
+            .expect("the length check proved be16(s) is present"),
+    ));
+    if embedded >= geometry.segments_per_chunk {
+        return Err(Rejection::Range);
+    }
+    if embedded != segment_index {
+        return Err(Rejection::SegmentIndex);
+    }
+    let siblings_at = SEGMENT_INDEX_LEN;
+    let chunk_path_at = SEGMENT_INDEX_LEN + in_chunk_length;
     let proven = verify_chunk_root(
         geometry,
         commitment,
         data_size,
         chunk_index,
-        &proof[in_chunk_length..],
+        &proof[chunk_path_at..],
     )?;
-    let siblings = proof_hashes(&proof[..in_chunk_length]);
+    let siblings = proof_hashes(&proof[siblings_at..chunk_path_at]);
     // `s`: a segment at or past this index is empty.
     let data_segment_count = geometry
         .chunk_len(data_size, chunk_index)

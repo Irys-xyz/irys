@@ -326,10 +326,9 @@ mod packed_path_checks {
         let data = vec![7_u8; 32];
         let tree = irys_data_tree::DataTree::from_bytes(geometry, &data).expect("one chunk");
         let root = DataRoot(H256(*tree.data_root().as_bytes()));
-        let max_depth =
-            irys_data_tree::depth(0, irys_data_tree::MAX_CHUNK_COUNT).expect("maximum depth");
-        let max_len = irys_data_tree::CHUNK_ROOT_ITEM_SIZE
-            + usize::try_from(max_depth).expect("depth fits") * irys_data_tree::HASH_SIZE;
+        let max_len = irys_data_tree::max_chunk_path_len();
+        assert_eq!(max_len, 1060);
+        let expected_len = irys_data_tree::CHUNK_ROOT_ITEM_SIZE;
         let oversized = vec![0_u8; max_len + irys_data_tree::HASH_SIZE];
         let error =
             reject_unopened_packed_path(&geometry, root, 32, TxChunkOffset::from(0), &oversized)
@@ -337,7 +336,7 @@ mod packed_path_checks {
         assert_eq!(
             error,
             format!(
-                "peer chunk data path failed before unpack: proof length {} does not match {max_len}",
+                "peer chunk data path failed before unpack: proof length {} does not match {expected_len}",
                 oversized.len()
             )
         );
@@ -352,7 +351,7 @@ mod packed_path_checks {
                 &oversized,
             ),
             Err(irys_data_tree::VerifyError::InvalidProofLength {
-                expected: max_len,
+                expected: expected_len,
                 actual: oversized.len(),
             })
         );

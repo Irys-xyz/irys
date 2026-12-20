@@ -9,8 +9,21 @@ use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT, SubtreeHeight};
 use crate::hash::{empty, leaf, node};
 use crate::types::{DataPath, NodeHash};
 
+#[cfg(test)]
+thread_local! {
+    static CHUNK_ROOT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls since the last take. Each test thread has its own count.
+#[cfg(test)]
+pub(crate) fn take_chunk_root_calls() -> u64 {
+    CHUNK_ROOT_CALLS.with(|cell| cell.replace(0))
+}
+
 /// Chunk root of `bytes`. The length must be in `1..=chunk_size` (spec §4).
 pub fn chunk_root(geometry: &Geometry, bytes: &[u8]) -> Result<NodeHash, ChunkLengthError> {
+    #[cfg(test)]
+    CHUNK_ROOT_CALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
     // A slice length fits `u64` on every supported target.
     let chunk_length = u64::try_from(bytes.len()).expect("byte length fits u64");
     if chunk_length == 0 {
@@ -89,9 +102,10 @@ fn segment_siblings(geometry: &Geometry, bytes: &[u8], segment_index: u32) -> Ve
 /// The `h` in-chunk siblings of segment `j`, level 0 first (spec §5).
 ///
 /// These siblings open the segment against the chunk root with
-/// [`crate::verify_segment_in_chunk`]. In front of a chunk path they are the
-/// segment proof. `chunk_bytes` must be the exact bytes of chunk `c`. The
-/// function checks the length and cannot check the content.
+/// [`crate::verify_segment_in_chunk`]. They have no `be16(s)` prefix. A
+/// single-segment proof is `be16(s)`, then these siblings, then the chunk
+/// path. `chunk_bytes` must be the exact bytes of chunk `c`. The function
+/// checks the length and cannot check the content.
 ///
 /// `n` is `data_size`. `c` is `chunk_index`. `j` is `segment_index`.
 pub fn segment_in_chunk_siblings(

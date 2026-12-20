@@ -9,10 +9,11 @@
 //! PoA chunk. A version 2 header can have `poa.chunk = None`.
 
 use crate::{
-    Base64, DataLedger, DataRoot, H256, IrysBlockHeader, TxRootError, string_u64,
-    verify_tx_root_proof,
+    Base64, DataLedger, DataRoot, H256, IrysBlockHeader, string_u64, verify_tx_root_proof,
 };
-use irys_data_tree::{Geometry, TxRootEntry};
+use irys_data_tree::{
+    Geometry, NotedProof, NotedRoot, NotedVerifyError, TxRootDomain, TxRootEntry,
+};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use thiserror::Error;
@@ -164,7 +165,7 @@ pub enum TxReceiptError {
     #[error("absolute ledger chunk offset overflows u64")]
     LedgerChunkOffsetOverflow,
     #[error("transaction path verification failed: {0}")]
-    TransactionPath(TxRootError),
+    TransactionPath(NotedVerifyError),
     #[error(
         "trusted total_chunks {total_chunks} is below previous_total_chunks {previous_total_chunks}"
     )]
@@ -172,8 +173,10 @@ pub enum TxReceiptError {
         total_chunks: u64,
         previous_total_chunks: u64,
     },
-    #[error("transaction path block total {actual} does not match trusted block total {expected}")]
-    BlockTotalMismatch { expected: u64, actual: u64 },
+    #[error("opened ledger end {end} is past the trusted block total {total}")]
+    PastLedgerTotal { total: u64, end: u64 },
+    #[error("last leaf end {actual} does not match the trusted block total {expected}")]
+    LastLeafTotalMismatch { expected: u64, actual: u64 },
 }
 
 /// Verify a transaction receipt against a signed block header.
@@ -252,7 +255,7 @@ pub fn verify_tx_receipt(
 
     verify_tx_receipt_with_trusted_values(
         receipt,
-        &ledger.tx_root,
+        &NotedRoot::<TxRootDomain>::from_header(ledger.tx_root.0),
         leaf_index,
         leaf_count,
         trusted_previous_total_chunks,
@@ -295,7 +298,7 @@ pub fn verify_tx_receipt_against_anchor(
 
     verify_tx_receipt_with_trusted_values(
         receipt,
-        &anchor.tx_root,
+        &NotedRoot::<TxRootDomain>::from_anchor(anchor.tx_root.0),
         receipt.leaf_index,
         receipt.leaf_count,
         anchor.previous_total_chunks,
@@ -306,7 +309,7 @@ pub fn verify_tx_receipt_against_anchor(
 
 fn verify_tx_receipt_with_trusted_values(
     receipt: &TxReceipt,
-    tx_root: &H256,
+    tx_root: &NotedRoot<TxRootDomain>,
     leaf_index: u32,
     leaf_count: u32,
     trusted_previous_total_chunks: u64,
@@ -337,21 +340,27 @@ fn verify_tx_receipt_with_trusted_values(
         metadata_format: receipt.metadata_format,
         chunk_size: geometry.chunk_size(),
     };
-    let (block_chunk_range, proved_block_total) = verify_tx_root_proof(
+    let block_chunk_range = verify_tx_root_proof(
         tx_root,
         leaf_index,
         leaf_count,
-        &receipt.tx_path.0,
+        &NotedProof::<TxRootDomain>::from_receipt(receipt.tx_path.0.clone()),
         &tx_entry,
     )
     .map_err(TxReceiptError::TransactionPath)?;
-    if proved_block_total != trusted_block_total {
-        return Err(TxReceiptError::BlockTotalMismatch {
-            expected: trusted_block_total,
-            actual: proved_block_total,
+    if block_chunk_range.end > trusted_block_total {
+        return Err(TxReceiptError::PastLedgerTotal {
+            total: trusted_block_total,
+            end: block_chunk_range.end,
         });
     }
-    // A range past the proved block total must not wrap the absolute offset.
+    if leaf_index + 1 == leaf_count && block_chunk_range.end != trusted_block_total {
+        return Err(TxReceiptError::LastLeafTotalMismatch {
+            expected: trusted_block_total,
+            actual: block_chunk_range.end,
+        });
+    }
+    // A range past the trusted block total must not wrap the absolute offset.
     let ledger_chunk_offset = trusted_previous_total_chunks
         .checked_add(block_chunk_range.start)
         .ok_or(TxReceiptError::LedgerChunkOffsetOverflow)?;
@@ -380,7 +389,7 @@ mod tests {
         ConsensusConfig, DataLedger, DataTransactionHeader, DataTransactionLedger, H256List,
         ToBase58 as _, irys::IrysSigner,
     };
-    use irys_data_tree::{Geometry, TxRootTree};
+    use irys_data_tree::{Geometry, NotedError, NotedTree, NotedVerifyError, TxRootDomain};
 
     const TRUSTED_PREVIOUS_TOTAL_CHUNKS: u64 = 17;
 
@@ -606,22 +615,6 @@ mod tests {
     }
 
     #[test]
-    fn verified_receipt_range_proves_boundary_offset_ownership() {
-        let fixture = fixture_with_chunk_widths(32, &[1, 3, 2]);
-        // Widths 1, 3, 2. The ranges follow from those widths, not from the verifier output.
-        let expected_ranges = [0..1, 1..4, 4..6];
-        for (index, expected_range) in expected_ranges.into_iter().enumerate() {
-            let receipt = receipt_for_index(&fixture, index);
-            let verified = verify_tx_receipt(&receipt, &fixture.header).unwrap();
-            assert_eq!(verified.block_chunk_range, expected_range.clone());
-            assert_eq!(
-                verified.ledger_chunk_offset,
-                TRUSTED_PREVIOUS_TOTAL_CHUNKS + expected_range.start
-            );
-        }
-    }
-
-    #[test]
     fn sibling_receipt_fails_with_tx_id_mismatch() {
         let fixture = fixture(32);
         let sibling = receipt_for_index(&fixture, 1);
@@ -720,7 +713,7 @@ mod tests {
         receipt.block_hash = header.block_hash();
         assert_eq!(
             verify_tx_receipt(&receipt, &header),
-            Err(TxReceiptError::BlockTotalMismatch {
+            Err(TxReceiptError::LastLeafTotalMismatch {
                 expected: 3,
                 actual: 2,
             })
@@ -731,7 +724,7 @@ mod tests {
         inconsistent.total_chunks += 1;
         assert_eq!(
             verify_against_anchor(&receipt, &inconsistent),
-            Err(TxReceiptError::BlockTotalMismatch {
+            Err(TxReceiptError::LastLeafTotalMismatch {
                 expected: 3,
                 actual: 2,
             })
@@ -766,7 +759,9 @@ mod tests {
         wrong_root.tx_root = H256::repeat_byte(9);
         assert_eq!(
             verify_against_anchor(&fixture.receipt, &wrong_root),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
+            Err(TxReceiptError::TransactionPath(NotedVerifyError::Noted(
+                NotedError::RootMismatch
+            )))
         );
 
         let receipt = receipt_for_index(&fixture, 1);
@@ -774,7 +769,7 @@ mod tests {
         wrong_previous.previous_total_chunks -= 1;
         assert_eq!(
             verify_against_anchor(&receipt, &wrong_previous),
-            Err(TxReceiptError::BlockTotalMismatch {
+            Err(TxReceiptError::LastLeafTotalMismatch {
                 expected: 3,
                 actual: 2,
             })
@@ -788,10 +783,7 @@ mod tests {
         too_short.total_chunks = fixture.trusted_previous_total_chunks;
         assert_eq!(
             verify_against_anchor(&fixture.receipt, &too_short),
-            Err(TxReceiptError::BlockTotalMismatch {
-                expected: 0,
-                actual: 2,
-            })
+            Err(TxReceiptError::PastLedgerTotal { total: 0, end: 1 })
         );
     }
 
@@ -808,7 +800,9 @@ mod tests {
         receipt.leaf_count += 1;
         assert_eq!(
             verify_against_anchor(&receipt, &anchor(&fixture)),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
+            Err(TxReceiptError::TransactionPath(NotedVerifyError::Noted(
+                NotedError::RootMismatch
+            )))
         );
     }
 
@@ -822,10 +816,12 @@ mod tests {
         let mut receipt = fixture.receipt.clone();
         receipt.leaf_index = 1;
         receipt.tx_path = Base64(fixture.paths[1].clone());
-        assert_eq!(
+        assert!(matches!(
             verify_against_anchor(&receipt, &anchor(&fixture)),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
+            Err(TxReceiptError::TransactionPath(
+                NotedVerifyError::EntryMismatch { .. }
+            ))
+        ));
     }
 
     #[test]
@@ -895,7 +891,7 @@ mod tests {
                 16,
                 &Geometry::MAINNET,
             ),
-            Err(TxReceiptError::BlockTotalMismatch {
+            Err(TxReceiptError::LastLeafTotalMismatch {
                 expected: 3,
                 actual: 2,
             })
@@ -912,10 +908,7 @@ mod tests {
         receipt.block_hash = header.block_hash();
         assert_eq!(
             verify_tx_receipt(&receipt, &header),
-            Err(TxReceiptError::BlockTotalMismatch {
-                expected: 0,
-                actual: 2,
-            })
+            Err(TxReceiptError::PastLedgerTotal { total: 0, end: 1 })
         );
     }
 
@@ -947,49 +940,37 @@ mod tests {
         );
     }
 
+    fn assert_entry_mismatch(result: Result<VerifiedTxReceipt, TxReceiptError>) {
+        assert!(
+            matches!(
+                result,
+                Err(TxReceiptError::TransactionPath(
+                    NotedVerifyError::EntryMismatch { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn every_changed_leaf_field_fails() {
         let fixture = fixture(32);
         let mut changed = fixture.receipt.clone();
         changed.data_root = DataRoot(H256::repeat_byte(9));
-        assert_eq!(
-            verify_tx_receipt(&changed, &fixture.header),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
-        assert_eq!(
-            verify_against_anchor(&changed, &anchor(&fixture)),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
+        assert_entry_mismatch(verify_tx_receipt(&changed, &fixture.header));
+        assert_entry_mismatch(verify_against_anchor(&changed, &anchor(&fixture)));
         changed = fixture.receipt.clone();
         changed.data_size += 1;
-        assert_eq!(
-            verify_tx_receipt(&changed, &fixture.header),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
-        assert_eq!(
-            verify_against_anchor(&changed, &anchor(&fixture)),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
+        assert_entry_mismatch(verify_tx_receipt(&changed, &fixture.header));
+        assert_entry_mismatch(verify_against_anchor(&changed, &anchor(&fixture)));
         changed = fixture.receipt.clone();
         changed.prefix_size += 1;
-        assert_eq!(
-            verify_tx_receipt(&changed, &fixture.header),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
-        assert_eq!(
-            verify_against_anchor(&changed, &anchor(&fixture)),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
+        assert_entry_mismatch(verify_tx_receipt(&changed, &fixture.header));
+        assert_entry_mismatch(verify_against_anchor(&changed, &anchor(&fixture)));
         changed = fixture.receipt.clone();
         changed.metadata_format += 1;
-        assert_eq!(
-            verify_tx_receipt(&changed, &fixture.header),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
-        assert_eq!(
-            verify_against_anchor(&changed, &anchor(&fixture)),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
+        assert_entry_mismatch(verify_tx_receipt(&changed, &fixture.header));
+        assert_entry_mismatch(verify_against_anchor(&changed, &anchor(&fixture)));
         changed = fixture.receipt.clone();
         changed.tx_id = H256::repeat_byte(9);
         assert_eq!(
@@ -999,10 +980,7 @@ mod tests {
                 tx_id: H256::repeat_byte(9),
             })
         );
-        assert_eq!(
-            verify_against_anchor(&changed, &anchor(&fixture)),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
+        assert_entry_mismatch(verify_against_anchor(&changed, &anchor(&fixture)));
         changed = fixture.receipt.clone();
         changed.ledger_id = u32::from(DataLedger::Publish);
         assert_eq!(
@@ -1044,12 +1022,12 @@ mod tests {
         let fixture = fixture(32);
         let mut receipt = fixture.receipt.clone();
         receipt.tx_path = Base64(fixture.paths[1].clone());
-        assert_eq!(
+        assert!(matches!(
             verify_tx_receipt(&receipt, &fixture.header),
-            Err(TxReceiptError::TransactionPath(
-                TxRootError::FirstLeafStartMismatch { actual: 1 }
-            ))
-        );
+            Err(TxReceiptError::TransactionPath(NotedVerifyError::Noted(
+                NotedError::InvalidLeftPivot
+            )))
+        ));
     }
 
     #[test]
@@ -1066,17 +1044,23 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let tree = TxRootTree::from_entries(&entries).unwrap();
+        let tree = NotedTree::<TxRootDomain>::from_entries(&entries).unwrap();
         let mut header = fixture.header.clone();
         header.data_ledgers[0].tx_root = H256(*tree.root().as_bytes());
         resign(&fixture, &mut header);
         let mut receipt = fixture.receipt.clone();
         receipt.block_hash = header.block_hash();
-        receipt.tx_path = Base64(tree.proof(0).unwrap());
-        assert_eq!(
+        receipt.tx_path = Base64(tree.proof(0).unwrap().into_bytes());
+        assert!(matches!(
             verify_tx_receipt(&receipt, &header),
-            Err(TxReceiptError::TransactionPath(TxRootError::RootMismatch))
-        );
+            Err(TxReceiptError::TransactionPath(
+                NotedVerifyError::RangeWidthMismatch {
+                    expected: 1,
+                    actual: 2,
+                    ..
+                }
+            ))
+        ));
     }
 
     #[test]
@@ -1160,32 +1144,36 @@ mod tests {
         .expect("the anchor path uses the same geometry");
         assert_eq!(from_anchor, verified);
 
-        let wrong = Err(TxReceiptError::TransactionPath(
-            TxRootError::LastLeafEndMismatch {
-                expected: 2,
-                actual: 1,
-            },
+        let wrong_width = |result: Result<VerifiedTxReceipt, TxReceiptError>| {
+            assert!(
+                matches!(
+                    result,
+                    Err(TxReceiptError::TransactionPath(
+                        NotedVerifyError::RangeWidthMismatch {
+                            expected: 1,
+                            actual: 2,
+                            actual_start: 0,
+                            actual_end: 2,
+                        }
+                    ))
+                ),
+                "{result:?}"
+            );
+        };
+        wrong_width(super::verify_tx_receipt(
+            fixture.receipt.tx_id,
+            DataLedger::Submit,
+            &fixture.receipt,
+            &fixture.header,
+            TRUSTED_PREVIOUS_TOTAL_CHUNKS,
+            &Geometry::MAINNET,
         ));
-        assert_eq!(
-            super::verify_tx_receipt(
-                fixture.receipt.tx_id,
-                DataLedger::Submit,
-                &fixture.receipt,
-                &fixture.header,
-                TRUSTED_PREVIOUS_TOTAL_CHUNKS,
-                &Geometry::MAINNET,
-            ),
-            wrong
-        );
-        assert_eq!(
-            super::verify_tx_receipt_against_anchor(
-                fixture.receipt.tx_id,
-                &fixture.receipt,
-                &anchor(&fixture),
-                &Geometry::MAINNET,
-            ),
-            wrong
-        );
+        wrong_width(super::verify_tx_receipt_against_anchor(
+            fixture.receipt.tx_id,
+            &fixture.receipt,
+            &anchor(&fixture),
+            &Geometry::MAINNET,
+        ));
     }
 
     #[test]
@@ -1193,27 +1181,25 @@ mod tests {
         let fixture = fixture(32);
         let mut zero = fixture.receipt.clone();
         zero.data_size = 0;
-        assert_eq!(
-            verify_tx_receipt(&zero, &fixture.header),
-            Err(TxReceiptError::TransactionPath(TxRootError::DataSizeZero))
-        );
+        // `data_size` is inside the entry hash, so this fails before the width check.
+        assert_entry_mismatch(verify_tx_receipt(&zero, &fixture.header));
 
         let mut empty_path = fixture.receipt.clone();
         empty_path.tx_path = Base64(Vec::new());
         assert!(matches!(
             verify_tx_receipt(&empty_path, &fixture.header),
-            Err(TxReceiptError::TransactionPath(
-                TxRootError::InvalidProofLength { .. }
-            ))
+            Err(TxReceiptError::TransactionPath(NotedVerifyError::Noted(
+                NotedError::InvalidProofLength { .. }
+            )))
         ));
 
         let mut short = fixture.receipt.clone();
         short.tx_path.0.pop();
         assert!(matches!(
             verify_tx_receipt(&short, &fixture.header),
-            Err(TxReceiptError::TransactionPath(
-                TxRootError::InvalidProofLength { .. }
-            ))
+            Err(TxReceiptError::TransactionPath(NotedVerifyError::Noted(
+                NotedError::InvalidProofLength { .. }
+            )))
         ));
 
         let mut corrupt = fixture.receipt.clone();

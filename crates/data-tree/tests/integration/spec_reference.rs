@@ -24,7 +24,7 @@ const MOD251: &str = "mod251";
 const ZEROS: &str = "zeros";
 
 /// Vector files in `vectors/` (spec §10).
-const VECTOR_FILE_NAMES: [&str; 14] = [
+const VECTOR_FILE_NAMES: [&str; 13] = [
     "chunk_proofs.json",
     "ingress-independent.json",
     "ingress-proof-signature.json",
@@ -38,7 +38,6 @@ const VECTOR_FILE_NAMES: [&str; 14] = [
     "segment_proofs.json",
     "segment_range_negative.json",
     "segment_range_proofs.json",
-    "tx_root.json",
 ];
 
 /// Bytes of `pattern` from byte offset `start`, `length` bytes (spec §10).
@@ -136,40 +135,6 @@ struct NotedProofVector {
     value: String,
     start: u64,
     end: u64,
-    proof: String,
-}
-
-#[derive(Deserialize)]
-struct TxRootCase {
-    name: String,
-    entries: Vec<TxRootEntryVector>,
-    root: String,
-    proofs: Vec<TxRootProofVector>,
-    #[serde(default)]
-    leaf_count: Option<u64>,
-    #[serde(default)]
-    expected_error: Option<String>,
-    #[serde(default)]
-    trusted_start: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct TxRootEntryVector {
-    ledger_id: u32,
-    tx_id: String,
-    data_root: String,
-    data_size: u64,
-    prefix_size: u64,
-    metadata_format: u8,
-    chunk_size: u64,
-}
-
-#[derive(Deserialize)]
-struct TxRootProofVector {
-    entry_index: usize,
-    start: u64,
-    end: u64,
-    block_total_chunks: u64,
     proof: String,
 }
 
@@ -527,6 +492,7 @@ fn rejection_of_name(name: &str) -> Rejection {
         }
         "InvalidProofLength" => Rejection::ProofLength,
         "ChunkIndexMismatch" => Rejection::ChunkIndex,
+        "SegmentIndexMismatch" => Rejection::SegmentIndex,
         "ChunkRootMismatch" => Rejection::ChunkRoot,
         "CommitmentMismatch" => Rejection::Commitment,
         _ => panic!("unknown expected error {name}"),
@@ -710,126 +676,80 @@ fn reference_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<(Hash, u64)> {
 }
 
 #[test]
-fn reference_matches_tx_root_vectors() {
-    let file = read_vector_file::<TxRootCase>("tx_root.json");
-    for case in file.cases {
-        let entries: Vec<reference::TxRootEntry> = case
-            .entries
-            .iter()
-            .map(|entry| reference::TxRootEntry {
-                ledger_id: entry.ledger_id,
-                tx_id: hash_of(&entry.tx_id),
-                data_root: hash_of(&entry.data_root),
-                data_size: entry.data_size,
-                prefix_size: entry.prefix_size,
-                metadata_format: entry.metadata_format,
-                chunk_size: entry.chunk_size,
-            })
-            .collect();
-        let declared_count = case.leaf_count.is_some();
-        if matches!(
-            case.name.as_str(),
-            "index_0_of_u32_max"
-                | "index_0_of_u32_max_flipped_sibling"
-                | "index_0_of_u32_max_short_path"
-        ) {
-            assert_eq!(case.leaf_count, Some(u64::from(u32::MAX)), "{}", case.name);
-        }
-        let leaf_count = case
-            .leaf_count
-            .map(|count| usize::try_from(count).expect("N fits usize"))
-            .unwrap_or(entries.len());
-        if case.expected_error.is_none() && !declared_count {
-            assert_eq!(
-                hex_of(&reference::tx_root(&entries)),
-                case.root,
-                "{}",
-                case.name
-            );
-            for vector in &case.proofs {
-                assert_eq!(
-                    hex_of(&reference::tx_root_proof(&entries, vector.entry_index)),
-                    vector.proof,
-                    "{} entry {}",
-                    case.name,
-                    vector.entry_index
-                );
-                assert_eq!(
-                    reference::tx_root_range(&entries, vector.entry_index),
-                    (vector.start, vector.end, vector.block_total_chunks),
-                    "{} entry {}",
-                    case.name,
-                    vector.entry_index
-                );
-            }
-        }
-        let root = hash_of(&case.root);
-        for vector in &case.proofs {
-            let proof = hex::decode(&vector.proof).expect("proof hex");
-            let entry = &entries[vector.entry_index];
-            let result = if let Some(trusted_start) = case.trusted_start {
-                reference::verify_tx_root_path_at_offset(
-                    &root,
-                    vector.entry_index,
-                    leaf_count,
-                    &proof,
-                    entry,
-                    trusted_start,
-                )
-            } else {
-                reference::verify_tx_root_path(&root, vector.entry_index, leaf_count, &proof, entry)
-            };
-            match case.expected_error.as_deref() {
-                None => {
-                    let (start, end, block_total) = result.expect(&case.name);
-                    assert_eq!(
-                        (start, end, block_total),
-                        (vector.start, vector.end, vector.block_total_chunks),
-                        "{}",
-                        case.name
-                    );
-                    // The range comes from the path header, not from the JSON fields.
-                    assert_eq!(start.to_be_bytes(), proof[..8], "{}", case.name);
-                    assert_eq!(block_total.to_be_bytes(), proof[8..16], "{}", case.name);
-                }
-                Some(expected) => {
-                    assert_eq!(result.expect_err(&case.name), expected, "{}", case.name);
-                }
-            }
-        }
-    }
-}
+fn reference_matches_tx_root_domain_entries() {
+    use irys_data_tree::{NotedTree, TxRootDomain, TxRootEntry};
 
-/// A changed block total in the path header must fail even when the JSON range stays honest.
-#[test]
-fn reference_rejects_a_changed_max_depth_header() {
-    let file = read_vector_file::<TxRootCase>("tx_root.json");
-    let case = file
-        .cases
+    let chunk_size = 32_u64;
+    let entries = [
+        TxRootEntry {
+            ledger_id: 0,
+            tx_id: [0x11; 32],
+            data_root: [0x22; 32],
+            data_size: 64,
+            prefix_size: 0,
+            metadata_format: 1,
+            chunk_size,
+        },
+        TxRootEntry {
+            ledger_id: 0,
+            tx_id: [0x33; 32],
+            data_root: [0x44; 32],
+            data_size: 33, // partial final chunk -> width 2
+            prefix_size: 16,
+            metadata_format: 2,
+            chunk_size,
+        },
+        TxRootEntry {
+            ledger_id: 0,
+            tx_id: [0x55; 32],
+            data_root: [0x66; 32],
+            data_size: 1, // partial final chunk -> width 1
+            prefix_size: 7,
+            metadata_format: 1,
+            chunk_size,
+        },
+    ];
+
+    let ref_leaves: Vec<(Hash, u64)> = entries
         .iter()
-        .find(|case| case.name == "index_0_of_u32_max")
-        .expect("max-depth case");
-    let entry = reference::TxRootEntry {
-        ledger_id: case.entries[0].ledger_id,
-        tx_id: hash_of(&case.entries[0].tx_id),
-        data_root: hash_of(&case.entries[0].data_root),
-        data_size: case.entries[0].data_size,
-        prefix_size: case.entries[0].prefix_size,
-        metadata_format: case.entries[0].metadata_format,
-        chunk_size: case.entries[0].chunk_size,
-    };
-    let mut proof = hex::decode(&case.proofs[0].proof).expect("proof hex");
-    proof[8] ^= 0x01;
-    let leaf_count = usize::try_from(case.leaf_count.expect("declared count")).expect("N fits");
-    let error = reference::verify_tx_root_path(
-        &hash_of(&case.root),
-        case.proofs[0].entry_index,
-        leaf_count,
-        &proof,
-        &entry,
-    )
-    .expect_err("a changed path header must not open the root");
-    assert_eq!(error, "root_mismatch");
+        .map(|entry| {
+            let mut msg = Vec::with_capacity(85);
+            msg.extend_from_slice(&entry.ledger_id.to_be_bytes());
+            msg.extend_from_slice(&entry.tx_id);
+            msg.extend_from_slice(&entry.data_root);
+            msg.extend_from_slice(&entry.data_size.to_be_bytes());
+            msg.extend_from_slice(&entry.prefix_size.to_be_bytes());
+            msg.push(entry.metadata_format);
+            assert_eq!(msg.len(), 85);
+            let value = reference::tagged_hash("irys/l1/tx-root/v2/tx-entry", &msg);
+            let width = entry.data_size.div_ceil(entry.chunk_size);
+            (value, width)
+        })
+        .collect();
+
+    let tree = NotedTree::<TxRootDomain>::from_entries(&entries).expect("noted tx_root tree");
+    let ref_root = reference::noted_root(&reference::TEST_NOTED_DOMAIN, &ref_leaves);
+    assert_eq!(tree.root().as_bytes(), &ref_root);
+
+    let mut expected_start = 0_u64;
+    for (index, (ref_value, width)) in ref_leaves.iter().enumerate() {
+        let proof = tree.proof(index).expect("proof");
+        let ref_proof = reference::noted_proof(&reference::TEST_NOTED_DOMAIN, &ref_leaves, index);
+        assert_eq!(proof.as_bytes(), ref_proof.as_slice(), "leaf {index}");
+        let expected_end = expected_start + width;
+        assert_eq!(
+            reference::validate_noted(
+                &reference::TEST_NOTED_DOMAIN,
+                &ref_root,
+                index,
+                ref_leaves.len(),
+                proof.as_bytes(),
+            ),
+            Ok((*ref_value, expected_start, expected_end)),
+            "leaf {index}"
+        );
+        expected_start = expected_end;
+    }
 }
 
 fn check_root_file(file_name: &str) {
@@ -1256,14 +1176,22 @@ fn reference_matches_multi_segment_vectors() {
                 let full_proof = upload.segment_proof(chunk.chunk_index, segment.segment_index);
                 let siblings_length =
                     reference::HASH_SIZE * upload.geometry.subtree_height() as usize;
+                let embedded = u16::try_from(segment.segment_index)
+                    .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
                 assert_eq!(
-                    hex_of(&full_proof[..siblings_length]),
+                    &full_proof[..reference::SEGMENT_INDEX_LEN],
+                    embedded.to_be_bytes(),
+                    "{label}"
+                );
+                let siblings_at = reference::SEGMENT_INDEX_LEN;
+                assert_eq!(
+                    hex_of(&full_proof[siblings_at..siblings_at + siblings_length]),
                     segment.in_chunk_siblings,
                     "{label}"
                 );
-                // spec §5: the full proof is the siblings, then the shared chunk proof.
+                // spec §5: the full proof is `be16(s)`, the siblings, then the shared chunk proof.
                 assert_eq!(
-                    &full_proof[siblings_length..],
+                    &full_proof[siblings_at + siblings_length..],
                     chunk_proof.as_slice(),
                     "{label}"
                 );
@@ -1584,6 +1512,7 @@ mod differential {
             | VerifyError::InvalidSegmentRangeLength { .. } => Rejection::ByteLength,
             VerifyError::InvalidProofLength { .. } => Rejection::ProofLength,
             VerifyError::ChunkIndexMismatch { .. } => Rejection::ChunkIndex,
+            VerifyError::SegmentIndexMismatch { .. } => Rejection::SegmentIndex,
             VerifyError::ChunkRootMismatch => Rejection::ChunkRoot,
             VerifyError::ChunkPathCountMismatch { .. } => {
                 panic!("a builder error, not a verifier error: {error}")
@@ -1600,6 +1529,7 @@ mod differential {
         byte_length: usize,
         proof_length: usize,
         chunk_index: usize,
+        segment_index: usize,
         chunk_root: usize,
         commitment: usize,
     }
@@ -1612,6 +1542,7 @@ mod differential {
                 Err(Rejection::ByteLength) => self.byte_length += 1,
                 Err(Rejection::ProofLength) => self.proof_length += 1,
                 Err(Rejection::ChunkIndex) => self.chunk_index += 1,
+                Err(Rejection::SegmentIndex) => self.segment_index += 1,
                 Err(Rejection::ChunkRoot) => self.chunk_root += 1,
                 Err(Rejection::Commitment) => self.commitment += 1,
             }
@@ -1712,7 +1643,8 @@ mod differential {
         match input.segment_index {
             None => input.proof.as_slice(),
             Some(_) => {
-                let offset = pair.reference.subtree_height() as usize * reference::HASH_SIZE;
+                let offset = reference::SEGMENT_INDEX_LEN
+                    + pair.reference.subtree_height() as usize * reference::HASH_SIZE;
                 input.proof.get(offset..).unwrap_or(&[])
             }
         }
@@ -1839,15 +1771,20 @@ mod differential {
         };
         let mut inputs = Vec::new();
 
-        // Flip one bit in each in-chunk sibling, the chunk index, the chunk
-        // root, and each chunk-level sibling in turn.
-        let item = match honest.segment_index {
-            Some(_) => geometry.subtree_height() as usize * reference::HASH_SIZE,
-            None => 0,
+        // Flip one bit in `be16(s)` when the proof has it, then in each
+        // in-chunk sibling, the chunk index, the chunk root, and each
+        // chunk-level sibling in turn. Direction bits come from `(c, s)`.
+        let (prefix, item) = match honest.segment_index {
+            Some(_) => (
+                reference::SEGMENT_INDEX_LEN,
+                reference::SEGMENT_INDEX_LEN
+                    + geometry.subtree_height() as usize * reference::HASH_SIZE,
+            ),
+            None => (0, 0),
         };
         let siblings = item + reference::CHUNK_ROOT_ITEM_SIZE;
-        let offsets = (0..item)
-            .step_by(reference::HASH_SIZE)
+        let offsets = (0..prefix)
+            .chain((prefix..item).step_by(reference::HASH_SIZE))
             .chain([item, item + 4])
             .chain((siblings..honest.proof.len()).step_by(reference::HASH_SIZE));
         for offset in offsets {
@@ -2347,122 +2284,6 @@ mod differential {
                     "depth({chunk_index}, {chunk_count})"
                 );
             }
-        }
-    }
-
-    /// Small transaction trees, plus the folded max-depth path. Neither side builds 2^32 leaves.
-    #[test]
-    fn reference_matches_crate_tx_root() {
-        for count in [0_usize, 1, 2, 3, 5, 8] {
-            let entries: Vec<irys_data_tree::TxRootEntry> = (0..count)
-                .map(|index| tx_root_entry(index, 4, u64::try_from(index).expect("index fits") + 1))
-                .collect();
-            let reference_entries: Vec<reference::TxRootEntry> =
-                entries.iter().map(reference_tx_root_entry).collect();
-            let reference_root = reference::tx_root(&reference_entries);
-            let tree = irys_data_tree::TxRootTree::from_entries(&entries).expect("entries fit");
-            assert_eq!(tree.root().as_bytes(), &reference_root, "count {count}");
-            for index in 0..count {
-                let proof = tree.proof(index).expect("index is in range");
-                assert_eq!(
-                    reference::tx_root_proof(&reference_entries, index),
-                    proof,
-                    "count {count} index {index}"
-                );
-                let (range, block_total) = irys_data_tree::verify_tx_root_path(
-                    &tree.root(),
-                    index,
-                    count,
-                    &proof,
-                    &entries[index],
-                )
-                .expect("crate path");
-                let trusted_start = range.start;
-                let (start, end, reference_total) = reference::verify_tx_root_path(
-                    &reference_root,
-                    index,
-                    count,
-                    &proof,
-                    &reference_entries[index],
-                )
-                .expect("reference path");
-                assert_eq!((start..end, reference_total), (range, block_total));
-                assert_eq!(
-                    reference::verify_tx_root_path_at_offset(
-                        &reference_root,
-                        index,
-                        count,
-                        &proof,
-                        &reference_entries[index],
-                        trusted_start.saturating_add(1),
-                    ),
-                    Err("trusted_offset_mismatch"),
-                    "count {count} index {index}"
-                );
-            }
-        }
-
-        let file = super::read_vector_file::<super::TxRootCase>("tx_root.json");
-        let case = file
-            .cases
-            .iter()
-            .find(|case| case.name == "index_0_of_u32_max")
-            .expect("max-depth case");
-        let entry = tx_root_entry_from_vector(&case.entries[0]);
-        let reference_entry = reference_tx_root_entry(&entry);
-        let proof = hex::decode(&case.proofs[0].proof).expect("proof hex");
-        let root = irys_data_tree::NodeHash::from(super::hash_of(&case.root));
-        let leaf_count = usize::try_from(case.leaf_count.expect("declared count")).expect("N fits");
-        let crate_ok = irys_data_tree::verify_tx_root_path(&root, 0, leaf_count, &proof, &entry)
-            .expect("crate max-depth path");
-        let reference_ok = reference::verify_tx_root_path(
-            root.as_bytes(),
-            0,
-            leaf_count,
-            &proof,
-            &reference_entry,
-        )
-        .expect("reference max-depth path");
-        assert_eq!(
-            (reference_ok.0..reference_ok.1, reference_ok.2),
-            (crate_ok.0, crate_ok.1)
-        );
-    }
-
-    fn tx_root_entry(index: usize, chunk_size: u64, data_size: u64) -> irys_data_tree::TxRootEntry {
-        let byte = u8::try_from(index % 251).expect("modulo fits");
-        irys_data_tree::TxRootEntry {
-            ledger_id: 1,
-            tx_id: [byte; 32],
-            data_root: [byte.wrapping_add(1); 32],
-            data_size,
-            prefix_size: u64::try_from(index).expect("index fits"),
-            metadata_format: byte,
-            chunk_size,
-        }
-    }
-
-    fn tx_root_entry_from_vector(entry: &super::TxRootEntryVector) -> irys_data_tree::TxRootEntry {
-        irys_data_tree::TxRootEntry {
-            ledger_id: entry.ledger_id,
-            tx_id: super::hash_of(&entry.tx_id),
-            data_root: super::hash_of(&entry.data_root),
-            data_size: entry.data_size,
-            prefix_size: entry.prefix_size,
-            metadata_format: entry.metadata_format,
-            chunk_size: entry.chunk_size,
-        }
-    }
-
-    fn reference_tx_root_entry(entry: &irys_data_tree::TxRootEntry) -> reference::TxRootEntry {
-        reference::TxRootEntry {
-            ledger_id: entry.ledger_id,
-            tx_id: entry.tx_id,
-            data_root: entry.data_root,
-            data_size: entry.data_size,
-            prefix_size: entry.prefix_size,
-            metadata_format: entry.metadata_format,
-            chunk_size: entry.chunk_size,
         }
     }
 }

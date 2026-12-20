@@ -14,11 +14,10 @@ use super::{verify_chunk, verify_segment, verify_segment_range};
 use irys_data_tree::{
     CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE,
     IngressTreeBuilder, MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree,
-    NotedTreeDomain, NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TxRootEntry,
-    TxRootError, TxRootTree, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment,
-    depth, empty, ingress_chunk_leaf, ingress_node, leaf, node, signer_chunk_root,
-    verify_chunk_root, verify_noted_path, verify_segment_in_chunk, verify_tx_root_path,
-    verify_tx_root_path_at_offset,
+    NotedTreeDomain, NotedVerifyError, SEGMENT_INDEX_LEN, SizeError, SubtreeHeight,
+    TaggedHashDomain, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment, depth,
+    empty, ingress_chunk_leaf, ingress_node, leaf, node, signer_chunk_root, verify_chunk_root,
+    verify_noted_path, verify_segment_in_chunk,
 };
 use serde::Deserialize;
 
@@ -41,17 +40,17 @@ impl NotedTreeDomain for VectorNotedDomain {
     }
 
     fn leaf_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/test/noted-tree/v1/leaf");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v2/leaf");
         &DOMAIN
     }
 
     fn node_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/test/noted-tree/v1/node");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v2/node");
         &DOMAIN
     }
 
     fn count_hash_domain() -> &'static TaggedHashDomain {
-        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/test/noted-tree/v1/count");
+        static DOMAIN: TaggedHashDomain = TaggedHashDomain::new("irys/l1/tx-root/v2/count");
         &DOMAIN
     }
 }
@@ -82,9 +81,6 @@ const FIXED_NEGATIVE_CASES: usize = 27;
 
 /// Six positive shapes, including the empty tree, and eleven negative cases (spec §10).
 const NOTED_TREE_CASES: usize = 17;
-/// Plain transaction-tree shapes in the shared corpus, plus the Publish tree,
-/// the 32-sibling max-count path, and its two rejected paths.
-const TX_ROOT_CASES: usize = 19;
 
 /// spec §10 `size_proof_wrong_size`: each `n` and its claimed sizes `n'`. One
 /// chunk case and one segment case per pair. `n'` is `n − 1`, `n + 1`, the
@@ -177,7 +173,7 @@ fn negative_names() -> Vec<String> {
     names
 }
 
-const FILE_NAMES: [&str; 14] = [
+const FILE_NAMES: [&str; 13] = [
     "chunk_proofs.json",
     "ingress-independent.json",
     "ingress-proof-signature.json",
@@ -191,7 +187,6 @@ const FILE_NAMES: [&str; 14] = [
     "segment_proofs.json",
     "segment_range_negative.json",
     "segment_range_proofs.json",
-    "tx_root.json",
 ];
 
 #[test]
@@ -210,7 +205,6 @@ fn shared_vectors_match_the_crate_and_spec() {
     let multi_segment: VectorFile<MultiSegmentCase> = read_json("multi_segment.json");
     let negative: VectorFile<NegativeCase> = read_json("negative.json");
     let noted: VectorFile<NotedTreeCase> = read_json("noted_tree.json");
-    let tx_root: VectorFile<TxRootCase> = read_json("tx_root.json");
 
     assert_eq!(primitives.cases.len(), PRIMITIVE_CASES);
     assert_eq!(roots_testing.cases.len(), TESTING_ROOT_CASES);
@@ -253,7 +247,6 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert_eq!(multi_segment.cases.len(), MULTI_SEGMENT_CASES);
     assert_eq!(negative.cases.len(), NEGATIVE_CASES);
     assert_eq!(noted.cases.len(), NOTED_TREE_CASES);
-    assert_eq!(tx_root.cases.len(), TX_ROOT_CASES);
     assert_descriptions(
         &primitives.description,
         &roots_testing.description,
@@ -280,7 +273,6 @@ fn shared_vectors_match_the_crate_and_spec() {
     assert!(ingress.geometry.is_none());
     assert!(segment_proofs.geometry.is_none());
     assert!(noted.geometry.is_none());
-    assert!(tx_root.geometry.is_none());
     assert_same_geometry(
         segment_range_proofs.geometry.as_ref().unwrap(),
         Geometry::TESTING,
@@ -314,193 +306,12 @@ fn shared_vectors_match_the_crate_and_spec() {
     check_multi_segment(&multi_segment);
     check_negative(&negative);
     check_noted(&noted);
-    check_tx_root(&tx_root);
-}
-
-#[test]
-fn tx_root_vectors_keep_full_integers() {
-    let file: VectorFile<TxRootCase> = read_json("tx_root.json");
-    check_tx_root(&file);
-}
-
-fn check_tx_root(file: &VectorFile<TxRootCase>) {
-    assert_eq!(
-        file.description,
-        concat!(
-            "Plain RFC 9162 transaction roots and leaf-to-root paths (spec §10, §13.5). ",
-            "Trees have 0, 1, 2, 3, 5, 8, and 100 entries. ",
-            "The empty root is 32 zero bytes and has no path. ",
-            "Each non-empty tree has paths for its first, middle, and last entries. ",
-            "Path bytes are be64(start), be64(block_total_chunks), then 32-byte siblings. ",
-            "Use the chunk size recorded on each entry. ",
-            "One more tree uses Publish, distinct hash bytes, data sizes with a nonzero high byte, ",
-            "and prefixes within the data size. ",
-            "One path is index 0 of N = u32::MAX: 32 right siblings and a root folded from those siblings. ",
-            "Its proof is 1040 bytes. ",
-            "Two cases change that path: one sibling byte is flipped, and the path is one sibling short. ",
-            "One tree uses a prefix above 2^32. Its low bits do not survive a binary64 parse. ",
-            "One honest tree gives its second entry a different chunk size. ",
-            "Rejected paths use a zero chunk size, a zero data size, a nonzero index-0 start, ",
-            "a last end that is not the block total, an end past the block total, ",
-            "and a trusted offset that is not the path start."
-        )
-    );
-    let expected_indexes: &[(&str, &[usize])] = &[
-        ("0_entries", &[]),
-        ("1_entries", &[0]),
-        ("2_entries", &[0, 1]),
-        ("3_entries", &[0, 1, 2]),
-        ("5_entries", &[0, 2, 4]),
-        ("8_entries", &[0, 4, 7]),
-        ("100_entries", &[0, 50, 99]),
-        ("publish_in_bounds", &[0, 1, 2]),
-        ("index_0_of_u32_max", &[0]),
-        ("index_0_of_u32_max_flipped_sibling", &[0]),
-        ("index_0_of_u32_max_short_path", &[0]),
-        ("prefix_above_u32", &[0]),
-        ("second_chunk_size", &[0, 1]),
-        ("chunk_size_zero", &[0]),
-        ("data_size_zero", &[0]),
-        ("nonzero_index_0_start", &[0]),
-        ("last_end_not_total", &[0]),
-        ("end_past_total", &[0]),
-        ("trusted_offset_mismatch", &[0]),
-    ];
-    assert_eq!(file.cases.len(), expected_indexes.len());
-    for (case, (name, indexes)) in file.cases.iter().zip(expected_indexes) {
-        assert_eq!(case.name, *name);
-        assert_eq!(
-            case.proofs.len(),
-            indexes.len(),
-            "{} must keep its proof list",
-            case.name
-        );
-        let got: Vec<usize> = case.proofs.iter().map(|proof| proof.entry_index).collect();
-        assert_eq!(got, *indexes, "{}", case.name);
-        let entries: Vec<TxRootEntry> =
-            case.entries.iter().map(TxRootEntryVector::decode).collect();
-        if case.name == "publish_in_bounds" {
-            assert!(entries.iter().enumerate().all(|(index, entry)| {
-                let index = u64::try_from(index).expect("index fits");
-                let data_size = (1_u64 << 56) + (1_u64 << (40 + 8 * index)) + 4;
-                entry.ledger_id == 0
-                    && entry.data_size == data_size
-                    && entry.data_size != (entry.data_size as f64 as u64)
-                    && entry.prefix_size <= entry.data_size
-                    && entry.data_size.to_be_bytes()[0] != 0
-                    && entry.tx_id.iter().any(|byte| *byte != entry.tx_id[0])
-            }));
-        }
-        if case.name == "prefix_above_u32" {
-            let prefix = entries[0].prefix_size;
-            assert!(prefix > u64::from(u32::MAX));
-            assert_eq!(prefix, (1_u64 << 56) + 4);
-            assert_ne!(prefix, prefix as f64 as u64);
-        }
-        if case.name == "second_chunk_size" {
-            assert_eq!(entries[0].chunk_size, 4);
-            assert_eq!(entries[1].chunk_size, 8);
-            assert_eq!(entries[1].data_size, 8);
-        }
-        if let Some(expected_error) = &case.expected_error {
-            let leaf_count = case
-                .leaf_count
-                .map(|count| usize::try_from(count).expect("N fits usize"))
-                .unwrap_or(entries.len());
-            let proof = decode_hex(&case.proofs[0].proof, &case.name);
-            let root = NodeHash::from(decode_hash(&case.root));
-            let error = if let Some(trusted_start) = case.trusted_start {
-                verify_tx_root_path_at_offset(
-                    &root,
-                    case.proofs[0].entry_index,
-                    leaf_count,
-                    &proof,
-                    &entries[0],
-                    trusted_start,
-                )
-                .expect_err(&case.name)
-            } else {
-                verify_tx_root_path(
-                    &root,
-                    case.proofs[0].entry_index,
-                    leaf_count,
-                    &proof,
-                    &entries[0],
-                )
-                .expect_err(&case.name)
-            };
-            assert_eq!(tx_root_error_kind(&error), expected_error, "{}", case.name);
-            continue;
-        }
-        if let Some(leaf_count) = case.leaf_count {
-            let leaf_count = usize::try_from(leaf_count).expect("N fits usize");
-            let proof = decode_hex(&case.proofs[0].proof, &case.name);
-            assert_eq!(proof.len(), 1040, "{}", case.name);
-            assert_eq!(
-                verify_tx_root_path(
-                    &NodeHash::from(decode_hash(&case.root)),
-                    0,
-                    leaf_count,
-                    &proof,
-                    &entries[0],
-                ),
-                Ok((
-                    case.proofs[0].start..case.proofs[0].end,
-                    case.proofs[0].block_total_chunks
-                )),
-                "{}",
-                case.name
-            );
-            continue;
-        }
-        let tree = TxRootTree::from_entries(&entries).unwrap();
-        assert_eq!(hex_of(tree.root()), case.root, "{}", case.name);
-        for vector in &case.proofs {
-            let proof = decode_hex(&vector.proof, &case.name);
-            assert_eq!(
-                tree.proof(vector.entry_index).unwrap(),
-                proof,
-                "{} entry {}",
-                case.name,
-                vector.entry_index
-            );
-            assert_eq!(
-                verify_tx_root_path(
-                    &NodeHash::from(decode_hash(&case.root)),
-                    vector.entry_index,
-                    entries.len(),
-                    &proof,
-                    &entries[vector.entry_index],
-                ),
-                Ok((vector.start..vector.end, vector.block_total_chunks)),
-                "{} entry {}",
-                case.name,
-                vector.entry_index
-            );
-        }
-    }
-}
-
-fn tx_root_error_kind(error: &TxRootError) -> &'static str {
-    match error {
-        TxRootError::RootMismatch => "root_mismatch",
-        TxRootError::InvalidProofLength { .. } => "invalid_proof_length",
-        TxRootError::ChunkSizeZero => "chunk_size_zero",
-        TxRootError::DataSizeZero => "data_size_zero",
-        TxRootError::FirstLeafStartMismatch { .. } => "first_leaf_start_mismatch",
-        TxRootError::LastLeafEndMismatch { .. } => "last_leaf_end_mismatch",
-        TxRootError::EndPastBlockTotal { .. } => "end_past_block_total",
-        TxRootError::TrustedOffsetMismatch { .. } => "trusted_offset_mismatch",
-        TxRootError::LeafCountOutOfRange { .. } => "leaf_count_out_of_range",
-        TxRootError::LeafIndexOutOfRange { .. } => "leaf_index_out_of_range",
-        TxRootError::ChunkRangeOverflow { .. } => "chunk_range_overflow",
-    }
 }
 
 fn check_noted(file: &VectorFile<NotedTreeCase>) {
     assert_eq!(
         file.description,
-        "Noted trees and leaf-to-root proofs (spec §10, §13). These cases use a test-only leaf, node, and count domain. Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant. The note-rule cases use the count root of the mutated proof. Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
+        "Noted trees and leaf-to-root proofs (spec §10, §13). These cases use the node tx_root leaf, node, and count domains. Positive trees have 0, 1, 2, 3, 5, and 8 leaves. The empty tree root is 32 zero bytes and has no proof. Leaf i has value byte j equal to (i * 32 + j) mod 251 and size i mod 7 + 1. Each positive tree has proofs for its first, middle, and last leaves, with duplicates removed. Negative cases record the exact NotedError variant. The note-rule cases use the count root of the mutated proof. Two more cases are a non-zero root at leaf count 0, and a leaf count of 2^32."
     );
     for case in &file.cases {
         match case {
@@ -602,6 +413,9 @@ fn decode_noted_leaves(leaves: &[NotedLeafVector]) -> Vec<([u8; HASH_SIZE], u64)
 
 fn noted_error_kind(error: &NotedError) -> &'static str {
     match error {
+        NotedError::ChunkSizeZero => "ChunkSizeZero",
+        NotedError::DataSizeZero => "DataSizeZero",
+        NotedError::ChunkRangeOverflow { .. } => "ChunkRangeOverflow",
         NotedError::ZeroSizeLeaf { .. } => "ZeroSizeLeaf",
         NotedError::OffsetOverflow { .. } => "OffsetOverflow",
         NotedError::LeafCountOutOfRange { .. } => "LeafCountOutOfRange",
@@ -684,7 +498,7 @@ fn assert_descriptions(
     assert_eq!(
         segment_proofs,
         concat!(
-            "Segment proofs: in-chunk siblings, then the chunk proof, one hex string (spec §5, §10). ",
+            "Segment proofs: be16(segment_index), the in-chunk siblings, then the chunk proof, one hex string (spec §5, §10). ",
             "Mainnet geometry, mod251: every segment of every chunk for chunk count 1 and 2 (full uploads); ",
             "segments (3, 5), (3, 31), (3, 32), and (3, 63) of the 917504-byte upload; ",
             "and segment (0, 1) of 4097 bytes, which is 1 byte. ",
@@ -726,8 +540,8 @@ fn assert_descriptions(
             "Test geometry, n = 20, leaf 3 is that hash: segments 2 and 3 fail. ",
             "Segments 0 and 1 of that upload verify; they are in the segment-proof file. ",
             "An honest chunk proof and an honest segment proof fail with another chunk index, ",
-            "with the stand-in hash as the chunk root, and with no chunk index (a length that is a ",
-            "multiple of 32). ",
+            "with the stand-in hash as the chunk root, and with no chunk index (a chunk proof is then a ",
+            "multiple of 32; a segment proof is then 2 more than a multiple of 32). ",
             "chunk_proof_at_moved_index: the bytes and proof of chunk 2 of n = 96, the chunk index ",
             "rewritten to 1, shown as chunk 1 of n' = 64 against the commitment re-derived for 64. ",
             "The steps match, and the chunk leaf hashes the index, so it fails (spec §6). ",
@@ -1023,6 +837,7 @@ fn assert_spec_segment_proof(file: &VectorFile<SegmentProofCase>) {
         })
         .expect("spec §10 segment proof");
     let printed = concat!(
+        "0001",
         "c1dceced98e1e13638fe98c89922d577e2f5ad926f608b2af90dbed4d6d5eb31",
         "a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf10",
         "00000003",
@@ -1697,22 +1512,28 @@ fn check_one_multi_segment(
             let segment_proof = tree
                 .segment_proof(chunk.chunk_index, segment_index, chunk_bytes)
                 .unwrap_or_else(|err| panic!("{segment_label}: {err}"));
-            // spec §5: in-chunk siblings concatenated with the chunk proof.
-            // This is the whole proof in every case, including one chunk.
+            // spec §5: `be16(s)`, then the in-chunk siblings, then the chunk proof.
             let in_chunk_len = usize::try_from(geometry.height()).expect("height fits") * HASH_SIZE;
+            let embedded = u16::try_from(segment_index)
+                .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
             assert_eq!(
                 segment_proof.len(),
-                in_chunk_len + chunk_proof.len(),
+                SEGMENT_INDEX_LEN + in_chunk_len + chunk_proof.len(),
+                "{segment_label}"
+            );
+            assert_eq!(
+                &segment_proof[..SEGMENT_INDEX_LEN],
+                embedded.to_be_bytes(),
                 "{segment_label}"
             );
             let stored_siblings = decode_hex(&segment.in_chunk_siblings, &segment_label);
             assert_eq!(
                 stored_siblings,
-                segment_proof[..in_chunk_len],
+                segment_proof[SEGMENT_INDEX_LEN..SEGMENT_INDEX_LEN + in_chunk_len],
                 "{segment_label}"
             );
             assert_eq!(
-                &segment_proof[in_chunk_len..],
+                &segment_proof[SEGMENT_INDEX_LEN + in_chunk_len..],
                 chunk_proof.as_slice(),
                 "{segment_label}"
             );
@@ -1733,7 +1554,8 @@ fn check_one_multi_segment(
                 &stored_siblings,
             )
             .unwrap_or_else(|err| panic!("{segment_label}: {err}"));
-            let mut proof = stored_siblings;
+            let mut proof = embedded.to_be_bytes().to_vec();
+            proof.extend_from_slice(&stored_siblings);
             proof.extend_from_slice(&stored_chunk_proof);
             verify_segment(
                 geometry,
@@ -1933,11 +1755,12 @@ fn check_two_digest_segment(geometry: &Geometry, case: &NegativeCase) {
         case.name
     );
     let tree = DataTree::from_bytes(*geometry, &bytes).expect("two digests are one chunk");
-    // `h = 0` and `C = 1`: the segment proof is `be32(0) || R_0` (spec §5).
+    // `h = 0` and `C = 1`: the segment proof is `be16(0) || be32(0) || R_0` (spec §5).
     let proof = tree
         .segment_proof(0, 0, &bytes)
         .expect("one segment of one chunk");
-    let mut chunk_root_item = 0_u32.to_be_bytes().to_vec();
+    let mut chunk_root_item = 0_u16.to_be_bytes().to_vec();
+    chunk_root_item.extend_from_slice(&0_u32.to_be_bytes());
     chunk_root_item.extend_from_slice(leaf_hash.as_bytes());
     assert_eq!(proof.as_slice(), chunk_root_item);
     assert_eq!(hex_of(&proof), case.proof, "{}", case.name);
@@ -2090,7 +1913,8 @@ fn zero_pad_segment(geometry: &Geometry, segment: &[u8]) -> Vec<u8> {
 fn flip_sibling_bit_0(honest: &[u8], sibling_index: u32) -> Vec<u8> {
     let mut proof = honest.to_vec();
     let item = chunk_root_item_offset(&Geometry::TESTING, Check::VerifySegment);
-    let mut offset = usize::try_from(sibling_index).expect("sibling index fits") * HASH_SIZE;
+    let mut offset =
+        SEGMENT_INDEX_LEN + usize::try_from(sibling_index).expect("sibling index fits") * HASH_SIZE;
     if offset >= item {
         offset += CHUNK_ROOT_ITEM_SIZE;
     }
@@ -2102,12 +1926,13 @@ fn flip_sibling_bit_0(honest: &[u8], sibling_index: u32) -> Vec<u8> {
     proof
 }
 
-/// Byte offset of `be32(c) || R_c`: after the in-chunk siblings of a segment proof (spec §5).
+/// Byte offset of `be32(c) || R_c`. A segment proof has `be16(s)` and then the
+/// in-chunk siblings before that item (spec §5).
 fn chunk_root_item_offset(geometry: &Geometry, check: Check) -> usize {
     match check {
         Check::VerifyChunk => 0,
         Check::VerifySegment => {
-            usize::try_from(geometry.height()).expect("height fits") * HASH_SIZE
+            SEGMENT_INDEX_LEN + usize::try_from(geometry.height()).expect("height fits") * HASH_SIZE
         }
     }
 }
@@ -2245,6 +2070,7 @@ fn error_kind(err: &VerifyError) -> &'static str {
         VerifyError::InvalidSegmentRangeLength { .. } => "InvalidSegmentRangeLength",
         VerifyError::InvalidProofLength { .. } => "InvalidProofLength",
         VerifyError::ChunkIndexMismatch { .. } => "ChunkIndexMismatch",
+        VerifyError::SegmentIndexMismatch { .. } => "SegmentIndexMismatch",
         VerifyError::ChunkRootMismatch => "ChunkRootMismatch",
         VerifyError::ChunkPathCountMismatch { .. } => "ChunkPathCountMismatch",
         VerifyError::CommitmentMismatch => "CommitmentMismatch",
@@ -2329,57 +2155,6 @@ struct NotedProofVector {
     value: String,
     start: u64,
     end: u64,
-    proof: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TxRootCase {
-    name: String,
-    entries: Vec<TxRootEntryVector>,
-    root: String,
-    proofs: Vec<TxRootProofVector>,
-    #[serde(default)]
-    leaf_count: Option<u64>,
-    #[serde(default)]
-    expected_error: Option<String>,
-    #[serde(default)]
-    trusted_start: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TxRootEntryVector {
-    ledger_id: u32,
-    tx_id: String,
-    data_root: String,
-    data_size: u64,
-    prefix_size: u64,
-    metadata_format: u8,
-    chunk_size: u64,
-}
-
-impl TxRootEntryVector {
-    fn decode(&self) -> TxRootEntry {
-        TxRootEntry {
-            ledger_id: self.ledger_id,
-            tx_id: decode_hash(&self.tx_id),
-            data_root: decode_hash(&self.data_root),
-            data_size: self.data_size,
-            prefix_size: self.prefix_size,
-            metadata_format: self.metadata_format,
-            chunk_size: self.chunk_size,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TxRootProofVector {
-    entry_index: usize,
-    start: u64,
-    end: u64,
-    block_total_chunks: u64,
     proof: String,
 }
 
@@ -2627,7 +2402,8 @@ enum Mutation {
     OtherChunkIndex,
     /// `R_c` in the proof is the stand-in hash (spec §5).
     OtherChunkRoot,
-    /// The proof has no `be32(c)`, so its length is a multiple of 32 (spec §5).
+    /// The proof has no `be32(c)`. A chunk proof is then a multiple of 32.
+    /// A segment proof is then 2 more than a multiple of 32 (spec §5).
     DropChunkIndex,
     /// Chunk `proof_chunk_index`'s bytes, root and siblings shown as chunk `chunk_index`
     /// of the claimed size, against the re-derived commitment (spec §6).
@@ -2844,7 +2620,11 @@ fn check_changed_chunk_root_item(geometry: &Geometry, case: &NegativeCase) {
         }
         Mutation::DropChunkIndex => {
             proof.drain(item..root);
-            assert!(proof.len().is_multiple_of(HASH_SIZE), "{}", case.name);
+            let residue = match case.check {
+                Check::VerifyChunk => 0,
+                Check::VerifySegment => SEGMENT_INDEX_LEN,
+            };
+            assert_eq!(proof.len() % HASH_SIZE, residue, "{}", case.name);
         }
         _ => panic!("{} is not a chunk root item mutation", case.name),
     }
@@ -3066,7 +2846,9 @@ fn mixed_leaf_inputs(
     // One chunk: `data_root = chunk_leaf(0, R_0)` (spec §4).
     let commitment = commitment_of_root(geometry, &chunk_leaf(0, &bad_root), MIXED_LEAF_DATA_SIZE);
     let segment = segment_slice(geometry, &data, MIXED_LEAF_DATA_SIZE, 0, segment_index).to_vec();
-    let mut proof = Vec::new();
+    let embedded = u16::try_from(segment_index)
+        .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
+    let mut proof = embedded.to_be_bytes().to_vec();
     for level in 0..geometry.height() {
         let start = sibling_start(segment_index, level);
         let sibling =
@@ -3101,14 +2883,14 @@ fn sibling_start(segment_index: u32, level: u32) -> u32 {
 }
 
 fn sibling_hash(proof: &[u8], level: u32) -> NodeHash {
-    let offset = usize::try_from(level).expect("level fits") * HASH_SIZE;
+    let offset = SEGMENT_INDEX_LEN + usize::try_from(level).expect("level fits") * HASH_SIZE;
     let bytes = <[u8; HASH_SIZE]>::try_from(&proof[offset..offset + HASH_SIZE])
         .expect("the sibling is one hash");
     NodeHash::from(bytes)
 }
 
 fn replace_sibling(proof: &mut [u8], level: u32, sibling: &NodeHash) {
-    let offset = usize::try_from(level).expect("level fits") * HASH_SIZE;
+    let offset = SEGMENT_INDEX_LEN + usize::try_from(level).expect("level fits") * HASH_SIZE;
     proof[offset..offset + HASH_SIZE].copy_from_slice(sibling.as_bytes());
 }
 
@@ -3133,7 +2915,8 @@ fn open_without_empty_pin(
     let item = chunk_root_item_offset(geometry, Check::VerifySegment);
     let mut root = leaf(segment);
     let mut walked = segment_index;
-    for sibling in proof[..item].chunks_exact(HASH_SIZE) {
+    // `be16(s)` is not a sibling. Direction bits come from the checked index.
+    for sibling in proof[SEGMENT_INDEX_LEN..item].chunks_exact(HASH_SIZE) {
         let bytes = <[u8; HASH_SIZE]>::try_from(sibling).expect("one hash");
         let sibling = NodeHash::from(bytes);
         root = if walked & 1 == 0 {

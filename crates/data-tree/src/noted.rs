@@ -7,7 +7,8 @@ use crate::error::{NotedError, NotedVerifyError};
 use std::marker::PhantomData;
 
 use crate::hash::{
-    NotedTreeDomain, checked_noted_leaf_count, noted_count_root, noted_leaf, noted_node,
+    NotedTreeDomain, TxRootDomain, checked_noted_leaf_count, noted_count_root, noted_leaf,
+    noted_node,
 };
 use crate::shape::{SiblingSide, path_steps};
 use crate::types::{HASH_SIZE, NodeHash};
@@ -73,6 +74,18 @@ impl<D: NotedTreeDomain> AsRef<[u8]> for NotedRoot<D> {
     }
 }
 
+impl NotedRoot<TxRootDomain> {
+    /// Decode a node-ledger `tx_root` from a signed block header.
+    pub fn from_header(bytes: [u8; HASH_SIZE]) -> Self {
+        Self::from_hash(NodeHash::from(bytes))
+    }
+
+    /// Decode a node-ledger `tx_root` from a trusted block-index anchor.
+    pub fn from_anchor(bytes: [u8; HASH_SIZE]) -> Self {
+        Self::from_hash(NodeHash::from(bytes))
+    }
+}
+
 /// Noted proof bytes that can only be used with their domain.
 #[derive(Debug)]
 pub struct NotedProof<D: NotedTreeDomain> {
@@ -135,6 +148,23 @@ impl<D: NotedTreeDomain> std::ops::Deref for NotedProof<D> {
 
     fn deref(&self) -> &Self::Target {
         self.as_bytes()
+    }
+}
+
+impl NotedProof<TxRootDomain> {
+    /// Decode transaction-path bytes carried by a block PoA.
+    pub fn from_block(bytes: Vec<u8>) -> Self {
+        Self::from_bytes(bytes)
+    }
+
+    /// Decode transaction-path bytes carried by a receipt JSON value.
+    pub fn from_receipt(bytes: Vec<u8>) -> Self {
+        Self::from_bytes(bytes)
+    }
+
+    /// Decode transaction-path bytes read from a database row.
+    pub fn from_database(bytes: Vec<u8>) -> Self {
+        Self::from_bytes(bytes)
     }
 }
 

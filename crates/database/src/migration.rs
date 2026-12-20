@@ -654,7 +654,7 @@ mod v2_to_v3 {
 
 /// Returns `true` when every table in `ConsensusTables::ALL` and `CacheTables::ALL`
 /// inside `consensus` has zero entries (or does not exist in the environment).
-fn is_consensus_db_empty(consensus: &DatabaseEnv) -> eyre::Result<bool> {
+pub fn is_consensus_db_empty(consensus: &DatabaseEnv) -> eyre::Result<bool> {
     use crate::tables::{CacheTables, ConsensusTables};
     use reth_db::Database as _;
     use reth_db::mdbx::Error as MdbxError;
@@ -816,6 +816,53 @@ pub fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Res
     })
 }
 
+/// Read-only consensus refusals. Nothing is written.
+///
+/// A newer stamp is refused. A pre-V5 stamp with a data transaction is refused.
+/// A V5 or V6 stamp with a data transaction is refused. A stamp below V6 is
+/// refused when a block header still carries a version-1 ingress proof.
+pub fn refuse_unbootable_consensus(consensus: &DatabaseEnv) -> eyre::Result<()> {
+    use reth_db::Database as _;
+
+    let raw_consensus = consensus.view(crate::database_schema_version)??;
+    let stored = match raw_consensus {
+        Some(raw) => Some(DatabaseVersion::from_u32(raw).ok_or_else(|| {
+            eyre::eyre!(
+                "Consensus database schema version {} is newer than this binary supports \
+                 (version {}). Use the newer binary or restore from backup.",
+                raw,
+                DatabaseVersion::CURRENT
+            )
+        })?),
+        None => None,
+    };
+    // Version 1 data-tree proofs cannot be recovered or verified from the
+    // version 2 commitment. Refuse before stamping or clearing either database.
+    if stored.is_none_or(|version| version < DatabaseVersion::V5)
+        && database_contains_data_transactions(consensus)?
+    {
+        return Err(DatabaseMigrationError::DataTransactionsBeforeDataTreeV2.into());
+    }
+    // V5 and V6 header bytes are not rewritten. A V7 stamp would make a reader
+    // use the current decoder on them. Refuse before stamping either database.
+    if matches!(stored, Some(DatabaseVersion::V5 | DatabaseVersion::V6))
+        && database_contains_data_transactions(consensus)?
+    {
+        return Err(DatabaseMigrationError::DataTransactionsBeforeCurrentHeader.into());
+    }
+    // Legacy stamps share the header layout, including V2. Proofs use the V1
+    // Compact shape. The scan stops before V6: that stamp was written only
+    // after this scan, and V6→V7 does not change block headers. Validators
+    // never enforced the producer rule that only Publish ledgers carry proofs,
+    // so the scan reads every ledger.
+    if stored.is_none_or(|version| version < DatabaseVersion::V6)
+        && database_contains_v5_ingress_proofs(consensus)?
+    {
+        return Err(DatabaseMigrationError::BlockHeadersWithIngressProofV1.into());
+    }
+    Ok(())
+}
+
 /// Checks the database schema version on startup.
 /// Migrates a compatible V0, V1, V2, V3, V4, V5, or V6 database to the current version.
 /// Rejects a database version that is newer than the binary.
@@ -832,16 +879,19 @@ pub fn database_contains_v5_ingress_proofs(consensus: &DatabaseEnv) -> eyre::Res
 /// CURRENT is acceptable: the operator may have intentionally deleted the cache database.
 /// A pre-V5 database with any confirmed data transaction is rejected before either environment
 /// is changed because its version 1 data cannot be verified against version 2 commitments.
-/// A V5 or V6 database with any data transaction is rejected for the same reason the stamp
-/// must not move: migration does not rewrite those header bytes, and a V7 stamp would make a
-/// reader use the current decoder on them. A V6 database with no data transaction is stamped
-/// V7 without rewriting header bytes. The cache data tables and ingress tables are cleared in
-/// the same transaction as that cache stamp, because rows keyed by the old data commitment are
-/// not valid under V7. Every stamp below V6, including an unstamped store and V2, is scanned for a
-/// non-empty proof list before any stamp write. V0 and V1 are scanned before the V1→V2
-/// migration decodes block headers. Those stamps share the header layout.
-/// Every ledger is scanned because validators never
-/// enforced the producer rule that only Publish ledgers carry proofs.
+/// A V5 or V6 database with a data transaction is rejected.
+/// Migration does not rewrite those header bytes.
+/// A V7 stamp would make a reader use the current decoder on them.
+/// A V6 database with no data transaction is stamped V7.
+/// That stamp does not rewrite header bytes.
+/// The cache data tables and the ingress tables are cleared in the same transaction as the cache stamp.
+/// Rows keyed by the old data commitment are not valid under V7.
+/// Every stamp below V6 is scanned for a non-empty proof list before any stamp write.
+/// The scan includes an unstamped store and a V2 store.
+/// V0 and V1 are scanned before the V1 to V2 migration decodes block headers.
+/// Those stamps share the header layout.
+/// Every ledger is scanned.
+/// Validators never enforced the producer rule that only Publish ledgers carry proofs.
 pub fn ensure_db_version_compatible(
     consensus: &DatabaseEnv,
     cache: &DatabaseEnv,
@@ -851,6 +901,7 @@ pub fn ensure_db_version_compatible(
 
     // Consensus refusals run before the cache-newer check. A newer cache stamp
     // must not hide a store this binary cannot read, and nothing is written yet.
+    refuse_unbootable_consensus(consensus)?;
     let raw_consensus = consensus.view(crate::database_schema_version)??;
 
     let stored_consensus_version = match raw_consensus {
@@ -864,36 +915,6 @@ pub fn ensure_db_version_compatible(
         })?),
         None => None,
     };
-
-    // Version 1 data-tree proofs cannot be recovered or verified from the
-    // version 2 commitment. Refuse before stamping or clearing either database.
-    if stored_consensus_version.is_none_or(|version| version < DatabaseVersion::V5)
-        && database_contains_data_transactions(consensus)?
-    {
-        return Err(DatabaseMigrationError::DataTransactionsBeforeDataTreeV2.into());
-    }
-
-    // V5 and V6 header bytes are not rewritten. A V7 stamp would make a reader
-    // use the current decoder on them. Refuse before stamping either database.
-    if matches!(
-        stored_consensus_version,
-        Some(DatabaseVersion::V5 | DatabaseVersion::V6)
-    ) && database_contains_data_transactions(consensus)?
-    {
-        return Err(DatabaseMigrationError::DataTransactionsBeforeCurrentHeader.into());
-    }
-
-    // Legacy stamps share the header layout, including V2. Proofs use the V1
-    // Compact shape. Scan before any stamp write, and before the V1→V2
-    // migration decodes those headers with the current proof type. The scan
-    // stops before V6: that stamp was written only after this scan, and V6→V7
-    // does not change block headers. Validators never enforced the producer
-    // rule that only Publish ledgers carry proofs, so the scan reads every ledger.
-    if stored_consensus_version.is_none_or(|version| version < DatabaseVersion::V6)
-        && database_contains_v5_ingress_proofs(consensus)?
-    {
-        return Err(DatabaseMigrationError::BlockHeadersWithIngressProofV1.into());
-    }
 
     // Still before any stamp write, so a partial migration cannot follow a
     // cache this binary does not understand.
@@ -1041,35 +1062,18 @@ pub fn ensure_db_version_compatible(
                     Ok(())
                 })?;
             }
-            Some(DatabaseVersion::V5) => {
-                // Same rows as the V6 arm. A crash can leave the cache at V5
-                // after consensus is already current, and those keys are not
-                // valid under V7.
+            Some(DatabaseVersion::V5 | DatabaseVersion::V6) => {
+                // A crash can leave the cache at V5 or V6 after consensus is
+                // already current. Those keys are not valid under V7. The data
+                // clear already drops the two ingress tables, so only the legacy
+                // leaves table is cleared again.
                 debug!(
-                    "Cache DB at V5, clearing data and ingress tables and stamping V{}",
+                    "Cache DB at V{raw}, clearing data and ingress tables and stamping V{}",
                     u32::from(DatabaseVersion::CURRENT)
                 );
                 cache.update_eyre(|tx| {
                     v4_to_v5::clear_data_cache_tables(tx)?;
-                    v5_to_v6::clear_ingress_cache_tables(tx)?;
-                    // The cursor names rows this clear removes.
-                    tx.delete::<crate::tables::CacheMetadata>(
-                        crate::metadata::MetadataKey::IngressProofSweepCursor,
-                        None,
-                    )?;
-                    crate::set_cache_database_schema_version(tx, DatabaseVersion::CURRENT)?;
-                    Ok(())
-                })?;
-            }
-            Some(DatabaseVersion::V6) => {
-                // Rows keyed by the old data commitment are not valid under V7.
-                debug!(
-                    "Cache DB at V6, clearing data and ingress tables and stamping V{}",
-                    u32::from(DatabaseVersion::CURRENT)
-                );
-                cache.update_eyre(|tx| {
-                    v4_to_v5::clear_data_cache_tables(tx)?;
-                    v5_to_v6::clear_ingress_cache_tables(tx)?;
+                    v5_to_v6::clear_legacy_ingress_leaves(tx)?;
                     // The cursor names rows this clear removes.
                     tx.delete::<crate::tables::CacheMetadata>(
                         crate::metadata::MetadataKey::IngressProofSweepCursor,
@@ -1421,15 +1425,18 @@ mod v5_to_v6 {
     use crate::tables::{CachedIngressChunkRoots, IngressProofs};
     use reth_db::mdbx::Error as MdbxError;
 
+    pub(super) fn clear_legacy_ingress_leaves<TX: DbTxMut>(tx: &TX) -> Result<(), DatabaseError> {
+        match tx.clear::<legacy_cache_tables::CachedIngressLeaves>() {
+            Ok(()) => Ok(()),
+            Err(DatabaseError::Open(info)) if info == MdbxError::NotFound.into() => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn clear_ingress_cache_tables<TX: DbTxMut>(tx: &TX) -> Result<(), DatabaseError> {
         tx.clear::<CachedIngressChunkRoots>()?;
         tx.clear::<IngressProofs>()?;
-        match tx.clear::<legacy_cache_tables::CachedIngressLeaves>() {
-            Ok(()) => {}
-            Err(DatabaseError::Open(info)) if info == MdbxError::NotFound.into() => {}
-            Err(error) => return Err(error),
-        }
-        Ok(())
+        clear_legacy_ingress_leaves(tx)
     }
 
     /// A V6 cache stamp certifies that data rows are V5-compatible and ingress
@@ -3365,6 +3372,129 @@ mod tests {
             );
             assert_cache_chunk_and_data_root_empty(&cache, data_commitment, chunk_key)?;
         }
+        Ok(())
+    }
+
+    /// The V7 cache step drops every data-cache table and the sweep cursor.
+    /// Rows written after that stamp stay when the store is opened again.
+    #[test]
+    fn v7_cache_clear_drops_every_table_and_keeps_later_rows() -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+        use crate::db_cache::{
+            CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressChunkRoot,
+            CachedIngressChunkRootKey,
+        };
+        use crate::metadata::MetadataKey;
+        use crate::tables::{
+            CacheMetadata, CacheTables, CachedChunks, CachedChunksIndex, CachedDataRoots,
+            CachedIngressChunkRoots, CompactCachedIngressProof, IngressProofs,
+        };
+        use irys_types::ingress::CachedIngressProof;
+        use irys_types::{DataCommitment, IrysAddress, TxChunkOffset};
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, cache_dir) = open_test_cache_db();
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V6)?;
+            Ok(())
+        })?;
+        let old_commitment = DataCommitment(H256::repeat_byte(1));
+        let old_chunk = irys_types::ChunkKey(H256::repeat_byte(2));
+        let address = IrysAddress::from([3_u8; 20]);
+        cache.update_eyre(|tx| {
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V6)?;
+            tx.put::<CachedDataRoots>(old_commitment, CachedDataRoot::default())?;
+            tx.put::<CachedChunksIndex>(old_commitment, CachedChunkIndexEntry::default())?;
+            tx.put::<CachedChunks>(old_chunk, CachedChunk::default())?;
+            tx.put::<CachedIngressChunkRoots>(
+                CachedIngressChunkRootKey {
+                    data_commitment: old_commitment,
+                    address,
+                },
+                CachedIngressChunkRoot {
+                    tx_offset: TxChunkOffset::from(0),
+                    signer_chunk_root: H256::repeat_byte(4),
+                },
+            )?;
+            tx.put::<IngressProofs>(
+                H256::repeat_byte(5),
+                CompactCachedIngressProof(CachedIngressProof {
+                    address,
+                    ..Default::default()
+                }),
+            )?;
+            tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0x11_u8; 64])?;
+            Ok(())
+        })?;
+
+        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
+
+        {
+            let tx = cache.tx()?;
+            assert_eq!(tx.entries::<CachedDataRoots>()?, 0);
+            assert_eq!(tx.entries::<CachedChunksIndex>()?, 0);
+            assert_eq!(tx.entries::<CachedChunks>()?, 0);
+            assert_eq!(tx.entries::<CachedIngressChunkRoots>()?, 0);
+            assert_eq!(tx.entries::<IngressProofs>()?, 0);
+            assert_eq!(
+                tx.get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?,
+                None
+            );
+        }
+
+        let fresh_commitment = DataCommitment(H256::repeat_byte(7));
+        let fresh_chunk = irys_types::ChunkKey(H256::repeat_byte(8));
+        let fresh_address = IrysAddress::from([9_u8; 20]);
+        cache.update_eyre(|tx| {
+            tx.put::<CachedDataRoots>(fresh_commitment, CachedDataRoot::default())?;
+            tx.put::<CachedChunksIndex>(fresh_commitment, CachedChunkIndexEntry::default())?;
+            tx.put::<CachedChunks>(fresh_chunk, CachedChunk::default())?;
+            tx.put::<CachedIngressChunkRoots>(
+                CachedIngressChunkRootKey {
+                    data_commitment: fresh_commitment,
+                    address: fresh_address,
+                },
+                CachedIngressChunkRoot {
+                    tx_offset: TxChunkOffset::from(1),
+                    signer_chunk_root: H256::repeat_byte(0x0A),
+                },
+            )?;
+            tx.put::<IngressProofs>(
+                H256::repeat_byte(0x0B),
+                CompactCachedIngressProof(CachedIngressProof {
+                    address: fresh_address,
+                    ..Default::default()
+                }),
+            )?;
+            tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0x22_u8; 64])?;
+            Ok(())
+        })?;
+        drop(cache);
+
+        let cache = open_or_create_db(
+            cache_dir.path(),
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
+        let tx = cache.tx()?;
+        assert_eq!(
+            tx.get::<CachedDataRoots>(fresh_commitment)?,
+            Some(CachedDataRoot::default())
+        );
+        assert_eq!(tx.entries::<CachedChunksIndex>()?, 1);
+        assert_eq!(tx.entries::<CachedChunks>()?, 1);
+        assert_eq!(tx.entries::<CachedIngressChunkRoots>()?, 1);
+        assert_eq!(tx.entries::<IngressProofs>()?, 1);
+        assert_eq!(
+            tx.get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?,
+            Some(vec![0x22_u8; 64])
+        );
         Ok(())
     }
 

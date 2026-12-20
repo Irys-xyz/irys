@@ -344,8 +344,9 @@ def compute_case(case):
         assert chunk_start <= c < chunk_end
         assert j < geometry.real_segment_count(data_size, c)  # §12.7 sampling rule
         segments = all_segments[c]
-        # §5: segment proof = h in-chunk siblings, then the chunk path.
-        data_path = b"".join(perfect_siblings(data_segment_leaves(segments), j)) + chunk_path(
+        # §5: single-segment proof = be16(s), h in-chunk siblings, then the chunk path.
+        # The ingress path below has no be16(s).
+        data_path = be16(j) + b"".join(perfect_siblings(data_segment_leaves(segments), j)) + chunk_path(
             c, chunk_roots, chunk_leaves
         )
         # §12.4: h signer-bound in-chunk siblings, be32(c), R_c^(S), range siblings of r.
@@ -459,8 +460,9 @@ def spec_section_10_self_check():
         "c8c91cb1194dc6a01b5c021b06e3f376782ae1560db0d88b3080a1f35639a742",
         "8445631a02af313cade00989234d6428a931629717ccf00150dc4f1a9ee0f934",
     ]))
-    proof = b"".join(perfect_siblings(chunk_3_leaves, 1)) + chunk_path(3, chunk_roots, leaves)
+    proof = be16(1) + b"".join(perfect_siblings(chunk_3_leaves, 1)) + chunk_path(3, chunk_roots, leaves)
     expect("n=112 segment proof (3,1)", proof, "".join([
+        "0001",
         "c1dceced98e1e13638fe98c89922d577e2f5ad926f608b2af90dbed4d6d5eb31",
         "a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf10",
         "00000003",
@@ -560,7 +562,7 @@ def check_data_vectors(directory):
         siblings = perfect_siblings(
             upload.segment_leaves(case["chunk_index"]), case["segment_index"]
         )
-        return b"".join(siblings) + chunk_case(upload, case)
+        return be16(case["segment_index"]) + b"".join(siblings) + chunk_case(upload, case)
 
     def range_case(upload, case):
         return segment_range_proof(
