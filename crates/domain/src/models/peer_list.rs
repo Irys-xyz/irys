@@ -929,7 +929,10 @@ impl PeerListDataInner {
         let peer_id = peer.peer_id;
         let mining_addr = peer.mining_address;
 
-        // Determine previous active state (if existed)
+        // A first insert is not a score change. Rescan only when a row that
+        // was already cached crosses the activity threshold.
+        let was_present = self.persistent_peers_cache.contains_key(&peer_id)
+            || self.unstaked_peer_purgatory.contains(&peer_id);
         let was_active = self
             .persistent_peers_cache
             .get(&peer_id)
@@ -953,6 +956,9 @@ impl PeerListDataInner {
 
         if let Some(now_peer) = now_peer {
             let now_active = now_peer.is_active();
+            if was_present && was_active != now_active {
+                self.reselect_mining_address_lookup(now_peer.mining_address);
+            }
             if !was_active && now_active {
                 self.emit_peer_event(PeerEvent::BecameActive {
                     mining_addr,
@@ -1051,24 +1057,30 @@ impl PeerListDataInner {
             return;
         }
 
-        if let Some(peer) = self.persistent_peers_cache.get_mut(peer_id) {
-            let was_active = peer.is_active();
-            match reason {
-                ScoreIncreaseReason::Online => {
-                    peer.reputation_score.increase_online();
+        if self.persistent_peers_cache.contains_key(peer_id) {
+            let became_active = {
+                let peer = self
+                    .persistent_peers_cache
+                    .get_mut(peer_id)
+                    .expect("peer is in the persistent cache");
+                let was_active = peer.is_active();
+                match reason {
+                    ScoreIncreaseReason::Online => {
+                        peer.reputation_score.increase_online();
+                    }
+                    ScoreIncreaseReason::DataRequest => {
+                        peer.reputation_score.increase_online();
+                    }
+                    ScoreIncreaseReason::TimelyResponse => {
+                        peer.reputation_score.increase_online();
+                    }
                 }
-                ScoreIncreaseReason::DataRequest => {
-                    peer.reputation_score.increase_online();
-                }
-                ScoreIncreaseReason::TimelyResponse => {
-                    peer.reputation_score.increase_online();
-                }
-            }
-            let now_active = peer.is_active();
-            let to_send = (!was_active && now_active).then(|| peer.clone());
-            let _ = peer;
-            if let Some(peer) = to_send {
+                let now_active = peer.is_active();
+                (!was_active && now_active).then(|| peer.clone())
+            };
+            if let Some(peer) = became_active {
                 let mining_addr = peer.mining_address;
+                self.reselect_mining_address_lookup(mining_addr);
                 self.emit_peer_event(PeerEvent::BecameActive { mining_addr, peer });
             }
         } else if let Some(peer) = self.unstaked_peer_purgatory.get_mut(peer_id) {
@@ -1110,6 +1122,7 @@ impl PeerListDataInner {
                 let now_active = now_peer.is_active();
                 if !was_active && now_active {
                     let mining_addr = now_peer.mining_address;
+                    self.reselect_mining_address_lookup(mining_addr);
                     self.emit_peer_event(PeerEvent::BecameActive {
                         mining_addr,
                         peer: now_peer,
@@ -1160,10 +1173,12 @@ impl PeerListDataInner {
                 );
             }
             let now_active = peer_item.is_active();
-            if was_active && !now_active {
+            let became_inactive = (was_active && !now_active).then(|| {
                 warn!("Peer {:?} became inactive", peer_id);
-                let peer_clone = peer_item.clone();
-                let mining_addr = peer_item.mining_address;
+                (peer_item.mining_address, peer_item.clone())
+            });
+            if let Some((mining_addr, peer_clone)) = became_inactive {
+                self.reselect_mining_address_lookup(mining_addr);
                 self.emit_peer_event(PeerEvent::BecameInactive {
                     mining_addr,
                     peer: peer_clone,
@@ -3615,6 +3630,182 @@ mod tests {
                 .map(|peer| peer.peer_id),
             Some(offline_id),
             "a disconnect of the selected peer must move the lookup"
+        );
+    }
+
+    fn mining_lookup(peer_list: &PeerList, mining_addr: IrysAddress) -> Option<IrysPeerId> {
+        peer_list
+            .peer_by_mining_address(&mining_addr)
+            .map(|peer| peer.peer_id)
+    }
+
+    /// B goes offline and returns. The lookup can sit on newer peer A. A's
+    /// score then crosses below the active threshold. The lookup must move to B.
+    #[test]
+    fn score_drop_below_active_reselects_the_mining_lookup() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining, a_id, mut a) = create_test_peer(1);
+        let (_, b_id, mut b) = create_test_peer(2);
+        b.mining_address = mining;
+        a.last_seen = 3_000;
+        b.last_seen = 2_000;
+        a.reputation_score = PeerScore::new(PeerScore::ACTIVE_THRESHOLD + 4);
+        b.reputation_score = PeerScore::new(PeerScore::INITIAL);
+        peer_list.add_or_update_peer(a, true);
+        peer_list.add_or_update_peer(b, true);
+        peer_list.set_is_online_by_peer_id(&b_id, false);
+        peer_list.set_is_online_by_peer_id(&b_id, true);
+        assert_eq!(mining_lookup(&peer_list, mining), Some(a_id));
+
+        let mut events = peer_list.subscribe_to_peer_events();
+        while events.try_recv().is_ok() {}
+        peer_list
+            .decrease_peer_score_by_peer_id(&a_id, ScoreDecreaseReason::BogusData("bogus".into()));
+
+        assert_eq!(
+            mining_lookup(&peer_list, mining),
+            Some(b_id),
+            "an inactive lookup owner must yield to the peer that can still serve"
+        );
+        match events.try_recv() {
+            Ok(PeerEvent::BecameInactive { peer, .. }) => assert_eq!(peer.peer_id, a_id),
+            other => panic!("expected BecameInactive for A, got {other:?}"),
+        }
+    }
+
+    /// B is online but below the active threshold, and does not own the lookup.
+    /// One score step makes B the only active peer. The lookup must follow B.
+    #[test]
+    fn score_rise_above_active_selects_the_only_active_peer() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining, a_id, mut a) = create_test_peer(1);
+        let (_, b_id, mut b) = create_test_peer(2);
+        b.mining_address = mining;
+        a.last_seen = 3_000;
+        b.last_seen = 1_000;
+        let below = PeerScore::new(PeerScore::ACTIVE_THRESHOLD - 1);
+        a.reputation_score = below;
+        b.reputation_score = below;
+        peer_list.add_or_update_peer(b, true);
+        peer_list.add_or_update_peer(a, true);
+        assert_eq!(mining_lookup(&peer_list, mining), Some(a_id));
+
+        peer_list.increase_peer_score_by_peer_id(&b_id, ScoreIncreaseReason::Online);
+
+        assert_eq!(
+            mining_lookup(&peer_list, mining),
+            Some(b_id),
+            "the peer that became the only active row must own the lookup"
+        );
+    }
+
+    /// Same rise, with both rows still in purgatory. Promotion is a later threshold.
+    #[test]
+    fn purgatory_score_rise_selects_the_only_active_peer() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining, a_id, mut a) = create_test_peer(1);
+        let (_, b_id, mut b) = create_test_peer(2);
+        b.mining_address = mining;
+        a.last_seen = 3_000;
+        b.last_seen = 1_000;
+        let below = PeerScore::new(PeerScore::ACTIVE_THRESHOLD - 1);
+        a.reputation_score = below;
+        b.reputation_score = below;
+        peer_list.add_or_update_peer(b, false);
+        peer_list.add_or_update_peer(a, false);
+        assert_eq!(mining_lookup(&peer_list, mining), Some(a_id));
+
+        peer_list.increase_peer_score_by_peer_id(&b_id, ScoreIncreaseReason::Online);
+
+        assert!(peer_list.temporary_peers().contains(&b_id));
+        assert_eq!(
+            mining_lookup(&peer_list, mining),
+            Some(b_id),
+            "a purgatory score rise must select the only active peer"
+        );
+    }
+
+    /// A handshake replaces the cached score. Crossing below active moves the lookup.
+    #[test]
+    fn handshake_score_drop_below_active_reselects_the_mining_lookup() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining, a_id, a) = create_test_peer(1);
+        let (_, b_id, mut b) = create_test_peer(2);
+        b.mining_address = mining;
+        peer_list.add_or_update_peer(b, true);
+        peer_list.add_or_update_peer(a.clone(), true);
+        assert_eq!(mining_lookup(&peer_list, mining), Some(a_id));
+
+        let mut refreshed = a;
+        refreshed.reputation_score = PeerScore::new(PeerScore::ACTIVE_THRESHOLD - 1);
+        peer_list.add_or_update_peer(refreshed, true);
+
+        assert_eq!(
+            mining_lookup(&peer_list, mining),
+            Some(b_id),
+            "a handshake that drops the owner below active must move the lookup"
+        );
+    }
+
+    /// A handshake replaces the cached score. Crossing above active selects that peer
+    /// when it is the only one that can serve.
+    #[test]
+    fn handshake_score_rise_above_active_selects_the_only_active_peer() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining, a_id, mut a) = create_test_peer(1);
+        let (_, b_id, mut b) = create_test_peer(2);
+        b.mining_address = mining;
+        let below = PeerScore::new(PeerScore::ACTIVE_THRESHOLD - 1);
+        a.reputation_score = below;
+        b.reputation_score = below;
+        peer_list.add_or_update_peer(b.clone(), true);
+        peer_list.add_or_update_peer(a, true);
+        assert_eq!(mining_lookup(&peer_list, mining), Some(a_id));
+
+        b.reputation_score = PeerScore::new(PeerScore::INITIAL);
+        peer_list.add_or_update_peer(b, true);
+
+        assert_eq!(
+            mining_lookup(&peer_list, mining),
+            Some(b_id),
+            "a handshake that makes one peer active must select that peer"
+        );
+    }
+
+    /// A score step that stays above the threshold must not rescan. The lookup
+    /// can disagree with a fresh active-first pick, and it has to stay there.
+    #[test]
+    fn score_change_inside_the_active_band_keeps_the_mining_lookup() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining, a_id, mut a) = create_test_peer(1);
+        let (_, _, mut b) = create_test_peer(2);
+        b.mining_address = mining;
+        a.last_seen = 1_000;
+        b.last_seen = 5_000;
+        peer_list.add_or_update_peer(b, true);
+        peer_list.add_or_update_peer(a.clone(), true);
+        assert_eq!(mining_lookup(&peer_list, mining), Some(a_id));
+
+        peer_list.decrease_peer_score_by_peer_id(&a_id, ScoreDecreaseReason::SlowResponse);
+        assert_eq!(
+            mining_lookup(&peer_list, mining),
+            Some(a_id),
+            "a score step that stays active must not rescan the lookup"
+        );
+
+        let mut refreshed = a;
+        refreshed.reputation_score = PeerScore::new(40);
+        peer_list.add_or_update_peer(refreshed, true);
+        assert_eq!(
+            mining_lookup(&peer_list, mining),
+            Some(a_id),
+            "a handshake that stays active must not rescan the lookup"
         );
     }
 
