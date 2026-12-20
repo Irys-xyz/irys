@@ -684,8 +684,9 @@ impl IrysBlockHeader {
             return Ok(());
         }
         // The mining hash reads every path byte. Validation rejects a
-        // transaction path above 16 bytes plus 32 siblings, and a data path
-        // above the longest chunk path, before it uses the bytes.
+        // transaction path above `max_tx_path_len()` (one 40-byte leaf step
+        // plus at most 32 40-byte sibling steps), and a data path above the
+        // longest chunk path, before it uses the bytes.
         if let Some(path) = &self.poa.tx_path
             && tx_path_exceeds_validation_max(path)
         {

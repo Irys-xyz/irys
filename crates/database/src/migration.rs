@@ -1237,10 +1237,11 @@ fn classify_existing_store(
     }
 }
 
-/// Repair an environment that asked for recovery. The open and empty write
-/// commit do not create named tables, so a missing `Metadata` table stays
-/// missing, while ensuring `Durable` mode writes a steady meta page before the
-/// follow-up read-only open runs.
+/// Repair an environment that asked for recovery. The open, empty write
+/// commit, and explicit forced sync do not create named tables (so a missing
+/// `Metadata` table stays missing), while ensuring `Durable` mode writes a
+/// steady meta page and propagates any flush error instead of relying on
+/// `Drop` (which ignores `mdbx_env_close_ex` errors).
 fn recover_existing_store(path: &std::path::Path, args: DatabaseArguments) -> eyre::Result<()> {
     use reth_db::Database as _;
     use reth_db::transaction::DbTx as _;
@@ -1248,6 +1249,7 @@ fn recover_existing_store(path: &std::path::Path, args: DatabaseArguments) -> ey
     let args = args.with_log_level(None).with_exclusive(Some(false));
     let env = DatabaseEnv::open(path, DatabaseEnvKind::RW, args)?;
     env.tx_mut()?.commit()?;
+    crate::db::sync_mdbx_env(&env)?;
     drop(env);
     Ok(())
 }
