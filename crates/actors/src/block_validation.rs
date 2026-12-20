@@ -6032,20 +6032,42 @@ pub async fn shadow_transactions_are_valid(
         )));
     }
 
-    // 7. The signer of every transaction must be recoverable. Reject the block here: Reth reports
-    // an unrecoverable signature as an internal error, not as an invalid payload.
+    // 7. The signer of every normal transaction must be recoverable. Shadow signers were checked
+    // above. Reject the block here: Reth reports an unrecoverable signature as an internal error,
+    // not as an invalid payload. A block with no normal transactions is already done.
+    if normal_tx_count == 0 {
+        return Ok(());
+    }
     let transactions = evm_block.body.transactions;
     tokio::task::spawn_blocking(move || {
-        transactions.iter().enumerate().try_for_each(|(idx, tx)| {
+        recover_normal_transaction_signers(&transactions, shadow_tx_count)
+    })
+    .await
+    .map_err(|e| ValidationError::ShadowTxNodeFault(format!("recover EVM signers: {e}")))?
+}
+
+/// Recovers the signer of each transaction after the shadow prefix.
+///
+/// The shadow pass already checked each shadow signer. An error names the transaction's position
+/// in the block. When every transaction is a shadow transaction, this returns success.
+fn recover_normal_transaction_signers(
+    transactions: &[TransactionSigned],
+    shadow_tx_count: usize,
+) -> Result<(), ValidationError> {
+    if transactions.len() == shadow_tx_count {
+        return Ok(());
+    }
+    transactions
+        .iter()
+        .enumerate()
+        .skip(shadow_tx_count)
+        .try_for_each(|(idx, tx)| {
             tx.recover_signer().map(|_| ()).map_err(|e| {
-                reject(format!(
+                ValidationError::ShadowTransactionInvalid(format!(
                     "EVM transaction at idx {idx} has an invalid signature: {e}"
                 ))
             })
         })
-    })
-    .await
-    .map_err(|e| ValidationError::ShadowTxNodeFault(format!("recover EVM signers: {e}")))?
 }
 
 /// Lazily extract all leading shadow transactions from a block's transactions using a streaming iterator.
@@ -6741,12 +6763,14 @@ mod shadow_tx_envelope_tests {
     use super::*;
     use alloy_consensus::{SignableTransaction as _, TxEip1559, TxEip2930, TxLegacy};
     use alloy_eips::eip2930::AccessListItem;
+    use alloy_signer_local::PrivateKeySigner;
     use irys_reth::shadow_tx::{
         BalanceDecrement, BalanceIncrement, BlockRewardIncrement, TransactionPacket, UnpledgeDebit,
         UnstakeDebit, UpdateRewardAddressDebit,
     };
     use reth::primitives::transaction::signature::Signature;
     use reth::revm::primitives::U256 as AlloyU256;
+    use reth_ethereum_primitives::TransactionSigned;
     use rstest::rstest;
 
     const CHAIN_ID: u64 = 42;
@@ -7020,6 +7044,81 @@ mod shadow_tx_envelope_tests {
             "trailing byte must be rejected"
         );
         assert!(extracted.next().is_none());
+    }
+
+    fn transfer(nonce: u64) -> TxEip1559 {
+        use reth::revm::primitives::TxKind;
+
+        TxEip1559 {
+            chain_id: CHAIN_ID,
+            nonce,
+            gas_limit: 21_000,
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 0,
+            to: TxKind::Call(Address::repeat_byte(0x33)),
+            value: AlloyU256::from(1),
+            input: Default::default(),
+            access_list: Default::default(),
+        }
+    }
+
+    fn into_signed(tx: TxEip1559, signature: Signature) -> TransactionSigned {
+        use alloy_consensus::{EthereumTxEnvelope, TxEip4844};
+
+        EthereumTxEnvelope::<TxEip4844>::Eip1559(tx.into_signed(signature))
+    }
+
+    fn unrecoverable(tx: TxEip1559) -> TransactionSigned {
+        into_signed(tx, Signature::new(AlloyU256::ZERO, AlloyU256::ONE, false))
+    }
+
+    fn signed_transfer(nonce: u64, signer: &PrivateKeySigner) -> TransactionSigned {
+        use alloy_network::TxSignerSync as _;
+
+        let mut tx = transfer(nonce);
+        let signature = signer
+            .sign_transaction_sync(&mut tx)
+            .expect("the payer can sign");
+        into_signed(tx, signature)
+    }
+
+    /// A block of only shadow transactions does not recover those signers again.
+    #[test]
+    fn normal_tx_signer_recovery_skips_shadow_prefix() {
+        use alloy_consensus::transaction::SignerRecoverable as _;
+
+        let shadow = unrecoverable(stake_packet(1).compose(CHAIN_ID, 0));
+        assert!(shadow.recover_signer().is_err());
+
+        let result = recover_normal_transaction_signers(std::slice::from_ref(&shadow), 1);
+        assert!(
+            result.is_ok(),
+            "shadow signers are already checked, got {result:?}"
+        );
+    }
+
+    /// A bad signature on the second normal transaction is reported at its block index.
+    #[test]
+    fn normal_tx_signer_recovery_reports_original_index() {
+        use alloy_consensus::transaction::SignerRecoverable as _;
+
+        let payer = PrivateKeySigner::random();
+        let shadow = unrecoverable(stake_packet(1).compose(CHAIN_ID, 0));
+        let first = signed_transfer(0, &payer);
+        let second = unrecoverable(transfer(1));
+        assert!(first.recover_signer().is_ok());
+        assert!(second.recover_signer().is_err());
+
+        let txs = [shadow, first, second];
+        let err = recover_normal_transaction_signers(&txs, 1)
+            .expect_err("the second transfer signature is invalid");
+        let ValidationError::ShadowTransactionInvalid(msg) = err else {
+            panic!("expected a consensus rejection, got {err:?}");
+        };
+        assert!(
+            msg.contains("idx 2") && msg.contains("signature"),
+            "the error must name the original index, got {msg}"
+        );
     }
 }
 
