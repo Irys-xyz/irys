@@ -795,9 +795,10 @@ A consumer of a signed ingress proof recovers `S` from the signature, checks the
 
 `verify_ingress_chunk` accepts the opened chunk bytes, the chunk path from §5 as `data_path`, and an ingress chunk path. The same bytes must verify against the anchored data commitment and against the ingress root. The verifier checks `n`, then `c < C`, then the range and `chunk_start <= c < chunk_end`, the exact chunk byte length, the exact data-path length, and the exact ingress-path length before hashing. Thus `c >= C` returns `ChunkIndexOutOfRange` before the selected-range check. A valid upload index outside the selected range fails the paired binding. It then:
 
-1. opens `R_c^(S)` from the ingress path as in §12.5, with the anchored `D`;
-2. calls `verify_chunk(G, D, n, c, bytes, data_path)`;
-3. hashes the exact bytes into a signer-bound chunk root and requires it to equal the opened `R_c^(S)`.
+1. requires `data_path[0 .. 4] == be32(c)`;
+2. opens `R_c^(S)` from the ingress path as in §12.5, with the anchored `D`;
+3. calls `verify_chunk(G, D, n, c, bytes, data_path)`;
+4. hashes the exact bytes into a signer-bound chunk root and requires it to equal the opened `R_c^(S)`.
 
 ### 12.7 Paired segment opening
 
