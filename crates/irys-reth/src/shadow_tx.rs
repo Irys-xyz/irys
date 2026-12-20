@@ -262,9 +262,7 @@ impl ShadowTransaction {
         }
         *buf = &buf[IRYS_SHADOW_EXEC.len()..];
         let shadow_tx = <Self as BorshDeserialize>::deserialize_reader(buf)?;
-        // Validators compare decoded packets, not raw input. Each shadow tx must
-        // have exactly one valid input encoding, so a producer cannot change the
-        // tx input (and its hash) without changing the decoded packet.
+        // The decoder requires one complete packet and rejects trailing bytes.
         if !buf.is_empty() {
             return Err(borsh::io::Error::new(
                 borsh::io::ErrorKind::InvalidData,
