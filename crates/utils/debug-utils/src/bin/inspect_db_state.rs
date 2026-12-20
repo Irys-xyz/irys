@@ -24,6 +24,24 @@ fn parse_hash(s: &str) -> eyre::Result<H256> {
     H256::from_base58_result(s).with_context(|| format!("decode base58 {s:?}"))
 }
 
+fn require_inspect_stamp(env: &DatabaseEnv) -> eyre::Result<()> {
+    use irys_database::reth_db::Database as _;
+    use irys_types::DatabaseVersion;
+
+    irys_database::migration::refuse_unbootable_consensus(env)?;
+    let current = u32::from(DatabaseVersion::CURRENT);
+    let version = env.view(irys_database::database_schema_version)??;
+    match version {
+        Some(version) if version == current || version == u32::from(DatabaseVersion::V7) => Ok(()),
+        Some(version) => eyre::bail!(
+            "Consensus database schema version {version} needs migration. Open the database read-write before this command."
+        ),
+        None => eyre::bail!(
+            "Consensus database has no schema stamp. Open the database read-write before this command."
+        ),
+    }
+}
+
 fn open_ro(db_path: &PathBuf) -> eyre::Result<DatabaseEnv> {
     DatabaseEnv::open(
         db_path,
@@ -76,6 +94,7 @@ fn main() -> eyre::Result<()> {
     let sub = args.next().ok_or_else(|| eyre!("missing subcommand"))?;
 
     let env = open_ro(&db_path)?;
+    require_inspect_stamp(&env)?;
     let tx = env.tx().context("begin RO txn")?;
 
     match sub.as_str() {

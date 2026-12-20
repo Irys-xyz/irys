@@ -1,11 +1,10 @@
 use irys_database::reth_db::mdbx::DatabaseArguments;
 use irys_database::{
-    IrysDatabaseArgs as _, commitment_tx_by_txid, open_or_create_db,
+    commitment_tx_by_txid,
     reth_db::{Database as _, DatabaseEnv},
-    tables::{CacheTables, ConsensusTables, IngressProofs, IrysDataTxHeaders},
+    tables::{IngressProofs, IrysDataTxHeaders},
     walk_all,
 };
-use irys_types::DbSyncMode;
 
 use irys_database::reth_db::DatabaseEnvKind;
 use irys_types::NodeConfig;
@@ -20,22 +19,155 @@ use tracing_subscriber::{EnvFilter, Layer as _, Registry, layer::SubscriberExt a
 ///
 /// The V3→V4 split moved cache-only tables (e.g. `IngressProofs`) into a
 /// separate env, so a single handle no longer covers everything readable
-/// from the legacy `IrysTables`.
+/// from the legacy `IrysTables`. The open is read-only and does not create
+/// a database or run a migration.
 pub fn load_db() -> (DatabaseEnv, DatabaseEnv) {
     let base = "/workspaces/irys-rs/.irys/1";
-    let consensus = open_or_create_db(
-        format!("{base}/irys_consensus_data"),
-        ConsensusTables::ALL,
-        DatabaseArguments::irys_default(DbSyncMode::Durable).unwrap(),
-    )
-    .unwrap();
-    let cache = open_or_create_db(
-        format!("{base}/irys_cache_data"),
-        CacheTables::ALL,
-        DatabaseArguments::irys_default(DbSyncMode::Durable).unwrap(),
-    )
-    .unwrap();
+    let consensus =
+        open_debug_consensus(std::path::Path::new(&format!("{base}/irys_consensus_data"))).unwrap();
+    let cache = open_debug_cache(std::path::Path::new(&format!("{base}/irys_cache_data"))).unwrap();
     (consensus, cache)
+}
+
+fn open_ro(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
+    use eyre::WrapErr as _;
+
+    DatabaseEnv::open(
+        path,
+        DatabaseEnvKind::RO,
+        DatabaseArguments::new(default_client_version())
+            .with_log_level(None)
+            .with_exclusive(Some(false)),
+    )
+    .wrap_err_with(|| format!("open read-only database at {}", path.display()))
+}
+
+fn open_debug_consensus(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
+    let env = open_ro(path)?;
+    require_debug_consensus(&env)?;
+    Ok(env)
+}
+
+fn open_debug_cache(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
+    use irys_database::db::IrysDatabaseExt as _;
+    use irys_database::reth_db::Database as _;
+    use irys_types::DatabaseVersion;
+
+    let env = open_ro(path)?;
+    let current = u32::from(DatabaseVersion::CURRENT);
+    let version = env.view(irys_database::cache_database_schema_version)??;
+    match version {
+        Some(version) if version == current => {}
+        Some(version) if version == u32::from(DatabaseVersion::V7) => {
+            env.view_eyre(|tx| irys_database::migration::validate_v7_cache_rows(tx))?;
+        }
+        Some(version) if version > current => {
+            eyre::bail!(
+                "Cache database schema version {version} is newer than this binary supports (version {current}). Use the newer binary or restore from backup."
+            );
+        }
+        Some(version) => {
+            eyre::bail!(
+                "Cache database schema version {version} needs migration. Open the database read-write before this command."
+            );
+        }
+        None => {
+            eyre::bail!(
+                "Cache database has no schema stamp. Open the database read-write before this command."
+            );
+        }
+    }
+    Ok(env)
+}
+
+fn require_debug_consensus(env: &DatabaseEnv) -> eyre::Result<()> {
+    use irys_database::reth_db::Database as _;
+    use irys_types::DatabaseVersion;
+
+    irys_database::migration::refuse_unbootable_consensus(env)?;
+    let current = u32::from(DatabaseVersion::CURRENT);
+    let version = env.view(irys_database::database_schema_version)??;
+    match version {
+        Some(version) if version == current || version == u32::from(DatabaseVersion::V7) => Ok(()),
+        Some(version) => eyre::bail!(
+            "Consensus database schema version {version} needs migration. Open the database read-write before this command."
+        ),
+        None => eyre::bail!(
+            "Consensus database has no schema stamp. Open the database read-write before this command."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_debug_consensus;
+    use irys_database::reth_db::Database as _;
+    use irys_database::reth_db::mdbx::DatabaseArguments;
+    use irys_database::reth_db::transaction::{DbTx as _, DbTxMut as _};
+    use irys_database::tables::{ConsensusTables, Metadata};
+    use irys_database::{IrysDatabaseArgs as _, metadata::MetadataKey, open_or_create_db};
+    use irys_testing_utils::utils::TempDirBuilder;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    fn file_names(root: &Path) -> BTreeSet<std::path::PathBuf> {
+        fn walk(dir: &Path, root: &Path, names: &mut BTreeSet<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, root, names);
+                } else if path.file_name().is_some_and(|name| name != "lock") {
+                    names.insert(path.strip_prefix(root).expect("prefix").to_path_buf());
+                }
+            }
+        }
+        let mut names = BTreeSet::new();
+        walk(root, root, &mut names);
+        names
+    }
+
+    #[test]
+    fn future_stamp_on_an_empty_debug_db_changes_nothing() {
+        let root = TempDirBuilder::new().build();
+        let db_path = root.path().join("consensus");
+        let missing = root.path().join("missing");
+        let db = open_or_create_db(
+            &db_path,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("create empty debug db");
+        db.update(|tx| {
+            tx.put::<Metadata>(MetadataKey::DBSchemaVersion, 9_u32.to_le_bytes().to_vec())
+        })
+        .expect("stamp txn")
+        .expect("stamp 9");
+        drop(db);
+
+        let files_before = file_names(root.path());
+        let error = open_debug_consensus(&db_path).expect_err("a future stamp is refused");
+        assert!(error.to_string().contains("newer"), "{error}");
+        let missing_open = open_debug_consensus(&missing).expect_err("missing path");
+        assert!(
+            missing_open.to_string().contains("read-only"),
+            "{missing_open}"
+        );
+        assert!(!missing.exists());
+        assert_eq!(file_names(root.path()), files_before);
+
+        let db = open_or_create_db(
+            &db_path,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("reopen");
+        let stamp = db
+            .view(|tx| tx.get::<Metadata>(MetadataKey::DBSchemaVersion))
+            .expect("read txn")
+            .expect("read stamp")
+            .expect("stamp row");
+        assert_eq!(stamp, 9_u32.to_le_bytes().to_vec());
+    }
 }
 
 fn _promotion_debug() -> eyre::Result<()> {

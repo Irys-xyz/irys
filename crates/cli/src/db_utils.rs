@@ -289,13 +289,52 @@ pub(crate) fn open_irys_db(
                 .with_log_level(None)
                 .with_exclusive(Some(false));
             let cache = DatabaseEnv::open(&cache_path, access, cache_args)?;
-            //note: any migrations will fail, as this is RO env, but if they needed to run the database was out of date and you should open it as RW and migrate it first before continuing.
-            irys_database::migration::ensure_db_version_compatible(&db, &cache)?;
+            // Read-only. A V7 store is checked and kept. An older store is reported.
+            // This path does not stamp or clear either database.
+            require_read_only_schemas(&db, &cache)?;
             DatabaseProvider::new(Arc::new(db), Arc::new(cache))
         }
     };
 
     Ok(db_env)
+}
+
+/// A read-only command may read V7 and V8. It does not migrate.
+fn require_read_only_schemas(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> eyre::Result<()> {
+    use irys_database::db::IrysDatabaseExt as _;
+    use irys_database::reth_db::Database as _;
+    use irys_types::DatabaseVersion;
+
+    let current = u32::from(DatabaseVersion::CURRENT);
+    let v7 = u32::from(DatabaseVersion::V7);
+    let consensus_version = consensus.view(irys_database::database_schema_version)??;
+    match consensus_version {
+        Some(version) if version == current || version == v7 => {}
+        Some(version) => bail!(
+            "Consensus database schema version {version} needs migration. Open the database read-write before this command."
+        ),
+        None => bail!(
+            "Consensus database has no schema stamp. Open the database read-write before this command."
+        ),
+    }
+
+    let cache_version = cache.view(irys_database::cache_database_schema_version)??;
+    match cache_version {
+        Some(version) if version == current => {}
+        Some(version) if version == v7 => {
+            cache.view_eyre(|tx| irys_database::migration::validate_v7_cache_rows(tx))?;
+        }
+        Some(version) if version > current => bail!(
+            "Cache database schema version {version} is newer than this binary supports (version {current}). Use the newer binary or restore from backup."
+        ),
+        Some(version) => bail!(
+            "Cache database schema version {version} needs migration. Open the database read-write before this command."
+        ),
+        None => bail!(
+            "Cache database has no schema stamp. Open the database read-write before this command."
+        ),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -342,5 +381,90 @@ mod tests {
             !text.contains("Run a read/write command"),
             "the cache hint must not hide the refusal, got: {text}"
         );
+    }
+
+    fn file_names(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+        fn walk(
+            dir: &std::path::Path,
+            root: &std::path::Path,
+            names: &mut std::collections::BTreeSet<std::path::PathBuf>,
+        ) {
+            for entry in std::fs::read_dir(dir).expect("read database dir") {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, root, names);
+                } else if path.file_name().is_some_and(|name| name != "lock") {
+                    names.insert(path.strip_prefix(root).expect("prefix").to_path_buf());
+                }
+            }
+        }
+        let mut names = std::collections::BTreeSet::new();
+        walk(root, root, &mut names);
+        names
+    }
+
+    #[test]
+    fn read_only_v7_open_keeps_stamps_and_files() {
+        use irys_database::reth_db::Database as _;
+        use irys_database::tables::CacheTables;
+
+        let root = TempDirBuilder::new().build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = root.path().to_path_buf();
+        let consensus = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open consensus");
+        consensus
+            .update_eyre(|tx| {
+                set_database_schema_version(tx, DatabaseVersion::V7)?;
+                Ok(())
+            })
+            .expect("stamp consensus V7");
+        drop(consensus);
+        let cache = open_or_create_db(
+            config.irys_cache_data_dir(),
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                Ok(())
+            })
+            .expect("stamp cache V7");
+        drop(cache);
+
+        let files_before = file_names(root.path());
+        let opened = open_irys_db(&config, DatabaseEnvKind::RO).expect("V7 dump open");
+        drop(opened);
+
+        let consensus = open_or_create_db(
+            config.irys_consensus_data_dir(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("reopen consensus");
+        let cache = open_or_create_db(
+            config.irys_cache_data_dir(),
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("reopen cache");
+        assert_eq!(
+            irys_database::database_schema_version(&mut consensus.tx().expect("consensus tx"))
+                .expect("consensus stamp"),
+            Some(u32::from(DatabaseVersion::V7))
+        );
+        assert_eq!(
+            irys_database::cache_database_schema_version(&mut cache.tx().expect("cache tx"))
+                .expect("cache stamp"),
+            Some(u32::from(DatabaseVersion::V7))
+        );
+        assert_eq!(file_names(root.path()), files_before);
     }
 }
