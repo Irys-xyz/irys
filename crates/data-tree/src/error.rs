@@ -255,6 +255,20 @@ pub enum VerifyError {
 /// A noted-tree build, proof request, or proof check failed (spec §13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum NotedError {
+    /// The chain chunk size must be positive.
+    #[error("chunk_size must be greater than 0")]
+    ChunkSizeZero,
+    /// A transaction with no data has no positive chunk range.
+    #[error("data_size must be greater than 0")]
+    DataSizeZero,
+    /// A chunk-count sum does not fit in `u64`.
+    #[error("transaction range start {start} plus width {width} overflows u64")]
+    ChunkRangeOverflow {
+        /// Accumulated start.
+        start: u64,
+        /// Width that does not fit.
+        width: u64,
+    },
     /// A leaf size must be positive.
     #[error("noted leaf {leaf_index} has size 0")]
     ZeroSizeLeaf {
@@ -329,78 +343,12 @@ pub enum NotedVerifyError {
         /// Opened range end.
         actual_end: u64,
     },
-}
-
-/// A transaction-root build, proof request, or proof check failed (spec §13.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum TxRootError {
-    /// The transaction count must fit in the count root and must be positive for a proof.
-    #[error("transaction count {leaf_count} is outside 1..=u32::MAX")]
-    LeafCountOutOfRange {
-        /// Supplied transaction count.
-        leaf_count: usize,
-    },
-    /// The transaction index and count do not identify a leaf.
-    #[error("transaction index {leaf_index} is outside 0..{leaf_count}")]
-    LeafIndexOutOfRange {
-        /// Rejected transaction index.
-        leaf_index: usize,
-        /// Supplied transaction count.
-        leaf_count: usize,
-    },
-    /// The wire path length does not match its RFC 9162 depth.
-    #[error("transaction proof length {actual} does not match {expected}")]
-    InvalidProofLength {
-        /// Required byte length.
-        expected: usize,
-        /// Supplied byte length.
-        actual: usize,
-    },
-    /// The trusted chunk size must be positive.
-    #[error("chunk_size must be greater than 0")]
-    ChunkSizeZero,
-    /// A transaction with no data has no positive chunk range.
-    #[error("data_size must be greater than 0")]
-    DataSizeZero,
-    /// The transaction end does not fit in `u64`.
-    #[error("transaction range start {start} plus width {width} overflows u64")]
-    ChunkRangeOverflow {
-        /// Authenticated or accumulated range start.
-        start: u64,
-        /// Width derived from trusted geometry.
-        width: u64,
-    },
-    /// A leaf ends after the authenticated block total.
-    #[error("transaction range end {end} exceeds block total {block_total}")]
-    EndPastBlockTotal {
-        /// Derived exclusive end.
-        end: u64,
-        /// Total carried by the path.
-        block_total: u64,
-    },
-    /// The first transaction must start at block offset 0.
-    #[error("first transaction starts at {actual}, expected 0")]
-    FirstLeafStartMismatch {
-        /// Authenticated start.
-        actual: u64,
-    },
-    /// The last transaction must end at the authenticated block total.
-    #[error("last transaction ends at {actual}, expected block total {expected}")]
-    LastLeafEndMismatch {
-        /// Authenticated block total.
-        expected: u64,
-        /// Derived exclusive end.
-        actual: u64,
-    },
-    /// The proof does not open the supplied transaction root.
-    #[error("transaction root does not match")]
-    RootMismatch,
-    /// The authenticated start differs from the trusted transaction offset.
+    /// The opened range does not start at the trusted offset.
     #[error("transaction starts at {actual}, expected trusted offset {expected}")]
-    TrustedOffsetMismatch {
+    StartMismatch {
         /// Trusted block-relative offset.
         expected: u64,
-        /// Authenticated block-relative offset.
+        /// Opened block-relative offset.
         actual: u64,
     },
 }

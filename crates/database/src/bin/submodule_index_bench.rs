@@ -40,8 +40,9 @@ const MAX_DATA_TXS_PER_BLOCK: u64 = 100;
 const CHUNK_SIZE: u64 = 256 * 1024;
 /// Hash width.
 const HASH_SIZE: usize = 32;
-/// A plain transaction path starts with two `u64` values.
-const TX_PATH_HEADER_SIZE: usize = 16;
+/// A noted transaction-path step is one hash and one 8-byte chunk-unit note.
+const NOTE_SIZE: usize = 8;
+const NOTED_STEP_SIZE: usize = HASH_SIZE + NOTE_SIZE;
 /// Raw proof bytes above this need `IRYS_INDEX_BENCH_LARGE=1`.
 const LARGE_RAW_BYTES: u64 = 8 << 30;
 /// Filled run past a typical HDD cache. 4096-byte paths, about 4 GiB raw.
@@ -69,7 +70,7 @@ const fn pairing_layers(mut n: u64) -> usize {
 }
 
 const fn proof_bytes(layers: usize) -> usize {
-    TX_PATH_HEADER_SIZE + layers * HASH_SIZE
+    (layers + 1) * NOTED_STEP_SIZE
 }
 
 /// Siblings in the deepest data chunk proof of a max-size transaction: 25.
@@ -77,7 +78,7 @@ const fn proof_bytes(layers: usize) -> usize {
 const DATA_PROOF_SIBLINGS: usize = pairing_layers(MAX_DATA_TX_CHUNKS);
 /// `be32(c) ‖ R_c`, then those siblings (data tree spec §5): 836 bytes.
 const DATA_PROOF_BYTES: usize = 4 + HASH_SIZE + DATA_PROOF_SIBLINGS * HASH_SIZE;
-/// Deepest tx proof of a full block: a 16-byte header and 7 siblings.
+/// Deepest noted tx proof of a full block: 7 branches + one leaf (8 steps = 320 bytes).
 const TX_PROOF_LAYERS: usize = pairing_layers(MAX_DATA_TXS_PER_BLOCK);
 const TX_PROOF_BYTES: usize = proof_bytes(TX_PROOF_LAYERS);
 /// `--mid-txs` draws a size from this inclusive range.
@@ -1964,47 +1965,48 @@ fn data_path_bytes(args: &Args, offset: u32) -> Vec<u8> {
 }
 
 fn tx_path_bytes(args: &Args, tx_start: u32) -> Vec<u8> {
-    let block_total = if args.workload.is_worst() {
+    let leaf_end_chunks = if args.workload.is_worst() {
         let ordinal = u64::from(tx_start) / MAX_DATA_TX_CHUNKS;
-        ordinal
-            .saturating_add(1)
-            .saturating_mul(MAX_DATA_TX_CHUNKS)
-            .saturating_mul(CHUNK_SIZE)
+        ordinal.saturating_add(1).saturating_mul(MAX_DATA_TX_CHUNKS)
     } else {
-        u64::from(tx_start)
-            .saturating_add(1)
-            .saturating_mul(CHUNK_SIZE)
+        u64::from(tx_start).saturating_add(1)
     };
     if args.workload.is_tree() {
+        // Protocol-shaped noted path: (layers + 1) steps of (hash[32] || be64(chunk_note)).
         shaped_proof(
             TX_PROOF_LAYERS,
-            u64::from(tx_start),
-            block_total,
+            leaf_end_chunks,
             u64::from(tx_start).wrapping_add(0x4000_0000),
         )
     } else {
-        let sibling_bytes = args
-            .path_bytes
-            .saturating_sub(TX_PATH_HEADER_SIZE)
-            .div_ceil(HASH_SIZE)
-            * HASH_SIZE;
-        let mut proof = fill(TX_PATH_HEADER_SIZE + sibling_bytes, u64::from(tx_start));
-        proof[..8].copy_from_slice(&u64::from(tx_start).to_be_bytes());
-        proof[8..16].copy_from_slice(&block_total.to_be_bytes());
-        proof
+        // Arbitrary fill workload rounded up to whole noted steps.
+        let length = args.path_bytes.div_ceil(NOTED_STEP_SIZE) * NOTED_STEP_SIZE;
+        fill(length, u64::from(tx_start))
     }
 }
 
-/// Plain wire path. Synthetic siblings only need to resist compression.
-fn shaped_proof(layers: usize, start: u64, block_total: u64, seed: u64) -> Vec<u8> {
+/// Leaf-to-root noted proof in chunk units. Synthetic hashes only need to resist compression.
+fn shaped_proof(layers: usize, leaf_end_chunks: u64, seed: u64) -> Vec<u8> {
     let mut out = vec![0_u8; proof_bytes(layers)];
-    out[..8].copy_from_slice(&start.to_be_bytes());
-    out[8..16].copy_from_slice(&block_total.to_be_bytes());
     let mut state = mix_seed(seed);
-    for sibling in out[TX_PATH_HEADER_SIZE..].chunks_exact_mut(HASH_SIZE) {
-        fill_span(sibling, &mut state);
+    for (level, step) in out.chunks_exact_mut(NOTED_STEP_SIZE).enumerate() {
+        fill_span(&mut step[..HASH_SIZE], &mut state);
+        let note = if level == 0 {
+            leaf_end_chunks
+        } else {
+            branch_pivot(leaf_end_chunks, level - 1, layers)
+        };
+        step[HASH_SIZE..].copy_from_slice(&note.to_be_bytes());
     }
     out
+}
+
+/// Synthetic left-child boundary in chunk units.
+fn branch_pivot(leaf_end_chunks: u64, level: usize, layers: usize) -> u64 {
+    let shift = u32::try_from(layers - 1 - level).unwrap_or(40).min(40);
+    let span = 1_u64 << shift;
+    let aligned = leaf_end_chunks.saturating_sub(1) / span * span;
+    aligned.max(1).min(leaf_end_chunks.max(1))
 }
 
 fn fill_span(out: &mut [u8], state: &mut u64) {
@@ -2740,7 +2742,7 @@ mod tests {
     use super::{
         Args, CrcShape, DATA_PROOF_BYTES, DATA_PROOF_SIBLINGS, Engines, FILLED_MAP_CEILING,
         Geometry, HASH_SIZE, HEAD_SAMPLES, MAX_DATA_TX_CHUNKS, MID_CHUNKS, MID_MDBX_PATH_BATCH,
-        MID_MDBX_TXS_PER_COMMIT, PARTITION_CHUNKS, SubmoduleIndex, TX_PATH_HEADER_SIZE,
+        MID_MDBX_TXS_PER_COMMIT, NOTE_SIZE, NOTED_STEP_SIZE, PARTITION_CHUNKS, SubmoduleIndex,
         TX_PROOF_BYTES, TX_PROOF_LAYERS, Workload, bloom_bytes, commits_for, crc_shape_proof,
         data_path_bytes, hash_at, head_tail, mdbx_map_bytes, memory_predict, mid_spans,
         pairing_layers, parse_arg_list, parse_diskstats, parse_mount_line, parse_proc_status,
@@ -2902,9 +2904,9 @@ mod tests {
     #[test]
     fn max_proofs_match_the_tree_layouts() {
         assert_eq!(pairing_layers(1), 0);
-        assert_eq!(proof_bytes(0), TX_PATH_HEADER_SIZE);
+        assert_eq!(proof_bytes(0), NOTED_STEP_SIZE);
         assert_eq!(pairing_layers(2), 1);
-        assert_eq!(proof_bytes(1), 48);
+        assert_eq!(proof_bytes(1), 80);
         assert_eq!(DATA_PROOF_SIBLINGS, 25);
         assert_eq!(DATA_PROOF_BYTES, 836);
         let max_chunks = u32::try_from(MAX_DATA_TX_CHUNKS).unwrap();
@@ -2913,8 +2915,8 @@ mod tests {
             irys_data_tree::depth(0, max_chunks).unwrap() as usize
         );
         assert_eq!(TX_PROOF_LAYERS, 7);
-        assert_eq!(TX_PROOF_BYTES, 240);
-        assert!((TX_PROOF_BYTES - TX_PATH_HEADER_SIZE).is_multiple_of(HASH_SIZE));
+        assert_eq!(TX_PROOF_BYTES, 320);
+        assert!(TX_PROOF_BYTES.is_multiple_of(NOTED_STEP_SIZE));
     }
 
     /// Every synthetic data proof is `be32(c) ‖ R_c ‖ siblings`.
@@ -2950,14 +2952,16 @@ mod tests {
     }
 
     #[test]
-    fn shaped_proof_keeps_the_plain_header_and_changes_per_chunk() {
-        let first = shaped_proof(TX_PROOF_LAYERS, 0, 262_144, 1);
-        let second = shaped_proof(TX_PROOF_LAYERS, 1, 524_288, 2);
+    fn shaped_proof_keeps_noted_steps_and_changes_per_chunk() {
+        let first = shaped_proof(TX_PROOF_LAYERS, 1, 1);
+        let second = shaped_proof(TX_PROOF_LAYERS, 2, 2);
         assert_eq!(first.len(), TX_PROOF_BYTES);
         assert_ne!(first, second);
-        assert_eq!(&first[..8], &0_u64.to_be_bytes());
-        assert_eq!(&first[8..16], &262_144_u64.to_be_bytes());
-        assert!(first[TX_PATH_HEADER_SIZE..].iter().any(|byte| *byte != 0));
+        assert!(first[..HASH_SIZE].iter().any(|byte| *byte != 0));
+        let leaf = &first[..NOTED_STEP_SIZE];
+        assert_eq!(&leaf[HASH_SIZE..], &1_u64.to_be_bytes());
+        let branch_note = &first[NOTED_STEP_SIZE + HASH_SIZE..NOTED_STEP_SIZE * 2];
+        assert_ne!(branch_note, &[0_u8; NOTE_SIZE]);
     }
 
     #[test]

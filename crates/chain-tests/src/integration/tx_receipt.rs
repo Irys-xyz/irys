@@ -6,8 +6,10 @@ use irys_chain::IrysNodeCtx;
 use irys_database::db::IrysDatabaseExt as _;
 use irys_testing_utils::initialize_tracing;
 use irys_types::{
-    DataLedger, NodeConfig, TxReceiptError, TxRootAnchor, TxRootError, data_tree::Geometry,
-    irys::IrysSigner, verify_tx_receipt, verify_tx_receipt_against_anchor,
+    DataLedger, NodeConfig, TxReceiptError, TxRootAnchor,
+    data_tree::{Geometry, NotedVerifyError},
+    irys::IrysSigner,
+    verify_tx_receipt, verify_tx_receipt_against_anchor,
 };
 use std::time::Duration;
 
@@ -166,34 +168,38 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         verify_tx_receipt_against_anchor(tx.header.id, &publish, &publish_anchor, &geometry)?,
         publish_verified
     );
-    // Mainnet's chunk is larger, so this receipt's width shrinks and the last
-    // leaf no longer ends at the block total.
-    let wrong_geometry = Err(TxReceiptError::TransactionPath(
-        TxRootError::LastLeafEndMismatch {
-            expected: tx.header.data_size.div_ceil(geometry.chunk_size()),
-            actual: tx.header.data_size.div_ceil(Geometry::MAINNET.chunk_size()),
-        },
+    // Mainnet's chunk is larger, so the opened width is not the entry width.
+    let testing_chunks = tx.header.data_size.div_ceil(geometry.chunk_size());
+    let mainnet_chunks = tx.header.data_size.div_ceil(Geometry::MAINNET.chunk_size());
+    let wrong_width = |result: Result<_, TxReceiptError>| {
+        assert!(
+            matches!(
+                result,
+                Err(TxReceiptError::TransactionPath(
+                    NotedVerifyError::RangeWidthMismatch {
+                        expected,
+                        actual,
+                        ..
+                    }
+                )) if expected == mainnet_chunks && actual == testing_chunks
+            ),
+            "{result:?}"
+        );
+    };
+    wrong_width(verify_tx_receipt(
+        tx.header.id,
+        DataLedger::Submit,
+        &submit,
+        &submit_header,
+        submit_anchor.previous_total_chunks,
+        &Geometry::MAINNET,
     ));
-    assert_eq!(
-        verify_tx_receipt(
-            tx.header.id,
-            DataLedger::Submit,
-            &submit,
-            &submit_header,
-            submit_anchor.previous_total_chunks,
-            &Geometry::MAINNET,
-        ),
-        wrong_geometry
-    );
-    assert_eq!(
-        verify_tx_receipt_against_anchor(
-            tx.header.id,
-            &publish,
-            &publish_anchor,
-            &Geometry::MAINNET,
-        ),
-        wrong_geometry
-    );
+    wrong_width(verify_tx_receipt_against_anchor(
+        tx.header.id,
+        &publish,
+        &publish_anchor,
+        &Geometry::MAINNET,
+    ));
     assert_eq!(submit_verified.data_root(), tx.header.data_root);
     assert_eq!(publish_verified.data_root(), tx.header.data_root);
     assert_eq!(submit_verified.prefix_size(), 32);
@@ -212,19 +218,24 @@ async fn slow_heavy_two_node_transaction_receipts_verify() -> eyre::Result<()> {
         publish_verified.ledger_chunk_offset(),
         publish_anchor.previous_total_chunks
     );
-    assert_eq!(submit.tx_path.as_ref(), publish.tx_path.as_ref());
-    assert_eq!(submit.tx_path.as_ref().len(), 16);
+    let submit_path = submit.tx_path.as_ref();
+    let publish_path = publish.tx_path.as_ref();
+    // A one-leaf noted proof contains the entry hash, so the ledgers differ.
+    assert_ne!(submit_path, publish_path);
+    assert_eq!(submit_path.len(), 40);
+    assert_eq!(publish_path.len(), 40);
+    let chunk_count = tx.header.data_size.div_ceil(geometry.chunk_size());
     assert_eq!(
-        u64::from_be_bytes(submit.tx_path.as_ref()[..8].try_into()?),
-        0
+        u64::from_be_bytes(submit_path[32..40].try_into()?),
+        chunk_count
     );
     assert_eq!(
-        u64::from_be_bytes(submit.tx_path.as_ref()[8..16].try_into()?),
-        tx.header.data_size.div_ceil(geometry.chunk_size())
+        u64::from_be_bytes(publish_path[32..40].try_into()?),
+        chunk_count
     );
     assert_ne!(
         submit_anchor.tx_root, publish_anchor.tx_root,
-        "the ledger ID changes the leaf and root, not the plain one-leaf path"
+        "the ledger ID changes the entry hash, the noted leaf, and the root"
     );
 
     peer.stop().await;
@@ -482,13 +493,17 @@ async fn slow_heavy_later_block_receipt_adds_the_previous_ledger_total() -> eyre
         &geometry,
     )?;
     let path = receipt.tx_path.as_ref();
-    eyre::ensure!(path.len() >= 16, "tx path is shorter than its header");
-    let block_start = u64::from_be_bytes(path[..8].try_into()?);
-    let proved_block_total = u64::from_be_bytes(path[8..16].try_into()?);
+    eyre::ensure!(
+        path.len() >= 40 && path.len().is_multiple_of(40),
+        "tx path is not a sequence of 40-byte noted steps"
+    );
+    // The first noted step is the leaf: entry hash, then the exclusive end.
+    let proved_leaf_end = u64::from_be_bytes(path[32..40].try_into()?);
     let later_total = ledger_total(&later_block, DataLedger::Submit)?;
-    assert_eq!(proved_block_total, later_total - previous_total);
-    assert_eq!(verified.block_chunk_range().start, block_start);
-    assert_eq!(verified.ledger_chunk_offset(), previous_total + block_start);
+    assert_eq!(verified.block_chunk_range().end, proved_leaf_end);
+    assert_eq!(proved_leaf_end, later_total - previous_total);
+    assert_eq!(verified.block_chunk_range().start, 0);
+    assert_eq!(verified.ledger_chunk_offset(), previous_total);
 
     node.stop().await;
     Ok(())

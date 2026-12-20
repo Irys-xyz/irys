@@ -4,9 +4,12 @@ use proptest::prelude::*;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::error::NotedError;
-use crate::hash::{NotedTreeDomain, TaggedHashDomain, noted_count_root, noted_leaf, noted_node};
-use crate::noted::{NotedPath, NotedRoot, NotedTree};
+use crate::error::{NotedError, NotedVerifyError};
+use crate::hash::{
+    NotedTreeDomain, TaggedHashDomain, TxRootDomain, TxRootEntry, checked_tx_chunk_count,
+    noted_count_root, noted_leaf, noted_node,
+};
+use crate::noted::{NotedPath, NotedProof, NotedRoot, NotedTree, verify_noted_path};
 use crate::shape::{SiblingSide, path_steps};
 use crate::types::{HASH_SIZE, NodeHash};
 
@@ -315,4 +318,71 @@ proptest! {
         let other_count = leaves.len().checked_mul(2).unwrap();
         prop_assert!(validate_noted_path(&raw_root(tree.root()), leaf_index, other_count, &proof).is_err());
     }
+}
+
+fn tx_root_entry(byte: u8, data_size: u64, chunk_size: u64) -> TxRootEntry {
+    TxRootEntry {
+        ledger_id: 1,
+        tx_id: [byte; HASH_SIZE],
+        data_root: [byte.wrapping_add(1); HASH_SIZE],
+        data_size,
+        prefix_size: 0,
+        metadata_format: 1,
+        chunk_size,
+    }
+}
+
+#[test]
+fn tx_root_domain_opens_cumulative_chunk_ends() {
+    let entries = [
+        tx_root_entry(1, 8, 4),
+        tx_root_entry(2, 4, 4),
+        tx_root_entry(3, 9, 4),
+    ];
+    let tree = NotedTree::<TxRootDomain>::from_entries(&entries).unwrap();
+    let root = NotedRoot::<TxRootDomain>::from_header(*tree.root().as_bytes());
+    assert_eq!(root, tree.root());
+    assert_eq!(
+        NotedRoot::<TxRootDomain>::from_anchor(*tree.root().as_bytes()),
+        tree.root()
+    );
+    let mut start = 0_u64;
+    for (index, entry) in entries.iter().enumerate() {
+        let proof = tree.proof(index).unwrap();
+        assert_eq!(proof.len() % 40, 0);
+        assert!(proof.len() / 40 <= 33);
+        let opened = verify_noted_path(&root, index, entries.len(), &proof, entry).unwrap();
+        let width = checked_tx_chunk_count(entry.data_size, entry.chunk_size).unwrap();
+        assert_eq!(opened.start, start);
+        assert_eq!(opened.end - opened.start, width);
+        start = opened.end;
+        let stored = NotedProof::<TxRootDomain>::from_database(proof.clone().into_bytes());
+        assert_eq!(stored.as_bytes(), proof.as_bytes());
+    }
+    assert_eq!(start, 6);
+
+    let proof = tree.proof(0).unwrap();
+    let mut changed = entries[0];
+    changed.tx_id[0] ^= 1;
+    assert!(matches!(
+        verify_noted_path(&root, 0, entries.len(), &proof, &changed),
+        Err(NotedVerifyError::EntryMismatch { .. })
+    ));
+    changed = entries[0];
+    changed.chunk_size = 8;
+    assert!(matches!(
+        verify_noted_path(&root, 0, entries.len(), &proof, &changed),
+        Err(NotedVerifyError::RangeWidthMismatch {
+            expected: 1,
+            actual: 2,
+            ..
+        })
+    ));
+
+    assert_eq!(checked_tx_chunk_count(1, 0), Err(NotedError::ChunkSizeZero));
+    assert_eq!(checked_tx_chunk_count(0, 4), Err(NotedError::DataSizeZero));
+    let one = NotedTree::<TxRootDomain>::from_entries(&entries[..1]).unwrap();
+    assert_eq!(one.proof(0).unwrap().len(), 40);
+    let empty = NotedTree::<TxRootDomain>::from_entries(&[]).unwrap();
+    assert_eq!(empty.root().as_bytes(), &[0; HASH_SIZE]);
 }

@@ -16,7 +16,7 @@ use irys_database::submodule::tables::{DataRootInfo, TxLeafBinding};
 use irys_database::submodule::{SubmoduleStore as _, SubmoduleWrite};
 use irys_database::tx_path_derive::tx_path_hash;
 use irys_domain::StorageModule;
-use irys_types::data_tree::{Geometry, TxRootTree};
+use irys_types::data_tree::{Geometry, NotedTree, TxRootDomain};
 use irys_types::{
     DataRoot, DataTransactionHeader, H256, PartitionChunkOffset, RelativeChunkOffset, hash_sha256,
 };
@@ -121,8 +121,10 @@ fn write_batch(
         header.data_size = data_size;
         let binding = TxLeafBinding::from_header(0, &header);
         let data_commitment = binding.data_commitment(geometry);
-        let tree = TxRootTree::from_entries(&[binding.tx_root_entry(crate::guard::CHUNK_SIZE)])?;
-        let tx_path = tree.proof(0)?;
+        let tree = NotedTree::<TxRootDomain>::from_entries(&[
+            binding.tx_root_entry(crate::guard::CHUNK_SIZE)
+        ])?;
+        let tx_path = tree.proof(0)?.into_bytes();
         let tx_path_hash = tx_path_hash(binding.tx_entry_hash(), &tx_path);
         tx.add_full_tx_path(tx_path_hash, tx_path)?;
         tx.add_tx_leaf_binding(tx_path_hash, &binding, geometry)?;

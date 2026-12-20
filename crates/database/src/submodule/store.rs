@@ -1963,14 +1963,15 @@ mod tests {
 
     fn leaf_proof(data_root: H256, value: H256, data_size: u64) -> (H256, Vec<u8>, TxLeafBinding) {
         let binding = test_binding(data_root, value, data_size);
-        let tree = irys_types::data_tree::TxRootTree::from_entries(&[
-            binding.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())
-        ])
-        .expect("positive test size");
+        let tree =
+            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
+                &[binding.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
+            )
+            .expect("positive test size");
         let proof = tree.proof(0).expect("one leaf");
         (
             crate::tx_path_derive::tx_path_hash(binding.tx_entry_hash(), &proof),
-            proof,
+            proof.into_bytes(),
             binding,
         )
     }

@@ -230,7 +230,7 @@ Example:
   "dataSize": "524289",
   "prefixSize": "32",
   "metadataFormat": 1,
-  "txPath": "base64url-plain-proof",
+  "txPath": "base64url-noted-proof",
   "status": "pending"
 }
 ```
@@ -244,12 +244,13 @@ totals from a trusted block index. The anchor fixes the ledger, so that path
 takes only the requested transaction id. The node builds `txPath` with its own
 consensus geometry. A verifier passes the geometry of the chain it trusts.
 That geometry must not come from the receipt or from the serving node. The
-receipt has no geometry field. In both paths, `txPath` is
-`be64(start)`, `be64(blockTotalChunks)`, then 32-byte RFC
-9162 siblings in leaf-to-root order. The verifier requires the authenticated
-block total to equal the trusted current total minus the previous total. The
-proved block chunk range comes from the bound start and transaction width. It
-does not come from a receipt field. The full trust rules are in
+receipt has no geometry field. In both paths, `txPath` is a noted-tree proof:
+40-byte steps, leaf to root. The first step is the leaf value and `be64(end)`.
+Each later step is a sibling and `be64(pivot)`. The verifier rejects an opened
+end above the trusted block total (`total_chunks` minus the previous total).
+For the last leaf it also requires that end to equal the trusted block total.
+The proved block chunk range is the opened range. It does not come from a
+receipt field. The full trust rules are in
 [Ledger transaction root](../20-datachain/04-transaction-root.md#transaction-receipt).
 
 A receipt proves inclusion only. To prove data content, fetch the chunks in a
@@ -261,7 +262,7 @@ separate read and check them against `dataRoot` with their data paths.
   canonical inclusion block is unavailable.
 - `500`: Receipt construction or self-verification fails, a required
   transaction header is unavailable, or another internal error occurs.
-- `503`: The canonical chain is empty.
+- `503`: The canonical chain is empty, or all receipt lookup slots are occupied.
 
 ## Error and probe conventions
 
