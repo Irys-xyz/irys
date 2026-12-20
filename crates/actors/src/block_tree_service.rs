@@ -2254,8 +2254,9 @@ mod tests {
     use std::sync::Mutex;
 
     /// `/block/{tag}/full` reads with the chunk. A version 2 data header whose
-    /// chunk row is gone is an error in memory and after the database reopens.
-    /// A stripped read, a capacity read, and a version 1 read stay valid.
+    /// chunk row is gone is an error in memory and in the open database.
+    /// The next open refuses that database. A stripped read, a capacity read,
+    /// and a version 1 read stay valid on the open database.
     #[test]
     fn full_v2_data_read_errors_when_the_chunk_is_absent() -> eyre::Result<()> {
         use irys_database::db::IrysDatabaseExt as _;
@@ -2303,16 +2304,13 @@ mod tests {
         v1.block_hash = H256::repeat_byte(7);
         v1.height = 2;
 
-        {
-            let db = open();
-            db.update_eyre(|tx| {
-                insert_block_header(tx, &stored)?;
-                insert_block_header(tx, &capacity)?;
-                insert_block_header(tx, &v1)?;
-                Ok(())
-            })?;
-        }
         let db = open();
+        db.update_eyre(|tx| {
+            insert_block_header(tx, &stored)?;
+            insert_block_header(tx, &capacity)?;
+            insert_block_header(tx, &v1)?;
+            Ok(())
+        })?;
 
         let full_memory = get_block_header(&tree, &db, in_memory_hash, true);
         assert!(
@@ -2336,6 +2334,14 @@ mod tests {
         assert!(capacity_read.poa.chunk.is_none());
         let v1_read = get_block_header(&tree, &db, v1.block_hash, true)?.expect("version 1");
         assert!(v1_read.poa.chunk.is_none());
+        drop(db);
+
+        let refused = DatabaseProvider::for_testing(tmp.path(), &tmp.path().join("cache"))
+            .expect_err("a data header without its chunk row must not reopen");
+        let text = format!("{refused:#}");
+        assert!(text.contains("IrysPoAChunks"), "{text}");
+        assert!(text.contains("missing poa chunk"), "{text}");
+        assert!(text.contains(&stored.block_hash.to_string()), "{text}");
         Ok(())
     }
 
