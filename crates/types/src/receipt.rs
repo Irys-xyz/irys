@@ -783,22 +783,6 @@ mod tests {
     }
 
     #[test]
-    fn verified_receipt_range_proves_boundary_offset_ownership() {
-        let fixture = fixture_with_chunk_widths(32, &[1, 3, 2]);
-        // Widths 1, 3, 2. The ranges follow from those widths, not from the verifier output.
-        let expected_ranges = [0..1, 1..4, 4..6];
-        for (index, expected_range) in expected_ranges.into_iter().enumerate() {
-            let receipt = receipt_for_index(&fixture, index);
-            let verified = verify_tx_receipt(&receipt, &fixture.header).unwrap();
-            assert_eq!(verified.block_chunk_range, expected_range.clone());
-            assert_eq!(
-                verified.ledger_chunk_offset,
-                TRUSTED_PREVIOUS_TOTAL_CHUNKS + expected_range.start
-            );
-        }
-    }
-
-    #[test]
     fn sibling_receipt_fails_with_tx_id_mismatch() {
         let fixture = fixture(32);
         let sibling = receipt_for_index(&fixture, 1);

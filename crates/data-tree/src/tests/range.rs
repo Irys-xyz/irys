@@ -746,7 +746,7 @@ fn chunk_range_part_opens_every_root_without_bytes() {
     }
 }
 
-/// Returns `first` on even calls and `second` on odd calls.
+/// Returns `first` on the first call and `second` on every later call.
 struct AlternatingBytes<'a> {
     first: &'a [u8],
     second: &'a [u8],
@@ -757,11 +757,7 @@ impl AsRef<[u8]> for AlternatingBytes<'_> {
     fn as_ref(&self) -> &[u8] {
         let call = self.calls.get();
         self.calls.set(call + 1);
-        if call.is_multiple_of(2) {
-            self.first
-        } else {
-            self.second
-        }
+        if call == 0 { self.first } else { self.second }
     }
 }
 
@@ -770,23 +766,25 @@ fn one_read_of_a_path_fixes_the_chunk_range_part() {
     let geometry = Geometry::TESTING;
     let data = super::pattern(64);
     let tree = DataTree::from_bytes(geometry, &data).unwrap();
-    // Chunk 1's left sibling is read from the second view of this one path.
+    // The last hash is chunk 1's left sibling. A second `as_ref` flips its last byte.
+    // The check uses the first read only.
     let honest = tree.chunk_proof(1).unwrap().into_bytes();
     let mut flipped = honest.clone();
     *flipped.last_mut().unwrap() ^= 1;
-    let path = AlternatingBytes {
+    let paths = [AlternatingBytes {
         first: &honest,
         second: &flipped,
         calls: std::cell::Cell::new(0),
-    };
+    }];
     chunk_root_range_proof(
         &geometry,
         &tree.data_commitment(),
         tree.data_size(),
         1,
-        &[path],
+        &paths,
     )
     .expect("the first read is the path used for every check");
+    assert_eq!(paths[0].calls.get(), 1);
 }
 
 #[test]
@@ -797,11 +795,11 @@ fn one_read_of_a_path_fixes_the_segment_range() {
     let honest = tree.chunk_proof(0).unwrap().into_bytes();
     let mut flipped = honest.clone();
     flipped[size_of::<u32>()] ^= 1;
-    let path = AlternatingBytes {
+    let paths = [AlternatingBytes {
         first: &honest,
         second: &flipped,
         calls: std::cell::Cell::new(0),
-    };
+    }];
     let chunk = &data[..usize::try_from(geometry.chunk_size()).unwrap()];
     segment_range_proof_from_chunk_proofs(
         &geometry,
@@ -809,11 +807,158 @@ fn one_read_of_a_path_fixes_the_segment_range() {
         tree.data_size(),
         0,
         u64::from(geometry.segments_per_chunk()),
-        &[path],
+        &paths,
         chunk,
         chunk,
     )
     .expect("the first read is the path used for every check");
+    assert_eq!(paths[0].calls.get(), 1);
+}
+
+#[test]
+fn three_chunk_slice_reads_each_input_once_and_a_rejection_reads_none() {
+    let geometry = Geometry::TESTING;
+    let data = super::pattern(96);
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let honest: Vec<Vec<u8>> = (0..3)
+        .map(|index| tree.chunk_proof(index).unwrap().into_bytes())
+        .collect();
+    let flipped: Vec<Vec<u8>> = honest
+        .iter()
+        .map(|path| {
+            let mut path = path.clone();
+            *path.last_mut().unwrap() ^= 1;
+            path
+        })
+        .collect();
+    let adapters: Vec<AlternatingBytes<'_>> = honest
+        .iter()
+        .zip(&flipped)
+        .map(|(first, second)| AlternatingBytes {
+            first,
+            second,
+            calls: std::cell::Cell::new(0),
+        })
+        .collect();
+    let reset = |adapters: &[AlternatingBytes<'_>]| {
+        for adapter in adapters {
+            adapter.calls.set(0);
+        }
+    };
+
+    chunk_root_range_proof(
+        &geometry,
+        &tree.data_commitment(),
+        tree.data_size(),
+        0,
+        &adapters,
+    )
+    .expect("three honest paths");
+    assert!(
+        adapters.iter().all(|adapter| adapter.calls.get() == 1),
+        "one read of each chunk path"
+    );
+
+    reset(&adapters);
+    let too_wide = [&adapters[0], &adapters[1], &adapters[2], &adapters[0]];
+    assert!(
+        chunk_root_range_proof(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            0,
+            &too_wide,
+        )
+        .is_err(),
+        "four paths pass the end of a three-chunk upload"
+    );
+    assert!(
+        adapters.iter().all(|adapter| adapter.calls.get() == 0),
+        "a range past the upload reads no path"
+    );
+
+    let (first_chunk, last_chunk) = range_chunk_bytes(&geometry, &data, 0, 12);
+    reset(&adapters);
+    segment_range_proof_from_chunk_proofs(
+        &geometry,
+        &tree.data_commitment(),
+        tree.data_size(),
+        0,
+        12,
+        &adapters,
+        first_chunk,
+        last_chunk,
+    )
+    .expect("a three-chunk segment range");
+    assert!(
+        adapters.iter().all(|adapter| adapter.calls.get() == 1),
+        "one read of each path in the segment range"
+    );
+
+    reset(&adapters);
+    assert!(matches!(
+        segment_range_proof_from_chunk_proofs(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            0,
+            12,
+            &adapters[..2],
+            first_chunk,
+            last_chunk,
+        ),
+        Err(VerifyError::ChunkPathCountMismatch { .. })
+    ));
+    assert!(
+        adapters.iter().all(|adapter| adapter.calls.get() == 0),
+        "a short path list reads no path"
+    );
+
+    reset(&adapters);
+    assert!(matches!(
+        segment_range_proof_from_chunk_proofs(
+            &geometry,
+            &tree.data_commitment(),
+            tree.data_size(),
+            0,
+            0,
+            &adapters,
+            first_chunk,
+            last_chunk,
+        ),
+        Err(VerifyError::Size(SizeError::SegmentRangeOutOfRange { .. }))
+    ));
+    assert!(
+        adapters.iter().all(|adapter| adapter.calls.get() == 0),
+        "an empty segment range reads no path"
+    );
+}
+
+#[test]
+fn one_chunk_segment_range_proof_hashes_the_chunk_once() {
+    let geometry = Geometry::TESTING;
+    let data: Vec<u8> = (0..64).map(|value| value as u8).collect();
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let first = chunk_bytes(&geometry, &data, 0);
+    let last = chunk_bytes(&geometry, &data, 1);
+    let per_chunk = u64::from(geometry.segments_per_chunk());
+
+    let _ = crate::chunk::take_chunk_root_calls();
+    tree.segment_range_proof(0, per_chunk * 2, first, last)
+        .unwrap();
+    assert_eq!(
+        crate::chunk::take_chunk_root_calls(),
+        2,
+        "each end chunk is hashed"
+    );
+
+    let _ = crate::chunk::take_chunk_root_calls();
+    tree.segment_range_proof(0, 1, first, first).unwrap();
+    assert_eq!(
+        crate::chunk::take_chunk_root_calls(),
+        1,
+        "a one-chunk range hashes that chunk once"
+    );
 }
 
 #[test]

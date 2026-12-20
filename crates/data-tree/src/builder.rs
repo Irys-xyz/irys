@@ -502,8 +502,11 @@ impl DataTree {
         if first_chunk == last_chunk && first_chunk_bytes != last_chunk_bytes {
             return Err(ProofError::ChunkRootMismatch);
         }
+        // The slices of one chunk are equal, so that chunk is hashed once.
         self.validate_chunk_root(first_chunk, first_chunk_bytes)?;
-        self.validate_chunk_root(last_chunk, last_chunk_bytes)?;
+        if last_chunk != first_chunk {
+            self.validate_chunk_root(last_chunk, last_chunk_bytes)?;
+        }
         let chunks = range.chunks(&self.geometry);
         let part = self.chunk_root_range_proof(chunks.start, chunks.end - chunks.start)?;
         Ok(assemble_segment_range_proof(
