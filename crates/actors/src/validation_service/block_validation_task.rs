@@ -3437,35 +3437,136 @@ mod capacity_permit_tests {
         }
     }
 
-    /// The permit wait sits inside the production select. A tip move is
-    /// invisible until the block-state update. Cancellation must win while
-    /// every permit is still held, and the capacity job must not start.
-    #[tokio::test]
-    async fn queued_capacity_validation_cancels_before_the_permit_is_free() {
+    fn empty_term_ledger(
+        ledger: irys_types::DataLedger,
+        expires: u64,
+    ) -> irys_types::DataTransactionLedger {
+        irys_types::DataTransactionLedger {
+            ledger_id: ledger.into(),
+            tx_root: irys_types::H256::zero(),
+            tx_ids: irys_types::H256List::new(),
+            total_chunks: 0,
+            expires: Some(expires),
+            proofs: None,
+            required_proof_count: None,
+        }
+    }
+
+    fn seal_capacity_child(
+        genesis: &irys_types::IrysBlockHeader,
+        config: &irys_types::Config,
+    ) -> irys_types::SealedBlock {
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_types::{DataLedger, H256List, IrysBlockHeader, IrysBlockHeaderV1};
+
+        let mut header = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        header.previous_block_hash = genesis.block_hash;
+        header.height = 1;
+        header.cumulative_diff = 1.into();
+        header.poa.tx_path = None;
+        header.poa.data_path = None;
+        header.poa.chunk = None;
+        header.poa.partition_chunk_offset = 0;
+        header
+            .data_ledgers
+            .push(empty_term_ledger(DataLedger::OneYear, 365));
+        header
+            .data_ledgers
+            .push(empty_term_ledger(DataLedger::ThirtyDay, 30));
+        header.vdf_limiter_info.global_step_number = 1;
+        header.vdf_limiter_info.steps = H256List::default();
+        header
+            .vdf_limiter_info
+            .set_seeds(config.vdf.reset_frequency as u64, genesis);
+        header.test_sign();
+        let block_hash = header.block_hash;
+        irys_types::SealedBlock::new(
+            header,
+            irys_types::BlockBody {
+                block_hash,
+                ..Default::default()
+            },
+            config.consensus.chain_id,
+        )
+        .expect("seal the capacity header")
+    }
+
+    struct QueuedCapacity {
+        chain_id: u64,
+        genesis_hash: irys_types::H256,
+        guard: irys_domain::BlockTreeReadGuard,
+        senders: crate::services::ServiceSenders,
+        _receivers: crate::services::ServiceReceivers,
+        permits: Arc<tokio::sync::Semaphore>,
+        held: tokio::sync::OwnedSemaphorePermit,
+        task: super::BlockValidationTask,
+        _dir: irys_testing_utils::utils::tempfile::TempDir,
+    }
+
+    fn capacity_service(
+        node_config: &irys_types::NodeConfig,
+        config: &irys_types::Config,
+        db: irys_database::DatabaseProvider,
+        guard: &irys_domain::BlockTreeReadGuard,
+        senders: &crate::services::ServiceSenders,
+        permits: &Arc<tokio::sync::Semaphore>,
+        ingress: crate::validation_service::IngressSignerCache,
+    ) -> Arc<crate::validation_service::ValidationServiceInner> {
         use crate::block_reward::reward_curve_from_config;
-        use crate::block_tree_service::{BlockStateUpdated, ValidationResult};
-        use crate::block_validation::{ValidationCancelReason, ValidationError};
         use crate::mempool_guard::MempoolReadGuard;
         use crate::mempool_service::{AtomicMempoolState, create_state};
-        use crate::services::ServiceSenders;
-        use crate::validation_service::{
-            IngressSignerCache, ValidationServiceInner, store_ingress_signers,
-        };
-        use irys_database::DatabaseProviderTestExt as _;
+        use crate::validation_service::ValidationServiceInner;
         use irys_domain::{
-            BlockIndex, BlockIndexReadGuard, BlockTree, BlockTreeReadGuard, ChainState,
-            ChainSyncState, ExecutionPayloadCache, PeerList, RethBlockProvider,
-            StorageModulesReadGuard,
-        };
-        use irys_testing_utils::IrysBlockHeaderTestExt as _;
-        use irys_testing_utils::utils::TempDirBuilder;
-        use irys_types::{
-            BlockBody, Config, DataLedger, DataTransactionLedger, H256, H256List, IrysBlockHeader,
-            IrysBlockHeaderV1, NodeConfig, SealedBlock,
+            BlockIndex, BlockIndexReadGuard, ChainSyncState, ExecutionPayloadCache, PeerList,
+            RethBlockProvider, StorageModulesReadGuard,
         };
         use irys_vdf::state::{VdfState, VdfStateReadonly};
         use std::sync::atomic::AtomicBool;
-        use std::sync::{Mutex, OnceLock, RwLock};
+        use std::sync::{Mutex, RwLock};
+
+        Arc::new(ValidationServiceInner {
+            block_index_guard: BlockIndexReadGuard::new(
+                BlockIndex::new(node_config, db.clone()).expect("block index"),
+            ),
+            vdf_state: VdfStateReadonly::new(Arc::new(RwLock::new(VdfState::new(
+                8,
+                0,
+                Arc::new(AtomicBool::new(false)),
+            )))),
+            config: config.clone(),
+            service_senders: senders.clone(),
+            reth_node_adapter: idle_reth_adapter(),
+            db,
+            block_tree_guard: guard.clone(),
+            mempool_guard: MempoolReadGuard::new(AtomicMempoolState::new(create_state(
+                &config.mempool,
+                &[],
+            ))),
+            pool: Arc::new(irys_vdf::build_verification_pool(&config.vdf)),
+            execution_payload_provider: ExecutionPayloadCache::new(
+                PeerList::test_mock().expect("peer list"),
+                RethBlockProvider::new_mock(),
+                Duration::from_millis(200),
+            ),
+            validation_enabled: Arc::new(AtomicBool::new(true)),
+            chain_sync_state: ChainSyncState::new(false, false),
+            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(RwLock::new(Vec::new()))),
+            reward_curve: Arc::new(reward_curve_from_config(&config.consensus)),
+            v2_capacity_permits: Arc::clone(permits),
+            recall_window_cache: Arc::new(crate::block_validation::RecallWindowCache::new()),
+            ingress_signer_cache: Mutex::new(ingress),
+        })
+    }
+
+    async fn queued_capacity() -> QueuedCapacity {
+        use crate::services::ServiceSenders;
+        use crate::validation_service::{IngressSignerCache, store_ingress_signers};
+        use irys_database::DatabaseProviderTestExt as _;
+        use irys_domain::{BlockTree, BlockTreeReadGuard};
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{Config, H256List, IrysBlockHeader, NodeConfig};
+        use std::sync::RwLock;
 
         let node_config = NodeConfig::testing().with_consensus(|consensus| {
             consensus.block_tree_depth = 2;
@@ -3483,63 +3584,17 @@ mod capacity_permit_tests {
         genesis.vdf_limiter_info.global_step_number = 0;
         genesis.vdf_limiter_info.steps = H256List::default();
         genesis.test_sign();
-        let tree = BlockTree::new(&genesis, config.consensus.clone());
-        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(tree)));
-
-        let mut header = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
-        header.previous_block_hash = genesis.block_hash;
-        header.height = 1;
-        header.cumulative_diff = 1.into();
-        header.poa.tx_path = None;
-        header.poa.data_path = None;
-        header.poa.chunk = None;
-        header.poa.partition_chunk_offset = 0;
-        header.data_ledgers.push(DataTransactionLedger {
-            ledger_id: DataLedger::OneYear.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List::new(),
-            total_chunks: 0,
-            expires: Some(365),
-            proofs: None,
-            required_proof_count: None,
-        });
-        header.data_ledgers.push(DataTransactionLedger {
-            ledger_id: DataLedger::ThirtyDay.into(),
-            tx_root: H256::zero(),
-            tx_ids: H256List::new(),
-            total_chunks: 0,
-            expires: Some(30),
-            proofs: None,
-            required_proof_count: None,
-        });
-        header.vdf_limiter_info.global_step_number = 1;
-        header.vdf_limiter_info.steps = H256List::default();
-        header
-            .vdf_limiter_info
-            .set_seeds(config.vdf.reset_frequency as u64, &genesis);
-        header.test_sign();
-        let sealed = SealedBlock::new(
-            header.clone(),
-            BlockBody {
-                block_hash: header.block_hash,
-                ..Default::default()
-            },
-            config.consensus.chain_id,
-        )
-        .expect("seal the capacity header");
-
-        let (senders, _receivers) = ServiceSenders::new();
+        let sealed = seal_capacity_child(&genesis, &config);
+        let guard = BlockTreeReadGuard::new(Arc::new(RwLock::new(BlockTree::new(
+            &genesis,
+            config.consensus.clone(),
+        ))));
+        let (senders, receivers) = ServiceSenders::new();
         let permits = Arc::new(tokio::sync::Semaphore::new(1));
         let held = Arc::clone(&permits)
             .acquire_owned()
             .await
             .expect("the test holds the only permit");
-        let mining = Arc::new(AtomicBool::new(false));
-        let vdf = VdfStateReadonly::new(Arc::new(RwLock::new(VdfState::new(
-            8,
-            0,
-            Arc::clone(&mining),
-        ))));
         let mut ingress = IngressSignerCache::new();
         let proof_ids =
             crate::block_validation::ValidatedIngressSigners::ordered_proof_ids(&sealed, &config);
@@ -3551,44 +3606,50 @@ mod capacity_permit_tests {
                 signers: Vec::new(),
             }),
         );
-        let inner = Arc::new(ValidationServiceInner {
-            block_index_guard: BlockIndexReadGuard::new(
-                BlockIndex::new(&node_config, db.clone()).expect("block index"),
-            ),
-            vdf_state: vdf,
-            config: config.clone(),
-            service_senders: senders.clone(),
-            reth_node_adapter: idle_reth_adapter(),
-            db: db.clone(),
-            block_tree_guard: guard.clone(),
-            mempool_guard: MempoolReadGuard::new(AtomicMempoolState::new(create_state(
-                &config.mempool,
-                &[],
-            ))),
-            pool: Arc::new(irys_vdf::build_verification_pool(&config.vdf)),
-            execution_payload_provider: ExecutionPayloadCache::new(
-                PeerList::test_mock().expect("peer list"),
-                RethBlockProvider::new_mock(),
-                Duration::from_millis(200),
-            ),
-            validation_enabled: Arc::new(AtomicBool::new(true)),
-            chain_sync_state: ChainSyncState::new(false, false),
-            storage_modules_guard: StorageModulesReadGuard::new(Arc::new(RwLock::new(Vec::new()))),
-            reward_curve: Arc::new(reward_curve_from_config(&config.consensus)),
-            v2_capacity_permits: Arc::clone(&permits),
-            recall_window_cache: Arc::new(crate::block_validation::RecallWindowCache::new()),
-            ingress_signer_cache: Mutex::new(ingress),
-        });
+        let inner = capacity_service(
+            &node_config,
+            &config,
+            db,
+            &guard,
+            &senders,
+            &permits,
+            ingress,
+        );
         let task = super::BlockValidationTask::new(
             Arc::new(sealed),
-            Arc::clone(&inner),
+            inner,
             guard.clone(),
             false,
             tracing::Span::none(),
         );
-        let validation = task.validate_block(Arc::new(OnceLock::new()));
-        tokio::pin!(validation);
+        QueuedCapacity {
+            chain_id: config.consensus.chain_id,
+            genesis_hash: genesis.block_hash,
+            guard,
+            senders,
+            _receivers: receivers,
+            permits,
+            held,
+            task,
+            _dir: dir,
+        }
+    }
 
+    /// The permit wait sits inside the production select. A tip move is
+    /// invisible until the block-state update. Cancellation must win while
+    /// every permit is still held, and the capacity job must not start.
+    #[tokio::test]
+    async fn queued_capacity_validation_cancels_before_the_permit_is_free() {
+        use crate::block_tree_service::{BlockStateUpdated, ValidationResult};
+        use crate::block_validation::{ValidationCancelReason, ValidationError};
+        use irys_domain::ChainState;
+        use irys_testing_utils::IrysBlockHeaderTestExt as _;
+        use irys_types::{BlockBody, IrysBlockHeader, SealedBlock};
+        use std::sync::OnceLock;
+
+        let rig = queued_capacity().await;
+        let validation = rig.task.validate_block(Arc::new(OnceLock::new()));
+        tokio::pin!(validation);
         tokio::select! {
             biased;
             result = &mut validation => panic!("finished before the permit wait: {result:?}"),
@@ -3596,23 +3657,24 @@ mod capacity_permit_tests {
         }
 
         let mut tall = IrysBlockHeader::new_mock_header();
-        tall.previous_block_hash = genesis.block_hash;
+        tall.previous_block_hash = rig.genesis_hash;
         tall.height = 6;
         tall.cumulative_diff = 6.into();
         tall.test_sign();
+        let tall_hash = tall.block_hash;
         let tall_sealed = SealedBlock::new(
-            tall.clone(),
+            tall,
             BlockBody {
-                block_hash: tall.block_hash,
+                block_hash: tall_hash,
                 ..Default::default()
             },
-            config.consensus.chain_id,
+            rig.chain_id,
         )
         .expect("seal the tip");
         {
-            let mut tree = guard.write();
+            let mut tree = rig.guard.write();
             tree.add_common(
-                tall.block_hash,
+                tall_hash,
                 &Arc::new(tall_sealed),
                 Arc::new(irys_domain::CommitmentSnapshot::default()),
                 irys_domain::dummy_epoch_snapshot(),
@@ -3620,9 +3682,8 @@ mod capacity_permit_tests {
                 ChainState::Onchain,
             )
             .expect("add the later tip");
-            tree.mark_tip(&tall.block_hash).expect("mark the tip");
+            tree.mark_tip(&tall_hash).expect("mark the tip");
         }
-
         tokio::select! {
             biased;
             result = &mut validation => {
@@ -3630,12 +3691,11 @@ mod capacity_permit_tests {
             }
             () = tokio::time::sleep(Duration::from_millis(80)) => {}
         }
-
-        senders
+        rig.senders
             .block_state_events
             .send(BlockStateUpdated {
-                block_hash: tall.block_hash,
-                height: tall.height,
+                block_hash: tall_hash,
+                height: 6,
                 state: ChainState::Onchain,
                 discarded: false,
                 validation_result: ValidationResult::Valid,
@@ -3661,15 +3721,15 @@ mod capacity_permit_tests {
             other => panic!("expected height-difference cancellation, got {other:?}"),
         }
         assert_eq!(
-            permits.available_permits(),
+            rig.permits.available_permits(),
             0,
             "cancellation must win before the permit is released"
         );
-        drop(held);
+        drop(rig.held);
         let settle = Instant::now();
         while settle.elapsed() < Duration::from_millis(200) {
             assert_eq!(
-                permits.available_permits(),
+                rig.permits.available_permits(),
                 1,
                 "the capacity job must not start after the wait is dropped"
             );
