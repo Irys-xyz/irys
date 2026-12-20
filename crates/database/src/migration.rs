@@ -780,7 +780,7 @@ thread_local! {
 
 fn pause_full_scan_for_test() {
     #[cfg(test)]
-    if let Some(delay) = FULL_SCAN_DELAY.with(|cell| cell.take()) {
+    if let Some(delay) = FULL_SCAN_DELAY.with(std::cell::Cell::take) {
         std::thread::sleep(delay);
     }
 }
@@ -1787,17 +1787,17 @@ mod tests {
                 "row check accepted a {len}-byte header"
             );
         }
-        assert_eq!(
-            super::v5_header_scan::has_ingress_proofs(&empty).expect("empty proofs"),
-            false
+        assert!(
+            !super::v5_header_scan::has_ingress_proofs(&empty).expect("empty proofs"),
+            "an empty proof list is absent"
         );
         CompactIrysBlockHeader::check_compact_row(&empty).expect("full legacy header");
 
         let proofs =
             v5_header_bytes_with_proofs(H256::repeat_byte(2), irys_types::DataLedger::Publish, 1);
-        assert_eq!(
+        assert!(
             super::v5_header_scan::has_ingress_proofs(&proofs).expect("one proof"),
-            true
+            "one proof is present"
         );
         for len in 0..proofs.len() {
             assert!(

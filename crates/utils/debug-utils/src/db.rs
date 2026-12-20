@@ -59,7 +59,7 @@ fn open_debug_cache(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
     match version {
         Some(version) if version == current => {}
         Some(version) if version == u32::from(DatabaseVersion::V7) => {
-            env.view_eyre(|tx| irys_database::migration::validate_v7_cache_rows(tx))?;
+            env.view_eyre(irys_database::migration::validate_v7_cache_rows)?;
         }
         Some(version) if version > current => {
             eyre::bail!(
@@ -95,78 +95,6 @@ fn require_debug_consensus(env: &DatabaseEnv) -> eyre::Result<()> {
         None => eyre::bail!(
             "Consensus database has no schema stamp. Open the database read-write before this command."
         ),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::open_debug_consensus;
-    use irys_database::reth_db::Database as _;
-    use irys_database::reth_db::mdbx::DatabaseArguments;
-    use irys_database::reth_db::transaction::{DbTx as _, DbTxMut as _};
-    use irys_database::tables::{ConsensusTables, Metadata};
-    use irys_database::{IrysDatabaseArgs as _, metadata::MetadataKey, open_or_create_db};
-    use irys_testing_utils::utils::TempDirBuilder;
-    use std::collections::BTreeSet;
-    use std::path::Path;
-
-    fn file_names(root: &Path) -> BTreeSet<std::path::PathBuf> {
-        fn walk(dir: &Path, root: &Path, names: &mut BTreeSet<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).expect("read dir") {
-                let path = entry.expect("entry").path();
-                if path.is_dir() {
-                    walk(&path, root, names);
-                } else if path.file_name().is_some_and(|name| name != "lock") {
-                    names.insert(path.strip_prefix(root).expect("prefix").to_path_buf());
-                }
-            }
-        }
-        let mut names = BTreeSet::new();
-        walk(root, root, &mut names);
-        names
-    }
-
-    #[test]
-    fn future_stamp_on_an_empty_debug_db_changes_nothing() {
-        let root = TempDirBuilder::new().build();
-        let db_path = root.path().join("consensus");
-        let missing = root.path().join("missing");
-        let db = open_or_create_db(
-            &db_path,
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("create empty debug db");
-        db.update(|tx| {
-            tx.put::<Metadata>(MetadataKey::DBSchemaVersion, 9_u32.to_le_bytes().to_vec())
-        })
-        .expect("stamp txn")
-        .expect("stamp 9");
-        drop(db);
-
-        let files_before = file_names(root.path());
-        let error = open_debug_consensus(&db_path).expect_err("a future stamp is refused");
-        assert!(error.to_string().contains("newer"), "{error}");
-        let missing_open = open_debug_consensus(&missing).expect_err("missing path");
-        assert!(
-            missing_open.to_string().contains("read-only"),
-            "{missing_open}"
-        );
-        assert!(!missing.exists());
-        assert_eq!(file_names(root.path()), files_before);
-
-        let db = open_or_create_db(
-            &db_path,
-            ConsensusTables::ALL,
-            DatabaseArguments::irys_testing().expect("testing args"),
-        )
-        .expect("reopen");
-        let stamp = db
-            .view(|tx| tx.get::<Metadata>(MetadataKey::DBSchemaVersion))
-            .expect("read txn")
-            .expect("read stamp")
-            .expect("stamp row");
-        assert_eq!(stamp, 9_u32.to_le_bytes().to_vec());
     }
 }
 
@@ -280,4 +208,76 @@ fn _check_db_for_commitments() -> eyre::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_debug_consensus;
+    use irys_database::reth_db::Database as _;
+    use irys_database::reth_db::mdbx::DatabaseArguments;
+    use irys_database::reth_db::transaction::{DbTx as _, DbTxMut as _};
+    use irys_database::tables::{ConsensusTables, Metadata};
+    use irys_database::{IrysDatabaseArgs as _, metadata::MetadataKey, open_or_create_db};
+    use irys_testing_utils::utils::TempDirBuilder;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    fn file_names(root: &Path) -> BTreeSet<std::path::PathBuf> {
+        fn walk(dir: &Path, root: &Path, names: &mut BTreeSet<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, root, names);
+                } else if path.file_name().is_some_and(|name| name != "lock") {
+                    names.insert(path.strip_prefix(root).expect("prefix").to_path_buf());
+                }
+            }
+        }
+        let mut names = BTreeSet::new();
+        walk(root, root, &mut names);
+        names
+    }
+
+    #[test]
+    fn future_stamp_on_an_empty_debug_db_changes_nothing() {
+        let root = TempDirBuilder::new().build();
+        let db_path = root.path().join("consensus");
+        let missing = root.path().join("missing");
+        let db = open_or_create_db(
+            &db_path,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("create empty debug db");
+        db.update(|tx| {
+            tx.put::<Metadata>(MetadataKey::DBSchemaVersion, 9_u32.to_le_bytes().to_vec())
+        })
+        .expect("stamp txn")
+        .expect("stamp 9");
+        drop(db);
+
+        let files_before = file_names(root.path());
+        let error = open_debug_consensus(&db_path).expect_err("a future stamp is refused");
+        assert!(error.to_string().contains("newer"), "{error}");
+        let missing_open = open_debug_consensus(&missing).expect_err("missing path");
+        assert!(
+            missing_open.to_string().contains("read-only"),
+            "{missing_open}"
+        );
+        assert!(!missing.exists());
+        assert_eq!(file_names(root.path()), files_before);
+
+        let db = open_or_create_db(
+            &db_path,
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("reopen");
+        let stamp = db
+            .view(|tx| tx.get::<Metadata>(MetadataKey::DBSchemaVersion))
+            .expect("read txn")
+            .expect("read stamp")
+            .expect("stamp row");
+        assert_eq!(stamp, 9_u32.to_le_bytes().to_vec());
+    }
 }
