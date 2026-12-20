@@ -3071,6 +3071,7 @@ mod tests {
             .expect("test database");
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
         let handler = data_handler_stub(&config, &peer_list, db, ChainSyncState::new(false, false));
+        let tracker = handler.data_request_tracker.clone();
         let server = GossipServer::new(handler, peer_list, 4, 1, CancellationToken::new());
         let app = test::init_service(
             App::new()
@@ -3113,6 +3114,12 @@ mod tests {
                     serde_json::to_value(&without_id).expect("id-less json"),
                 ),
             ] {
+                let expected_id = match label {
+                    "peer A" => Some(peer_a),
+                    "peer B" => Some(peer_b),
+                    _ => None,
+                };
+                tracker.clear();
                 let request = test::TestRequest::post()
                     .uri(path)
                     .peer_addr(source)
@@ -3127,13 +3134,30 @@ mod tests {
                         String::from_utf8_lossy(&bytes)
                     )
                 });
-                if label == "peer A" || label == "peer B" {
+                if let Some(peer_id) = expected_id {
                     assert!(
                         json.get("Accepted").is_some(),
                         "{path} must admit {label}, got {json}"
                     );
+                    assert_eq!(
+                        tracker
+                            .get_peer_stats(&peer_id)
+                            .map(|record| record.request_count),
+                        Some(1),
+                        "{path} must hand {label} to the data handler"
+                    );
+                    let other = if peer_id == peer_a { peer_b } else { peer_a };
+                    assert!(
+                        tracker.get_peer_stats(&other).is_none(),
+                        "{path} recorded the other peer for {label}"
+                    );
                 } else {
                     assert_eq!(json, handshake, "{path} must reject {label}");
+                    assert!(
+                        tracker.get_peer_stats(&peer_a).is_none()
+                            && tracker.get_peer_stats(&peer_b).is_none(),
+                        "{path} recorded a peer for rejected {label}"
+                    );
                 }
             }
         }
