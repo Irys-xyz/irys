@@ -197,7 +197,7 @@ impl ApiClientExt for IrysApiClient {
         let cap = self
             .max_peer_response_bytes
             .min(crate::TX_RECEIPT_RESPONSE_CAP);
-        self.get_json_capped(url.as_str(), cap).await
+        self.get_receipt_json(url.as_str(), cap).await
     }
 
     async fn get_data_price(

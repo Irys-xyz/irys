@@ -150,7 +150,19 @@ pub use irys_types::{TransactionStatus, TransactionStatusResponse};
 #[derive(Clone, Debug)]
 pub struct IrysApiClient {
     pub client: Client,
+    /// Receipt fetches. Replacing [`Self::client`] does not change this
+    /// transport, so a caller cannot turn receipt redirects back on.
+    receipt_client: Client,
     max_peer_response_bytes: u64,
+}
+
+fn http_client(redirects: reqwest::redirect::Policy) -> Client {
+    Client::builder()
+        .redirect(redirects)
+        .timeout(CLIENT_TIMEOUT)
+        .read_timeout(CLIENT_TIMEOUT)
+        .build()
+        .expect("reqwest client builds with a fixed timeout")
 }
 
 impl Default for IrysApiClient {
@@ -161,15 +173,13 @@ impl Default for IrysApiClient {
 
 impl IrysApiClient {
     pub fn new(max_peer_response_bytes: u64) -> Self {
+        // No API route redirects. Following one would let an untrusted
+        // server choose the next host. Receipt requests use a second client
+        // so replacing `client` cannot change that policy for them.
+        let client = http_client(reqwest::redirect::Policy::none());
         Self {
-            // No API route redirects. Following one would let an untrusted
-            // server choose the next host.
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(CLIENT_TIMEOUT)
-                .read_timeout(CLIENT_TIMEOUT)
-                .build()
-                .expect("reqwest client builds with a fixed timeout"),
+            client,
+            receipt_client: http_client(reqwest::redirect::Policy::none()),
             max_peer_response_bytes,
         }
     }
@@ -227,7 +237,13 @@ impl IrysApiClient {
     ) -> Result<Option<RESBODY>> {
         Ok(
             match self
-                .read_json(url, method, body, self.max_peer_response_bytes)
+                .read_json(
+                    &self.client,
+                    url,
+                    method,
+                    body,
+                    self.max_peer_response_bytes,
+                )
                 .await?
             {
                 JsonResponse::Value(value) => Some(value),
@@ -244,7 +260,28 @@ impl IrysApiClient {
         url: &str,
         cap: u64,
     ) -> Result<Option<T>> {
-        match self.read_json(url, Method::GET, None::<&()>, cap).await? {
+        self.get_json_with(&self.client, url, cap).await
+    }
+
+    /// Receipt JSON. Uses the private no-redirect client, not `client`.
+    pub(crate) async fn get_receipt_json<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        cap: u64,
+    ) -> Result<Option<T>> {
+        self.get_json_with(&self.receipt_client, url, cap).await
+    }
+
+    async fn get_json_with<T: DeserializeOwned>(
+        &self,
+        http: &Client,
+        url: &str,
+        cap: u64,
+    ) -> Result<Option<T>> {
+        match self
+            .read_json(http, url, Method::GET, None::<&()>, cap)
+            .await?
+        {
             JsonResponse::Value(value) => Ok(Some(value)),
             JsonResponse::NotFound => Ok(None),
             JsonResponse::Empty => Err(eyre::eyre!("GET {url} returned an empty body")),
@@ -253,14 +290,15 @@ impl IrysApiClient {
 
     async fn read_json<RESBODY: DeserializeOwned, REQBODY: Serialize>(
         &self,
+        http: &Client,
         url: &str,
         method: Method,
         body: Option<&REQBODY>,
         cap: u64,
     ) -> Result<JsonResponse<RESBODY>> {
         let mut request = match method {
-            Method::GET => self.client.get(url),
-            Method::POST => self.client.post(url),
+            Method::GET => http.get(url),
+            Method::POST => http.post(url),
         };
 
         if let Some(body) = body {
@@ -1020,8 +1058,8 @@ mod cap_tests {
         raw
     }
 
-    #[tokio::test]
-    async fn redirect_is_not_followed() {
+    /// First server answers 302. The second server counts hits and serves a marker.
+    fn spawn_redirect_pair() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let secret_port = listener.local_addr().expect("addr").port();
@@ -1058,6 +1096,12 @@ mod cap_tests {
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         let port = spawn_response(redirect.into_bytes());
+        (port, hits)
+    }
+
+    #[tokio::test]
+    async fn redirect_is_not_followed() {
+        let (port, hits) = spawn_redirect_pair();
         let client = IrysApiClient::default();
         let err = client
             .make_request_url::<serde_json::Value, ()>(
@@ -1076,6 +1120,46 @@ mod cap_tests {
             hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "the client followed the redirect"
+        );
+    }
+
+    /// Replacing the public client must not turn receipt redirects back on.
+    #[tokio::test]
+    async fn replaced_public_client_cannot_follow_a_receipt_redirect() {
+        let (port, hits) = spawn_redirect_pair();
+        let mut api_client = IrysApiClient::default();
+        // Default reqwest policy follows redirects. Timeouts match the
+        // built-in client so this test fails on the redirect, not on a hang.
+        api_client.client = Client::builder()
+            .timeout(CLIENT_TIMEOUT)
+            .read_timeout(CLIENT_TIMEOUT)
+            .build()
+            .expect("default redirect client");
+        let err = api_client
+            .get_tx_receipt(
+                format!("127.0.0.1:{port}").parse().expect("addr"),
+                H256([1_u8; 32]),
+                irys_types::DataLedger::Submit,
+            )
+            .await
+            .expect_err("a receipt redirect is not a receipt");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("status: 302"),
+            "expected HTTP 302 from the first server: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("127.0.0.1:{port}")),
+            "error does not name the first server: {msg}"
+        );
+        assert!(
+            !msg.contains("SECRET_MARKER"),
+            "redirect target body leaked into the error: {msg}"
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the receipt client followed the redirect"
         );
     }
 
