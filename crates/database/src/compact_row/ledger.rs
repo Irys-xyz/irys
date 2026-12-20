@@ -1,6 +1,6 @@
 //! System and data ledgers inside a block header.
 
-use super::error::RowResult;
+use super::error::{RowResult, err};
 use super::io::{
     FlagBuf, Layout, Reader, pack, take_len, write_framed, write_hashes, write_opt_u8,
     write_opt_u64, write_u32, write_u64, write_varint,
@@ -19,8 +19,15 @@ pub(crate) fn decode_data_ledgers(
     reader: &mut Reader<'_>,
     layout: Layout,
     strict_sig: bool,
-) -> RowResult<Vec<DataTransactionLedger>> {
-    reader.framed(|bytes| decode_data_ledger(bytes, layout, strict_sig))
+    opaque_proofs: bool,
+) -> RowResult<(Vec<DataTransactionLedger>, bool)> {
+    let mut saw_proofs = false;
+    let ledgers = reader.framed(|bytes| {
+        let (ledger, saw) = decode_data_ledger(bytes, layout, strict_sig, opaque_proofs)?;
+        saw_proofs |= saw;
+        Ok(ledger)
+    })?;
+    Ok((ledgers, saw_proofs))
 }
 
 pub(crate) fn encode_system_ledgers(ledgers: &[SystemTransactionLedger]) -> Vec<u8> {
@@ -55,7 +62,8 @@ fn decode_data_ledger(
     bytes: &[u8],
     layout: Layout,
     strict_sig: bool,
-) -> RowResult<DataTransactionLedger> {
+    opaque_proofs: bool,
+) -> RowResult<(DataTransactionLedger, bool)> {
     let mut reader = Reader::new(bytes);
     let mut flags = reader.flags(2)?;
     let ledger_len = take_len(&mut flags, 3, 4)?;
@@ -70,24 +78,39 @@ fn decode_data_ledger(
     let tx_ids = H256List(reader.hashes(layout)?);
     let total_chunks = reader.u64_len(chunks_len, canonical)?;
     let expires = reader.opt_u64(expires_present, canonical)?;
-    let proofs = if proofs_present {
+    let (proofs, saw_proofs) = if proofs_present {
         let len = reader.varint()?;
+        if len > reader.remaining() {
+            return err("proof list");
+        }
         let payload = reader.take(len)?;
-        Some(decode_proof_list(payload, layout, strict_sig)?)
+        if opaque_proofs {
+            let saw = match payload {
+                [0] => false,
+                [] => return err("proof list"),
+                _ => true,
+            };
+            (None, saw)
+        } else {
+            (Some(decode_proof_list(payload, layout, strict_sig)?), false)
+        }
     } else {
-        None
+        (None, false)
     };
     let required_proof_count = reader.opt_u8(required_present, canonical)?;
     reader.finish()?;
-    Ok(DataTransactionLedger {
-        ledger_id,
-        tx_root,
-        tx_ids,
-        total_chunks,
-        expires,
-        proofs,
-        required_proof_count,
-    })
+    Ok((
+        DataTransactionLedger {
+            ledger_id,
+            tx_root,
+            tx_ids,
+            total_chunks,
+            expires,
+            proofs,
+            required_proof_count,
+        },
+        saw_proofs,
+    ))
 }
 
 fn encode_system_ledger(ledger: &SystemTransactionLedger) -> Vec<u8> {

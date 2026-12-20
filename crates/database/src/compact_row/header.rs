@@ -62,7 +62,7 @@ pub(crate) fn encode_block(header: &IrysBlockHeader) -> RowResult<Vec<u8>> {
 pub(crate) fn decode_block(bytes: &[u8]) -> RowResult<DecodedBlock> {
     let (selector, rest) = read_selector(bytes)?;
     let strict_sig = selector.layout == Layout::New || selector.version == 2;
-    let (body, stored_hash) = decode_body(rest, selector.layout, strict_sig)?;
+    let (body, stored_hash, _) = decode_body(rest, selector.layout, strict_sig, false)?;
     let header = match selector.version {
         1 => IrysBlockHeader::V1(body),
         2 => IrysBlockHeader::V2(body),
@@ -72,6 +72,17 @@ pub(crate) fn decode_block(bytes: &[u8]) -> RowResult<DecodedBlock> {
         header,
         stored_hash,
     })
+}
+
+/// Legacy version-1 header. Proof lists stay opaque: only an absent list or a
+/// one-byte empty list counts as no proofs.
+pub(crate) fn legacy_header_has_ingress_proofs(bytes: &[u8]) -> RowResult<bool> {
+    let (selector, rest) = read_selector(bytes)?;
+    if selector.layout.is_new() || selector.version != 1 {
+        return err("bad selector");
+    }
+    let (_, _, has_proofs) = decode_body(rest, Layout::Legacy, false, true)?;
+    Ok(has_proofs)
 }
 
 pub(crate) fn bind_block(decoded: DecodedBlock, key: H256) -> RowResult<IrysBlockHeader> {
@@ -89,7 +100,8 @@ fn decode_body(
     bytes: &[u8],
     layout: Layout,
     strict_sig: bool,
-) -> RowResult<(IrysBlockHeaderV1, Option<H256>)> {
+    opaque_proofs: bool,
+) -> RowResult<(IrysBlockHeaderV1, Option<H256>, bool)> {
     let mut reader = Reader::new(bytes);
     let mut flags = reader.flags(6)?;
     let height_len = take_len(&mut flags, 4, 8)?;
@@ -124,7 +136,8 @@ fn decode_body(
     let miner_address = reader.addr()?;
     let timestamp = reader.timestamp_ms(timestamp_len, layout)?;
     let system_ledgers = decode_system_ledgers(&mut reader, layout)?;
-    let data_ledgers = decode_data_ledgers(&mut reader, layout, strict_sig)?;
+    let (data_ledgers, saw_proofs) =
+        decode_data_ledgers(&mut reader, layout, strict_sig, opaque_proofs)?;
     let evm_block_hash = reader.b256()?;
     let vdf_limiter_info = decode_vdf(&mut reader, layout)?;
     let oracle_irys_price = reader.price(layout)?;
@@ -160,6 +173,7 @@ fn decode_body(
             treasury,
         },
         stored_hash,
+        saw_proofs,
     ))
 }
 

@@ -22,7 +22,7 @@ use irys_types::{
 };
 use irys_types::{
     CommitmentTransactionMetadata, CommitmentTransactionV1, CommitmentTransactionV2,
-    DataTransactionHeaderV1, DataTransactionMetadata, IrysBlockHeaderV1, Versioned as _,
+    DataTransactionHeaderV1, DataTransactionMetadata, Versioned as _,
 };
 use reth_codecs::Compact;
 use reth_db::{DatabaseError, TableSet, table::DupSort, tables};
@@ -184,8 +184,9 @@ impl_compression_for_compact!(
 );
 
 /// Selector byte plus the flag bytes the header codec reads before any field.
+#[cfg(test)]
 fn block_header_min_compact_len() -> usize {
-    1 + IrysBlockHeaderV1::bitflag_encoded_bytes()
+    1 + irys_types::IrysBlockHeaderV1::bitflag_encoded_bytes()
 }
 
 fn storage_selector_ok(byte: u8, versions: &[u8]) -> bool {
@@ -194,18 +195,9 @@ fn storage_selector_ok(byte: u8, versions: &[u8]) -> bool {
 
 impl CompactRowCheck for CompactIrysBlockHeader {
     fn check_compact_row(buf: &[u8]) -> Result<(), String> {
-        let Some(&selector) = buf.first() else {
-            return Err("row is empty: missing storage selector".to_string());
-        };
-        if !storage_selector_ok(selector, &[1, 2]) {
-            return Err(format!("unsupported storage selector {selector}"));
-        }
-        require_min_compact_row_len(buf, block_header_min_compact_len())?;
-        // The legacy walker reads the stored block hash. A new row omits it.
-        if selector == 2 {
-            irys_types::v2_compact_recovery_is_strict(&buf[1..])?;
-        }
-        Ok(())
+        crate::compact_row::decode_block(buf)
+            .map(|_| ())
+            .map_err(|error| error.reason.to_owned())
     }
 }
 
@@ -762,7 +754,7 @@ mod marker_trait_sanity {
 mod compact_row_check_tests {
     use super::*;
     use crate::db_cache::GlobalChunkOffset;
-    use irys_types::{CommitmentTransaction, IrysBlockHeader};
+    use irys_types::{CommitmentTransaction, IrysBlockHeader, IrysBlockHeaderV1};
     use rstest::rstest;
 
     /// One table value type, reduced to what the checks need.

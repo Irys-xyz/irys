@@ -20,4 +20,6 @@ pub(crate) use commitment::{
     DecodedCommitment, bind_commitment, decode_commitment, encode_commitment,
 };
 pub(crate) use data_tx::{DecodedDataTx, bind_data_tx, decode_data_tx, encode_data_tx};
-pub(crate) use header::{DecodedBlock, bind_block, decode_block, encode_block};
+pub(crate) use header::{
+    DecodedBlock, bind_block, decode_block, encode_block, legacy_header_has_ingress_proofs,
+};

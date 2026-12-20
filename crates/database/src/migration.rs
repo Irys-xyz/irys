@@ -711,105 +711,20 @@ pub(crate) fn database_contains_data_transactions(consensus: &DatabaseEnv) -> ey
     Ok(consensus.view(|tx| tx.entries::<IrysDataTxHeaders>())?? != 0)
 }
 
-/// Reads the V5 header shape while treating each ingress-proof list as opaque bytes.
+/// Reads a legacy header with the checked reader. Proof bytes stay opaque.
 mod v5_header_scan {
-    use alloy_primitives::B256;
-    use irys_types::{
-        Compact, H256, H256List, IrysAddress, IrysSignature, IrysTokenPrice, PoaData,
-        SystemTransactionLedger, U256, UnixTimestampMs, VDFLimiterInfo,
-    };
-
-    /// Only `[0]` is the valid Compact encoding of an empty proof vector.
-    #[derive(Clone, Copy, Debug, Default)]
-    struct V5IngressProofsField {
-        non_empty: bool,
-    }
-
-    impl Compact for V5IngressProofsField {
-        fn to_compact<B>(&self, buf: &mut B) -> usize
-        where
-            B: bytes::BufMut + AsMut<[u8]>,
-        {
-            buf.put_u8(u8::from(self.non_empty));
-            1
-        }
-
-        fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
-            let Some((encoded, remaining)) = buf.get(..len).zip(buf.get(len..)) else {
-                // Malformed proof framing is conservatively data-bearing.
-                return (Self { non_empty: true }, &[]);
-            };
-            (
-                Self {
-                    non_empty: encoded != [0],
-                },
-                remaining,
-            )
-        }
-    }
-
-    #[derive(Debug, Compact)]
-    struct V5DataTransactionLedgerScan {
-        ledger_id: u32,
-        tx_root: H256,
-        tx_ids: H256List,
-        total_chunks: u64,
-        expires: Option<u64>,
-        proofs: Option<V5IngressProofsField>,
-        required_proof_count: Option<u8>,
-    }
-
-    #[derive(Debug, Compact)]
-    struct V5BlockHeaderScan {
-        block_hash: H256,
-        signature: IrysSignature,
-        height: u64,
-        diff: U256,
-        cumulative_diff: U256,
-        solution_hash: H256,
-        last_diff_timestamp: UnixTimestampMs,
-        previous_solution_hash: H256,
-        last_epoch_hash: H256,
-        chunk_hash: H256,
-        previous_block_hash: H256,
-        previous_cumulative_diff: U256,
-        poa: PoaData,
-        reward_address: IrysAddress,
-        reward_amount: U256,
-        miner_address: IrysAddress,
-        timestamp: UnixTimestampMs,
-        system_ledgers: Vec<SystemTransactionLedger>,
-        data_ledgers: Vec<V5DataTransactionLedgerScan>,
-        evm_block_hash: B256,
-        vdf_limiter_info: VDFLimiterInfo,
-        oracle_irys_price: IrysTokenPrice,
-        ema_irys_price: IrysTokenPrice,
-        treasury: U256,
-    }
-
     /// Scans every data ledger because validators never enforced the producer rule
     /// that Submit and term ledgers omit ingress proofs.
     pub(super) fn has_ingress_proofs(encoded: &[u8]) -> eyre::Result<bool> {
-        let Some((&version, header)) = encoded.split_first() else {
+        let Some(&version) = encoded.first() else {
             eyre::bail!("V5 block header is missing its version byte");
         };
         eyre::ensure!(
             version == 1,
             "unsupported V5 block header version {version}"
         );
-
-        // Compact's decoder is infallible and panics on malformed framing. Legacy
-        // proof payloads remain opaque, and malformed surrounding bytes become an error.
-        let decoded =
-            std::panic::catch_unwind(|| V5BlockHeaderScan::from_compact(header, header.len()))
-                .map_err(|_| eyre::eyre!("malformed V5 block header Compact encoding"))?;
-        let (header, remaining) = decoded;
-        eyre::ensure!(remaining.is_empty(), "trailing bytes in V5 block header");
-
-        Ok(header
-            .data_ledgers
-            .iter()
-            .any(|ledger| ledger.proofs.is_some_and(|proofs| proofs.non_empty)))
+        crate::compact_row::legacy_header_has_ingress_proofs(encoded)
+            .map_err(|error| eyre::eyre!("malformed V5 block header: {}", error.reason))
     }
 }
 
@@ -1822,6 +1737,47 @@ mod tests {
             RawKey::new(block_hash),
             RawValue::from_vec(v5_header_bytes_with_proofs(block_hash, ledger, proof_count)),
         )
+    }
+
+    #[test]
+    fn legacy_header_truncation_fails_the_scan_and_the_row_check() {
+        use crate::tables::{CompactIrysBlockHeader, CompactRowCheck as _};
+
+        let empty =
+            v5_header_bytes_with_proofs(H256::repeat_byte(1), irys_types::DataLedger::Publish, 0);
+        assert!(empty.len() > 2, "legacy header {}", empty.len());
+        for len in 0..empty.len() {
+            assert!(
+                super::v5_header_scan::has_ingress_proofs(&empty[..len]).is_err(),
+                "scan accepted a {len}-byte header"
+            );
+            assert!(
+                CompactIrysBlockHeader::check_compact_row(&empty[..len]).is_err(),
+                "row check accepted a {len}-byte header"
+            );
+        }
+        assert_eq!(
+            super::v5_header_scan::has_ingress_proofs(&empty).expect("empty proofs"),
+            false
+        );
+        CompactIrysBlockHeader::check_compact_row(&empty).expect("full legacy header");
+
+        let proofs =
+            v5_header_bytes_with_proofs(H256::repeat_byte(2), irys_types::DataLedger::Publish, 1);
+        assert_eq!(
+            super::v5_header_scan::has_ingress_proofs(&proofs).expect("one proof"),
+            true
+        );
+        for len in 0..proofs.len() {
+            assert!(
+                super::v5_header_scan::has_ingress_proofs(&proofs[..len]).is_err(),
+                "scan accepted a {len}-byte proof header"
+            );
+            assert!(
+                CompactIrysBlockHeader::check_compact_row(&proofs[..len]).is_err(),
+                "row check accepted a {len}-byte proof header"
+            );
+        }
     }
 
     /// Header bytes still stored under V5 and V6: `prefix_hash` sits before the fees.
