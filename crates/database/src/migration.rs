@@ -1048,7 +1048,7 @@ pub fn ensure_db_version_compatible(
     // A V7 cache is checked before the consensus stamp moves. The same check
     // runs again in the cache stamp transaction.
     if stored_cache_version == Some(u32::from(DatabaseVersion::V7)) {
-        read_without_timeout(cache, |tx| validate_v7_cache_rows(tx))?;
+        read_without_timeout(cache, validate_v7_cache_rows)?;
     }
     // The cache split starts at V4. A later cache stamp means those rows are not
     // in the consensus env. Copying them would mix two layouts, and skipping the
