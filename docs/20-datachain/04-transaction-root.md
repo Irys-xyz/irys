@@ -3,10 +3,11 @@
 Each data-ledger entry has a `tx_root`. It commits to the ordered transactions
 in that block ledger. An empty ledger has a root of 32 zero bytes.
 
-The tree uses the RFC 9162 shape. Plain 32-byte siblings keep paths small. The
-block validator rebuilds the root and the ledger total from the ordered
-transaction list. This validation supplies the range-order guarantee that a
-plain inclusion path does not supply by itself.
+The tree is the noted tree from the data-tree spec. Each leaf note is the
+cumulative exclusive chunk end. Each internal node carries the left child's
+end as a pivot. The count root binds the transaction count. The block
+validator still rebuilds the root and the ledger total from the ordered
+transaction list.
 
 The node uses this format for every block, with no fork switch. This is safe
 because no existing block has a non-empty data ledger: mainnet has only
@@ -63,83 +64,88 @@ Let `N` be the transaction count. For each transaction in ledger order:
 
 ```text
 width = ceil(data_size / chunk_size)
-start = sum of all earlier widths
-end = start + width
+end = sum of widths through this transaction
 
-leaf = tagged_hash("irys/l1/tx-root/v2/leaf",
-  entry || be64(start) || be64(end))
-node = tagged_hash("irys/l1/tx-root/v2/node", left || right)
+leaf = tagged_hash("irys/l1/tx-root/v2/leaf", entry || be64(end))
+node = tagged_hash("irys/l1/tx-root/v2/node",
+  left || right || be64(pivot))
 ```
 
-The builder rejects a zero chunk size, zero data size, a count above
-`u32::MAX`, and an offset overflow. It combines leaves with the RFC 9162
-shape. For a non-empty tree:
+`pivot` is the left child's end. The builder rejects a zero chunk size, zero
+data size, a count above `u32::MAX`, and an offset overflow. It combines
+leaves with the RFC 9162 split. For a non-empty tree:
 
 ```text
-tx_root = tagged_hash("irys/l1/tx-root/v2/count",
-  inner_root || be32(N) || be64(block_total_chunks))
+tx_root = tagged_hash("irys/l1/tx-root/v2/count", inner_root || be32(N))
 ```
 
-`block_total_chunks` is the sum of all widths. For `N == 0`, `tx_root` is 32
-zero bytes and the node does not hash a count message. Block validation must
-still recompute `total_chunks`; the zero root does not bind an empty block
-total.
+For `N == 0`, `tx_root` is 32 zero bytes and the node does not hash a count
+message. Block validation must still recompute `total_chunks`. The zero root
+does not bind an empty block total. For a non-empty tree, the root commits to
+the final leaf's exclusive end (the block chunk total) through the tree, but the
+count wrapper omits a separate total field, so a non-final path cannot
+independently recover the block total; verifiers obtain the ledger span from
+trusted block totals.
 
 ## Path format
 
-A transaction path has this exact form:
+A transaction path is leaf to root. The first step is the leaf:
 
 ```text
-be64(start) || be64(block_total_chunks) || siblings
+value[32] || be64(end)
 ```
 
-Siblings are 32-byte hashes in leaf-to-root order. The exact length is:
+Each later step is one sibling and its pivot:
 
 ```text
-16 + 32 * depth(leaf_index, N)
+sibling[32] || be64(pivot)
 ```
+
+Each step is 40 bytes. The exact length is:
+
+```text
+40 + 40 * depth(leaf_index, N)
+```
+
+That is 40 bytes times 1 to 33 steps. A one-leaf proof is 40 bytes. The
+maximum depth is 32.
 
 `leaf_index` and `N` are verifier inputs. They are not path fields. The
-verifier derives every direction from only `(leaf_index, N)`.
+verifier derives every direction from only `(leaf_index, N)`. A pivot does
+not select a direction.
 
 The verifier checks the count and index, then the exact path length before it
-hashes. It checks trusted geometry and uses overflow-safe ceiling division. It
-derives `end = start + width`, requires `end <= block_total_chunks`, requires
-the first leaf to start at 0, and requires the last leaf to end at the block
-total. It then rebuilds the leaf, climbs the RFC 9162 path, applies the count
-hash, and compares the trusted root. The at-offset form also requires `start`
-to equal the trusted block-relative offset. Both forms return `[start, end)`
-and the authenticated block total.
+hashes. It checks trusted geometry and uses overflow-safe ceiling division.
+It opens `[start, end)` from the notes. It requires `end - start` to equal
+`ceil(data_size / chunk_size)`. The at-offset form also requires `start` to
+equal the trusted block-relative offset. Both forms return `[start, end)`.
+They do not return a separate block total.
+
+A receipt or a PoA check that knows the trusted block total
+(`total_chunks - previous_total_chunks`) rejects an opened `end` above that
+total. When the leaf is the last leaf, it also requires `end` to equal that
+total.
 
 Geometry always comes from a trusted source. A proof does not select the
 chunk size.
 
 ## Range guarantee
 
-A plain path proves only one leaf and its bound `start` and `end`. It does not
-prove that all ranges in a root from an unvalidated block are ordered and do
-not overlap. Internal offset boundaries are not in the path.
-
-Consensus block validation rebuilds the root from the ordered transaction
-list. `[start, end)` is block-relative. Under that validated root, a
-transaction owns absolute ledger offset `X` when `X.checked_sub(previous_total)`
-succeeds and the result lies in `[start, end)`. Previous total 17 and range
-`[1, 4)` own ledger offsets `[18, 21)`. A middle-leaf proof from an unvalidated
-malformed root can hide an overlap or a gap in another leaf.
+A noted path proves one leaf and its half-open range. The pivot rules show
+that the opened ranges under one root do not overlap and leave no gap between
+a leaf and its siblings. `[start, end)` is block-relative. Under a validated
+root, a transaction owns absolute ledger offset `X` when
+`X.checked_sub(previous_total)` succeeds and the result lies in `[start, end)`.
+Previous total 17 and range `[1, 4)` own ledger offsets `[18, 21)`.
 
 Ranges count chunks, not raw bytes. A path does not prove the raw byte offset
 of a transaction in the block or the raw byte total of the block. Those values
 need the `data_size` of every earlier transaction. The ledger allocates whole
 chunks, so no consensus rule uses raw byte offsets.
 
-No fraud proof for a malformed range layout is defined. One can be added
-later without a tree-format change. Each leaf already binds its `start` and
-`end`, and the count root binds `N` and `block_total_chunks`.
-
 ## Stored path binding
 
-Plain one-leaf trees with the same width can have equal path bytes because a
-path does not contain its leaf. A path store therefore uses this key:
+A path store uses this key:
 
 ```text
 SHA-256(tx_entry_hash || wire_path)
@@ -160,9 +166,10 @@ header. The record does not store `data_commitment`,
 
 The stored value is `wire_path`. A reader rebuilds the transaction entry from
 the stored binding, recomputes this key, and requires a path length of
-`16 + 32*d` for some integer `d`. This local check binds the path record to
-the transaction entry. It does not verify a root, position, or count. PoA
-validation gets these values from trusted block data and checks the full path.
+40 bytes times 1 to 33 noted steps. This local check binds the path record to
+the transaction entry. It does not walk the path to a root. The path does not
+contain trusted directions. PoA validation gets the directions and the root
+from the block data and checks the full path.
 The node derives `data_commitment` from `data_root` and `data_size` with
 the active consensus geometry.
 
@@ -172,10 +179,10 @@ meaning does not change.
 
 ## Shared vectors
 
-`crates/data-tree/vectors/tx_root.json` contains roots and paths for 0, 1, 2,
-3, 5, 8, and 100 entries. The generator uses the crate implementation. The
-spec-only integration reference rebuilds each value from this document and
-does not import the implementation.
+`crates/data-tree/vectors/noted_tree.json` contains the noted-tree cases for
+the node `tx_root` leaf, node, and count domains. The generator uses the crate
+implementation. The spec-only integration reference rebuilds each value from
+the data-tree spec and does not import the implementation.
 
 ## Transaction receipt
 
@@ -250,12 +257,14 @@ The header verifier does these steps in this order:
    length from the signed header.
 3. Subtract the trusted previous ledger total from the current header's signed
    ledger `total_chunks` with checked subtraction. The result is the trusted
-   block total.
+   block total. A current total below the previous total is
+   `TotalChunksUnderflow`.
 4. Open `txPath` with the trusted root, position, and count, and with the entry
    rebuilt from the receipt fields and the trusted geometry's chunk size.
-   Require the path's block total to equal the trusted block total. The block
-   chunk range comes from the bound start and the width
-   `ceil(dataSize / chunk_size)`. It does not come from a receipt field.
+   The opened range is `[start, end)`. Reject an `end` above the trusted
+   block total (`PastLedgerTotal`). When this leaf is the last leaf, also
+   require `end` to equal that total (`LastLeafTotalMismatch`). The block
+   chunk range is the opened range. It does not come from a receipt field.
 5. Add the trusted previous ledger total to the range start. The result is the
    absolute ledger chunk offset.
 
@@ -297,5 +306,8 @@ separate read and check each chunk against `dataRoot` with its data path.
 
 ## PoA
 
-PoA validation uses the at-offset verifier. It also requires the proved
-block total to equal the trusted block ledger total minus the previous total.
+PoA validation uses the at-offset verifier. A start that is not the trusted
+block-relative offset fails as an out-of-bounds chunk offset. It also rejects
+an opened end above the trusted block total, and a last leaf whose end is not
+that total. Those two comparisons are local bounds faults. The trusted block
+total is the block ledger total minus the previous total.
