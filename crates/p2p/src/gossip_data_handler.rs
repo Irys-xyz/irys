@@ -53,7 +53,15 @@ const MAX_CONCURRENT_HEADER_FETCHES: usize = 16;
 /// Unknown and repeated data ledger ids are rejected before a body pull.
 /// The check reads ledger ids only. Transaction id lists stay in the header.
 fn data_ledger_ids_are_known(header: &IrysBlockHeader) -> eyre::Result<()> {
-    let mut seen = Vec::with_capacity(header.data_ledgers.len());
+    let known = irys_types::DataLedger::ALL.len();
+    if header.data_ledgers.len() > known {
+        eyre::bail!(
+            "Malformed block {:?}: {} data ledgers",
+            header.block_hash,
+            header.data_ledgers.len(),
+        );
+    }
+    let mut seen = Vec::with_capacity(known);
     for ledger in &header.data_ledgers {
         let id = irys_types::DataLedger::try_from(ledger.ledger_id).map_err(|_| {
             eyre::eyre!(
@@ -4288,6 +4296,38 @@ mod proof_list_admission_order_tests {
             body_requests, 0,
             "an over-limit list must not request a body"
         );
+    }
+
+    /// Valid ledger ids and too many publish transactions. The rejection does
+    /// not build the transaction-id map.
+    #[tokio::test(flavor = "current_thread")]
+    async fn over_limit_publish_ids_do_not_build_the_tx_id_map() {
+        let (_dir, peer_list, handler) = test_handler_with(|consensus| {
+            consensus.mempool.max_publish_txs_per_block = 1;
+        });
+        let header = signed_header(2, vec![vec![one_proof()], vec![one_proof()]]);
+        assert_eq!(
+            header.data_ledgers[0].ledger_id,
+            DataLedger::Publish.get_id()
+        );
+        assert_eq!(
+            header.data_ledgers[1].ledger_id,
+            DataLedger::Submit.get_id()
+        );
+        irys_types::reset_data_ledger_tx_id_map_count();
+
+        let (result, body_requests) = admit(&handler, &peer_list, header, Arrival::Push).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(GossipError::InvalidData(InvalidDataError::InvalidBlock(ref message)))
+                    if message.contains("publish transactions")
+            ),
+            "the publish cap must reject the header, got {result:?}"
+        );
+        assert_eq!(irys_types::data_ledger_tx_id_map_count(), 0);
+        assert_eq!(body_requests, 0);
     }
 }
 

@@ -1150,6 +1150,26 @@ fn version_1_signing_digest(header: &IrysBlockHeaderV1) -> [u8; 32] {
 
 pub type IrysTokenPrice = Amount<(IrysPrice, Usd)>;
 
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static DATA_LEDGER_TX_ID_MAPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-utils")]
+fn note_data_ledger_tx_id_map() {
+    DATA_LEDGER_TX_ID_MAPS.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[cfg(feature = "test-utils")]
+pub fn reset_data_ledger_tx_id_map_count() {
+    DATA_LEDGER_TX_ID_MAPS.with(|count| count.set(0));
+}
+
+#[cfg(feature = "test-utils")]
+pub fn data_ledger_tx_id_map_count() -> u64 {
+    DATA_LEDGER_TX_ID_MAPS.with(std::cell::Cell::get)
+}
+
 impl IrysBlockHeaderV1 {
     /// Returns true if the block is the genesis block, false otherwise
     pub fn is_genesis(&self) -> bool {
@@ -1169,6 +1189,8 @@ impl IrysBlockHeaderV1 {
     /// to ensure the txids are ordered identically to their order in the block.
     /// Errors on an unknown ledger id or a ledger listed more than once.
     pub fn get_data_ledger_tx_ids(&self) -> eyre::Result<HashMap<DataLedger, Vec<H256>>> {
+        #[cfg(feature = "test-utils")]
+        note_data_ledger_tx_id_map();
         let mut data_txids: HashMap<DataLedger, Vec<H256>> = HashMap::new();
         for data_ledger in self.data_ledgers.iter() {
             let ledger = DataLedger::try_from(data_ledger.ledger_id).map_err(|_| {
