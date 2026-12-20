@@ -891,7 +891,7 @@ impl PoaChunkProbe for <DatabaseEnv as crate::reth_db::Database>::TX {
     fn poa_chunk_row_exists(&self, hash: H256) -> eyre::Result<bool> {
         use crate::tables::IrysPoAChunks;
         use reth_db::mdbx::Error as MdbxError;
-        use reth_db::table::Encode;
+        use reth_db::table::Encode as _;
 
         let table = match self
             .inner()
