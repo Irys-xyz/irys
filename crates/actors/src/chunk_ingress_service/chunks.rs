@@ -1556,9 +1556,10 @@ impl ChunkIngressServiceInner {
     /// the parked chunk through the cached path, so the body is cached and the
     /// ingress leaf is written without a resend.
     ///
-    /// `Written` and `NothingToWrite` record the chunk key in
+    /// An awaited `Written` and `NothingToWrite` record the chunk key in
     /// `recent_placed_chunks` before parking. The key means a copy exists:
-    /// a module accepted this write, or a local offset is already `Data`.
+    /// a module finished this write, or a local offset is already `Data`.
+    /// A queued write has not packed yet, so it does not record the key.
     /// A replay skips its placement scan, proof verification and module write.
     /// `NotStored` and `NoLocalOffset` do not record the key. The sender retries.
     /// If the pending copy was drained, replaced or evicted, the replay still
@@ -1599,7 +1600,11 @@ impl ChunkIngressServiceInner {
         match outcome {
             ModuleWriteOutcome::Written => {
                 record_chunk_ingested(chunk_len);
-                self.recent_placed_chunks.write().await.put(chunk_key, ());
+                // A queued body is not packed yet. Pause can cancel it.
+                // Save the key only after the sweep confirms the write.
+                if writes == ModuleWritePolicy::Await {
+                    self.recent_placed_chunks.write().await.put(chunk_key, ());
+                }
                 info!(
                     chunk.data_commitment = %data_commitment,
                     chunk.tx_offset = %chunk.tx_offset,
@@ -6127,6 +6132,74 @@ mod tests {
         assert!(
             result.is_err() && count == 0 && !has_key,
             "unreserved occupy was acknowledged: result={result:?} count={count} key={has_key}"
+        );
+        Ok(())
+    }
+
+    /// Enqueue returns before the sweep packs. A pause cancels that queue.
+    /// The replay key must still be clear, so the resend before the header
+    /// can store the chunk.
+    #[tokio::test]
+    async fn cancelled_queued_write_is_stored_on_resend_before_the_header() -> eyre::Result<()> {
+        use irys_types::PartitionChunkOffset;
+
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-cancelled-enqueue")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let (storage_module, data, data_root, proofs) = place_upload_without_cache_row(&mut inner)?;
+        let chunk = UnpackedChunk {
+            data_root: DataRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        };
+        let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+        let offset = PartitionChunkOffset::from(1);
+
+        inner
+            .handle_chunk_ingress_message(
+                chunk.clone(),
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Enqueue,
+            )
+            .await?;
+        let key_after_enqueue = inner.recent_placed_chunks.read().await.contains(&chunk_key);
+        assert!(
+            storage_module.is_data_write_pending_at(offset),
+            "the body is queued"
+        );
+        assert_eq!(
+            storage_module.get_chunk_type(&offset),
+            Some(irys_domain::ChunkType::Entropy),
+            "enqueue returned before the sweep"
+        );
+
+        storage_module.pause_data_writes();
+        assert!(
+            !storage_module.is_data_write_pending_at(offset),
+            "pause cancels the queued write"
+        );
+        storage_module.resume_data_writes();
+        inner
+            .handle_chunk_ingress_message(
+                chunk,
+                ChunkIngressSource::Sent,
+                ChunkBroadcastMode::Push,
+                ModuleWritePolicy::Enqueue,
+            )
+            .await?;
+        storage_module.force_sync_pending_chunks()?;
+        assert_eq!(
+            storage_module.get_chunk_type(&offset),
+            Some(irys_domain::ChunkType::Data),
+            "the resend after a cancelled queue must store the chunk (key after enqueue: {key_after_enqueue})"
+        );
+        assert!(
+            !key_after_enqueue,
+            "a queued write is not a stored copy, so it must not save the replay key"
         );
         Ok(())
     }
