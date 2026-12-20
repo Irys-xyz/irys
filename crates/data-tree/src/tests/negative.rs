@@ -8,7 +8,7 @@ use crate::error::{SizeError, VerifyError};
 use crate::geometry::Geometry;
 use crate::hash::{self, chunk_leaf, leaf, node};
 use crate::shape::{climb, depth};
-use crate::types::{CHUNK_ROOT_ITEM_SIZE, HASH_SIZE, NodeHash};
+use crate::types::{CHUNK_ROOT_ITEM_SIZE, HASH_SIZE, NodeHash, SEGMENT_INDEX_LEN};
 use crate::verify::verify_size;
 
 #[test]
@@ -178,7 +178,9 @@ fn an_empty_proof_is_rejected_for_one_chunk() {
     let segment_proof = tree.segment_proof(0, 0, &data).unwrap();
     assert_eq!(
         segment_proof.len(),
-        usize::try_from(geometry.height()).unwrap() * HASH_SIZE + CHUNK_ROOT_ITEM_SIZE
+        SEGMENT_INDEX_LEN
+            + usize::try_from(geometry.height()).unwrap() * HASH_SIZE
+            + CHUNK_ROOT_ITEM_SIZE
     );
     assert_eq!(
         verify_segment(
@@ -194,6 +196,142 @@ fn an_empty_proof_is_rejected_for_one_chunk() {
         VerifyError::InvalidProofLength {
             expected: segment_proof.len(),
             actual: 0
+        }
+    );
+}
+
+#[test]
+fn a_single_segment_proof_starts_with_be16_segment_index() {
+    let geometry = Geometry::TESTING;
+    let data = pattern(testing_chunk_bytes());
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let segment_index = 1_u32;
+    let proof = tree.segment_proof(0, segment_index, &data).unwrap();
+    let embedded = u16::try_from(segment_index).unwrap().to_be_bytes();
+    assert_eq!(&proof[..size_of::<u16>()], &embedded);
+    let height = usize::try_from(geometry.height()).unwrap();
+    let chunk_proof = tree.chunk_proof(0).unwrap();
+    assert_eq!(
+        proof.len(),
+        size_of::<u16>() + height * HASH_SIZE + chunk_proof.len()
+    );
+    assert_eq!(
+        &proof[size_of::<u16>() + height * HASH_SIZE..],
+        chunk_proof.as_bytes()
+    );
+}
+
+#[test]
+fn a_flipped_segment_index_and_a_wrong_proof_length_are_rejected() {
+    let geometry = Geometry::TESTING;
+    let data = pattern(testing_chunk_bytes());
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let commitment = tree.data_commitment();
+    let data_size = geometry.chunk_size();
+    let segment = &data[..testing_segment_bytes()];
+    let proof = tree.segment_proof(0, 0, &data).unwrap().into_bytes();
+
+    // A short segment fails before the proof is read.
+    assert_eq!(
+        verify_segment(
+            &geometry,
+            &commitment,
+            data_size,
+            0,
+            0,
+            &segment[..segment.len() - 1],
+            &proof
+        )
+        .unwrap_err(),
+        VerifyError::InvalidSegmentLength {
+            expected: u64::try_from(segment.len()).unwrap(),
+            actual: u64::try_from(segment.len() - 1).unwrap(),
+        }
+    );
+
+    // Low byte, bit 0: embedded 0 becomes 1, still below `segments_per_chunk`.
+    let mut in_range = proof.clone();
+    in_range[1] ^= 1;
+    assert_eq!(
+        verify_segment(&geometry, &commitment, data_size, 0, 0, segment, &in_range).unwrap_err(),
+        VerifyError::SegmentIndexMismatch {
+            expected: 0,
+            actual: 1
+        }
+    );
+
+    // High byte, bit 0: embedded 0 becomes 256, at or above `segments_per_chunk`.
+    let mut out_of_range = proof.clone();
+    out_of_range[0] ^= 1;
+    assert_eq!(
+        verify_segment(
+            &geometry,
+            &commitment,
+            data_size,
+            0,
+            0,
+            segment,
+            &out_of_range
+        )
+        .unwrap_err(),
+        VerifyError::Size(SizeError::SegmentIndexOutOfRange {
+            segment_index: 256,
+            segments_per_chunk: geometry.segments_per_chunk(),
+        })
+    );
+
+    assert_eq!(
+        verify_segment(
+            &geometry,
+            &commitment,
+            data_size,
+            0,
+            0,
+            segment,
+            &proof[..proof.len() - 1]
+        )
+        .unwrap_err(),
+        VerifyError::InvalidProofLength {
+            expected: proof.len(),
+            actual: proof.len() - 1,
+        }
+    );
+    let mut extra = proof;
+    extra.push(0);
+    assert_eq!(
+        verify_segment(&geometry, &commitment, data_size, 0, 0, segment, &extra).unwrap_err(),
+        VerifyError::InvalidProofLength {
+            expected: extra.len() - 1,
+            actual: extra.len(),
+        }
+    );
+}
+
+#[test]
+fn identical_adjacent_zero_segments_verify_only_at_the_embedded_index() {
+    let geometry = Geometry::TESTING;
+    let data = vec![0_u8; testing_chunk_bytes()];
+    let tree = DataTree::from_bytes(geometry, &data).unwrap();
+    let commitment = tree.data_commitment();
+    let data_size = geometry.chunk_size();
+    let zeros = &data[..testing_segment_bytes()];
+    let proof_0 = tree.segment_proof(0, 0, &data).unwrap();
+    let proof_1 = tree.segment_proof(0, 1, &data).unwrap();
+
+    verify_segment(&geometry, &commitment, data_size, 0, 0, zeros, &proof_0).unwrap();
+    verify_segment(&geometry, &commitment, data_size, 0, 1, zeros, &proof_1).unwrap();
+    assert_eq!(
+        verify_segment(&geometry, &commitment, data_size, 0, 1, zeros, &proof_0).unwrap_err(),
+        VerifyError::SegmentIndexMismatch {
+            expected: 1,
+            actual: 0
+        }
+    );
+    assert_eq!(
+        verify_segment(&geometry, &commitment, data_size, 0, 0, zeros, &proof_1).unwrap_err(),
+        VerifyError::SegmentIndexMismatch {
+            expected: 0,
+            actual: 1
         }
     );
 }
@@ -643,7 +781,7 @@ fn every_flipped_proof_bit_is_rejected() {
     let chunk = &data[2 * chunk_bytes..3 * chunk_bytes];
     let chunk_proof = tree.chunk_proof(2).unwrap();
     verify_chunk(&geometry, &commitment, data_size, 2, chunk, &chunk_proof).unwrap();
-    assert_every_bit_flip_mismatches(&chunk_proof, 0, |flipped_proof| {
+    assert_every_bit_flip_mismatches(&chunk_proof, 0, 0, 0, |flipped_proof| {
         verify_chunk(&geometry, &commitment, data_size, 2, chunk, flipped_proof)
     });
 
@@ -664,39 +802,74 @@ fn every_flipped_proof_bit_is_rejected() {
     // level 1 is past the data.
     let in_chunk_bytes = 2 * HASH_SIZE;
     assert_eq!(geometry.height(), 2);
-    assert_every_bit_flip_mismatches(&segment_proof, in_chunk_bytes, |flipped_proof| {
-        verify_segment(
-            &geometry,
-            &commitment,
-            data_size,
-            3,
-            1,
-            segment,
-            flipped_proof,
-        )
-    });
+    assert_every_bit_flip_mismatches(
+        &segment_proof,
+        SEGMENT_INDEX_LEN,
+        in_chunk_bytes,
+        geometry.segments_per_chunk(),
+        |flipped_proof| {
+            verify_segment(
+                &geometry,
+                &commitment,
+                data_size,
+                3,
+                1,
+                segment,
+                flipped_proof,
+            )
+        },
+    );
 }
 
-/// `in_chunk_bytes` is 0 for a chunk path. For a segment proof it is two
-/// siblings: the first holds data and the second is past the data.
+/// `segment_index_len` is 0 for a chunk path and [`SEGMENT_INDEX_LEN`] for a
+/// single-segment proof. `in_chunk_bytes` is 0 for a chunk path. For this
+/// segment proof it is two siblings: the first holds data and the second is
+/// past the data. Direction bits come from the checked `(c, s)`.
 fn assert_every_bit_flip_mismatches(
     proof: &[u8],
+    segment_index_len: usize,
     in_chunk_bytes: usize,
+    segments_per_chunk: u32,
     check: impl Fn(&[u8]) -> Result<(), VerifyError>,
 ) {
-    let index_bytes = in_chunk_bytes..in_chunk_bytes + size_of::<u32>();
+    let index_bytes =
+        segment_index_len + in_chunk_bytes..segment_index_len + in_chunk_bytes + size_of::<u32>();
+    let first_sibling = segment_index_len..segment_index_len + in_chunk_bytes.min(HASH_SIZE);
     for byte_index in 0..proof.len() {
         for bit in 0..u8::BITS {
             let mut flipped_proof = proof.to_vec();
             flipped_proof[byte_index] ^= 1 << bit;
             let error = check(&flipped_proof).unwrap_err();
             let label = format!("byte {byte_index} bit {bit}: {error}");
-            if index_bytes.contains(&byte_index) {
+            if byte_index < segment_index_len {
+                let embedded = u32::from(u16::from_be_bytes(
+                    flipped_proof[..SEGMENT_INDEX_LEN]
+                        .try_into()
+                        .expect("be16(s)"),
+                ));
+                if embedded >= segments_per_chunk {
+                    assert!(
+                        matches!(
+                            error,
+                            VerifyError::Size(SizeError::SegmentIndexOutOfRange {
+                                segment_index,
+                                ..
+                            }) if segment_index == embedded
+                        ),
+                        "{label}"
+                    );
+                } else {
+                    assert!(
+                        matches!(error, VerifyError::SegmentIndexMismatch { actual, .. } if actual == embedded),
+                        "{label}"
+                    );
+                }
+            } else if index_bytes.contains(&byte_index) {
                 assert!(
                     matches!(error, VerifyError::ChunkIndexMismatch { .. }),
                     "{label}"
                 );
-            } else if byte_index < in_chunk_bytes.min(HASH_SIZE) {
+            } else if first_sibling.contains(&byte_index) {
                 // A data sibling changes the rebuilt chunk root.
                 assert_eq!(error, VerifyError::ChunkRootMismatch, "{label}");
             } else {
@@ -1025,8 +1198,8 @@ fn an_unanchored_rightmost_segment_proof_passes_only_where_it_is_not_rightmost()
                 &honest,
             ),
             Err(VerifyError::InvalidProofLength {
-                expected: CHUNK_ROOT_ITEM_SIZE + 4 * HASH_SIZE,
-                actual: CHUNK_ROOT_ITEM_SIZE + 3 * HASH_SIZE,
+                expected: SEGMENT_INDEX_LEN + CHUNK_ROOT_ITEM_SIZE + 4 * HASH_SIZE,
+                actual: SEGMENT_INDEX_LEN + CHUNK_ROOT_ITEM_SIZE + 3 * HASH_SIZE,
             }),
             "n' = {claimed}"
         );

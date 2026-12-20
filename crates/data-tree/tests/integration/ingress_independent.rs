@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use super::{verify_ingress_chunk, verify_ingress_chunk_root, verify_ingress_segment};
 use irys_data_tree::{
     DataCommitment, DataRoot, DataTree, Geometry, HASH_SIZE, IngressRoot, IngressTreeBuilder,
-    signer_chunk_root,
+    SEGMENT_INDEX_LEN, signer_chunk_root,
 };
 use serde::Deserialize;
 
@@ -166,7 +166,9 @@ fn check_opening(
     let data_path = hex::decode(&opening.data_path_hex).expect("data path hex");
     let ingress_path = hex::decode(&opening.ingress_path_hex).expect("ingress path hex");
     let in_chunk_bytes = usize::try_from(geometry.height()).unwrap() * HASH_SIZE;
-    let chunk_data_path = &data_path[in_chunk_bytes..];
+    // `data_path` is the §5 segment proof, so `be16(s)` precedes the siblings.
+    // `ingress_path` has no segment index.
+    let chunk_data_path = &data_path[SEGMENT_INDEX_LEN + in_chunk_bytes..];
     let chunk_ingress_path = &ingress_path[in_chunk_bytes..];
 
     verify_ingress_segment(

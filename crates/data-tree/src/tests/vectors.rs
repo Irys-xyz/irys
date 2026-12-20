@@ -182,9 +182,10 @@ fn testing_n112_proof_vectors() {
 
     let chunk3 = chunk_bytes(&geometry, &data, data_size, 3);
     let segment_proof = tree.segment_proof(3, 1, &chunk3).unwrap();
-    // spec §10: the in-chunk siblings, `be32(3)`, the printed chunk root, then the
-    // chunk siblings.
+    // spec §10: `be16(1)`, the in-chunk siblings, `be32(3)`, the printed chunk
+    // root, then the chunk siblings. Directions come from the checked `(c, s)`.
     let expected_segment_proof = concat_hex(&[
+        "0001",
         "c1dceced98e1e13638fe98c89922d577e2f5ad926f608b2af90dbed4d6d5eb31",
         "a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf10",
         "00000003",

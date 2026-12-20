@@ -27,7 +27,7 @@ use crate::error::VerifyError;
 use crate::geometry::Geometry;
 use crate::hash::data_commitment;
 use crate::shape::climb;
-use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, HASH_SIZE, NodeHash};
+use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, HASH_SIZE, NodeHash, SEGMENT_INDEX_LEN};
 
 /// spec §10: every `data_size` from 1 through this size in test geometry.
 const TESTING_LAST_DATA_SIZE: u64 = 199;
@@ -107,7 +107,9 @@ struct HonestProof {
     chunk_index: u32,
     segment_index: u32,
     bytes: Vec<u8>,
-    /// Empty for a chunk proof.
+    /// `be16(s)` for a segment proof. Empty for a chunk proof.
+    index_prefix: Vec<u8>,
+    /// Empty for a chunk proof. No `be16(s)` prefix.
     in_chunk_siblings: Vec<u8>,
     chunk_root: NodeHash,
     chunk_siblings: Vec<u8>,
@@ -119,9 +121,18 @@ impl HonestProof {
         segment_index: u32,
         bytes: Vec<u8>,
         proof: &[u8],
+        prefix_len: usize,
         in_chunk_bytes: usize,
     ) -> Self {
-        let (in_chunk_siblings, path) = proof.split_at(in_chunk_bytes);
+        let (index_prefix, rest) = proof.split_at(prefix_len);
+        if prefix_len == SEGMENT_INDEX_LEN {
+            let embedded = u16::try_from(segment_index)
+                .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
+            assert_eq!(index_prefix, embedded.to_be_bytes());
+        } else {
+            assert!(index_prefix.is_empty());
+        }
+        let (in_chunk_siblings, path) = rest.split_at(in_chunk_bytes);
         let (item, chunk_siblings) = path.split_at(CHUNK_ROOT_ITEM_SIZE);
         let (index, chunk_root) = item.split_at(size_of::<u32>());
         assert_eq!(index, chunk_index.to_be_bytes());
@@ -129,6 +140,7 @@ impl HonestProof {
             chunk_index,
             segment_index,
             bytes,
+            index_prefix: index_prefix.to_vec(),
             in_chunk_siblings: in_chunk_siblings.to_vec(),
             chunk_root: NodeHash::from(<[u8; HASH_SIZE]>::try_from(chunk_root).unwrap()),
             chunk_siblings: chunk_siblings.to_vec(),
@@ -137,7 +149,8 @@ impl HonestProof {
 
     /// The same proof with `claimed_index` in place of the honest chunk index.
     fn renamed(&self, claimed_index: u32) -> Vec<u8> {
-        let mut proof = self.in_chunk_siblings.clone();
+        let mut proof = self.index_prefix.clone();
+        proof.extend_from_slice(&self.in_chunk_siblings);
         proof.extend(chunk_root_item(claimed_index, &self.chunk_root));
         proof.extend_from_slice(&self.chunk_siblings);
         proof
@@ -408,6 +421,7 @@ fn honest_chunk_proofs(geometry: &Geometry, data: &[u8], tree: &DataTree) -> Vec
                 chunk_bytes(geometry, data, chunk_index),
                 &tree.chunk_proof(chunk_index).unwrap(),
                 0,
+                0,
             )
         })
         .collect()
@@ -426,6 +440,7 @@ fn honest_segment_proofs(geometry: &Geometry, data: &[u8], tree: &DataTree) -> V
                 segment_index,
                 segment_bytes(geometry, &chunk, segment_index),
                 &proof,
+                SEGMENT_INDEX_LEN,
                 usize::try_from(geometry.height()).unwrap() * HASH_SIZE,
             ));
         }

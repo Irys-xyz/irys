@@ -245,7 +245,7 @@ pub struct DataRootInfo {
     pub data_root: DataRoot,
 }
 
-/// The inputs for the tx entry in a stored plain `tx_path`.
+/// The inputs for the tx entry in a stored noted `tx_path`.
 ///
 /// These fields are 85 bytes. The record does not store the tx-entry name. A read
 /// uses the tx-entry hash with the wire path to recompute the storage key. This binds the
@@ -310,17 +310,18 @@ impl TxLeafBinding {
         irys_types::data_tree::data_commitment(geometry, DataRoot(self.data_root), self.data_size)
     }
 
-    /// Check the storage key and the plain wire-path shape for this binding.
+    /// Check the storage key and the noted wire-path shape for this binding.
     ///
     /// This check does not walk the path to a root. The path does not contain
     /// trusted directions. PoA validation gets the directions and the root from the
     /// block data.
     pub fn check_stored_path(&self, path_hash: H256, tx_path: &[u8]) -> eyre::Result<()> {
-        const PATH_HEADER_SIZE: usize = size_of::<u64>() * 2;
+        const NOTED_STEP: usize = 32 + size_of::<u64>();
+        const MAX_NOTED_STEPS: usize = 33;
+        let steps = tx_path.len() / NOTED_STEP;
         eyre::ensure!(
-            tx_path.len() >= PATH_HEADER_SIZE
-                && (tx_path.len() - PATH_HEADER_SIZE).is_multiple_of(size_of::<H256>()),
-            "stored tx_path length is not 16 plus a multiple of 32"
+            tx_path.len().is_multiple_of(NOTED_STEP) && (1..=MAX_NOTED_STEPS).contains(&steps),
+            "stored tx_path length is not 40 bytes times 1 to 33 noted steps"
         );
         eyre::ensure!(
             crate::tx_path_derive::tx_path_hash(self.tx_entry_hash(), tx_path) == path_hash,
@@ -418,10 +419,11 @@ mod tests {
         assert_eq!(decoded, binding);
         assert!(rest.is_empty());
 
-        let tree = irys_types::data_tree::TxRootTree::from_entries(&[
-            decoded.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())
-        ])
-        .expect("positive data size");
+        let tree =
+            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
+                &[decoded.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
+            )
+            .expect("positive data size");
         let proof = tree.proof(0).expect("one-leaf proof");
         let path_hash = crate::tx_path_derive::tx_path_hash(decoded.tx_entry_hash(), &proof);
         decoded

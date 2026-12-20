@@ -23,8 +23,8 @@ use alloy_rlp::{Decodable, Encodable};
 /// directly.
 pub use irys_data_tree::{
     DataCommitment as RawDataCommitment, DataPath, Geometry, IngressPath, NodeHash, NotedError,
-    NotedProof, NotedRoot, NotedTree, NotedVerifyError, TxRootEntry, TxRootTree, verify_noted_path,
-    verify_tx_root_path, verify_tx_root_path_at_offset,
+    NotedProof, NotedRoot, NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry,
+    verify_noted_path,
 };
 use irys_data_tree::{SizeError, VerifyError};
 use reth_codecs::Compact;

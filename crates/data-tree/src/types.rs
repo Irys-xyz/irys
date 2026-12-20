@@ -12,6 +12,12 @@ pub const HASH_SIZE: usize = 32;
 /// a chunk-range part (spec §5).
 pub const CHUNK_ROOT_ITEM_SIZE: usize = size_of::<u32>() + HASH_SIZE;
 
+/// Width of the leading `be16(s)` on a single-segment proof (spec §5).
+///
+/// In-chunk siblings and chunk paths do not carry this prefix. A one-segment
+/// range proof is the single-segment proof without these two bytes.
+pub const SEGMENT_INDEX_LEN: usize = size_of::<u16>();
+
 /// Characters in the lowercase hex form of one digest.
 const HEX_LENGTH: usize = HASH_SIZE * 2;
 

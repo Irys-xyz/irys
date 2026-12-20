@@ -2,7 +2,7 @@ use super::verify_segment;
 use crate::error::{GeometryError, SizeError, VerifyError};
 use crate::geometry::{Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK};
 use crate::shape::depth;
-use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, HASH_SIZE};
+use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, HASH_SIZE, SEGMENT_INDEX_LEN};
 use rstest::rstest;
 
 #[test]
@@ -205,16 +205,22 @@ fn verify_segment_does_not_panic_on_the_extreme_geometries() {
         depth(chunk_index, chunk_count).expect("segment_len requires chunk_index < chunk_count");
     let mut proof = vec![
         0_u8;
-        in_chunk_bytes
+        SEGMENT_INDEX_LEN
+            + in_chunk_bytes
             + CHUNK_ROOT_ITEM_SIZE
             + usize::try_from(chunk_depth).unwrap() * HASH_SIZE
     ];
-    // The path names the opened chunk. Compute the commitment that matches the
-    // outer path so verification reaches the in-chunk segment climb and fails
-    // on the mismatched zero chunk root instead of failing early on the commitment.
-    proof[in_chunk_bytes..in_chunk_bytes + size_of::<u32>()]
+    // Direction bits come from the checked `(c, s)`. The leading `be16(s)` must
+    // equal that segment index, and the chunk path must name `c`. The commitment
+    // matches the outer path, so verification reaches the in-chunk climb and
+    // fails on the zero chunk root.
+    let embedded = u16::try_from(segment_index)
+        .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
+    proof[..SEGMENT_INDEX_LEN].copy_from_slice(&embedded.to_be_bytes());
+    let chunk_path_at = SEGMENT_INDEX_LEN + in_chunk_bytes;
+    proof[chunk_path_at..chunk_path_at + size_of::<u32>()]
         .copy_from_slice(&chunk_index.to_be_bytes());
-    let outer_path = &proof[in_chunk_bytes..];
+    let outer_path = &proof[chunk_path_at..];
     let outer_root = crate::shape::climb(
         crate::hash::chunk_leaf(chunk_index, &crate::NodeHash::from([0_u8; 32])),
         chunk_index,

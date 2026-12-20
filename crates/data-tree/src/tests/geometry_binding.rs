@@ -47,7 +47,8 @@ fn commitment_and_chunk_key_bind_geometry() {
 
     let segment_proof = wide_tree.segment_proof(0, 1, data).unwrap();
     let chunk_proof = narrow_tree.chunk_proof(1).unwrap();
-    assert_eq!(segment_proof.len(), chunk_proof.len());
+    // The segment proof is the same sibling and chunk-path width, plus `be16(s)`.
+    assert_eq!(segment_proof.len(), chunk_proof.len() + size_of::<u16>());
     assert_ne!(segment_proof, chunk_proof);
 
     verify_segment(

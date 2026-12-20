@@ -98,7 +98,8 @@ pub enum DatabaseVersion {
     /// The header bytes change in JSON, the signing preimage, and Compact.
     /// This binary does not rewrite a V6 header. A V6 database with any data
     /// transaction is rejected. A V6 database with no data transaction is
-    /// stamped V7 only.
+    /// stamped V7. That step also clears the cache data tables, the ingress
+    /// tables, and the ingress-proof sweep cursor.
     V7 = 7,
 }
 
