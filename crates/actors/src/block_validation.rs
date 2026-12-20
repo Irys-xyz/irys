@@ -446,7 +446,7 @@ pub enum PreValidationError {
     #[error("Too many publish transactions: max {max}, got {got}")]
     TooManyPublishTxs { max: u64, got: usize },
 
-    /// The ledger `tx_root` does not match the plain root of its transactions.
+    /// The ledger `tx_root` does not match the noted root of its transactions.
     #[error("tx_root mismatch for ledger {ledger_id}: header {expected}, recomputed {recomputed}")]
     TxRootMismatch {
         ledger_id: u32,
@@ -2473,7 +2473,7 @@ pub async fn prevalidate_block(
 
     // Recompute each ledger integrity field from its transactions. Compare each
     // result with the signed header:
-    //   * `tx_root` is the plain root of the ordered transaction leaves.
+    //   * `tx_root` is the noted root of the ordered transaction leaves.
     //   * `total_chunks` — cumulative chunk frontier = parent total + chunks contributed
     //     by this block's txs (same formula the producer writes). Without this check a
     //     peer can inflate/deflate capacity/expiry/PoA bounds while keeping a valid
@@ -12254,21 +12254,60 @@ mod tests {
         )
         .expect_err("the opened end is past the local block total");
         assert!(past_local_total.is_node_fault(), "{past_local_total}");
-        // Last leaf opens [2, 3). A shorter local total is the same class of fault.
+        // Last leaf opens [2, 3). A longer local total exercises the last-leaf
+        // equality guard (distinct from `opened.end > trusted_block_total`).
         let last_proof = &paths[2].proof;
-        let short_last_leaf = validate_poa_tx_path(
+        let long_last_leaf = validate_poa_tx_path(
             root,
             last_proof,
             2,
             3,
             2,
-            2,
+            4,
             ledger_id,
             &headers[2],
             chunk_size,
         )
         .expect_err("the last leaf does not end at the local block total");
-        assert!(short_last_leaf.is_node_fault(), "{short_last_leaf}");
+        assert!(long_last_leaf.is_node_fault(), "{long_last_leaf}");
+
+        // Valid middle proof checked against the wrong trusted start reports
+        // `StartMismatch` directly and maps to `PoAChunkOffsetOutOfTxBounds` in PoA.
+        let wrong_start_entry =
+            DataTransactionLedger::tx_root_entry(ledger_id, &headers[1], chunk_size);
+        assert_eq!(
+            irys_types::verify_tx_root_proof_at_offset(
+                &irys_types::data_tree::NotedRoot::from_header(root.0),
+                1,
+                3,
+                &irys_types::data_tree::NotedProof::from_block(proof.clone()),
+                &wrong_start_entry,
+                block_chunk_start + 1,
+            ),
+            Err(irys_types::data_tree::NotedVerifyError::StartMismatch {
+                expected: block_chunk_start + 1,
+                actual: block_chunk_start,
+            })
+        );
+        let wrong_start_poa = validate_poa_tx_path(
+            root,
+            proof,
+            1,
+            3,
+            block_chunk_start + 1,
+            3,
+            ledger_id,
+            &headers[1],
+            chunk_size,
+        )
+        .expect_err("wrong trusted start must be rejected");
+        assert!(
+            matches!(
+                wrong_start_poa,
+                PreValidationError::PoAChunkOffsetOutOfTxBounds
+            ),
+            "{wrong_start_poa}"
+        );
         assert!(matches!(
             validate_poa_tx_path(
                 root,

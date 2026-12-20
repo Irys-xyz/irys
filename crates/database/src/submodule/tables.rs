@@ -245,7 +245,7 @@ pub struct DataRootInfo {
     pub data_root: DataRoot,
 }
 
-/// The inputs for the tx entry in a stored plain `tx_path`.
+/// The inputs for the tx entry in a stored noted `tx_path`.
 ///
 /// These fields are 85 bytes. The record does not store the tx-entry name. A read
 /// uses the tx-entry hash with the wire path to recompute the storage key. This binds the

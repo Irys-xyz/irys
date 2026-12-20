@@ -1035,7 +1035,8 @@ impl DataTransactionLedger {
         chunk_size: u64,
     ) -> Result<(H256, Vec<TxRootProof>), NotedError> {
         let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
-        let tree = NotedTree::<TxRootDomain>::from_entries(&entries)?;
+        let tree = NotedTree::<TxRootDomain>::from_entries(&entries)
+            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, chunk_size))?;
         let mut proofs = Vec::with_capacity(data_txs.len());
         let mut end = 0_u64;
         for (leaf_index, tx) in data_txs.iter().enumerate() {
@@ -1063,8 +1064,30 @@ impl DataTransactionLedger {
         chunk_size: u64,
     ) -> Result<H256, NotedError> {
         let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
-        let tree = NotedTree::<TxRootDomain>::from_entries(&entries)?;
+        let tree = NotedTree::<TxRootDomain>::from_entries(&entries)
+            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, chunk_size))?;
         Ok(H256(*tree.root().as_bytes()))
+    }
+
+    fn map_tx_root_overflow(
+        err: NotedError,
+        data_txs: &[DataTransactionHeader],
+        chunk_size: u64,
+    ) -> NotedError {
+        if !matches!(err, NotedError::OffsetOverflow { .. }) {
+            return err;
+        }
+        let mut start = 0_u64;
+        for tx in data_txs {
+            let Ok(width) = checked_tx_chunk_count(tx.data_size, chunk_size) else {
+                break;
+            };
+            match start.checked_add(width) {
+                Some(end) => start = end,
+                None => return NotedError::ChunkRangeOverflow { start, width },
+            }
+        }
+        err
     }
 }
 
@@ -2675,6 +2698,26 @@ mod tests {
             DataTransactionLedger::merklize_tx_root(0, &[tx], TX_ROOT_TEST_CHUNK_SIZE),
             Err(NotedError::DataSizeZero)
         ));
+    }
+
+    #[test]
+    fn tx_root_builders_preserve_chunk_range_overflow_diagnostic() {
+        let txs = [
+            receipt_tx(H256::from([1; 32]), u64::MAX),
+            receipt_tx(H256::from([2; 32]), 1),
+        ];
+        let expected = NotedError::ChunkRangeOverflow {
+            start: u64::MAX,
+            width: 1,
+        };
+        assert_eq!(
+            DataTransactionLedger::merklize_tx_root(0, &txs, 1).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            DataTransactionLedger::compute_tx_root(0, &txs, 1).unwrap_err(),
+            expected
+        );
     }
 
     #[test]

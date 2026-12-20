@@ -360,7 +360,7 @@ fn verify_tx_receipt_with_trusted_values(
             actual: block_chunk_range.end,
         });
     }
-    // A range past the proved block total must not wrap the absolute offset.
+    // A range past the trusted block total must not wrap the absolute offset.
     let ledger_chunk_offset = trusted_previous_total_chunks
         .checked_add(block_chunk_range.start)
         .ok_or(TxReceiptError::LedgerChunkOffsetOverflow)?;

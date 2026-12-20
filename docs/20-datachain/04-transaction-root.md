@@ -81,8 +81,11 @@ tx_root = tagged_hash("irys/l1/tx-root/v2/count", inner_root || be32(N))
 
 For `N == 0`, `tx_root` is 32 zero bytes and the node does not hash a count
 message. Block validation must still recompute `total_chunks`. The zero root
-does not bind an empty block total. A non-empty root does not bind the chunk
-total. The last leaf's note is that total.
+does not bind an empty block total. For a non-empty tree, the root commits to
+the final leaf's exclusive end (the block chunk total) through the tree, but the
+count wrapper omits a separate total field, so a non-final path cannot
+independently recover the block total; verifiers obtain the ledger span from
+trusted block totals.
 
 ## Path format
 
