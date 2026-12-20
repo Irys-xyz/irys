@@ -378,7 +378,6 @@ fn assert_commitment(commitment: &CommitmentTransaction, record: &Value) {
 fn compact_db_mainnet_502_flat_proof_row_is_refused() -> eyre::Result<()> {
     let doc = capture();
     let flat = &doc["flat_proof_not_seeded"];
-    let hash = hash32(flat["block_hash"].as_str().expect("hash"));
     let value = unhex(flat["value_hex"].as_str().expect("value"));
     let chunk = unhex(flat["chunk_hex"].as_str().expect("chunk"));
     assert!(crate::compact_row::legacy_header_has_ingress_proofs(
