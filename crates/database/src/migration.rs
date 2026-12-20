@@ -776,9 +776,7 @@ fn validate_consensus_rows(
     allow_new: bool,
 ) -> eyre::Result<()> {
     read_without_timeout(consensus, |tx| {
-        #[cfg(any(test, feature = "test-utils"))]
-        note_full_consensus_scan(consensus);
-        validate_consensus_rows_in_tx(tx, check_data, allow_new)
+        validate_consensus_rows_in_tx(consensus, tx, check_data, allow_new)
     })
 }
 
@@ -807,12 +805,18 @@ static FULL_CONSENSUS_SCANS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(any(test, feature = "test-utils"))]
 fn note_full_consensus_scan(db: &DatabaseEnv) {
-    use reth_db::Database as _;
+    #[cfg(any(test, feature = "test-utils"))]
+    {
+        use reth_db::Database as _;
 
-    let mut counts = FULL_CONSENSUS_SCANS.lock().expect("scan count");
-    *counts.entry(db.path()).or_insert(0) += 1;
+        let mut counts = FULL_CONSENSUS_SCANS.lock().expect("scan count");
+        *counts.entry(db.path()).or_insert(0) += 1;
+    }
+    #[cfg(not(any(test, feature = "test-utils")))]
+    {
+        let _ = db;
+    }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -866,6 +870,32 @@ mod scan_count {
         assert_eq!(super::full_consensus_scans(&db_a), 0);
         super::validate_v8_consensus_rows(&db_a).expect("scan this database");
         assert_eq!(super::full_consensus_scans(&db_a), 1);
+    }
+
+    /// A direct table walk on a pool thread counts that database only.
+    #[test]
+    fn a_direct_scan_on_a_pool_worker_counts_only_that_database() {
+        let (_dir_a, db_a) = stamped_v8();
+        let (_dir_b, db_b) = stamped_v8();
+        super::reset_full_consensus_scans(&db_a);
+        super::reset_full_consensus_scans(&db_b);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("pool");
+        pool.install(|| {
+            assert!(
+                rayon::current_thread_index().is_some(),
+                "the scan must run on a pool worker"
+            );
+            db_a.view_eyre(|tx| {
+                super::validate_consensus_rows_in_tx(&db_a, tx, true, true)?;
+                Ok(())
+            })
+            .expect("direct scan");
+        });
+        assert_eq!(super::full_consensus_scans(&db_a), 1);
+        assert_eq!(super::full_consensus_scans(&db_b), 0);
     }
 }
 
@@ -996,7 +1026,11 @@ where
 
 /// Same row check as [`validate_v7_consensus_rows`], on the caller's transaction.
 /// `allow_new` accepts the tagged layout. V7 passes `false`.
+///
+/// `db` is the environment that owns `tx`. The scan count uses that path, so a
+/// direct call cannot skip the count.
 pub(crate) fn validate_consensus_rows_in_tx<TX>(
+    db: &DatabaseEnv,
     tx: &TX,
     check_data: bool,
     allow_new: bool,
@@ -1008,6 +1042,7 @@ where
     use reth_db::cursor::DbCursorRO as _;
     use reth_db_api::tables::RawTable;
 
+    note_full_consensus_scan(db);
     let mut headers = tx.cursor_read::<RawTable<IrysBlockHeaders>>()?;
     for row in headers.walk(None)? {
         let (key, value) = row?;
