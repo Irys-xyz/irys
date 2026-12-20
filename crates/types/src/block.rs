@@ -1088,64 +1088,73 @@ struct Version1SigningFields<'a> {
     treasury: &'a U256,
 }
 
-fn version_1_signing_digest(header: &IrysBlockHeaderV1) -> [u8; 32] {
-    let IrysBlockHeaderV1 {
-        block_hash: _,
-        signature: _,
-        height,
-        diff,
-        cumulative_diff,
-        solution_hash,
-        last_diff_timestamp,
-        previous_solution_hash,
-        last_epoch_hash,
-        chunk_hash,
-        previous_block_hash,
-        previous_cumulative_diff,
-        poa,
-        reward_address,
-        reward_amount,
-        miner_address,
-        timestamp,
-        system_ledgers,
-        data_ledgers,
-        evm_block_hash,
-        vdf_limiter_info,
-        oracle_irys_price,
-        ema_irys_price,
-        treasury,
-    } = header;
-    let mut fields = Vec::new();
-    Version1SigningFields {
-        height,
-        diff,
-        cumulative_diff,
-        solution_hash,
-        last_diff_timestamp,
-        previous_solution_hash,
-        last_epoch_hash,
-        chunk_hash,
-        previous_block_hash,
-        previous_cumulative_diff,
-        poa,
-        reward_address,
-        reward_amount,
-        miner_address,
-        timestamp,
-        system_ledgers,
-        data_ledgers,
-        evm_block_hash,
-        vdf_limiter_info,
-        oracle_irys_price,
-        ema_irys_price,
-        treasury,
+impl IrysBlockHeaderV1 {
+    /// Version 1 signature preimage.
+    ///
+    /// The PoA chunk is included. The signature and the block hash are not.
+    pub fn signing_preimage(&self) -> Vec<u8> {
+        let Self {
+            block_hash: _,
+            signature: _,
+            height,
+            diff,
+            cumulative_diff,
+            solution_hash,
+            last_diff_timestamp,
+            previous_solution_hash,
+            last_epoch_hash,
+            chunk_hash,
+            previous_block_hash,
+            previous_cumulative_diff,
+            poa,
+            reward_address,
+            reward_amount,
+            miner_address,
+            timestamp,
+            system_ledgers,
+            data_ledgers,
+            evm_block_hash,
+            vdf_limiter_info,
+            oracle_irys_price,
+            ema_irys_price,
+            treasury,
+        } = self;
+        let mut fields = Vec::new();
+        Version1SigningFields {
+            height,
+            diff,
+            cumulative_diff,
+            solution_hash,
+            last_diff_timestamp,
+            previous_solution_hash,
+            last_epoch_hash,
+            chunk_hash,
+            previous_block_hash,
+            previous_cumulative_diff,
+            poa,
+            reward_address,
+            reward_amount,
+            miner_address,
+            timestamp,
+            system_ledgers,
+            data_ledgers,
+            evm_block_hash,
+            vdf_limiter_info,
+            oracle_irys_price,
+            ema_irys_price,
+            treasury,
+        }
+        .encode(&mut fields);
+        let mut preimage = Vec::new();
+        // The version 1 RLP preimage uses discriminant 1. The body type has no
+        // version constant: a version 2 header uses the same body.
+        encode_rlp_version(fields, 1, &mut preimage);
+        preimage
     }
-    .encode(&mut fields);
-    let mut preimage = Vec::new();
-    // The version 1 RLP preimage uses discriminant 1. The body type has no
-    // version constant: a version 2 header uses the same body.
-    encode_rlp_version(fields, 1, &mut preimage);
-    keccak256(preimage).0
+}
+
+fn version_1_signing_digest(header: &IrysBlockHeaderV1) -> [u8; 32] {
+    keccak256(header.signing_preimage()).0
 }
 
 pub type IrysTokenPrice = Amount<(IrysPrice, Usd)>;
