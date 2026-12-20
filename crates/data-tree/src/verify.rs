@@ -1,12 +1,13 @@
 //! Proof checks (spec §5, §12).
 //!
-//! The order is fixed: range, byte length, proof length, the chunk index in the
+//! The order is fixed: range, byte length, proof length, the indexes in the
 //! path, the climb to the commitment, and only then the hash of the opened
 //! bytes. A bad path therefore fails before any chunk or segment is hashed
 //! (spec §9). The climb starts at the chunk leaf `chunk_leaf(c, R_c)`. The
-//! caller supplies `c`. The index inside a path is compared with it and is never
-//! a source for it. An in-chunk sibling subtree that lies entirely past the data
-//! must be `empty(ℓ)` (spec §5, §9).
+//! caller supplies `c` and, for a segment, `j`. The indexes inside a path are
+//! compared with those values and are never a source for the climb. Direction
+//! bits come from the checked `(c, s)`. An in-chunk sibling subtree that lies
+//! entirely past the data must be `empty(ℓ)` (spec §5, §9).
 
 use crate::chunk::chunk_root;
 use crate::error::{SizeError, VerifyError};
@@ -22,7 +23,7 @@ use crate::range::{
 use crate::shape::{SiblingSide, climb, depth, path_steps};
 use crate::types::{
     CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataPath, DataRoot, HASH_SIZE, IngressPath, IngressRoot,
-    NodeHash,
+    NodeHash, SEGMENT_INDEX_LEN,
 };
 
 /// Open the chunk root of one chunk with no chunk bytes (spec §5).
@@ -105,9 +106,12 @@ pub fn verify_chunk(
 
 /// Check one segment against an anchored commitment (spec §5, §6).
 ///
-/// The proof is the `h` in-chunk siblings, then the chunk path. Several segments
-/// of one chunk do not need the path again: open `R_c` once with
+/// The proof is `be16(s)`, then the `h` in-chunk siblings, then the chunk path.
+/// `embedded_s` must equal `segment_index`. The Merkle climb does not read
+/// `be16(s)`: its direction bits come from the checked `(c, s)`. Several
+/// segments of one chunk do not need the path again: open `R_c` once with
 /// [`verify_chunk_root`], then call [`verify_segment_in_chunk`] for each.
+/// That helper takes the raw siblings, with no `be16(s)` prefix.
 ///
 /// `c` is `chunk_index`. `j` is `segment_index`.
 pub fn verify_segment(
@@ -131,10 +135,16 @@ pub fn verify_segment(
     let siblings_depth =
         depth(chunk_index, chunk_count).expect("segment_len requires chunk_index < chunk_count");
     let in_chunk_bytes = in_chunk_path_len(geometry);
-    require_proof_length(proof, in_chunk_bytes + chunk_path_len(siblings_depth))?;
-    let (in_chunk, chunk_path) = proof
-        .split_at_checked(in_chunk_bytes)
-        .expect("the proof length includes the in-chunk siblings");
+    require_proof_length(
+        proof,
+        SEGMENT_INDEX_LEN + in_chunk_bytes + chunk_path_len(siblings_depth),
+    )?;
+    let (in_chunk, chunk_path) = split_segment_proof(
+        proof,
+        segment_index,
+        geometry.segments_per_chunk(),
+        in_chunk_bytes,
+    )?;
     let chunk_root = open_chunk_root(geometry, commitment, data_size, chunk_index, chunk_path)?;
     verify_segment_in_chunk(
         geometry,
@@ -150,7 +160,10 @@ pub fn verify_segment(
 /// Check one segment against a chunk root that the caller already trusts (spec §5).
 ///
 /// `chunk_root` must be `R_c` of `chunk_index`, for example the result of
-/// [`verify_chunk_root`]. `siblings` is the `h` in-chunk siblings, level 0 first.
+/// [`verify_chunk_root`]. `siblings` is the `h` in-chunk siblings, level 0
+/// first, with no `be16(s)` prefix. Direction bits come from the checked
+/// `(chunk_index, segment_index)`, not from those bytes. [`verify_segment`]
+/// checks that the proof's `be16(s)` equals `segment_index` before this climb.
 ///
 /// An in-chunk sibling whose subtree lies entirely past the data must be
 /// `empty(ℓ)`. The first segment of that subtree follows from `(n, c, j)`
@@ -340,7 +353,13 @@ pub fn verify_ingress_segment(
         });
     }
     let in_chunk_bytes = in_chunk_path_len(geometry);
-    require_proof_length(data_path, in_chunk_bytes + range.data_path_len())?;
+    // `data_path` is the §5 single-segment proof, so it starts with `be16(s)`.
+    // `ingress_path` is signer-bound in-chunk siblings and then the ingress
+    // chunk path. It has no segment-index prefix.
+    require_proof_length(
+        data_path,
+        SEGMENT_INDEX_LEN + in_chunk_bytes + range.data_path_len(),
+    )?;
     require_proof_length(ingress_path, in_chunk_bytes + range.path_len())?;
 
     let (in_chunk, ingress_chunk_path) = ingress_path
@@ -554,6 +573,39 @@ pub fn verify_size(
     } else {
         Err(VerifyError::CommitmentMismatch)
     }
+}
+
+/// Split `be16(s) ‖ in-chunk siblings ‖ chunk path`.
+///
+/// The caller checked the exact proof length. `embedded_s` must equal
+/// `segment_index`. An embedded index at or above `segments_per_chunk` is
+/// [`SizeError::SegmentIndexOutOfRange`]. The climb does not read `be16(s)`.
+fn split_segment_proof(
+    proof: &[u8],
+    segment_index: u32,
+    segments_per_chunk: u32,
+    in_chunk_bytes: usize,
+) -> Result<(&[u8], &[u8]), VerifyError> {
+    let (index, rest) = proof
+        .split_first_chunk::<SEGMENT_INDEX_LEN>()
+        .expect("the proof length includes the segment index");
+    let embedded = u32::from(u16::from_be_bytes(*index));
+    if embedded >= segments_per_chunk {
+        return Err(VerifyError::Size(SizeError::SegmentIndexOutOfRange {
+            segment_index: embedded,
+            segments_per_chunk,
+        }));
+    }
+    if embedded != segment_index {
+        return Err(VerifyError::SegmentIndexMismatch {
+            expected: segment_index,
+            actual: embedded,
+        });
+    }
+    let (in_chunk, chunk_path) = rest
+        .split_at_checked(in_chunk_bytes)
+        .expect("the proof length includes the in-chunk siblings");
+    Ok((in_chunk, chunk_path))
 }
 
 /// Split `be32(c) ‖ R_c ‖ rest` and require the index the caller expects (spec §5).

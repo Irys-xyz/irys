@@ -526,6 +526,7 @@ fn rejection_of_name(name: &str) -> Rejection {
         }
         "InvalidProofLength" => Rejection::ProofLength,
         "ChunkIndexMismatch" => Rejection::ChunkIndex,
+        "SegmentIndexMismatch" => Rejection::SegmentIndex,
         "ChunkRootMismatch" => Rejection::ChunkRoot,
         "CommitmentMismatch" => Rejection::Commitment,
         _ => panic!("unknown expected error {name}"),
@@ -1208,14 +1209,22 @@ fn reference_matches_multi_segment_vectors() {
                 let full_proof = upload.segment_proof(chunk.chunk_index, segment.segment_index);
                 let siblings_length =
                     reference::HASH_SIZE * upload.geometry.subtree_height() as usize;
+                let embedded = u16::try_from(segment.segment_index)
+                    .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
                 assert_eq!(
-                    hex_of(&full_proof[..siblings_length]),
+                    &full_proof[..reference::SEGMENT_INDEX_LEN],
+                    embedded.to_be_bytes(),
+                    "{label}"
+                );
+                let siblings_at = reference::SEGMENT_INDEX_LEN;
+                assert_eq!(
+                    hex_of(&full_proof[siblings_at..siblings_at + siblings_length]),
                     segment.in_chunk_siblings,
                     "{label}"
                 );
-                // spec §5: the full proof is the siblings, then the shared chunk proof.
+                // spec §5: the full proof is `be16(s)`, the siblings, then the shared chunk proof.
                 assert_eq!(
-                    &full_proof[siblings_length..],
+                    &full_proof[siblings_at + siblings_length..],
                     chunk_proof.as_slice(),
                     "{label}"
                 );
@@ -1536,6 +1545,7 @@ mod differential {
             | VerifyError::InvalidSegmentRangeLength { .. } => Rejection::ByteLength,
             VerifyError::InvalidProofLength { .. } => Rejection::ProofLength,
             VerifyError::ChunkIndexMismatch { .. } => Rejection::ChunkIndex,
+            VerifyError::SegmentIndexMismatch { .. } => Rejection::SegmentIndex,
             VerifyError::ChunkRootMismatch => Rejection::ChunkRoot,
             VerifyError::ChunkPathCountMismatch { .. } => {
                 panic!("a builder error, not a verifier error: {error}")
@@ -1552,6 +1562,7 @@ mod differential {
         byte_length: usize,
         proof_length: usize,
         chunk_index: usize,
+        segment_index: usize,
         chunk_root: usize,
         commitment: usize,
     }
@@ -1564,6 +1575,7 @@ mod differential {
                 Err(Rejection::ByteLength) => self.byte_length += 1,
                 Err(Rejection::ProofLength) => self.proof_length += 1,
                 Err(Rejection::ChunkIndex) => self.chunk_index += 1,
+                Err(Rejection::SegmentIndex) => self.segment_index += 1,
                 Err(Rejection::ChunkRoot) => self.chunk_root += 1,
                 Err(Rejection::Commitment) => self.commitment += 1,
             }
@@ -1664,7 +1676,8 @@ mod differential {
         match input.segment_index {
             None => input.proof.as_slice(),
             Some(_) => {
-                let offset = pair.reference.subtree_height() as usize * reference::HASH_SIZE;
+                let offset = reference::SEGMENT_INDEX_LEN
+                    + pair.reference.subtree_height() as usize * reference::HASH_SIZE;
                 input.proof.get(offset..).unwrap_or(&[])
             }
         }
@@ -1791,15 +1804,20 @@ mod differential {
         };
         let mut inputs = Vec::new();
 
-        // Flip one bit in each in-chunk sibling, the chunk index, the chunk
-        // root, and each chunk-level sibling in turn.
-        let item = match honest.segment_index {
-            Some(_) => geometry.subtree_height() as usize * reference::HASH_SIZE,
-            None => 0,
+        // Flip one bit in `be16(s)` when the proof has it, then in each
+        // in-chunk sibling, the chunk index, the chunk root, and each
+        // chunk-level sibling in turn. Direction bits come from `(c, s)`.
+        let (prefix, item) = match honest.segment_index {
+            Some(_) => (
+                reference::SEGMENT_INDEX_LEN,
+                reference::SEGMENT_INDEX_LEN
+                    + geometry.subtree_height() as usize * reference::HASH_SIZE,
+            ),
+            None => (0, 0),
         };
         let siblings = item + reference::CHUNK_ROOT_ITEM_SIZE;
-        let offsets = (0..item)
-            .step_by(reference::HASH_SIZE)
+        let offsets = (0..prefix)
+            .chain((prefix..item).step_by(reference::HASH_SIZE))
             .chain([item, item + 4])
             .chain((siblings..honest.proof.len()).step_by(reference::HASH_SIZE));
         for offset in offsets {

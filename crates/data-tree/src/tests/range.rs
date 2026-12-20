@@ -140,7 +140,7 @@ fn check_prefix(upload: &strategies::HonestUpload) {
 }
 
 #[test]
-fn one_segment_is_the_existing_proof_byte_for_byte() {
+fn one_segment_range_proof_is_the_segment_proof_without_the_index() {
     let geometry = Geometry::TESTING;
     let data: Vec<u8> = (0..117).map(|value| value as u8).collect();
     let tree = DataTree::from_bytes(geometry, &data).unwrap();
@@ -152,10 +152,19 @@ fn one_segment_is_the_existing_proof_byte_for_byte() {
         let chunk_index = u32::try_from(global / per_chunk).unwrap();
         let segment_index = u32::try_from(global % per_chunk).unwrap();
         let chunk = chunk_bytes(&geometry, &data, chunk_index);
+        let range_proof = tree.segment_range_proof(global, 1, chunk, chunk).unwrap();
+        let segment_proof = tree
+            .segment_proof(chunk_index, segment_index, chunk)
+            .unwrap();
+        let embedded = u16::try_from(segment_index).unwrap().to_be_bytes();
         assert_eq!(
-            tree.segment_range_proof(global, 1, chunk, chunk).unwrap(),
-            tree.segment_proof(chunk_index, segment_index, chunk)
-                .unwrap(),
+            &segment_proof[..size_of::<u16>()],
+            &embedded,
+            "global segment {global}"
+        );
+        assert_eq!(
+            &segment_proof[size_of::<u16>()..],
+            range_proof.as_bytes(),
             "global segment {global}"
         );
     }
@@ -1100,7 +1109,9 @@ fn segments_of_one_chunk_verify_under_one_opened_root() {
                 chunk,
             )
             .unwrap();
-            let mut segment_proof = siblings.clone().into_bytes();
+            let embedded = u16::try_from(segment_index).unwrap().to_be_bytes();
+            let mut segment_proof = embedded.to_vec();
+            segment_proof.extend(siblings.clone().into_bytes());
             segment_proof.extend_from_slice(&path);
             assert_eq!(
                 segment_proof,
@@ -1602,6 +1613,9 @@ fn assert_same_acceptance(
     proof: &[u8],
 ) {
     let range = verify_segment_range(geometry, commitment, data_size, global, bytes, proof);
+    // A one-segment range proof is the single-segment proof without `be16(s)`.
+    let mut segment_proof = u16::try_from(segment_index).unwrap().to_be_bytes().to_vec();
+    segment_proof.extend_from_slice(proof);
     let segment = verify_segment(
         geometry,
         commitment,
@@ -1609,7 +1623,7 @@ fn assert_same_acceptance(
         chunk_index,
         segment_index,
         bytes,
-        proof,
+        &segment_proof,
     );
     assert_eq!(
         range.is_ok(),

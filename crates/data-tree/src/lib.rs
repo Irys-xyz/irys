@@ -47,7 +47,7 @@ pub use shape::{depth, is_chunk_path_length, max_chunk_path_len};
 pub use tx_root::{TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset};
 pub use types::{
     CHUNK_ROOT_ITEM_SIZE, ChunkKey, DataCommitment, DataPath, DataRoot, HASH_SIZE, IngressPath,
-    IngressRoot, NodeHash,
+    IngressRoot, NodeHash, SEGMENT_INDEX_LEN,
 };
 pub use verify::{
     verify_chunk, verify_chunk_root, verify_chunk_root_range, verify_ingress_chunk,

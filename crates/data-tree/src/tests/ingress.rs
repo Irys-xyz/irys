@@ -1485,7 +1485,8 @@ fn segment_opening_rejects_exact_negative_cases() {
     );
 
     let mut corrupted = data_path.clone();
-    corrupted[0] ^= 1;
+    // The first in-chunk sibling. Byte 0 is `be16(s)`, not a sibling.
+    corrupted[crate::SEGMENT_INDEX_LEN] ^= 1;
     assert_eq!(
         check(
             &SIGNER,
@@ -1593,7 +1594,10 @@ fn segment_opening_rejects_exact_negative_cases() {
             &data_path,
             &ingress_path,
         ),
-        Err(VerifyError::ChunkRootMismatch)
+        Err(VerifyError::SegmentIndexMismatch {
+            expected: 1,
+            actual: 0
+        })
     );
     for bad_index in [fixture.geometry.segments_per_chunk(), u32::MAX] {
         assert_eq!(
@@ -1670,7 +1674,12 @@ fn segment_opening_rejects_exact_negative_cases() {
                 &bad_data,
                 &bad_ingress,
             ),
-            Err(VerifyError::InvalidProofLength { actual, .. }) if actual % HASH_SIZE == 5
+            Err(VerifyError::InvalidProofLength { actual, .. }) if actual % HASH_SIZE
+                == if corrupt_ingress_path {
+                    (CHUNK_ROOT_ITEM_SIZE + 1) % HASH_SIZE
+                } else {
+                    (CHUNK_ROOT_ITEM_SIZE + crate::SEGMENT_INDEX_LEN + 1) % HASH_SIZE
+                }
         ));
     }
 
@@ -1938,6 +1947,10 @@ fn maximum_chunk_index_paired_opening_matches_expected_root() {
         &ingress_path,
     )
     .unwrap();
+    // `h = 0`. The segment proof is `be16(0)` in front of the chunk path.
+    // The ingress path has no segment index.
+    let mut segment_data_path = 0_u16.to_be_bytes().to_vec();
+    segment_data_path.extend_from_slice(&data_path);
     verify_ingress_segment(
         &geometry,
         &commitment,
@@ -1949,7 +1962,7 @@ fn maximum_chunk_index_paired_opening_matches_expected_root() {
         chunk_index,
         0,
         &chunk,
-        &data_path,
+        &segment_data_path,
         &ingress_path,
     )
     .unwrap();

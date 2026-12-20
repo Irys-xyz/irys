@@ -40,7 +40,7 @@ use proptest::prelude::*;
 
 use crate::geometry::{Geometry, MAX_CHUNK_COUNT, MAX_SEGMENTS_PER_CHUNK};
 use crate::shape::depth;
-use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, HASH_SIZE};
+use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, HASH_SIZE, SEGMENT_INDEX_LEN};
 
 /// How often to draw `0`, `1`, `2`, `MAX - 1`, or `MAX` against the other arms.
 const EXTREME_VALUE_WEIGHT: u32 = 4;
@@ -332,9 +332,12 @@ pub(super) fn untrusted_verifier_input() -> impl Strategy<Value = UntrustedVerif
 }
 
 /// Write `be32(c)` where a chunk path and where a segment proof carries it (spec §5).
+///
+/// A chunk path starts at byte 0. A single-segment proof starts with `be16(s)`,
+/// then the in-chunk siblings, then `be32(c)`.
 fn write_chunk_index(geometry: Geometry, proof: &mut [u8], chunk_index: u32) {
     let in_chunk_bytes = usize::try_from(geometry.height()).expect("height fits usize") * HASH_SIZE;
-    for offset in [0, in_chunk_bytes] {
+    for offset in [0, SEGMENT_INDEX_LEN + in_chunk_bytes] {
         if let Some(index) = proof
             .get_mut(offset..)
             .and_then(|path| path.first_chunk_mut::<{ size_of::<u32>() }>())
@@ -641,7 +644,19 @@ fn proof_length_choices(geometry: Geometry, data_size: u64, chunk_index: u32) ->
         push_path_length_near(&mut lengths, chunk_depth);
         let segment_hashes =
             usize::try_from(geometry.height()).expect("height fits usize") + chunk_depth;
+        // The old layout, kept as a near miss, and the single-segment proof
+        // `2 + 32 × h + 36 + 32 × depth`.
         push_path_length_near(&mut lengths, segment_hashes);
+        if let Some(segment_proof_len) = segment_hashes
+            .checked_mul(HASH_SIZE)
+            .and_then(|siblings| siblings.checked_add(CHUNK_ROOT_ITEM_SIZE))
+            .and_then(|path| path.checked_add(SEGMENT_INDEX_LEN))
+        {
+            push_length_near(
+                &mut lengths,
+                u64::try_from(segment_proof_len).expect("proof length fits u64"),
+            );
+        }
     }
     lengths.retain(|length| *length <= UNTRUSTED_INPUT_BYTE_CAP);
     lengths

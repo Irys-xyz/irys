@@ -16,7 +16,9 @@ use super::{verify_chunk, verify_segment};
 use crate::error::VerifyError;
 use crate::geometry::{Geometry, MAX_SUBTREE_HEIGHT};
 use crate::shape::climb;
-use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, HASH_SIZE, NodeHash};
+use crate::types::{
+    CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, HASH_SIZE, NodeHash, SEGMENT_INDEX_LEN,
+};
 use crate::{DataTree, chunk_leaf, chunk_root, data_commitment, leaf, node};
 
 /// Byte repeated through the garbage hash in the published attack.
@@ -30,7 +32,7 @@ const MAX_SUBTREE_HEIGHT_SEGMENTS: u32 = 1 << MAX_SUBTREE_HEIGHT;
 
 /// Test geometry, `n = 40`: chunk 1 holds segment 0 only. The bad chunk root is
 /// `R1 = node(node(leaf(seg0), empty(0)), G)` with `G = 0xAB × 32`. The segment
-/// proof is `empty(0) ‖ G ‖ be32(1) ‖ R1 ‖ L0`, `L0 = chunk_leaf(0, R0)`.
+/// proof is `be16(0) ‖ empty(0) ‖ G ‖ be32(1) ‖ R1 ‖ L0`, `L0 = chunk_leaf(0, R0)`.
 /// The root is `node(L0, chunk_leaf(1, R1))`.
 #[test]
 fn malformed_last_chunk_of_the_published_attack_is_rejected() {
@@ -46,6 +48,7 @@ fn malformed_last_chunk_of_the_published_attack_is_rejected() {
     let bad_chunk_root = node(&left, &garbage);
     let chunk_zero = tree.chunk_leaf(0).unwrap();
     let mut proof = Vec::new();
+    proof.extend_from_slice(&0_u16.to_be_bytes());
     proof.extend_from_slice(empty_at_height(0).as_bytes());
     proof.extend_from_slice(garbage.as_bytes());
     proof.extend(chunk_root_item(1, &bad_chunk_root));
@@ -404,7 +407,8 @@ fn open_malformed_segment_proof(
 ) -> (DataCommitment, Vec<u8>) {
     let chunk_count = geometry.chunk_count(data_size).unwrap();
     let in_chunk_bytes = usize::try_from(geometry.height()).unwrap() * HASH_SIZE;
-    let (in_chunk, chunk_path) = proof.split_at(in_chunk_bytes);
+    let (index, rest) = proof.split_at(SEGMENT_INDEX_LEN);
+    let (in_chunk, chunk_path) = rest.split_at(in_chunk_bytes);
     let chunk_siblings = &chunk_path[CHUNK_ROOT_ITEM_SIZE..];
     let mut root = leaf(segment);
     let mut walked_index = segment_index;
@@ -426,7 +430,8 @@ fn open_malformed_segment_proof(
         chunk_siblings,
     )
     .expect("the modified proof is one hash per level");
-    let mut malformed = in_chunk.to_vec();
+    let mut malformed = index.to_vec();
+    malformed.extend_from_slice(in_chunk);
     malformed.extend(chunk_root_item(chunk_index, &root));
     malformed.extend_from_slice(chunk_siblings);
     (
@@ -452,14 +457,14 @@ fn hash_other_than(required: NodeHash, level: u32, segment: &[u8], probe: u64) -
 }
 
 fn sibling_at(proof: &[u8], level: u32) -> NodeHash {
-    let offset = usize::try_from(level).unwrap() * HASH_SIZE;
+    let offset = SEGMENT_INDEX_LEN + usize::try_from(level).unwrap() * HASH_SIZE;
     let bytes = <[u8; HASH_SIZE]>::try_from(&proof[offset..offset + HASH_SIZE]).unwrap();
     NodeHash::from(bytes)
 }
 
 fn replace_sibling(proof: &[u8], level: u32, sibling: &NodeHash) -> Vec<u8> {
     let mut proof = proof.to_vec();
-    let offset = usize::try_from(level).unwrap() * HASH_SIZE;
+    let offset = SEGMENT_INDEX_LEN + usize::try_from(level).unwrap() * HASH_SIZE;
     proof[offset..offset + HASH_SIZE].copy_from_slice(sibling.as_bytes());
     proof
 }
@@ -770,7 +775,10 @@ fn segment_proof_with_bad_leaf(
     segment_index: u32,
     bad_leaf: u32,
 ) -> Vec<u8> {
-    let mut proof = Vec::new();
+    let mut proof = u16::try_from(segment_index)
+        .expect("segment_index < segments_per_chunk <= 256, so it fits u16")
+        .to_be_bytes()
+        .to_vec();
     let mut walked_index = segment_index;
     for level in 0..geometry.height() {
         let start = (walked_index ^ 1) << level;

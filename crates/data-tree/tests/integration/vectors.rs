@@ -14,11 +14,11 @@ use super::{verify_chunk, verify_segment, verify_segment_range};
 use irys_data_tree::{
     CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataPath, DataRoot, DataTree, Geometry, HASH_SIZE,
     IngressTreeBuilder, MAX_SUBTREE_HEIGHT, NodeHash, NotedError, NotedProof, NotedRoot, NotedTree,
-    NotedTreeDomain, NotedVerifyError, SizeError, SubtreeHeight, TaggedHashDomain, TxRootEntry,
-    TxRootError, TxRootTree, VerifyError, chunk_key, chunk_leaf, chunk_root, data_commitment,
-    depth, empty, ingress_chunk_leaf, ingress_node, leaf, node, signer_chunk_root,
-    verify_chunk_root, verify_noted_path, verify_segment_in_chunk, verify_tx_root_path,
-    verify_tx_root_path_at_offset,
+    NotedTreeDomain, NotedVerifyError, SEGMENT_INDEX_LEN, SizeError, SubtreeHeight,
+    TaggedHashDomain, TxRootEntry, TxRootError, TxRootTree, VerifyError, chunk_key, chunk_leaf,
+    chunk_root, data_commitment, depth, empty, ingress_chunk_leaf, ingress_node, leaf, node,
+    signer_chunk_root, verify_chunk_root, verify_noted_path, verify_segment_in_chunk,
+    verify_tx_root_path, verify_tx_root_path_at_offset,
 };
 use serde::Deserialize;
 
@@ -683,7 +683,7 @@ fn assert_descriptions(
     assert_eq!(
         segment_proofs,
         concat!(
-            "Segment proofs: in-chunk siblings, then the chunk proof, one hex string (spec §5, §10). ",
+            "Segment proofs: be16(segment_index), the in-chunk siblings, then the chunk proof, one hex string (spec §5, §10). ",
             "Mainnet geometry, mod251: every segment of every chunk for chunk count 1 and 2 (full uploads); ",
             "segments (3, 5), (3, 31), (3, 32), and (3, 63) of the 917504-byte upload; ",
             "and segment (0, 1) of 4097 bytes, which is 1 byte. ",
@@ -725,8 +725,8 @@ fn assert_descriptions(
             "Test geometry, n = 20, leaf 3 is that hash: segments 2 and 3 fail. ",
             "Segments 0 and 1 of that upload verify; they are in the segment-proof file. ",
             "An honest chunk proof and an honest segment proof fail with another chunk index, ",
-            "with the stand-in hash as the chunk root, and with no chunk index (a length that is a ",
-            "multiple of 32). ",
+            "with the stand-in hash as the chunk root, and with no chunk index (a chunk proof is then a ",
+            "multiple of 32; a segment proof is then 2 more than a multiple of 32). ",
             "chunk_proof_at_moved_index: the bytes and proof of chunk 2 of n = 96, the chunk index ",
             "rewritten to 1, shown as chunk 1 of n' = 64 against the commitment re-derived for 64. ",
             "The steps match, and the chunk leaf hashes the index, so it fails (spec §6). ",
@@ -1022,6 +1022,7 @@ fn assert_spec_segment_proof(file: &VectorFile<SegmentProofCase>) {
         })
         .expect("spec §10 segment proof");
     let printed = concat!(
+        "0001",
         "c1dceced98e1e13638fe98c89922d577e2f5ad926f608b2af90dbed4d6d5eb31",
         "a642b4f0d759254ca69923daf375b3b326ffed4f7290cc3fb9afa6ba4348cf10",
         "00000003",
@@ -1696,22 +1697,28 @@ fn check_one_multi_segment(
             let segment_proof = tree
                 .segment_proof(chunk.chunk_index, segment_index, chunk_bytes)
                 .unwrap_or_else(|err| panic!("{segment_label}: {err}"));
-            // spec §5: in-chunk siblings concatenated with the chunk proof.
-            // This is the whole proof in every case, including one chunk.
+            // spec §5: `be16(s)`, then the in-chunk siblings, then the chunk proof.
             let in_chunk_len = usize::try_from(geometry.height()).expect("height fits") * HASH_SIZE;
+            let embedded = u16::try_from(segment_index)
+                .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
             assert_eq!(
                 segment_proof.len(),
-                in_chunk_len + chunk_proof.len(),
+                SEGMENT_INDEX_LEN + in_chunk_len + chunk_proof.len(),
+                "{segment_label}"
+            );
+            assert_eq!(
+                &segment_proof[..SEGMENT_INDEX_LEN],
+                embedded.to_be_bytes(),
                 "{segment_label}"
             );
             let stored_siblings = decode_hex(&segment.in_chunk_siblings, &segment_label);
             assert_eq!(
                 stored_siblings,
-                segment_proof[..in_chunk_len],
+                segment_proof[SEGMENT_INDEX_LEN..SEGMENT_INDEX_LEN + in_chunk_len],
                 "{segment_label}"
             );
             assert_eq!(
-                &segment_proof[in_chunk_len..],
+                &segment_proof[SEGMENT_INDEX_LEN + in_chunk_len..],
                 chunk_proof.as_slice(),
                 "{segment_label}"
             );
@@ -1732,7 +1739,8 @@ fn check_one_multi_segment(
                 &stored_siblings,
             )
             .unwrap_or_else(|err| panic!("{segment_label}: {err}"));
-            let mut proof = stored_siblings;
+            let mut proof = embedded.to_be_bytes().to_vec();
+            proof.extend_from_slice(&stored_siblings);
             proof.extend_from_slice(&stored_chunk_proof);
             verify_segment(
                 geometry,
@@ -1932,11 +1940,12 @@ fn check_two_digest_segment(geometry: &Geometry, case: &NegativeCase) {
         case.name
     );
     let tree = DataTree::from_bytes(*geometry, &bytes).expect("two digests are one chunk");
-    // `h = 0` and `C = 1`: the segment proof is `be32(0) || R_0` (spec §5).
+    // `h = 0` and `C = 1`: the segment proof is `be16(0) || be32(0) || R_0` (spec §5).
     let proof = tree
         .segment_proof(0, 0, &bytes)
         .expect("one segment of one chunk");
-    let mut chunk_root_item = 0_u32.to_be_bytes().to_vec();
+    let mut chunk_root_item = 0_u16.to_be_bytes().to_vec();
+    chunk_root_item.extend_from_slice(&0_u32.to_be_bytes());
     chunk_root_item.extend_from_slice(leaf_hash.as_bytes());
     assert_eq!(proof.as_slice(), chunk_root_item);
     assert_eq!(hex_of(&proof), case.proof, "{}", case.name);
@@ -2089,7 +2098,8 @@ fn zero_pad_segment(geometry: &Geometry, segment: &[u8]) -> Vec<u8> {
 fn flip_sibling_bit_0(honest: &[u8], sibling_index: u32) -> Vec<u8> {
     let mut proof = honest.to_vec();
     let item = chunk_root_item_offset(&Geometry::TESTING, Check::VerifySegment);
-    let mut offset = usize::try_from(sibling_index).expect("sibling index fits") * HASH_SIZE;
+    let mut offset =
+        SEGMENT_INDEX_LEN + usize::try_from(sibling_index).expect("sibling index fits") * HASH_SIZE;
     if offset >= item {
         offset += CHUNK_ROOT_ITEM_SIZE;
     }
@@ -2101,12 +2111,13 @@ fn flip_sibling_bit_0(honest: &[u8], sibling_index: u32) -> Vec<u8> {
     proof
 }
 
-/// Byte offset of `be32(c) || R_c`: after the in-chunk siblings of a segment proof (spec §5).
+/// Byte offset of `be32(c) || R_c`. A segment proof has `be16(s)` and then the
+/// in-chunk siblings before that item (spec §5).
 fn chunk_root_item_offset(geometry: &Geometry, check: Check) -> usize {
     match check {
         Check::VerifyChunk => 0,
         Check::VerifySegment => {
-            usize::try_from(geometry.height()).expect("height fits") * HASH_SIZE
+            SEGMENT_INDEX_LEN + usize::try_from(geometry.height()).expect("height fits") * HASH_SIZE
         }
     }
 }
@@ -2244,6 +2255,7 @@ fn error_kind(err: &VerifyError) -> &'static str {
         VerifyError::InvalidSegmentRangeLength { .. } => "InvalidSegmentRangeLength",
         VerifyError::InvalidProofLength { .. } => "InvalidProofLength",
         VerifyError::ChunkIndexMismatch { .. } => "ChunkIndexMismatch",
+        VerifyError::SegmentIndexMismatch { .. } => "SegmentIndexMismatch",
         VerifyError::ChunkRootMismatch => "ChunkRootMismatch",
         VerifyError::ChunkPathCountMismatch { .. } => "ChunkPathCountMismatch",
         VerifyError::CommitmentMismatch => "CommitmentMismatch",
@@ -2626,7 +2638,8 @@ enum Mutation {
     OtherChunkIndex,
     /// `R_c` in the proof is the stand-in hash (spec §5).
     OtherChunkRoot,
-    /// The proof has no `be32(c)`, so its length is a multiple of 32 (spec §5).
+    /// The proof has no `be32(c)`. A chunk proof is then a multiple of 32.
+    /// A segment proof is then 2 more than a multiple of 32 (spec §5).
     DropChunkIndex,
     /// Chunk `proof_chunk_index`'s bytes, root and siblings shown as chunk `chunk_index`
     /// of the claimed size, against the re-derived commitment (spec §6).
@@ -2843,7 +2856,11 @@ fn check_changed_chunk_root_item(geometry: &Geometry, case: &NegativeCase) {
         }
         Mutation::DropChunkIndex => {
             proof.drain(item..root);
-            assert!(proof.len().is_multiple_of(HASH_SIZE), "{}", case.name);
+            let residue = match case.check {
+                Check::VerifyChunk => 0,
+                Check::VerifySegment => SEGMENT_INDEX_LEN,
+            };
+            assert_eq!(proof.len() % HASH_SIZE, residue, "{}", case.name);
         }
         _ => panic!("{} is not a chunk root item mutation", case.name),
     }
@@ -3065,7 +3082,9 @@ fn mixed_leaf_inputs(
     // One chunk: `data_root = chunk_leaf(0, R_0)` (spec §4).
     let commitment = commitment_of_root(geometry, &chunk_leaf(0, &bad_root), MIXED_LEAF_DATA_SIZE);
     let segment = segment_slice(geometry, &data, MIXED_LEAF_DATA_SIZE, 0, segment_index).to_vec();
-    let mut proof = Vec::new();
+    let embedded = u16::try_from(segment_index)
+        .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
+    let mut proof = embedded.to_be_bytes().to_vec();
     for level in 0..geometry.height() {
         let start = sibling_start(segment_index, level);
         let sibling =
@@ -3100,14 +3119,14 @@ fn sibling_start(segment_index: u32, level: u32) -> u32 {
 }
 
 fn sibling_hash(proof: &[u8], level: u32) -> NodeHash {
-    let offset = usize::try_from(level).expect("level fits") * HASH_SIZE;
+    let offset = SEGMENT_INDEX_LEN + usize::try_from(level).expect("level fits") * HASH_SIZE;
     let bytes = <[u8; HASH_SIZE]>::try_from(&proof[offset..offset + HASH_SIZE])
         .expect("the sibling is one hash");
     NodeHash::from(bytes)
 }
 
 fn replace_sibling(proof: &mut [u8], level: u32, sibling: &NodeHash) {
-    let offset = usize::try_from(level).expect("level fits") * HASH_SIZE;
+    let offset = SEGMENT_INDEX_LEN + usize::try_from(level).expect("level fits") * HASH_SIZE;
     proof[offset..offset + HASH_SIZE].copy_from_slice(sibling.as_bytes());
 }
 
@@ -3132,7 +3151,8 @@ fn open_without_empty_pin(
     let item = chunk_root_item_offset(geometry, Check::VerifySegment);
     let mut root = leaf(segment);
     let mut walked = segment_index;
-    for sibling in proof[..item].chunks_exact(HASH_SIZE) {
+    // `be16(s)` is not a sibling. Direction bits come from the checked index.
+    for sibling in proof[SEGMENT_INDEX_LEN..item].chunks_exact(HASH_SIZE) {
         let bytes = <[u8; HASH_SIZE]>::try_from(sibling).expect("one hash");
         let sibling = NodeHash::from(bytes);
         root = if walked & 1 == 0 {

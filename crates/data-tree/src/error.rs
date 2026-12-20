@@ -56,6 +56,8 @@ pub enum SizeError {
     ///
     /// For ingress segment openings this is the chunk's real, non-empty
     /// segment count. Other APIs use the geometry's `segments_per_chunk`.
+    /// A single-segment proof whose embedded `be16(s)` is not strictly below
+    /// `segments_per_chunk` uses this error as well.
     #[error("segment index {segment_index} is outside 0..{segments_per_chunk}")]
     SegmentIndexOutOfRange {
         /// Rejected segment index (`j`).
@@ -217,6 +219,17 @@ pub enum VerifyError {
         /// Index the caller asked for (`c`).
         expected: u32,
         /// Index at the same place in the proof.
+        actual: u32,
+    },
+    /// The segment index in a single-segment proof is not the index the caller expects (spec §5).
+    ///
+    /// An embedded index at or above `segments_per_chunk` is
+    /// [`SizeError::SegmentIndexOutOfRange`], not this error.
+    #[error("proof is for segment {actual}, expected segment {expected}")]
+    SegmentIndexMismatch {
+        /// Index the caller asked for (`j`).
+        expected: u32,
+        /// Index in the leading `be16(s)` of the proof.
         actual: u32,
     },
     /// The bytes do not hash to the chunk root that the path opened (spec §5).

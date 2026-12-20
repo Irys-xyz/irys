@@ -433,10 +433,13 @@ impl DataTree {
         Ok(DataPath::from_generated(part))
     }
 
-    /// Segment proof: `h` in-chunk siblings, then the chunk path (spec §4, §5).
+    /// Single-segment proof: `be16(s)`, then `h` in-chunk siblings, then the
+    /// chunk path (spec §4, §5).
     ///
     /// `chunk_bytes` must be exactly `chunk_len`, and its chunk root must be the
     /// stored one. Those checks run before the sibling hashes are built.
+    /// The leading index is the checked `segment_index`. The climb does not
+    /// read it.
     ///
     /// `c` is `chunk_index`. `j` is `segment_index`.
     pub fn segment_proof(
@@ -454,14 +457,20 @@ impl DataTree {
         }
         self.validate_chunk_length(chunk_index, chunk_bytes)?;
         self.validate_chunk_root(chunk_index, chunk_bytes)?;
-        let mut proof = segment_in_chunk_siblings(
-            &self.geometry,
-            self.data_size,
-            chunk_index,
-            segment_index,
-            chunk_bytes,
-        )?
-        .into_bytes();
+        // `segment_index < segments_per_chunk <= 256`, so it fits `u16`.
+        let embedded = u16::try_from(segment_index)
+            .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
+        let mut proof = embedded.to_be_bytes().to_vec();
+        proof.extend(
+            segment_in_chunk_siblings(
+                &self.geometry,
+                self.data_size,
+                chunk_index,
+                segment_index,
+                chunk_bytes,
+            )?
+            .into_bytes(),
+        );
         proof.extend(self.chunk_proof(chunk_index)?.into_bytes());
         Ok(DataPath::from_generated(proof))
     }
@@ -471,8 +480,8 @@ impl DataTree {
     /// The proof holds the in-chunk boundary hashes of the first covered chunk,
     /// then those of the last covered chunk, then
     /// [`Self::chunk_root_range_proof`]. Boundary hashes are in level order, left
-    /// before right. A one-segment range is byte-for-byte equal to
-    /// [`Self::segment_proof`].
+    /// before right. A one-segment range proof is [`Self::segment_proof`]
+    /// without the leading `be16(s)`.
     ///
     /// The caller supplies the complete first and last covered chunks. Each
     /// slice must have the exact length for its chunk and must match the stored

@@ -2,20 +2,21 @@
 //!
 //! A chunk proof for index `i` shown as chunk index `k` fails, also when the
 //! bytes match: the chunk leaf hashes the index (spec §3, §9). A segment proof
-//! for segment `j` shown as segment `k` of the same chunk fails when the bytes
-//! differ. When the bytes match it can still fail: the verifier also requires
-//! the left/right steps (spec §9). That accept is an explicit branch. It is not
-//! dropped with `prop_assume`.
+//! for segment `j` shown as segment `k` fails, also when the bytes match: the
+//! proof starts with `be16(j)`, and that index must equal `k`. Direction bits
+//! come from the checked `(c, s)`, not from the proof.
 //!
 //! See `strategies` for the `PROPTEST_CASES` soak command. The check functions
 //! take plain values so a later fuzzer can call them.
 
 use super::strategies::{self, HonestUpload};
 use super::{empty_at_height, verify_chunk, verify_segment};
-use crate::error::VerifyError;
+use crate::error::{SizeError, VerifyError};
 use crate::geometry::Geometry;
 use crate::shape::climb;
-use crate::types::{CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, HASH_SIZE, NodeHash};
+use crate::types::{
+    CHUNK_ROOT_ITEM_SIZE, DataCommitment, DataRoot, HASH_SIZE, NodeHash, SEGMENT_INDEX_LEN,
+};
 use crate::{DataTree, chunk_leaf, data_commitment, depth};
 
 /// Proptest's usual count. One case stays inside the upload cap, so this is
@@ -223,29 +224,14 @@ fn check_segment(
     .unwrap_or_else(|err| panic!("honest segment {chunk_index}/{segment_index}: {err}"));
 
     for other_index in other_segment_indexes(geometry.segments_per_chunk(), segment_index, probe) {
-        let bytes_match = other_index < geometry.segments_per_chunk()
-            && segment == segment_bytes(data, geometry, data_size, chunk_index, other_index);
-        expect_rejection_or_identical_bytes(
-            bytes_match,
-            verify_segment(
-                geometry,
-                commitment,
-                data_size,
-                chunk_index,
-                other_index,
-                segment,
-                &proof,
-            ),
-            expected_segment_rejection(
-                geometry,
-                commitment,
-                data_size,
-                chunk_index,
-                other_index,
-                segment,
-                &proof,
-            ),
-            "segment shown at another index",
+        require_segment_rejection(
+            geometry,
+            commitment,
+            data_size,
+            chunk_index,
+            other_index,
+            segment,
+            &proof,
         );
     }
 
@@ -312,21 +298,6 @@ fn check_segment(
             &shorter,
             &proof,
         );
-    }
-}
-
-fn expect_rejection_or_identical_bytes(
-    bytes_match: bool,
-    actual: Result<(), VerifyError>,
-    expected: VerifyError,
-    what: &str,
-) {
-    match actual {
-        Ok(()) => assert!(
-            bytes_match,
-            "{what}: verify returned Ok and the bytes at that index differ (spec §9)"
-        ),
-        Err(error) => assert_eq!(error, expected, "{what}"),
     }
 }
 
@@ -410,8 +381,10 @@ fn expected_chunk_rejection(
         .unwrap_or(VerifyError::ChunkRootMismatch)
 }
 
-/// Spec §5 order for a segment: range, byte length, path length, index,
-/// commitment, the pinned empty siblings, bytes.
+/// Spec §5 order for a segment: range, byte length, path length, `be16(s)`,
+/// the chunk index, commitment, the pinned empty siblings, bytes.
+///
+/// Direction bits come from the checked `(c, s)`. `embedded_s` must equal `j`.
 fn expected_segment_rejection(
     geometry: &Geometry,
     commitment: &DataCommitment,
@@ -433,18 +406,48 @@ fn expected_segment_rejection(
         };
     }
     let in_chunk_bytes = usize::try_from(geometry.height()).expect("height fits usize") * HASH_SIZE;
+    let chunk_count = geometry
+        .chunk_count(data_size)
+        .expect("the length check proved data_size is in range");
+    let siblings = depth(chunk_index, chunk_count).expect("the chunk index is in range");
+    let expected = SEGMENT_INDEX_LEN
+        + in_chunk_bytes
+        + CHUNK_ROOT_ITEM_SIZE
+        + usize::try_from(siblings).expect("depth fits usize") * HASH_SIZE;
+    if proof.len() != expected {
+        return VerifyError::InvalidProofLength {
+            expected,
+            actual: proof.len(),
+        };
+    }
+    let embedded = u32::from(u16::from_be_bytes(
+        proof[..SEGMENT_INDEX_LEN].try_into().expect("be16(s)"),
+    ));
+    let segments_per_chunk = geometry.segments_per_chunk();
+    if embedded >= segments_per_chunk {
+        return VerifyError::Size(SizeError::SegmentIndexOutOfRange {
+            segment_index: embedded,
+            segments_per_chunk,
+        });
+    }
+    if embedded != segment_index {
+        return VerifyError::SegmentIndexMismatch {
+            expected: segment_index,
+            actual: embedded,
+        };
+    }
     if let Some(error) = expected_path_rejection(
         geometry,
         commitment,
         data_size,
         chunk_index,
         proof,
-        in_chunk_bytes,
+        SEGMENT_INDEX_LEN + in_chunk_bytes,
     ) {
         return error;
     }
     let all_pins_hold = (0..geometry.height())
-        .zip(proof[..in_chunk_bytes].chunks_exact(HASH_SIZE))
+        .zip(proof[SEGMENT_INDEX_LEN..SEGMENT_INDEX_LEN + in_chunk_bytes].chunks_exact(HASH_SIZE))
         .all(|(level, sibling)| {
             let first_segment = ((segment_index >> level) ^ 1) << level;
             let holds_data = geometry

@@ -11,6 +11,9 @@ use sha2::{Digest as _, Sha256};
 /// Width of every hash in bytes (spec §3: SHA-256).
 pub(crate) const HASH_SIZE: usize = 32;
 
+/// Width of the leading `be16(s)` on a single-segment proof (spec §5).
+pub(crate) const SEGMENT_INDEX_LEN: usize = 2;
+
 /// One SHA-256 digest.
 pub(crate) type Hash = [u8; HASH_SIZE];
 
@@ -138,6 +141,10 @@ pub(crate) enum Rejection {
     ProofLength,
     /// `be32(c)` in the path is not the index the caller expects.
     ChunkIndex,
+    /// `be16(s)` in a single-segment proof is not the index the caller expects.
+    ///
+    /// An embedded index at or above `segments_per_chunk` is [`Rejection::Range`].
+    SegmentIndex,
     /// The bytes do not hash to the chunk root that the path opened.
     ChunkRoot,
     /// The climbed root, or a pinned empty sibling, does not open the commitment.
@@ -953,7 +960,9 @@ pub(crate) fn in_chunk_siblings(
         .collect()
 }
 
-/// Segment proof: the in-chunk siblings, then the chunk path (spec §5).
+/// Single-segment proof: `be16(s)`, the in-chunk siblings, then the chunk path (spec §5).
+///
+/// The climb does not read `be16(s)`. Direction bits come from the checked `(c, s)`.
 pub(crate) fn segment_proof(
     geometry: &Geometry,
     chunk_roots: &[Hash],
@@ -961,7 +970,14 @@ pub(crate) fn segment_proof(
     segment_index: u32,
     chunk_bytes: &[u8],
 ) -> Vec<u8> {
-    let mut proof = concatenate(&in_chunk_siblings(geometry, chunk_bytes, segment_index));
+    let embedded = u16::try_from(segment_index)
+        .expect("segment_index < segments_per_chunk <= 256, so it fits u16");
+    let mut proof = embedded.to_be_bytes().to_vec();
+    proof.extend(concatenate(&in_chunk_siblings(
+        geometry,
+        chunk_bytes,
+        segment_index,
+    )));
     proof.extend(chunk_proof(chunk_roots, chunk_index));
     proof
 }
@@ -1246,17 +1262,30 @@ pub(crate) fn verify_segment(
     let subtree_height = geometry.subtree_height();
     let in_chunk_length = HASH_SIZE * subtree_height as usize;
     let path_length = CHUNK_ROOT_ITEM_SIZE + HASH_SIZE * depth(chunk_index, chunk_count) as usize;
-    if proof.len() != in_chunk_length + path_length {
+    if proof.len() != SEGMENT_INDEX_LEN + in_chunk_length + path_length {
         return Err(Rejection::ProofLength);
     }
+    let embedded = u32::from(u16::from_be_bytes(
+        proof[..SEGMENT_INDEX_LEN]
+            .try_into()
+            .expect("the length check proved be16(s) is present"),
+    ));
+    if embedded >= geometry.segments_per_chunk {
+        return Err(Rejection::Range);
+    }
+    if embedded != segment_index {
+        return Err(Rejection::SegmentIndex);
+    }
+    let siblings_at = SEGMENT_INDEX_LEN;
+    let chunk_path_at = SEGMENT_INDEX_LEN + in_chunk_length;
     let proven = verify_chunk_root(
         geometry,
         commitment,
         data_size,
         chunk_index,
-        &proof[in_chunk_length..],
+        &proof[chunk_path_at..],
     )?;
-    let siblings = proof_hashes(&proof[..in_chunk_length]);
+    let siblings = proof_hashes(&proof[siblings_at..chunk_path_at]);
     // `s`: a segment at or past this index is empty.
     let data_segment_count = geometry
         .chunk_len(data_size, chunk_index)

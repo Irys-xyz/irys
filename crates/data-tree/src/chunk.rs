@@ -102,9 +102,10 @@ fn segment_siblings(geometry: &Geometry, bytes: &[u8], segment_index: u32) -> Ve
 /// The `h` in-chunk siblings of segment `j`, level 0 first (spec §5).
 ///
 /// These siblings open the segment against the chunk root with
-/// [`crate::verify_segment_in_chunk`]. In front of a chunk path they are the
-/// segment proof. `chunk_bytes` must be the exact bytes of chunk `c`. The
-/// function checks the length and cannot check the content.
+/// [`crate::verify_segment_in_chunk`]. They have no `be16(s)` prefix. A
+/// single-segment proof is `be16(s)`, then these siblings, then the chunk
+/// path. `chunk_bytes` must be the exact bytes of chunk `c`. The function
+/// checks the length and cannot check the content.
 ///
 /// `n` is `data_size`. `c` is `chunk_index`. `j` is `segment_index`.
 pub fn segment_in_chunk_siblings(
