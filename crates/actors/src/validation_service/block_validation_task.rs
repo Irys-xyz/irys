@@ -233,8 +233,11 @@ where
 /// Submit one PoA job. A version 2 capacity job takes a shared permit first.
 /// The permit moves into the job and stays until the job returns. Trusted sync
 /// uses this path: skipping VDF does not skip the capacity check.
+///
+/// The caller must poll this future from the cancellation `select`. Awaiting
+/// it earlier takes a permit for a block that is already behind the tip.
 async fn spawn_poa_blocking<T, F>(
-    capacity_permits: Option<&Arc<tokio::sync::Semaphore>>,
+    capacity_permits: Option<Arc<tokio::sync::Semaphore>>,
     work: F,
 ) -> tokio::task::JoinHandle<T>
 where
@@ -243,7 +246,7 @@ where
 {
     let permit = match capacity_permits {
         Some(permits) => Some(
-            Arc::clone(permits)
+            permits
                 .acquire_owned()
                 .await
                 .expect("v2 capacity permits stay open"),
@@ -809,8 +812,10 @@ impl BlockValidationTask {
                 };
                 let capacity_permits = v2_capacity_link
                     .is_some()
-                    .then_some(&self.service_inner.v2_capacity_permits);
-                let handle = spawn_poa_blocking(capacity_permits, move || {
+                    .then(|| Arc::clone(&self.service_inner.v2_capacity_permits));
+                let poa_abort_slot = Arc::clone(&poa_abort_slot);
+                async move {
+                    let handle = spawn_poa_blocking(capacity_permits, move || {
                     let _guard = poa_span.enter();
                     // A version 2 capacity header has no chunk. Check both
                     // hashes from one entropy chunk, including on trusted sync.
@@ -844,19 +849,20 @@ impl BlockValidationTask {
                     .map(|()| ValidationResult::Valid)
                 })
                 .await;
-                // Publish the abort handle so the cancel arm can mark the
-                // JoinHandle aborted. NOTE: `AbortHandle::abort()` on a
-                // `spawn_blocking` task does NOT stop the thread — the
-                // blocking work runs to completion, but its result (success,
-                // Invalid, or panic) is intentionally discarded once the
-                // validation is cancelled. Rationale: a cancelled validation
-                // has already been classified as throwaway; if its outcome
-                // was load-bearing, the block will be re-gossiped and
-                // re-validated freshly, where any persistent fault will
-                // reproduce. Observing cancelled-stage outcomes would also
-                // turn transient panics into false NodeFault crashes.
-                let _ = poa_abort_slot.set(handle.abort_handle());
-                handle
+                    // Publish the abort handle so the cancel arm can mark the
+                    // JoinHandle aborted. NOTE: `AbortHandle::abort()` on a
+                    // `spawn_blocking` task does NOT stop the thread — the
+                    // blocking work runs to completion, but its result (success,
+                    // Invalid, or panic) is intentionally discarded once the
+                    // validation is cancelled. Rationale: a cancelled validation
+                    // has already been classified as throwaway; if its outcome
+                    // was load-bearing, the block will be re-gossiped and
+                    // re-validated freshly, where any persistent fault will
+                    // reproduce. Observing cancelled-stage outcomes would also
+                    // turn transient panics into false NodeFault crashes.
+                    let _ = poa_abort_slot.set(handle.abort_handle());
+                    handle.await
+                }
             }
         };
 
@@ -3323,7 +3329,9 @@ mod capacity_permit_tests {
             let counts = Arc::clone(&counts);
             let hold = Arc::clone(&hold);
             tokio::spawn(async move {
-                let handle = spawn_poa_blocking(Some(&permits), move || job(&counts, &hold)).await;
+                let handle =
+                    spawn_poa_blocking(Some(Arc::clone(&permits)), move || job(&counts, &hold))
+                        .await;
                 let _ = tx.send(handle);
             });
         }
@@ -3385,6 +3393,48 @@ mod capacity_permit_tests {
         }
         assert_eq!(counts.finished.load(Ordering::SeqCst), 4);
         assert_eq!(counts.peak.load(Ordering::SeqCst), 2);
+    }
+
+    /// The only permit is held. Cancelling the wait returns before that permit
+    /// is released, and the job never starts.
+    #[tokio::test]
+    async fn cancelled_capacity_wait_returns_before_the_permit_is_free() {
+        use std::sync::atomic::AtomicBool;
+
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&permits)
+            .acquire_owned()
+            .await
+            .expect("the test holds the only permit");
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        {
+            let launch = spawn_poa_blocking(Some(Arc::clone(&permits)), move || {
+                flag.store(true, Ordering::SeqCst);
+            });
+            tokio::pin!(launch);
+            let pause = tokio::time::sleep(Duration::from_millis(200));
+            tokio::pin!(pause);
+            let cancelled = tokio::select! {
+                biased;
+                _ = &mut launch => false,
+                () = &mut pause => true,
+            };
+            assert!(
+                cancelled,
+                "the cancel arm must win while the permit is held"
+            );
+        }
+        assert!(!ran.load(Ordering::SeqCst), "the job must not start");
+        drop(held);
+        let settle = Instant::now();
+        while settle.elapsed() < Duration::from_millis(200) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                !ran.load(Ordering::SeqCst),
+                "dropping the wait must not submit the job"
+            );
+        }
     }
 
     struct Release<'a>(&'a Hold);
