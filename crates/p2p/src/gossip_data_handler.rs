@@ -916,7 +916,7 @@ where
             block_hash, source_peer_id
         );
         let miner_address = peer_info.mining_address;
-        self.handle_block_header(
+        self.continue_authenticated_block_header(
             source_peer_id,
             miner_address,
             irys_block,
@@ -959,7 +959,7 @@ where
         };
 
         let miner_address = peer_info.mining_address;
-        self.handle_block_header(
+        self.continue_authenticated_block_header(
             source_peer_id,
             miner_address,
             irys_block,
@@ -1008,6 +1008,43 @@ where
         source_miner_address: IrysAddress,
         block_header: Arc<IrysBlockHeader>,
         data_source_ip: SocketAddr,
+    ) -> GossipResult<()> {
+        self.continue_block_header(
+            source_peer_id,
+            source_miner_address,
+            block_header,
+            data_source_ip,
+            true,
+        )
+        .await
+    }
+
+    /// A sync pull already authenticated this header. Sync range, dedup, ledger
+    /// ids, and admission bounds still run. The signature check does not.
+    async fn continue_authenticated_block_header(
+        &self,
+        source_peer_id: IrysPeerId,
+        source_miner_address: IrysAddress,
+        block_header: Arc<IrysBlockHeader>,
+        data_source_ip: SocketAddr,
+    ) -> GossipResult<()> {
+        self.continue_block_header(
+            source_peer_id,
+            source_miner_address,
+            block_header,
+            data_source_ip,
+            false,
+        )
+        .await
+    }
+
+    async fn continue_block_header(
+        &self,
+        source_peer_id: IrysPeerId,
+        source_miner_address: IrysAddress,
+        block_header: Arc<IrysBlockHeader>,
+        data_source_ip: SocketAddr,
+        check_signature: bool,
     ) -> GossipResult<()> {
         let block_hash = block_header.block_hash;
         if block_header.poa.chunk.is_none() && block_header.poa_chunk_required() {
@@ -1098,7 +1135,9 @@ where
 
         // Version 2 signs commitments to the PoA chunk through `chunk_hash` and
         // `solution_hash`. This check binds the supplied chunk to `chunk_hash`.
-        if !block_header.is_signature_and_poa_chunk_valid(&self.config.consensus) {
+        // A sync pull already ran it on the reply.
+        if check_signature && !block_header.is_signature_and_poa_chunk_valid(&self.config.consensus)
+        {
             warn!(
                 "Node: {}: Block {} has an invalid signature or PoA chunk",
                 self.gossip_client.mining_address, block_header.block_hash
@@ -3910,14 +3949,15 @@ mod proof_list_admission_order_tests {
     type TestHandler =
         GossipDataHandler<crate::tests::util::MempoolStub, crate::tests::util::BlockDiscoveryStub>;
 
-    /// Groups in a list the guard accepts. A pull checks the header once when
-    /// it arrives and once in `handle_block_header`.
+    /// Groups in a list the guard accepts. Push and both pull paths hash each
+    /// group once.
     const WELL_FORMED_GROUPS: u64 = 2;
 
     #[derive(Clone, Copy, Debug)]
     enum Arrival {
         Push,
         Pull,
+        PeerPull,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -4023,12 +4063,9 @@ mod proof_list_admission_order_tests {
             _ => GossipResponse::Accepted(None),
         });
         let addr = server.spawn();
-        let peer_id = {
-            let peer = peer_list_item(0x91, addr, true, PeerScore::INITIAL);
-            let peer_id = peer.peer_id;
-            peer_list.add_or_update_peer(peer, true);
-            peer_id
-        };
+        let peer = peer_list_item(0x91, addr, true, PeerScore::INITIAL);
+        let peer_id = peer.peer_id;
+        peer_list.add_or_update_peer(peer.clone(), true);
 
         // Signing hashed the groups. Count only the admission that follows.
         reset_ingress_proof_group_hash_count();
@@ -4039,6 +4076,11 @@ mod proof_list_admission_order_tests {
                     .await
             }
             Arrival::Pull => handler.pull_and_process_block(block_hash, false).await,
+            Arrival::PeerPull => {
+                handler
+                    .pull_and_process_block_from_peer(block_hash, &(peer_id, peer))
+                    .await
+            }
         };
         (result, bodies.load(Ordering::SeqCst))
     }
@@ -4073,7 +4115,7 @@ mod proof_list_admission_order_tests {
                 ),
                 "push must reject the list before the body pull, got {result:?}"
             ),
-            Arrival::Pull => assert!(
+            Arrival::Pull | Arrival::PeerPull => assert!(
                 matches!(
                     result,
                     Err(GossipError::PeerNetwork(PeerNetworkError::FailedToRequestData(ref message)))
@@ -4092,7 +4134,8 @@ mod proof_list_admission_order_tests {
 
     #[rstest::rstest]
     #[case::push(Arrival::Push, WELL_FORMED_GROUPS)]
-    #[case::pull(Arrival::Pull, WELL_FORMED_GROUPS * 2)]
+    #[case::pull(Arrival::Pull, WELL_FORMED_GROUPS)]
+    #[case::peer_pull(Arrival::PeerPull, WELL_FORMED_GROUPS)]
     #[tokio::test(flavor = "current_thread")]
     async fn admitted_proof_list_is_hashed_and_the_body_is_requested(
         #[case] arrival: Arrival,
@@ -4172,10 +4215,13 @@ mod proof_list_admission_order_tests {
     #[rstest::rstest]
     #[case::exact_push(Arrival::Push, &[2_usize, 2], true)]
     #[case::exact_pull(Arrival::Pull, &[2_usize, 2], true)]
+    #[case::exact_peer_pull(Arrival::PeerPull, &[2_usize, 2], true)]
     #[case::group_over_push(Arrival::Push, &[3_usize], false)]
     #[case::group_over_pull(Arrival::Pull, &[3_usize], false)]
+    #[case::group_over_peer_pull(Arrival::PeerPull, &[3_usize], false)]
     #[case::total_over_push(Arrival::Push, &[2_usize, 2, 1], false)]
     #[case::total_over_pull(Arrival::Pull, &[2_usize, 2, 1], false)]
+    #[case::total_over_peer_pull(Arrival::PeerPull, &[2_usize, 2, 1], false)]
     #[tokio::test(flavor = "current_thread")]
     async fn proof_caps_bind_admission_before_any_group_is_hashed(
         #[case] arrival: Arrival,
@@ -4198,11 +4244,7 @@ mod proof_list_admission_order_tests {
         let (result, body_requests) = admit(&handler, &peer_list, header, arrival).await;
 
         if admitted {
-            let hashes = match arrival {
-                Arrival::Push => 2,
-                // Pull checks the header once when it arrives and once in handle_block_header.
-                Arrival::Pull => 4,
-            };
+            let hashes = u64::try_from(group_sizes.len()).expect("group count");
             assert_eq!(
                 ingress_proof_group_hash_count(),
                 hashes,
@@ -4231,6 +4273,14 @@ mod proof_list_admission_order_tests {
                         if message.contains("publish proofs")
                 ),
                 "pull must reject the list before the body pull, got {result:?}"
+            ),
+            Arrival::PeerPull => assert!(
+                matches!(
+                    result,
+                    Err(GossipError::PeerNetwork(PeerNetworkError::UnexpectedData(ref message)))
+                        if message.contains("publish proofs")
+                ),
+                "a peer pull must reject the list before the body pull, got {result:?}"
             ),
         }
         assert_eq!(ingress_proof_group_hash_count(), 0);
