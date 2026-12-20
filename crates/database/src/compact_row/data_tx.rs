@@ -71,7 +71,7 @@ pub(crate) fn decode_data_tx(bytes: &[u8]) -> RowResult<DecodedDataTx> {
         term_fee: reader.fee(layout)?,
         ledger_id: reader.u32_len(ledger_len, canonical)?,
         chain_id: reader.u64_len(chain_len, canonical)?,
-        signature: reader.sig(canonical)?,
+        signature: reader.sig()?,
         metadata_format: reader.u8_len(metadata_len, canonical)?,
         perm_fee: reader.opt_fee(perm_present, layout)?,
     };

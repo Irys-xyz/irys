@@ -304,11 +304,11 @@ fn compact_db_legacy_rows_decode_to_frozen_objects() {
     assert_legacy_cache(&rows, "cache_no_expiry", cache_row(None));
 
     assert!(
-        decode_proof_list(row(&rows, "flat_ingress_list"), Layout::Legacy, false).is_err(),
+        decode_proof_list(row(&rows, "flat_ingress_list"), Layout::Legacy).is_err(),
         "a flat proof list must not become an empty group"
     );
     assert_eq!(
-        decode_proof_list(row(&rows, "flat_ingress_empty"), Layout::Legacy, false).expect("empty"),
+        decode_proof_list(row(&rows, "flat_ingress_empty"), Layout::Legacy).expect("empty"),
         IngressProofsList(vec![])
     );
 }
@@ -419,7 +419,7 @@ fn compact_db_rejects_bad_selectors_and_broken_rows() {
     assert!(decode_data_tx(&tx).is_err());
 
     let empty_wide = [0x01_u8, 0x00, 0x01];
-    assert!(decode_proof_list(&empty_wide, Layout::New, true).is_err());
+    assert!(decode_proof_list(&empty_wide, Layout::New).is_err());
 }
 
 #[test]
@@ -449,10 +449,10 @@ fn compact_db_mixed_width_proof_group_round_trips() {
     let list = IngressProofsList(vec![vec![one_block_proof(), wide]]);
     let bytes = encode_proof_list(&list).expect("encode");
     assert_eq!(
-        decode_proof_list(&bytes, Layout::New, true).expect("decode"),
+        decode_proof_list(&bytes, Layout::New).expect("decode"),
         list
     );
-    let again = encode_proof_list(&decode_proof_list(&bytes, Layout::New, true).expect("decode"))
+    let again = encode_proof_list(&decode_proof_list(&bytes, Layout::New).expect("decode"))
         .expect("re-encode");
     assert_eq!(again, bytes);
 }
@@ -473,23 +473,82 @@ fn impossible_list_counts_that_fit_one_byte_are_rejected() {
     use super::io::Reader;
     use super::ledger::{decode_data_ledgers, decode_system_ledgers};
 
-    let groups = decode_proof_list(&[3, 0, 0, 0], Layout::Legacy, false).expect_err("groups");
+    let groups = decode_proof_list(&[3, 0, 0, 0], Layout::Legacy).expect_err("groups");
     assert_eq!(groups.reason, "list count");
 
     let mut proofs = vec![1_u8, 11, 2];
     proofs.extend(std::iter::repeat_n(0, 10));
-    let inner = decode_proof_list(&proofs, Layout::Legacy, false).expect_err("proofs");
+    let inner = decode_proof_list(&proofs, Layout::Legacy).expect_err("proofs");
     assert_eq!(inner.reason, "list count");
 
-    let new_groups = decode_proof_list(&[2, 0, 0, 0], Layout::New, false).expect_err("new groups");
+    let new_groups = decode_proof_list(&[2, 0, 0, 0], Layout::New).expect_err("new groups");
     assert_eq!(new_groups.reason, "proof count");
 
     let mut data = Reader::new(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let ledgers =
-        decode_data_ledgers(&mut data, Layout::Legacy, false, false).expect_err("ledgers");
+    let ledgers = decode_data_ledgers(&mut data, Layout::Legacy, false).expect_err("ledgers");
     assert_eq!(ledgers.reason, "list count");
 
     let mut system = Reader::new(&[4, 0, 0, 0, 0]);
     let rows = decode_system_ledgers(&mut system, Layout::Legacy).expect_err("system");
     assert_eq!(rows.reason, "list count");
+}
+
+/// `r = 0x11`, `s = 0x22`, both little-endian. The next byte is the parity.
+fn fixed_signature_parity_indexes(bytes: &[u8]) -> Vec<usize> {
+    let mut pattern = [0_u8; 64];
+    pattern[0] = 0x11;
+    pattern[32] = 0x22;
+    bytes
+        .windows(64)
+        .enumerate()
+        .filter(|(_, window)| *window == pattern)
+        .map(|(start, _)| start + 64)
+        .filter(|index| *index < bytes.len())
+        .collect()
+}
+
+fn legacy_row_error(name: &str, bytes: &[u8]) -> Option<&'static str> {
+    let error = match name {
+        "header_v1_ordinary" | "header_v1_proofs_one" => decode_block(bytes).err(),
+        "data_tx_perm_absent" => decode_data_tx(bytes).err(),
+        "commitment_v1_stake" | "commitment_v2_stake" => decode_commitment(bytes).err(),
+        other => panic!("unknown row {other}"),
+    };
+    error.map(|error| error.reason)
+}
+
+#[test]
+fn legacy_rows_reject_signature_parity_above_one() {
+    let rows = rows();
+    // Ordinary header: block signature, then one proof signature.
+    // Proof-only header: the block signature is zeros, so the match is the proof.
+    let cases = [
+        ("header_v1_ordinary", 2_usize),
+        ("header_v1_proofs_one", 1),
+        ("data_tx_perm_absent", 1),
+        ("commitment_v1_stake", 1),
+        ("commitment_v2_stake", 1),
+    ];
+    for (name, signatures) in cases {
+        let bytes = row(&rows, name);
+        let indexes = fixed_signature_parity_indexes(bytes);
+        assert_eq!(indexes.len(), signatures, "{name}");
+        for (nth, index) in indexes.into_iter().enumerate() {
+            let mut odd = bytes.to_vec();
+            odd[index] = 1;
+            assert!(
+                legacy_row_error(name, &odd).is_none(),
+                "{name} signature {nth} keeps parity 1"
+            );
+            for parity in [2_u8, 35] {
+                let mut broken = bytes.to_vec();
+                broken[index] = parity;
+                assert_eq!(
+                    legacy_row_error(name, &broken),
+                    Some("signature parity"),
+                    "{name} signature {nth} parity {parity}"
+                );
+            }
+        }
+    }
 }

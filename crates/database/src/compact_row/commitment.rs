@@ -88,7 +88,7 @@ pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
                     chain_id: reader.u64_len(chain_len, canonical)?,
                     fee: reader.u64_len(fee_len, canonical)?,
                     value: reader.word(value_len, selector.layout)?,
-                    signature: reader.sig(canonical)?,
+                    signature: reader.sig()?,
                 },
                 metadata: CommitmentTransactionMetadata::new(),
             })
@@ -104,7 +104,7 @@ pub(crate) fn decode_commitment(bytes: &[u8]) -> RowResult<DecodedCommitment> {
                     chain_id: reader.u64_len(chain_len, canonical)?,
                     fee: reader.u64_len(fee_len, canonical)?,
                     value: reader.word(value_len, selector.layout)?,
-                    signature: reader.sig(canonical)?,
+                    signature: reader.sig()?,
                 },
                 metadata: CommitmentTransactionMetadata::new(),
             })

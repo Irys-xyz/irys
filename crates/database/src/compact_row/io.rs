@@ -115,10 +115,10 @@ impl<'a> Reader<'a> {
         Ok(alloy_primitives::B256::from(self.array::<32>()?))
     }
 
-    pub(crate) fn sig(&mut self, strict: bool) -> RowResult<IrysSignature> {
+    pub(crate) fn sig(&mut self) -> RowResult<IrysSignature> {
         let bytes = self.take(65)?;
         let parity = bytes[64];
-        if strict && parity > 1 {
+        if parity > 1 {
             return err("signature parity");
         }
         let r = alloy_primitives::U256::from_le_slice(&bytes[0..32]);

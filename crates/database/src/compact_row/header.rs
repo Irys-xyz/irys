@@ -61,8 +61,7 @@ pub(crate) fn encode_block(header: &IrysBlockHeader) -> RowResult<Vec<u8>> {
 
 pub(crate) fn decode_block(bytes: &[u8]) -> RowResult<DecodedBlock> {
     let (selector, rest) = read_selector(bytes)?;
-    let strict_sig = selector.layout == Layout::New || selector.version == 2;
-    let (body, stored_hash, _) = decode_body(rest, selector.layout, strict_sig, false)?;
+    let (body, stored_hash, _) = decode_body(rest, selector.layout, false)?;
     let header = match selector.version {
         1 => IrysBlockHeader::V1(body),
         2 => IrysBlockHeader::V2(body),
@@ -81,7 +80,7 @@ pub(crate) fn legacy_header_has_ingress_proofs(bytes: &[u8]) -> RowResult<bool> 
     if selector.layout.is_new() || selector.version != 1 {
         return err("bad selector");
     }
-    let (_, _, has_proofs) = decode_body(rest, Layout::Legacy, false, true)?;
+    let (_, _, has_proofs) = decode_body(rest, Layout::Legacy, true)?;
     Ok(has_proofs)
 }
 
@@ -99,7 +98,6 @@ pub(crate) fn bind_block(decoded: DecodedBlock, key: H256) -> RowResult<IrysBloc
 fn decode_body(
     bytes: &[u8],
     layout: Layout,
-    strict_sig: bool,
     opaque_proofs: bool,
 ) -> RowResult<(IrysBlockHeaderV1, Option<H256>, bool)> {
     let mut reader = Reader::new(bytes);
@@ -119,7 +117,7 @@ fn decode_body(
     } else {
         Some(reader.hash()?)
     };
-    let signature = reader.sig(strict_sig)?;
+    let signature = reader.sig()?;
     let height = reader.u64_len(height_len, layout.is_new())?;
     let diff = reader.word(diff_len, layout)?;
     let cumulative_diff = reader.word(cumulative_len, layout)?;
@@ -136,8 +134,7 @@ fn decode_body(
     let miner_address = reader.addr()?;
     let timestamp = reader.timestamp_ms(timestamp_len, layout)?;
     let system_ledgers = decode_system_ledgers(&mut reader, layout)?;
-    let (data_ledgers, saw_proofs) =
-        decode_data_ledgers(&mut reader, layout, strict_sig, opaque_proofs)?;
+    let (data_ledgers, saw_proofs) = decode_data_ledgers(&mut reader, layout, opaque_proofs)?;
     let evm_block_hash = reader.b256()?;
     let vdf_limiter_info = decode_vdf(&mut reader, layout)?;
     let oracle_irys_price = reader.price(layout)?;
