@@ -597,10 +597,7 @@ fn ledger_ids(header: &IrysBlockHeader) -> Vec<u32> {
 /// and an epoch-boundary block. The proof cap is the separate capacity block.
 #[test_log::test(tokio::test)]
 async fn produced_headers_that_prevalidate_pass_admission() -> Result<()> {
-    let full_ids: Vec<u32> = DataLedger::ALL
-        .iter()
-        .map(|ledger| ledger.get_id())
-        .collect();
+    let full_ids: Vec<u32> = DataLedger::ALL.iter().map(DataLedger::get_id).collect();
     let pre_cascade_ids = vec![DataLedger::Publish.get_id(), DataLedger::Submit.get_id()];
 
     let full = PrevalidationTestContext::new().await?;

@@ -3268,14 +3268,23 @@ mod capacity_permit_tests {
         }
 
         fn wait(&self) {
-            let mut release = self.release.lock().unwrap_or_else(|err| err.into_inner());
+            let mut release = self
+                .release
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             while !*release {
-                release = self.cv.wait(release).unwrap_or_else(|err| err.into_inner());
+                release = self
+                    .cv
+                    .wait(release)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
 
         fn release(&self) {
-            *self.release.lock().unwrap_or_else(|err| err.into_inner()) = true;
+            *self
+                .release
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             self.cv.notify_all();
         }
     }

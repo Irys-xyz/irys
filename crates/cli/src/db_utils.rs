@@ -322,7 +322,7 @@ fn require_read_only_schemas(consensus: &DatabaseEnv, cache: &DatabaseEnv) -> ey
     match cache_version {
         Some(version) if version == current => {}
         Some(version) if version == v7 => {
-            cache.view_eyre(|tx| irys_database::migration::validate_v7_cache_rows(tx))?;
+            cache.view_eyre(irys_database::migration::validate_v7_cache_rows)?;
         }
         Some(version) if version > current => bail!(
             "Cache database schema version {version} is newer than this binary supports (version {current}). Use the newer binary or restore from backup."
