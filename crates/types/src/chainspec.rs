@@ -231,4 +231,122 @@ state_root = \"0x111111111111111111111111111111111111111111111111111111111111111
         assert_eq!(cfg.genesis_state_root(), Some(B256::repeat_byte(0x11)));
         assert!(cfg.alloc().is_none());
     }
+
+    /// Pin Alloy / Reth default EIP-1559 gas limit, base fee params, and EIP-7892
+    /// blob schedule so upstream upgrades cannot silently drift consensus parameters.
+    #[test]
+    fn pinned_upstream_chainspec_defaults() {
+        use alloy_eips::{
+            BlobScheduleBlobParams,
+            eip1559::{BaseFeeParams, ETHEREUM_BLOCK_GAS_LIMIT_30M},
+            eip7840::BlobParams,
+        };
+
+        assert_eq!(ETHEREUM_BLOCK_GAS_LIMIT_30M, 30_000_000);
+
+        let base_fee = BaseFeeParams::ethereum();
+        assert_eq!(base_fee.max_change_denominator, 8);
+        assert_eq!(base_fee.elasticity_multiplier, 2);
+
+        let blobs = BlobScheduleBlobParams::mainnet();
+        assert_eq!(
+            blobs.cancun,
+            BlobParams {
+                target_blob_count: 3,
+                max_blob_count: 6,
+                update_fraction: 3_338_477,
+                min_blob_fee: 1,
+                max_blobs_per_tx: 6,
+                blob_base_cost: 0,
+            }
+        );
+        assert_eq!(
+            blobs.prague,
+            BlobParams {
+                target_blob_count: 6,
+                max_blob_count: 9,
+                update_fraction: 5_007_716,
+                min_blob_fee: 1,
+                max_blobs_per_tx: 9,
+                blob_base_cost: 0,
+            }
+        );
+        assert_eq!(
+            blobs.osaka,
+            BlobParams {
+                target_blob_count: 6,
+                max_blob_count: 9,
+                update_fraction: 5_007_716,
+                min_blob_fee: 1,
+                max_blobs_per_tx: 6,
+                blob_base_cost: 8_192,
+            }
+        );
+        assert!(blobs.scheduled.is_empty());
+    }
+
+    /// Pin every consensus-relevant genesis header field and the exact genesis block hash
+    /// produced by `irys_chain_spec` (via Reth's `make_genesis_header`) for a fixed config.
+    #[test]
+    fn pinned_irys_chain_spec_genesis_header_and_hash() {
+        use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
+        use alloy_primitives::{Address, B64, Bloom, Bytes, U256, b256};
+
+        let consensus = ConsensusConfig::testing();
+        let reth_cfg = IrysRethConfig {
+            gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+            genesis_evm_state: GenesisEvmState::Alloc(BTreeMap::new()),
+        };
+        let spec = irys_chain_spec(1270, &reth_cfg, &consensus.hardforks, 0).unwrap();
+        let header = spec.genesis_header.header();
+
+        assert_eq!(header.parent_hash, B256::ZERO);
+        assert_eq!(
+            header.ommers_hash,
+            b256!("0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347")
+        );
+        assert_eq!(header.beneficiary, Address::ZERO);
+        assert_eq!(
+            header.state_root,
+            b256!("0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421")
+        );
+        assert_eq!(
+            header.transactions_root,
+            b256!("0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421")
+        );
+        assert_eq!(
+            header.receipts_root,
+            b256!("0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421")
+        );
+        assert_eq!(header.logs_bloom, Bloom::ZERO);
+        assert_eq!(header.difficulty, U256::ZERO);
+        assert_eq!(header.number, 0);
+        assert_eq!(header.gas_limit, 30_000_000);
+        assert_eq!(header.gas_used, 0);
+        assert_eq!(header.timestamp, 0);
+        assert_eq!(header.extra_data, Bytes::new());
+        assert_eq!(header.mix_hash, B256::ZERO);
+        assert_eq!(header.nonce, B64::ZERO);
+        assert_eq!(header.base_fee_per_gas, Some(1_000_000_000));
+        assert_eq!(
+            header.withdrawals_root,
+            Some(b256!(
+                "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"
+            ))
+        );
+        assert_eq!(header.blob_gas_used, Some(0));
+        assert_eq!(header.excess_blob_gas, Some(0));
+        assert_eq!(header.parent_beacon_block_root, Some(B256::ZERO));
+        assert_eq!(
+            header.requests_hash,
+            Some(b256!(
+                "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            ))
+        );
+
+        assert_eq!(
+            spec.genesis_hash(),
+            b256!("0x053651de1bc19978a3cbb4d999a67e40c667942f9bacd899d30b77120013f5ca")
+        );
+    }
 }

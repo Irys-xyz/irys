@@ -2092,5 +2092,273 @@ mod tests {
                 no_withdrawals.result.map(|_| ())
             );
         }
+
+        /// Golden block execution test: executes a deterministic regular EIP-1559 contract
+        /// call (storage write + log) together with a deterministic shadow tx (`BlockReward`
+        /// and `Stake` with priority fee) and pins the exact `state_root`, `receipts_root`,
+        /// `gas_used`, `blob_gas_used`, and logs. Any Revm gas schedule, opcode, or state
+        /// commitment drift fails CI immediately.
+        #[test]
+        fn pinned_golden_block_execution_regular_and_shadow_tx() {
+            use crate::shadow_tx::{BalanceDecrement, BlockRewardIncrement, TransactionPacket};
+
+            let signer = PrivateKeySigner::from_bytes(&b256!(
+                "0x0101010101010101010101010101010101010101010101010101010101010101"
+            ))
+            .unwrap();
+            let beneficiary = Address::repeat_byte(0xBE);
+            let contract_addr = Address::repeat_byte(0xC0);
+            let staker_addr = Address::repeat_byte(0x57);
+
+            // Contract: `PUSH1 0x42, PUSH0, SSTORE, PUSH0, PUSH0, LOG0, STOP`
+            // Writes 0x42 to slot 0 and emits an empty log.
+            let contract_code: [u8; 8] = [0x60, 0x42, 0x5f, 0x55, 0x5f, 0x5f, 0xa0, 0x00];
+
+            let regular_tx = signed_call(&signer, contract_addr, Bytes::new());
+
+            let reward_shadow_tx = {
+                let mut tx = ShadowTransaction::new_v1(
+                    TransactionPacket::BlockReward(BlockRewardIncrement {
+                        amount: U256::from(1_000_000),
+                    }),
+                    FixedBytes::repeat_byte(0x11),
+                )
+                .compose(CHAIN_ID, 0);
+                let sig = signer.sign_transaction_sync(&mut tx).unwrap();
+                TransactionSigned::Eip1559(tx.into_signed(sig))
+                    .try_into_recovered()
+                    .unwrap()
+            };
+
+            let stake_shadow_tx = {
+                let mut tx = ShadowTransaction::new_v1(
+                    TransactionPacket::Stake(BalanceDecrement {
+                        amount: U256::from(5_000),
+                        target: staker_addr,
+                        irys_ref: FixedBytes::repeat_byte(0x22),
+                    }),
+                    FixedBytes::repeat_byte(0x11),
+                )
+                .compose(CHAIN_ID, 250);
+                let sig = signer.sign_transaction_sync(&mut tx).unwrap();
+                TransactionSigned::Eip1559(tx.into_signed(sig))
+                    .try_into_recovered()
+                    .unwrap()
+            };
+
+            let initial_accounts = vec![
+                (
+                    signer.address(),
+                    AccountInfo {
+                        balance: U256::from(10_u128.pow(20)),
+                        ..Default::default()
+                    },
+                ),
+                (contract_addr, contract(&contract_code)),
+                (
+                    staker_addr,
+                    AccountInfo {
+                        balance: U256::from(100_000),
+                        ..Default::default()
+                    },
+                ),
+            ];
+
+            let mut cache = CacheDB::new(revm::database_interface::EmptyDB::default());
+            for (address, info) in &initial_accounts {
+                cache.insert_account_info(*address, info.clone());
+            }
+            let mut state = State::builder()
+                .with_database(cache)
+                .with_bundle_update()
+                .build();
+
+            let factory = IrysBlockExecutorFactory::new(
+                RethReceiptBuilder::default(),
+                prague_chain_spec(),
+                IrysEvmFactory::new(),
+            );
+            let mut cfg_env = CfgEnv::new_with_spec(SpecId::PRAGUE);
+            cfg_env.chain_id = CHAIN_ID;
+            let block_env = BlockEnv {
+                number: U256::from(1),
+                beneficiary,
+                timestamp: U256::from(1_700_000_000),
+                gas_limit: 30_000_000,
+                basefee: 1_000_000_000,
+                ..Default::default()
+            };
+            let evm = factory
+                .evm_factory()
+                .create_evm(&mut state, EvmEnv { cfg_env, block_env });
+            let ctx = EthBlockExecutionCtx {
+                parent_hash: B256::repeat_byte(0x11),
+                parent_beacon_block_root: Some(B256::ZERO),
+                ommers: &[],
+                withdrawals: Some(Cow::Owned(Withdrawals::default())),
+                extra_data: Bytes::new(),
+                tx_count_hint: Some(3),
+            };
+            let mut executor = factory.create_executor(evm, ctx);
+            executor.apply_pre_execution_changes().unwrap();
+            executor.execute_transaction(&reward_shadow_tx).unwrap();
+            executor.execute_transaction(&stake_shadow_tx).unwrap();
+            executor.execute_transaction(&regular_tx).unwrap();
+            let (_evm, result) = executor.finish().unwrap();
+
+            state.merge_transitions(BundleRetention::Reverts);
+            let bundle = state.take_bundle();
+            let actual_state_root = state_root(&initial_accounts, &bundle);
+            let actual_receipts_root = Receipt::calculate_receipt_root_no_memo(&result.receipts);
+
+            assert_eq!(result.receipts.len(), 3);
+            assert!(result.receipts.iter().all(|r| r.success));
+            assert!(result.requests.is_empty());
+            assert_eq!(result.blob_gas_used, 0);
+            assert_eq!(
+                storage_value(&bundle, contract_addr, U256::ZERO),
+                U256::from(0x42)
+            );
+            assert_eq!(
+                bundle.state[&staker_addr].info.as_ref().unwrap().balance,
+                U256::from(100_000 - 5_000 - 250)
+            );
+            assert_eq!(
+                bundle.state[&beneficiary].info.as_ref().unwrap().balance,
+                U256::from(1_000_000 + 250)
+            );
+
+            assert_eq!(
+                (result.gas_used, actual_state_root, actual_receipts_root),
+                (
+                    43_484,
+                    alloy_primitives::b256!(
+                        "0xbd28700cf8b136200fe576bea916e632a41a98577fc82666e954a39a05e2e318"
+                    ),
+                    alloy_primitives::b256!(
+                        "0x6acc628ee5404b60320f3ff43cb250fa3acce8edf24f2310eb9edf3319c48b57"
+                    ),
+                )
+            );
+        }
+    }
+
+    mod consensus_defaults {
+        use super::*;
+        use alloy_primitives::address;
+        use irys_types::chainspec::irys_chain_spec;
+        use irys_types::config::consensus::{ConsensusConfig, GenesisEvmState, IrysRethConfig};
+        use std::collections::BTreeMap;
+
+        fn test_irys_evm_config() -> (Arc<ChainSpec>, IrysEvmConfig) {
+            let consensus = ConsensusConfig::testing();
+            let reth_cfg = IrysRethConfig {
+                gas_limit: 30_000_000,
+                genesis_evm_state: GenesisEvmState::Alloc(BTreeMap::new()),
+            };
+            let spec = irys_chain_spec(1270, &reth_cfg, &consensus.hardforks, 0).unwrap();
+            let evm_config = IrysEvmConfig {
+                inner: EthEvmConfig::new(spec.clone()),
+                assembler: IrysBlockAssembler::new(spec.clone()),
+                executor_factory: IrysBlockExecutorFactory::new(
+                    RethReceiptBuilder::default(),
+                    spec.clone(),
+                    IrysEvmFactory::new(),
+                ),
+            };
+            (spec, evm_config)
+        }
+
+        /// Pin all consensus-relevant `CfgEnv` and `BlockEnv` fields produced by
+        /// `IrysEvmConfig::evm_env` and `IrysEvmConfig::next_evm_env`.
+        #[test]
+        fn pinned_evm_env_and_next_evm_env_fields() {
+            let (spec, evm_config) = test_irys_evm_config();
+            let genesis_header = spec.genesis_header.header();
+
+            let evm_env = evm_config.evm_env(genesis_header).unwrap();
+            assert_eq!(evm_env.cfg_env.spec, SpecId::PRAGUE);
+            assert_eq!(evm_env.cfg_env.chain_id, 1270);
+            assert!(evm_env.cfg_env.tx_chain_id_check);
+            assert_eq!(evm_env.cfg_env.limit_contract_code_size, None);
+            assert_eq!(evm_env.cfg_env.limit_contract_initcode_size, None);
+            assert!(!evm_env.cfg_env.disable_nonce_check);
+            assert_eq!(evm_env.cfg_env.max_blobs_per_tx, Some(9));
+            assert_eq!(evm_env.cfg_env.tx_gas_limit_cap, None);
+            assert_eq!(evm_env.cfg_env.memory_limit, (1_u64 << 32) - 1);
+            assert_eq!(
+                evm_env.block_env.blob_excess_gas_and_price,
+                Some(revm::context_interface::block::BlobExcessGasAndPrice::new(
+                    0, 5_007_716
+                ))
+            );
+            assert_eq!(evm_env.block_env.gas_limit, 30_000_000);
+            assert_eq!(evm_env.block_env.basefee, 1_000_000_000);
+
+            let attrs = NextBlockEnvAttributes {
+                timestamp: 12,
+                suggested_fee_recipient: Address::repeat_byte(0xAA),
+                prev_randao: B256::repeat_byte(0xBB),
+                gas_limit: 30_000_000,
+                parent_beacon_block_root: Some(B256::ZERO),
+                withdrawals: None,
+                extra_data: Bytes::new(),
+            };
+            let next_env = evm_config.next_evm_env(genesis_header, &attrs).unwrap();
+            assert_eq!(next_env.cfg_env.spec, SpecId::PRAGUE);
+            assert_eq!(next_env.cfg_env.chain_id, 1270);
+            assert!(next_env.cfg_env.tx_chain_id_check);
+            assert_eq!(next_env.cfg_env.limit_contract_code_size, None);
+            assert_eq!(next_env.cfg_env.limit_contract_initcode_size, None);
+            assert!(!next_env.cfg_env.disable_nonce_check);
+            assert_eq!(next_env.cfg_env.max_blobs_per_tx, Some(9));
+            assert_eq!(next_env.cfg_env.tx_gas_limit_cap, None);
+            assert_eq!(next_env.cfg_env.memory_limit, (1_u64 << 32) - 1);
+            assert_eq!(next_env.block_env.number, U256::from(1));
+            assert_eq!(next_env.block_env.beneficiary, Address::repeat_byte(0xAA));
+            assert_eq!(next_env.block_env.timestamp, U256::from(12));
+            assert_eq!(next_env.block_env.gas_limit, 30_000_000);
+            assert_eq!(next_env.block_env.basefee, 875_000_000);
+            assert_eq!(next_env.block_env.prevrandao, Some(B256::repeat_byte(0xBB)));
+            assert_eq!(
+                next_env.block_env.blob_excess_gas_and_price,
+                Some(revm::context_interface::block::BlobExcessGasAndPrice::new(
+                    0, 5_007_716
+                ))
+            );
+        }
+
+        /// Pin the exact sorted set of active precompile addresses created by
+        /// `IrysEvmFactory::create_evm` under the Prague spec.
+        #[test]
+        fn pinned_active_precompile_addresses() {
+            let (spec, evm_config) = test_irys_evm_config();
+            let evm_env = evm_config.evm_env(spec.genesis_header.header()).unwrap();
+            let evm = IrysEvmFactory::new().create_evm(EmptyDB::default(), evm_env);
+
+            let mut addrs: Vec<Address> = evm.precompiles().addresses().copied().collect();
+            addrs.sort();
+
+            let expected = vec![
+                address!("0000000000000000000000000000000000000001"), // ecRecover
+                address!("0000000000000000000000000000000000000002"), // SHA2-256
+                address!("0000000000000000000000000000000000000003"), // RIPEMD-160
+                address!("0000000000000000000000000000000000000004"), // identity
+                address!("0000000000000000000000000000000000000005"), // modexp
+                address!("0000000000000000000000000000000000000006"), // ecAdd
+                address!("0000000000000000000000000000000000000007"), // ecMul
+                address!("0000000000000000000000000000000000000008"), // ecPairing
+                address!("0000000000000000000000000000000000000009"), // blake2f
+                address!("000000000000000000000000000000000000000a"), // kzg point evaluation
+                address!("000000000000000000000000000000000000000b"), // BLS12_G1ADD
+                address!("000000000000000000000000000000000000000c"), // BLS12_G1MSM
+                address!("000000000000000000000000000000000000000d"), // BLS12_G2ADD
+                address!("000000000000000000000000000000000000000e"), // BLS12_G2MSM
+                address!("000000000000000000000000000000000000000f"), // BLS12_PAIRING_CHECK
+                address!("0000000000000000000000000000000000000010"), // BLS12_MAP_FP_TO_G1
+                address!("0000000000000000000000000000000000000011"), // BLS12_MAP_FP2_TO_G2
+            ];
+            assert_eq!(addrs, expected);
+        }
     }
 }
