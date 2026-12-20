@@ -29,18 +29,18 @@ pub fn load_db() -> (DatabaseEnv, DatabaseEnv) {
     (consensus, cache)
 }
 
+fn debug_open_arguments() -> DatabaseArguments {
+    DatabaseArguments::new(default_client_version())
+        .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
+        .with_log_level(None)
+        .with_exclusive(Some(false))
+}
+
 fn open_ro(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
     use eyre::WrapErr as _;
 
-    DatabaseEnv::open(
-        path,
-        DatabaseEnvKind::RO,
-        DatabaseArguments::new(default_client_version())
-            .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
-            .with_log_level(None)
-            .with_exclusive(Some(false)),
-    )
-    .wrap_err_with(|| format!("open read-only database at {}", path.display()))
+    DatabaseEnv::open(path, DatabaseEnvKind::RO, debug_open_arguments())
+        .wrap_err_with(|| format!("open read-only database at {}", path.display()))
 }
 
 fn open_debug_consensus(path: &std::path::Path) -> eyre::Result<DatabaseEnv> {
@@ -273,16 +273,21 @@ mod tests {
             limited_scan.is_err(),
             "a short read limit must stop a delayed cache scan"
         );
-        drop(limited);
 
         irys_database::migration::set_full_scan_delay_for_test(
             TIMEOUT + Duration::from_millis(300),
         );
         let started = Instant::now();
-        super::open_debug_cache(&cache_path).expect("the debug cache open keeps the delayed scan");
+        irys_database::migration::scan_v7_cache_rows(&limited)
+            .expect("the production scan disables the short read limit");
         assert!(
             started.elapsed() >= TIMEOUT,
-            "the debug scan must run the delayed read"
+            "the production scan must run the delayed read on the limited env"
+        );
+
+        assert!(
+            format!("{:?}", super::debug_open_arguments()).contains("Unbounded"),
+            "the debug open must not set a read duration"
         );
     }
 
