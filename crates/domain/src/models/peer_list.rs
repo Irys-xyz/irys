@@ -936,10 +936,12 @@ impl PeerListDataInner {
         let mining_addr = peer.mining_address;
 
         // A first insert is not a score change. Rescan only when a row that
-        // was already cached crosses the activity threshold.
-        let was_present = self.persistent_peers_cache.contains_key(&peer_id)
+        // was already cached crosses the activity threshold. A regenerated
+        // id has no row yet. The row that shares its gossip socket is that
+        // peer. Read its activity before the update replaces the score.
+        let mut was_present = self.persistent_peers_cache.contains_key(&peer_id)
             || self.unstaked_peer_purgatory.contains(&peer_id);
-        let was_active = self
+        let mut was_active = self
             .persistent_peers_cache
             .get(&peer_id)
             .map(PeerListItem::is_active)
@@ -949,6 +951,21 @@ impl PeerListDataInner {
                     .map(PeerListItem::is_active)
             })
             .unwrap_or(false);
+        if !was_present
+            && let Some(old_id) = self.find_peer_id_sharing_gossip(peer.address.gossip, peer_id)
+            && let Some(prior_active) = self
+                .persistent_peers_cache
+                .get(&old_id)
+                .map(PeerListItem::is_active)
+                .or_else(|| {
+                    self.unstaked_peer_purgatory
+                        .peek(&old_id)
+                        .map(PeerListItem::is_active)
+                })
+        {
+            was_present = true;
+            was_active = prior_active;
+        }
 
         let is_updated = self.add_or_update_peer_internal(peer.clone(), is_staked);
         self.apply_pending_handshake(peer.address.api);
@@ -3789,6 +3806,54 @@ mod tests {
             mining_lookup(&peer_list, mining),
             Some(b_id),
             "a handshake that makes one peer active must select that peer"
+        );
+    }
+
+    /// B reconnects on its own gossip socket with a new peer id. The migrated
+    /// row was below the active threshold. The handshake score makes B the
+    /// only active peer, so the lookup must leave A.
+    #[test]
+    fn regenerated_peer_id_on_the_same_socket_reselects_the_mining_lookup() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining, a_id, mut a) = create_test_peer(1);
+        let (_, b_id, mut b) = create_test_peer(2);
+        b.mining_address = mining;
+        a.last_seen = 3_000;
+        b.last_seen = 1_000;
+        let below = PeerScore::new(PeerScore::ACTIVE_THRESHOLD - 1);
+        a.reputation_score = below;
+        b.reputation_score = below;
+        assert_ne!(
+            a.address.gossip, b.address.gossip,
+            "the sockets must be distinct before the id changes"
+        );
+        peer_list.add_or_update_peer(b.clone(), true);
+        peer_list.add_or_update_peer(a, true);
+        assert_eq!(mining_lookup(&peer_list, mining), Some(a_id));
+
+        let new_id = IrysPeerId::from([0xB7; 20]);
+        let gossip = b.address.gossip;
+        b.peer_id = new_id;
+        b.reputation_score = PeerScore::new(PeerScore::INITIAL);
+        b.last_seen = 4_000;
+        peer_list.add_or_update_peer(b, true);
+
+        assert_eq!(
+            peer_list
+                .peer_by_id(&new_id)
+                .map(|peer| peer.address.gossip),
+            Some(gossip),
+            "the new id keeps the socket the old row used"
+        );
+        assert!(
+            peer_list.peer_by_id(&b_id).is_none(),
+            "the id the socket left behind is gone"
+        );
+        assert_eq!(
+            mining_lookup(&peer_list, mining),
+            Some(new_id),
+            "the migrated peer is the only active row and must own the lookup"
         );
     }
 
