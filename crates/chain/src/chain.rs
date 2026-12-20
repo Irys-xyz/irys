@@ -3041,6 +3041,14 @@ fn init_reth_db(
 
 #[tracing::instrument(level = "trace", skip_all)]
 fn init_irys_db(node_config: &NodeConfig) -> Result<DatabaseProvider, eyre::Error> {
+    // Existing stores are checked before either environment is created.
+    // A missing database file must not become a directory.
+    irys_database::migration::preflight_existing_store_pair(
+        &node_config.irys_consensus_data_dir(),
+        &node_config.irys_cache_data_dir(),
+        irys_database::consensus_db_args(&node_config.database)?,
+        irys_database::cache_db_args(&node_config.database)?,
+    )?;
     let consensus = open_or_create_irys_consensus_data_db_with_args(
         node_config.irys_consensus_data_dir(),
         // Args (incl. the test geometry cap) derived from the node's DatabaseConfig.
@@ -3409,6 +3417,49 @@ mod tests {
         assert!(
             !cache_dir.exists(),
             "refusing a V5 store with a legacy proof must not create the cache dir"
+        );
+    }
+
+    #[test]
+    fn bad_v7_cache_without_consensus_does_not_create_the_consensus_dir() {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::mdbx::DatabaseArguments;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::{CacheTables, CachedDataRoots};
+        use irys_database::{IrysDatabaseArgs as _, open_or_create_db};
+        use irys_testing_utils::utils::TempDirBuilder;
+        use irys_types::{DataCommitment, DatabaseVersion, H256};
+
+        let dir = TempDirBuilder::new().build();
+        let mut config = NodeConfig::testing();
+        config.base_directory = dir.path().to_path_buf();
+        let consensus_dir = config.irys_consensus_data_dir();
+        let cache_dir = config.irys_cache_data_dir();
+        assert!(!consensus_dir.exists());
+        let cache = open_or_create_db(
+            &cache_dir,
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open cache");
+        cache
+            .update_eyre(|tx| {
+                irys_database::set_cache_database_schema_version(tx, DatabaseVersion::V7)?;
+                tx.put::<RawTable<CachedDataRoots>>(
+                    RawKey::new(DataCommitment(H256::repeat_byte(0x61))),
+                    RawValue::from_vec(vec![0, 0x80]),
+                )?;
+                Ok(())
+            })
+            .expect("seed a tagged V7 cache row");
+        drop(cache);
+
+        let err = super::init_irys_db(&config).expect_err("a bad V7 cache must be refused");
+        assert!(err.to_string().contains("CachedDataRoots"), "{err}");
+        assert!(
+            !consensus_dir.exists(),
+            "refusing the cache must not create the consensus directory"
         );
     }
 

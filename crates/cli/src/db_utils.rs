@@ -251,6 +251,13 @@ pub(crate) fn open_irys_db(
         DatabaseEnvKind::RW => {
             // Honor the full database config (sync mode AND geometry_max_size),
             // same as the node path in chain.rs — not just the sync mode.
+            // Check stores that already exist before either writable open.
+            irys_database::migration::preflight_existing_store_pair(
+                &db_path,
+                &cache_path,
+                irys_database::consensus_db_args(&config.database)?,
+                irys_database::cache_db_args(&config.database)?,
+            )?;
             let db = open_or_create_irys_consensus_data_db_with_args(
                 &db_path,
                 irys_database::consensus_db_args(&config.database)?,

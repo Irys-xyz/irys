@@ -988,6 +988,12 @@ fn migrate_consensus(path: &Path) -> eyre::Result<()> {
     // Before either environment is opened for write. A newer cache must not
     // be created, or hide a store this binary cannot read.
     refuse_unbootable_consensus_copy(path)?;
+    irys_database::migration::preflight_existing_store_pair(
+        path,
+        &cache_path,
+        DatabaseArguments::irys_default(DbSyncMode::Durable)?.with_exclusive(Some(true)),
+        DatabaseArguments::irys_cache(DbSyncMode::Durable)?.with_exclusive(Some(true)),
+    )?;
     let cache = open_or_create_db(
         &cache_path,
         CacheTables::ALL,
