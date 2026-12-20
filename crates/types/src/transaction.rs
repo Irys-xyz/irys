@@ -275,10 +275,9 @@ impl Versioned for DataTransactionHeaderV1 {
 )]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[rlp(trailing)]
-/// Stores deserialized fields from a JSON formatted Irys transaction header.
-/// will decode from strings or numeric literals for u64 fields, due to JS's max safe int being 2^53-1 instead of 2^64
-/// We include the Irys prefix to differentiate from EVM transactions.
-/// NOTE: be CAREFUL with using serde(default) it should ONLY be for `Option`al fields.
+/// JSON form of a data transaction header.
+/// `u64` fields decode from a string or a number, because JS cannot hold every `u64`.
+/// `serde(default)` is only for optional fields.
 #[serde(rename_all = "camelCase")]
 pub struct DataTransactionHeaderV1 {
     /// A 256-bit hash of the transaction signature.
@@ -287,48 +286,40 @@ pub struct DataTransactionHeaderV1 {
     // NOTE: both rlp skip AND rlp default must be present in order for field skipping to work
     pub id: H256,
 
-    /// block_hash of a recent (last 50) blocks or the a recent transaction id
-    /// from the signer. Multiple transactions can share the same anchor.
+    /// Hash of a recent ancestor of the block that first includes the
+    /// transaction, inside `tx_anchor_expiry_depth`. A transaction id is not an
+    /// anchor. Several transactions may share one anchor.
     pub anchor: H256,
 
-    /// The ecdsa/secp256k1 public key of the transaction signer
-    // #[serde(with = "address_base58_stringify")]
+    /// Signer address, 20 bytes.
     pub signer: IrysAddress,
 
-    /// The merkle root of the transactions data chunks
-    // #[serde(default, with = "address_base58_stringify")]
+    /// Merkle root of the transaction data chunks.
     pub data_root: DataRoot,
 
     /// Size of the transaction data in bytes
     #[serde(with = "string_u64")]
     pub data_size: u64,
 
-    /// Size of the prefix (tags/schema section) in bytes — the number of leading data
-    /// bytes that `prefix_hash` commits to.
-    ///
-    /// NOTE: the network does NOT validate `prefix_size` (or `prefix_hash`) against the
-    /// transaction's data; both are committed into the ledger `tx_root` for an off-chain
-    /// indexer that holds the data to validate. See `prefix_hash` below.
+    /// How many leading data bytes the signer claims `prefix_hash` covers.
+    /// Signed. The node rejects `prefix_size > data_size`. It does not check the
+    /// hash against the bytes. This field is not a `tx_root` input: changing only
+    /// `prefix_size` leaves that root unchanged.
     #[serde(with = "string_u64")]
     pub prefix_size: u64,
 
-    /// `SHA-256(first prefix_size bytes of the transaction data)` (bare SHA-256,
-    /// no length suffix). Signed and folded into the ledger `tx_root` so that an indexer
-    /// holding only the block-signature-sealed `tx_root` can reconstruct the
-    /// `(data_root, prefix_hash)` pair without verifying each tx's signature.
-    /// Signed automatically as a normal (non-`#[rlp(skip)]`) field.
-    ///
-    /// NOTE: the network does NOT validate `prefix_hash` (or `prefix_size`) against the
-    /// transaction's data — the protocol never checks
-    /// `prefix_hash == SHA-256(data[..prefix_size])`. The committed value is signer-asserted;
-    /// validating it against the actual prefix bytes is the responsibility of an off-chain
-    /// indexer that holds the data.
+    /// Signer-asserted SHA-256 of the first `prefix_size` data bytes. Signed, and
+    /// folded into the ledger `tx_root` with `data_root`. The node does not check
+    /// the digest against the data. The transaction builder leaves the zero hash
+    /// when it sets no prefix. Rebuilding `tx_root` needs each pair and each
+    /// `data_size`.
     pub prefix_hash: H256,
 
     /// Funds the storage of the transaction data during the storage term (protocol-enforced cost)
     pub term_fee: BoundedFee,
 
-    /// Destination ledger for the transaction, default is 0 - Permanent Ledger
+    /// Destination ledger id. JSON requires this field. The constructor default
+    /// is the Publish ledger (`0`).
     pub ledger_id: u32,
 
     /// EVM chain ID - used to prevent cross-chain replays
@@ -340,13 +331,14 @@ pub struct DataTransactionHeaderV1 {
     #[rlp(default)]
     pub signature: IrysSignature,
 
-    #[serde(default)]
-    /// WARNING: None == Some(0) for RLP!!
-    /// TODO: make an enum
-    /// 0 = no/custom format (ignored by normal indexers)
+    /// Signed format byte. `0` means indexers ignore the metadata.
+    /// JSON requires this field. `0` is a value, not an omitted field.
     pub metadata_format: u8,
 
-    /// Funds the storage of the transaction for the next 200+ years (protocol-enforced cost)
+    /// Publish permanent-storage fee: base cost for `safe_minimum_number_of_years`
+    /// at the configured Publish replica count, with the annual `decay_rate`, plus
+    /// the ingress-proof reward pool. Absent on a term-only ledger. A present fee
+    /// there is rejected.
     #[serde(default)]
     pub perm_fee: Option<BoundedFee>,
 }
@@ -365,26 +357,16 @@ impl PartialOrd for DataTransactionHeaderV1 {
 }
 
 impl DataTransactionHeaderV1 {
-    /// RLP Encoding of Transactions for Signing
+    /// Versioned RLP preimage. The first list item is version 1, the same bytes
+    /// [`DataTransactionHeader`] encodes for its signature. `id` and `signature`
+    /// are omitted. A `perm_fee` of `None` is omitted.
     ///
-    /// When RLP encoding a transaction for signing, an extra byte is included
-    /// for the transaction type. This serves to simplify future parsing and
-    /// decoding of RLP-encoded headers.
-    ///
-    /// When signing a transaction, the prehash is formed by RLP encoding the
-    /// transaction's header fields. It's important to note that the prehash
-    ///
-    /// **excludes** certain fields:
-    ///
-    /// - **Transaction ID**: This is excluded from the prehash.
-    /// - **Signature fields**: These are not part of the prehash.
-    /// - **Optional fields**: Any optional fields that are `Option::None` are
-    ///                        also excluded from the prehash.
-    ///
-    /// This method ensures that the transaction signature reflects only the
-    /// essential data needed for validation and security purposes.
+    /// Callers that do not have [`Signable`] in scope still reach this method
+    /// through [`Deref`]. It must not return the unversioned inner list.
     pub fn encode_for_signing(&self, out: &mut dyn alloy_rlp::BufMut) {
-        self.encode(out)
+        let mut inner = Vec::new();
+        self.encode(&mut inner);
+        encode_rlp_version(inner, Self::VERSION, out);
     }
 }
 
@@ -884,6 +866,23 @@ mod test_helpers {
     }
 }
 
+/// `Signable` is not imported. Calls here must still return the versioned
+/// preimage. A deref to the inner helper must not drop the version item.
+#[cfg(test)]
+mod signing_preimage_without_signable_trait {
+    pub(super) fn header_bytes(header: &super::DataTransactionHeader) -> Vec<u8> {
+        let mut buf = Vec::new();
+        header.encode_for_signing(&mut buf);
+        buf
+    }
+
+    pub(super) fn inner_bytes(header: &super::DataTransactionHeaderV1) -> Vec<u8> {
+        let mut buf = Vec::new();
+        header.encode_for_signing(&mut buf);
+        buf
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1115,6 +1114,78 @@ mod tests {
         assert!(rest.is_empty(), "the whole buffer should be consumed");
     }
 
+    /// `termFee` and `permFee` reject an empty string. `"0"` still parses.
+    #[test]
+    fn empty_fee_strings_are_rejected() {
+        let config = ConsensusConfig::testing();
+        let header = mock_header(&config);
+        let json = serde_json::to_value(&header).unwrap();
+
+        for key in ["termFee", "permFee"] {
+            let mut zero = json.clone();
+            zero[key] = serde_json::json!("0");
+            let parsed: DataTransactionHeader =
+                serde_json::from_value(zero).expect("explicit zero fee parses");
+            if key == "termFee" {
+                assert_eq!(parsed.term_fee, BoundedFee::zero());
+            } else {
+                assert_eq!(parsed.perm_fee, Some(BoundedFee::zero()));
+            }
+
+            let mut blank = json.clone();
+            blank[key] = serde_json::json!("");
+            let err = serde_json::from_value::<DataTransactionHeader>(blank)
+                .expect_err("empty fee string must not become zero");
+            assert!(
+                err.to_string().contains("empty"),
+                "error should say the fee string is empty, got {err}"
+            );
+        }
+    }
+
+    /// Repeated keys are rejected on the raw JSON text. A later value must not
+    /// hide an earlier one. `version` and a signed field (`termFee`) both count.
+    #[test]
+    fn duplicate_json_keys_are_rejected() {
+        let config = ConsensusConfig::testing();
+        let header = mock_header(&config);
+        let json = serde_json::to_string(&header).unwrap();
+        serde_json::from_str::<DataTransactionHeader>(&json).expect("base header parses");
+
+        for key in ["version", "termFee"] {
+            let duplicated = duplicate_json_field(&json, key);
+            let err = serde_json::from_str::<DataTransactionHeader>(&duplicated)
+                .expect_err("duplicate key must be an error");
+            assert!(
+                err.to_string().contains("duplicate"),
+                "error should name the duplicate, got {err} from {duplicated}"
+            );
+        }
+    }
+
+    /// `metadataFormat` is a signed byte. Omitting it must not become 0.
+    /// An explicit 0 is a real value and still parses.
+    #[test]
+    fn omitted_metadata_format_is_an_error_and_explicit_zero_parses() {
+        let config = ConsensusConfig::testing();
+        let mut header = mock_header(&config);
+        let DataTransactionHeader::V1(inner) = &mut header;
+        inner.tx.metadata_format = 0;
+
+        let mut json = serde_json::to_value(&header).unwrap();
+        assert_eq!(json["metadataFormat"], 0);
+        let parsed: DataTransactionHeader = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(parsed.metadata_format, 0);
+
+        json.as_object_mut().unwrap().remove("metadataFormat");
+        let err = serde_json::from_value::<DataTransactionHeader>(json)
+            .expect_err("omitted metadataFormat must not default to 0");
+        assert!(
+            err.to_string().contains("metadataFormat"),
+            "error should name metadataFormat, got {err}"
+        );
+    }
+
     #[test]
     fn test_irys_transaction_header_serde() {
         // Create a sample DataTransactionHeader
@@ -1154,6 +1225,44 @@ mod tests {
 
         // Ensure the deserialized tx matches the original
         assert_eq!(original_tx, deserialized);
+    }
+
+    /// Every public way to read the signing preimage returns the same bytes.
+    /// The first RLP list item is version 1. That is the preimage the node signs.
+    #[test]
+    fn public_signing_paths_share_versioned_bytes() {
+        let config = ConsensusConfig::testing();
+        let header = mock_header(&config);
+        let inner = header.try_as_header_v1().expect("v1 header");
+
+        let mut inner_rlp = Vec::new();
+        alloy_rlp::Encodable::encode(inner, &mut inner_rlp);
+        let mut expected = Vec::new();
+        encode_rlp_version(inner_rlp, 1, &mut expected);
+
+        let mut signable = Vec::new();
+        Signable::encode_for_signing(&header, &mut signable);
+        let mut rlp = Vec::new();
+        alloy_rlp::Encodable::encode(&header, &mut rlp);
+
+        assert_eq!(signable, expected);
+        assert_eq!(rlp, expected);
+        assert_eq!(
+            super::signing_preimage_without_signable_trait::header_bytes(&header),
+            expected
+        );
+        assert_eq!(
+            super::signing_preimage_without_signable_trait::inner_bytes(inner),
+            expected
+        );
+
+        let tx = DataTransaction {
+            header: header.clone(),
+            ..Default::default()
+        };
+        let hash = keccak256(&expected).0;
+        assert_eq!(Signable::signature_hash(&header), hash);
+        assert_eq!(tx.signature_hash(), hash);
     }
 
     #[test]
@@ -1331,6 +1440,47 @@ mod tests {
             header.data_commitment(&Geometry::TESTING),
             crate::data_tree::data_commitment(&Geometry::TESTING, root, 96)
         );
+    }
+
+    /// Repeat the first `key` and its value in compact JSON.
+    fn duplicate_json_field(json: &str, key: &str) -> String {
+        let needle = format!("\"{key}\":");
+        let at = json
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {key} in {json}"));
+        let value_at = at + needle.len();
+        let end = value_at + json_value_len(&json[value_at..]);
+        let mut out = String::with_capacity(json.len() + (end - at) + 1);
+        out.push_str(&json[..end]);
+        out.push(',');
+        out.push_str(&json[at..end]);
+        out.push_str(&json[end..]);
+        out
+    }
+
+    fn json_value_len(input: &str) -> usize {
+        let bytes = input.as_bytes();
+        match bytes.first().copied() {
+            Some(b'"') => {
+                let mut index = 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        index += 2;
+                        continue;
+                    }
+                    if bytes[index] == b'"' {
+                        return index + 1;
+                    }
+                    index += 1;
+                }
+                panic!("unterminated string in {input}");
+            }
+            Some(b'-' | b'0'..=b'9') => bytes
+                .iter()
+                .position(|byte| !matches!(byte, b'-' | b'0'..=b'9'))
+                .unwrap_or(bytes.len()),
+            other => panic!("unsupported JSON value {other:?} in {input}"),
+        }
     }
 
     fn mock_commitment_tx(config: &ConsensusConfig) -> CommitmentTransaction {
