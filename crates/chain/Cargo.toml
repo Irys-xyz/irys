@@ -12,7 +12,6 @@ telemetry = ["irys-utils/telemetry"]
 # Irys
 irys-database.workspace = true
 irys-domain.workspace = true
-irys-storage.workspace = true
 irys-reth-node-bridge.workspace = true
 irys-types.workspace = true
 irys-api-server.workspace = true
@@ -57,7 +56,6 @@ reqwest = { workspace = true, features = ["json"] }
 irys-types = { workspace = true, features = ["test-utils"] }
 workspace-hack.workspace = true
 irys-vdf = { workspace = true, features = ["test-utils"] }
-irys-storage = { workspace = true, features = ["test-utils"] }
 irys-domain = { workspace = true, features = ["bench", "test-utils"] }
 irys-database = { workspace = true, features = ["test-utils"] }
 irys-config = { workspace = true, features = ["test-utils"] }
