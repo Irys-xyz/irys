@@ -52,11 +52,10 @@ the leaf format: no existing block includes a data transaction. The node
 ignores an unknown `prefixHash` field in a JSON data transaction header. These
 formats change in place. The current `DatabaseVersion` is V8. A V6 database
 that contains data transactions is not supported and must be wiped. A V6
-database with no data transaction is stamped V7, then V8. The header bytes are not
-rewritten. The cache data tables and the ingress tables are cleared in the
-same transaction as a pre-V7 cache stamp, because rows keyed by the old data
-commitment are not valid under V7. A V7 cache keeps its rows. V8 reads the
-previous row layout and writes tagged rows.
+database with no data transaction is stamped V7, then V8. The header bytes are not rewritten. A cache below V7 clears its data, its
+ingress rows, and its sweep cursor in the transaction that writes V8. Those
+rows use the old key. A valid V7 cache keeps its rows and its sweep cursor.
+V8 reads the previous row layout and writes tagged rows.
 
 ## Tree and root
 
