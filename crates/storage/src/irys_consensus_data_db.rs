@@ -14,10 +14,16 @@ use irys_types::DbSyncMode;
 /// Test-oriented convenience for the sync-mode-only case. It caps the geometry to
 /// [`irys_types::TEST_DB_GEOMETRY_MAX_SIZE`] so the many concurrent unit-test
 /// consensus DBs don't each reserve reth's large default map and exhaust the
-/// process's virtual address space. **Production** opens the consensus DB via
-/// [`irys_database::consensus_db_args`] + [`open_or_create_irys_consensus_data_db_with_args`]
-/// (the node in `chain.rs` and the CLI both do), which honors the configured
-/// `geometry_max_size`.
+/// process's virtual address space.
+///
+/// The node and the CLI do not use this function. They call
+/// [`irys_database::migration::preflight_existing_store_pair`], then
+/// [`open_or_create_db`] with [`irys_database::consensus_db_args`] and
+/// [`irys_database::cache_db_args`]. Those arguments keep the configured sync
+/// mode and `geometry_max_size`.
+///
+/// [`open_or_create_irys_consensus_data_db_with_args`] opens one consensus store.
+/// It checks that store alone. It does not preflight a paired cache.
 ///
 /// Gated to test builds (`cfg(test)`) and the `test-utils` feature so a production
 /// call site — which would silently inherit the tiny test geometry cap — is a
@@ -130,9 +136,13 @@ fn named_tables_are_empty(env: &DatabaseEnv) -> eyre::Result<bool> {
 
 /// Test-oriented convenience for opening the cache-side MDBX environment, with the
 /// same [`irys_types::TEST_DB_GEOMETRY_MAX_SIZE`] cap as
-/// [`open_or_create_irys_consensus_data_db`]. **Production** opens the cache DB via
-/// [`irys_database::cache_db_args`] + [`open_or_create_irys_cache_data_db_with_args`],
-/// which honors the configured `cache_sync_mode` and `geometry_max_size`.
+/// [`open_or_create_irys_consensus_data_db`].
+///
+/// The node and the CLI open the cache after
+/// [`irys_database::migration::preflight_existing_store_pair`], with
+/// [`irys_database::cache_db_args`]. Those arguments keep `cache_sync_mode` and
+/// `geometry_max_size`. [`open_or_create_irys_cache_data_db_with_args`] opens one
+/// cache store. It does not preflight the paired consensus store.
 ///
 /// Uses the wider growth/shrink geometry from `DatabaseArguments::irys_cache`
 /// because the cache tables churn in large batches during pruning.
