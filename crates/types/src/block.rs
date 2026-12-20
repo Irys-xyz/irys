@@ -4087,11 +4087,15 @@ mod tests {
 
     /// The stored id and the signer are checked on their own. The body id stays
     /// equal to the header id, so a later transaction mismatch cannot hide a
-    /// skipped signature check.
+    /// skipped signature check. The header is a data header. A capacity header
+    /// that carries a chunk is refused before the signature check.
     #[test]
     fn version_2_seal_rejects_a_changed_stored_id_or_a_different_signer() {
         let config = Config::new_with_random_peer_id(NodeConfig::testing());
         let mut header = IrysBlockHeader::V2(mock_header());
+        header.poa.tx_path = Some(Base64(vec![1; 8]));
+        header.poa.data_path = Some(Base64(vec![2; 8]));
+        header.poa.ledger_id = Some(DataLedger::Publish.into());
         config.irys_signer().sign_block_header(&mut header).unwrap();
         let chain_id = config.consensus.chain_id;
         let valid_body = BlockBody {
