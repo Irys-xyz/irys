@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797438341664,
+  "lastUpdate": 1797799315381,
   "repoUrl": "https://github.com/Irys-xyz/irys",
   "entries": {
     "Benchmark": [
@@ -27583,6 +27583,114 @@ window.BENCHMARK_DATA = {
             "name": "apply_reset_seed",
             "value": 0.00009,
             "range": "± 0.000003",
+            "unit": "ms/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "20095347+JesseTheRobot@users.noreply.github.com",
+            "name": "Jesse",
+            "username": "JesseTheRobot"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "eb2369cc7e09d88ee4cf3998d0019b466df88381",
+          "message": "fix: stricter data transaction header input (#1972)\n\n* fix: use one versioned preimage for data tx signing\n\nThe inner encode_for_signing wrote the header list with no version item.\nA caller without Signable in scope reached that method through Deref, so\nthe signature did not match the bytes the node verifies.\n\nThe method now writes version 1 first, then the same inner list. Every\npublic signing path returns those bytes. The node path is unchanged.\n\n* fix: require metadataFormat in data tx JSON\n\nA missing metadataFormat decoded as 0 on the core header and on the gossip\nwire type. The byte is signed, so a missing field is not the same as zero.\nAn explicit 0 still parses. JSON output is unchanged.\n\n* fix: reject duplicate keys in versioned tx JSON\n\nBoth versioned decoders kept the last copy of a repeated key. A raw object\nwith two version fields, or two copies of a signed field, now fails while\nthe map is read. JSON output is unchanged.\n\n* fix: reject an empty fee string\n\nU256 decimal parsing returns zero when the string has no digits. termFee\nand permFee now reject that input. The string \"0\" still parses. JSON\noutput is unchanged.\n\n* docs: correct data transaction header field notes\n\nThe anchor is a canonical block hash inside the configured window, and the\nsigner is a 20-byte address. JSON requires ledgerId and metadataFormat.\nprefix_size is signed and length-checked, and it is not a tx_root input.\nprefix_hash is folded into that root and is not checked against the data.\nThe permanent fee follows configured Publish pricing and is omitted on a\nterm-only ledger.\n\n* docs: state the anchor rule against the including block",
+          "timestamp": "2026-12-20T20:27:08Z",
+          "tree_id": "8ab4f74111943886d0376c30facd0ca342b49719",
+          "url": "https://github.com/Irys-xyz/irys/commit/eb2369cc7e09d88ee4cf3998d0019b466df88381"
+        },
+        "date": 1797799313868,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "get_recall_range/100",
+            "value": 0.010943,
+            "range": "± 0.000535",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/1000",
+            "value": 0.101438,
+            "range": "± 0.008831",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/10000",
+            "value": 1.015774,
+            "range": "± 0.074014",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "get_recall_range/64840",
+            "value": 7.807236,
+            "range": "± 0.295135",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testing",
+            "value": 0.071837,
+            "range": "± 0.001619",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/testnet",
+            "value": 726.940366,
+            "range": "± 19.102926",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha/mainnet",
+            "value": 851.388745,
+            "range": "± 1.450522",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testing",
+            "value": 0.095172,
+            "range": "± 0.002843",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/testnet",
+            "value": 927.636566,
+            "range": "± 6.563191",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "vdf_sha_verification/mainnet",
+            "value": 1263.066079,
+            "range": "± 132.461594",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testing",
+            "value": 0.026575,
+            "range": "± 0.001348",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/testnet",
+            "value": 137.878537,
+            "range": "± 0.55775",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "parallel_verification/mainnet",
+            "value": 178.892278,
+            "range": "± 0.853767",
+            "unit": "ms/iter"
+          },
+          {
+            "name": "apply_reset_seed",
+            "value": 0.00009,
+            "range": "± 0.000005",
             "unit": "ms/iter"
           }
         ]
