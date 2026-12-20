@@ -293,7 +293,13 @@ async fn missing_chunk_row_fails_restore_and_the_full_block_route() -> eyre::Res
         .get(format!("{http_url}/v1/block/{}/full", floor - 1))
         .send()
         .await?;
-    assert_ne!(full.status(), reqwest::StatusCode::OK, "{full:?}");
+    assert_eq!(
+        full.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "{full:?}"
+    );
+    let body = full.text().await?;
+    assert!(body.contains("DB error"), "full block route body: {body}");
     let plain = client
         .get(format!("{http_url}/v1/block/{}", floor - 1))
         .send()
@@ -320,14 +326,14 @@ async fn missing_chunk_row_fails_restore_and_the_full_block_route() -> eyre::Res
     )
     .expect_err("a missing chunk after the floor must fail restore");
     let text = format!("{error:#}");
+    let height = floor + 1;
     assert!(
-        text.contains(&format!("{}", floor + 1)),
-        "height {} latest {latest} floor {floor}: {text}",
-        floor + 1
+        text.contains(&format!("height {height} hash {above}")),
+        "restore error latest {latest} floor {floor}: {text}"
     );
     assert!(
-        text.contains(&format!("{above}")),
-        "hash {above} latest {latest} floor {floor}: {text}"
+        text.contains("poa chunk not present when reading the header"),
+        "restore error latest {latest} floor {floor}: {text}"
     );
     ctx.stop().await;
     Ok(())
