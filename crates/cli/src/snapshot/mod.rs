@@ -308,6 +308,137 @@ mod round_trip_tests {
         drop(env);
     }
 
+    fn write_genesis_and_reth(data_dir: &Path) {
+        std::fs::write(data_dir.join(".irys_genesis.json"), b"{}").expect("write genesis");
+        let reth_db = data_dir.join("reth/db");
+        std::fs::create_dir_all(&reth_db).expect("mk reth db");
+        let env = DatabaseEnv::open(
+            &reth_db,
+            DatabaseEnvKind::RW,
+            DatabaseArguments::new(default_client_version())
+                .with_log_level(None)
+                .with_exclusive(Some(false)),
+        )
+        .expect("open reth rw");
+        env.update(|_tx| Ok::<(), eyre::Report>(()))
+            .expect("rw outer")
+            .expect("rw inner");
+        drop(env);
+    }
+
+    /// Current stamp. The lowest key is a legacy header. A later key is a
+    /// truncated copy of that header.
+    fn build_v8_source_with_truncated_second_header(data_dir: &Path) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_types::H256;
+
+        let irys_db = open_or_create_db(
+            data_dir.join(IRYS_CONSENSUS_SUBDIR),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open irys db");
+        let header = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1::default());
+        irys_db
+            .update_eyre(|tx| {
+                let mut bytes = Vec::new();
+                Compact::to_compact(&header, &mut bytes);
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(header.block_hash),
+                    RawValue::from_vec(bytes.clone()),
+                )?;
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(H256::repeat_byte(0x22)),
+                    RawValue::from_vec(bytes[..8].to_vec()),
+                )?;
+                set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .expect("seed current header with a truncated later row");
+        drop(irys_db);
+        write_genesis_and_reth(data_dir);
+    }
+
+    /// Current stamp. A legacy commitment is stored under a different key.
+    fn build_v8_source_with_commitment_under_the_wrong_key(data_dir: &Path) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_database::reth_db::tables::{RawKey, RawTable, RawValue};
+        use irys_database::reth_db::transaction::DbTxMut as _;
+        use irys_database::tables::IrysCommitments;
+        use irys_types::{
+            CommitmentTransaction, CommitmentTransactionMetadata, CommitmentTransactionV1,
+            CommitmentV1WithMetadata, H256,
+        };
+
+        let irys_db = open_or_create_db(
+            data_dir.join(IRYS_CONSENSUS_SUBDIR),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open irys db");
+        let header = IrysBlockHeader::V1(irys_types::IrysBlockHeaderV1::default());
+        let commitment = CommitmentTransaction::V1(CommitmentV1WithMetadata {
+            tx: CommitmentTransactionV1 {
+                id: H256::repeat_byte(0xC0),
+                ..CommitmentTransactionV1::default()
+            },
+            metadata: CommitmentTransactionMetadata::new(),
+        });
+        let bad_key = H256::repeat_byte(0x99);
+        assert_ne!(commitment.id(), bad_key);
+        irys_db
+            .update_eyre(|tx| {
+                let mut header_bytes = Vec::new();
+                Compact::to_compact(&header, &mut header_bytes);
+                tx.put::<RawTable<IrysBlockHeaders>>(
+                    RawKey::new(header.block_hash),
+                    RawValue::from_vec(header_bytes),
+                )?;
+                let mut commitment_bytes = Vec::new();
+                Compact::to_compact(&commitment, &mut commitment_bytes);
+                tx.put::<RawTable<IrysCommitments>>(
+                    RawKey::new(bad_key),
+                    RawValue::from_vec(commitment_bytes),
+                )?;
+                set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .expect("seed a commitment under the wrong key");
+        drop(irys_db);
+        write_genesis_and_reth(data_dir);
+    }
+
+    /// Current stamp. One version 2 data header and no chunk row.
+    fn build_v8_source_with_v2_data_header_and_no_chunk(data_dir: &Path) {
+        use irys_database::db::IrysDatabaseExt as _;
+        use irys_types::{Base64, DataLedger, IrysBlockHeaderV1};
+
+        let irys_db = open_or_create_db(
+            data_dir.join(IRYS_CONSENSUS_SUBDIR),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open irys db");
+        let mut data = IrysBlockHeader::V2(IrysBlockHeaderV1::new_mock_header());
+        data.poa.ledger_id = Some(DataLedger::Publish.into());
+        data.poa.tx_path = Some(Base64(vec![1; 16]));
+        data.poa.data_path = Some(Base64(vec![2; 16]));
+        data.poa.chunk = None;
+        data.block_hash = irys_types::H256::repeat_byte(0x44);
+        data.height = 5;
+        irys_db
+            .update_eyre(|tx| {
+                irys_database::insert_block_header(tx, &data)?;
+                set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+                Ok(())
+            })
+            .expect("seed a version 2 data header without a chunk row");
+        drop(irys_db);
+        write_genesis_and_reth(data_dir);
+    }
+
     fn file_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         let mut stack = vec![root.to_path_buf()];
@@ -884,6 +1015,86 @@ mod round_trip_tests {
             "{text}"
         );
         assert!(text.contains("IrysBlockHeaders"), "{text}");
+        assert_eq!(file_bytes(&target_dir), before);
+    }
+
+    #[test]
+    fn v8_truncated_second_header_import_leaves_the_target_unchanged() {
+        let src_keep = TempDirBuilder::new().build();
+        let src_dir = src_keep.path().to_path_buf();
+        build_v8_source_with_truncated_second_header(&src_dir);
+        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
+
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(ImportOpts {
+            input: archive_path,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4242,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect_err("a current snapshot with a truncated second header must be refused");
+        let text = err.to_string();
+        assert!(
+            text.contains(&irys_types::H256::repeat_byte(0x22).to_string()),
+            "{text}"
+        );
+        assert!(text.contains("IrysBlockHeaders"), "{text}");
+        assert_eq!(file_bytes(&target_dir), before);
+    }
+
+    #[test]
+    fn v8_commitment_under_the_wrong_key_import_leaves_the_target_unchanged() {
+        let src_keep = TempDirBuilder::new().build();
+        let src_dir = src_keep.path().to_path_buf();
+        build_v8_source_with_commitment_under_the_wrong_key(&src_dir);
+        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
+
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(ImportOpts {
+            input: archive_path,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4242,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect_err("a commitment under the wrong key must be refused");
+        let text = err.to_string();
+        assert!(
+            text.contains(&irys_types::H256::repeat_byte(0x99).to_string()),
+            "{text}"
+        );
+        assert!(text.contains("id mismatch"), "{text}");
+        assert!(text.contains("IrysCommitments"), "{text}");
+        assert_eq!(file_bytes(&target_dir), before);
+    }
+
+    #[test]
+    fn v8_missing_chunk_row_import_leaves_the_target_unchanged() {
+        let src_keep = TempDirBuilder::new().build();
+        let src_dir = src_keep.path().to_path_buf();
+        build_v8_source_with_v2_data_header_and_no_chunk(&src_dir);
+        let (_archive_keep, archive_path) = build_snapshot(&src_dir, 4242);
+
+        let (_target_keep, target_dir) = populated_target();
+        let before = file_bytes(&target_dir);
+        let err = run_import(ImportOpts {
+            input: archive_path,
+            data_dir: target_dir.clone(),
+            force: true,
+            expected_chain_id: 4242,
+            expected_irys_schema_version: u32::from(DatabaseVersion::CURRENT),
+        })
+        .expect_err("a version 2 data header without a chunk row must be refused");
+        let text = err.to_string();
+        assert!(text.contains("IrysPoAChunks"), "{text}");
+        assert!(text.contains("missing poa chunk"), "{text}");
+        assert!(
+            text.contains(&irys_types::H256::repeat_byte(0x44).to_string()),
+            "{text}"
+        );
         assert_eq!(file_bytes(&target_dir), before);
     }
 
