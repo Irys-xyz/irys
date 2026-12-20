@@ -684,24 +684,15 @@ pub fn is_consensus_db_empty(env: &DatabaseEnv) -> eyre::Result<bool> {
             .inner()
             .open_db(None)
             .map_err(|err| eyre::eyre!("open main database: {err}"))?;
-        let mut names = Vec::new();
+        let mut cursor = tx
+            .inner()
+            .cursor(main.dbi())
+            .map_err(|err| eyre::eyre!("main database cursor: {err}"))?;
+        while let Some((key, ())) = cursor
+            .next::<Vec<u8>, ()>()
+            .map_err(|err| eyre::eyre!("main database entry: {err}"))?
         {
-            let mut cursor = tx
-                .inner()
-                .cursor(main.dbi())
-                .map_err(|err| eyre::eyre!("main database cursor: {err}"))?;
-            loop {
-                let row = cursor
-                    .next::<Vec<u8>, Vec<u8>>()
-                    .map_err(|err| eyre::eyre!("main database entry: {err}"))?;
-                let Some((key, _value)) = row else {
-                    break;
-                };
-                names.push(key);
-            }
-        }
-        for key in names {
-            let Some(name) = std::str::from_utf8(&key).ok() else {
+            let Ok(name) = std::str::from_utf8(&key) else {
                 return Ok(false);
             };
             if name.is_empty() || name.contains('\0') {
