@@ -1172,6 +1172,32 @@ mod cap_tests {
             0,
             "the receipt client followed the redirect"
         );
+
+        // Trusted chain lookups (geometry, headers, block index) must also
+        // stay on the no-redirect transport when the public client is replaced.
+        let (trusted_port, trusted_hits) = spawn_redirect_pair();
+        let trusted = HttpTrustedChain::new(
+            api_client,
+            format!("127.0.0.1:{trusted_port}").parse().expect("addr"),
+        );
+        let err = trusted
+            .geometry()
+            .await
+            .expect_err("a trusted geometry redirect must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("status: 302"),
+            "expected HTTP 302 from the first server: {msg}"
+        );
+        assert!(
+            !msg.contains("SECRET_MARKER"),
+            "redirect target body leaked into the error: {msg}"
+        );
+        assert_eq!(
+            trusted_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the trusted chain client followed the redirect"
+        );
     }
 
     #[tokio::test]

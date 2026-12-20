@@ -283,7 +283,10 @@ pub struct HttpTrustedChain {
 
 impl HttpTrustedChain {
     /// `peer` is the API address of the trusted node.
-    pub fn new(client: IrysApiClient, peer: SocketAddr) -> Self {
+    pub fn new(mut client: IrysApiClient, peer: SocketAddr) -> Self {
+        // Trusted geometry, header, and block-index reads must not follow
+        // redirects even when the caller replaced the public `client` field.
+        client.client = client.receipt_client.clone();
         Self { client, peer }
     }
 
