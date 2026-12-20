@@ -53,7 +53,7 @@ fn check_chunk(
     )
     .unwrap_err();
     prop_assert_eq!(err, VerifyError::ChunkRootMismatch);
-    check_proof_mutation(proof.into_bytes(), 0, |flipped_proof| {
+    check_proof_mutation(proof.into_bytes(), 0, 0, |flipped_proof| {
         verify_chunk(
             geometry,
             commitment,
@@ -141,22 +141,30 @@ fn check_segment(
         prop_assert_eq!(err, VerifyError::ChunkRootMismatch);
     }
     let in_chunk_bytes = usize::try_from(geometry.height()).unwrap() * HASH_SIZE;
-    check_proof_mutation(proof.into_bytes(), in_chunk_bytes, |flipped_proof| {
-        verify_segment(
-            geometry,
-            commitment,
-            data_size,
-            chunk_index,
-            segment_index,
-            &segment,
-            flipped_proof,
-        )
-    })
+    check_proof_mutation(
+        proof.into_bytes(),
+        crate::SEGMENT_INDEX_LEN,
+        in_chunk_bytes,
+        |flipped_proof| {
+            verify_segment(
+                geometry,
+                commitment,
+                data_size,
+                chunk_index,
+                segment_index,
+                &segment,
+                flipped_proof,
+            )
+        },
+    )
 }
 
-/// `in_chunk_bytes` is the length of the in-chunk siblings in front of the chunk path.
+/// `prefix_len` is 0 for a chunk path and [`crate::SEGMENT_INDEX_LEN`] for a
+/// single-segment proof. `in_chunk_bytes` is the length of the raw in-chunk
+/// siblings in front of the chunk path.
 fn check_proof_mutation(
     proof: Vec<u8>,
+    prefix_len: usize,
     in_chunk_bytes: usize,
     check: impl Fn(&[u8]) -> Result<(), VerifyError>,
 ) -> Result<(), TestCaseError> {
@@ -166,7 +174,8 @@ fn check_proof_mutation(
         check(&flipped_proof).unwrap_err()
     };
     // The low byte of `be32(c)`.
-    let index_end = in_chunk_bytes + size_of::<u32>();
+    let index_start = prefix_len + in_chunk_bytes;
+    let index_end = index_start + size_of::<u32>();
     let names_another_chunk = matches!(
         flipped(index_end - 1),
         VerifyError::ChunkIndexMismatch { .. }
@@ -178,7 +187,7 @@ fn check_proof_mutation(
     if in_chunk_bytes > 0 {
         // A sibling past the data is pinned. Another one changes the rebuilt `R_c`.
         prop_assert!(matches!(
-            flipped(0),
+            flipped(prefix_len),
             VerifyError::ChunkRootMismatch | VerifyError::CommitmentMismatch
         ));
     }

@@ -5291,6 +5291,130 @@ mod tests {
         Ok(())
     }
 
+    /// A cache below V7 drops every data-cache table and the sweep cursor when
+    /// the stamp moves to the current version. Rows written after that stamp
+    /// stay when the store is opened again.
+    #[test]
+    fn v7_cache_clear_drops_every_table_and_keeps_later_rows() -> eyre::Result<()> {
+        use crate::db::IrysDatabaseExt as _;
+        use crate::db_cache::{
+            CachedChunk, CachedChunkIndexEntry, CachedDataRoot, CachedIngressChunkRoot,
+            CachedIngressChunkRootKey,
+        };
+        use crate::metadata::MetadataKey;
+        use crate::tables::{
+            CacheMetadata, CacheTables, CachedChunks, CachedChunksIndex, CachedDataRoots,
+            CachedIngressChunkRoots, CompactCachedIngressProof, IngressProofs,
+        };
+        use irys_types::ingress::CachedIngressProof;
+        use irys_types::{DataCommitment, IrysAddress, TxChunkOffset};
+
+        let consensus_path = TempDirBuilder::new().build();
+        let consensus = open_or_create_db(
+            consensus_path.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        let (cache, cache_dir) = open_test_cache_db();
+        consensus.update_eyre(|tx| {
+            crate::set_database_schema_version(tx, DatabaseVersion::V6)?;
+            Ok(())
+        })?;
+        let old_commitment = DataCommitment(H256::repeat_byte(1));
+        let old_chunk = irys_types::ChunkKey(H256::repeat_byte(2));
+        let address = IrysAddress::from([3_u8; 20]);
+        cache.update_eyre(|tx| {
+            crate::set_cache_database_schema_version(tx, DatabaseVersion::V6)?;
+            tx.put::<CachedDataRoots>(old_commitment, CachedDataRoot::default())?;
+            tx.put::<CachedChunksIndex>(old_commitment, CachedChunkIndexEntry::default())?;
+            tx.put::<CachedChunks>(old_chunk, CachedChunk::default())?;
+            tx.put::<CachedIngressChunkRoots>(
+                CachedIngressChunkRootKey {
+                    data_commitment: old_commitment,
+                    address,
+                },
+                CachedIngressChunkRoot {
+                    tx_offset: TxChunkOffset::from(0),
+                    signer_chunk_root: H256::repeat_byte(4),
+                },
+            )?;
+            tx.put::<IngressProofs>(
+                H256::repeat_byte(5),
+                CompactCachedIngressProof(CachedIngressProof {
+                    address,
+                    ..Default::default()
+                }),
+            )?;
+            tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0x11_u8; 64])?;
+            Ok(())
+        })?;
+
+        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
+
+        {
+            let tx = cache.tx()?;
+            assert_eq!(tx.entries::<CachedDataRoots>()?, 0);
+            assert_eq!(tx.entries::<CachedChunksIndex>()?, 0);
+            assert_eq!(tx.entries::<CachedChunks>()?, 0);
+            assert_eq!(tx.entries::<CachedIngressChunkRoots>()?, 0);
+            assert_eq!(tx.entries::<IngressProofs>()?, 0);
+            assert_eq!(
+                tx.get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?,
+                None
+            );
+        }
+
+        let fresh_commitment = DataCommitment(H256::repeat_byte(7));
+        let fresh_chunk = irys_types::ChunkKey(H256::repeat_byte(8));
+        let fresh_address = IrysAddress::from([9_u8; 20]);
+        cache.update_eyre(|tx| {
+            tx.put::<CachedDataRoots>(fresh_commitment, CachedDataRoot::default())?;
+            tx.put::<CachedChunksIndex>(fresh_commitment, CachedChunkIndexEntry::default())?;
+            tx.put::<CachedChunks>(fresh_chunk, CachedChunk::default())?;
+            tx.put::<CachedIngressChunkRoots>(
+                CachedIngressChunkRootKey {
+                    data_commitment: fresh_commitment,
+                    address: fresh_address,
+                },
+                CachedIngressChunkRoot {
+                    tx_offset: TxChunkOffset::from(1),
+                    signer_chunk_root: H256::repeat_byte(0x0A),
+                },
+            )?;
+            tx.put::<IngressProofs>(
+                H256::repeat_byte(0x0B),
+                CompactCachedIngressProof(CachedIngressProof {
+                    address: fresh_address,
+                    ..Default::default()
+                }),
+            )?;
+            tx.put::<CacheMetadata>(MetadataKey::IngressProofSweepCursor, vec![0x22_u8; 64])?;
+            Ok(())
+        })?;
+        drop(cache);
+
+        let cache = open_or_create_db(
+            cache_dir.path(),
+            CacheTables::ALL,
+            DatabaseArguments::irys_testing()?,
+        )?;
+        crate::migration::ensure_db_version_compatible(&consensus, &cache)?;
+        let tx = cache.tx()?;
+        assert_eq!(
+            tx.get::<CachedDataRoots>(fresh_commitment)?,
+            Some(CachedDataRoot::default())
+        );
+        assert_eq!(tx.entries::<CachedChunksIndex>()?, 1);
+        assert_eq!(tx.entries::<CachedChunks>()?, 1);
+        assert_eq!(tx.entries::<CachedIngressChunkRoots>()?, 1);
+        assert_eq!(tx.entries::<IngressProofs>()?, 1);
+        assert_eq!(
+            tx.get::<CacheMetadata>(MetadataKey::IngressProofSweepCursor)?,
+            Some(vec![0x22_u8; 64])
+        );
+        Ok(())
+    }
+
     #[test]
     fn newer_cache_stamp_does_not_mask_v6_data_transactions() -> eyre::Result<()> {
         use crate::db::IrysDatabaseExt as _;

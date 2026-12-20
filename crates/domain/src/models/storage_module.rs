@@ -12113,12 +12113,13 @@ mod tests {
 
     fn stored_binding(data_root: H256, tx_id: H256, data_size: u64) -> (TxLeafBinding, Vec<u8>) {
         let binding = test_binding(data_root, tx_id, data_size);
-        let tree = irys_types::data_tree::TxRootTree::from_entries(&[
-            binding.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())
-        ])
-        .expect("positive test data size");
+        let tree =
+            irys_types::data_tree::NotedTree::<irys_types::data_tree::TxRootDomain>::from_entries(
+                &[binding.tx_root_entry(irys_types::data_tree::Geometry::TESTING.chunk_size())],
+            )
+            .expect("positive test data size");
         let proof = tree.proof(0).expect("one-leaf proof");
-        (binding, proof)
+        (binding, proof.into_bytes())
     }
 
     /// No placement was returned, so the read uses the info row. That row's
@@ -12383,14 +12384,16 @@ mod tests {
         }
 
         // The key is the hash of these bytes. A stale key would reject them
-        // even if the length check were gone. 17 is not 16 plus a multiple of 32.
+        // even if the length check were gone. 17 is not a multiple of 40.
         let seventeen = [0_u8; 17];
         for malformed in [&[][..], seventeen.as_slice()] {
             let key = tx_path_hash(binding.tx_entry_hash(), malformed);
             let error = check_stored_tx_path(key, malformed, &binding)
-                .expect_err("path length must be 16 plus a multiple of 32");
+                .expect_err("path length must be 40 bytes times 1 to 33 noted steps");
             assert!(
-                error.to_string().contains("16 plus a multiple of 32"),
+                error
+                    .to_string()
+                    .contains("40 bytes times 1 to 33 noted steps"),
                 "{error}"
             );
         }

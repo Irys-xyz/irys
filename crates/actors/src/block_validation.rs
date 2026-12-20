@@ -53,7 +53,6 @@ use irys_types::{
     consensus_context::EpochConsensusContext,
     data_tree::{verify_data_chunk, verify_data_chunk_path},
     hardfork_config::{Activation, Cascade, ForEpoch, IrysHardforkConfig},
-    max_tx_path_len,
     partition_packing::PartitionPacking,
     partition_resize::PartitionGeometry,
     transaction::fee_distribution::{PublishFeeCharges, TermFeeCharges},
@@ -462,7 +461,7 @@ pub enum PreValidationError {
     #[error("Too many publish transactions: max {max}, got {got}")]
     TooManyPublishTxs { max: u64, got: usize },
 
-    /// The ledger `tx_root` does not match the plain root of its transactions.
+    /// The ledger `tx_root` does not match the noted root of its transactions.
     #[error("tx_root mismatch for ledger {ledger_id}: header {expected}, recomputed {recomputed}")]
     TxRootMismatch {
         ledger_id: u32,
@@ -1817,7 +1816,7 @@ fn expected_ledger_total_chunks(
 ) -> Result<u64, PreValidationError> {
     irys_types::checked_ledger_total_chunks(parent.ledger_total_chunks(ledger), txs, chunk_size)
         .map_err(|error| match error {
-            irys_types::TxRootError::ChunkRangeOverflow { start, width } => {
+            irys_types::data_tree::NotedError::ChunkRangeOverflow { start, width } => {
                 PreValidationError::LedgerChunkTotalOverflow {
                     ledger_id: ledger.get_id(),
                     start,
@@ -2519,7 +2518,7 @@ pub async fn prevalidate_block(
 
     // Recompute each ledger integrity field from its transactions. Compare each
     // result with the signed header:
-    //   * `tx_root` is the plain root of the ordered transaction leaves.
+    //   * `tx_root` is the noted root of the ordered transaction leaves.
     //   * `total_chunks` — cumulative chunk frontier = parent total + chunks contributed
     //     by this block's txs (same formula the producer writes). Without this check a
     //     peer can inflate/deflate capacity/expiry/PoA bounds while keeping a valid
@@ -5326,25 +5325,35 @@ fn validate_poa_tx_path(
     chunk_size: u64,
 ) -> Result<(), PreValidationError> {
     let tx_entry = DataTransactionLedger::tx_root_entry(ledger_id, owning_tx, chunk_size);
-    let (_, proved_block_total) = irys_types::verify_tx_root_proof_at_offset(
-        &tx_root,
+    let root = irys_types::data_tree::NotedRoot::<irys_types::data_tree::TxRootDomain>::from_header(
+        tx_root.0,
+    );
+    let opened = irys_types::verify_tx_root_proof_at_offset(
+        &root,
         leaf_index,
         leaf_count,
-        tx_path,
+        &irys_types::data_tree::NotedProof::from_block(tx_path.to_vec()),
         &tx_entry,
         block_chunk_start,
     )
     .map_err(|error| match error {
-        irys_types::TxRootError::TrustedOffsetMismatch { .. } => {
+        irys_types::data_tree::NotedVerifyError::StartMismatch { .. } => {
             PreValidationError::PoAChunkOffsetOutOfTxBounds
         }
         error => PreValidationError::MerkleProofInvalid(error.to_string()),
     })?;
-    // The trusted root already authenticated the proved total, so the prover
-    // cannot cause a mismatch. The local ledger bounds are wrong.
-    if proved_block_total != trusted_block_total {
+    // The prover cannot choose the local ledger span. A range past that span,
+    // or a last leaf that does not end on it, is a local bounds fault.
+    if opened.end > trusted_block_total {
         return Err(PreValidationError::BlockBoundsLookupError(format!(
-            "local ledger bounds give a block total of {trusted_block_total} chunks, but the tx_root binds {proved_block_total}"
+            "opened ledger end {} is past the local block total of {trusted_block_total} chunks",
+            opened.end
+        )));
+    }
+    if leaf_index + 1 == leaf_count && opened.end != trusted_block_total {
+        return Err(PreValidationError::BlockBoundsLookupError(format!(
+            "last leaf end {} does not match the local block total of {trusted_block_total} chunks",
+            opened.end
         )));
     }
     Ok(())
@@ -5778,12 +5787,13 @@ pub fn poa_is_valid(
         // full path check follows that lookup. A buffer that cannot be a proof
         // is invalid for every target. Reject it first, or a missing header
         // turns an empty path into a node fault. The same holds for the data path.
-        // The tx count is a u32, so a path has at most 32 siblings.
-        if !(16..=max_tx_path_len()).contains(&tx_path.len())
-            || !(tx_path.len() - 16).is_multiple_of(32)
-        {
+        // One 40-byte leaf step, then at most 32 sibling steps. The tx count is a u32.
+        const NOTED_STEP: usize = 40;
+        const MAX_NOTED_STEPS: usize = 33;
+        let steps = tx_path.len() / NOTED_STEP;
+        if !tx_path.len().is_multiple_of(NOTED_STEP) || !(1..=MAX_NOTED_STEPS).contains(&steps) {
             return Err(PreValidationError::MerkleProofInvalid(
-                "tx_path length is not 16 plus at most 32 siblings of 32 bytes".to_owned(),
+                "tx_path length is not 40 bytes times 1 to 33 noted steps".to_owned(),
             ));
         }
         let data_tree_geometry = config
@@ -12590,21 +12600,75 @@ mod tests {
             chunk_size,
         )
         .expect("the honest PoA tx path must pass");
-        // The root binds 3 chunks. A trusted total of 2 means that the local
-        // index is wrong, so the peer must not get the blame.
-        let wrong_local_total = validate_poa_tx_path(
+        // Middle leaf opens [1, 2). A trusted total below that end is a local
+        // bounds fault, so the peer must not get the blame.
+        let past_local_total = validate_poa_tx_path(
             root,
             proof,
             1,
             3,
             block_chunk_start,
-            2,
+            1,
             ledger_id,
             &headers[1],
             chunk_size,
         )
-        .expect_err("the local total disagrees with the authenticated total");
-        assert!(wrong_local_total.is_node_fault(), "{wrong_local_total}");
+        .expect_err("the opened end is past the local block total");
+        assert!(past_local_total.is_node_fault(), "{past_local_total}");
+        // Last leaf opens [2, 3). A longer local total exercises the last-leaf
+        // equality guard (distinct from `opened.end > trusted_block_total`).
+        let last_proof = &paths[2].proof;
+        let long_last_leaf = validate_poa_tx_path(
+            root,
+            last_proof,
+            2,
+            3,
+            2,
+            4,
+            ledger_id,
+            &headers[2],
+            chunk_size,
+        )
+        .expect_err("the last leaf does not end at the local block total");
+        assert!(long_last_leaf.is_node_fault(), "{long_last_leaf}");
+
+        // Valid middle proof checked against the wrong trusted start reports
+        // `StartMismatch` directly and maps to `PoAChunkOffsetOutOfTxBounds` in PoA.
+        let wrong_start_entry =
+            DataTransactionLedger::tx_root_entry(ledger_id, &headers[1], chunk_size);
+        assert_eq!(
+            irys_types::verify_tx_root_proof_at_offset(
+                &irys_types::data_tree::NotedRoot::from_header(root.0),
+                1,
+                3,
+                &irys_types::data_tree::NotedProof::from_block(proof.clone()),
+                &wrong_start_entry,
+                block_chunk_start + 1,
+            ),
+            Err(irys_types::data_tree::NotedVerifyError::StartMismatch {
+                expected: block_chunk_start + 1,
+                actual: block_chunk_start,
+            })
+        );
+        let wrong_start_poa = validate_poa_tx_path(
+            root,
+            proof,
+            1,
+            3,
+            block_chunk_start + 1,
+            3,
+            ledger_id,
+            &headers[1],
+            chunk_size,
+        )
+        .expect_err("wrong trusted start must be rejected");
+        assert!(
+            matches!(
+                wrong_start_poa,
+                PreValidationError::PoAChunkOffsetOutOfTxBounds
+            ),
+            "{wrong_start_poa}"
+        );
         assert!(matches!(
             validate_poa_tx_path(
                 root,
@@ -12768,13 +12832,14 @@ mod tests {
             })
             .expect("delete the owning header");
 
-        for length in [0, 15, 17, 16 + 33 * 32] {
+        for length in [0, 17, 39, 34 * 40] {
             let mut malformed = built.poas[0].clone();
             malformed.poa.tx_path = Some(Base64(vec![0_u8; length]));
             match validate_indexed_poa(&context, &built, &malformed) {
                 Err(err @ PreValidationError::MerkleProofInvalid(_)) => {
                     assert!(
-                        err.to_string().contains("16 plus at most 32 siblings"),
+                        err.to_string()
+                            .contains("40 bytes times 1 to 33 noted steps"),
                         "{length}: {err}"
                     );
                     assert!(!err.is_node_fault(), "{length}");

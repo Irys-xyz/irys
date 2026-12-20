@@ -576,8 +576,9 @@ impl IrysNode {
         http_listener: TcpListener,
         gossip_listener: TcpListener,
     ) -> eyre::Result<Self> {
-        let peer_id = get_or_create_peer_id(&node_config)?;
+        // Refuse an unbootable store before writing a peer key.
         let irys_db = init_irys_db(&node_config)?;
+        let peer_id = get_or_create_peer_id(&node_config)?;
         let config = Config::new(node_config, peer_id);
         config.validate()?;
 
@@ -3304,6 +3305,29 @@ mod tests {
         .expect("seed V6 data transaction");
         drop(db);
         (config, dir)
+    }
+
+    #[test]
+    fn refusing_a_populated_v6_store_does_not_write_a_peer_key() {
+        let (config, _dir) = v6_config_with_a_data_transaction();
+        let key_path = config.peer_info_dir().join("peer_key.bin");
+        assert!(!key_path.exists());
+        let http = std::net::TcpListener::bind("127.0.0.1:0").expect("http listener");
+        let gossip = std::net::TcpListener::bind("127.0.0.1:0").expect("gossip listener");
+        let err = match IrysNode::new_with_listeners(config, http, gossip) {
+            Ok(_) => panic!("populated V6 must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.downcast_ref::<irys_database::migration::DatabaseMigrationError>(),
+            Some(
+                &irys_database::migration::DatabaseMigrationError::DataTransactionsBeforeCurrentHeader
+            )
+        );
+        assert!(
+            !key_path.exists(),
+            "a refused startup must not write peer_key.bin"
+        );
     }
 
     #[test]

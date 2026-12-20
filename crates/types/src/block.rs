@@ -25,10 +25,11 @@ use alloy_primitives::map::foldhash::HashSet;
 use alloy_primitives::{B256, ChainId, TxHash, keccak256};
 use alloy_rlp::{Encodable as _, RlpDecodable, RlpEncodable};
 use derive_more::Display;
+pub use irys_data_tree::checked_tx_chunk_count;
 use irys_data_tree::{
-    NodeHash, TxRootEntry, TxRootTree, verify_tx_root_path, verify_tx_root_path_at_offset,
+    NotedError, NotedProof, NotedRoot, NotedTree, NotedVerifyError, TxRootDomain, TxRootEntry,
+    verify_noted_path,
 };
-pub use irys_data_tree::{TxRootError, checked_tx_chunk_count};
 use irys_macros_integer_tagged::IntegerTagged;
 
 #[cfg(feature = "db")]
@@ -848,12 +849,12 @@ impl IrysBlockHeader {
 pub fn calculate_chunks_added(
     txs: &[DataTransactionHeader],
     chunk_size: u64,
-) -> Result<u64, TxRootError> {
+) -> Result<u64, NotedError> {
     txs.iter().try_fold(0_u64, |total, tx| {
         let count = checked_tx_chunk_count(tx.data_size, chunk_size)?;
         total
             .checked_add(count)
-            .ok_or(TxRootError::ChunkRangeOverflow {
+            .ok_or(NotedError::ChunkRangeOverflow {
                 start: total,
                 width: count,
             })
@@ -868,11 +869,11 @@ pub fn checked_ledger_total_chunks(
     parent_total: u64,
     txs: &[DataTransactionHeader],
     chunk_size: u64,
-) -> Result<u64, TxRootError> {
+) -> Result<u64, NotedError> {
     let added = calculate_chunks_added(txs, chunk_size)?;
     parent_total
         .checked_add(added)
-        .ok_or(TxRootError::ChunkRangeOverflow {
+        .ok_or(NotedError::ChunkRangeOverflow {
             start: parent_total,
             width: added,
         })
@@ -1272,46 +1273,40 @@ pub type TxRoot = H256;
 pub struct TxRootProof {
     /// Last block-relative chunk index of this transaction.
     pub last_chunk_index: u64,
-    /// Plain RFC 9162 proof bytes for this transaction.
+    /// Noted-tree proof bytes for this transaction.
     pub proof: Vec<u8>,
 }
 
 /// Verify one transaction-root proof against its complete entry.
 ///
-/// Returns the block chunk range and the authenticated block total.
+/// Returns the block-relative chunk range the proof opens.
 pub fn verify_tx_root_proof(
-    tx_root: &H256,
+    tx_root: &NotedRoot<TxRootDomain>,
     leaf_index: usize,
     leaf_count: usize,
-    tx_path: &[u8],
+    tx_path: &NotedProof<TxRootDomain>,
     entry: &TxRootEntry,
-) -> Result<(std::ops::Range<u64>, u64), TxRootError> {
-    verify_tx_root_path(
-        &NodeHash::from(tx_root.0),
-        leaf_index,
-        leaf_count,
-        tx_path,
-        entry,
-    )
+) -> Result<std::ops::Range<u64>, NotedVerifyError> {
+    verify_noted_path(tx_root, leaf_index, leaf_count, tx_path, entry)
 }
 
-/// Verify one transaction-root proof and require its path range to start at a trusted offset.
+/// Verify one transaction-root proof and require its range to start at a trusted offset.
 pub fn verify_tx_root_proof_at_offset(
-    tx_root: &H256,
+    tx_root: &NotedRoot<TxRootDomain>,
     leaf_index: usize,
     leaf_count: usize,
-    tx_path: &[u8],
+    tx_path: &NotedProof<TxRootDomain>,
     entry: &TxRootEntry,
     block_chunk_offset: u64,
-) -> Result<(std::ops::Range<u64>, u64), TxRootError> {
-    verify_tx_root_path_at_offset(
-        &NodeHash::from(tx_root.0),
-        leaf_index,
-        leaf_count,
-        tx_path,
-        entry,
-        block_chunk_offset,
-    )
+) -> Result<std::ops::Range<u64>, NotedVerifyError> {
+    let opened = verify_tx_root_proof(tx_root, leaf_index, leaf_count, tx_path, entry)?;
+    if opened.start != block_chunk_offset {
+        return Err(NotedVerifyError::StartMismatch {
+            expected: block_chunk_offset,
+            actual: opened.start,
+        });
+    }
+    Ok(opened)
 }
 
 #[derive(
@@ -1332,7 +1327,7 @@ pub fn verify_tx_root_proof_at_offset(
 pub struct DataTransactionLedger {
     /// Unique identifier for this ledger, maps to discriminant in `Ledger` enum
     pub ledger_id: u32,
-    /// Root of the plain RFC 9162 tree built from the ledger transaction leaves.
+    /// Root of the noted tree built from the ledger transaction leaves.
     pub tx_root: H256,
     /// List of transaction ids included in the block
     pub tx_ids: H256List,
@@ -1428,29 +1423,30 @@ impl DataTransactionLedger {
 
     /// Compute a ledger `tx_root` and all transaction paths.
     ///
-    /// Leaves use transaction order and block-relative chunk ranges. An empty
+    /// Leaves use transaction order and cumulative chunk ends. An empty
     /// ledger keeps the protocol value `H256::zero()`. Geometry is checked per
     /// entry, so an empty list accepts `chunk_size` 0.
     pub fn merklize_tx_root(
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
         chunk_size: u64,
-    ) -> Result<(H256, Vec<TxRootProof>), TxRootError> {
+    ) -> Result<(H256, Vec<TxRootProof>), NotedError> {
         let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
-        let tree = TxRootTree::from_entries(&entries)?;
+        let tree = NotedTree::<TxRootDomain>::from_entries(&entries)
+            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, chunk_size))?;
         let mut proofs = Vec::with_capacity(data_txs.len());
         let mut end = 0_u64;
         for (leaf_index, tx) in data_txs.iter().enumerate() {
             let chunk_count = checked_tx_chunk_count(tx.data_size, chunk_size)?;
             end = end
                 .checked_add(chunk_count)
-                .ok_or(TxRootError::ChunkRangeOverflow {
+                .ok_or(NotedError::ChunkRangeOverflow {
                     start: end,
                     width: chunk_count,
                 })?;
             proofs.push(TxRootProof {
                 last_chunk_index: end - 1,
-                proof: tree.proof(leaf_index)?,
+                proof: tree.proof(leaf_index)?.into_bytes(),
             });
         }
         Ok((H256(*tree.root().as_bytes()), proofs))
@@ -1463,10 +1459,32 @@ impl DataTransactionLedger {
         ledger_id: u32,
         data_txs: &[DataTransactionHeader],
         chunk_size: u64,
-    ) -> Result<H256, TxRootError> {
+    ) -> Result<H256, NotedError> {
         let entries = Self::tx_root_entries(ledger_id, data_txs, chunk_size);
-        let tree = TxRootTree::from_entries(&entries)?;
+        let tree = NotedTree::<TxRootDomain>::from_entries(&entries)
+            .map_err(|err| Self::map_tx_root_overflow(err, data_txs, chunk_size))?;
         Ok(H256(*tree.root().as_bytes()))
+    }
+
+    fn map_tx_root_overflow(
+        err: NotedError,
+        data_txs: &[DataTransactionHeader],
+        chunk_size: u64,
+    ) -> NotedError {
+        if !matches!(err, NotedError::OffsetOverflow { .. }) {
+            return err;
+        }
+        let mut start = 0_u64;
+        for tx in data_txs {
+            let Ok(width) = checked_tx_chunk_count(tx.data_size, chunk_size) else {
+                break;
+            };
+            match start.checked_add(width) {
+                Some(end) => start = end,
+                None => return NotedError::ChunkRangeOverflow { start, width },
+            }
+        }
+        err
     }
 }
 
@@ -2338,6 +2356,7 @@ mod tests {
     use super::*;
     use alloy_primitives::{Signature, keccak256};
     use alloy_rlp::Decodable;
+    use irys_data_tree::{NotedError, NotedProof, NotedRoot, TxRootDomain};
     use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
     use serde_json;
     use zerocopy::IntoBytes as _;
@@ -2371,7 +2390,7 @@ mod tests {
         let overflow = checked_ledger_total_chunks(u64::MAX - 1, &[two_chunks], 1).unwrap_err();
         assert_eq!(
             overflow,
-            TxRootError::ChunkRangeOverflow {
+            NotedError::ChunkRangeOverflow {
                 start: u64::MAX - 1,
                 width: 2,
             }
@@ -2381,7 +2400,7 @@ mod tests {
         let sum_overflow = calculate_chunks_added(&[max_tx.clone(), max_tx], 1).unwrap_err();
         assert_eq!(
             sum_overflow,
-            TxRootError::ChunkRangeOverflow {
+            NotedError::ChunkRangeOverflow {
                 start: u64::MAX,
                 width: u64::MAX,
             }
@@ -2390,7 +2409,7 @@ mod tests {
         let zero = tx_with_data_size(0);
         assert_eq!(
             calculate_chunks_added(&[zero], 32).unwrap_err(),
-            TxRootError::DataSizeZero
+            NotedError::DataSizeZero
         );
     }
 
@@ -2692,22 +2711,24 @@ mod tests {
         let (tx_root, proofs) =
             DataTransactionLedger::merklize_tx_root(0, &txs, TX_ROOT_TEST_CHUNK_SIZE).unwrap();
 
+        let root = NotedRoot::<TxRootDomain>::from_header(tx_root.0);
         let mut block_chunk_offset = 0;
         for (leaf_index, proof) in proofs.into_iter().enumerate() {
             let entry =
                 DataTransactionLedger::tx_root_entry(0, &txs[leaf_index], TX_ROOT_TEST_CHUNK_SIZE);
-            let (opened, block_total) = verify_tx_root_proof_at_offset(
-                &tx_root,
+            let opened = verify_tx_root_proof_at_offset(
+                &root,
                 leaf_index,
                 txs.len(),
-                &proof.proof,
+                &NotedProof::from_block(proof.proof),
                 &entry,
                 block_chunk_offset,
             )
             .unwrap();
-            assert_eq!(block_total, 160);
+            assert_eq!(opened.start, block_chunk_offset);
             block_chunk_offset = opened.end;
         }
+        assert_eq!(block_chunk_offset, 160);
     }
 
     #[test]
@@ -4381,8 +4402,28 @@ mod tests {
         let tx = receipt_tx(H256::from([1; 32]), 0);
         assert!(matches!(
             DataTransactionLedger::merklize_tx_root(0, &[tx], TX_ROOT_TEST_CHUNK_SIZE),
-            Err(TxRootError::DataSizeZero)
+            Err(NotedError::DataSizeZero)
         ));
+    }
+
+    #[test]
+    fn tx_root_builders_preserve_chunk_range_overflow_diagnostic() {
+        let txs = [
+            receipt_tx(H256::from([1; 32]), u64::MAX),
+            receipt_tx(H256::from([2; 32]), 1),
+        ];
+        let expected = NotedError::ChunkRangeOverflow {
+            start: u64::MAX,
+            width: 1,
+        };
+        assert_eq!(
+            DataTransactionLedger::merklize_tx_root(0, &txs, 1).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            DataTransactionLedger::compute_tx_root(0, &txs, 1).unwrap_err(),
+            expected
+        );
     }
 
     #[test]
