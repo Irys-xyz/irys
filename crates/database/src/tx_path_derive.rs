@@ -2391,9 +2391,9 @@ mod tests {
             Ok(())
         })?;
 
-        crate::migration::reset_full_consensus_scans();
+        crate::migration::reset_full_consensus_scans(&db);
         super::ensure_offline_consensus_headers(&db)?;
-        assert_eq!(crate::migration::full_consensus_scans(), 1);
+        assert_eq!(crate::migration::full_consensus_scans(&db), 1);
         let pool = super::tx_path_derive_pool(2)?;
         for height in 1..=3 {
             let offset = (u64::try_from(height)? - 1) * 2;
@@ -2406,7 +2406,7 @@ mod tests {
             )?;
         }
         assert_eq!(
-            crate::migration::full_consensus_scans(),
+            crate::migration::full_consensus_scans(&db),
             1,
             "each read must check its own rows"
         );
@@ -2478,9 +2478,9 @@ mod tests {
         })
         .expect("seed a legacy V7 block");
 
-        crate::migration::reset_full_consensus_scans();
+        crate::migration::reset_full_consensus_scans(&db);
         super::ensure_offline_consensus_headers(&db).expect("a legacy V7 store opens");
-        assert_eq!(crate::migration::full_consensus_scans(), 1);
+        assert_eq!(crate::migration::full_consensus_scans(&db), 1);
 
         let tagged = crate::compact_row::encode_block(&block).expect("tag the block");
         assert_eq!(tagged[0] & 0x80, 0x80);
@@ -2504,7 +2504,7 @@ mod tests {
             rejected.to_string().contains("new storage tag"),
             "{rejected}"
         );
-        assert_eq!(crate::migration::full_consensus_scans(), 1);
+        assert_eq!(crate::migration::full_consensus_scans(&db), 1);
 
         db.update_eyre(|tx| {
             crate::set_database_schema_version(tx, irys_types::DatabaseVersion::CURRENT)?;
@@ -2513,7 +2513,7 @@ mod tests {
         .expect("stamp V8");
         derive_tx_path_synthetic(&db, &[header.id], &block.block_hash, 0, TEST_CHUNK_SIZE)
             .expect("V8 synthetic derive accepts the tagged block");
-        assert_eq!(crate::migration::full_consensus_scans(), 1);
+        assert_eq!(crate::migration::full_consensus_scans(&db), 1);
     }
 
     #[test]

@@ -776,6 +776,8 @@ fn validate_consensus_rows(
     allow_new: bool,
 ) -> eyre::Result<()> {
     read_without_timeout(consensus, |tx| {
+        #[cfg(test)]
+        note_full_consensus_scan(tx);
         validate_consensus_rows_in_tx(tx, check_data, allow_new)
     })
 }
@@ -799,16 +801,73 @@ fn pause_full_scan_for_test() {
 }
 
 #[cfg(test)]
-static FULL_CONSENSUS_SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FULL_CONSENSUS_SCANS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 #[cfg(test)]
-pub(crate) fn reset_full_consensus_scans() {
-    FULL_CONSENSUS_SCANS.store(0, std::sync::atomic::Ordering::SeqCst);
+fn consensus_scan_key(db: &DatabaseEnv) -> usize {
+    use reth_db::Database as _;
+
+    let tx = db.tx().expect("scan counter transaction");
+    tx.inner().env().with_raw_env_ptr(|ptr| ptr as usize)
 }
 
 #[cfg(test)]
-pub(crate) fn full_consensus_scans() -> u64 {
-    FULL_CONSENSUS_SCANS.load(std::sync::atomic::Ordering::SeqCst)
+fn note_full_consensus_scan(tx: &<DatabaseEnv as crate::reth_db::Database>::TX) {
+    let key = tx.inner().env().with_raw_env_ptr(|ptr| ptr as usize);
+    let mut counts = FULL_CONSENSUS_SCANS.lock().expect("scan count");
+    *counts.entry(key).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+pub(crate) fn reset_full_consensus_scans(db: &DatabaseEnv) {
+    let mut counts = FULL_CONSENSUS_SCANS.lock().expect("scan count");
+    counts.insert(consensus_scan_key(db), 0);
+}
+
+#[cfg(test)]
+pub(crate) fn full_consensus_scans(db: &DatabaseEnv) -> u64 {
+    let counts = FULL_CONSENSUS_SCANS.lock().expect("scan count");
+    counts.get(&consensus_scan_key(db)).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod scan_count {
+    use super::DatabaseEnv;
+    use crate::db::IrysDatabaseExt as _;
+    use crate::tables::ConsensusTables;
+    use crate::{IrysDatabaseArgs as _, open_or_create_db, set_database_schema_version};
+    use irys_testing_utils::utils::TempDirBuilder;
+    use irys_types::DatabaseVersion;
+    use reth_db::mdbx::DatabaseArguments;
+
+    fn stamped_v8() -> (impl Drop, DatabaseEnv) {
+        let dir = TempDirBuilder::new().build();
+        let db = open_or_create_db(
+            dir.path(),
+            ConsensusTables::ALL,
+            DatabaseArguments::irys_testing().expect("testing args"),
+        )
+        .expect("open db");
+        db.update_eyre(|tx| {
+            set_database_schema_version(tx, DatabaseVersion::CURRENT)?;
+            Ok(())
+        })
+        .expect("stamp V8");
+        (dir, db)
+    }
+
+    #[test]
+    fn a_scan_of_another_database_leaves_this_count_unchanged() {
+        let (_dir_a, db_a) = stamped_v8();
+        let (_dir_b, db_b) = stamped_v8();
+        super::reset_full_consensus_scans(&db_a);
+        super::validate_v8_consensus_rows(&db_b).expect("scan the other database");
+        assert_eq!(super::full_consensus_scans(&db_a), 0);
+        super::validate_v8_consensus_rows(&db_a).expect("scan this database");
+        assert_eq!(super::full_consensus_scans(&db_a), 1);
+    }
 }
 
 fn check_tagged_row(
@@ -918,10 +977,6 @@ pub(crate) fn validate_consensus_rows_in_tx<TX>(
 where
     TX: reth_db::transaction::DbTx,
 {
-    #[cfg(test)]
-    {
-        FULL_CONSENSUS_SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
     use crate::tables::{IrysBlockHeaders, IrysCommitments, IrysDataTxHeaders};
     use reth_db::cursor::DbCursorRO as _;
     use reth_db_api::tables::RawTable;
