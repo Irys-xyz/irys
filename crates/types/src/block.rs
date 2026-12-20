@@ -2063,15 +2063,27 @@ impl SealedBlock {
     /// `chain_id` comes from the consensus config. See
     /// [`IrysBlockHeader::is_signature_valid`].
     ///
-    /// A version 2 header that carries `poa.chunk` must have
-    /// `sha256(chunk) == chunk_hash`. Version 1 signs those bytes in its RLP
-    /// preimage. A version 2 header with no chunk is not checked here.
+    /// A version 2 capacity header has no chunk. A supplied chunk is refused
+    /// before the signature check. A version 2 data header that carries
+    /// `poa.chunk` must have `sha256(chunk) == chunk_hash`. Version 1 signs
+    /// those bytes in its RLP preimage. A version 2 header with no chunk is
+    /// not checked here.
     pub fn new(
         header: impl Into<Arc<IrysBlockHeader>>,
         body: BlockBody,
         chain_id: ChainId,
     ) -> eyre::Result<Self> {
         let header: Arc<IrysBlockHeader> = header.into();
+        if let IrysBlockHeader::V2(_) = header.as_ref()
+            && header.poa.chunk.is_some()
+            && header.poa.tx_path.is_none()
+            && header.poa.data_path.is_none()
+        {
+            eyre::bail!(
+                "version 2 capacity header must not carry a chunk, block hash {:?}",
+                header.block_hash
+            );
+        }
         eyre::ensure!(
             header.is_signature_valid(chain_id),
             "Invalid block signature for block hash {:?}",
@@ -4006,6 +4018,9 @@ mod tests {
         let chunk = b"chunk-bytes".to_vec();
         matched.chunk_hash = H256(crate::hash_sha256(&chunk));
         matched.poa.chunk = Some(Base64(chunk));
+        matched.poa.tx_path = Some(Base64(vec![1; 8]));
+        matched.poa.data_path = Some(Base64(vec![2; 8]));
+        matched.poa.ledger_id = Some(DataLedger::Publish.into());
         config
             .irys_signer()
             .sign_block_header(&mut matched)
@@ -4049,6 +4064,25 @@ mod tests {
         };
         SealedBlock::new(version_1, version_1_body, chain_id)
             .expect("version 1 does not bind the chunk to chunk_hash");
+
+        let mut capacity = IrysBlockHeader::V2(mock_header());
+        let capacity_chunk = capacity
+            .poa
+            .chunk
+            .clone()
+            .expect("the mock carries a chunk");
+        capacity.chunk_hash = H256(crate::hash_sha256(capacity_chunk.as_ref()));
+        assert!(capacity.poa.tx_path.is_none() && capacity.poa.data_path.is_none());
+        capacity.signature = IrysSignature::default();
+        let capacity_body = BlockBody {
+            block_hash: capacity.block_hash,
+            ..BlockBody::default()
+        };
+        let capacity_err = SealedBlock::new(capacity, capacity_body, chain_id).unwrap_err();
+        assert!(
+            capacity_err.to_string().contains("capacity"),
+            "a matching capacity chunk is refused before the signature check: {capacity_err}"
+        );
     }
 
     /// The stored id and the signer are checked on their own. The body id stays
