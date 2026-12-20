@@ -5,7 +5,7 @@ use crate::db::IrysDatabaseExt as _;
 use crate::reth_db::DatabaseEnv;
 use crate::reth_db::transaction::DbTxMut as _;
 use crate::tables::{IrysBlockHeaders, IrysCommitments, IrysPoAChunks};
-use irys_types::{DatabaseVersion, H256};
+use irys_types::DatabaseVersion;
 use reth_db_api::tables::{RawKey, RawTable, RawValue};
 
 pub fn json() -> &'static str {
@@ -14,28 +14,28 @@ pub fn json() -> &'static str {
 
 /// Stamp a V4 consensus store and write release header, chunk, and commitment rows.
 ///
-/// `headers` is `(block hash, header bytes, chunk bytes)`.
-/// `commitments` is `(id, commitment bytes)`.
+/// `headers` is `(raw key bytes, header bytes, chunk bytes)`.
+/// `commitments` is `(raw key bytes, commitment bytes)`.
 pub fn put_v4_rows(
     consensus: &DatabaseEnv,
     cache: &DatabaseEnv,
-    headers: &[(H256, Vec<u8>, Vec<u8>)],
-    commitments: &[(H256, Vec<u8>)],
+    headers: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
+    commitments: &[(Vec<u8>, Vec<u8>)],
 ) -> eyre::Result<()> {
     consensus.update_eyre(|tx| {
-        for (hash, value, chunk) in headers {
+        for (key, value, chunk) in headers {
             tx.put::<RawTable<IrysBlockHeaders>>(
-                RawKey::new(*hash),
+                RawKey::from_vec(key.clone()),
                 RawValue::from_vec(value.clone()),
             )?;
             tx.put::<RawTable<IrysPoAChunks>>(
-                RawKey::new(*hash),
+                RawKey::from_vec(key.clone()),
                 RawValue::from_vec(chunk.clone()),
             )?;
         }
-        for (id, value) in commitments {
+        for (key, value) in commitments {
             tx.put::<RawTable<IrysCommitments>>(
-                RawKey::new(*id),
+                RawKey::from_vec(key.clone()),
                 RawValue::from_vec(value.clone()),
             )?;
         }

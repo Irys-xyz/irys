@@ -78,19 +78,32 @@ fn raw_value<T: reth_db_api::table::Table<Key = H256>>(db: &DatabaseEnv, key: H2
     .expect("read row")
 }
 
+fn raw_value_by_bytes<T: reth_db_api::table::Table<Key = H256>>(
+    db: &DatabaseEnv,
+    key: &[u8],
+) -> Vec<u8> {
+    db.view_eyre(|tx| {
+        Ok(tx
+            .get::<RawTable<T>>(RawKey::from_vec(key.to_vec()))?
+            .expect("row")
+            .into_value())
+    })
+    .expect("read row")
+}
+
 fn stamp(db: &DatabaseEnv) -> Option<u32> {
     let mut tx = db.tx().expect("tx");
     crate::database_schema_version(&mut tx).expect("stamp")
 }
 
-fn header_rows(doc: &Value) -> Vec<(H256, Vec<u8>, Vec<u8>)> {
+fn header_rows(doc: &Value) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     doc["headers"]
         .as_array()
         .expect("headers")
         .iter()
         .map(|header| {
             (
-                hash32(header["block_hash"].as_str().expect("hash")),
+                unhex(header["key_hex"].as_str().expect("key")),
                 unhex(header["value_hex"].as_str().expect("value")),
                 unhex(header["chunk_hex"].as_str().expect("chunk")),
             )
@@ -98,14 +111,14 @@ fn header_rows(doc: &Value) -> Vec<(H256, Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-fn commitment_rows(doc: &Value) -> Vec<(H256, Vec<u8>)> {
+fn commitment_rows(doc: &Value) -> Vec<(Vec<u8>, Vec<u8>)> {
     doc["commitments"]
         .as_array()
         .expect("commitments")
         .iter()
         .map(|commitment| {
             (
-                hash32(commitment["id"].as_str().expect("id")),
+                unhex(commitment["key_hex"].as_str().expect("key")),
                 unhex(commitment["value_hex"].as_str().expect("value")),
             )
         })
@@ -114,18 +127,24 @@ fn commitment_rows(doc: &Value) -> Vec<(H256, Vec<u8>)> {
 
 fn assert_release_bytes(consensus: &DatabaseEnv, doc: &Value) {
     for header in doc["headers"].as_array().expect("headers") {
-        let hash = hash32(header["block_hash"].as_str().expect("hash"));
+        let key = unhex(header["key_hex"].as_str().expect("key"));
         let value = unhex(header["value_hex"].as_str().expect("value"));
         let chunk = unhex(header["chunk_hex"].as_str().expect("chunk"));
         assert_eq!(value.first().map(|byte| byte & 0x80), Some(0));
-        assert_eq!(raw_value::<IrysBlockHeaders>(consensus, hash), value);
-        assert_eq!(raw_value::<IrysPoAChunks>(consensus, hash), chunk);
+        assert_eq!(
+            raw_value_by_bytes::<IrysBlockHeaders>(consensus, &key),
+            value
+        );
+        assert_eq!(raw_value_by_bytes::<IrysPoAChunks>(consensus, &key), chunk);
     }
     for commitment in doc["commitments"].as_array().expect("commitments") {
-        let id = hash32(commitment["id"].as_str().expect("id"));
+        let key = unhex(commitment["key_hex"].as_str().expect("key"));
         let value = unhex(commitment["value_hex"].as_str().expect("value"));
         assert_eq!(value.first().map(|byte| byte & 0x80), Some(0));
-        assert_eq!(raw_value::<IrysCommitments>(consensus, id), value);
+        assert_eq!(
+            raw_value_by_bytes::<IrysCommitments>(consensus, &key),
+            value
+        );
     }
 }
 
@@ -368,16 +387,25 @@ fn compact_db_mainnet_502_flat_proof_row_is_refused() -> eyre::Result<()> {
     let decode_error = crate::compact_row::decode_block(&value).expect_err("grouped reader");
     assert_eq!(decode_error.reason, "trailing bytes");
 
+    let key = unhex(flat["key_hex"].as_str().expect("key"));
     let consensus_dir = TempDirBuilder::new().build();
     let cache_dir = TempDirBuilder::new().build();
     let (consensus, cache) = open_pair(consensus_dir.path(), cache_dir.path());
-    put_v4_rows(&consensus, &cache, &[(hash, value.clone(), chunk)], &[])?;
+    put_v4_rows(
+        &consensus,
+        &cache,
+        &[(key.clone(), value.clone(), chunk)],
+        &[],
+    )?;
     let error = ensure_db_version_compatible(&consensus, &cache).expect_err("flat proof");
     assert_eq!(
         error.downcast_ref::<DatabaseMigrationError>(),
         Some(&DatabaseMigrationError::BlockHeadersWithIngressProofV1)
     );
     assert_eq!(stamp(&consensus), Some(u32::from(DatabaseVersion::V4)));
-    assert_eq!(raw_value::<IrysBlockHeaders>(&consensus, hash), value);
+    assert_eq!(
+        raw_value_by_bytes::<IrysBlockHeaders>(&consensus, &key),
+        value
+    );
     Ok(())
 }

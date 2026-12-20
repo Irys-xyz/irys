@@ -42,6 +42,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 irys-types = { workspace = true, features = ["test-utils"] }
+irys-storage = { workspace = true, features = ["test-utils"] }
 workspace-hack.workspace = true
 irys-vdf = { workspace = true, features = ["test-utils"] }
 irys-domain = { workspace = true, features = ["bench", "test-utils"] }

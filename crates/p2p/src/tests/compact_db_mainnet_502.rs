@@ -48,25 +48,25 @@ fn hash32(text: &str) -> H256 {
 fn compact_db_mainnet_502_cold_gossip_read_sees_legacy_and_new_rows() -> eyre::Result<()> {
     let doc = capture();
     let chain_id = doc["chain_id"].as_u64().expect("chain id");
-    let headers: Vec<(H256, Vec<u8>, Vec<u8>)> = doc["headers"]
+    let headers: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = doc["headers"]
         .as_array()
         .expect("headers")
         .iter()
         .map(|header| {
             (
-                hash32(header["block_hash"].as_str().expect("hash")),
+                unhex(header["key_hex"].as_str().expect("key")),
                 unhex(header["value_hex"].as_str().expect("value")),
                 unhex(header["chunk_hex"].as_str().expect("chunk")),
             )
         })
         .collect();
-    let commitments: Vec<(H256, Vec<u8>)> = doc["commitments"]
+    let commitments: Vec<(Vec<u8>, Vec<u8>)> = doc["commitments"]
         .as_array()
         .expect("commitments")
         .iter()
         .map(|commitment| {
             (
-                hash32(commitment["id"].as_str().expect("id")),
+                unhex(commitment["key_hex"].as_str().expect("key")),
                 unhex(commitment["value_hex"].as_str().expect("value")),
             )
         })
@@ -133,7 +133,7 @@ fn compact_db_mainnet_502_cold_gossip_read_sees_legacy_and_new_rows() -> eyre::R
     assert_eq!(read.poa.chunk.as_ref().expect("new chunk").0, chunk);
     assert!(read.is_signature_valid(chain_id));
 
-    let legacy_hash = headers[0].0;
+    let legacy_hash = hash32(doc["headers"][0]["block_hash"].as_str().expect("hash"));
     let legacy = get_block_header(&tree, &db, legacy_hash, true)?.expect("legacy still present");
     assert_eq!(
         hex(&legacy.poa.chunk.as_ref().expect("legacy chunk").0),
