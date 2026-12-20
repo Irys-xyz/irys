@@ -230,6 +230,32 @@ where
     }
 }
 
+/// Submit one PoA job. A version 2 capacity job takes a shared permit first.
+/// The permit moves into the job and stays until the job returns. Trusted sync
+/// uses this path: skipping VDF does not skip the capacity check.
+async fn spawn_poa_blocking<T, F>(
+    capacity_permits: Option<&Arc<tokio::sync::Semaphore>>,
+    work: F,
+) -> tokio::task::JoinHandle<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = match capacity_permits {
+        Some(permits) => Some(
+            Arc::clone(permits)
+                .acquire_owned()
+                .await
+                .expect("v2 capacity permits stay open"),
+        ),
+        None => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+}
+
 impl BlockValidationTask {
     pub(super) fn new(
         sealed_block: Arc<SealedBlock>,
@@ -781,7 +807,10 @@ impl BlockValidationTask {
                             .delta_for_block(header.timestamp_secs()),
                     })
                 };
-                let handle = tokio::task::spawn_blocking(move || {
+                let capacity_permits = v2_capacity_link
+                    .is_some()
+                    .then_some(&self.service_inner.v2_capacity_permits);
+                let handle = spawn_poa_blocking(capacity_permits, move || {
                     let _guard = poa_span.enter();
                     // A version 2 capacity header has no chunk. Check both
                     // hashes from one entropy chunk, including on trusted sync.
@@ -813,7 +842,8 @@ impl BlockValidationTask {
                         block_height,
                     )
                     .map(|()| ValidationResult::Valid)
-                });
+                })
+                .await;
                 // Publish the abort handle so the cancel arm can mark the
                 // JoinHandle aborted. NOTE: `AbortHandle::abort()` on a
                 // `spawn_blocking` task does NOT stop the thread — the
@@ -3214,5 +3244,145 @@ mod resolve_stage_result_against_parent_tests {
         )
         .await;
         assert_eq!(result.unwrap_err(), ValidationCancelReason::ParentMissing);
+    }
+}
+
+#[cfg(test)]
+mod capacity_permit_tests {
+    use super::spawn_poa_blocking;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct Hold {
+        release: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl Hold {
+        fn new() -> Self {
+            Self {
+                release: Mutex::new(false),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn wait(&self) {
+            let mut release = self.release.lock().unwrap_or_else(|err| err.into_inner());
+            while !*release {
+                release = self.cv.wait(release).unwrap_or_else(|err| err.into_inner());
+            }
+        }
+
+        fn release(&self) {
+            *self.release.lock().unwrap_or_else(|err| err.into_inner()) = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct Counts {
+        entered: AtomicUsize,
+        peak: AtomicUsize,
+        finished: AtomicUsize,
+    }
+
+    fn job(counts: &Arc<Counts>, hold: &Arc<Hold>) {
+        let now = counts.entered.fetch_add(1, Ordering::SeqCst) + 1;
+        counts.peak.fetch_max(now, Ordering::SeqCst);
+        hold.wait();
+        counts.entered.fetch_sub(1, Ordering::SeqCst);
+        counts.finished.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Trusted sync can start a capacity job for each completed VDF stage.
+    /// Two permits are free. Four jobs are submitted. The peak stays at two.
+    /// Abort keeps the permit until the job returns.
+    #[tokio::test]
+    async fn trusted_sync_capacity_jobs_share_a_permit_until_the_job_ends() {
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        let counts = Arc::new(Counts {
+            entered: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
+        });
+        let hold = Arc::new(Hold::new());
+        let _release = Release(&hold);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..4 {
+            let tx = tx.clone();
+            let permits = Arc::clone(&permits);
+            let counts = Arc::clone(&counts);
+            let hold = Arc::clone(&hold);
+            tokio::spawn(async move {
+                let handle = spawn_poa_blocking(Some(&permits), move || job(&counts, &hold)).await;
+                let _ = tx.send(handle);
+            });
+        }
+        drop(tx);
+
+        let mut handles = Vec::new();
+        let collect = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(collect);
+        loop {
+            tokio::select! {
+                () = &mut collect => break,
+                maybe = rx.recv() => match maybe {
+                    Some(handle) => {
+                        handles.push(handle);
+                        if handles.len() == 2 {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+            }
+        }
+
+        let settle = Instant::now();
+        loop {
+            let peak = counts.peak.load(Ordering::SeqCst);
+            let entered = counts.entered.load(Ordering::SeqCst);
+            assert!(
+                peak <= 2,
+                "peak capacity jobs is {peak}, the shared permit allows 2"
+            );
+            if entered >= 2 && settle.elapsed() >= Duration::from_millis(400) {
+                break;
+            }
+            assert!(
+                settle.elapsed() < Duration::from_secs(2),
+                "entered {entered}, peak {peak}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(counts.entered.load(Ordering::SeqCst), 2);
+
+        for handle in &handles {
+            handle.abort();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            counts.entered.load(Ordering::SeqCst),
+            2,
+            "a cancelled job keeps its permit"
+        );
+        assert_eq!(permits.available_permits(), 0);
+
+        hold.release();
+        let done = Instant::now();
+        while counts.finished.load(Ordering::SeqCst) < 4 && done.elapsed() < Duration::from_secs(2)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(counts.finished.load(Ordering::SeqCst), 4);
+        assert_eq!(counts.peak.load(Ordering::SeqCst), 2);
+    }
+
+    struct Release<'a>(&'a Hold);
+
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
     }
 }

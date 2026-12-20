@@ -434,6 +434,10 @@ pub(crate) struct ValidationServiceInner {
     /// The node's block reward curve, shared with block production and
     /// prevalidation.
     pub(crate) reward_curve: Arc<HalvingCurve>,
+    /// Shared bound for version 2 capacity entropy jobs. Trusted sync starts
+    /// one job per completed VDF stage and does not wait for the previous job.
+    /// The permit stays inside the job, so a cancel does not free it early.
+    pub(crate) v2_capacity_permits: Arc<tokio::sync::Semaphore>,
     /// Bounded hash-keyed cache of fork-local VDF recall windows so consecutive
     /// blocks on any branch extend their parent's prefix in O(1) without MDBX.
     pub(crate) recall_window_cache: Arc<RecallWindowCache>,
@@ -520,6 +524,9 @@ impl ValidationService {
                         validation_enabled: validation_enabled_clone,
                         chain_sync_state,
                         reward_curve,
+                        v2_capacity_permits: Arc::new(tokio::sync::Semaphore::new(
+                            std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+                        )),
                         recall_window_cache: Arc::new(RecallWindowCache::new()),
                         ingress_signer_cache: Mutex::new(VecDeque::new()),
                     }),
