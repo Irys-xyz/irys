@@ -311,10 +311,14 @@ enum ModuleWriteOutcome {
     /// or (enqueue only) it is at its pending-memory ceiling.
     Paused,
     /// No module wrote, paused, skipped, or held an in-flight write.
-    /// Every placement is [`irys_domain::ChunkType::Data`], or no module has
-    /// a placement. A success reply means a copy exists in a module or in
-    /// the cache.
+    /// At least one local offset exists, and every one is
+    /// [`irys_domain::ChunkType::Data`]. A success reply means that copy
+    /// exists. The ingest is not counted again.
     NothingToWrite,
+    /// No module wrote. The commitment may be indexed, but this chunk has
+    /// no offset in the scanned modules. The placed path uses the
+    /// missing-placement park. The cached path still holds the body.
+    NoLocalOffset,
     /// No module wrote. A placement exists and it is not
     /// [`irys_domain::ChunkType::Data`]. The chunk is not stored there yet.
     /// The cached path still has the body, so it treats this like
@@ -329,21 +333,36 @@ enum ModuleWriteOutcome {
     PartialWrite,
 }
 
-/// `true` when `module` has a placement for `chunk` that is not
-/// [`irys_domain::ChunkType::Data`].
-///
-/// `false` when the module has no placement. A read error is `true`: this
-/// scan cannot show that the placement is `Data`, so the sender retries.
-fn placement_is_not_data(module: &StorageModule, chunk: &UnpackedChunk) -> bool {
+/// Where this module's index puts one transaction chunk.
+enum LocalPlacement {
+    /// No commitment row.
+    Absent,
+    /// The commitment is indexed. This chunk's offset is outside the partition.
+    Outside,
+    /// At least one local offset exists, and every one is `Data`.
+    Data,
+    /// A local offset is not `Data`, or the placement read failed.
+    NotData,
+}
+
+fn local_placement(module: &StorageModule, chunk: &UnpackedChunk) -> LocalPlacement {
     let commitment = chunk.data_commitment(&module.config.data_tree_geometry());
     let offsets = match module.partition_offsets_for_commitment_chunk(commitment, chunk.tx_offset) {
         Ok(Some(offsets)) => offsets,
-        Ok(None) => return false,
-        Err(_) => return true,
+        Ok(None) => return LocalPlacement::Absent,
+        Err(_) => return LocalPlacement::NotData,
     };
-    offsets
+    if offsets.is_empty() {
+        return LocalPlacement::Outside;
+    }
+    if offsets
         .iter()
-        .any(|offset| module.get_chunk_type(offset) != Some(irys_domain::ChunkType::Data))
+        .all(|offset| module.get_chunk_type(offset) == Some(irys_domain::ChunkType::Data))
+    {
+        LocalPlacement::Data
+    } else {
+        LocalPlacement::NotData
+    }
 }
 
 fn classify_module_writes(
@@ -351,6 +370,7 @@ fn classify_module_writes(
     paused: bool,
     skipped_any: bool,
     not_stored: bool,
+    confirmed_data: bool,
 ) -> ModuleWriteOutcome {
     if skipped_any {
         ModuleWriteOutcome::PartialWrite
@@ -360,8 +380,10 @@ fn classify_module_writes(
         ModuleWriteOutcome::Written
     } else if not_stored {
         ModuleWriteOutcome::NotStored
-    } else {
+    } else if confirmed_data {
         ModuleWriteOutcome::NothingToWrite
+    } else {
+        ModuleWriteOutcome::NoLocalOffset
     }
 }
 
@@ -375,6 +397,7 @@ async fn write_chunk_to_assigned_modules(
     let mut checked_any = false;
     let mut skipped_any = false;
     let mut not_stored = false;
+    let mut confirmed_data = false;
     for sm in modules {
         #[cfg(test)]
         tests::MODULE_WRITE_OBSERVER.with(|observer| {
@@ -406,8 +429,12 @@ async fn write_chunk_to_assigned_modules(
         if writeable_offsets.is_empty() {
             if sm.has_in_flight_index_for(chunk) {
                 in_flight = true;
-            } else if placement_is_not_data(sm, chunk) {
-                not_stored = true;
+            } else {
+                match local_placement(sm, chunk) {
+                    LocalPlacement::NotData => not_stored = true,
+                    LocalPlacement::Data => confirmed_data = true,
+                    LocalPlacement::Outside | LocalPlacement::Absent => {}
+                }
             }
             continue;
         }
@@ -466,6 +493,7 @@ async fn write_chunk_to_assigned_modules(
         paused,
         skipped_any,
         not_stored,
+        confirmed_data,
     ))
 }
 
@@ -483,6 +511,7 @@ fn enqueue_chunk_to_assigned_modules(
     let mut checked_any = false;
     let mut skipped_any = false;
     let mut not_stored = false;
+    let mut confirmed_data = false;
     for sm in modules {
         #[cfg(test)]
         tests::MODULE_WRITE_OBSERVER.with(|observer| {
@@ -510,8 +539,12 @@ fn enqueue_chunk_to_assigned_modules(
         if writeable_offsets.is_empty() {
             if sm.has_in_flight_index_for(chunk) {
                 in_flight = true;
-            } else if placement_is_not_data(sm, chunk) {
-                not_stored = true;
+            } else {
+                match local_placement(sm, chunk) {
+                    LocalPlacement::NotData => not_stored = true,
+                    LocalPlacement::Data => confirmed_data = true,
+                    LocalPlacement::Outside | LocalPlacement::Absent => {}
+                }
             }
             continue;
         }
@@ -573,6 +606,7 @@ fn enqueue_chunk_to_assigned_modules(
         paused,
         skipped_any,
         not_stored,
+        confirmed_data,
     ))
 }
 
@@ -659,7 +693,8 @@ async fn remember_after_module_writes(
         Ok(
             ModuleWriteOutcome::Written
             | ModuleWriteOutcome::NothingToWrite
-            | ModuleWriteOutcome::NotStored,
+            | ModuleWriteOutcome::NotStored
+            | ModuleWriteOutcome::NoLocalOffset,
         ) => {
             recent_valid_chunks.write().await.put(recent_chunk, ());
         }
@@ -1513,9 +1548,9 @@ impl ChunkIngressServiceInner {
     ///
     /// `Written` and `NothingToWrite` record the chunk key in
     /// `recent_placed_chunks` before parking. The key means a copy exists:
-    /// a module accepted this write, or every placement is already `Data`.
+    /// a module accepted this write, or a local offset is already `Data`.
     /// A replay skips its placement scan, proof verification and module write.
-    /// `NotStored` does not record the key. The sender retries.
+    /// `NotStored` and `NoLocalOffset` do not record the key. The sender retries.
     /// If the pending copy was drained, replaced or evicted, the replay still
     /// attempts to park its body again for a later upload. Parking is best
     /// effort: the per-item cap or an active drain does not fail a chunk that
@@ -1582,6 +1617,19 @@ impl ChunkIngressServiceInner {
                     chunk.tx_offset = %chunk.tx_offset,
                     "Chunk from a storage placement is already stored"
                 );
+            }
+            // The index names the transaction, but this chunk has no offset
+            // here. Use the same park as a chunk with no placement at all.
+            // A failed park is the caller's error. Do not keep the replay key.
+            ModuleWriteOutcome::NoLocalOffset => {
+                self.recent_placed_chunks.write().await.pop(&chunk_key);
+                if source == ChunkIngressSource::Fetched && role == PendingDrainRole::External {
+                    return Err(AdvisoryChunkIngressError::Other(
+                        "fetched chunk has no local storage placement".to_string(),
+                    )
+                    .into());
+                }
+                return self.park_until_header(data_commitment, chunk, role).await;
             }
             // A placement is not Data yet. No module holds the chunk, and
             // this path has no cache row. The sender retries. Do not keep
@@ -4167,6 +4215,29 @@ mod tests {
         submodule_path: &str,
         data_root: H256,
     ) -> eyre::Result<Arc<StorageModule>> {
+        placed_module_indexed(
+            config,
+            module_id,
+            slot_index,
+            submodule_path,
+            data_root,
+            0,
+            1,
+        )
+    }
+
+    /// [`placed_module`] with the transaction indexed at ledger chunks
+    /// `ledger_start..=ledger_end`. A range that starts inside the partition
+    /// and ends past it is a cross-partition transaction.
+    fn placed_module_indexed(
+        config: &irys_types::Config,
+        module_id: usize,
+        slot_index: usize,
+        submodule_path: &str,
+        data_root: H256,
+        ledger_start: u64,
+        ledger_end: u64,
+    ) -> eyre::Result<Arc<StorageModule>> {
         use irys_domain::StorageModuleInfo;
         use irys_types::{
             DataTransactionHeader, DataTransactionHeaderV1, DataTransactionHeaderV1WithMetadata,
@@ -4204,10 +4275,26 @@ mod tests {
         storage_module.index_transaction_data(
             &data_tx,
             &vec![5, 6, 7, 8],
-            LedgerChunkRange(ledger_chunk_offset_ii!(0, 1)),
+            LedgerChunkRange(ledger_chunk_offset_ii!(ledger_start, ledger_end)),
             0,
         )?;
         Ok(storage_module)
+    }
+
+    /// One module indexes a 64-byte upload at ledger chunks 4..=5. Partition
+    /// slot 0 holds chunks 0..=4, so chunk 1 of the upload has no local offset.
+    fn place_upload_crossing_partition(
+        inner: &mut ChunkIngressServiceInner,
+    ) -> eyre::Result<(Arc<StorageModule>, Vec<u8>, H256, Vec<Vec<u8>>)> {
+        use irys_domain::StorageModulesReadGuard;
+
+        let data: Vec<u8> = (0..64_u8).collect();
+        let (data_root, proofs) = data_tree_with_proofs(&data)?;
+        let storage_module = placed_module_indexed(&inner.config, 0, 0, "hdd0", data_root, 4, 5)?;
+        inner.storage_modules_guard = StorageModulesReadGuard::new(Arc::new(
+            std::sync::RwLock::new(vec![Arc::clone(&storage_module)]),
+        ));
+        Ok((storage_module, data, data_root, proofs))
     }
 
     /// Same placement as [`placed_module`], with the span left `Uninitialized`.
@@ -5813,6 +5900,134 @@ mod tests {
         assert_eq!(
             storage_module.get_chunk_type(&offset),
             Some(irys_domain::ChunkType::Data)
+        );
+        Ok(())
+    }
+
+    fn chunk_past_the_partition(data: &[u8], data_root: H256, proofs: &[Vec<u8>]) -> UnpackedChunk {
+        UnpackedChunk {
+            data_root: DataRoot(data_root),
+            data_size: 64,
+            data_path: proofs[1].clone().into(),
+            bytes: data[32..64].to_vec().into(),
+            tx_offset: TxChunkOffset::from(1),
+        }
+    }
+
+    /// The upload crosses the partition. Chunk 1 has no local offset. Success
+    /// without a write would save a replay key for a copy this module does
+    /// not hold. Both write policies must refuse that.
+    #[tokio::test]
+    async fn cross_partition_chunk_is_not_stored_for_either_write_policy() -> eyre::Result<()> {
+        for writes in [ModuleWritePolicy::Await, ModuleWritePolicy::Enqueue] {
+            let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+                .prefix("ingress-cross-partition")
+                .build();
+            let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+            let (storage_module, data, data_root, proofs) =
+                place_upload_crossing_partition(&mut inner)?;
+            let chunk = chunk_past_the_partition(&data, data_root, &proofs);
+            let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+            let commitment = chunk.data_commitment(&inner.config.data_tree_geometry());
+            assert_eq!(
+                storage_module
+                    .partition_offsets_for_commitment_chunk(commitment, TxChunkOffset::from(0),)?,
+                Some(vec![irys_types::PartitionChunkOffset::from(4)]),
+                "chunk 0 of the upload lands on the last offset of this partition"
+            );
+            assert_eq!(
+                storage_module
+                    .partition_offsets_for_commitment_chunk(commitment, chunk.tx_offset)?,
+                Some(vec![]),
+                "chunk 1 is indexed and has no offset in this partition"
+            );
+
+            let result = inner
+                .handle_chunk_ingress_message(
+                    chunk,
+                    ChunkIngressSource::Sent,
+                    ChunkBroadcastMode::Push,
+                    writes,
+                )
+                .await;
+            assert!(
+                !inner.recent_placed_chunks.read().await.contains(&chunk_key),
+                "{writes:?} saved a replay key with no local copy: {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A sent chunk with no local offset uses the missing-placement park.
+    /// A full pending map must fail the ingress. It must not report success.
+    #[tokio::test]
+    async fn cross_partition_send_propagates_a_failed_park() -> eyre::Result<()> {
+        for writes in [ModuleWritePolicy::Await, ModuleWritePolicy::Enqueue] {
+            let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+                .prefix("ingress-cross-partition-park")
+                .build();
+            let (mut inner, _receivers) = test_ingress_inner(&tmp, 0, 0);
+            let (_storage_module, data, data_root, proofs) =
+                place_upload_crossing_partition(&mut inner)?;
+            let chunk = chunk_past_the_partition(&data, data_root, &proofs);
+            let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+
+            let error = inner
+                .handle_chunk_ingress_message(
+                    chunk,
+                    ChunkIngressSource::Sent,
+                    ChunkBroadcastMode::Push,
+                    writes,
+                )
+                .await
+                .expect_err("a failed park is not a stored chunk");
+            assert!(
+                matches!(
+                    error,
+                    ChunkIngressError::Advisory(
+                        AdvisoryChunkIngressError::PreHeaderOffsetExceedsCap
+                    )
+                ),
+                "{writes:?}: {error:?}"
+            );
+            assert!(
+                !inner.recent_placed_chunks.read().await.contains(&chunk_key),
+                "{writes:?} saved a replay key after the park failed"
+            );
+        }
+        Ok(())
+    }
+
+    /// An external fetch of a chunk this partition does not hold is not success.
+    #[tokio::test]
+    async fn fetched_cross_partition_chunk_reports_no_local_placement() -> eyre::Result<()> {
+        let tmp = irys_testing_utils::utils::TempDirBuilder::new()
+            .prefix("ingress-cross-partition-fetch")
+            .build();
+        let (mut inner, _receivers) = test_ingress_inner(&tmp, 8, 8);
+        let (_storage_module, data, data_root, proofs) =
+            place_upload_crossing_partition(&mut inner)?;
+        let chunk = chunk_past_the_partition(&data, data_root, &proofs);
+        let chunk_key = chunk.chunk_key(&inner.config.data_tree_geometry());
+
+        let error = inner
+            .handle_chunk_ingress_message(
+                chunk,
+                ChunkIngressSource::Fetched,
+                ChunkBroadcastMode::Announce,
+                ModuleWritePolicy::Await,
+            )
+            .await
+            .expect_err("a fetch with no local offset is not stored");
+        match error {
+            ChunkIngressError::Advisory(AdvisoryChunkIngressError::Other(message)) => {
+                assert!(message.contains("no local storage placement"), "{message}");
+            }
+            other => panic!("expected the missing-placement advisory, got {other:?}"),
+        }
+        assert!(
+            !inner.recent_placed_chunks.read().await.contains(&chunk_key),
+            "a fetch with no local offset must not save the replay key"
         );
         Ok(())
     }
