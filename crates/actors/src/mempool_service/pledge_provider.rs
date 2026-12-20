@@ -100,7 +100,6 @@ impl PledgeDataProvider for MempoolPledgeProvider {
         if let Some(epoch_pledges) = epoch.commitment_state.pledge_commitments.get(&user_address) {
             pledge_ids.extend(epoch_pledges.iter().map(|pledge| pledge.id));
         }
-        // Deduplication is necessary as pledges may appear in both snapshots
         if let Some(miner) = commitments.commitments.get(&user_address) {
             pledge_ids.extend(miner.pledges.iter().map(CommitmentTransaction::id));
             unpledge_ids.extend(miner.unpledges.iter().map(CommitmentTransaction::id));
