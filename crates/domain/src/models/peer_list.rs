@@ -1445,12 +1445,14 @@ impl PeerListDataInner {
         );
 
         // The handshake signature proves the new mining key only. It does not
-        // prove ownership of the peer id.
+        // prove ownership of the peer id. The row is already in its final
+        // cache under the new key, so the same active-first rule applies.
+        // An offline rotation cannot replace a peer that can serve. The
+        // rotating peer is still selected when it is the only row at that key.
         self.release_mining_address_lookup(peer_id, old_mining_addr);
-        self.miner_addr_to_peer_id_map
-            .insert(new_mining_addr, peer_id);
         self.peer_id_to_miner_addr_map
             .insert(peer_id, new_mining_addr);
+        self.assign_mining_address_lookup(new_mining_addr, None);
     }
 
     fn advertised_addresses(&self) -> Vec<PeerAddress> {
@@ -1778,13 +1780,22 @@ impl PeerListDataInner {
                     updated_peer.merge_handshake_meta(&peer);
 
                     let old_mining_addr = updated_peer.mining_address;
-                    if old_mining_addr != mining_addr {
+                    let mining_address_changed = old_mining_addr != mining_addr;
+                    if mining_address_changed {
                         updated_peer.mining_address = mining_addr;
-                        self.update_mining_address_mappings(peer_id, old_mining_addr, mining_addr);
                     }
 
-                    if old_address != peer_address {
+                    let address_changed = old_address != peer_address;
+                    if address_changed {
                         updated_peer.address = peer_address;
+                    }
+
+                    // The destination lookup reads this cache. Insert first.
+                    self.persistent_peers_cache.insert(peer_id, updated_peer);
+                    if mining_address_changed {
+                        self.update_mining_address_mappings(peer_id, old_mining_addr, mining_addr);
+                    }
+                    if address_changed {
                         self.update_address_mappings(
                             mining_addr,
                             peer_id,
@@ -1792,8 +1803,6 @@ impl PeerListDataInner {
                             peer_address,
                         );
                     }
-
-                    self.persistent_peers_cache.insert(peer_id, updated_peer);
                     debug!(
                         "Peer {:?} ({}) moved from purgatory to persistent cache",
                         mining_addr,
@@ -3807,6 +3816,93 @@ mod tests {
             Some(a_id),
             "a handshake that stays active must not rescan the lookup"
         );
+    }
+
+    /// Offline B rotates its key onto active A's mining address. A still serves.
+    #[test]
+    fn offline_key_rotation_keeps_the_active_mining_lookup() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining_m, a_id, a) = create_test_peer(1);
+        let (mining_n, b_id, mut b) = create_test_peer(2);
+        b.is_online = false;
+        peer_list.add_or_update_peer(a, true);
+        peer_list.add_or_update_peer(b.clone(), true);
+        assert_eq!(mining_lookup(&peer_list, mining_m), Some(a_id));
+        assert_eq!(mining_lookup(&peer_list, mining_n), Some(b_id));
+
+        b.mining_address = mining_m;
+        peer_list.add_or_update_peer(b, true);
+
+        assert_eq!(
+            mining_lookup(&peer_list, mining_m),
+            Some(a_id),
+            "an offline key rotation must not replace an active lookup"
+        );
+        assert_eq!(mining_lookup(&peer_list, mining_n), None);
+        assert_eq!(
+            peer_list.peer_by_id(&b_id).map(|peer| peer.mining_address),
+            Some(mining_m)
+        );
+    }
+
+    /// Offline B is the only peer at the destination. The lookup still resolves to B.
+    #[test]
+    fn offline_key_rotation_selects_the_only_peer_at_the_destination() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining_n, b_id, mut b) = create_test_peer(2);
+        let mining_m = IrysAddress::from([9_u8; 20]);
+        b.is_online = false;
+        peer_list.add_or_update_peer(b.clone(), true);
+
+        b.mining_address = mining_m;
+        peer_list.add_or_update_peer(b, true);
+
+        assert_eq!(mining_lookup(&peer_list, mining_m), Some(b_id));
+        assert_eq!(mining_lookup(&peer_list, mining_n), None);
+    }
+
+    /// A purgatory row is staked and rotates onto an active peer's key.
+    #[test]
+    fn stake_promotion_key_rotation_keeps_the_active_mining_lookup() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining_m, a_id, a) = create_test_peer(1);
+        let (mining_n, b_id, mut b) = create_test_peer(2);
+        b.is_online = false;
+        peer_list.add_or_update_peer(a, true);
+        peer_list.add_or_update_peer(b.clone(), false);
+        assert!(peer_list.temporary_peers().contains(&b_id));
+
+        b.mining_address = mining_m;
+        peer_list.add_or_update_peer(b, true);
+
+        assert!(peer_list.persistable_peers().contains_key(&b_id));
+        assert_eq!(
+            mining_lookup(&peer_list, mining_m),
+            Some(a_id),
+            "staking an offline peer onto an active key must not replace that lookup"
+        );
+        assert_eq!(mining_lookup(&peer_list, mining_n), None);
+    }
+
+    /// The promoted row is the only peer at its new key, even while offline.
+    #[test]
+    fn stake_promotion_key_rotation_selects_the_only_peer() {
+        let peer_list =
+            create_test_peer_list(Config::new_with_random_peer_id(NodeConfig::testing()));
+        let (mining_n, b_id, mut b) = create_test_peer(2);
+        let mining_m = IrysAddress::from([9_u8; 20]);
+        b.is_online = false;
+        peer_list.add_or_update_peer(b.clone(), false);
+
+        b.mining_address = mining_m;
+        peer_list.add_or_update_peer(b, true);
+
+        assert!(peer_list.persistable_peers().contains_key(&b_id));
+        assert_eq!(mining_lookup(&peer_list, mining_m), Some(b_id));
+        assert_eq!(mining_lookup(&peer_list, mining_n), None);
     }
 
     fn filler_unstaked_peer(index: u16) -> PeerListItem {
