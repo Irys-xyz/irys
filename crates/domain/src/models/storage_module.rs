@@ -1007,11 +1007,14 @@ impl ModuleAssignmentState {
     }
 }
 
-/// Assignment, assignment generation, and partition widths at one moment.
+/// Assignment, assignment generation, partition widths, and the placement
+/// generation at one moment.
 ///
 /// A caller keeps this across a read and passes it to
-/// [`StorageModule::assignment_unchanged`]. The generation moves when the
-/// offsets no longer hold what this assignment described. The widths are
+/// [`StorageModule::assignment_unchanged`]. The assignment generation moves
+/// when the offsets no longer hold what this assignment described. The
+/// placement generation moves when a registration starts or finishes, including
+/// a registration that leaves the assignment in place. The widths are
 /// private: a resize changes which ledger offsets those partition offsets
 /// are, and a reader must use the widths it captured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1020,6 +1023,7 @@ pub struct AssignmentSnapshot {
     pub assignment_generation: u64,
     partition_chunks: u64,
     canonical_partition_chunks: u64,
+    placement_generation: u64,
 }
 
 /// A captured slot's ledger range, or why it has none.
@@ -1156,6 +1160,10 @@ pub struct StorageModule {
     /// Assignment, recorded packing params, and [`ModuleAssignmentState::assignment_generation`].
     /// One lock, so a reader cannot observe a new assignment at an old generation.
     assignment_state: RwLock<ModuleAssignmentState>,
+    /// Bumped when a placement registration starts and when it finishes.
+    /// [`AssignmentSnapshot`] captures it. A registration does not change the
+    /// assignment, so a scan uses this to see the new index rows.
+    placement_generation: AtomicU64,
     /// Genesis hash stamped into v2 params. Set once after open.
     genesis_hash: RwLock<Option<H256>>,
     /// Shared across one index commit. Exclusive from the start of partition
@@ -3220,6 +3228,7 @@ impl StorageModule {
                 assignment_generation: 0,
                 recorded: initial_recorded,
             }),
+            placement_generation: AtomicU64::new(0),
             genesis_hash: RwLock::new(None),
             index_recovery: RwLock::new(()),
             pending_writes: RwLock::new(PendingWrites::default()),
@@ -3700,12 +3709,15 @@ impl StorageModule {
         self.assignment_state.read().unwrap().assignment
     }
 
-    /// Assignment, generation, and partition widths, taken under one lock.
+    /// Assignment, generation, partition widths, and placement generation,
+    /// taken under one lock.
     ///
     /// The widths are loaded while the assignment lock is held, so they match
     /// the generation. A logical width change takes that write lock and bumps.
     /// Physical truncation does not take the lock. It runs only after the
     /// widths already equal its target, and it refuses otherwise.
+    /// The placement generation moves when a registration starts or finishes.
+    /// That does not change the assignment. A scan uses it to see the new rows.
     pub fn assignment_snapshot(&self) -> AssignmentSnapshot {
         let state = self.assignment_state.read().unwrap();
         AssignmentSnapshot {
@@ -3713,10 +3725,16 @@ impl StorageModule {
             assignment_generation: state.assignment_generation,
             partition_chunks: self.partition_chunks.load(Ordering::Acquire),
             canonical_partition_chunks: self.canonical_partition_chunks.load(Ordering::Acquire),
+            placement_generation: self.placement_generation.load(Ordering::Acquire),
         }
     }
 
     /// `true` when `snapshot` is still this module's assignment, generation, and widths.
+    ///
+    /// This does not read the placement generation. A registration leaves the
+    /// bytes and the assignment in place, and a mining solution must not be
+    /// dropped for that. A scan that has to see the new index rows compares
+    /// the whole [`AssignmentSnapshot`], whose equality includes the generation.
     pub fn assignment_unchanged(&self, snapshot: &AssignmentSnapshot) -> bool {
         let state = self.assignment_state.read().unwrap();
         self.assignment_matches(&state, snapshot)
@@ -9767,6 +9785,18 @@ impl StorageModule {
         ledger: Option<DataLedger>,
         tx_index: Option<u32>,
     ) -> eyre::Result<()> {
+        // Start and finish each move the placement generation. A scan that
+        // captured the old value cannot treat this registration as absent,
+        // including while the commit still holds the assignment read lock.
+        struct FinishPlacementGeneration<'a>(&'a AtomicU64);
+        impl Drop for FinishPlacementGeneration<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+        self.placement_generation.fetch_add(1, Ordering::AcqRel);
+        let _finish_placement = FinishPlacementGeneration(&self.placement_generation);
+
         // The caller selected this module, then released the module list.
         // A reassignment can land before this capture. The snapshot then
         // describes the new ledger.
