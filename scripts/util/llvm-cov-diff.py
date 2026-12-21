@@ -36,13 +36,30 @@ def find_repo_root() -> str:
     ).strip()
 
 
-def get_source_lines(fname: str, repo_root: str, git_ref: str | None) -> list[str]:
+def to_repo_rel(fname: str, repo_root: str) -> str | None:
+    """Normalize an absolute path from any worktree or main checkout to repo-relative."""
     prefix = repo_root.rstrip("/") + "/"
-    if git_ref is not None and fname.startswith(prefix):
+    if fname.startswith(prefix):
         rel = fname[len(prefix) :]
+        # Strip nested worktree prefix if present (e.g. .worktrees/<branch>/crates/...)
+        for marker in ("/crates/", "/xtask/", "/scripts/"):
+            idx = rel.find(marker)
+            if idx != -1 and (rel.startswith(".worktrees/") or rel.startswith(".local/worktrees/")):
+                return rel[idx + 1 :]
+        return rel
+    # Also handle external worktrees (e.g. ~/.t3/worktrees/<repo>/<id>/crates/...)
+    for marker in ("/crates/", "/xtask/", "/scripts/"):
+        idx = fname.find(marker)
+        if idx != -1 and "/worktrees/" in fname[:idx]:
+            return fname[idx + 1 :]
+    return None
+
+
+def get_source_lines(rel_path: str, repo_root: str, git_ref: str | None) -> list[str]:
+    if git_ref is not None:
         try:
             out = subprocess.check_output(
-                ["git", "show", f"{git_ref}:{rel}"],
+                ["git", "show", f"{git_ref}:{rel_path}"],
                 cwd=repo_root,
                 stderr=subprocess.DEVNULL,
                 text=True,
@@ -51,7 +68,7 @@ def get_source_lines(fname: str, repo_root: str, git_ref: str | None) -> list[st
         except subprocess.CalledProcessError:
             pass
     try:
-        with open(fname, "r", errors="ignore") as f:
+        with open(os.path.join(repo_root, rel_path), "r", errors="ignore") as f:
             return f.read().splitlines()
     except OSError:
         return []
@@ -134,14 +151,16 @@ def load_file_coverage(
 ) -> dict[str, tuple[dict[int, int], list[str]]]:
     with open(path, "r") as f:
         data = json.load(f)
-    prefix = repo_root.rstrip("/") + "/"
     files: dict[str, tuple[dict[int, int], list[str]]] = {}
     for entry in data["data"]:
         for fobj in entry["files"]:
             fname = fobj["filename"]
-            if is_ignored_file(fname) or not fname.startswith(prefix):
+            if is_ignored_file(fname):
                 continue
-            src_lines = get_source_lines(fname, repo_root, git_ref)
+            rel = to_repo_rel(fname, repo_root)
+            if rel is None:
+                continue
+            src_lines = get_source_lines(rel, repo_root, git_ref)
             test_ranges = cfg_test_line_ranges(src_lines)
 
             line_counts: dict[int, int] = {}
@@ -153,7 +172,7 @@ def load_file_coverage(
                 if prev is None or count > prev:
                     line_counts[line] = count
 
-            files[fname] = (line_counts, src_lines)
+            files[rel] = (line_counts, src_lines)
     return files
 
 
@@ -211,12 +230,11 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
     print(f"REGRESSIONS in {len(regressions)} file(s):")
     total_lost = 0
-    for fname, lost in regressions:
+    for rel, lost in regressions:
         total_lost += len(lost)
-        rel = os.path.relpath(fname, repo_root)
         print(f"  {rel}: {len(lost)} line(s) uncovered: {format_ranges(lost)}")
         if args.show_lines:
-            src = get_source_lines(fname, repo_root, args.after_ref)
+            src = get_source_lines(rel, repo_root, args.after_ref)
             for l in lost:
                 text = src[l - 1] if 1 <= l <= len(src) else "<eof>"
                 print(f"    {l:6d} | {text}")
