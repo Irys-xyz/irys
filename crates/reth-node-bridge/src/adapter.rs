@@ -260,7 +260,7 @@ impl IrysRethNodeAdapter {
                     finalized_block_hash: current_head,
                 },
                 None,
-                EngineApiMessageVersion::default(),
+                EngineApiMessageVersion::V4,
             )
             .await?;
 
@@ -292,7 +292,7 @@ impl IrysRethNodeAdapter {
                     finalized_block_hash: finalized_block_hash.unwrap_or(B256::ZERO),
                 },
                 None,
-                EngineApiMessageVersion::default(),
+                EngineApiMessageVersion::V4,
             )
             .await?;
 
@@ -331,5 +331,20 @@ impl IrysRethNodeAdapter {
             ))
             .await?;
         Ok(block_hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pin Reth's `EngineApiMessageVersion::default()` to `V4` (Prague) so an upstream
+    /// bump (e.g. to V5 / Osaka) is caught immediately.
+    #[test]
+    fn pinned_engine_api_message_version_default() {
+        assert_eq!(
+            EngineApiMessageVersion::default(),
+            EngineApiMessageVersion::V4
+        );
     }
 }
